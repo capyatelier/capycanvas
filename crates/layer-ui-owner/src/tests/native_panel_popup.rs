@@ -1106,13 +1106,14 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
             let publish = |shared: &Arc<RuntimeCore>| {
                 shared.ui.set_hit_regions(regions.clone());
             };
-            let check_dismissals = |ui_rx: &mpsc::Receiver<ShellUiMsg>, kind: &str| {
+            let check_dismissals = |ui_rx: &mpsc::Receiver<ShellUiMsg>, kind: &str, expect_dismissal: bool| {
                 let msgs: Vec<_> = ui_rx.try_iter().collect();
                 let transient_count = msgs.iter().filter(|m| matches!(m, ShellUiMsg::TransientDismissed { generation, .. } if *generation == editor_gen)).count();
                 let menu_count = msgs.iter().filter(|m| matches!(m, ShellUiMsg::MenuDismissed { generation } if Some(*generation) == menu_gen)).count();
                 let pointer_count = msgs.iter().filter(|m| matches!(m, ShellUiMsg::Pointer { .. } | ShellUiMsg::PointerSecondary { .. })).count();
-                assert_eq!(transient_count, 1, "{label} {kind}: expected 1 transient dismissal");
-                assert_eq!(menu_count, usize::from(menu_gen.is_some()), "{label} {kind}: expected menu dismissal count");
+                let expected = usize::from(expect_dismissal);
+                assert_eq!(transient_count, expected, "{label} {kind}: expected {expected} transient dismissal");
+                assert_eq!(menu_count, usize::from(expect_dismissal && menu_gen.is_some()), "{label} {kind}: expected menu dismissal count");
                 assert_eq!(pointer_count, 0, "{label} {kind}: dismissal must not reach underlying UI");
                 msgs
             };
@@ -1128,7 +1129,7 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
                 router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(12) }, |a| actions.push(a));
             }
             assert!(!actions.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })), "{label} mouse dismissal leaked to canvas");
-            let mouse_msgs = check_dismissals(&ui_rx, if end_with_cancel { "mouse cancel" } else { "mouse up" });
+            let mouse_msgs = check_dismissals(&ui_rx, if end_with_cancel { "mouse cancel" } else { "mouse up" }, true);
             let mut next = Vec::new();
             router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(13) }, |a| next.push(a));
             router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(14) }, |a| next.push(a));
@@ -1170,13 +1171,13 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
                 }] }, |a| actions.push(a));
             }
             assert!(!actions.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))), "{label} touch dismissal leaked to canvas");
-            check_dismissals(&ui_rx_t, if end_with_cancel { "touch cancel" } else { "touch up" });
+            check_dismissals(&ui_rx_t, if end_with_cancel { "touch cancel" } else { "touch up" }, !end_with_cancel);
             let mut next = Vec::new();
             router_t.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput {
                 slot: 2, phase: ctk::PointerPhase::Down, position_logical: Some(outside), press_grant: None, time: InputTimestamp::same(23),
             }] }, |a| next.push(a));
-            assert!(next.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))),
-                "{label} next touch after dismissal must reach canvas");
+            assert_eq!(next.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))), !end_with_cancel,
+                "{label} cancel={end_with_cancel}: next touch reaches canvas iff prior press dismissed");
 
             let shared_p = Arc::new(RuntimeCore::default());
             let (ui_tx_p, ui_rx_p) = mpsc::channel();
@@ -1198,12 +1199,12 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
                 router_p.handle(RouterInput::Contact(ContactInput { batch, scale: 1., modifiers: mods, press_grant: None }), |a| actions.push(a));
             }
             assert!(!actions.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), "{label} pen dismissal leaked to canvas");
-            check_dismissals(&ui_rx_p, if end_with_cancel { "pen cancel" } else { "pen up" });
+            check_dismissals(&ui_rx_p, if end_with_cancel { "pen cancel" } else { "pen up" }, !end_with_cancel);
             let mut next = Vec::new();
             let batch = pen_batch(&pen_device, &mut normalizer, PenPhase::Down, outside, 33);
             router_p.handle(RouterInput::Contact(ContactInput { batch, scale: 1., modifiers: mods, press_grant: None }), |a| next.push(a));
-            assert!(next.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })),
-                "{label} next pen stroke after dismissal must reach canvas");
+            assert_eq!(next.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), !end_with_cancel,
+                "{label} cancel={end_with_cancel}: next pen stroke reaches canvas iff prior press dismissed");
 
             if !end_with_cancel {
                 let shared_s = Arc::new(RuntimeCore::default());
@@ -1215,7 +1216,7 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
                 );
                 publish(&shared_s);
                 assert!(router_s.try_secondary_click(ctk::PointerSource::Pen { tool_id: 9 }, Some(outside), mods, 40, |_| {}));
-                check_dismissals(&ui_rx_s, "pen side-button");
+                check_dismissals(&ui_rx_s, "pen side-button", true);
             }
         }
     }

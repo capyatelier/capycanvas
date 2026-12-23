@@ -146,6 +146,26 @@ pub trait ContentEventSink: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static 
     fn on_content_event(&self, event: RoutedContentEvent);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PendingDismissal {
+    menu: Option<u64>,
+    transient: Option<u64>,
+    content: Option<u64>,
+}
+
+impl PendingDismissal {
+    const NONE: Self = Self { menu: None, transient: None, content: None };
+
+    const fn is_empty(self) -> bool {
+        self.menu.is_none() && self.transient.is_none() && self.content.is_none()
+    }
+
+    const fn with_content(mut self, generation: u64) -> Self {
+        self.content = Some(generation);
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureTarget {
     Ui,
@@ -159,6 +179,23 @@ enum CaptureTarget {
     PopupDismissal,
     Suppressed,
     Swallowed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ContactCapture {
+    pos: [f32; 2],
+    target: CaptureTarget,
+    deferred: PendingDismissal,
+}
+
+impl ContactCapture {
+    const fn new(pos: [f32; 2], target: CaptureTarget) -> Self {
+        Self { pos, target, deferred: PendingDismissal::NONE }
+    }
+
+    const fn with_deferred(pos: [f32; 2], target: CaptureTarget, deferred: PendingDismissal) -> Self {
+        Self { pos, target, deferred }
+    }
 }
 
 impl CaptureTarget {
@@ -461,11 +498,11 @@ pub struct InputRouter {
     pointer_capture: Option<(CaptureTarget, MouseButton)>,
     pointer_over_chrome: bool,
     content_hover: Option<PointerSource>,
-    touch_contacts: HashMap<i32, (u64, [f32; 2], CaptureTarget)>,
+    touch_contacts: HashMap<i32, (u64, ContactCapture)>,
     next_touch_id: u64,
     pending_touch: Vec<PendingTouchSample>,
     content_touch_candidate: Option<(u64, u64)>,
-    pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
+    pen_captures: HashMap<u64, ContactCapture>,
     pen_over_chrome: bool,
     pinch_scale: Option<f32>,
     pinch_ignored: bool,
@@ -564,8 +601,8 @@ impl InputRouter {
     }
 
     fn set_slot_target(&mut self, slot: i32, next: CaptureTarget) {
-        if let Some((_, _, target)) = self.touch_contacts.get_mut(&slot) {
-            *target = next;
+        if let Some((_, capture)) = self.touch_contacts.get_mut(&slot) {
+            capture.target = next;
         }
     }
 
@@ -578,8 +615,8 @@ impl InputRouter {
         }
     }
 
-    fn replace_touch_contact(&mut self, slot: i32, next: (u64, [f32; 2], CaptureTarget), scale: f32, time: InputTimestamp, content: &mut Vec<ContentTouch>) {
-        if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, next) {
+    fn replace_touch_contact(&mut self, slot: i32, next: (u64, ContactCapture), scale: f32, time: InputTimestamp, content: &mut Vec<ContentTouch>) {
+        if let Some((old_id, ContactCapture { pos: old_pos, target: old_target, .. })) = self.touch_contacts.insert(slot, next) {
             self.retire_touch_in_arbiter(old_id, PointerPhase::Cancel, Some(old_pos), time.event_ns);
             if !old_target.is_ignored() {
                 if old_target == CaptureTarget::EdgeBack { self.cancel_edge_back(time.event_ns); }
@@ -607,8 +644,8 @@ impl InputRouter {
         let mut active: Vec<_> = self
             .touch_contacts
             .values()
-            .filter(|(_, _, target)| !target.is_ignored())
-            .map(|&(id, pos, _)| (id, pos))
+            .filter(|(_, c)| !c.target.is_ignored())
+            .map(|&(id, c)| (id, c.pos))
             .collect();
         active.sort_unstable_by_key(|&(id, _)| id);
         active
@@ -626,17 +663,18 @@ impl InputRouter {
             let Some(slot) = self
                 .touch_contacts
                 .iter()
-                .find_map(|(&slot, &(cid, _, target))| (cid == id && !target.is_ignored()).then_some(slot))
+                .find_map(|(&slot, &(cid, c))| (cid == id && !c.target.is_ignored()).then_some(slot))
             else {
                 continue;
             };
             let (pos, old_target) = {
-                let (_, pos, target) = self.touch_contacts.get(&slot).unwrap();
-                (*pos, *target)
+                let (_, c) = self.touch_contacts.get(&slot).unwrap();
+                (c.pos, c.target)
             };
             if matches!(old_target, CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss) {
-                if let Some((_, _, target)) = self.touch_contacts.get_mut(&slot) {
-                    *target = CaptureTarget::Suppressed;
+                if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
+                    c.target = CaptureTarget::Suppressed;
+                    c.deferred = PendingDismissal::NONE;
                 }
                 self.arbiter.suppress_touch(id);
                 self.cancel_pending_slot(slot);
@@ -650,8 +688,9 @@ impl InputRouter {
                 ctk::PenTouchAction::Cancel => TouchCancelReason::Rollback,
                 ctk::PenTouchAction::CancelKeepView => TouchCancelReason::KeepView,
             };
-            if let Some((_, _, target)) = self.touch_contacts.get_mut(&slot) {
-                *target = CaptureTarget::Suppressed;
+            if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
+                c.target = CaptureTarget::Suppressed;
+                c.deferred = PendingDismissal::NONE;
             }
             if old_target == CaptureTarget::EdgeBack {
                 self.cancel_edge_back(time.event_ns);
@@ -679,8 +718,8 @@ impl InputRouter {
         for sample in pending {
             let phase = sample.contact.phase;
             if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave)
-                && (force_cancel || self.touch_contacts.get(&sample.contact.slot).is_some_and(|(_, _, target)| target.is_ignored()))
-                && let Some((contact_id, last_pos, _)) = self.touch_contacts.remove(&sample.contact.slot)
+                && (force_cancel || self.touch_contacts.get(&sample.contact.slot).is_some_and(|(_, c)| c.target.is_ignored()))
+                && let Some((contact_id, ContactCapture { pos: last_pos, .. })) = self.touch_contacts.remove(&sample.contact.slot)
             {
                 let retire_phase = if force_cancel { PointerPhase::Cancel } else { phase };
                 self.retire_touch_in_arbiter(
@@ -697,9 +736,10 @@ impl InputRouter {
         self.dispatch(RouterInput::PointerCancel { scale, time }, &mut *emit);
         let tools: Vec<u64> = self.pen_captures.keys().copied().collect();
         for tool_id in tools {
-            if let Some((pos, target)) = self.pen_captures.get_mut(&tool_id) {
-                let (pos, old_target) = (*pos, *target);
-                *target = CaptureTarget::Suppressed;
+            if let Some(capture) = self.pen_captures.get_mut(&tool_id) {
+                let (pos, old_target) = (capture.pos, capture.target);
+                capture.target = CaptureTarget::Suppressed;
+                capture.deferred = PendingDismissal::NONE;
                 match old_target {
                     CaptureTarget::Ui => {
                         self.deliver_ui_pointer(PointerPhase::Cancel, PointerSource::Pen { tool_id }, pos, KeyModifiers::default(), None, None, time.event_ns);
@@ -832,6 +872,27 @@ impl InputRouter {
         route
     }
 
+    fn commit_pending_dismissal(&mut self, pending: PendingDismissal, input_ns: u64) {
+        if pending.is_empty() {
+            return;
+        }
+        let snap = self.shared.ui.presented_hits.load();
+        let menu = pending.menu.filter(|&generation| {
+            self.active_menu_in(&snap).is_some_and(|m| m.generation == generation)
+        });
+        let transient = pending.transient.filter(|&generation| {
+            self.dismissed_transient != Some(generation)
+                && snap.regions.1.is_some_and(|r| r.generation == generation)
+        });
+        let content = pending.content.filter(|&generation| {
+            snap.regions.content_dismissal().is_some_and(|d| d.generation == generation)
+        });
+        self.apply_outside_dismissal(menu, transient, input_ns);
+        if let Some(generation) = content {
+            self.apply_content_dismissal(generation, input_ns);
+        }
+    }
+
     fn apply_content_dismissal(&mut self, generation: u64, input_ns: u64) {
         if self.dismissed_content == Some(generation) { return; }
         self.dismissed_content = Some(generation);
@@ -926,7 +987,7 @@ impl InputRouter {
 
     pub fn capture_pen_for_ui(&mut self, tool_id: u64) {
         self.pen_captures
-            .insert(tool_id, (self.pointer_logical, CaptureTarget::Ui));
+            .insert(tool_id, ContactCapture::new(self.pointer_logical, CaptureTarget::Ui));
     }
 
     pub fn popup_generation(&self, slot: PopupSlot) -> Option<u64> {
@@ -1001,14 +1062,14 @@ impl InputRouter {
         let cancel_slots: Vec<(i32, CaptureTarget)> = self
             .touch_contacts
             .iter()
-            .filter_map(|(&slot, &(_, _, target))| {
-                (target.is_ui() || matches!(target, CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss))
-                    .then_some((slot, target))
+            .filter_map(|(&slot, &(_, c))| {
+                (c.target.is_ui() || matches!(c.target, CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss))
+                    .then_some((slot, c.target))
             })
             .collect();
         let mut ui_touch_slots = Vec::new();
         for (slot, target) in cancel_slots {
-            if let Some((contact_id, pos, _)) = self.touch_contacts.remove(&slot) {
+            if let Some((contact_id, ContactCapture { pos, .. })) = self.touch_contacts.remove(&slot) {
                 self.retire_touch_in_arbiter(contact_id, PointerPhase::Cancel, None, input_ns);
                 if target.is_ui() {
                     ui_touch_slots.push(slot);
@@ -1024,8 +1085,8 @@ impl InputRouter {
         let pen_entries: Vec<(u64, [f32; 2])> = self
             .pen_captures
             .iter()
-            .filter_map(|(&tool_id, &(pos, target))| {
-                (target == CaptureTarget::Ui).then_some((tool_id, pos))
+            .filter_map(|(&tool_id, c)| {
+                (c.target == CaptureTarget::Ui).then_some((tool_id, c.pos))
             })
             .collect();
         let mut pen_tools = Vec::with_capacity(pen_entries.len());
@@ -1249,9 +1310,9 @@ impl InputRouter {
         if new_slot == contact.slot {
             return;
         }
-        let moved_pos = self.touch_contacts.get_mut(&contact.slot).map(|(_, stored_pos, target)| {
-            *target = CaptureTarget::Content;
-            *stored_pos
+        let moved_pos = self.touch_contacts.get_mut(&contact.slot).map(|(_, c)| {
+            c.target = CaptureTarget::Content;
+            c.pos
         });
         self.deliver_touch(
             CaptureTarget::Content,
@@ -1337,14 +1398,14 @@ impl InputRouter {
         scale: f32,
         time: InputTimestamp,
         content: &mut Vec<ContentTouch>,
-    ) {
+    ) -> bool {
         let Some(contact) = self
             .edge_back_contact
             .as_ref()
             .filter(|contact| contact.slot == slot && contact.id == id)
             .cloned()
         else {
-            return;
+            return false;
         };
         let was_claimed = self.edge_back.is_claimed();
         let enabled = self.shared.ui.presented_hits.load().editor_edge_back.is_some();
@@ -1353,34 +1414,41 @@ impl InputRouter {
             .edge_back
             .pointer_both_edges(&event, enabled, contact.insets, |p| contact.blocked.iter().any(|r| r.contains(p)));
         match step {
-            ctk::EdgeBackStep::Tracking => {}
+            ctk::EdgeBackStep::Tracking => false,
             ctk::EdgeBackStep::Claimed => {
+                if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
+                    c.deferred = PendingDismissal::NONE;
+                }
                 self.content_touch_candidate = None;
                 self.send_back_gesture(BackGesturePhase::Started, time.event_ns);
                 self.send_back_gesture(
                     BackGesturePhase::Progress(self.edge_back.progress(pos, contact.viewport[0])),
                     time.event_ns,
                 );
+                false
             }
             ctk::EdgeBackStep::Dragging => {
                 self.send_back_gesture(
                     BackGesturePhase::Progress(self.edge_back.progress(pos, contact.viewport[0])),
                     time.event_ns,
                 );
+                false
             }
             ctk::EdgeBackStep::Committed => {
                 self.edge_back_contact = None;
                 self.send_back_gesture(BackGesturePhase::Committed, time.event_ns);
+                false
             }
             ctk::EdgeBackStep::Cancelled => {
                 self.edge_back_contact = None;
                 self.send_back_gesture(BackGesturePhase::Cancelled, time.event_ns);
+                false
             }
             ctk::EdgeBackStep::Ignored => {
                 self.edge_back_contact = None;
                 if !was_claimed && matches!(phase, PointerPhase::Move | PointerPhase::Up) {
-                    if let Some((_, _, target)) = self.touch_contacts.get_mut(&slot) {
-                        *target = CaptureTarget::Content;
+                    if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
+                        c.target = CaptureTarget::Content;
                     }
                     self.deliver_touch(
                         CaptureTarget::Content,
@@ -1406,6 +1474,9 @@ impl InputRouter {
                         PalmTouch { pen_recent: self.arbiter.pen_recent(time.event_ns), controls_ignored: false },
                         content,
                     );
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -1448,22 +1519,37 @@ impl InputRouter {
         &mut self,
         record: PendingTouchRecord,
         dismissal: Option<ctk_scene::PresentedContentDismissal>,
-        update_slot: bool,
-        end: Option<(PointerPhase, [f32; 2], f32, InputTimestamp)>,
+        end: Option<(PointerPhase, ContactCapture, f32, InputTimestamp)>,
         time_ns: u64,
         content: &mut Vec<ContentTouch>,
     ) {
-        if let Some(d) = dismissal {
-            self.apply_content_dismissal(d.generation, time_ns);
-            if d.consume_touch {
-                if update_slot { self.set_slot_target(record.slot, CaptureTarget::PopupDismissal); }
-                return;
+        let deferred = match end {
+            Some((_, capture, ..)) => capture.deferred,
+            None => self.touch_contacts.get(&record.slot).map_or(PendingDismissal::NONE, |(_, c)| c.deferred),
+        };
+        let combined = match &dismissal {
+            Some(d) => deferred.with_content(d.generation),
+            None => deferred,
+        };
+        if dismissal.as_ref().is_some_and(|d| d.consume_touch) {
+            if matches!(end, Some((PointerPhase::Up, ..))) {
+                self.commit_pending_dismissal(combined, time_ns);
+            } else if let Some((_, capture)) = self.touch_contacts.get_mut(&record.slot) {
+                capture.target = CaptureTarget::PopupDismissal;
+                capture.deferred = combined;
             }
+            return;
         }
-        if update_slot { self.set_slot_target(record.slot, CaptureTarget::Content); }
+        if let Some((_, capture)) = self.touch_contacts.get_mut(&record.slot) {
+            capture.target = CaptureTarget::Content;
+            capture.deferred = combined;
+        }
         let palm = self.replay_pending_to_content(CaptureTarget::Content, &record, time_ns, content);
-        if let Some((phase, pos, scale, time)) = end {
-            self.deliver_touch(CaptureTarget::Content, record.id, phase, pos, scale, None, None, time, palm, content);
+        if let Some((phase, capture, scale, time)) = end {
+            if phase == PointerPhase::Up {
+                self.commit_pending_dismissal(combined, time_ns);
+            }
+            self.deliver_touch(CaptureTarget::Content, record.id, phase, capture.pos, scale, None, None, time, palm, content);
         }
     }
 
@@ -1493,26 +1579,33 @@ impl InputRouter {
             return;
         }
         let pending = self.pending_edge.take().unwrap();
-        self.finish_pending_content(pending.record, pending.dismissal, true, Some((PointerPhase::Move, pos, scale, time)), time.event_ns, content);
+        let Some(&(_, capture)) = self.touch_contacts.get(&slot) else { return };
+        self.finish_pending_content(pending.record, pending.dismissal, Some((PointerPhase::Move, capture, scale, time)), time.event_ns, content);
     }
 
-    fn resolve_pending_edge_on_end(&mut self, slot: i32, phase: PointerPhase, pos: [f32; 2], scale: f32, time: InputTimestamp, content: &mut Vec<ContentTouch>) {
+    fn resolve_pending_edge_on_end(&mut self, slot: i32, capture: ContactCapture, phase: PointerPhase, scale: f32, time: InputTimestamp, content: &mut Vec<ContentTouch>) {
         let Some(pending) = self.pending_edge.as_ref().filter(|p| p.record.slot == slot) else { return };
-        if phase != PointerPhase::Up || !self.pending_edge_is_live(pending) {
+        if phase != PointerPhase::Up {
             self.pending_edge = None;
             return;
         }
+        if !self.pending_edge_is_live(pending) {
+            self.pending_edge = None;
+            self.commit_pending_dismissal(capture.deferred, time.event_ns);
+            return;
+        }
         let held = time.event_ns.saturating_sub(pending.record.down_time.event_ns) >= pending.candidate.hold_ns;
-        let delta = [pos[0] - pending.record.down_pos[0], pos[1] - pending.record.down_pos[1]];
+        let delta = [capture.pos[0] - pending.record.down_pos[0], capture.pos[1] - pending.record.down_pos[1]];
         if !held && pending.presentation.is_some() && Self::pending_edge_decision(&pending.candidate, delta) == Some(true) {
             let pending = self.pending_edge.take().unwrap();
             let id = pending.record.id;
-            self.claim_pending_edge(pending, pos, time);
-            self.deliver_ui_pointer(PointerPhase::Up, PointerSource::Touch { id }, pos, KeyModifiers::default(), None, None, time.event_ns);
+            self.claim_pending_edge(pending, capture.pos, time);
+            self.commit_pending_dismissal(capture.deferred, time.event_ns);
+            self.deliver_ui_pointer(PointerPhase::Up, PointerSource::Touch { id }, capture.pos, KeyModifiers::default(), None, None, time.event_ns);
             return;
         }
         let pending = self.pending_edge.take().unwrap();
-        self.finish_pending_content(pending.record, pending.dismissal, false, Some((PointerPhase::Up, pos, scale, time)), time.event_ns, content);
+        self.finish_pending_content(pending.record, pending.dismissal, Some((PointerPhase::Up, capture, scale, time)), time.event_ns, content);
     }
 
     fn resolve_pending_dismiss_on_move(&mut self, slot: i32, pos: [f32; 2], time: InputTimestamp) {
@@ -1524,18 +1617,23 @@ impl InputRouter {
         }
         if ctk::GestureAxis::motion(pending.record.down_pos, pos, pending.dismissal.touch_slop).is_some() {
             let pending = self.pending_dismiss.take().unwrap();
-            self.apply_content_dismissal(pending.dismissal.generation, time.event_ns);
-            self.set_slot_target(slot, CaptureTarget::PopupDismissal);
+            if let Some((_, capture)) = self.touch_contacts.get_mut(&slot) {
+                capture.target = CaptureTarget::PopupDismissal;
+                capture.deferred = capture.deferred.with_content(pending.dismissal.generation);
+            }
         } else {
             self.pending_dismiss.as_mut().unwrap().record.record_move(pos, time, false);
         }
     }
 
-    fn resolve_pending_dismiss_on_end(&mut self, slot: i32, phase: PointerPhase, time: InputTimestamp) {
+    fn resolve_pending_dismiss_on_end(&mut self, slot: i32, phase: PointerPhase, time: InputTimestamp, deferred: PendingDismissal) {
         let Some(pending) = self.pending_dismiss.as_ref().filter(|p| p.record.slot == slot) else { return };
         let live = phase == PointerPhase::Up && self.pending_dismiss_is_live(pending);
         let pending = self.pending_dismiss.take().unwrap();
-        if live { self.apply_content_dismissal(pending.dismissal.generation, time.event_ns); }
+        if phase == PointerPhase::Up {
+            let combined = if live { deferred.with_content(pending.dismissal.generation) } else { deferred };
+            self.commit_pending_dismissal(combined, time.event_ns);
+        }
     }
 
     fn tick_pending(&mut self, time_ns: u64, emit: &mut impl FnMut(RouterAction)) {
@@ -1561,7 +1659,7 @@ impl InputRouter {
         }
         let pending = self.pending_edge.take().unwrap();
         let mut content = Vec::new();
-        self.finish_pending_content(pending.record, pending.dismissal, true, None, time_ns, &mut content);
+        self.finish_pending_content(pending.record, pending.dismissal, None, time_ns, &mut content);
         if !content.is_empty() { emit(RouterAction::ContentTouch(content)); }
     }
 
@@ -1591,7 +1689,7 @@ impl InputRouter {
             self.set_slot_target(record.slot, CaptureTarget::PopupDismissal);
             return None;
         }
-        self.finish_pending_content(record, dismissal, true, None, time.event_ns, content);
+        self.finish_pending_content(record, dismissal, None, time.event_ns, content);
         None
     }
 
@@ -1612,12 +1710,12 @@ impl InputRouter {
                 self.next_touch_id += 1;
                 if self.arbiter.admit_touch(contact_id, PointerPhase::Down, Some(pos), time.event_ns, geometry, TouchRisk::AlwaysAllowFinger) == TouchDecision::Suppress {
                     self.sync_recency();
-                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::Suppressed), scale, time, content);
+                    self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Suppressed)), scale, time, content);
                     return;
                 }
-                let exclusive_touch_held = self.touch_contacts.iter().any(|(&existing, &(_, _, target))| existing != slot && target == CaptureTarget::ExclusiveUi);
+                let exclusive_touch_held = self.touch_contacts.iter().any(|(&existing, &(_, c))| existing != slot && c.target == CaptureTarget::ExclusiveUi);
                 if exclusive_touch_held {
-                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::Swallowed), scale, time, content);
+                    self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Swallowed)), scale, time, content);
                     return;
                 }
                 let pen_recent = self.arbiter.pen_recent(time.event_ns);
@@ -1625,7 +1723,7 @@ impl InputRouter {
                 let route = self.classify_press(snapshot, pos, true, !preserve_mouse, true, pen_recent, self.arbiter.controls_ignored());
                 if matches!(route, PressRoute::Ignored) {
                     self.arbiter.suppress_touch(contact_id);
-                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::Suppressed), scale, time, content);
+                    self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Suppressed)), scale, time, content);
                     return;
                 }
                 if self.edge_back_contact.is_some() {
@@ -1638,62 +1736,64 @@ impl InputRouter {
                     self.shared.shell.remember_hover(None);
                 }
                 self.content_touch_candidate = None;
-                let single = !self.touch_contacts.values().any(|(_, _, t)| *t != CaptureTarget::Suppressed)
+                let single = !self.touch_contacts.values().any(|(_, c)| c.target != CaptureTarget::Suppressed)
                     && self.pointer_capture.is_none()
-                    && !self.pen_captures.values().any(|(_, t)| !t.is_ignored())
+                    && !self.pen_captures.values().any(|c| !c.target.is_ignored())
                     && !self.arbiter.pen_active();
-                let content_nav_active = self.touch_contacts.iter().any(|(&s, &(_, _, t))| s != slot && t == CaptureTarget::ContentNav);
+                let content_nav_active = self.touch_contacts.iter().any(|(&s, &(_, c))| s != slot && c.target == CaptureTarget::ContentNav);
                 let mut touch_palm = PalmTouch { pen_recent, controls_ignored: false };
-                let (mut target, presentation, edge_back_cfg) = match route {
+                let (mut target, presentation, edge_back_cfg, deferred) = match route {
                     PressRoute::Ignored => return,
                     PressRoute::Menu { generation, rows_id, row, controls_ignored } => {
                         let target = CaptureTarget::Menu { generation, rows_id, row };
                         touch_palm.controls_ignored = controls_ignored;
-                        self.replace_touch_contact(slot, (contact_id, pos, target), scale, time, content);
+                        self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, target)), scale, time, content);
                         self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, touch_palm, content);
                         return;
                     }
                     PressRoute::Dismiss { menu, transient } => {
-                        self.apply_outside_dismissal(menu, transient, time.event_ns);
-                        self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::PopupDismissal), scale, time, content);
+                        let deferred = PendingDismissal { menu, transient, content: None };
+                        self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PopupDismissal, deferred)), scale, time, content);
                         return;
                     }
-                    PressRoute::Ui { presentation, transient, exclusive } => {
-                        self.apply_outside_dismissal(None, transient, time.event_ns);
-                        (if exclusive { CaptureTarget::ExclusiveUi } else { CaptureTarget::Ui }, Some(presentation), None)
-                    }
+                    PressRoute::Ui { presentation, transient, exclusive } => (
+                        if exclusive { CaptureTarget::ExclusiveUi } else { CaptureTarget::Ui },
+                        Some(presentation),
+                        None,
+                        PendingDismissal { menu: None, transient, content: None },
+                    ),
                     PressRoute::Content { presentation, transient, edge_candidate, content_dismissal } => {
+                        let transient_only = PendingDismissal { menu: None, transient, content: None };
                         if let Some(joined) = joined_target {
-                            (joined, None, None)
+                            (joined, None, None, transient_only)
                         } else if content_nav_active {
-                            (CaptureTarget::ContentNav, None, None)
+                            (CaptureTarget::ContentNav, None, None, transient_only)
                         } else {
                             let content_dismissal = (!pen_recent).then_some(content_dismissal).flatten();
                             if !pen_recent && single && let Some((candidate, pinned)) = edge_candidate {
-                                self.apply_outside_dismissal(None, transient, time.event_ns);
                                 self.pending_edge = Some(PendingEdgeContact {
                                     record: PendingTouchRecord::new(slot, contact_id, pos, time, scale),
                                     presentation: Some(pinned),
                                     candidate,
                                     dismissal: content_dismissal,
                                 });
-                                self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::PendingEdge), scale, time, content);
+                                self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PendingEdge, transient_only)), scale, time, content);
                                 return;
                             }
-                            self.apply_outside_dismissal(None, transient, time.event_ns);
+                            let mut deferred = transient_only;
                             if let Some(d) = content_dismissal {
                                 if !d.consume_touch {
-                                    self.apply_content_dismissal(d.generation, time.event_ns);
+                                    deferred = deferred.with_content(d.generation);
                                 } else if d.pending_touch_chord && single {
                                     self.pending_dismiss = Some(PendingDismissContact {
                                         record: PendingTouchRecord::new(slot, contact_id, pos, time, scale),
                                         dismissal: d,
                                     });
-                                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::PendingDismiss), scale, time, content);
+                                    self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PendingDismiss, transient_only)), scale, time, content);
                                     return;
                                 } else {
-                                    self.apply_content_dismissal(d.generation, time.event_ns);
-                                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::PopupDismissal), scale, time, content);
+                                    let deferred = deferred.with_content(d.generation);
+                                    self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PopupDismissal, deferred)), scale, time, content);
                                     return;
                                 }
                             }
@@ -1707,7 +1807,7 @@ impl InputRouter {
                                 Some((cfg.clone(), viewport))
                             }).flatten();
                             self.content_touch_candidate = revision.map(|revision| (contact_id, revision));
-                            (CaptureTarget::Content, None, edge_back)
+                            (CaptureTarget::Content, None, edge_back, deferred)
                         }
                     }
                 };
@@ -1717,21 +1817,21 @@ impl InputRouter {
                 {
                     target = CaptureTarget::EdgeBack;
                 }
-                self.replace_touch_contact(slot, (contact_id, pos, target), scale, time, content);
+                self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, target, deferred)), scale, time, content);
                 self.deliver_touch(target, contact_id, PointerPhase::Down, pos, scale, press_grant, presentation, time, touch_palm, content);
             }
             (PointerPhase::Move, Some(pos)) => {
-                let Some((contact_id, stored_pos, target)) = self.touch_contacts.get_mut(&slot)
+                let Some((contact_id, capture)) = self.touch_contacts.get_mut(&slot)
                 else {
                     return;
                 };
-                *stored_pos = pos;
-                let (id, target) = (*contact_id, *target);
+                capture.pos = pos;
+                let (id, target) = (*contact_id, capture.target);
                 if target.is_ignored() {
                     return;
                 }
                 if target == CaptureTarget::EdgeBack {
-                    self.advance_edge_back(slot, id, PointerPhase::Move, pos, scale, time, content);
+                    let _ = self.advance_edge_back(slot, id, PointerPhase::Move, pos, scale, time, content);
                     return;
                 }
                 if target == CaptureTarget::PendingEdge {
@@ -1757,31 +1857,37 @@ impl InputRouter {
                 );
             }
             (PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave, position) => {
-                let Some((contact_id, last_pos, target)) = self.touch_contacts.remove(&slot)
+                let Some((contact_id, mut capture)) = self.touch_contacts.remove(&slot)
                 else {
                     return;
                 };
                 let touch_palm = PalmTouch { pen_recent: self.arbiter.pen_recent(time.event_ns), controls_ignored: false };
-                self.retire_touch_in_arbiter(contact_id, phase, position.or(Some(last_pos)), time.event_ns);
-                if target.is_ignored() {
+                self.retire_touch_in_arbiter(contact_id, phase, position.or(Some(capture.pos)), time.event_ns);
+                if capture.target.is_ignored() {
                     return;
                 }
-                let pos = position.unwrap_or(last_pos);
-                if target == CaptureTarget::EdgeBack {
-                    self.advance_edge_back(slot, contact_id, phase, pos, scale, time, content);
+                capture.pos = position.unwrap_or(capture.pos);
+                if capture.target == CaptureTarget::EdgeBack {
+                    let fell_through = self.advance_edge_back(slot, contact_id, phase, capture.pos, scale, time, content);
+                    if phase == PointerPhase::Up && fell_through {
+                        self.commit_pending_dismissal(capture.deferred, time.event_ns);
+                    }
                     self.content_touch_candidate = None;
                     return;
                 }
-                if target == CaptureTarget::PendingEdge {
-                    self.resolve_pending_edge_on_end(slot, phase, pos, scale, time, content);
+                if capture.target == CaptureTarget::PendingEdge {
+                    self.resolve_pending_edge_on_end(slot, capture, phase, scale, time, content);
                     return;
                 }
-                if target == CaptureTarget::PendingDismiss {
-                    self.resolve_pending_dismiss_on_end(slot, phase, time);
+                if capture.target == CaptureTarget::PendingDismiss {
+                    self.resolve_pending_dismiss_on_end(slot, phase, time, capture.deferred);
                     return;
+                }
+                if phase == PointerPhase::Up {
+                    self.commit_pending_dismissal(capture.deferred, time.event_ns);
                 }
                 self.deliver_touch(
-                    target, contact_id, phase, pos, scale, None, None, time, touch_palm, content,
+                    capture.target, contact_id, phase, capture.pos, scale, None, None, time, touch_palm, content,
                 );
                 self.content_touch_candidate = None;
             }
@@ -2158,7 +2264,7 @@ impl InputRouter {
                 self.pending_edge = None;
                 self.pending_dismiss = None;
                 let drained: Vec<_> = self.touch_contacts.drain().collect();
-                for (_, (contact_id, pos, target)) in drained {
+                for (_, (contact_id, ContactCapture { pos, target, .. })) in drained {
                     if target == CaptureTarget::EdgeBack {
                         self.cancel_edge_back(time.event_ns);
                     } else if !target.is_ignored() && !matches!(target, CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss) {
@@ -2301,7 +2407,7 @@ impl InputRouter {
                 route
             }
             BatchKind::Predicted | BatchKind::Correction => {
-                if self.pen_captures.get(&tool_id).is_none_or(|(_, t)| *t == CaptureTarget::Content) {
+                if self.pen_captures.get(&tool_id).is_none_or(|c| c.target == CaptureTarget::Content) {
                     self.flush_touch(&mut *emit);
                     PenRoute::Content
                 } else {
@@ -2338,16 +2444,16 @@ impl InputRouter {
         self.sync_palm();
         match phase {
             PenPhase::Move => {
-                if self.pen_captures.get(&tool_id).is_some_and(|(_, t)| t.is_ignored()) {
+                if self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored()) {
                     return PenRoute::Consumed;
                 }
                 let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Move, Some(position_logical), Some(tilt), input_ns);
                 self.sync_recency();
-                let Some((pos, target)) = self.pen_captures.get_mut(&tool_id) else {
+                let Some(capture) = self.pen_captures.get_mut(&tool_id) else {
                     return PenRoute::Content;
                 };
-                *pos = position_logical;
-                let target = *target;
+                capture.pos = position_logical;
+                let target = capture.target;
                 match target {
                     CaptureTarget::Content => PenRoute::Content,
                     CaptureTarget::Ui => {
@@ -2380,7 +2486,7 @@ impl InputRouter {
                 }
             }
             PenPhase::Up | PenPhase::Cancel => {
-                if self.pen_captures.get(&tool_id).is_some_and(|(_, t)| t.is_ignored()) {
+                if self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored()) {
                     self.pen_captures.remove(&tool_id);
                     let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Cancel, None, None, input_ns);
                     self.sync_recency();
@@ -2399,8 +2505,11 @@ impl InputRouter {
                 } else {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                 }
-                let target = self.pen_captures.remove(&tool_id).map(|(_, target)| target);
-                let Some(target) = target.filter(|t| *t != CaptureTarget::Content) else {
+                let capture = self.pen_captures.remove(&tool_id);
+                if phase == PenPhase::Up && let Some(c) = capture {
+                    self.commit_pending_dismissal(c.deferred, input_ns);
+                }
+                let Some(target) = capture.map(|c| c.target).filter(|t| *t != CaptureTarget::Content) else {
                     let over_chrome = self.hits_ui(position_logical);
                     self.content_hover = (phase == PenPhase::Up && !over_chrome)
                         .then_some(PointerSource::Pen { tool_id });
@@ -2456,12 +2565,12 @@ impl InputRouter {
                 self.sync_recency();
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
-                match self.classify_press(None, position_logical, false, true, true, false, false) {
+                let content_deferred = match self.classify_press(None, position_logical, false, true, true, false, false) {
                     PressRoute::Ignored => return PenRoute::Consumed,
                     PressRoute::Menu { generation, rows_id, row, .. } => {
                         self.withdraw_content_hover(&mut emit);
                         self.pen_captures
-                            .insert(tool_id, (position_logical, CaptureTarget::Menu { generation, rows_id, row }));
+                            .insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Menu { generation, rows_id, row }));
                         self.send_menu_contact(
                             generation,
                             rows_id,
@@ -2475,19 +2584,19 @@ impl InputRouter {
                         return PenRoute::Consumed;
                     }
                     PressRoute::Dismiss { menu, transient } => {
-                        self.apply_outside_dismissal(menu, transient, input_ns);
+                        let deferred = PendingDismissal { menu, transient, content: None };
                         self.withdraw_content_hover(&mut emit);
                         self.pen_captures
-                            .insert(tool_id, (position_logical, CaptureTarget::PopupDismissal));
+                            .insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, deferred));
                         return PenRoute::Consumed;
                     }
                     PressRoute::Ui { presentation, transient, .. } => {
-                        self.apply_outside_dismissal(None, transient, input_ns);
+                        let deferred = PendingDismissal { menu: None, transient, content: None };
                         self.withdraw_content_hover(&mut emit);
                         self.pen_over_chrome = true;
                         self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                         self.pen_captures
-                            .insert(tool_id, (position_logical, CaptureTarget::Ui));
+                            .insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Ui, deferred));
                         self.deliver_ui_pointer(
                             PointerPhase::Down,
                             PointerSource::Pen { tool_id },
@@ -2500,19 +2609,17 @@ impl InputRouter {
                         return PenRoute::Ui;
                     }
                     PressRoute::Content { transient, content_dismissal, .. } => {
-                        self.apply_outside_dismissal(None, transient, input_ns);
-                        if let Some(d) = content_dismissal {
-                            self.apply_content_dismissal(d.generation, input_ns);
-                            if d.consume_pen {
-                                self.withdraw_content_hover(&mut emit);
-                                self.pen_captures
-                                    .insert(tool_id, (position_logical, CaptureTarget::PopupDismissal));
-                                return PenRoute::Consumed;
-                            }
+                        let deferred = PendingDismissal { menu: None, transient, content: content_dismissal.as_ref().map(|d| d.generation) };
+                        if content_dismissal.as_ref().is_some_and(|d| d.consume_pen) {
+                            self.withdraw_content_hover(&mut emit);
+                            self.pen_captures
+                                .insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, deferred));
+                            return PenRoute::Consumed;
                         }
+                        deferred
                     }
-                }
-                self.pen_captures.insert(tool_id, (position_logical, CaptureTarget::Content));
+                };
+                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Content, content_deferred));
                 self.content_hover = None;
                 if self.pen_over_chrome {
                     self.pen_over_chrome = false;
@@ -2526,7 +2633,7 @@ impl InputRouter {
                 PenRoute::Content
             }
             PenPhase::Hover => {
-                if let Some(&(_, target)) = self.pen_captures.get(&tool_id) {
+                if let Some(&ContactCapture { target, .. }) = self.pen_captures.get(&tool_id) {
                     if target.is_ignored() || target == CaptureTarget::Content {
                         self.pen_captures.remove(&tool_id);
                     } else {
@@ -2590,7 +2697,7 @@ impl InputRouter {
         self.sync_recency();
         self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
         let was_over_chrome = std::mem::take(&mut self.pen_over_chrome);
-        if let Some((last_pos, CaptureTarget::Ui)) = self.pen_captures.remove(&tool_id) {
+        if let Some(ContactCapture { pos: last_pos, target: CaptureTarget::Ui, .. }) = self.pen_captures.remove(&tool_id) {
             self.deliver_ui_pointer(
                 PointerPhase::Cancel,
                 PointerSource::Pen { tool_id },
@@ -2927,20 +3034,24 @@ mod tests {
         let touch = |phase, position_logical, ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 1, phase, position_logical: Some(position_logical), press_grant: None, time: InputTimestamp::same(ns) }] };
         assert!(matches!(content(&f.send(touch(PointerPhase::Down, [500.0, 80.0], 30))).as_slice(),
             [ContentTouch { phase: PointerPhase::Down, .. }]));
-        assert!(matches!(f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::TransientDismissed { generation: 11, input_ns: 30 }));
+        assert!(f.ui_rx.try_recv().is_err());
         assert!(matches!(content(&f.send(touch(PointerPhase::Move, [30.0, 80.0], 31))).as_slice(),
             [ContentTouch { phase: PointerPhase::Move, .. }]));
+        assert!(f.ui_rx.try_recv().is_err());
         assert!(matches!(content(&f.send(touch(PointerPhase::Up, [30.0, 80.0], 32))).as_slice(),
             [ContentTouch { phase: PointerPhase::Up, .. }]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::TransientDismissed { generation: 11, input_ns: 32 }));
         assert!(f.ui_rx.try_recv().is_err());
 
         publish(&mut f, 12);
         assert_eq!(f.pen(9, PenPhase::Down, [500.0, 80.0], 40), (true, vec![]));
-        assert!(matches!(f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::TransientDismissed { generation: 12, input_ns: 40 }));
+        assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(9, PenPhase::Move, [30.0, 80.0], 41), (true, vec![]));
+        assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(9, PenPhase::Up, [30.0, 80.0], 42), (true, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::TransientDismissed { generation: 12, input_ns: 42 }));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { source: Some(PointerSource::Pen { tool_id: 9 }), .. }));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(9, PenPhase::Down, [500.0, 80.0], 43), (true, vec![]));
@@ -2949,6 +3060,7 @@ mod tests {
         }));
         assert!(f.ui_rx.try_recv().is_err(), "stale presented generation must not dismiss twice");
         assert_eq!(f.pen(9, PenPhase::Up, [500.0, 80.0], 44), (true, vec![]));
+        assert!(f.ui_rx.try_recv().is_err(), "stale presented generation must not dismiss twice at lift");
     }
 
     #[test]
@@ -3265,7 +3377,9 @@ mod tests {
         f.send(RouterInput::PointerMove { buttons: None, position_logical: canvas, scale: 1.0, modifiers, time: InputTimestamp::same(5) });
         f.publish_menu(9, Rect::new(100.0, 40.0, 120.0, 100.0), 1);
         let down = TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some(canvas), press_grant: None, time: InputTimestamp::same(10) };
+        let up = TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some(canvas), press_grant: None, time: InputTimestamp::same(15) };
         assert!(f.send(RouterInput::TouchSample { scale: 1.0, contact: down }).is_empty(), "a touch sample waits for its frame");
+        assert!(f.send(RouterInput::TouchSample { scale: 1.0, contact: up }).is_empty(), "a touch sample waits for its frame");
         let press = f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(20),
         });
@@ -4214,14 +4328,16 @@ mod tests {
         let (to_content, pen_out) = f.pen(88, PenPhase::Down, [450.0, 80.0], 60);
         assert!(!to_content);
         assert_eq!(pen_out, vec![RouterAction::ContentPointerHover(None)]);
+        assert!(f.ui_rx.try_recv().is_err());
+        assert_eq!(f.pen(88, PenPhase::Move, [460.0, 90.0], 61), (false, vec![]));
+        assert!(f.ui_rx.try_recv().is_err());
+        assert_eq!(f.pen(88, PenPhase::Up, [460.0, 90.0], 62), (false, vec![]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::MenuDismissed {
                 generation: 22
             }
         ));
-        assert_eq!(f.pen(88, PenPhase::Move, [460.0, 90.0], 61), (false, vec![]));
-        assert_eq!(f.pen(88, PenPhase::Up, [460.0, 90.0], 62), (false, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(88, PenPhase::Down, [460.0, 90.0], 63), (true, vec![]),
             "the very next pen stroke reaches the canvas before the closed frame presents");
@@ -5430,9 +5546,11 @@ mod tests {
             slot: 1, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(ns),
         }] };
         assert!(content(&f.send(touch(PointerPhase::Down, [500.0, 400.0], 20))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 31, input_ns: 20 }));
+        assert!(f.ui_rx.try_recv().is_err());
         assert!(f.send(touch(PointerPhase::Move, [520.0, 400.0], 21)).is_empty());
+        assert!(f.ui_rx.try_recv().is_err());
         assert!(f.send(touch(PointerPhase::Up, [520.0, 400.0], 22)).is_empty());
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 31, input_ns: 22 }));
         assert!(f.ui_rx.try_recv().is_err());
         assert!(matches!(content(&f.send(touch(PointerPhase::Down, [500.0, 400.0], 23))).as_slice(),
             [ContentTouch { phase: PointerPhase::Down, .. }]), "the next finger reaches the canvas");
@@ -5441,9 +5559,11 @@ mod tests {
         publish_consuming(&mut f, 32);
         f.ui_rx.try_iter().for_each(drop);
         assert_eq!(f.pen(5, PenPhase::Down, [500.0, 400.0], 30), (false, vec![]));
-        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 32, input_ns: 30 }));
+        assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(5, PenPhase::Move, [510.0, 400.0], 31), (false, vec![]));
+        assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(5, PenPhase::Up, [510.0, 400.0], 32), (false, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 32, input_ns: 32 }));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(5, PenPhase::Down, [510.0, 400.0], 33), (true, vec![]));
         assert_eq!(f.pen(5, PenPhase::Up, [515.0, 400.0], 34), (true, vec![]));
@@ -5720,8 +5840,9 @@ mod tests {
 
             let after_lift = f.send(touch(3, Down, [600.0, 400.0], 70));
             assert!(matches!(content(&after_lift).as_slice(), [ContentTouch { phase: Down, .. }]), "{policy:?}: fresh canvas touch works after rail lifts");
-            assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::TransientDismissed { generation: 99, .. })));
+            assert!(f.ui_rx.try_recv().is_err());
             let _ = f.send(touch(3, Up, [600.0, 400.0], 80));
+            assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::TransientDismissed { generation: 99, .. })));
 
             assert!(content(&f.send(touch(4, Down, [150.0, 100.0], 90))).is_empty());
             assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase: Down, source: PointerSource::Touch { .. }, .. })));
@@ -7126,13 +7247,14 @@ mod tests {
         let pen_actions = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
         assert!(content(&pen_actions).is_empty());
         assert!(pen_actions.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 5, .. })));
+        assert!(f.ui_rx.try_recv().is_err());
         let pen_up = content_input::Sample {
             position: [120.0, 200.0], pressure: 0.0, tilt: [0.0; 2], twist: 0.0, distance: 0.0,
             time_ns: 420 * ms, phase: PenPhase::Up, estimate: None,
         };
         let batch = test_batch_with(f.normalizers.entry(1).or_default(), 1, content_input::PressButton::Primary, BatchKind::Real, &[pen_up]);
         let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 5, .. })));
         let _ = f.send(RouterInput::ContactLeave { contact: 1, time_ns: 430 * ms });
         let _ = f.send(touch(4, Up, [120.0, 404.0], 440));
         let _ = f.ui_rx.try_iter().count();
@@ -7222,17 +7344,19 @@ mod tests {
         present(&f, 3);
         assert!(content(&f.send(touch(4, Down, [120.0, 200.0], 400))).is_empty());
         let late = content(&f.send(touch(5, Down, [220.0, 200.0], 1_000)));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 3, .. })));
         assert!(f.ui_rx.try_recv().is_err());
         assert!(late.is_empty());
         let _ = f.send(touch(4, Up, [120.0, 200.0], 1_020));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 3, .. })));
         let _ = f.send(touch(5, Up, [220.0, 200.0], 1_030));
+        assert!(f.ui_rx.try_recv().is_err());
 
         present(&f, 4);
         assert!(content(&f.send(touch(6, Down, [120.0, 200.0], 1_100))).is_empty());
         assert!(content(&f.send(touch(6, Move, [120.0, 220.0], 1_120))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 4, .. })));
+        assert!(f.ui_rx.try_recv().is_err());
         assert!(content(&f.send(touch(6, Up, [120.0, 220.0], 1_140))).is_empty());
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 4, .. })));
         assert!(f.ui_rx.try_recv().is_err());
 
         present(&f, 5);
@@ -7323,16 +7447,18 @@ mod tests {
         f.shared.ui.set_menu_live(true);
         present(&f, 1, true, false);
         assert!(content(&f.send(touch(0, Down, [120.0, 404.0], 10))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::MenuDismissed { generation: 1 })));
         assert!(f.ui_rx.try_recv().is_err());
         let _ = f.send(touch(0, Up, [120.0, 404.0], 20));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::MenuDismissed { generation: 1 })));
+        assert!(f.ui_rx.try_recv().is_err());
         f.shared.ui.set_menu_live(false);
 
         present(&f, 2, false, true);
         assert!(content(&f.send(touch(1, Down, [120.0, 404.0], 30))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::TransientDismissed { generation: 2, .. })));
         assert!(f.ui_rx.try_recv().is_err());
         let _ = f.send(touch(1, Up, [120.0, 404.0], 40));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::TransientDismissed { generation: 2, .. })));
+        assert!(f.ui_rx.try_recv().is_err());
 
         present(&f, 3, false, false);
         assert!(content(&f.send(touch(2, Down, [30.0, 30.0], 50))).is_empty());
@@ -7353,9 +7479,10 @@ mod tests {
         let _ = f.send(touch(3, Up, [360.0, 150.0], 90));
         let _ = f.ui_rx.try_iter().count();
         assert!(content(&f.send(touch(5, Down, [120.0, 404.0], 100))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 4, .. })));
+        assert!(f.ui_rx.try_recv().is_err());
         let _ = f.send(touch(4, Up, [120.0, 200.0], 110));
         let _ = f.send(touch(5, Up, [120.0, 404.0], 120));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 4, .. })));
 
         present(&f, 5, false, false);
         let _ = f.send(RouterInput::PointerMove {
@@ -7381,6 +7508,13 @@ mod tests {
         let batch = test_batch_with(f.normalizers.entry(2).or_default(), 2, content_input::PressButton::Primary, BatchKind::Real, &[pen_down]);
         let pen_actions = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
         assert!(pen_actions.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        assert!(f.ui_rx.try_recv().is_err());
+        let pen_up = content_input::Sample {
+            position: [120.0, 200.0], pressure: 0.0, tilt: [0.0; 2], twist: 0.0, distance: 0.0,
+            time_ns: 170 * ms, phase: PenPhase::Up, estimate: None,
+        };
+        let batch = test_batch_with(f.normalizers.entry(2).or_default(), 2, content_input::PressButton::Primary, BatchKind::Real, &[pen_up]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
         assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 6, .. })));
 
         f.shared.ui.publish_presented_hits(7, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
@@ -7908,6 +8042,9 @@ mod tests {
                     emitted.extend(content(&f.send(RouterInput::TouchFrame)));
                     let got: Vec<_> = emitted.iter().map(|c| (c.phase, c.time.event_ns / ms, c.navigation_only)).collect();
                     assert_eq!(got, expected, "{label} queued TouchSample({second_ms}) with_tick_601={with_tick_601}");
+                    assert_eq!(dismissals(&f), 0, "{label} queued TouchSample({second_ms}) with_tick_601={with_tick_601} before lift");
+                    let _ = f.send(touch(0, PointerPhase::Up, down_pos, second_ms + 20));
+                    let _ = f.send(touch(1, PointerPhase::Up, [220.0, 220.0], second_ms + 30));
                     assert_eq!(dismissals(&f), expected_dismissals, "{label} queued TouchSample({second_ms}) with_tick_601={with_tick_601} dismissals");
                     assert_eq!(f.shared.ui.presentation().1, 2);
                 }
@@ -7937,6 +8074,9 @@ mod tests {
                     let emitted = content(&f.send(frame));
                     let got: Vec<_> = emitted.iter().map(|c| (c.phase, c.time.event_ns / ms, c.navigation_only)).collect();
                     assert_eq!(got, expected, "{label} pinned TouchAt({second_ms}, 605) with_tick_601={with_tick_601}");
+                    assert_eq!(dismissals(&f), 0, "{label} pinned TouchAt({second_ms}, 605) with_tick_601={with_tick_601} before lift");
+                    let _ = f.send(touch(0, PointerPhase::Up, down_pos, second_ms + 20));
+                    let _ = f.send(touch(1, PointerPhase::Up, [220.0, 220.0], second_ms + 30));
                     assert_eq!(dismissals(&f), expected_dismissals, "{label} pinned TouchAt({second_ms}, 605) with_tick_601={with_tick_601} dismissals");
                     assert_eq!(f.shared.ui.presentation().1, 2);
                 }
@@ -8099,8 +8239,13 @@ mod tests {
                 let free = self.shared.ui.input_pins.try_lock().is_ok();
                 self.lock_free.store(free, Ordering::Relaxed);
                 if free {
+                    let sheet = Rect::new(0.0, 446.0, 390.0, 398.0);
                     let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
-                    scene.hit_regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
+                    scene.hit_regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build()
+                        .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
+                            generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
+                            consume_mouse: true, consume_touch: false, consume_pen: false, pending_touch_chord: false, touch_slop: 8.0,
+                        }));
                     self.shared.ui.present_frame(&crate::state::Frame {
                         content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 2,
                         configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8170,9 +8315,389 @@ mod tests {
         assert!(p_excl.scene1_pinned.load(Ordering::Relaxed), "press snapshot must stay pinned during predicate");
         assert!(f_excl.router.pending_edge.is_none());
         assert_eq!(f_excl.shared.ui.presentation().1, 2, "rejected edge must release its temporary pin");
+        assert!(f_excl.ui_rx.try_recv().is_err(), "deferred content dismissal must wait for lift");
+        assert_eq!(content(&f_excl.send(touch(0, PointerPhase::Up, [48.0, 434.0], 120))).len(), 1);
         assert!(
             f_excl.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::ContentDismissed { generation: 1, .. })),
-            "rejected edge must preserve scene 1 content_dismissal from the same press snapshot",
+            "rejected edge must preserve scene 1 content_dismissal from the same press snapshot and commit at lift",
         );
+    }
+
+    #[test]
+    fn item9_outside_touch_and_pen_dismiss_at_lift_and_cancelled_contact_never_dismisses() {
+        use PointerPhase::{Cancel, Down, Leave, Move, Up};
+        let ms = 1_000_000u64;
+        let sheet = Rect::new(0.0, 446.0, 390.0, 398.0);
+        let tile = Rect::new(10.0, 10.0, 48.0, 48.0);
+        let present = |f: &RouterFixture, seq: u64, menu_gen: Option<u64>, transient: Option<(u64, bool)>, content_gen: Option<(u64, bool, bool)>| {
+            let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
+            let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let _ = hits.push(sheet, true, None);
+            let _ = hits.push(tile, true, None);
+            scene.hit_regions = hits.build();
+            if let Some(generation) = menu_gen {
+                scene.hit_regions.4 = Some(ctk_scene::PresentedMenu {
+                    generation,
+                    panes: Arc::from([ctk_scene::PresentedMenuPane {
+                        id: 1, rows_id: 1,
+                        outline: ctk_scene::PopupOutline::rectangular(Rect::new(200.0, 50.0, 120.0, 120.0)),
+                        rows: Arc::from([]),
+                    }]),
+                });
+            }
+            if let Some((generation, consume_outside)) = transient {
+                scene.hit_regions.1 = Some(ctk_scene::NonmodalTransient {
+                    generation, opener: Rect::ZERO,
+                    bounds: ctk_scene::PopupOutline::rectangular(Rect::new(200.0, 50.0, 120.0, 120.0)),
+                    consume_outside,
+                });
+            }
+            if let Some((generation, chord, consume_pen)) = content_gen {
+                scene.hit_regions = scene.hit_regions
+                    .with_edge_candidate(Some(ctk_scene::PresentedEdgeCandidate {
+                        revision: generation, sheet_rect: sheet, axis: 1, closing_sign: 1.0, reach: 36.0,
+                        closing_only: true, grip_binding: 9, touch_slop: 8.0, hold_ns: 450 * ms, exclusions: None,
+                    }))
+                    .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
+                        generation, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
+                        consume_mouse: true, consume_touch: true, consume_pen, pending_touch_chord: chord, touch_slop: 8.0,
+                    }));
+            }
+            f.shared.ui.set_menu_live(menu_gen.is_some());
+            f.shared.ui.present_frame(&crate::state::Frame {
+                content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: seq,
+                configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
+                scene, direct_scroll_targets: Vec::new(), chrome_backdrop: None,
+            });
+        };
+        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+        };
+        let send_pen = |f: &mut RouterFixture, tool: u64, phase: PenPhase, pos: [f32; 2], t_ms: u64| {
+            let sample = content_input::Sample {
+                position: pos, pressure: if matches!(phase, PenPhase::Down | PenPhase::Move) { 0.6 } else { 0.0 },
+                tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t_ms * ms, phase, estimate: None,
+            };
+            let norm = f.normalizers.entry(tool).or_default();
+            let batch = test_batch_with(norm, tool, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+            f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
+        };
+        let drain_dismissals = |f: &RouterFixture| -> Vec<ShellUiMsg> {
+            f.ui_rx.try_iter().filter(|m| matches!(
+                m,
+                ShellUiMsg::MenuDismissed { .. } | ShellUiMsg::TransientDismissed { .. } | ShellUiMsg::ContentDismissed { .. }
+            )).collect()
+        };
+
+        for (label, down_pos, move_pos, chord) in [
+            ("d1_direct_popup_dismissal", [48.0, 200.0], [72.0, 200.0], false),
+            ("d3_chord_past_slop", [48.0, 200.0], [72.0, 200.0], true),
+            ("d2_strip_declined_horizontal", [48.0, 434.0], [72.0, 434.0], true),
+        ] {
+            for cancel_kind in ["cancel", "leave", "blur", "cancel_all"] {
+                let mut f = RouterFixture::new();
+                present(&f, 1, None, None, Some((1, chord, true)));
+                assert!(content(&f.send(touch(0, Down, down_pos, 10))).is_empty());
+                assert!(drain_dismissals(&f).is_empty(), "{label} {cancel_kind}: Down must not dismiss");
+                assert!(content(&f.send(touch(0, Move, move_pos, 20))).is_empty());
+                assert!(drain_dismissals(&f).is_empty(), "{label} {cancel_kind}: Move must not dismiss");
+                match cancel_kind {
+                    "cancel" => assert!(content(&f.send(touch(0, Cancel, move_pos, 30))).is_empty()),
+                    "leave" => assert!(content(&f.send(touch(0, Leave, move_pos, 30))).is_empty()),
+                    "blur" => {
+                        let _ = f.send(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(30 * ms) });
+                        assert!(content(&f.send(touch(0, Up, move_pos, 40))).is_empty());
+                    }
+                    "cancel_all" => assert!(content(&f.send(RouterInput::TouchCancelAll { scale: 1.0, time: InputTimestamp::same(30 * ms) })).is_empty()),
+                    _ => unreachable!(),
+                }
+                assert!(drain_dismissals(&f).is_empty(), "{label} {cancel_kind}: cancelled contact must never dismiss");
+            }
+
+            let mut f = RouterFixture::new();
+            present(&f, 1, None, None, Some((1, chord, true)));
+            assert!(content(&f.send(touch(0, Down, down_pos, 10))).is_empty());
+            assert!(content(&f.send(touch(0, Move, move_pos, 20))).is_empty());
+            assert!(drain_dismissals(&f).is_empty(), "{label}: must stay pending before Up");
+            assert!(content(&f.send(touch(0, Up, move_pos, 30))).is_empty());
+            assert!(matches!(drain_dismissals(&f).as_slice(), [ShellUiMsg::ContentDismissed { generation: 1, .. }]),
+                "{label}: Up commits pending content dismissal");
+
+            let mut f_stale = RouterFixture::new();
+            present(&f_stale, 1, None, None, Some((1, chord, true)));
+            assert!(content(&f_stale.send(touch(0, Down, down_pos, 10))).is_empty());
+            assert!(content(&f_stale.send(touch(0, Move, move_pos, 20))).is_empty());
+            present(&f_stale, 2, None, None, Some((2, chord, true)));
+            assert!(content(&f_stale.send(touch(0, Up, move_pos, 30))).is_empty());
+            assert!(drain_dismissals(&f_stale).is_empty(), "{label}: stale generation must not dismiss newer drawer at Up");
+        }
+
+        for is_pen in [false, true] {
+            let mut f = RouterFixture::new();
+            present(&f, 1, Some(10), Some((11, true)), None);
+            if is_pen {
+                let _ = send_pen(&mut f, 1, PenPhase::Down, [48.0, 200.0], 10);
+                assert!(drain_dismissals(&f).is_empty(), "pen menu+transient Down must not dismiss");
+                let _ = send_pen(&mut f, 1, PenPhase::Cancel, [48.0, 200.0], 20);
+                assert!(drain_dismissals(&f).is_empty(), "pen menu+transient Cancel must not dismiss");
+                let _ = send_pen(&mut f, 1, PenPhase::Down, [48.0, 200.0], 30);
+                assert!(drain_dismissals(&f).is_empty());
+                let _ = send_pen(&mut f, 1, PenPhase::Up, [48.0, 200.0], 40);
+            } else {
+                let _ = f.send(touch(0, Down, [48.0, 200.0], 10));
+                assert!(drain_dismissals(&f).is_empty(), "touch menu+transient Down must not dismiss");
+                let _ = f.send(touch(0, Cancel, [48.0, 200.0], 20));
+                assert!(drain_dismissals(&f).is_empty(), "touch menu+transient Cancel must not dismiss");
+                let _ = f.send(touch(1, Down, [48.0, 200.0], 30));
+                assert!(drain_dismissals(&f).is_empty());
+                let _ = f.send(touch(1, Up, [48.0, 200.0], 40));
+            }
+            let msgs = drain_dismissals(&f);
+            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 10 })), "is_pen={is_pen}: Up dismisses menu");
+            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { generation: 11, .. })), "is_pen={is_pen}: Up dismisses transient");
+
+            for (target_label, pt) in [("ui_control", [24.0, 24.0]), ("canvas", [48.0, 200.0])] {
+                let mut f_tr = RouterFixture::new();
+                present(&f_tr, 1, None, Some((20, false)), None);
+                if is_pen {
+                    let _ = send_pen(&mut f_tr, 2, PenPhase::Down, pt, 10);
+                    assert!(drain_dismissals(&f_tr).is_empty(), "pen {target_label}: Down must defer transient");
+                    let _ = send_pen(&mut f_tr, 2, PenPhase::Cancel, pt, 20);
+                    assert!(drain_dismissals(&f_tr).is_empty(), "pen {target_label}: Cancel must drop deferred transient");
+                    let _ = send_pen(&mut f_tr, 2, PenPhase::Down, pt, 30);
+                    assert!(drain_dismissals(&f_tr).is_empty());
+                    let _ = send_pen(&mut f_tr, 2, PenPhase::Up, pt, 40);
+                } else {
+                    let _ = f_tr.send(touch(0, Down, pt, 10));
+                    assert!(drain_dismissals(&f_tr).is_empty(), "touch {target_label}: Down must defer transient");
+                    let _ = f_tr.send(touch(0, Cancel, pt, 20));
+                    assert!(drain_dismissals(&f_tr).is_empty(), "touch {target_label}: Cancel must drop deferred transient");
+                    let _ = f_tr.send(touch(1, Down, pt, 30));
+                    assert!(drain_dismissals(&f_tr).is_empty());
+                    let _ = f_tr.send(touch(1, Up, pt, 40));
+                }
+                assert!(matches!(drain_dismissals(&f_tr).as_slice(), [ShellUiMsg::TransientDismissed { generation: 20, .. }]),
+                    "is_pen={is_pen} {target_label}: Up commits deferred transient");
+
+                let mut f_tr_stale = RouterFixture::new();
+                present(&f_tr_stale, 1, None, Some((20, false)), None);
+                if is_pen {
+                    let _ = send_pen(&mut f_tr_stale, 3, PenPhase::Down, pt, 10);
+                    present(&f_tr_stale, 2, None, Some((21, false)), None);
+                    let _ = send_pen(&mut f_tr_stale, 3, PenPhase::Up, pt, 20);
+                } else {
+                    let _ = f_tr_stale.send(touch(0, Down, pt, 10));
+                    present(&f_tr_stale, 2, None, Some((21, false)), None);
+                    let _ = f_tr_stale.send(touch(0, Up, pt, 20));
+                }
+                assert!(drain_dismissals(&f_tr_stale).is_empty(),
+                    "is_pen={is_pen} {target_label}: stale transient generation must not dismiss newer transient");
+            }
+        }
+
+        let mut f_mouse = RouterFixture::new();
+        present(&f_mouse, 1, Some(30), None, None);
+        let _ = f_mouse.send(pointer_enter([48.0, 200.0]));
+        let _ = f_mouse.send(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0,
+            modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(10 * ms),
+        });
+        assert!(matches!(drain_dismissals(&f_mouse).as_slice(), [ShellUiMsg::MenuDismissed { generation: 30 }]),
+            "mouse keeps press-time menu dismissal");
+        let _ = f_mouse.send(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: false, scale: 1.0,
+            modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(20 * ms),
+        });
+        present(&f_mouse, 2, None, None, Some((31, true, true)));
+        let _ = f_mouse.send(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0,
+            modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(30 * ms),
+        });
+        assert!(matches!(drain_dismissals(&f_mouse).as_slice(), [ShellUiMsg::ContentDismissed { generation: 31, .. }]),
+            "mouse keeps press-time content dismissal");
+    }
+
+    #[test]
+    fn item9_palm_interaction_with_pending_outside_dismissal() {
+        use PointerPhase::{Down, Move, Up};
+        let ms = 1_000_000u64;
+        let sheet = Rect::new(0.0, 446.0, 390.0, 398.0);
+        let present = |f: &RouterFixture, chord: bool| {
+            let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
+            let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let _ = hits.push(sheet, true, None);
+            scene.hit_regions = hits.build()
+                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
+                    generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
+                    consume_mouse: true, consume_touch: true, consume_pen: false, pending_touch_chord: chord, touch_slop: 8.0,
+                }));
+            f.shared.ui.present_frame(&crate::state::Frame {
+                content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
+                configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
+                scene, direct_scroll_targets: Vec::new(), chrome_backdrop: None,
+            });
+            f.shared.ui.set_palm(crate::state::PresentedPalm {
+                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+                pen_seen: true,
+            });
+        };
+        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+        };
+        let send_pen = |f: &mut RouterFixture, phase: PenPhase, pos: [f32; 2], t_ms: u64| {
+            let sample = content_input::Sample {
+                position: pos, pressure: if phase == PenPhase::Down { 0.5 } else { 0.0 },
+                tilt: [0.35, 0.0], twist: 0.0, distance: if phase == PenPhase::Hover { 0.2 } else { 0.0 },
+                time_ns: t_ms * ms, phase, estimate: None,
+            };
+            let norm = f.normalizers.entry(7).or_default();
+            let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+            f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
+        };
+        let content_dismissals = |f: &RouterFixture| -> usize {
+            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::ContentDismissed { .. })).count()
+        };
+
+        for chord in [false, true] {
+            let mut f_palm = RouterFixture::new();
+            present(&f_palm, chord);
+            assert!(content(&f_palm.send(touch(0, Down, [220.0, 260.0], 10))).is_empty());
+            if chord {
+                assert!(content(&f_palm.send(touch(0, Move, [240.0, 260.0], 20))).is_empty());
+            }
+            assert_eq!(content_dismissals(&f_palm), 0);
+            assert!(content(&send_pen(&mut f_palm, PenPhase::Hover, [180.0, 210.0], 30)).is_empty());
+            assert_eq!(content_dismissals(&f_palm), 0, "chord={chord}: in-zone pen hover cancels pending palm without dismissing");
+            assert!(content(&f_palm.send(touch(0, Up, [240.0, 260.0], 40))).is_empty());
+            assert_eq!(content_dismissals(&f_palm), 0, "chord={chord}: cancelled palm lift must do nothing");
+
+            let mut f_land = RouterFixture::new();
+            present(&f_land, chord);
+            assert!(content(&f_land.send(touch(0, Down, [48.0, 200.0], 10))).is_empty());
+            if chord {
+                assert!(content(&f_land.send(touch(0, Move, [68.0, 200.0], 20))).is_empty());
+            }
+            assert_eq!(content_dismissals(&f_land), 0);
+            let _ = send_pen(&mut f_land, PenPhase::Down, [200.0, 600.0], 30);
+            assert_eq!(content_dismissals(&f_land), 0, "chord={chord}: pen landing KeepView-cancels out-of-zone finger without dismissing");
+            assert!(content(&f_land.send(touch(0, Up, [68.0, 200.0], 40))).is_empty());
+            assert_eq!(content_dismissals(&f_land), 0, "chord={chord}: KeepView-cancelled finger lift must keep drawer open");
+
+            let mut f_hover = RouterFixture::new();
+            present(&f_hover, chord);
+            assert!(content(&f_hover.send(touch(0, Down, [48.0, 200.0], 10))).is_empty());
+            if chord {
+                assert!(content(&f_hover.send(touch(0, Move, [68.0, 200.0], 20))).is_empty());
+            }
+            assert_eq!(content_dismissals(&f_hover), 0);
+            assert!(content(&send_pen(&mut f_hover, PenPhase::Hover, [330.0, 100.0], 30)).is_empty());
+            assert_eq!(content_dismissals(&f_hover), 0, "chord={chord}: out-of-zone finger stays open until lift while pen hovers");
+            assert!(content(&f_hover.send(touch(0, Up, [68.0, 200.0], 40))).is_empty());
+            assert_eq!(content_dismissals(&f_hover), 1, "chord={chord}: out-of-zone finger lifting while pen only hovers must close at lift");
+        }
+    }
+
+    #[test]
+    fn item9_d2_d3_and_nonconsuming_content_dismissals_commit_at_lift_and_drop_on_cancel() {
+        use PointerPhase::{Cancel, Down, Move, Up};
+        let ms = 1_000_000u64;
+        let sheet = Rect::new(0.0, 446.0, 390.0, 398.0);
+        let present = |f: &RouterFixture, consume_touch: bool, consume_pen: bool, chord: bool| {
+            let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
+            let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let _ = hits.push(sheet, true, None);
+            scene.hit_regions = hits.build()
+                .with_edge_candidate(Some(ctk_scene::PresentedEdgeCandidate {
+                    revision: 1, sheet_rect: sheet, axis: 1, closing_sign: 1.0, reach: 36.0,
+                    closing_only: true, grip_binding: 9, touch_slop: 8.0, hold_ns: 450 * ms, exclusions: None,
+                }))
+                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
+                    generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
+                    consume_mouse: true, consume_touch, consume_pen, pending_touch_chord: chord, touch_slop: 8.0,
+                }));
+            f.shared.ui.present_frame(&crate::state::Frame {
+                content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
+                configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
+                scene, direct_scroll_targets: Vec::new(), chrome_backdrop: None,
+            });
+        };
+        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+        };
+        let send_pen = |f: &mut RouterFixture, tool: u64, phase: PenPhase, pos: [f32; 2], t_ms: u64| {
+            let sample = content_input::Sample {
+                position: pos, pressure: if matches!(phase, PenPhase::Down | PenPhase::Move) { 0.6 } else { 0.0 },
+                tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t_ms * ms, phase, estimate: None,
+            };
+            let norm = f.normalizers.entry(tool).or_default();
+            let batch = test_batch_with(norm, tool, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+            f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
+        };
+        let dismissals = |f: &RouterFixture| -> usize {
+            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::ContentDismissed { generation: 1, .. })).count()
+        };
+
+        for cancel in [false, true] {
+            let mut f = RouterFixture::new();
+            present(&f, true, true, true);
+            assert!(content(&f.send(touch(0, Down, [48.0, 200.0], 10))).is_empty());
+            assert!(content(&f.send(touch(0, Move, [72.0, 200.0], 20))).is_empty());
+            assert_eq!(dismissals(&f), 0, "cancel={cancel}: motion past slop keeps drawer open before terminal");
+            assert!(content(&f.send(touch(0, if cancel { Cancel } else { Up }, [72.0, 200.0], 30))).is_empty());
+            assert_eq!(dismissals(&f), usize::from(!cancel), "cancel={cancel}: slop resolution dismisses only at Up");
+        }
+
+        for (label, down_pos, late_chord) in [
+            ("edge_declined_move", [48.0, 434.0], false),
+            ("edge_late_chord_resolution", [48.0, 434.0], true),
+            ("dismiss_late_chord_resolution", [48.0, 200.0], true),
+        ] {
+            for cancel in [false, true] {
+                let mut f = RouterFixture::new();
+                present(&f, true, true, true);
+                assert!(content(&f.send(touch(0, Down, down_pos, 100))).is_empty());
+                if late_chord {
+                    assert!(content(&f.send(touch(1, Down, [220.0, 200.0], 700))).is_empty());
+                    assert_eq!(dismissals(&f), 0, "{label} cancel={cancel}: late chord resolution keeps drawer open before lift");
+                    let end = if cancel { Cancel } else { Up };
+                    assert!(content(&f.send(touch(0, end, down_pos, 720))).is_empty());
+                    assert_eq!(dismissals(&f), usize::from(!cancel), "{label} cancel={cancel}: first finger terminal commits iff Up");
+                    assert!(content(&f.send(touch(1, end, [220.0, 200.0], 730))).is_empty());
+                    assert_eq!(dismissals(&f), 0, "{label} cancel={cancel}: second finger terminal does not double-dismiss or dismiss on Cancel");
+                } else {
+                    assert!(content(&f.send(touch(0, Move, [76.0, 434.0], 120))).is_empty());
+                    assert_eq!(dismissals(&f), 0, "{label} cancel={cancel}: declined edge keeps drawer open before lift");
+                    assert!(content(&f.send(touch(0, if cancel { Cancel } else { Up }, [76.0, 434.0], 140))).is_empty());
+                    assert_eq!(dismissals(&f), usize::from(!cancel), "{label} cancel={cancel}: declined edge dismisses only at Up");
+                }
+            }
+        }
+
+        for cancel in [false, true] {
+            let mut f_touch = RouterFixture::new();
+            present(&f_touch, false, false, false);
+            assert_eq!(content(&f_touch.send(touch(0, Down, [48.0, 200.0], 10))).len(), 1);
+            assert_eq!(dismissals(&f_touch), 0, "touch non-consuming Down reaches canvas without closing drawer");
+            assert_eq!(content(&f_touch.send(touch(0, Move, [72.0, 200.0], 20))).len(), 1);
+            assert_eq!(dismissals(&f_touch), 0, "touch non-consuming Move reaches canvas without closing drawer");
+            let end_phase = if cancel { Cancel } else { Up };
+            let end_touches = content(&f_touch.send(touch(0, end_phase, [72.0, 200.0], 30)));
+            assert_eq!(end_touches.len(), 1);
+            assert_eq!(end_touches[0].phase, end_phase);
+            assert_eq!(dismissals(&f_touch), usize::from(!cancel), "touch non-consuming dismisses only at Up");
+
+            let mut f_pen = RouterFixture::new();
+            present(&f_pen, false, false, false);
+            assert!(send_pen(&mut f_pen, 3, PenPhase::Down, [48.0, 200.0], 10).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            assert_eq!(dismissals(&f_pen), 0, "pen non-consuming Down reaches canvas without closing drawer");
+            assert!(send_pen(&mut f_pen, 3, PenPhase::Move, [72.0, 200.0], 20).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            assert_eq!(dismissals(&f_pen), 0, "pen non-consuming Move reaches canvas without closing drawer");
+            let pen_end = if cancel { PenPhase::Cancel } else { PenPhase::Up };
+            assert!(send_pen(&mut f_pen, 3, pen_end, [72.0, 200.0], 30).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+            assert_eq!(dismissals(&f_pen), usize::from(!cancel), "pen non-consuming dismisses only at Up");
+        }
     }
 }

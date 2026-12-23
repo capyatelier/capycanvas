@@ -421,6 +421,19 @@ impl OwnerFixture {
         )
     }
 
+    pub(super) fn phone_with_storage(web_batch: bool, initial_logical: [u32; 2], storage: layer_host::StorageRoots) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        Self::start_with(
+            initial_logical,
+            Some(storage),
+            platform,
+            Some(if web_batch { layer_ui::Platform::Web } else { layer_ui::Platform::Android }),
+            None,
+            StartOptions { detached_spawns: true, form_factor: Some(ctk_runtime::platform::FormFactor::Phone), ..Default::default() },
+        )
+    }
+
     pub(super) fn web_without_workers(initial_logical: [u32; 2]) -> Self {
         Self::start_with(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Web), Some(Arc::default()), StartOptions { fail_workers: true, ..Default::default() })
     }

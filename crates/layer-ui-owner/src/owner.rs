@@ -9153,8 +9153,9 @@ mod tests {
         h.settle();
         assert!(h.owner.session().color_picker_overlay().is_none(), "a pending strip Down does not start canvas hold picker");
         h.send_touch(&[(5, Move, [above[0], above[1] - 40.0])]);
-        assert!(!h.drawer_open(), "the hold declines the sheet and closes it like a press outside");
+        assert!(h.drawer_open(), "the hold declines the sheet and waits for lift to close");
         h.send_touch(&[(5, Up, [above[0], above[1] - 40.0])]);
+        assert!(!h.drawer_open(), "lifting after the hold closes the drawer like a press outside");
     }
 
     #[test]
@@ -16043,6 +16044,31 @@ mod tests {
 
     impl PhoneRouterHarness {
         fn new(web_batch: bool, size: [u32; 2]) -> Self {
+            let owner = if web_batch {
+                super::fixture::OwnerFixture::web_phone(size)
+            } else {
+                super::fixture::OwnerFixture::phone_device(size, Default::default())
+            };
+            Self::from_owner(web_batch, size, owner)
+        }
+
+        fn with_gallery(web_batch: bool, size: [u32; 2], storage: layer_host::StorageRoots) -> Self {
+            let mut owner = super::fixture::OwnerFixture::phone_with_storage(web_batch, size, storage);
+            owner.turn();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.report_launch_presented();
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.is_enabled()
+                && !o.runtime().session.workspace_read_only()
+                && o.runtime().workspaces.as_ref().is_some_and(|w| w.view.ready)));
+            if owner.runtime().gallery.state.screen != layer_ui::ScreenMode::Canvas {
+                owner.dispatch(UiAction::Gallery { action: layer_ui::GalleryAction::CreateQuick { preset: None } });
+                assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == layer_ui::ScreenMode::Canvas));
+            }
+            Self::from_owner(web_batch, size, owner)
+        }
+
+        fn from_owner(web_batch: bool, size: [u32; 2], mut owner: super::fixture::OwnerFixture) -> Self {
             use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
             use ctk_runtime::router::{ContentEventSink, InputRouter};
             use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
@@ -16056,11 +16082,6 @@ mod tests {
             }
             impl ctk_runtime::platform::ShellHandle for Quiet { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
 
-            let mut owner = if web_batch {
-                super::fixture::OwnerFixture::web_phone(size)
-            } else {
-                super::fixture::OwnerFixture::phone_device(size, Default::default())
-            };
             for _ in 0..3 {
                 owner.turn();
                 owner.report_launch_presented();
@@ -16899,12 +16920,14 @@ mod tests {
             assert_eq!(freplayed[0].phase, ctk::PointerPhase::Down);
             assert_eq!(freplayed[0].time.event_ns, fdown_ns);
             h.settle();
-            assert!(!h.drawer_open(), "web={web_batch}: Filters drawer dismisses at hold deadline");
+            assert!(h.drawer_open(), "web={web_batch}: Filters drawer stays open until lift after hold pass-through");
             assert!(h.owner.session().has_filter_trial(), "web={web_batch}: Filters trial stays active after hold pass-through");
             let fmove = h.send_touch(&[(1, ctk::PointerPhase::Move, [fstrip[0], fstrip[1] - 20.0])]);
             assert_eq!(fmove.len(), 1, "web={web_batch}: contact resolved at Filters hold deadline streams straight to content");
             assert_eq!(fmove[0].phase, ctk::PointerPhase::Move);
             h.send_touch(&[(1, ctk::PointerPhase::Up, [fstrip[0], fstrip[1] - 20.0])]);
+            assert!(!h.drawer_open(), "web={web_batch}: Filters drawer dismisses at lift after hold pass-through");
+            assert!(h.owner.session().has_filter_trial(), "web={web_batch}: Filters trial stays active after lift");
 
             let mut h_color = PhoneRouterHarness::new(web_batch, [390, 844]);
             h_color.set_finger_drawing(1);
@@ -17506,5 +17529,144 @@ mod tests {
         assert!(h.send_touch(&[(0, ctk::PointerPhase::Up, strip)]).is_empty());
         assert!(!h.drawer_open(), "eventual Up after hold/chord expiry must still dismiss Color");
         assert_eq!(h.content_touches, 0);
+    }
+
+    #[test]
+    fn item9_owner_edge_back_cancel_leaves_drawer_open_so_back_closes_drawer_not_gallery() {
+        use ctk_runtime::router::RouterInput;
+        use layer_ui::{Panel, ScreenMode, StrokeLifecycle};
+
+        for web_batch in [false, true] {
+            let dir = std::env::temp_dir().join(format!("capy-owner-item9-{web_batch}-{}", layer_core::PortableId::random()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut h = PhoneRouterHarness::with_gallery(web_batch, [390, 844], layer_host::StorageRoots::within(&dir));
+            h.set_finger_drawing(1);
+            assert_eq!(h.owner.runtime().gallery.state.screen, ScreenMode::Canvas);
+
+            for (label, use_strip) in [("far_canvas", false), ("edge_strip", true)] {
+                let sheet = h.open_panel(Panel::Color);
+                let start = if use_strip { [4.0, sheet.y - 12.0] } else { [4.0, 200.0] };
+                let mid = [start[0] + 24.0, start[1]];
+                let rev0 = h.owner.runtime().query().document_revision;
+
+                h.send_touch(&[(0, ctk::PointerPhase::Down, start)]);
+                assert!(h.drawer_open(), "web={web_batch} {label}: Down must leave drawer open");
+                h.send_touch(&[(0, ctk::PointerPhase::Move, mid)]);
+                assert!(h.drawer_open(), "web={web_batch} {label}: Move past slop must leave drawer open until lift");
+                h.send_touch(&[(0, ctk::PointerPhase::Cancel, mid)]);
+                assert!(h.drawer_open(), "web={web_batch} {label}: Cancel (system Back pilfer) must leave drawer open");
+                assert_eq!(h.owner.runtime().query().document_revision, rev0, "web={web_batch} {label}: no paint on cancelled outside press");
+                assert_eq!(h.owner.session().stroke_lifecycle(), StrokeLifecycle::Idle);
+
+                h.owner.clock.advance_ms(16);
+                let _ = h.route(RouterInput::Back { time_ns: h.owner.clock.now_ns() });
+                h.settle();
+                assert!(!h.drawer_open(), "web={web_batch} {label}: Back must close the drawer");
+                assert_eq!(
+                    h.owner.runtime().gallery.state.screen,
+                    ScreenMode::Canvas,
+                    "web={web_batch} {label}: Back with drawer open must stay on Canvas, not leave to Gallery",
+                );
+            }
+
+            let _ = h.open_panel(Panel::Color);
+            let rev_drag = h.owner.runtime().query().document_revision;
+            h.send_touch(&[(1, ctk::PointerPhase::Down, [4.0, 200.0])]);
+            h.send_touch(&[(1, ctk::PointerPhase::Move, [28.0, 200.0])]);
+            assert!(h.drawer_open(), "web={web_batch}: outside drag stays open before lift");
+            h.send_touch(&[(1, ctk::PointerPhase::Up, [28.0, 200.0])]);
+            assert!(!h.drawer_open(), "web={web_batch}: outside drag closes drawer at lift");
+            assert_eq!(h.owner.runtime().query().document_revision, rev_drag, "web={web_batch}: outside drag never paints");
+
+            h.owner.clock.advance_ms(16);
+            let _ = h.route(RouterInput::Back { time_ns: h.owner.clock.now_ns() });
+            h.settle();
+            assert_eq!(
+                h.owner.runtime().gallery.state.screen,
+                ScreenMode::Gallery,
+                "web={web_batch}: Back with no drawer open still goes to Gallery",
+            );
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn item9_owner_pinch_from_filters_strip_keeps_filters_open() {
+        use layer_ui::{DrawerPicker, EffectAction, PhoneAction};
+
+        for web_batch in [false, true] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+            h.set_touch_policy(8.0, 400);
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+            h.present_next();
+            h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } });
+            h.present_next();
+            assert!(h.owner.session().has_filter_trial() && h.drawer_open(), "web={web_batch}: Filters trial open");
+
+            let sheet = h.shared.ui.presented_hits().regions.edge_candidate().expect("Filters edge").sheet_rect;
+            let p0 = [48.0, sheet.y - 12.0];
+            let p1 = [230.0, sheet.y - 112.0];
+            let cam0 = h.owner.session().camera().zoom;
+
+            h.send_touch(&[(0, ctk::PointerPhase::Down, p0)]);
+            h.send_touch(&[(1, ctk::PointerPhase::Down, p1)]);
+            h.send_touch(&[
+                (0, ctk::PointerPhase::Move, [24.0, p0[1]]),
+                (1, ctk::PointerPhase::Move, [280.0, p1[1]]),
+            ]);
+            h.send_touch(&[(0, ctk::PointerPhase::Up, [24.0, p0[1]])]);
+            assert!(h.drawer_open(), "web={web_batch}: Up 0 after strip pinch must keep Filters open");
+            h.send_touch(&[(1, ctk::PointerPhase::Up, [280.0, p1[1]])]);
+            assert!(h.drawer_open(), "web={web_batch}: Up 1 after strip pinch must keep Filters open");
+            assert!(h.owner.session().has_filter_trial(), "web={web_batch}: filter trial stays active");
+            assert!(h.owner.session().camera().zoom > cam0 + 0.01, "web={web_batch}: pinch zoomed canvas");
+        }
+    }
+
+    #[test]
+    fn item9_owner_second_finger_in_opacity_popup_keeps_first_finger_transient_dismissal() {
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
+
+        for web_batch in [false, true] {
+            for second_end in [ctk::PointerPhase::Up, ctk::PointerPhase::Cancel] {
+                let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+                h.set_finger_drawing(1);
+                let _ = h.open_panel(Panel::Layers);
+                let layer_id = h.owner.session().state().layers[0].id;
+                let row = h.query(TargetQuery::LayerRow(layer_id)).expect("active layer row");
+                let a = [row.x + row.width * 0.43, row.y + row.height * 0.5];
+                let b = [row.x + row.width * 0.57, row.y + row.height * 0.5];
+
+                h.send_touch(&[(0, ctk::PointerPhase::Down, a), (1, ctk::PointerPhase::Down, b)]);
+                h.send_touch(&[(0, ctk::PointerPhase::Up, a), (1, ctk::PointerPhase::Up, b)]);
+                assert_eq!(
+                    h.owner.session().state().layer_tools.opacity_popup,
+                    Some(layer_id),
+                    "web={web_batch}: two-finger tap opened Layers opacity popup",
+                );
+                assert!(h.shared.ui.presented_hits().regions.1.is_some(), "web={web_batch}: opacity popup presented as transient");
+                let slider = h.query(TargetQuery::LayerOpacitySlider).expect("opacity popup slider");
+                let popup_pt = [slider.x + slider.width * 0.5, slider.y + slider.height * 0.5];
+                let touches0 = h.content_touches;
+
+                h.send_touch(&[(0, ctk::PointerPhase::Down, [200.0, 200.0])]);
+                assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id), "web={web_batch}: popup stays open at Down 0");
+                h.send_touch(&[(1, ctk::PointerPhase::Down, popup_pt)]);
+                h.send_touch(&[(1, second_end, popup_pt)]);
+                assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id), "web={web_batch} {second_end:?}: popup stays open before Up 0");
+                h.send_touch(&[(0, ctk::PointerPhase::Up, [200.0, 200.0])]);
+
+                assert_eq!(
+                    h.owner.session().state().layer_tools.opacity_popup,
+                    None,
+                    "web={web_batch} {second_end:?}: finger 0's deferred transient dismissal must commit at Up 0",
+                );
+                assert!(h.drawer_open(), "web={web_batch} {second_end:?}: Layers drawer must stay open");
+                assert_eq!(h.content_touches, touches0, "web={web_batch} {second_end:?}: zero canvas events");
+            }
+        }
     }
 }
