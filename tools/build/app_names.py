@@ -22,6 +22,31 @@ def desktop_locale(tag):
     return {'zh-Hans': 'zh_CN', 'zh-Hant': 'zh_TW', 'pt-BR': 'pt_BR'}.get(tag, tag)
 
 
+def image_locales(tag):
+    regions = {'zh-Hans': ['CN'], 'zh-Hant': ['TW', 'HK', 'MO'], 'pt-BR': ['BR']}
+    if tag not in regions:
+        return [tag], []
+    language = tag.split('-')[0]
+    exact = [f'{language}{separator}{region}' for region in regions[tag] for separator in '_-']
+    return exact, [] if tag == 'zh-Hant' else [language]
+
+
+def localized_images(source, tags):
+    folder, _, name = source.text.rsplit('/', 2)
+    exact, fallbacks = [], []
+    for tag in tags:
+        if tag != 'en':
+            languages, generic = image_locales(tag)
+            exact += [(language, tag) for language in languages]
+            fallbacks += [(language, tag) for language in generic]
+    images = [source]
+    for language, tag in exact + fallbacks:
+        image = ET.Element('image', {**source.attrib, XML_LANG: language})
+        image.text = f'{folder}/{tag}/{name}'
+        images.append(image)
+    return images
+
+
 def app_names():
     registry = (ROOT / 'crates/layer-ui/src/localization_languages.rs').read_text(encoding='utf-8')
     tags = re.findall(r'\("[^"]+", "([^"]+)",', registry)
@@ -89,8 +114,10 @@ def write_linux(output, names):
         keyword_group.extend(localized_elements('keyword', copy['keyword-' + key]))
     replace_elements(component, 'keywords', [keyword_group])
     for screenshot in component.findall('screenshots/screenshot'):
-        scene = Path(screenshot.findtext('image')).stem.split('-', 1)[1]
+        source = next(image for image in screenshot.findall('image') if XML_LANG not in image.attrib)
+        scene = Path(source.text).stem.split('-', 1)[1]
         replace_elements(screenshot, 'caption', localized_elements('caption', copy['caption-' + scene]))
+        replace_elements(screenshot, 'image', localized_images(source, names))
     ET.indent(component, space='  ')
     path.write_text('<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(component, encoding='unicode') + '\n', encoding='utf-8')
 

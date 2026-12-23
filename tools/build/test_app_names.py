@@ -39,6 +39,16 @@ class StoreMetadataTests(unittest.TestCase):
             self.assertEqual(len(component.findall('screenshots/screenshot')), len(app_names.store_keys('caption')))
             for screenshot in component.findall('screenshots/screenshot'):
                 self.assertEqual(len({element.get(app_names.XML_LANG, 'en').replace('_', '-') for element in screenshot.findall('caption')}), 15)
+                self.assertEqual([element.get(app_names.XML_LANG) for element in screenshot.findall('image')][-2:], ['zh', 'pt'])
+                images = {element.get(app_names.XML_LANG): element for element in screenshot.findall('image')}
+                english = images.pop(None)
+                self.assertRegex(english.text, r'^https://capycanvas\.art/store/flatpak/en/\d\d-[a-z]+\.png$')
+                regional = {'zh-Hans': ['zh_CN', 'zh-CN', 'zh'], 'zh-Hant': ['zh_TW', 'zh-TW', 'zh_HK', 'zh-HK', 'zh_MO', 'zh-MO'], 'pt-BR': ['pt_BR', 'pt-BR', 'pt']}
+                folders = {language: folder for folder, languages in regional.items() for language in languages}
+                self.assertEqual(sorted(images), sorted(['ja', 'ko', 'es', 'id', 'fr', 'de', 'ru', 'th', 'vi', 'tr', 'it', *folders]))
+                for language, image in images.items():
+                    self.assertEqual(image.text, english.text.replace('/en/', f'/{folders.get(language, language)}/'))
+                    self.assertEqual({k: v for k, v in image.attrib.items() if k != app_names.XML_LANG}, english.attrib)
 
     def test_language_enrichment_preserves_catalog_and_replaces_stale_languages(self):
         with tempfile.TemporaryDirectory() as directory:

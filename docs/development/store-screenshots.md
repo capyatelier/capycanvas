@@ -85,12 +85,15 @@ images, so replacements may take time to appear. Preserve alpha if optimizing or
 converting the PNGs, and inspect the result at its intended display size.
 
 AppStream metadata references the published images by URL. Use an unlocalized
-English fallback and localized image variants with `xml:lang`. GNOME Software
-filters images using desktop locales: map website tags `pt-BR`, `zh-Hans` and
-`zh-Hant` to `pt_BR`, `zh_CN` and `zh_TW` in the XML attributes, while keeping
-the canonical website URLs unchanged. Generic `pt` and `zh` aliases cover the
-app's Portuguese and Simplified Chinese fallbacks; `zh_HK` and `zh_MO` reuse
-Traditional Chinese images alongside `zh_TW`. Use `gnome` for light screenshot
+English fallback and localized image variants with `xml:lang`;
+`tools/build/app_names.py linux` writes them from the English image. Map website
+tags `pt-BR`, `zh-Hans` and `zh-Hant` to both `pt_BR` and `pt-BR`, `zh_CN` and
+`zh-CN`, and `zh_TW` and `zh-TW`, while keeping the canonical website URLs
+unchanged: libappstream 1.x matches only the hyphenated tag or the bare
+language, and older software centers use the desktop locale. `zh_HK`, `zh-HK`,
+`zh_MO` and `zh-MO` reuse the Traditional Chinese images. Generic `pt` and `zh`
+cover the other Portuguese and Chinese locales and come last, because
+libappstream picks the first variant that matches. Use `gnome` for light screenshot
 environments and `gnome:dark` for dark. GNOME Software can show both theme
 variants, so each should stand on its own. Captions describe the
 feature shown. Add and validate the final metadata after the image URLs are live.
