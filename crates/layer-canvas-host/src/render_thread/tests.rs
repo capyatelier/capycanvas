@@ -7290,3 +7290,215 @@ fn invalidated_live_preview_excludes_expired_fade_tick_until_replacement_commits
     worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
     assert!(presented_rx.try_recv().is_ok(), "resumed fade must present after replacement commits");
 }
+
+#[test]
+fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
+    static TEST_CLOCK_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
+    fn fixed_now_ns() -> u64 { TEST_CLOCK_NS.load(Ordering::Acquire) }
+
+    struct FeedbackSurface {
+        inner: Box<dyn CanvasSurface>,
+        feedbacks: Arc<std::sync::Mutex<VecDeque<FrameFeedback>>>,
+    }
+    impl CanvasSurface for FeedbackSurface {
+        fn compositor_gpu(&mut self) -> Result<Option<String>, String> { self.inner.compositor_gpu() }
+        fn target(&self) -> wgpu::SurfaceTargetUnsafe { self.inner.target() }
+        fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { self.inner.describe_hdr() }
+        fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { self.inner.compositor_describes_wide_color() }
+        fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { self.inner.describe_sdr() }
+        fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { self.inner.offscreen_format() }
+        fn on_offscreen_frame(&mut self, d: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture, e: [u32; 2]) { self.inner.on_offscreen_frame(d, q, t, e); }
+        fn on_offscreen_present(&mut self, e: [u32; 2]) { self.inner.on_offscreen_present(e); }
+        fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { self.inner.screen_color() }
+        fn feedback_pending(&self) -> bool { self.inner.feedback_pending() }
+        fn watching_display(&self) -> bool { self.inner.watching_display() }
+        fn set_clock(&mut self, c: Arc<FrameClock>) { self.inner.set_clock(c); }
+        fn has_viewport(&self) -> bool { self.inner.has_viewport() }
+        fn geometry(&mut self, g: Geometry) -> bool { self.inner.geometry(g) }
+        fn dispatch(&mut self) -> Result<(), String> { self.inner.dispatch() }
+        fn synchronize(&mut self) -> Result<(), String> { self.inner.synchronize() }
+        fn present_attached(&self, p: &mut dyn FnMut()) -> bool { self.inner.present_attached(p) }
+        fn initial_commit(&self) { self.inner.initial_commit(); }
+        fn take_initial_commit(&mut self) -> bool { self.inner.take_initial_commit() }
+        fn launch_frame(&self, c: Arc<LaunchCompletion>) { self.inner.launch_frame(c); }
+        fn feedback(&mut self, _: u64, frame: FrameFeedback) { self.feedbacks.lock().unwrap().push_back(frame); }
+        fn set_viewport_crop(&mut self, e: [u32; 2], s: OutputScale) { self.inner.set_viewport_crop(e, s); }
+    }
+    struct FeedbackParent {
+        inner: QuietParent,
+        feedbacks: Arc<std::sync::Mutex<VecDeque<FrameFeedback>>>,
+    }
+    impl CanvasParent for FeedbackParent {
+        fn create_surface(&self, clock: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+            Ok(Box::new(FeedbackSurface {
+                inner: self.inner.create_surface(clock)?,
+                feedbacks: self.feedbacks.clone(),
+            }))
+        }
+    }
+
+    let period: u64 = 8_333_333;
+    let mut now: u64 = 1_000_000_000;
+    TEST_CLOCK_NS.store(now, Ordering::Release);
+
+    let color = layer_core::color::DocumentColor::default();
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let extent = [64u32, 64];
+    let doc = solid_paint_doc(extent, [30, 120, 220, 255]);
+    let doc_a = solid_paint_doc(extent, [220, 40, 40, 255]);
+    let doc_b = solid_paint_doc(extent, [40, 200, 80, 255]);
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+
+    let feedbacks = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = FeedbackParent {
+        inner: QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default()),
+        feedbacks: feedbacks.clone(),
+    };
+    let platform = CanvasPlatform {
+        ink: InkPresentation::RetainedOnArrival,
+        monotonic_ns: fixed_now_ns,
+        ..CanvasPlatform::test()
+    };
+    let chrome = Arc::new(PublishedLayer::default());
+    let (mut owner, commands, _chrome_rx, _reply) =
+        RenderWorker::channels(platform, color, Arc::new(NoopWake), test_waker());
+    let clock = owner.clock.clone();
+    let report = owner.report.clone();
+    let runtime_now = Arc::new(AtomicU64::new(now));
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform,
+            parent: Box::new(parent),
+            transition: None,
+            chrome: Some(chrome.clone()),
+            runtime: Arc::new(SetClock(runtime_now.clone())),
+        },
+        Arc::new(NoopWake),
+        clock.clone(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+        color,
+        &localization,
+    ))
+    .unwrap();
+    let chrome_tex = worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("ipad-chrome-slot-test"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT,
+        usage: COMPOSED_USAGE,
+        view_formats: &[],
+    });
+    chrome.publish(&chrome_tex, 0);
+    worker.chrome = visible_chrome();
+    worker.set_view(view, geom).unwrap();
+    owner.geometry = Some(geom);
+    owner.initialized = true;
+    owner.startup.canvas_ready = true;
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Some(Arc::default()), platform);
+
+    let advance_tick = |now: &mut u64| {
+        *now += period;
+        TEST_CLOCK_NS.store(*now, Ordering::Release);
+        runtime_now.store(*now, Ordering::Release);
+        clock.tick(*now + period, *now + period, period);
+    };
+
+    let deliver_frame = |owner: &mut RenderWorker, worker: &mut Worker, scene_doc: &layer_core::Document, timing: &mut crate::timing::Timing| {
+        owner.submit(solid_packet(scene_doc, view, extent)).unwrap();
+        let mut frame = loop {
+            match commands.try_recv() {
+                Ok(Command::Frame(frame, presentation)) => {
+                    if let Some(presentation) = presentation {
+                        worker.pending_presentation = Some(presentation);
+                    }
+                    break frame;
+                }
+                Ok(Command::Wake) => (),
+                _ => panic!("expected a Frame without standalone overlay commands"),
+            }
+        };
+        let _ = worker.draw(&mut frame, 0, &report, timing).unwrap();
+        worker.release_frames(&report, &owner.in_flight, 1);
+    };
+
+    clock.tick(now + period, now + period, period);
+    while !worker.renderer.showing_drawing() {
+        deliver_frame(&mut owner, &mut worker, &doc, &mut timing);
+        worker.renderer.wait_idle().unwrap();
+    }
+    worker.flush_present(false, &report, &owner.in_flight).unwrap();
+    while presented_rx.try_recv().is_ok() {}
+    while let Some(fb) = feedbacks.lock().unwrap().pop_front() {
+        clock.reported(now + period, now + period, period, &fb);
+    }
+    assert_eq!(worker.presented_view, Some(view));
+
+    worker.last_canvas_draw = Some(web_time::Instant::now() - Duration::from_millis(50));
+    let mut glass_queue: VecDeque<(u64, FrameFeedback)> = VecDeque::new();
+    for step in 1..=12u64 {
+        advance_tick(&mut now);
+        chrome.publish(&chrome_tex, 0);
+        worker.flush_present(false, &report, &owner.in_flight).unwrap();
+        assert!(presented_rx.try_recv().is_ok(), "step {step}: chrome frame must present");
+        let fb = feedbacks.lock().unwrap().pop_back().expect("chrome feedback");
+        assert_eq!(fb.presentation, 0, "step {step}: chrome-only present must not acquire an ink presentation slot");
+        glass_queue.push_back((now + 2 * period, fb));
+        while glass_queue.front().is_some_and(|&(glass, _)| glass <= now) {
+            let (glass, done) = glass_queue.pop_front().unwrap();
+            clock.reported(glass, glass, period, &done);
+        }
+        assert!(
+            owner.admits(),
+            "step {step}: chrome-only presents must not block VsyncOnArrival canvas admission (glass queue len={})",
+            glass_queue.len(),
+        );
+    }
+    for (glass, done) in glass_queue.drain(..) {
+        clock.reported(glass, glass, period, &done);
+    }
+
+    advance_tick(&mut now);
+    assert!(owner.admits());
+    deliver_frame(&mut owner, &mut worker, &doc_a, &mut timing);
+    assert!(presented_rx.try_recv().is_ok());
+    let fb_a = feedbacks.lock().unwrap().pop_back().expect("canvas frame A feedback");
+    assert_ne!(fb_a.presentation, 0, "stationary canvas frame A must track ink presentation");
+
+    advance_tick(&mut now);
+    assert!(owner.admits(), "one waiting canvas frame must still admit the next");
+    owner.geometry = Some(Geometry { epoch: 2, ..geom });
+    deliver_frame(&mut owner, &mut worker, &doc_b, &mut timing);
+    assert!(presented_rx.try_recv().is_err(), "stationary B must wait for chrome matching geometry epoch 2");
+    assert!(feedbacks.lock().unwrap().is_empty(), "parked B must not emit feedback before matching chrome");
+    assert!(!worker.pending_present, "ComposedPresent::Wait must park pending_present");
+
+    chrome.publish(&chrome_tex, 2);
+    worker.flush_present(false, &report, &owner.in_flight).unwrap();
+    assert!(presented_rx.try_recv().is_ok(), "matching chrome epoch 2 must present parked B immediately");
+    let fb_b = feedbacks.lock().unwrap().pop_back().expect("canvas frame B feedback");
+    assert_ne!(fb_b.presentation, 0, "parked stationary canvas frame B must keep its ink presentation slot");
+
+    advance_tick(&mut now);
+    assert!(!owner.admits(), "two waiting canvas frames (A and matched B) must hold C until A hits glass");
+    clock.reported(now, now, period, &fb_a);
+    assert!(owner.admits(), "resolving A must admit C");
+    clock.reported(now + period, now + period, period, &fb_b);
+
+    worker.last_canvas_draw = Some(web_time::Instant::now() - Duration::from_millis(50));
+    advance_tick(&mut now);
+    chrome.publish(&chrome_tex, 2);
+    worker.flush_present(false, &report, &owner.in_flight).unwrap();
+    assert!(presented_rx.try_recv().is_ok(), "chrome-only repeat after B must present");
+    let fb_repeat = feedbacks.lock().unwrap().pop_back().expect("chrome repeat feedback");
+    assert_eq!(fb_repeat.presentation, 0, "chrome-only repeat after B handoff must have presentation id 0");
+}

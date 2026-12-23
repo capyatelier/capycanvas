@@ -2996,6 +2996,7 @@ struct Worker {
     cursor: Vec<CursorSegment>,
     overviews: Vec<layer_render_wgpu::OverviewPlacement>,
     pending_present: bool,
+    pending_canvas_present: bool,
     pending_aim: FrameAim,
     presented_serial: Option<u64>,
     hdr_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
@@ -3166,7 +3167,7 @@ impl Worker {
                     result => result.map_err(error)?,
                 }
                 if had_pending {
-                    self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                    self.note_polled_present(view);
                     if !self.renderer.has_pending_submission() && self.renderer.host_frame_demand() == FrameDemand::Work {
                         wake_canvas(&self.wake, &self.presented_chrome);
                     }
@@ -3404,7 +3405,7 @@ impl Worker {
                         && let Some(view) = self.last_view
                     {
                         let _ = self.renderer.poll_pending(view);
-                        self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                        self.note_polled_present(view);
                     }
                     self.report_frame(report);
                 }
@@ -3414,7 +3415,7 @@ impl Worker {
                         && let Some(view) = self.last_view
                     {
                         let _ = self.renderer.poll_pending(view);
-                        self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                        self.note_polled_present(view);
                     }
                     self.report_frame(report);
                 }
@@ -3900,6 +3901,7 @@ impl Worker {
             cursor: Vec::new(),
             overviews: Vec::new(),
             pending_present: false,
+            pending_canvas_present: false,
             pending_aim: FrameAim::default(),
             presented_serial,
             hdr_encoding,
@@ -3932,11 +3934,22 @@ impl Worker {
     fn live_preview_invalidated(&self) -> bool {
         self.rendered_live_preview.is_some_and(|a| a.0 <= self.report.invalidated_live_attempt.load(Ordering::Acquire))
     }
+    pub(super) fn clear_pending_present(&mut self) {
+        self.pending_present = false;
+        self.pending_canvas_present = false;
+    }
     fn drop_invalidated_live_preview(&mut self) -> bool {
         if !self.live_preview_invalidated() { return false; }
-        self.pending_present = false;
+        self.clear_pending_present();
         self.live_candidates.note_invalidated(self.report.invalidated_live_attempt.load(Ordering::Acquire));
         true
+    }
+    fn note_polled_present(&mut self, view: ViewState) {
+        let needs_present = self.presenter.needs_present(&self.renderer, view, self.surround);
+        self.pending_present |= needs_present;
+        if !self.renderer.has_pending_submission() {
+            self.pending_canvas_present |= needs_present;
+        }
     }
     fn check_backing_publications(&mut self) {
         let mut completed = false;
@@ -4322,7 +4335,7 @@ impl Worker {
         self.surface_configured = false;
         self.last_view = None;
         self.pending_presentation = None;
-        self.pending_present = false;
+        self.clear_pending_present();
         Ok(())
     }
     fn can_admit_frame(
@@ -4620,7 +4633,7 @@ impl Worker {
             if attempt.0 <= report.invalidated_live_attempt.load(Ordering::Acquire) {
                 self.live_candidates.note_invalidated(attempt.0);
                 self.renderer.cancel_active_stamp(frame.live_edit_frame.unwrap().target, attempt);
-                self.pending_present = false;
+                self.clear_pending_present();
                 return Ok(true);
             }
         } else if frame.commit_rasters {
@@ -4641,6 +4654,7 @@ impl Worker {
         }
         self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
+        self.pending_canvas_present |= self.pending_present;
         if self.pending_present {
             if self.renderer.has_presentable_frame() && self.renderer.showing_drawing() {
                 self.last_canvas_draw = Some(web_time::Instant::now());
@@ -5167,7 +5181,7 @@ impl Worker {
             self.renderer.on_gpu_done(move || done.gpu_completed());
             self.child.launch_frame(completion);
         }
-        let ink = self.presented_view.is_none_or(|presented| presented == camera);
+        let ink = self.pending_canvas_present && self.presented_view.is_none_or(|presented| presented == camera);
         let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), present_id, ..FrameFeedback::new(aim) };
         let readiness = (aim.period_ns != 0).then(|| feedback.clone());
         #[cfg(any(test, feature = "test-support"))]
@@ -5295,6 +5309,7 @@ impl Worker {
         }
         self.pending_present = !presented || (self.launch_frame.waiting() && self.last_view.is_some());
         if presented {
+            self.pending_canvas_present = false;
             self.geometry_changed = false;
             self.presented_at = Some(web_time::Instant::now());
             if let Some(frame) = self.host_frame() {

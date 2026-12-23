@@ -286,7 +286,7 @@ impl Worker {
         self.renderer.set_telemetry_enabled(telemetry);
         self.sync_navigator_visibility();
         self.last_view = None;
-        self.pending_present = false;
+        self.clear_pending_present();
         Ok(())
     }
 
