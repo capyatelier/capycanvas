@@ -382,14 +382,8 @@ impl MountedDockSurface {
             let Some(drawer) = find_drawer(snapshot, DrawerId::Phone) else { return };
             if drawer.tabs.is_none() { this.tabs.clear(); }
             let mut table = crate::targets::MountedParts::take_workspace(&s.parts_builder, mount);
-            let list_scaled = drawer.uses_phone_list_scale();
-            let drawer_theme = if drawer.is_picker() {
-                crate::brush_settings::phone_theme(&f.theme, snapshot)
-            } else if list_scaled {
-                crate::phone::phone_drawer_theme(&f.theme)
-            } else {
-                crate::phone::phone_sheet_theme(&f.theme)
-            };
+            let list_scaled = drawer.phone_scale().drawer_scale().is_some();
+            let drawer_theme = crate::phone::sheet_theme(&f.theme, layer_ui::PhoneSheetKind::Drawer(anchor), snapshot);
             let (theme, loc) = (&drawer_theme, &snapshot.settings.localization);
             let open_menu = crate::overlays::open_canvas_menu(s);
             let (presented, ()) = crate::phone::paint_phone_sheet(

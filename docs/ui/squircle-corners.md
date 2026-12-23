@@ -55,8 +55,9 @@ divider lines grow across their allocated slot with the shared end insets.
   sheets share the 48px phone tile's 35px outer corner (or larger to follow
   hardware screen corners) and single 11px padding, while scaling rows,
   controls and headers at the Medium phone drawer scale for Brushes, the brush
-  editor, Layers, Filters/Adjustments, Select and Command search. Column-rail
-  drawers stay unscaled. Floating dialogs (the
+  editor, Tool settings, Color, Palettes, Sizes, Layers, Properties,
+  Filters/Adjustments, Select and Command search (`PhoneSheetScale`).
+  Display panels and column-rail drawers stay unscaled. Floating dialogs (the
   brush editor, settings, pickers, alerts and canvas panels) take the Medium
   drawer corner, 39px (`DrawerScale::dialog()`); command search takes the Small
   drawer's 26px corner, rows and padding. The floating brush editor, Brushes, Pen

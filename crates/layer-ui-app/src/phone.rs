@@ -13,7 +13,7 @@ use ctk_scene::{GlassMode, Rect, TransformId};
 use layer_ui::{
     next_phone_serial, Bounds, CanvasBarContext, CanvasBarSlot, CanvasBarView, ContactId, ContactPhase, ControlInput, ControlRef,
     ControlSurface, DrawerAnchor, MessageId, NumericOperation, PhoneAction,
-    PhoneDrawerAnchor, PhoneLayout, PhoneMenuRoute, PhoneSheetKind, PhoneSheetPolicy,
+    PhoneDrawerAnchor, PhoneLayout, PhoneMenuRoute, PhoneSheetKind, PhoneSheetPolicy, PhoneSheetScale,
     PhoneTileKind, PhoneWorkspaceSwitchOutcome, ToolbarContext, ToolbarNumericBinding, UiAction,
     UiSnapshot, phone_pager_eligible,
 };
@@ -151,11 +151,7 @@ fn phone_drawer_natural_extent(
     if base.full_page || base.edge != layer_ui::Edge::Bottom {
         return None;
     }
-    let metrics = if drawer.uses_phone_list_scale() {
-        CAPY_METRICS.for_drawer(PhoneLayout::drawer_scale())
-    } else {
-        CAPY_METRICS.for_phone_sheet()
-    };
+    let metrics = CAPY_METRICS.for_phone_sheet_scale(sheet_scale(PhoneSheetKind::Drawer(anchor), snap));
     let footer_h = if filter_try_bar(snap).is_some() { EDGE_SHEET_FILTER_FOOTER_HEIGHT } else { 0.0 };
     let extent = crate::drawers::with_content_measure(snap, |mut measure| {
         measure.palette_history_expanded = palette_history_expanded;
@@ -1685,12 +1681,20 @@ pub(crate) fn handle_sheet_grip_pointer(state: &mut HostState, layout: &LayoutTr
     state.phone.sheet.handle_grip(phone, ev, on_grip, kb, reduced, presented_serial)
 }
 
-pub(crate) fn phone_drawer_theme(base: &CapyTheme) -> CapyTheme {
-    base.for_drawer(Some(PhoneLayout::drawer_scale()))
+pub(crate) fn sheet_scale(kind: PhoneSheetKind, snap: &UiSnapshot) -> PhoneSheetScale {
+    let editing = snap.brush_settings.as_deref().is_some_and(|v| v.page != layer_ui::LibraryPage::Library);
+    match kind {
+        PhoneSheetKind::BrushSettings if editing => PhoneSheetScale::Controls,
+        PhoneSheetKind::BrushSettings | PhoneSheetKind::CommandSearch => PhoneSheetScale::List,
+        PhoneSheetKind::Drawer(_) => crate::drawers::find_drawer(snap, crate::hit::DrawerId::Phone).map_or(PhoneSheetScale::Plain, |drawer| {
+            if drawer.is_picker() && editing { PhoneSheetScale::Controls } else { drawer.phone_scale() }
+        }),
+        _ => PhoneSheetScale::Plain,
+    }
 }
 
-pub(crate) fn phone_sheet_theme(base: &CapyTheme) -> CapyTheme {
-    base.for_phone_sheet()
+pub(crate) fn sheet_theme(base: &CapyTheme, kind: PhoneSheetKind, snap: &UiSnapshot) -> CapyTheme {
+    base.for_phone_sheet_scale(sheet_scale(kind, snap))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2802,7 +2806,7 @@ fn menu_samples(ctx: &CapyCtx<'_>) -> Option<([f32; 2], MenuSheetSamples)> {
     let (phone, sheet) = (phone_layout(ctx)?, &ctx.state().phone.sheet);
     if !sheet.owns(|k| k == PhoneSheetKind::Menu) { return None; }
     let snap = sheet.retiring_snapshot(|k| k == PhoneSheetKind::Menu).or(ctx.frame().snapshot)?;
-    Some((phone.viewport, sheet.menu_geometry(phone, snap, &phone_sheet_theme(&ctx.frame().theme), ctx.frame().now_ns)?.samples))
+    Some((phone.viewport, sheet.menu_geometry(phone, snap, &sheet_theme(&ctx.frame().theme, PhoneSheetKind::Menu, snap), ctx.frame().now_ns)?.samples))
 }
 
 pub(crate) fn menu_content_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
@@ -2853,8 +2857,8 @@ impl PhoneMenuShellComponent {
             (out, mount, layout, theme, open_footer_menu),
             |ctx, (out, mount, layout, theme, open_footer_menu)| {
                 let (state, now_ns) = (ctx.state(), ctx.frame().now_ns);
-                let theme = phone_sheet_theme(&theme);
                 let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == PhoneSheetKind::Menu).or(ctx.frame().snapshot) else { return };
+                let theme = sheet_theme(&theme, PhoneSheetKind::Menu, snap);
                 let Some(view) = snap.phone_menu.as_deref() else { return };
                 let Some(geom) = state.phone.sheet.menu_geometry(&layout, snap, &theme, now_ns) else { return };
                 let presented = state.phone.sheet.present(
@@ -2882,7 +2886,7 @@ impl PhoneMenuShellComponent {
 fn menu_built_key(ctx: &CapyCtx<'_>, layout: &PhoneLayout) -> Option<(u32, u32, bool, Option<u64>)> {
     let sheet = &ctx.state().phone.sheet;
     let snap = sheet.retiring_snapshot(|k| k == PhoneSheetKind::Menu).or(ctx.frame().snapshot)?;
-    let geom = sheet.menu_geometry(layout, snap, &phone_sheet_theme(&ctx.frame().theme), ctx.frame().now_ns)?;
+    let geom = sheet.menu_geometry(layout, snap, &sheet_theme(&ctx.frame().theme, PhoneSheetKind::Menu, snap), ctx.frame().now_ns)?;
     Some((
         geom.samples.built.footer_height().to_bits(),
         geom.samples.built.content_rect.width.to_bits(),
@@ -2901,7 +2905,8 @@ pub(crate) fn build_phone_menu_focus(inputs: &mut BuildInputs<'_, '_>, out: &mut
     inputs.publish((out, layout, theme), |ctx, (out, layout, theme)| {
         let Some(focused) = out.visible_focus_node() else { return };
         let (state, now_ns) = (ctx.state(), ctx.frame().now_ns);
-        let (Some(snap), theme) = (ctx.frame().snapshot, phone_sheet_theme(&theme)) else { return };
+        let Some(snap) = ctx.frame().snapshot else { return };
+        let theme = sheet_theme(&theme, PhoneSheetKind::Menu, snap);
         let (Some(view), Some(geom)) = (snap.phone_menu.as_deref(), state.phone.sheet.menu_geometry(&layout, snap, &theme, now_ns)) else { return };
         let (route, Some(placed)) = (snap.layout.phone.menu_navigation.current(), geom.placed) else { return };
         let content_tx = state.allocator.id_for(PropertyTarget::PhoneMenuContent);
@@ -2954,8 +2959,8 @@ impl PhoneMenuComponent {
             (out, &mut *self, mount, layout, theme, retiring, rtl, scrollbars),
             |ctx, (out, this, mount, layout, theme, retiring, rtl, scrollbars)| {
                 let (state, now_ns) = (ctx.state(), ctx.frame().now_ns);
-                let theme = phone_sheet_theme(&theme);
                 let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == PhoneSheetKind::Menu).or(ctx.frame().snapshot) else { return };
+                let theme = sheet_theme(&theme, PhoneSheetKind::Menu, snap);
                 let Some(view) = snap.phone_menu.as_deref() else { return };
                 let Some(geom) = state.phone.sheet.menu_geometry(&layout, snap, &theme, now_ns) else { return };
                 let built_sample = geom.samples.built;

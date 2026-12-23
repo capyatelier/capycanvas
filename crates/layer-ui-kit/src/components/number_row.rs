@@ -1451,7 +1451,7 @@ mod tests {
         assert!(editor_pen.width > tool_pen.width + 10.0, "editor pen button has wider side padding: editor={editor_pen:?} tool={tool_pen:?}");
         assert!(editor_pen.max_y() <= brush_layout.track_rect.unwrap().y, "editor pen hover box stays above track");
 
-        let phone = CapyTheme::dark_default().for_phone_brush_editor();
+        let phone = CapyTheme::dark_default().for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls);
         let phone_row = Rect::new(40.0, 20.0, 320.0, phone.metrics.form.brush_slider_slots.row_height());
         let [ph, ppad, picon] = phone.metrics.form.editor_pen_button;
         let ((phone_bl, phone_pen), _) = capture([400.0, 200.0], |ctx| {

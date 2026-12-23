@@ -443,12 +443,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                 measure_canvas_panel, paint_canvas_panel_body, paint_command_search_body,
             };
             let (state, now_ns) = (ctx.state(), ctx.frame().now_ns);
-            let theme = if kind == layer_ui::PhoneSheetKind::CommandSearch {
-                crate::phone::phone_drawer_theme(&theme)
-            } else {
-                crate::phone::phone_sheet_theme(&theme)
-            };
             let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == kind).or(ctx.frame().snapshot) else { return };
+            let theme = crate::phone::sheet_theme(&theme, kind, snap);
             let mut parts = ctk::PartTable::new();
             let mut missing = Vec::new();
             let mut natural_open = None;

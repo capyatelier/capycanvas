@@ -169,7 +169,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                     button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
                     button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },
             };
-            let sheet_theme = crate::phone::phone_sheet_theme(&frame.theme);
+            let sheet_theme = crate::phone::sheet_theme(&frame.theme, layer_ui::PhoneSheetKind::Calibration, snap);
             let content_w = probe.form.natural_width(out, &sheet_theme, probe.form_style);
             let content_h = probe.natural_height(out, &sheet_theme);
             let natural = layer_ui_kit::components::phone_sheet::sheet_natural_extent(&base_policy, content_w, content_h, 0.0, &sheet_theme);

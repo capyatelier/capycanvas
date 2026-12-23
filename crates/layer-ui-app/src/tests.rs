@@ -23111,7 +23111,7 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
 }
 
 #[test]
-fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
+fn color_drawer_scales_with_opener_tile_keeps_docked_unchanged_and_uses_medium_on_phone() {
     use ctk_scene::DrawCmd;
     use layer_ui::{
         DockTarget, DrawerScale, Edge, EdgeAlignment, HeaderSize, Panel, TileStyle, ToolbarControl,
@@ -23674,8 +23674,13 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
     let max_scroll = phone_host.latest_layout().scroll_bindings.get(&drawer_scroll_key).expect("phone Color scroll binding").max_scroll_y;
     let _ = phone_host.sync_scroll_offset(drawer_scroll_key, max_scroll);
     let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 816_000_000);
-    assert_eq!(author_bounds(&phone_host, "palette-chooser").height, 26.0);
-    assert!(palette_add_rect(&phone_host).height <= 38.0);
+    assert_eq!(author_bounds(&phone_host, "palette-chooser").height, layer_ui::PhoneLayout::drawer_scale().layer_action_button());
+    let phone_swatch = phone_host.latest_layout().hits.iter().find_map(|(r, h)| match phone_host.latest_layout().parts.panel(*h) {
+        Some((Panel::Palettes, PanelPart::PaletteSwatch { .. })) => Some(*r),
+        _ => None,
+    }).expect("phone palette swatch");
+    assert!((palette_add_rect(&phone_host).height - phone_swatch.height).abs() < 1.0);
+    assert!(phone_swatch.height > 38.0, "phone Color swatches use Medium cells: {phone_swatch:?}");
 }
 
 #[test]

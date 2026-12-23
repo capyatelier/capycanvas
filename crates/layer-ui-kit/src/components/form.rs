@@ -3513,7 +3513,7 @@ mod tests {
 
         let desktop_medium = CapyTheme::dark_default().for_drawer(Some(layer_ui::DrawerScale::dialog()));
         let base = CapyTheme::dark_default();
-        let phone = CapyTheme::dark_default().for_phone_brush_editor();
+        let phone = CapyTheme::dark_default().for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls);
 
         for (name, theme) in [("base", &base), ("desktop-medium", &desktop_medium)] {
             assert_eq!(theme.metrics.form.brush_slider_slots, ctk::SliderRowSlots::GTK, "{name}: slider slots");

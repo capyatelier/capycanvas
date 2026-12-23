@@ -6529,7 +6529,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
         assert!((menu_row.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/Menu: left pad {}", menu_row.x - sheet.x);
         assert!((menu_row.y - (sheet.y + expected_pad)).abs() <= 0.5, "{host_name}/Menu: top pad {}", menu_row.y - sheet.y);
         assert!(((sheet.max_x() - menu_row.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/Menu: right pad {}", sheet.max_x() - menu_row.max_x());
-        let menu_style = layer_ui_kit::components::header::phone_menu::phone_menu_style(&layer_ui_kit::CapyTheme::dark_default().for_phone_sheet());
+        let menu_style = layer_ui_kit::components::header::phone_menu::phone_menu_style(&layer_ui_kit::CapyTheme::dark_default().for_phone_sheet_scale(layer_ui::PhoneSheetScale::Plain));
         assert_eq!(menu_style.row_height, 32.0, "{host_name}/Menu: style row height");
         assert_eq!(menu_style.pad_x, expected_pad, "{host_name}/Menu: style pad_x");
         assert_eq!(menu_style.pad_y, expected_pad, "{host_name}/Menu: style pad_y");
@@ -6935,7 +6935,7 @@ fn phone_menu_keeps_main_content_sizes_and_never_truncates_switcher_labels_at_39
 }
 
 #[test]
-fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390() {
+fn phone_color_keeps_main_wheel_with_medium_swatches_and_visible_landscape_footer_at_844x390() {
     use ctk_scene::DrawCmd;
     use layer_ui::ColorPanelLayout;
 
@@ -6979,7 +6979,7 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
             }).expect("Color sheet GlassPanel");
             assert_eq!(outer_radii.0, [35.0; 4], "{name} dark={dark}: outer radii");
 
-            let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
+            let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls);
             let stage_side = (if viewport[0] > viewport[1] {
                 sheet_open.height
             } else {
@@ -7016,17 +7016,17 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
             let pal_grid = layer_ui_kit::components::charts::PalettePanelRects::grid(pal_width, &phone_sheet_m);
             let expected_swatch = (pal_grid.pitch - pal_grid.gap) as f32;
             assert!(
-                (swatch.width - expected_swatch).abs() <= 1.5 && swatch.width <= 38.0,
-                "{name} dark={dark}: unscaled swatch width {} vs {expected_swatch}",
+                (swatch.width - expected_swatch).abs() <= 1.5,
+                "{name} dark={dark}: swatch width {} vs {expected_swatch}",
                 swatch.width,
             );
             assert!(
-                (swatch.height - expected_swatch).abs() <= 1.5 && swatch.height <= 38.0,
-                "{name} dark={dark}: unscaled swatch height {} vs {expected_swatch}",
+                (swatch.height - expected_swatch).abs() <= 1.5,
+                "{name} dark={dark}: swatch height {} vs {expected_swatch}",
                 swatch.height,
             );
-            let expected_cols = if viewport[1] > viewport[0] { 10 } else { 8 };
-            assert_eq!(pal_grid.columns, expected_cols, "{name} dark={dark}: expected {expected_cols} unscaled palette columns");
+            let expected_cols = if viewport[1] > viewport[0] { 7 } else { 6 };
+            assert_eq!(pal_grid.columns, expected_cols, "{name} dark={dark}: expected {expected_cols} palette columns");
             if viewport[1] > viewport[0] {
                 assert!(
                     ((swatch.x + phone_sheet_m.drawer.palette_tile_inset) - (sheet.x + 11.0)).abs() <= 1.0,
@@ -7045,7 +7045,7 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
                 chooser_bounds.x1 as f32,
                 chooser_bounds.y1 as f32,
             );
-            assert_eq!(palette_chooser.height, 26.0, "{name} dark={dark}: unscaled 26 px footer chooser");
+            assert_eq!(palette_chooser.height, phone_sheet_m.control_height, "{name} dark={dark}: Medium footer chooser");
             assert!(
                 palette_chooser.y >= sheet.y && palette_chooser.max_y() <= sheet.max_y() - 10.5,
                 "{name} dark={dark}: footer chooser {palette_chooser:?} must stay visible inside {sheet:?}",
@@ -7109,7 +7109,7 @@ fn phone_brush_settings_and_tool_settings_keep_main_control_sizes_with_35px_corn
             .filter(|&ok| ok)
             .map(|_| *r)
         }).expect("ToolSettings slider");
-        assert!(ts_slider.height <= 28.0, "{viewport:?}/ToolSettings: unscaled slider height {}", ts_slider.height);
+        assert!(ts_slider.height <= 28.0, "{viewport:?}/ToolSettings: slider track height {}", ts_slider.height);
 
         h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
         let _ = h.frame();
@@ -7314,7 +7314,7 @@ fn phone_list_drawers_clear_bottom_corners_at_scroll_end_for_brushes_filters_and
 }
 
 #[test]
-fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_landscape_27px() {
+fn phone_color_swatches_align_flush_to_11px_padding_with_medium_portrait_39px_and_landscape_38px() {
     use ctk_scene::{DrawCmd, ShapeKind};
     use layer_ui::HeaderItem;
 
@@ -7337,10 +7337,10 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_
     };
 
     for (name, platform, viewport, has_window_controls, expected_h, expected_cols) in [
-        ("gtk-portrait", Platform::Gtk, [390.0_f32, 844.0], true, 26.0_f32, 10usize),
-        ("android-portrait", Platform::Android, [390.0, 844.0], false, 26.0, 10),
-        ("gtk-landscape", Platform::Gtk, [844.0, 390.0], true, 28.0, 8),
-        ("android-landscape", Platform::Android, [844.0, 390.0], false, 28.0, 8),
+        ("gtk-portrait", Platform::Gtk, [390.0_f32, 844.0], true, 39.0_f32, 7usize),
+        ("android-portrait", Platform::Android, [390.0, 844.0], false, 39.0, 7),
+        ("gtk-landscape", Platform::Gtk, [844.0, 390.0], true, 38.0, 6),
+        ("android-landscape", Platform::Android, [844.0, 390.0], false, 38.0, 6),
     ] {
         for dark in [true, false] {
             let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
@@ -9460,12 +9460,8 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
             let normal_open = base.open.height;
             let base_stops = base.stops.clone();
             let [pad_l, pad_t, pad_r, pad_b] = base.content_padding.map(|v| v.max(0.0));
-            let list_scaled = drawer.uses_phone_list_scale();
-            let metrics = if list_scaled {
-                layer_ui_kit::CAPY_METRICS.for_drawer(PhoneLayout::drawer_scale())
-            } else {
-                layer_ui_kit::CAPY_METRICS.for_phone_sheet()
-            };
+            let list_scaled = drawer.phone_scale().drawer_scale().is_some();
+            let metrics = layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(drawer.phone_scale());
             let outer_inset = if list_scaled {
                 0.0
             } else {
@@ -10677,15 +10673,25 @@ fn a_mouse_drag_in_the_command_search_field_near_a_side_sheet_edge_selects_text(
 fn a_mouse_drag_on_a_tool_settings_track_near_the_sheet_edge_stays_on_the_track() {
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
-    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }]);
+    h.apply([UiAction::Invoke { command: CommandId::Blend }, UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }]);
     let _ = h.frame();
     let sheet = h.host.target_rect(crate::TargetQuery::Drawer).expect("Tool Settings sheet");
-    let tracks: Vec<_> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
-        h.host.latest_layout().parts.with_panel(*hit, |panel, p| panel == Panel::ToolSettings && matches!(p, crate::panels::PanelPart::Slider { .. }))
-            .filter(|&ok| ok).map(|_| *r)
-    }).collect();
+    let (&key, body) = h.host.latest_layout().scroll_bindings.iter()
+        .find(|(_, b)| b.max_scroll_y > 20.0 && b.viewport_rect.y >= sheet.y && b.viewport_rect.max_y() <= sheet.max_y())
+        .expect("Tool Settings scrolls");
+    h.now += 16 * MS;
+    let _ = h.host.scroll_event_for_scene(ctk::ScrollInput::new(PhoneHarness::center(body.viewport_rect), [0.0, 20.0], h.now), 0, None);
+    let _ = h.frame();
+    assert!(h.host.scroll_offset(key) > 0.0, "Tool Settings scrolled");
+    let is_track = |h: &PhoneHarness, hit| h.host.latest_layout().parts
+        .with_panel(hit, |panel, p| panel == Panel::ToolSettings && matches!(p, crate::panels::PanelPart::Slider { .. }))
+        .unwrap_or(false);
+    let tracks: Vec<_> = h.host.latest_layout().hits.iter()
+        .filter_map(|(r, hit)| is_track(&h, *hit).then_some(*r))
+        .collect();
     let track = *tracks.iter().find(|r| r.y + 1.0 - sheet.y < 36.0 && r.y > sheet.y).unwrap_or_else(|| panic!("a track near the top {sheet:?}: {tracks:?}"));
     let from = [track.x + track.width * 0.5, track.y + 1.0];
+    assert!(top_hit(&h, from).is_some_and(|hit| is_track(&h, hit)), "the press lands on the track");
     assert!(!drag_moves_sheet(&mut h, |h| h.host.target_rect(crate::TargetQuery::Drawer), mouse, from, [from[0], from[1] - 60.0]),
         "a mouse drag on a track near the edge stays on the track");
 }
@@ -11758,7 +11764,7 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
     h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
     let _ = h.frame();
     let sheet_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
-    let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
+    let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls);
     let expected_wheel = ColorPanelLayout::new(sheet_open.width - 2.0 * phone_sheet_m.drawer.padding).unwrap().wheel[2];
     let wheel_d = h.host.latest_layout().hits.iter().find_map(|(_, hit)| {
         h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
@@ -11771,7 +11777,7 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
     h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Palettes } }]);
     let _ = h.frame();
     let chooser_r = author_bounds(&h, "palette-chooser");
-    assert_eq!(chooser_r.height, 26.0, "Palettes chooser height must stay unscaled at 26 px");
+    assert_eq!(chooser_r.height, phone_sheet_m.control_height, "Palettes chooser uses the Medium control height");
     let swatch = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
         h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
             (panel == Panel::Palettes && matches!(p, PanelPart::PaletteSwatch { .. })).then_some(*r)
@@ -12889,7 +12895,7 @@ fn phone_drawer_scroll_chain_expands_before_scrolling_and_reverses_in_one_drag()
     assert!(after_down.y > collapsed.y + 30.0, "partial drawer slides down directly: {collapsed:?} -> {after_down:?}");
     let _ = send(&mut h, PointerPhase::Cancel, [body_pt[0], body_pt[1] + 40.0]);
 
-    let (mut ch, c_open) = open_color_drawer([390.0, 844.0], false);
+    let (mut ch, c_open) = open_color_drawer([390.0, 932.0], false);
     let c_exp = ch.layout().sheet_policy(layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Sheet), None, false)
         .stops.last().copied().unwrap();
     let c_start = [c_open.x + 16.0, c_open.max_y() - 32.0];
@@ -13654,7 +13660,7 @@ fn steer43_finding4_scroll_limit_is_independent_of_queued_vs_displayed_frame() {
     use ctk::{PointerEvent, PointerPhase, PointerSource};
     const MS: u64 = 1_000_000;
     let run = |use_queued_seq: bool| -> f32 {
-        let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+        let mut h = PhoneHarness::new(Platform::Android, [390.0, 932.0], 1.0, WorkspacePreset::Illustrator);
         h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
         h.now += 1_000 * MS;
         let _ = h.frame();
@@ -13883,77 +13889,139 @@ fn phone_brush_editor_scales_all_controls_to_medium_in_portrait_and_landscape() 
 }
 
 #[test]
-fn phone_medium_drawers_outside_the_brush_editor_keep_plain_medium_metrics() {
-    use crate::hit::DrawerId;
-    use layer_ui::{BrushSetFamily, DrawerPicker, EffectAction, LibraryPage};
-    use layer_ui_kit::metrics::properties::TOGGLE_TRAIL_RESERVE;
+fn phone_sheets_take_control_list_or_plain_metrics_from_their_content() {
+    use crate::hit::{ComponentKey, DrawerId, PanelSlot};
+    use layer_ui::{BrushLibraryAction, BrushSetFamily, DrawerPicker, EffectAction, PhoneDrawerAnchor, PhoneSheetKind, PhoneSheetScale};
 
-    let scale = PhoneLayout::drawer_scale();
-    let medium = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+    let controls = layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(PhoneSheetScale::Controls);
+    let drawer = PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet);
+    let panel = |panel| vec![UiAction::Phone { action: PhoneAction::Panel { panel } }];
+    let picker = |picker| UiAction::Phone { action: PhoneAction::Picker { picker } };
+    let brushes = DrawerPicker::Brush { family: BrushSetFamily::Drawing };
+    let tool = |command, panel: Panel| vec![UiAction::Invoke { command }, UiAction::Phone { action: PhoneAction::Panel { panel } }];
+    let photo_filter = |panel: Panel| vec![
+        UiAction::Effect { action: EffectAction::Insert { effect: "photo_filter".into() } },
+        UiAction::Phone { action: PhoneAction::Panel { panel } },
+    ];
+    let paintbrush = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let cases: Vec<(&str, PhoneSheetKind, Vec<UiAction>, PhoneSheetScale)> = vec![
+        ("ToolSettings", drawer, panel(Panel::ToolSettings), PhoneSheetScale::Controls),
+        ("ToolSettings/Eraser", drawer, tool(CommandId::Eraser, Panel::ToolSettings), PhoneSheetScale::Controls),
+        ("ToolSettings/Blend", drawer, tool(CommandId::Blend, Panel::ToolSettings), PhoneSheetScale::Controls),
+        ("ToolSettings/Fill", drawer, tool(CommandId::Fill, Panel::ToolSettings), PhoneSheetScale::Controls),
+        ("Color", drawer, panel(Panel::Color), PhoneSheetScale::Controls),
+        ("Palettes", drawer, panel(Panel::Palettes), PhoneSheetScale::Controls),
+        ("Sizes", drawer, panel(Panel::Sizes), PhoneSheetScale::Controls),
+        ("Properties", drawer, photo_filter(Panel::Properties), PhoneSheetScale::Controls),
+        ("Layers", drawer, photo_filter(Panel::Layers), PhoneSheetScale::Controls),
+        ("Brushes/EditBrush", drawer, vec![
+            UiAction::SelectBrush { id: paintbrush },
+            picker(brushes),
+            UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: paintbrush } },
+        ], PhoneSheetScale::Controls),
+        ("EditBrush", PhoneSheetKind::BrushSettings, vec![UiAction::Invoke { command: CommandId::EditBrush }], PhoneSheetScale::Controls),
+        ("Adjustments", drawer, panel(Panel::Adjustments), PhoneSheetScale::List),
+        ("FilterTypes", drawer, panel(Panel::FilterTypes), PhoneSheetScale::List),
+        ("Brushes", drawer, vec![picker(brushes)], PhoneSheetScale::List),
+        ("Select", drawer, vec![UiAction::Invoke { command: CommandId::Lasso }, picker(DrawerPicker::Select)], PhoneSheetScale::List),
+        ("FillAndShape", drawer, vec![picker(DrawerPicker::FillAndShape)], PhoneSheetScale::List),
+        ("BrushLibrary", PhoneSheetKind::BrushSettings, vec![UiAction::Invoke { command: CommandId::BrushLibrary }], PhoneSheetScale::List),
+        ("CommandSearch", PhoneSheetKind::CommandSearch, vec![UiAction::Invoke { command: CommandId::SearchCommands }], PhoneSheetScale::List),
+        ("Navigator", drawer, panel(Panel::Navigator), PhoneSheetScale::Plain),
+        ("Proof", drawer, panel(Panel::Proof), PhoneSheetScale::Plain),
+        ("Histogram", drawer, panel(Panel::Histogram), PhoneSheetScale::Plain),
+        ("Waveform", drawer, panel(Panel::Waveform), PhoneSheetScale::Plain),
+        ("Stats", drawer, panel(Panel::Stats), PhoneSheetScale::Plain),
+        ("SettingsBar", PhoneSheetKind::SettingsBar, vec![
+            UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
+            UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } },
+        ], PhoneSheetScale::Plain),
+        ("Menu", PhoneSheetKind::Menu, vec![UiAction::Phone { action: PhoneAction::Menu }], PhoneSheetScale::Plain),
+        ("Calibration", PhoneSheetKind::Calibration, vec![UiAction::Invoke { command: CommandId::PenPressure }], PhoneSheetScale::Plain),
+    ];
     let a11y_rect = |h: &PhoneHarness, author: &str| -> Option<ctk_scene::Rect> {
         let tree = h.host.build_accessibility_tree();
         let b = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author)).and_then(|(_, n)| n.bounds())?;
         Some(ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
     };
-    let assert_paint_matches_measure = |h: &PhoneHarness, ctx: &str| {
-        let Some((kind, natural)) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false) else { return };
+    let assert_drawer_fits = |h: &PhoneHarness, ctx: &str| {
         let body = h
             .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
             .unwrap_or_else(|| panic!("{ctx}: phone drawer body"));
-        let open = h.layout().sheet_policy(kind, Some(natural), false).stops[1];
-        assert!((body.height - open).abs() <= 0.5, "{ctx}: painted sheet {body:?} vs measured open {open} (natural {natural})");
+        if let Some((kind, natural)) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false) {
+            let open = h.layout().sheet_policy(kind, Some(natural), false).stops[1];
+            assert!((body.height - open).abs() <= 0.5, "{ctx}: painted sheet {body:?} vs measured open {open} (natural {natural})");
+        }
+        for (rect, _, owner, _) in h.host.latest_layout().hits.iter_entries() {
+            if matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::Phone), _)) {
+                assert!(rect.x >= body.x - 0.5 && rect.max_x() <= body.max_x() + 0.5, "{ctx}: {owner:?} hit {rect:?} leaves the sheet {body:?}");
+            }
+        }
     };
 
-    for dark in [false, true] {
-        for viewport in [[411.0_f32, 891.0], [891.0, 411.0]] {
-            let cases: [(&str, Vec<UiAction>); 5] = [
-                ("Layers", vec![
-                    UiAction::Effect { action: EffectAction::Insert { effect: "photo_filter".into() } },
-                    UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } },
-                ]),
-                ("Adjustments", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Adjustments } }]),
-                ("FilterTypes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::FilterTypes } }]),
-                ("Brushes", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]),
-                ("Select", vec![
-                    UiAction::Invoke { command: CommandId::Lasso },
-                    UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } },
-                ]),
-            ];
-            for (name, actions) in cases {
+    for viewport in [[411.0_f32, 869.0], [360.0, 780.0], [869.0, 411.0]] {
+        for dark in [false, true] {
+            for (name, kind, actions, expected) in &cases {
                 let ctx = format!("{viewport:?} dark={dark} {name}");
                 let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
                 h.dark = dark;
-                h.apply(actions);
+                h.apply(actions.clone());
                 let _ = h.frame();
-                let drawer = h.snap.customization.drawer.as_ref().unwrap_or_else(|| panic!("{ctx}: drawer open"));
-                assert!(drawer.uses_phone_list_scale(), "{ctx}: Medium phone drawer");
-                assert!(h.snap.brush_settings.as_deref().is_none_or(|v| v.page == LibraryPage::Library), "{ctx}: Library page");
-                assert_paint_matches_measure(&h, &ctx);
-                if name != "Layers" { continue; }
+                assert_eq!(h.snap.active_phone_sheet, Some(*kind), "{ctx}: sheet");
+                assert_eq!(crate::phone::sheet_scale(*kind, &h.snap), *expected, "{ctx}: sheet metrics");
+                if *kind == PhoneSheetKind::SettingsBar {
+                    let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+                    for (rect, _, owner, _) in h.host.latest_layout().hits.iter_entries() {
+                        if matches!(owner, ComponentKey::Panel(PanelSlot::SettingsBarPopover, _)) {
+                            assert!(rect.x >= sheet.x - 0.5 && rect.max_x() <= sheet.max_x() + 0.5, "{ctx}: {owner:?} hit {rect:?} leaves the sheet {sheet:?}");
+                        }
+                    }
+                }
+                if *kind != drawer { continue; }
+                assert_drawer_fits(&h, &ctx);
+                if *name == "Color" {
+                    let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+                    let side = if viewport[0] > viewport[1] { sheet.height } else { sheet.width } - 2.0 * controls.drawer.padding;
+                    let full = layer_ui::ColorPanelLayout::new(side).expect("color layout").wheel[2];
+                    let wheel = h.host.latest_layout().hits.iter().find_map(|(_, hit)| {
+                        h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+                            crate::panels::PanelPart::ColorWheelStage { wheel, .. } if panel == Panel::Color => Some(wheel.width),
+                            _ => None,
+                        }).flatten()
+                    }).expect("painted ColorWheelStage");
+                    assert!(wheel >= full - 0.5, "{ctx}: wheel {wheel} is narrower than the full-width {full}");
+                    let overflow = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false).map_or(0.0, |(kind, natural)| {
+                        natural - *h.layout().sheet_policy(kind, Some(natural), false).stops.last().expect("tall stop")
+                    }).max(0.0);
+                    let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color grip");
+                    let _ = h.tap(PhoneHarness::center(grip));
+                    h.now += 800 * MS;
+                    let _ = h.frame();
+                    let scroll = h.host.latest_layout().scroll_bindings.get(&crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key()).map_or(0.0, |b| b.max_scroll_y);
+                    assert!((scroll - overflow).abs() <= 1.0, "{ctx}: Color scrolls {scroll} at the tall stop, content overflows it by {overflow}");
+                }
+                if *name != "Layers" { continue; }
 
                 let disclosure = a11y_rect(&h, "layer-properties-disclosure").unwrap_or_else(|| panic!("{ctx}: Properties disclosure"));
                 let actions = h.tap(PhoneHarness::center(disclosure));
                 h.apply(actions);
                 let built = h.frame();
                 assert_eq!(h.snap.customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true), "{ctx}: Properties open");
-                assert_paint_matches_measure(&h, &format!("{ctx}/Properties"));
-
+                assert_drawer_fits(&h, &format!("{ctx}/Properties"));
                 let control = h.snap.document.layer_properties.controls.iter().find(|c| c.key == "preserve_luminance").expect("Preserve luminosity");
                 let switch = a11y_rect(&h, "property-preserve_luminance").unwrap_or_else(|| panic!("{ctx}: Properties switch"));
-                assert_eq!([switch.width, switch.height], [medium.prop_toggle_width, medium.prop_toggle_height], "{ctx}: Properties switch {switch:?}");
+                assert_eq!([switch.width, switch.height], [controls.prop_toggle_width, controls.prop_toggle_height], "{ctx}: Properties switch {switch:?}");
                 let world = |cmd: &DrawCmd| cmd.world_bounds(&built.scene.transforms);
                 let knob = built.scene.display_list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })).map(world)
                     .find(|r| r.width < switch.width && switch.contains(PhoneHarness::center(*r)) && (r.width - r.height).abs() <= 0.5)
                     .unwrap_or_else(|| panic!("{ctx}: Properties switch knob"));
-                assert_eq!(knob.width, medium.prop_toggle_knob_diameter, "{ctx}: Properties switch knob {knob:?}");
+                assert_eq!(knob.width, controls.prop_toggle_knob_diameter, "{ctx}: Properties switch knob {knob:?}");
                 let label = built.scene.display_list.commands.iter()
                     .find_map(|cmd| matches!(cmd, DrawCmd::TextRun(run) if run.text.as_ref() == control.label).then(|| world(cmd)))
                     .unwrap_or_else(|| panic!("{ctx}: Properties switch label"));
-                assert_eq!(label.width, switch.max_x() - label.x - TOGGLE_TRAIL_RESERVE, "{ctx}: Properties switch label {label:?}");
+                assert!(label.max_x() + controls.spacing.xs <= switch.x + 0.5, "{ctx}: Properties label {label:?} runs into switch {switch:?}");
             }
         }
-        let base = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() };
-        assert!(crate::phone::phone_drawer_theme(&base) == base.for_drawer(Some(scale)), "dark={dark}: Medium phone drawer theme differs from for_drawer");
     }
 }
 
@@ -14046,7 +14114,7 @@ fn phone_brush_tiles_raise_stroke_preview_while_desktop_and_tablet_draw_the_same
             h.host.set_brush_swatch(brush_id, 1, tex, bw, bh);
             let built = h.frame();
             let (row, swatch, text) = find_row_and_swatch(&built, h.host.latest_layout(), tex, brush_id, &label);
-            let theme = crate::phone::phone_drawer_theme(&layer_ui_kit::CapyTheme::light_default());
+            let theme = crate::phone::sheet_theme(&layer_ui_kit::CapyTheme::light_default(), h.snap.active_phone_sheet.expect("brush picker sheet"), &h.snap);
             let pad_y = (theme.metrics.drawer.padding * 0.5).round().clamp(4.0, 8.0);
             assert!(
                 swatch.y <= row.y + 0.5 && swatch.y < row.y + pad_y - 1.0,

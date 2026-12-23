@@ -123,10 +123,6 @@ pub(crate) fn floating_visible(ctx: &CapyCtx<'_>) -> bool {
 
 fn view(snap: Option<&UiSnapshot>) -> Option<&BrushSettingsView> { snap?.brush_settings.as_deref() }
 
-pub(crate) fn phone_theme(base: &layer_ui_kit::CapyTheme, snap: &UiSnapshot) -> layer_ui_kit::CapyTheme {
-    if view(Some(snap)).is_some_and(|v| v.page != LibraryPage::Library) { base.for_phone_brush_editor() } else { crate::phone::phone_drawer_theme(base) }
-}
-
 fn field_values(view: &BrushSettingsView) -> Vec<(DialogItem, FormValue<'_>)> {
     let mut values = vec![(item(BrushItem::Search), FormValue::Search(&view.query))];
     if view.naming { values.push((item(BrushItem::Name), FormValue::Text(&view.title))); }
@@ -530,7 +526,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             let (frame, state) = (ctx.frame(), ctx.state());
             let Some(phone) = frame.resolved.and_then(|r| r.phone.as_ref()) else { return };
             let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::BrushSettings).or(frame.snapshot) else { return };
-            let sheet_theme = phone_theme(&frame.theme, snap);
+            let sheet_theme = crate::phone::sheet_theme(&frame.theme, layer_ui::PhoneSheetKind::BrushSettings, snap);
             let (presented, built) = crate::phone::paint_overlay_phone_sheet(
                 out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::BrushSettings, snap, frame.now_ns,
                 ComponentKey::BrushSettings, mount, FloatingPanelId::BrushSettings.node(),
@@ -844,7 +840,7 @@ pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &lay
     let extent = if view.page == LibraryPage::Library || view.available {
         [layer_ui::BRUSH_SETTINGS_WIDTH, layer_ui::BRUSH_SETTINGS_HEIGHT]
     } else {
-        let drawer_theme = if view.phone { theme.for_phone_brush_editor() } else { theme.for_drawer(view.drawer_scale()) };
+        let drawer_theme = if view.phone { theme.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls) } else { theme.for_drawer(view.drawer_scale()) };
         FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(&drawer_theme, view.bounds.width)
     };
     Some(brush(BrushSettingsAction::Measure { extent, viewport }))
@@ -856,7 +852,7 @@ pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_k
             && view.available
             && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active))
     })?;
-    let drawer_theme = if view.phone { theme.for_phone_brush_editor() } else { theme.for_drawer(view.drawer_scale()) };
+    let drawer_theme = if view.phone { theme.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls) } else { theme.for_drawer(view.drawer_scale()) };
     let pad = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(
         &drawer_theme,
         layer_ui_kit::bounds_to_rect(view.bounds),

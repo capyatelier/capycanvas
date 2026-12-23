@@ -1120,7 +1120,7 @@ mod tests {
 
     #[test]
     fn phone_menu_layout_style_matches_theme_and_cache_reuses_arc() {
-        for theme in [CapyTheme::dark_default().for_phone_sheet(), CapyTheme::light_default().for_phone_sheet()] {
+        for theme in [CapyTheme::dark_default().for_phone_sheet_scale(layer_ui::PhoneSheetScale::Plain), CapyTheme::light_default().for_phone_sheet_scale(layer_ui::PhoneSheetScale::Plain)] {
             let from_metrics = theme.metrics.phone_menu_layout_style();
             let from_theme = phone_menu_style(&theme);
             assert_eq!(from_metrics.pad_x, from_theme.pad_x);

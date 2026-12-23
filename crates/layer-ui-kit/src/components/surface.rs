@@ -828,7 +828,7 @@ pub fn phone_drawer_natural_height(
         }
         return None;
     }
-    let outer_inset = if drawer.uses_phone_list_scale() {
+    let outer_inset = if drawer.phone_scale().drawer_scale().is_some() {
         0.0
     } else {
         (metrics.drawer.padding - metrics.spacing.panel_inset).max(0.0)
@@ -2140,7 +2140,7 @@ mod tests {
         use crate::components::phone_sheet::EdgeSheetSample;
         use layer_ui::{PhoneDrawerAnchor, PhoneLayout, PhoneSheetKind, WorkspacePreset};
 
-        let theme = CapyTheme::light_default().for_phone_sheet();
+        let theme = CapyTheme::light_default().for_phone_sheet_scale(layer_ui::PhoneSheetScale::Plain);
         let m = &theme.metrics;
         let dock = DockLayout::default();
         let drawer = ContentDrawer {

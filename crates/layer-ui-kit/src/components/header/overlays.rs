@@ -3296,7 +3296,7 @@ mod tests {
         let vp = [411.0, 891.0];
         let bounds = Rect::new(8.0, 380.0, 395.0, 503.0);
         let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
-        let theme = CapyTheme::dark_default().for_phone_sheet();
+        let theme = CapyTheme::dark_default().for_phone_sheet_scale(layer_ui::PhoneSheetScale::Plain);
         for (host, expect_close) in [
             (PanelHost::Embedded { parent: a11y::ROOT_NODE_ID, grip: None, phone_sheet: true }, false),
             (PanelHost::Embedded { parent: a11y::ROOT_NODE_ID, grip: None, phone_sheet: false }, true),

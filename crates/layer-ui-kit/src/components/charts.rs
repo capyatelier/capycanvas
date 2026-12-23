@@ -376,7 +376,7 @@ impl PropertyControlRects {
         let label = |width| Rect::new(row.x, row.y + m.spacing.md, width, m.typography.label.line_height);
         let (label, primary, secondary) = match &control.kind {
             PropertyKind::Number { .. } => (Rect::ZERO, Rect::new(row.x, row.y, row.width, m.slider_row_height()), None),
-            PropertyKind::Toggle => (label((row.width - prm::TOGGLE_TRAIL_RESERVE).max(prm::TOGGLE_LABEL_MIN_WIDTH)),
+            PropertyKind::Toggle => (label((row.width - (m.prop_toggle_width + m.spacing.xs).max(prm::TOGGLE_TRAIL_RESERVE)).max(prm::TOGGLE_LABEL_MIN_WIDTH)),
                 properties_toggle_rect(row.max_x(), row.y, m), None),
             PropertyKind::Choice { .. } => {
                 let w = choice_label_width;

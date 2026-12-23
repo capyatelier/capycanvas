@@ -1359,8 +1359,17 @@ impl CapyMetrics {
         }
     }
 
-    pub fn for_phone_brush_editor(self) -> Self {
+    pub fn for_phone_sheet_scale(self, scale: layer_ui::PhoneSheetScale) -> Self {
+        match scale {
+            layer_ui::PhoneSheetScale::Plain => self.for_phone_sheet(),
+            layer_ui::PhoneSheetScale::List => self.for_drawer(layer_ui::PhoneLayout::drawer_scale()),
+            layer_ui::PhoneSheetScale::Controls => self.for_phone_controls(),
+        }
+    }
+
+    fn for_phone_controls(self) -> Self {
         let mut out = self.for_drawer(layer_ui::PhoneLayout::drawer_scale());
+        out.drawer.palette_swatches_flush = true;
         out.form.brush_slider_slots = out.slider_row_slots();
         out.form.editor_pen_button = out.form.editor_pen_button.map(|v| out.drawer_scaled(v));
         out.form.chip_height = out.control_height;
@@ -1887,17 +1896,8 @@ impl CapyTheme {
         Self { metrics, ..*self }
     }
 
-    pub fn for_phone_brush_editor(&self) -> Self {
-        let metrics = self.metrics.for_phone_brush_editor();
-        Self {
-            tokens: Self::build_tokens(self.palette, metrics),
-            metrics,
-            ..*self
-        }
-    }
-
-    pub fn for_phone_sheet(&self) -> Self {
-        let metrics = self.metrics.for_phone_sheet();
+    pub fn for_phone_sheet_scale(&self, scale: layer_ui::PhoneSheetScale) -> Self {
+        let metrics = self.metrics.for_phone_sheet_scale(scale);
         Self {
             tokens: Self::build_tokens(self.palette, metrics),
             metrics,

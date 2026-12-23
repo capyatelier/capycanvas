@@ -82,6 +82,15 @@ pub enum DrawerDismissal {
 
 pub const SELECT_DRAWER_WIDTH: f32 = 224.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneSheetScale { Plain, List, Controls }
+
+impl PhoneSheetScale {
+    pub fn drawer_scale(self) -> Option<DrawerScale> {
+        (self != Self::Plain).then(PhoneLayout::drawer_scale)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DrawerPicker {
@@ -929,9 +938,15 @@ impl ContentDrawer {
             && (self.picker == Some(DrawerPicker::Filters)
                 || self.columns.iter().flatten().any(|&panel| panel == Panel::Adjustments))
     }
-    pub fn uses_phone_list_scale(&self) -> bool {
-        self.is_picker()
-            || self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Adjustments | Panel::FilterTypes | Panel::Layers))
+    pub fn phone_scale(&self) -> PhoneSheetScale {
+        let panels = || self.columns.iter().flatten();
+        if panels().any(|&panel| matches!(panel, Panel::ToolSettings | Panel::Color | Panel::Palettes | Panel::Sizes | Panel::Properties | Panel::Layers)) {
+            PhoneSheetScale::Controls
+        } else if self.is_picker() || panels().any(|&panel| matches!(panel, Panel::Adjustments | Panel::FilterTypes)) {
+            PhoneSheetScale::List
+        } else {
+            PhoneSheetScale::Plain
+        }
     }
     pub fn tile_scale_in(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
         match self.anchor {
@@ -948,7 +963,7 @@ impl ContentDrawer {
                 Some(DrawerScale::from_tile_height(style.size()[1]))
             }
             DrawerAnchor::Column { .. } => None,
-            DrawerAnchor::Phone { .. } => self.uses_phone_list_scale().then(PhoneLayout::drawer_scale),
+            DrawerAnchor::Phone { .. } => self.phone_scale().drawer_scale(),
         }
     }
     pub fn tile_scale(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<DrawerScale> {
@@ -1253,7 +1268,7 @@ impl ContentDrawer {
                 direction: sheet.edge,
                 columns,
                 tab_presentations: Vec::new(),
-                tile_scale: self.uses_phone_list_scale().then_some(scale.factor()),
+                tile_scale: self.phone_scale().drawer_scale().map(DrawerScale::factor),
                 corner_radius: Some(scale.corner_radius()),
                 color: None,
             };
@@ -2551,15 +2566,28 @@ mod tests {
     }
 
     #[test]
-    fn phone_list_scale_includes_layers_and_keeps_other_non_list_panels_unscaled() {
+    fn phone_drawer_scale_follows_panel_content() {
         let layout = WorkspacePreset::Illustrator.layout(Platform::Android);
         let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet };
-        let expected = Some(PhoneLayout::drawer_scale());
+        let scale = |drawer: &ContentDrawer| (drawer.phone_scale(), drawer.tile_scale(&layout, VIEWPORT));
 
-        for panel in [Panel::Layers, Panel::Adjustments, Panel::FilterTypes] {
+        for (panel, expected) in [
+            (Panel::ToolSettings, PhoneSheetScale::Controls),
+            (Panel::Color, PhoneSheetScale::Controls),
+            (Panel::Palettes, PhoneSheetScale::Controls),
+            (Panel::Sizes, PhoneSheetScale::Controls),
+            (Panel::Properties, PhoneSheetScale::Controls),
+            (Panel::Layers, PhoneSheetScale::Controls),
+            (Panel::Adjustments, PhoneSheetScale::List),
+            (Panel::FilterTypes, PhoneSheetScale::List),
+            (Panel::Navigator, PhoneSheetScale::Plain),
+            (Panel::Proof, PhoneSheetScale::Plain),
+            (Panel::Histogram, PhoneSheetScale::Plain),
+            (Panel::Waveform, PhoneSheetScale::Plain),
+            (Panel::Stats, PhoneSheetScale::Plain),
+        ] {
             let drawer = ContentDrawer::for_control(ToolbarControl::Panel { panel }, anchor).unwrap();
-            assert!(drawer.uses_phone_list_scale(), "{panel:?} must use phone list scale");
-            assert_eq!(drawer.tile_scale(&layout, VIEWPORT), expected, "{panel:?} phone tile_scale");
+            assert_eq!(scale(&drawer), (expected, expected.drawer_scale()), "{panel:?}");
         }
 
         for picker in [
@@ -2568,14 +2596,7 @@ mod tests {
             DrawerPicker::Select,
         ] {
             let drawer = ContentDrawer::for_picker(picker, anchor);
-            assert!(drawer.uses_phone_list_scale(), "{picker:?} must use phone list scale");
-            assert_eq!(drawer.tile_scale(&layout, VIEWPORT), expected, "{picker:?} phone tile_scale");
-        }
-
-        for panel in [Panel::Color, Panel::Palettes, Panel::ToolSettings, Panel::Properties] {
-            let drawer = ContentDrawer::for_control(ToolbarControl::Panel { panel }, anchor).unwrap();
-            assert!(!drawer.uses_phone_list_scale(), "{panel:?} must stay unscaled on phone");
-            assert!(drawer.tile_scale(&layout, VIEWPORT).is_none(), "{panel:?} phone tile_scale");
+            assert_eq!(scale(&drawer), (PhoneSheetScale::List, Some(PhoneLayout::drawer_scale())), "{picker:?}");
         }
     }
 }

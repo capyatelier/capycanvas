@@ -2420,7 +2420,7 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
         let (s, f) = (ctx.state(), ctx.frame());
         let Some(phone) = f.resolved.and_then(|r| r.phone.as_ref()) else { return };
         let Some(snap) = sheet_snap(ctx) else { return };
-        let sheet_theme = crate::phone::phone_sheet_theme(&f.theme);
+        let sheet_theme = crate::phone::sheet_theme(&f.theme, layer_ui::PhoneSheetKind::SettingsBar, snap);
         let open_menu = crate::overlays::open_canvas_menu(s);
         let key = ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings);
         let mut output = PanelRenderOutput::default();
