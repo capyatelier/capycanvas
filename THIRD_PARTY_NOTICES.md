@@ -157,6 +157,26 @@ grants, and their use does not imply endorsement.
   Flatpak project. The logo file states CC BY-SA 4.0 (the press page says CC BY
   3.0), so this badge is shared under CC BY-SA 4.0.
 
+## Starter paintings
+
+`assets/starter-drawings/` holds three public domain paintings the app adds to an
+empty gallery on first start. Each is resized to at most 2732 px and saved as WebP.
+They are credited on <https://capycanvas.art/credits/>.
+
+- Katsushika Hokusai, *The Suspension Bridge on the Border of Hida and Etchū
+  Provinces*, c. 1830.
+  The Metropolitan Museum of Art, JP2944, Open Access (CC0),
+  <https://www.metmuseum.org/art/collection/search/53192>. Cropped inside the
+  sheet edge.
+- Lyubov Popova, *Painterly Architectonic*, 1917. The Museum of Modern Art,
+  14.1958. Public domain photograph on Wikimedia Commons,
+  <https://commons.wikimedia.org/wiki/File:NY_Moma_popova_architectonic.JPG>.
+  Trimmed and brightened.
+- Juan Sánchez Cotán, *Quince, Cabbage, Melon, and Cucumber*, c. 1602. The San
+  Diego Museum of Art. Public domain scan on Wikimedia Commons,
+  <https://commons.wikimedia.org/wiki/File:S%C3%A1nchez_Cot%C3%A1n_(Bodeg%C3%B3n_con_membrillo,_repollo,_mel%C3%B3n_y_pepino).jpg>.
+  Color-matched to the museum's own image.
+
 ## Linux decoder confinement
 
 The unmodified crates.io `seccompiler` 0.5.0 uses Apache-2.0 OR BSD-3-Clause.
