@@ -3128,13 +3128,23 @@ mod tests {
         let wedge = candidates.into_iter().zip(hits).find_map(|(pos, hit)|
             hit.is_some_and(|h| h.contains("ToolbarSize(")).then_some(pos)
         ).expect("real mounted brush wedge hit");
-        let mut content = Vec::new();
-        router.handle(RouterInput::PointerMove { buttons: None, position_logical: wedge, scale: 1.0, modifiers: mods, time: InputTimestamp::same(500) },
-            |a| content.push(a));
-        router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0,
-            modifiers: mods, press_grant: None, time: InputTimestamp::same(505) }, |a| content.push(a));
-        router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0,
-            modifiers: mods, press_grant: None, time: InputTimestamp::same(510) }, |a| content.push(a));
+        let _ = action_rx.try_iter().count();
+        let _ = click(wedge, 500);
+        sync_only();
+        for msg in action_rx.try_iter() {
+            if let CapyAction(OwnerMsg::DispatchAsync { action, .. }) = msg {
+                let change = session.dispatch(action).unwrap();
+                seq += 1;
+                snap = snap.publish_session(&mut session, change, seq);
+            }
+        }
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_only();
+        let (_seq_moved, hits_moved) = take_latest_scene();
+        assert!(hits_moved.scene.hit_regions.1.is_none(), "a track click moves the knob without the preview");
+        shared.ui.present_frame(&hits_moved);
+        sync_only();
+        let mut content = click(wedge, 500 + 2 * ctk::DEFAULT_DOUBLE_CLICK_NS);
         sync_only();
         let (_seq_preview, hits_preview) = take_latest_scene();
         let transient = hits_preview.scene.hit_regions.1.expect("actual stationary wedge opens the nonmodal preview");

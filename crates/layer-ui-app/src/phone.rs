@@ -826,7 +826,7 @@ impl PhoneHostState {
     pub(crate) fn step_timers(&mut self, now_ns: u64, reduced: bool) -> bool {
         (self.last_now_ns, self.last_reduced) = (now_ns, reduced);
         let (_, pager_changed) = self.pager.step(self.pager.pending, now_ns, reduced);
-        let slider_changed = self.sliders.step(now_ns);
+        let slider_changed = self.sliders.step(now_ns, reduced);
         pager_changed || slider_changed
     }
 
@@ -1666,11 +1666,12 @@ impl PhoneSlidersComponent {
             });
             Some((idx, generation, bookmark_flags[idx], stamp))
         });
+        let held = inputs.read(move |ctx| ctx.state().phone.sliders.held_open().map(|index| (index, ctx.state().phone.slider_preview_generation(mount))));
         let sliders_effect = inputs.read(|ctx| ctx.frame().phone_sliders_effect);
         self.output.requested_toolbar_stamp = preview.is_some();
         inputs.publish(
-            (out, mount, layout, theme, loc, values, preview, sliders_effect),
-            |ctx, (out, mount, layout, theme, loc, values, preview, sliders_effect)| {
+            (out, mount, layout, theme, loc, values, preview, sliders_effect, held),
+            |ctx, (out, mount, layout, theme, loc, values, preview, sliders_effect, held)| {
                 let allocator = &ctx.state().allocator;
                 let rest_rects = [0, 1].map(|i| bounds_to_rect(layout.slider_rect(i)));
                 let titles = [0, 1].map(|i| {
@@ -1718,6 +1719,7 @@ impl PhoneSlidersComponent {
                     root_transform,
                     effect: sliders_effect,
                     preview,
+                    held,
                 });
                 ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Phone(parts));
             },
@@ -1787,7 +1789,7 @@ impl PhoneSlidersComponent {
                         && let Some((contact_id, setting_id, Some(reset_ref), true)) = contact
                         && event.is_double_click()
                     {
-                        let release = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced);
+                        let release = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, event.control_double_tap_ns(), reduced);
                         let _ = ctx.state_mut().phone.sliders.dismiss_preview(event.now_ns, reduced);
                         (ctx.state_mut().phone.slider_optimistic[idx], self.active_contact) = (None, None);
                         let fallback_value = match release {
@@ -1799,7 +1801,7 @@ impl PhoneSlidersComponent {
                             reset_ref, UiAction::ResetToolSetting { id: setting_id.into() }, Some(fallback),
                         ))).with_release().with_rebuild();
                     }
-                    (ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced), true, false, dragged)
+                    (ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, event.control_double_tap_ns(), reduced), true, false, dragged)
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => {
                     ctx.state_mut().phone.slider_held_lane = None;

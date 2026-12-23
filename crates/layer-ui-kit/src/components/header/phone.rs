@@ -216,6 +216,7 @@ pub struct PhoneSlidersContent<'a> {
     pub root_transform: TransformId,
     pub effect: EffectId,
     pub preview: Option<PhoneSliderPreviewMount<'a>>,
+    pub held: Option<(usize, u64)>,
 }
 
 pub struct PhoneGridNeighbor<'a> {
@@ -463,6 +464,11 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
             }
         });
 
+        let opener = |index: usize| hit_layouts[index].track_peek_hit.union(hit_layouts[index].touch_thumb_hit);
+        if let Some((index, generation)) = content.held {
+            let bounds = ctk_scene::PopupOutline::rectangular(opener(index));
+            out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: bounds.rect, bounds, consume_outside: false });
+        }
         if let Some(preview) = &content.preview
             && let Some(Some(entry)) = content.entries.get(preview.index)
             && !entry.rect.is_empty()
@@ -472,9 +478,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
             let bm_probe = LocalHit::probe(mount, bm_part.key());
             let bm_state = out.interaction_for_owned(&owner, &bm_probe, Some(bm_part.node()));
             let card_hit = controls.hit(PhonePart::SliderPreview);
-            let opener = hit_layouts[preview.index]
-                .track_peek_hit
-                .union(hit_layouts[preview.index].touch_thumb_hit);
+            let opener = opener(preview.index);
             let _ = mount_brush_slider_preview(
                 out,
                 theme,
@@ -737,6 +741,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
+            held: None,
             preview: None,
         };
         let ((parts, _slider_parts), commands) = capture_local([390.0, 844.0], |ctx| {
@@ -887,6 +892,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
+            held: None,
             preview: Some(PhoneSliderPreviewMount {
                 index: 0,
                 generation: 1,
@@ -1010,6 +1016,7 @@ mod tests {
                 ],
                 root_transform: TransformId::ROOT,
                 effect: EffectId::ROOT,
+                held: None,
                 preview: None,
             };
             let mut slider_parts_out = None;
@@ -1229,6 +1236,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
+            held: None,
             preview: None,
         };
 
@@ -1653,6 +1661,7 @@ mod tests {
                     entries,
                     root_transform: TransformId::ROOT,
                     effect: EffectId::ROOT,
+                    held: None,
                     preview: None,
                 };
                 let ((_, painted), _) = capture_local(viewport, |ctx| {
@@ -1708,6 +1717,7 @@ mod tests {
                 ],
                 root_transform: TransformId::ROOT,
                 effect: EffectId::ROOT,
+                held: None,
                 preview: Some(PhoneSliderPreviewMount {
                     index: preview_index,
                     generation: 1,

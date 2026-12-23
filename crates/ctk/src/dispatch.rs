@@ -285,6 +285,10 @@ impl PointerEvent {
 
     pub const fn is_double_click(&self) -> bool { self.click_count >= 2 }
 
+    pub const fn control_double_tap_ns(&self) -> u64 {
+        if matches!(self.source, PointerSource::Mouse { .. }) { self.double_click.interval_ns } else { self.policy.double_tap_ns() }
+    }
+
     pub const fn double_click_first(&self) -> Option<[f32; 2]> {
         match self.double_click_origins { Some((first, _)) => Some(first), None => None }
     }

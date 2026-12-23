@@ -820,7 +820,7 @@ mod tests {
         for action in down.into_ui_actions() { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 84.0);
         let painted = host.build_scene([1440.0, 900.0], 1.0, Some(true), 101);
-        assert!(painted.panels.requested_toolbar_stamp);
+        assert!(!painted.panels.requested_toolbar_stamp, "a track press shows no preview until it moves");
         let thumb_position = |frame: &crate::BuiltScene| frame.scene.transforms.get(thumb).unwrap().translation;
         let fill = resolve_slider_fill_and_text(&numeric, 84.0).0;
         assert_eq!(thumb_position(&painted), ctk::widget::slider::slider_thumb_offset(track, vertical, fill).map(f32::trunc));
@@ -861,6 +861,8 @@ mod tests {
         let pen_up = host.pen_event_with_tool(8, ContactPhase::Up, pos, [1440.0, 900.0], 611_000_000);
         for action in pen_up.into_ui_actions() { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 84.0);
+        assert!(!host.build_scene([1440.0, 900.0], 1.0, Some(true), 611_100_000).panels.requested_toolbar_stamp, "a track tap moves the knob without the preview");
+        for phase in [ContactPhase::Down, ContactPhase::Up] { let _ = host.pen_event_with_tool(8, phase, pos, [1440.0, 900.0], 611_200_000); }
         let transient = host.build_scene([1440.0, 900.0], 1.0, Some(true), 612_000_000);
         assert!(transient.panels.requested_toolbar_stamp);
         let canvas = [720.0, 450.0];
@@ -937,7 +939,8 @@ mod tests {
         }).flatten()).expect("horizontal toolbar wedge");
         let pos = [track.x + track.width * 0.5, track.y + track.height * 0.5];
         let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, vp, 100));
-        for action in down.into_ui_actions() { session.dispatch(action).unwrap(); }
+        let held = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [pos[0], pos[1] + 6.0], vp, 100));
+        for action in down.into_ui_actions().chain(held.into_ui_actions()) { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 84.0);
         host.update_snapshot(snapshot(&mut session), 101);
         host.set_toolbar_stamp(Some((77_778, 128, 128, 84.0, 1.0)));
@@ -1122,8 +1125,8 @@ mod tests {
                     }
                 }).flatten()).expect("sketch brush slider opener");
                 let open_pos = [opener.x + opener.width * 0.5, opener.y + opener.height * 0.5];
-                for phase in [PointerPhase::Down, PointerPhase::Up] {
-                    now += 10_000_000;
+                for phase in [PointerPhase::Down, PointerPhase::Up].into_iter().cycle().take(if open_cap { 2 } else { 4 }) {
+                    now += if phase == PointerPhase::Down { 1_000_000_000 } else { 10_000_000 };
                     let out = host.dispatch_pointer(PointerEvent::from_source(source, phase, open_pos, vp, now));
                     publish(&mut host, &mut session, &mut snap, out, &mut now, &mut seq);
                     build(&mut host, &mut now, &mut seq);
@@ -2058,6 +2061,7 @@ mod tests {
         }).expect("painter preset mounts brush size slider");
         let press_pos = [slider_rect.x + slider_rect.width * 0.5, slider_rect.y + slider_rect.height * 0.5];
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, press_pos, vp, 10));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [press_pos[0], press_pos[1] - 10.0], vp, 15));
         let built = host.build_scene(vp, 1.0, Some(false), 20);
 
         let transient = built.scene.hit_regions.1.as_ref().expect("brush preview publishes NonmodalTransient");
@@ -2183,7 +2187,7 @@ mod tests {
                 }).expect("docked ControlInput::Down");
                 for a in down_acts { session.dispatch(a).unwrap(); }
                 let built = publish(&mut session, &mut host, vp, 12);
-                assert!(built.panels.requested_toolbar_stamp, "{d_name}/{vp_name}: 12 mm finger press opens preview card");
+                assert!(!built.panels.requested_toolbar_stamp, "{d_name}/{vp_name}: 12 mm finger press shows no preview until it moves");
                 let snapped_y = knob_along(&numeric, geom, session.state().brush.diameter);
                 assert!(
                     (snapped_y - press_pos[1]).abs() <= 2.5,

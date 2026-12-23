@@ -193,9 +193,10 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
             .expect("sketch toolbar brush size slider");
         let slider_pos = [slider.rect[0] + slider.rect[2] * 0.5, slider.rect[1] + slider.rect[3] * 0.5];
 
+        let later = std::cell::Cell::new(0);
         let tap = |router: &mut InputRouter, pos: [f32; 2], slot: i32| {
             let stamp = || {
-                let ns = shared.now_ns();
+                let ns = shared.now_ns() + later.get();
                 InputTimestamp::new(ns, ns)
             };
             if is_touch {
@@ -223,10 +224,13 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
             }
         };
 
-        tap(&mut router, slider_pos, 1);
-        present(&mut last_scene);
-        pump_actions(&mut session, &mut snap, &mut seq);
-        present(&mut last_scene);
+        for gap in [0, ctk::GesturePolicy::logical(1.0).double_tap_ns().max(ctk::DEFAULT_DOUBLE_CLICK_NS)] {
+            later.set(gap);
+            tap(&mut router, slider_pos, 1);
+            present(&mut last_scene);
+            pump_actions(&mut session, &mut snap, &mut seq);
+            present(&mut last_scene);
+        }
 
         let scene = last_scene.as_ref().expect("preview scene");
         let transient = scene.hit_regions.1.expect("brush slider preview nonmodal transient");

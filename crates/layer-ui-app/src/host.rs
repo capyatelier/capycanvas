@@ -353,6 +353,10 @@ pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, stat
         ctk::hash_key("phone-name-bar-wake"),
         state.phone.pager.name_bar.borrow().wake_at_ns().map(|at| (at, ctk::Update::consumed().with_rebuild())),
     );
+    components.schedule(
+        ctk::hash_key("phone-slider-park-wake"),
+        state.phone.sliders.wake_at_ns().map(|at| (at, ctk::Update::consumed().with_rebuild())),
+    );
 }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, u32, CapyTheme);
 
