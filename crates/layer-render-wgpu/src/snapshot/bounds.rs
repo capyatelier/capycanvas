@@ -70,7 +70,7 @@ impl SnapshotGpu {
         let view = scene.view();
         let canvas = view.composition().size;
         let mut candidates = if let Some(target @ SourceTarget::Paint(_)) = target {
-            vec![local_hull(view, target)?]
+            vec![local_hull(view, target, &control).await?]
         } else if request.scope == ContentScope::Canvas || target.is_some() { vec![Rect::from_extent(canvas)] }
         else {
             let mut candidates = Vec::new();
@@ -80,8 +80,13 @@ impl SnapshotGpu {
                 let next = match occurrence.content {
                     OccurrenceContent::Paint(h) => {
                         let target = SourceTarget::Paint(h);
-                        local_hull(view, target)?.translated(layer_core::offsets::point(view.target_offset(target)))
-                            .outset(view.paint(h).unwrap().raster.wait_data()?.watercolor.map_or(0., |style| 2. * style.edge_width.clamp(1.,16.)))
+                        let watercolor = control
+                            .await_raster(&view.paint(h).unwrap().raster)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .watercolor;
+                        local_hull(view, target, &control).await?.translated(layer_core::offsets::point(view.target_offset(target)))
+                            .outset(watercolor.map_or(0., |style| 2. * style.edge_width.clamp(1.,16.)))
                     },
                     OccurrenceContent::Objects(_) => scene::Scene::object_content_bounds(view,handle).to_rect(),
                     OccurrenceContent::Effect(_) if view.effect(handle).is_some_and(|e| e.program.kind == layer_core::EffectKind::Generator) => Rect::from_extent(original_extent), _ => Rect::EMPTY,
@@ -132,7 +137,7 @@ impl SnapshotGpu {
         scene.offset = std::array::from_fn(|axis| scene.offset[axis] - f64::from(origin[axis]));
         const BATCH: usize = 8;
         let scope = scene.scope.clone();
-        let mut snapshot = SnapshotRenderer::construct(Arc::new(scene), scope, control.clone(), self).map_err(|e| e.to_string())?;
+        let mut snapshot = SnapshotRenderer::construct_async(Arc::new(scene), scope, control.clone(), self).await.map_err(|e| e.to_string())?;
         snapshot.planned_pixel_bytes = PLANNED_PIXEL_BYTES / BATCH as u64;
         snapshot.extent = extent;
         if target.is_none() { snapshot.prepare_effect_analysis_async(scene::Output::Artwork(None)).await?; }
@@ -200,9 +205,12 @@ async fn read_bounds(device: &PipelineDevice, queue: &wgpu::Queue, output: &wgpu
     Ok(std::array::from_fn(|i| u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap())))
 }
 
-fn local_hull(scene: SceneView<'_>, target: SourceTarget) -> Result<Rect, String> {
+async fn local_hull(scene: SceneView<'_>, target: SourceTarget, control: &CaptureControl) -> Result<Rect, String> {
     let mut bounds = scene.paint_base(target).map_or(Rect::EMPTY, |base| source_access::paint_base_bounds(base).to_rect());
-    let raster = scene.raster(target).ok_or("Missing raster source")?.wait_data()?;
+    let raster = control
+        .await_raster(scene.raster(target).ok_or("Missing raster source")?)
+        .await
+        .map_err(|e| e.to_string())?;
     for key in raster.tiles.keys().filter(|key| key.plane == RasterPlane::Color) { bounds = bounds.union(page_rect(key.coordinate).to_rect()); }
     Ok(bounds.intersect(Rect::from_extent(scene.target_extent(target))))
 }

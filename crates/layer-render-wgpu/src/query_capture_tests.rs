@@ -65,8 +65,8 @@ fn bounded_query_budget_splitting_preserves_each_pixel_once_across_windows_and_t
     let extent=[1033,517];let (gpu,mut capture,output)=query(extent,CaptureControl::default());
     let oracle=Oracle::new(&gpu.device);let reserved=oracle.counts.size()+16;
     capture.planned_pixel_bytes=0;
-    let small=required(capture.prepare_region_gpu([0,0,256,256],reserved));
-    let large=required(capture.prepare_region_gpu([0,0,1024,517],reserved));
+    let small=required(pollster::block_on(capture.prepare_region_gpu([0,0,256,256],reserved)));
+    let large=required(pollster::block_on(capture.prepare_region_gpu([0,0,1024,517],reserved)));
     assert!(large>small);capture.planned_pixel_bytes=small+(large-small)/2;
     let mut visited=vec![0u8;(extent[0]*extent[1]) as usize];
     let mut expected=[0u32;3];

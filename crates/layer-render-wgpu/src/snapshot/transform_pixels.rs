@@ -28,10 +28,13 @@ impl SnapshotGpu {
         control: CaptureControl,
     ) -> Result<(RasterRevision, RasterRevision), String> {
         let target = plan.capture_target();
-        let mut snapshot = SnapshotRenderer::construct(scene.clone(), SceneScope::Raw(target), control.clone(), self).map_err(|e| e.to_string())?;
+        let mut snapshot = SnapshotRenderer::construct_async(scene.clone(), SceneScope::Raw(target), control.clone(), self).await.map_err(|e| e.to_string())?;
         if let Some(handle) = plan.coverage {
             let target = SourceTarget::Coverage(handle);
-            let data = scene.view().raster(target).ok_or("Missing linked coverage")?.wait_data_cancellable(control.cancellation_flag())?;
+            let data = control
+                .await_raster(scene.view().raster(target).ok_or("Missing linked coverage")?)
+                .await
+                .map_err(|e| e.to_string())?;
             snapshot.backing.insert(target, data);
         }
         let extent = plan.extent;

@@ -78,7 +78,7 @@ impl SnapshotGpu {
             geometry: layer_core::ImageTransform { placement, ..Default::default() },
             origin: [0; 2], extent, paint: Some(paint), coverage: None,
         };
-        let mut snapshot = SnapshotRenderer::construct(document.snapshot(), SceneScope::Raw(target), control.clone(), self).map_err(|e| e.to_string())?;
+        let mut snapshot = SnapshotRenderer::construct_async(document.snapshot(), SceneScope::Raw(target), control.clone(), self).await.map_err(|e| e.to_string())?;
         snapshot.extent = extent;
         snapshot.set_raw_plan(plan.clone());
         let placements = snapshot.raw_plan.as_ref().unwrap().sources.clone();

@@ -68,12 +68,7 @@ impl SnapshotGpu {
     pub(crate) async fn bake_analysis(&self, input: crate::effect_analysis::BakeInput, control: CaptureControl)
         -> Result<crate::effect_analysis::Candidate, String> {
         control.check().map_err(|e| e.to_string())?;
-        #[cfg(target_arch = "wasm32")]
-        if let Some(waiter) = &self.analysis_backing_waiter {
-            let scene = input.scene.view().with_scope(&input.scope).with_offset(input.offset).snapshot();
-            waiter(Arc::new(scene), control.clone()).await?;
-        }
-        let mut snapshot = SnapshotRenderer::construct(input.scene, input.scope, control.clone(), self).map_err(|e| e.to_string())?;
+        let mut snapshot = SnapshotRenderer::construct_async(input.scene, input.scope, control.clone(), self).await.map_err(|e| e.to_string())?;
         snapshot.offset = input.offset;
         snapshot.extent = input.extent;
         snapshot.renderer.ensure_document_metadata(input.extent, snapshot.scene.view().with_scope(&snapshot.scope).with_offset(input.offset)).map_err(|e| e.to_string())?;
@@ -109,7 +104,7 @@ impl SnapshotGpu {
                 let region = regions[&target];
                 for (key, tile) in data.tiles.iter().filter(|(key, _)| !page_rect(key.coordinate).intersect(region).is_empty()) {
                     control.check().map_err(|e| e.to_string())?;
-                    let blob = tile.wait_backing_cancellable(control.cancellation_flag())?;
+                    let blob = control.await_tile(tile).await.map_err(|e| e.to_string())?;
                     #[cfg(not(target_arch="wasm32"))]
                     let page=r.restore_mask_page(&blob,tile.content_version()).map_err(|e|e.to_string())?;
                     #[cfg(target_arch="wasm32")]

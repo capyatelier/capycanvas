@@ -76,10 +76,6 @@ async fn run(gpu: snapshot::SnapshotGpu, request: Request, control: snapshot::Ca
         Request::Bake(input) => gpu.bake_analysis(input, control).await,
     }
 }
-#[cfg(target_arch = "wasm32")]
-pub type BackingWaiter = std::rc::Rc<dyn Fn(Arc<SceneSnapshot>, snapshot::CaptureControl)
-    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>>;
-
 impl WgpuRasterizer {
     pub fn apply_effect_analysis(&mut self, candidate: Candidate) {
         for entry in candidate.entries {
@@ -92,8 +88,6 @@ impl WgpuRasterizer {
         self.analysis_dirty = true;
         if let Some(scene) = &mut self.scene { scene.analysis_changed(); }
     }
-    #[cfg(target_arch = "wasm32")]
-    pub fn set_analysis_backing_waiter(&mut self, waiter: BackingWaiter) { self.analysis_backing_waiter = Some(waiter); }
 }
 
 impl WgpuRasterizer {

@@ -86,9 +86,7 @@ impl SnapshotGpu {
     }
     pub(super) async fn artwork_capture(&self, request: &layer_core::ArtworkQuery, control: CaptureControl) -> Result<(SnapshotRenderer, scene::Output), String> {
         let (scene, scope, output) = Self::artwork_scene(request)?;
-        #[cfg(target_arch = "wasm32")]
-        if let Some(waiter) = &self.analysis_backing_waiter { waiter(scene.clone(), control.clone()).await?; }
-        let mut snapshot = SnapshotRenderer::construct(scene, scope, control, self).map_err(|e| e.to_string())?;
+        let mut snapshot = SnapshotRenderer::construct_async(scene, scope, control, self).await.map_err(|e| e.to_string())?;
         snapshot.planned_pixel_bytes = 256 * 1024 * 1024;
         Ok((snapshot, output))
     }

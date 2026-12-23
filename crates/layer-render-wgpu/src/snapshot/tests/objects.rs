@@ -127,7 +127,7 @@ fn export_sources_fit_one_aligned_capture_window_instead_of_the_whole_document()
         layer_core::DeviceMemoryFacts {budget_bytes:Some(1<<40),..Default::default()},budget).unwrap();
     let mut reader=hardware.snapshot_gpu().capture_scene(doc.snapshot(),SceneScope::All,Default::default()).unwrap();
     for region in [[256,256,512,256],[0,0,1024,1024]] {
-        let (renderer,_,_,encoder)=reader.prepare_region_gpu(region,0).unwrap();
+        let (renderer,_,_,encoder)=pollster::block_on(reader.prepare_region_gpu(region,0)).unwrap();
         let slots=renderer.memory.unit()/crate::scene::sources::NORMALIZED_PAGE_BYTES;
         assert!(slots>=28*2,"each photo's aligned 512x256 capture window reads its own two tiles: {slots} slots");
         assert!(slots<28*2*2,"the capture demands one window's tiles, not the whole document: {slots} slots");

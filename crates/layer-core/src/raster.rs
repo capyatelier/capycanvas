@@ -10,7 +10,7 @@ pub use contents::{CanonicalName, CanonicalWriter, ContentName, ContentStamp, Co
 use std::time::Duration;
 use std::{
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -40,6 +40,71 @@ pub fn page_count(bounds: crate::Rect, extent: [u32; 2]) -> u64 {
     span(bounds.min.x, bounds.max.x, extent[0]) * span(bounds.min.y, bounds.max.y, extent[1])
 }
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(if cfg!(feature = "software-adapter-tests") { 180 } else { 30 });
+
+#[cfg(not(target_arch = "wasm32"))]
+mod deadline_timer {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Condvar, Mutex, Weak};
+    use std::time::Instant;
+
+    struct Deadlines {
+        running: bool,
+        next_id: u64,
+        entries: BTreeMap<(Instant, u64), Weak<dyn Fn() + Send + Sync>>,
+    }
+
+    static DEADLINES: Mutex<Deadlines> = Mutex::new(Deadlines { running: false, next_id: 0, entries: BTreeMap::new() });
+    static CHANGED: Condvar = Condvar::new();
+
+    fn run() {
+        let mut deadlines = DEADLINES.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            let first = deadlines.entries.first_key_value().map(|(&(deadline, _), _)| deadline);
+            deadlines = match first {
+                Some(deadline) if deadline <= now => {
+                    let wake = deadlines.entries.pop_first().and_then(|(_, wake)| wake.upgrade());
+                    drop(deadlines);
+                    if let Some(wake) = wake {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+                    }
+                    DEADLINES.lock().unwrap()
+                }
+                Some(deadline) => CHANGED.wait_timeout(deadlines, deadline.saturating_duration_since(now)).unwrap().0,
+                None => CHANGED.wait(deadlines).unwrap(),
+            };
+        }
+    }
+
+    pub(super) struct ScheduledWake((Instant, u64));
+
+    impl ScheduledWake {
+        pub(super) fn schedule(deadline: Instant, wake: &Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+            let mut deadlines = DEADLINES.lock().unwrap();
+            if !deadlines.running {
+                std::thread::Builder::new().name("capy-raster-deadline".into()).spawn(run).ok()?;
+                deadlines.running = true;
+            }
+            let key = (deadline, deadlines.next_id);
+            deadlines.next_id += 1;
+            if deadlines.entries.first_key_value().is_none_or(|(&first, _)| key < first) {
+                CHANGED.notify_one();
+            }
+            deadlines.entries.insert(key, Arc::downgrade(wake));
+            Some(Self(key))
+        }
+
+        pub(super) fn armed(&self) -> bool {
+            DEADLINES.lock().unwrap().entries.contains_key(&self.0)
+        }
+    }
+
+    impl Drop for ScheduledWake {
+        fn drop(&mut self) {
+            DEADLINES.lock().unwrap().entries.remove(&self.0);
+        }
+    }
+}
 static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TILE_OWNER: AtomicU64 = AtomicU64::new(1);
 fn next_tile_owner() -> u64 {
@@ -73,8 +138,7 @@ struct Publication<T> {
     id: u64,
     value: Mutex<Option<Result<Arc<T>, RasterFailure>>>,
     ready: Condvar,
-    #[cfg(target_arch="wasm32")]
-    wakers:Mutex<Vec<std::task::Waker>>,
+    wakers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
 }
 impl<T> Default for Publication<T> {
     fn default() -> Self {
@@ -82,8 +146,7 @@ impl<T> Default for Publication<T> {
             id: ContentName::fresh().0,
             value: Mutex::new(None),
             ready: Condvar::new(),
-            #[cfg(target_arch="wasm32")]
-            wakers:Mutex::new(Vec::new()),
+            wakers: Mutex::new(Vec::new()),
         }
     }
 }
@@ -98,10 +161,10 @@ impl<T> Publication<T> {
         }
         *state = Some(value);
         self.ready.notify_all();
-        #[cfg(target_arch="wasm32")]
-        {
-            let wakers=std::mem::take(&mut *self.wakers.lock().unwrap());drop(state);
-            for waker in wakers {waker.wake();}
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
+        drop(state);
+        for wake in wakers.iter().filter_map(Weak::upgrade) {
+            wake();
         }
         Ok(())
     }
@@ -114,21 +177,88 @@ impl<T> Publication<T> {
     fn wait(&self) -> Result<Arc<T>, String> {
         self.wait_cancellable(None)
     }
-    #[cfg(target_arch="wasm32")]
-    async fn wait_async(&self)->Result<Arc<T>,String> {
+    async fn wait_async(&self) -> Result<Arc<T>, String> {
+        self.wait_async_cancellable(None).await
+    }
+    async fn wait_async_cancellable(&self, cancelled: Option<&AtomicBool>) -> Result<Arc<T>, String> {
+        self.wait_async_with_timeout(
+            cancelled,
+            #[cfg(not(target_arch = "wasm32"))]
+            CAPTURE_TIMEOUT,
+        )
+        .await
+    }
+    async fn wait_async_with_timeout(
+        &self,
+        cancelled: Option<&AtomicBool>,
+        #[cfg(not(target_arch = "wasm32"))] timeout: Duration,
+    ) -> Result<Arc<T>, String> {
+        struct Waiting {
+            slot: Arc<Mutex<Option<std::task::Waker>>>,
+            _wake: Arc<dyn Fn() + Send + Sync>,
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: Option<deadline_timer::ScheduledWake>,
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let limit = std::time::Instant::now() + timeout;
+        let mut waiting: Option<Waiting> = None;
+        let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
         std::future::poll_fn(|context| {
-            let state=self.value.lock().map_err(|_|"Raster publication failed");
-            match state {
-                Err(error)=>std::task::Poll::Ready(Err(error.into())),
-                Ok(state)=>match &*state {
-                    Some(value)=>std::task::Poll::Ready(value.clone().map_err(|failure|failure.to_string())),
-                    None=>{
-                        let mut wakers=self.wakers.lock().unwrap();
-                        if !wakers.iter().any(|waker|waker.will_wake(context.waker())) {wakers.push(context.waker().clone());}
-                        std::task::Poll::Pending
-                    },
-                },
+            let Ok(state) = self.value.lock() else {
+                return std::task::Poll::Ready(Err("Raster publication failed".into()));
+            };
+            if is_cancelled() {
+                return std::task::Poll::Ready(Err("Raster capture cancelled".into()));
             }
+            if let Some(value) = &*state {
+                return std::task::Poll::Ready(value.clone().map_err(|failure| failure.to_string()));
+            }
+            let waker = context.waker().clone();
+            let replaced = match &waiting {
+                Some(waiting) => waiting.slot.lock().unwrap().replace(waker),
+                None => {
+                    let slot = Arc::new(Mutex::new(Some(waker)));
+                    let wake: Arc<dyn Fn() + Send + Sync> = {
+                        let slot = Arc::clone(&slot);
+                        Arc::new(move || {
+                            let waker = slot.lock().unwrap().take();
+                            if let Some(waker) = waker {
+                                waker.wake();
+                            }
+                        })
+                    };
+                    let mut wakers = self.wakers.lock().unwrap();
+                    wakers.retain(|wake| wake.strong_count() != 0);
+                    wakers.push(Arc::downgrade(&wake));
+                    drop(wakers);
+                    if let Some(flag) = cancelled {
+                        crate::cancellable::wake_on_cancel(flag, &wake);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let deadline = deadline_timer::ScheduledWake::schedule(limit, &wake);
+                    waiting = Some(Waiting {
+                        slot,
+                        _wake: wake,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        deadline,
+                    });
+                    None
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let expired = waiting.as_ref().is_some_and(|waiting| waiting.deadline.as_ref().is_none_or(|deadline| !deadline.armed()));
+            #[cfg(target_arch = "wasm32")]
+            let expired = false;
+            let ended = if is_cancelled() {
+                Some("Raster capture cancelled")
+            } else if expired {
+                Some("Raster capture did not complete")
+            } else {
+                None
+            };
+            drop(state);
+            drop(replaced);
+            ended.map_or(std::task::Poll::Pending, |error| std::task::Poll::Ready(Err(error.into())))
         }).await
     }
     #[cfg(target_arch = "wasm32")]
@@ -528,8 +658,12 @@ impl RasterTile {
     pub fn wait_backing(&self) -> Result<Arc<TileBlob>, String> {
         self.0.data.wait()
     }
-    #[cfg(target_arch="wasm32")]
-    pub async fn await_backing(&self)->Result<Arc<TileBlob>,String> {self.0.data.wait_async().await}
+    pub async fn await_backing(&self) -> Result<Arc<TileBlob>, String> {
+        self.0.data.wait_async().await
+    }
+    pub async fn await_backing_cancellable(&self, cancelled: &AtomicBool) -> Result<Arc<TileBlob>, String> {
+        self.0.data.wait_async_cancellable(Some(cancelled)).await
+    }
     pub fn wait_backing_cancellable(&self, cancelled: &AtomicBool) -> Result<Arc<TileBlob>, String> {
         self.0.data.wait_cancellable(Some(cancelled))
     }
@@ -746,8 +880,12 @@ impl RasterRevision {
     pub fn wait_data(&self) -> Result<Arc<RasterData>, String> {
         self.0.data.wait()
     }
-    #[cfg(target_arch="wasm32")]
-    pub async fn await_data(&self)->Result<Arc<RasterData>,String> {self.0.data.wait_async().await}
+    pub async fn await_data(&self) -> Result<Arc<RasterData>, String> {
+        self.0.data.wait_async().await
+    }
+    pub async fn await_data_cancellable(&self, cancelled: &AtomicBool) -> Result<Arc<RasterData>, String> {
+        self.0.data.wait_async_cancellable(Some(cancelled)).await
+    }
     pub fn wait_data_cancellable(&self, cancelled: &AtomicBool) -> Result<Arc<RasterData>, String> {
         self.0.data.wait_cancellable(Some(cancelled))
     }
@@ -1217,5 +1355,371 @@ mod tests {
         let mut tail = blob.compressed_on_worker().map(|range| range.into_arc()).unwrap().to_vec();
         tail.push(0);
         assert!(TileBlob::from_compressed(blob.descriptor, blob.content_digest().unwrap(), tail.into()).is_err());
+    }
+    #[test]
+    fn await_backing_and_data_yield_until_published_or_cancelled() {
+        use std::future::Future;
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::AcqRel); }
+            fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::AcqRel); }
+        }
+
+        let descriptor = RasterPlane::Color.descriptor(Default::default());
+        let bytes = vec![64u8; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
+        let blob = TileBlob::encode(descriptor, &bytes).unwrap();
+        let revision = RasterRevision::pending();
+        let tile = RasterTile::pending(descriptor);
+        let cancelled = AtomicBool::new(false);
+
+        let rev_waker_count = Arc::new(CountWake(AtomicUsize::new(0)));
+        let rev_waker = Waker::from(rev_waker_count.clone());
+        let mut rev_cx = Context::from_waker(&rev_waker);
+        let mut rev_fut = std::pin::pin!(revision.await_data_cancellable(&cancelled));
+        assert!(matches!(rev_fut.as_mut().poll(&mut rev_cx), Poll::Pending));
+        assert_eq!(rev_waker_count.0.load(Ordering::Acquire), 0);
+
+        let key = TileKey { plane: RasterPlane::Color, coordinate: [0, 0] };
+        let data = RasterData { tiles: RasterTiles::from([(key, tile.clone())]), watercolor: None };
+        revision.publish(Ok(data)).unwrap();
+        assert_eq!(rev_waker_count.0.load(Ordering::Acquire), 1);
+        let resolved = match rev_fut.as_mut().poll(&mut rev_cx) {
+            Poll::Ready(Ok(data)) => data,
+            other => panic!("expected published RasterData, got {other:?}"),
+        };
+        assert_eq!(resolved.tiles.len(), 1);
+
+        let tile_waker_count = Arc::new(CountWake(AtomicUsize::new(0)));
+        let tile_waker = Waker::from(tile_waker_count.clone());
+        let mut tile_cx = Context::from_waker(&tile_waker);
+        let mut tile_fut = std::pin::pin!(tile.await_backing_cancellable(&cancelled));
+        assert!(matches!(tile_fut.as_mut().poll(&mut tile_cx), Poll::Pending));
+        assert_eq!(tile_waker_count.0.load(Ordering::Acquire), 0);
+
+        tile.publish(Ok(blob)).unwrap();
+        assert_eq!(tile_waker_count.0.load(Ordering::Acquire), 1);
+        match tile_fut.as_mut().poll(&mut tile_cx) {
+            Poll::Ready(Ok(ready_blob)) => assert_eq!(ready_blob.descriptor, descriptor),
+            other => panic!("expected published TileBlob, got {other:?}"),
+        }
+
+        let cancel_flag = AtomicBool::new(false);
+        let rev_cancel_count = Arc::new(CountWake(AtomicUsize::new(0)));
+        let rev_cancel_waker = Waker::from(rev_cancel_count.clone());
+        let mut rev_cancel_cx = Context::from_waker(&rev_cancel_waker);
+        let tile_cancel_count = Arc::new(CountWake(AtomicUsize::new(0)));
+        let tile_cancel_waker = Waker::from(tile_cancel_count.clone());
+        let mut tile_cancel_cx = Context::from_waker(&tile_cancel_waker);
+        let pending_rev = RasterRevision::pending();
+        let pending_tile = RasterTile::pending(descriptor);
+        let mut rev_cancel_fut = std::pin::pin!(pending_rev.await_data_cancellable(&cancel_flag));
+        let mut tile_cancel_fut = std::pin::pin!(pending_tile.await_backing_cancellable(&cancel_flag));
+        assert!(matches!(rev_cancel_fut.as_mut().poll(&mut rev_cancel_cx), Poll::Pending));
+        assert!(matches!(tile_cancel_fut.as_mut().poll(&mut tile_cancel_cx), Poll::Pending));
+        assert!(matches!(
+            std::pin::pin!(revision.await_data_cancellable(&cancel_flag)).as_mut().poll(&mut rev_cancel_cx),
+            Poll::Ready(Ok(_))
+        ));
+        crate::cancel(&cancel_flag);
+        assert_eq!(rev_cancel_count.0.load(Ordering::Acquire), 1);
+        assert_eq!(tile_cancel_count.0.load(Ordering::Acquire), 1);
+        assert!(matches!(rev_cancel_fut.as_mut().poll(&mut rev_cancel_cx), Poll::Ready(Err(_))));
+        assert!(matches!(tile_cancel_fut.as_mut().poll(&mut tile_cancel_cx), Poll::Ready(Err(_))));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_async_waits_expire_without_cancellation_or_manual_repolling() {
+        use std::sync::{Arc, atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let descriptor = RasterPlane::Color.descriptor(Default::default());
+        let timeout = Duration::from_millis(40);
+
+        let root_cancelled = Arc::new(AtomicBool::new(false));
+        let unpublished_root = RasterRevision::pending();
+        let (root_tx, root_rx) = mpsc::channel();
+        let root_flag = Arc::clone(&root_cancelled);
+        let root_clone = unpublished_root.clone();
+        let root_started = Instant::now();
+        let root_thread = std::thread::spawn(move || {
+            let res = pollster::block_on(
+                root_clone.0.data.wait_async_with_timeout(Some(&root_flag), timeout),
+            );
+            let _ = root_tx.send(res);
+        });
+        let root_result = match root_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = unpublished_root.publish(Err("test timeout".into()));
+                let _ = root_thread.join();
+                panic!("unpublished native root wait hung past its deadline without waking");
+            }
+        };
+        let root_elapsed = root_started.elapsed();
+        root_thread.join().unwrap();
+        assert_eq!(
+            root_result.unwrap_err(),
+            "Raster capture did not complete",
+            "unpublished native root wait must time out cleanly without cancellation or manual repolling"
+        );
+        assert!(root_elapsed >= Duration::from_millis(25) && root_elapsed < Duration::from_secs(2), "unexpected root timeout duration: {root_elapsed:?}");
+        assert!(!root_cancelled.load(Ordering::Acquire));
+
+        let tile_cancelled = Arc::new(AtomicBool::new(false));
+        let unpublished_tile = RasterTile::pending(descriptor);
+        let (tile_tx, tile_rx) = mpsc::channel();
+        let tile_flag = Arc::clone(&tile_cancelled);
+        let tile_clone = unpublished_tile.clone();
+        let tile_started = Instant::now();
+        let tile_thread = std::thread::spawn(move || {
+            let res = pollster::block_on(
+                tile_clone.0.data.wait_async_with_timeout(Some(&tile_flag), timeout),
+            );
+            let _ = tile_tx.send(res);
+        });
+        let tile_result = match tile_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = unpublished_tile.publish(Err("test timeout".into()));
+                let _ = tile_thread.join();
+                panic!("unpublished native tile wait hung past its deadline without waking");
+            }
+        };
+        let tile_elapsed = tile_started.elapsed();
+        tile_thread.join().unwrap();
+        assert_eq!(
+            tile_result.unwrap_err(),
+            "Raster capture did not complete",
+            "unpublished native tile wait must time out cleanly without cancellation or manual repolling"
+        );
+        assert!(tile_elapsed >= Duration::from_millis(25) && tile_elapsed < Duration::from_secs(2), "unexpected tile timeout duration: {tile_elapsed:?}");
+        assert!(!tile_cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn abandoned_waits_on_a_stalled_raster_release_their_wakers() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Wake, Waker};
+
+        struct Woken(AtomicUsize);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let revision = RasterRevision::pending();
+        let tile = RasterTile::pending(RasterPlane::Color.descriptor(Default::default()));
+        for cancel in [false, true, false, true] {
+            let woken = Arc::new(Woken(AtomicUsize::new(0)));
+            {
+                let cancelled = AtomicBool::new(false);
+                let waker = Waker::from(Arc::clone(&woken));
+                let mut context = Context::from_waker(&waker);
+                let mut data = std::pin::pin!(revision.await_data_cancellable(&cancelled));
+                let mut backing = std::pin::pin!(tile.await_backing_cancellable(&cancelled));
+                assert!(data.as_mut().poll(&mut context).is_pending());
+                assert!(backing.as_mut().poll(&mut context).is_pending());
+                if cancel {
+                    crate::cancel(&cancelled);
+                    assert!(data.as_mut().poll(&mut context).is_ready());
+                    assert!(backing.as_mut().poll(&mut context).is_ready());
+                }
+            }
+            assert_eq!(woken.0.load(Ordering::Acquire), if cancel { 2 } else { 0 });
+            assert_eq!(Arc::strong_count(&woken), 1, "a stalled raster kept the waker of an abandoned wait (cancelled: {cancel})");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn repoll_overtaken_by_the_deadline_timer_expires() {
+        use std::future::Future;
+        use std::sync::mpsc;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
+
+        struct Fired(Mutex<mpsc::Sender<()>>);
+        impl Wake for Fired {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.lock().unwrap().send(());
+            }
+        }
+        struct ClonesAfterFiring(Mutex<Option<mpsc::Receiver<()>>>);
+        const CLONES_AFTER_FIRING: RawWakerVTable = RawWakerVTable::new(
+            |data| {
+                let racer = unsafe { &*data.cast::<ClonesAfterFiring>() };
+                if let Some(fired) = racer.0.lock().unwrap().take() {
+                    fired.recv_timeout(Duration::from_secs(5)).expect("deadline timer never fired");
+                }
+                RawWaker::new(data, &CLONES_AFTER_FIRING)
+            },
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+
+        let (fired_sender, fired) = mpsc::channel();
+        let racer = ClonesAfterFiring(Mutex::new(Some(fired)));
+        let first = Waker::from(Arc::new(Fired(Mutex::new(fired_sender))));
+        let second = unsafe { Waker::from_raw(RawWaker::new(std::ptr::from_ref(&racer).cast(), &CLONES_AFTER_FIRING)) };
+        let revision = RasterRevision::pending();
+        let mut wait = std::pin::pin!(revision.0.data.wait_async_with_timeout(None, Duration::from_millis(50)));
+        assert!(wait.as_mut().poll(&mut Context::from_waker(&first)).is_pending());
+        match wait.as_mut().poll(&mut Context::from_waker(&second)) {
+            Poll::Ready(Err(error)) => assert_eq!(error, "Raster capture did not complete"),
+            other => panic!("a repoll overtaken by the deadline timer must expire, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_panicking_deadline_wake_leaves_later_waits_expiring() {
+        use std::sync::mpsc;
+
+        fn panics() {
+            panic!("deadline wake panicked");
+        }
+        let panicking: Arc<dyn Fn() + Send + Sync> = Arc::new(panics);
+        let _first = deadline_timer::ScheduledWake::schedule(std::time::Instant::now(), &panicking).unwrap();
+        let waiting = RasterRevision::pending();
+        let (sender, expired) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(pollster::block_on(waiting.0.data.wait_async_with_timeout(None, Duration::from_millis(20))));
+        });
+        match expired.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => assert_eq!(result.unwrap_err(), "Raster capture did not complete"),
+            Err(_) => panic!("a wait queued behind a panicking deadline wake never expired"),
+        }
+    }
+
+    #[test]
+    fn repoll_drops_a_replaced_waker_that_cancels_its_wait_outside_the_locks() {
+        use std::future::Future;
+        use std::sync::{atomic::AtomicUsize, mpsc};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Woken(AtomicUsize);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        struct CancelsOnDrop(Arc<AtomicBool>, Woken);
+        impl Wake for CancelsOnDrop {
+            fn wake(self: Arc<Self>) {
+                self.1.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        impl Drop for CancelsOnDrop {
+            fn drop(&mut self) {
+                crate::cancel(&self.0);
+            }
+        }
+
+        let (sender, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let revision = RasterRevision::pending();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let first = Waker::from(Arc::new(CancelsOnDrop(Arc::clone(&cancelled), Woken(AtomicUsize::new(0)))));
+            let woken = Arc::new(Woken(AtomicUsize::new(0)));
+            let second = Waker::from(Arc::clone(&woken));
+            let mut wait = std::pin::pin!(revision.await_data_cancellable(&cancelled));
+            assert!(wait.as_mut().poll(&mut Context::from_waker(&first)).is_pending());
+            drop(first);
+            let repolled = wait.as_mut().poll(&mut Context::from_waker(&second)).map(|result| result.map(drop));
+            let woken = woken.0.load(Ordering::Acquire);
+            let ended = repolled.is_pending().then(|| wait.as_mut().poll(&mut Context::from_waker(&second)).map(|result| result.map(drop)));
+            let _ = sender.send((repolled, woken, ended));
+        });
+        let finished = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repoll deadlocked dropping a replaced waker that cancels its own wait");
+        assert_eq!(finished, (Poll::Pending, 1, Some(Poll::Ready(Err("Raster capture cancelled".into())))));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_value_published_while_a_repoll_drops_its_replaced_waker_wins_over_the_deadline() {
+        use std::future::Future;
+        use std::sync::{atomic::AtomicUsize, mpsc};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Woken(AtomicUsize);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        struct PublishesOnDrop {
+            revision: RasterRevision,
+            deadline_passed: Mutex<mpsc::Receiver<()>>,
+            woken: Woken,
+        }
+        impl Wake for PublishesOnDrop {
+            fn wake(self: Arc<Self>) {
+                self.woken.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        impl Drop for PublishesOnDrop {
+            fn drop(&mut self) {
+                self.revision.publish(Ok(RasterData::default())).unwrap();
+                self.deadline_passed.lock().unwrap().recv_timeout(Duration::from_secs(5)).expect("deadline timer never passed the wait's deadline");
+            }
+        }
+
+        let timeout = Duration::from_millis(500);
+        let revision = RasterRevision::pending();
+        let (passed, deadline_passed) = mpsc::channel();
+        let first = Waker::from(Arc::new(PublishesOnDrop {
+            revision: revision.clone(),
+            deadline_passed: Mutex::new(deadline_passed),
+            woken: Woken(AtomicUsize::new(0)),
+        }));
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let second = Waker::from(Arc::clone(&woken));
+        let mut wait = std::pin::pin!(revision.0.data.wait_async_with_timeout(None, timeout));
+        assert!(wait.as_mut().poll(&mut Context::from_waker(&first)).is_pending());
+        let signal: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = passed.send(());
+        });
+        let _after_deadline = deadline_timer::ScheduledWake::schedule(std::time::Instant::now() + timeout, &signal).unwrap();
+        drop(first);
+        let repolled = wait.as_mut().poll(&mut Context::from_waker(&second)).map(|result| result.map(drop));
+        let woken = woken.0.load(Ordering::Acquire);
+        let ended = repolled.is_pending().then(|| wait.as_mut().poll(&mut Context::from_waker(&second)).map(|result| result.map(drop)));
+        assert_eq!((repolled, woken, ended), (Poll::Pending, 1, Some(Poll::Ready(Ok(())))), "a value published before the deadline must win over it");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_wait_cancelled_before_its_value_is_published_returns_the_cancellation() {
+        use std::future::Future;
+        use std::sync::mpsc;
+        use std::task::{Context, Poll, Waker};
+
+        let revision = RasterRevision::pending();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut held = revision.0.data.value.lock().unwrap();
+        let (sender, polled) = mpsc::channel();
+        let poller = {
+            let revision = revision.clone();
+            let cancelled = Arc::clone(&cancelled);
+            std::thread::spawn(move || {
+                let mut wait = std::pin::pin!(revision.0.data.wait_async_cancellable(Some(&cancelled)));
+                let _ = sender.send(wait.as_mut().poll(&mut Context::from_waker(Waker::noop())).map(|result| result.map(drop)));
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        cancelled.store(true, Ordering::Release);
+        *held = Some(Ok(Arc::new(RasterData::default())));
+        drop(held);
+        let polled = polled.recv_timeout(Duration::from_secs(5)).expect("the poll finished");
+        poller.join().unwrap();
+        assert_eq!(polled, Poll::Ready(Err("Raster capture cancelled".into())), "a cancel that precedes publication wins over the value");
     }
 }

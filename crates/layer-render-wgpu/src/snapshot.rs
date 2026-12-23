@@ -75,6 +75,24 @@ impl CaptureControl {
             Ok(())
         }
     }
+    pub(super) async fn await_raster(
+        &self,
+        root: &layer_core::raster::RasterRevision,
+    ) -> Result<Arc<RasterData>, GpuRasterError> {
+        self.check()?;
+        let result = root.await_data_cancellable(&self.cancelled).await;
+        self.check()?;
+        result.map_err(GpuRasterError::Color)
+    }
+    pub(super) async fn await_tile(
+        &self,
+        tile: &layer_core::raster::RasterTile,
+    ) -> Result<Arc<layer_core::raster::TileBlob>, GpuRasterError> {
+        self.check()?;
+        let result = tile.await_backing_cancellable(&self.cancelled).await;
+        self.check()?;
+        result.map_err(GpuRasterError::Color)
+    }
 }
 
 /// Sendable device ownership for a snapshot worker. Shares the live device and
@@ -91,8 +109,6 @@ pub struct SnapshotGpu {
     nearest_coordinate_decoder: Option<crate::BrowserNearestCoordinateDecoder>,
     analyses: Vec<Arc<crate::effect_analysis::Prepared>>,
     pub(crate) preparation_wake: Option<Arc<dyn Fn()+Send+Sync>>,
-    #[cfg(target_arch = "wasm32")]
-    analysis_backing_waiter: Option<crate::effect_analysis::BackingWaiter>,
     factory: RendererFactory,
     device: PipelineDevice,
     queue: wgpu::Queue,
@@ -104,7 +120,6 @@ impl SnapshotGpu {
         if let Some(decoder)=self.image_decoder.clone() {renderer.set_browser_image_decoder(decoder);}
         if let Some(decoder)=self.raster_decoder.clone() {renderer.set_browser_raster_decoder(decoder);}
         if let Some(decoder)=self.nearest_coordinate_decoder.clone() {renderer.set_browser_nearest_coordinate_decoder(decoder);}
-        renderer.analysis_backing_waiter=self.analysis_backing_waiter.clone();
     }
 }
 impl WgpuRasterizer {
@@ -118,8 +133,6 @@ impl WgpuRasterizer {
         SnapshotGpu {
             analyses: self.effect_analyses.clone(),
             preparation_wake: self.preparation_wake.clone(),
-            #[cfg(target_arch = "wasm32")]
-            analysis_backing_waiter: self.analysis_backing_waiter.clone(),
             factory: self.factory.clone(),
             #[cfg(target_arch = "wasm32")]
             encoder: self.browser_raster_encoder(),
@@ -337,9 +350,6 @@ impl SnapshotRenderer {
             return Err(GpuRasterError::Color("Invalid snapshot viewing state".into()));
         }
         let view = scene.view().with_scope(&scope);
-        let composition = view.composition();
-        let extent = composition.size;
-        let color = composition.color;
         let mut backing = HashMap::new();
         for target in capture_targets(view, &scope) {
             if let Some(root) = view.raster(target) {
@@ -347,7 +357,42 @@ impl SnapshotRenderer {
                 backing.insert(target, root.wait_data_cancellable(control.cancellation_flag()).map_err(GpuRasterError::Color)?);
             }
         }
+        Self::from_backing(scene, scope, control, gpu, backing)
+    }
+
+    async fn construct_async(scene: Arc<SceneSnapshot>, scope: SceneScope, control: CaptureControl, gpu: &SnapshotGpu) -> Result<Self, GpuRasterError> {
         control.check()?;
+        let time = scene.context.elapsed;
+        if !time.is_finite() || scene.context.phases.iter().any(|(_,phase)|!phase.is_finite()) {
+            return Err(GpuRasterError::Color("Invalid snapshot viewing state".into()));
+        }
+        let roots: Vec<_> = {
+            let view = scene.view().with_scope(&scope);
+            capture_targets(view, &scope)
+                .into_iter()
+                .filter_map(|target| view.raster(target).map(|root| (target, root.clone())))
+                .collect()
+        };
+        let mut backing = HashMap::with_capacity(roots.len());
+        for (target, root) in roots {
+            backing.insert(target, control.await_raster(&root).await?);
+        }
+        Self::from_backing(scene, scope, control, gpu, backing)
+    }
+
+    fn from_backing(
+        scene: Arc<SceneSnapshot>,
+        scope: SceneScope,
+        control: CaptureControl,
+        gpu: &SnapshotGpu,
+        backing: HashMap<SourceTarget, Arc<RasterData>>,
+    ) -> Result<Self, GpuRasterError> {
+        control.check()?;
+        let time = scene.context.elapsed;
+        let view = scene.view().with_scope(&scope);
+        let composition = view.composition();
+        let extent = composition.size;
+        let color = composition.color;
         let mut renderer = WgpuRasterizer::native_capture_on_factory(gpu.factory.clone(), gpu.device.clone(), color)?;
         renderer.prepare_capture_memory(view, extent);
         #[cfg(target_arch = "wasm32")]
@@ -495,7 +540,7 @@ impl SnapshotRenderer {
             .filter(|_|matches!(output,scene::Output::Artwork(None))).map(|(paper,_)|paper);
         let reserved=reserved_bytes.saturating_add(scene::sources::NORMALIZED_PAGE_BYTES*(1+u64::from(paper.is_some())));
         let control=self.control.clone();
-        let (r,packet,region,mut encoder)=self.prepare_region_gpu([x,y,width,height],reserved)?;
+        let (r,packet,region,mut encoder)=self.prepare_region_gpu([x,y,width,height],reserved).await?;
         let (target,_) = create_color_target(&r.device,[width,height],"snapshot region");
         let mut scene=r.scene.take().map(Ok).unwrap_or_else(||scene::Scene::new(r))?;
         let result=async {
@@ -527,7 +572,7 @@ impl SnapshotRenderer {
         self.prepare_pipelines().await?;
         loop {
             let result={
-                let (r, packet, region, mut encoder)=self.prepare_region_gpu(region,reserved_bytes)?;
+                let (r, packet, region, mut encoder)=self.prepare_region_gpu(region,reserved_bytes).await?;
                 match consume(r,packet,region,&mut encoder) {
                     Ok(result)=> {
                         if let Some(scene)=r.scene.as_mut() {scene.release_exact_objects(&encoder);}
@@ -563,7 +608,7 @@ impl SnapshotRenderer {
         result
     }
 
-    fn prepare_region_gpu(&mut self, [x,y,width,height]:[u32;4], reserved_bytes:u64)
+    async fn prepare_region_gpu(&mut self, [x,y,width,height]:[u32;4], reserved_bytes:u64)
         -> Result<(&mut WgpuRasterizer, FramePacket<'_>, PixelRect, submission::CommandEncoder),GpuRasterError> {
         self.check_cancelled()?;
         self.renderer.end_frame_memory();
@@ -576,63 +621,70 @@ impl SnapshotRenderer {
         if region.is_empty() || region.intersect(PixelRect::full(self.extent)) != region {
             return Err(GpuRasterError::InvalidExtent);
         }
-        let view = self.scene.view().with_scope(&self.scope).with_offset(self.offset);
-        let window = scene::Scene::capture_window(view, region, self.extent);
-        // Composition operates in page-sized tiles, including translated masks
-        // and neighboring watercolor pigment. Select their complete footprints.
-        let mut selected = HashMap::new();
-        let mut masks = HashMap::new();
-        let material_pages = if self.backing.values().any(|data| data.watercolor.is_some()) {
-            scene::Scene::MATERIAL_CACHE_PAGES as u64
-        } else { 0 };
-        let cold = !matches!(self.scope, SceneScope::Raw(_));
-        let mut planned = scene::Scene::capture_plan_bound(&self.renderer, view, region)
-            .saturating_add(scene::Scene::geometry_bytes(self.renderer.scene.as_deref()))
-            .saturating_add(reserved_bytes)
-            .saturating_add(self.renderer.analysis_bytes())
-            .saturating_add(region.area().saturating_mul(32)) // output and mapping
-            .saturating_add((nesting(view) * 3 + 32 + material_pages) * 256 * 256 * 16);
-        for id in self.backing.keys().copied() {
-                let mask = id.is_coverage();
-                let extent = view.target_extent(id);
-                let original = &self.backing[&id];
-                let halo = if mask { 0. } else { original.watercolor.map_or(0., |style| 2. * style.edge_width.clamp(1., 16.)) };
-                let local = match &self.raw_plan {
-                    Some(plan) => {
-                        let plane=if mask {RasterPlane::Mask}else {RasterPlane::Color};
-                        let placement=plan.sources.iter().find(|(stored,_)|*stored==plane).map(|(_,placement)|placement)
-                            .ok_or(GpuRasterError::Invariant("raw capture source placement is missing"))?;
-                        paint_transform::snapshot::source_region(&placement.transform,window.to_rect().outset(halo),extent,placement.mesh.clone())?.intersect(placement.bounds)
+        let (window, cold, selected, masks) = {
+            let view = self.scene.view().with_scope(&self.scope).with_offset(self.offset);
+            let window = scene::Scene::capture_window(view, region, self.extent);
+            let mut selected = HashMap::new();
+            let mut masks = HashMap::new();
+            let material_pages = if self.backing.values().any(|data| data.watercolor.is_some()) {
+                scene::Scene::MATERIAL_CACHE_PAGES as u64
+            } else { 0 };
+            let cold = !matches!(self.scope, SceneScope::Raw(_));
+            let mut planned = scene::Scene::capture_plan_bound(&self.renderer, view, region)
+                .saturating_add(scene::Scene::geometry_bytes(self.renderer.scene.as_deref()))
+                .saturating_add(reserved_bytes)
+                .saturating_add(self.renderer.analysis_bytes())
+                .saturating_add(region.area().saturating_mul(32))
+                .saturating_add((nesting(view) * 3 + 32 + material_pages) * 256 * 256 * 16);
+            for id in self.backing.keys().copied() {
+                    let mask = id.is_coverage();
+                    let extent = view.target_extent(id);
+                    let original = &self.backing[&id];
+                    let halo = if mask { 0. } else { original.watercolor.map_or(0., |style| 2. * style.edge_width.clamp(1., 16.)) };
+                    let local = match &self.raw_plan {
+                        Some(plan) => {
+                            let plane=if mask {RasterPlane::Mask}else {RasterPlane::Color};
+                            let placement=plan.sources.iter().find(|(stored,_)|*stored==plane).map(|(_,placement)|placement)
+                                .ok_or(GpuRasterError::Invariant("raw capture source placement is missing"))?;
+                            paint_transform::snapshot::source_region(&placement.transform,window.to_rect().outset(halo),extent,placement.mesh.clone())?.intersect(placement.bounds)
+                        }
+                        None => window.expand(halo.ceil() as u32).translated(view.target_offset(id).map(|v| -v)).in_frame(extent),
+                    }.expand(if mask { 1 } else if self.raw_plan.is_none() && original.watercolor.is_none()
+                        && view.evaluation_offset64() == [0.; 2] && view.target_origin(id) == [0; 2]
+                        && matches!(&self.scope, SceneScope::Raw(target) if *target == id && !id.is_coverage()) {
+                        0
+                    } else { PAGE_SIZE }, extent);
+                    if mask {
+                        masks.insert(id, local);
                     }
-                    None => window.expand(halo.ceil() as u32).translated(view.target_offset(id).map(|v| -v)).in_frame(extent),
-                }.expand(if mask { 1 } else if self.raw_plan.is_none() && original.watercolor.is_none()
-                    && view.evaluation_offset64() == [0.; 2] && view.target_origin(id) == [0; 2]
-                    && matches!(&self.scope, SceneScope::Raw(target) if *target == id && !id.is_coverage()) {
-                    0
-                } else { PAGE_SIZE }, extent);
-                if mask {
-                    masks.insert(id, local);
-                }
-                let data = RasterData {
-                    watercolor: original.watercolor,
-                    tiles: original
-                        .tiles
-                        .iter()
-                        .filter(|(key, _)| !page_rect(key.coordinate).intersect(local).is_empty())
-                        .map(|(k, t)| (*k, t.clone()))
-                        .collect(),
-                };
-                for key in data.tiles.keys().filter(|key| !cold && key.plane != RasterPlane::Color) {
-                    planned = planned.saturating_add(256 * 256 * if key.plane == RasterPlane::WatercolorWetness { 16 } else { 8 });
-                }
-                selected.insert(id, data);
+                    let data = RasterData {
+                        watercolor: original.watercolor,
+                        tiles: original
+                            .tiles
+                            .iter()
+                            .filter(|(key, _)| !page_rect(key.coordinate).intersect(local).is_empty())
+                            .map(|(k, t)| (*k, t.clone()))
+                            .collect(),
+                    };
+                    for key in data.tiles.keys().filter(|key| !cold && key.plane != RasterPlane::Color) {
+                        planned = planned.saturating_add(256 * 256 * if key.plane == RasterPlane::WatercolorWetness { 16 } else { 8 });
+                    }
+                    selected.insert(id, data);
+            }
+            if planned > self.planned_pixel_bytes {
+                return Err(GpuRasterError::CaptureBudget {
+                    required: planned,
+                    limit: self.planned_pixel_bytes,
+                });
+            }
+            (window, cold, selected, masks)
+        };
+        for data in selected.values() {
+            for tile in data.tiles.values() {
+                self.control.await_tile(tile).await?;
+            }
         }
-        if planned > self.planned_pixel_bytes {
-            return Err(GpuRasterError::CaptureBudget {
-                required: planned,
-                limit: self.planned_pixel_bytes,
-            });
-        }
+        let view = self.scene.view().with_scope(&self.scope).with_offset(self.offset);
         let r = &mut self.renderer;
         let mut scene=r.scene.take().map(Ok).unwrap_or_else(||scene::Scene::new(r))?;
         let source_bytes=scene.capture_source_bytes(view,region);
@@ -641,8 +693,6 @@ impl SnapshotRenderer {
         if let Some(scene) = &mut r.scene {
             scene.release_capture_window(window);
         }
-        // These are disposable read-only caches. Evict obsolete pages before
-        // allocating replacements, instead of temporarily retaining both windows.
         let retained = |id: SourceTarget, plane, coordinate| {
             selected.get(&id).is_some_and(|data| {
                 data.tiles
@@ -664,23 +714,16 @@ impl SnapshotRenderer {
             data.tiles
                 .retain(|key, _| retained(*id, key.plane, key.coordinate));
         }
-        // A completed earlier capture must not pin a larger selection buffer.
-        // Mask pages retain their pixels independently of this staging buffer.
         r.selection_clip.reset();
         for (id, data) in &selected {
             if self.control.is_cancelled() {
                 return Err(GpuRasterError::Color("Snapshot capture cancelled".into()));
-            }
-            for tile in data.tiles.values() {
-                tile.wait_backing_cancellable(self.control.cancellation_flag()).map_err(GpuRasterError::Color)?;
             }
             if cold {
                 r.publish_cold_raster(*id, &Arc::new(data.clone()))?;
             } else {
                 r.restore_live_raster(*id, self.resident.get(id).unwrap_or(&RasterData::default()), &Arc::new(data.clone()))?;
             }
-            // Restoration is atomic per target. Keep the cache index current
-            // even if a later target fails or this worker is cancelled.
             self.resident.insert(*id, data.clone());
         }
         self.resident = selected;
@@ -730,7 +773,7 @@ impl SnapshotRenderer {
             while let Some(region)=regions.pop() {
                 control.check()?;
                 let work=async {
-                    let (r,packet,region,mut encoder)=self.prepare_region_gpu(region,reserved)?;
+                    let (r,packet,region,mut encoder)=self.prepare_region_gpu(region,reserved).await?;
                     if let Some(selection)=selection {r.selection_clip.prepare_region(&r.device,&mut encoder,extent,selection,Some(region))?;}
                     let mut scene=r.scene.take().map(Ok).unwrap_or_else(|| scene::Scene::new(r))?;
                     let result=scene.capture_query_tiles(r,packet,region,output,preview,tiles_per_submission,None,&mut encoder,|r,view,region,encoder| {

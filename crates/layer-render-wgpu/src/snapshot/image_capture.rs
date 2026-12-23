@@ -19,7 +19,8 @@ impl SnapshotGpu {
         }
         if window[0] >= window[2] || window[1] >= window[3] { return Ok(None); }
         let region = [window[0], window[1], window[2] - window[0], window[3] - window[1]];
-        let mut snapshot = SnapshotRenderer::construct(capture.scene.clone(), capture.scope.clone(), control.clone(), self)
+        let mut snapshot = SnapshotRenderer::construct_async(capture.scene.clone(), capture.scope.clone(), control.clone(), self)
+            .await
             .map_err(|e| e.to_string())?;
         snapshot.extent = capture.extent;
         snapshot.offset = capture.offset;

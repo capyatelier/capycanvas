@@ -1807,6 +1807,81 @@ fn cancelling_a_native_snapshot_wakes_its_registered_decode_future() {
     control.cancel();assert_eq!(count.0.load(Ordering::Relaxed),1);
 }
 
+#[test]
+fn cancelling_shared_capture_control_wakes_every_pending_snapshot_query() {
+    use layer_core::{ArtworkQuery, ArtworkSource, ArtworkStatisticsRequest};
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::AcqRel); }
+        fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::AcqRel); }
+    }
+
+    let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let gpu = reference.snapshot_gpu();
+    let make_pending_doc = || {
+        let mut doc = Document::new(
+            PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let handles: Vec<_> = doc.artwork.paint.iter().map(|(h, _, _)| h).collect();
+        for handle in handles {
+            doc.artwork.paint.get_mut(handle).unwrap().raster = layer_core::raster::RasterRevision::pending();
+        }
+        Document::from_artwork(doc.artwork).unwrap()
+    };
+    let doc_a = make_pending_doc();
+    let doc_b = make_pending_doc();
+    let ready_root = layer_core::raster::RasterRevision::backed(Default::default());
+
+    let control = CaptureControl::default();
+    let decode_count = Arc::new(Count(AtomicUsize::new(0)));
+    *control.decode_wake.lock().unwrap() = Some(Waker::from(decode_count.clone()));
+
+    let wake_a = Arc::new(Count(AtomicUsize::new(0)));
+    let waker_a = Waker::from(wake_a.clone());
+    let mut cx_a = Context::from_waker(&waker_a);
+    let wake_b = Arc::new(Count(AtomicUsize::new(0)));
+    let waker_b = Waker::from(wake_b.clone());
+    let mut cx_b = Context::from_waker(&waker_b);
+    let wake_ready = Arc::new(Count(AtomicUsize::new(0)));
+    let waker_ready = Waker::from(wake_ready);
+    let mut cx_ready = Context::from_waker(&waker_ready);
+
+    let req_a = ArtworkStatisticsRequest {
+        query: ArtworkQuery::new(&doc_a, ArtworkSource::Visible),
+        preview: false,
+        selection: false,
+        waveform: true,
+    };
+    let req_b = ArtworkStatisticsRequest {
+        query: ArtworkQuery::new(&doc_b, ArtworkSource::Visible),
+        preview: false,
+        selection: false,
+        waveform: true,
+    };
+    let mut fut_a = std::pin::pin!(gpu.artwork_statistics(req_a, control.clone()));
+    let mut fut_b = std::pin::pin!(gpu.artwork_statistics(req_b, control.clone()));
+    assert!(matches!(fut_a.as_mut().poll(&mut cx_a), Poll::Pending));
+    assert!(matches!(fut_b.as_mut().poll(&mut cx_b), Poll::Pending));
+
+    let ready_control = control.clone();
+    let mut ready_fut = std::pin::pin!(ready_control.await_raster(&ready_root));
+    assert!(matches!(ready_fut.as_mut().poll(&mut cx_ready), Poll::Ready(Ok(_))));
+
+    control.cancel();
+    assert_eq!(wake_a.0.load(Ordering::Acquire), 1, "first pending query must wake on shared control cancel");
+    assert_eq!(wake_b.0.load(Ordering::Acquire), 1, "second pending query must wake on shared control cancel");
+    assert_eq!(decode_count.0.load(Ordering::Acquire), 1, "decode_wake must remain intact for decoding");
+    assert!(matches!(fut_a.as_mut().poll(&mut cx_a), Poll::Ready(Err(_))));
+    assert!(matches!(fut_b.as_mut().poll(&mut cx_b), Poll::Ready(Err(_))));
+}
+
 #[cfg(not(target_arch="wasm32"))]
 #[test]
 fn a_retired_snapshot_returns_an_error_with_already_prepared_selection_pipelines() {

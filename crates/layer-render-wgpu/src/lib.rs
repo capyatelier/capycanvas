@@ -1253,8 +1253,6 @@ pub struct WgpuRasterizer {
     filter_skips: u64,
     filter_refusals: u64,
     bake_analyses: Vec<effect_analysis::BakeTask>,
-    #[cfg(target_arch = "wasm32")]
-    analysis_backing_waiter: Option<effect_analysis::BackingWaiter>,
     tiled_sources: std::collections::BTreeMap<SourceTarget, layer_core::authored::PaintBase>,
     preview_layers: std::collections::BTreeMap<SourceTarget, PreviewLayer>,
     preview_producer: Option<submission::Submission>,
@@ -1683,8 +1681,6 @@ impl WgpuRasterizer {
             filter_skips: 0,
             filter_refusals: 0,
             bake_analyses: Vec::new(),
-            #[cfg(target_arch = "wasm32")]
-            analysis_backing_waiter: None,
             display_pipelines: None,
             scale_display: None,
             retired_display_bytes: residency::Tier::within(&scene_tiers.display),

@@ -554,6 +554,194 @@ mod waveform {
             else { assert!(actual.waveform.is_none()); same(actual, expected.0.clone(), "uniform histogram only"); }
         }
     }
+
+    #[test]
+    fn visible_waveform_awaits_pending_painted_revision_and_tile_backing_asynchronously() {
+        use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, RasterTiles, TileBlob, TileKey};
+        use std::future::Future;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc};
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::{Duration, Instant};
+
+        struct CountWake(AtomicUsize, mpsc::Sender<()>);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) { self.wake_by_ref(); }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                let _ = self.1.send(());
+            }
+        }
+
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let extent = [64u32, 64];
+        let base_pixel = [0.75_f32, 0.25, 0.125, 1.0];
+        let mut doc = generated(extent, color, &[base_pixel]);
+        let (upper_occ, upper_target) = crate::test_support::add_paint(&mut doc.artwork, "Layer 2", extent);
+        let stack = doc.composition().result;
+        let entries = &mut doc.artwork.stacks.get_mut(stack).unwrap().entries;
+        entries.retain(|h| *h != upper_occ);
+        entries.insert(0, upper_occ);
+        refresh(&mut doc);
+        let layer_core::SourceTarget::Paint(upper_handle) = upper_target else { unreachable!() };
+        let before = inspect(&doc, false, false, true).unwrap();
+        assert!(before.waveform.is_some());
+        let before_preview = inspect(&doc, true, false, true).unwrap();
+        assert!(before_preview.waveform.is_some());
+
+        let descriptor = color.paint_descriptor();
+        let stroke_u8 = [0u8, 255, 0, 255];
+        let stroke_linear: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+        let tile_pixels: Vec<u8> = stroke_u8.repeat((crate::PAGE_SIZE * crate::PAGE_SIZE) as usize);
+
+        for preview in [true, false] {
+            let expected = reference(&doc, preview, |_, _| stroke_linear, |_, _| true);
+            let pending_rev = RasterRevision::pending();
+            doc.artwork.paint.get_mut(upper_handle).unwrap().raster = pending_rev.clone();
+            let request = ArtworkStatisticsRequest {
+                query: ArtworkQuery::new(&doc, ArtworkSource::Visible),
+                preview,
+                selection: false,
+                waveform: true,
+            };
+            let control = CaptureControl::default();
+            let worker_control = control.clone();
+            let worker_gpu = gpu();
+            let (step_tx, step_rx) = mpsc::channel();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (wake_tx, wake_rx) = mpsc::channel();
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let worker_wakes = wakes.clone();
+
+            let handle = std::thread::spawn(move || {
+                let mut fut = std::pin::pin!(worker_gpu.artwork_statistics(request, worker_control));
+                let waker = Waker::from(Arc::new(CountWake(AtomicUsize::new(0), wake_tx)));
+                let mut cx = Context::from_waker(&waker);
+                let first = fut.as_mut().poll(&mut cx);
+                let first_pending = first.is_pending();
+                let _ = step_tx.send(first.map(|r| r.map(|_| ())));
+                if !first_pending {
+                    return;
+                }
+                if cmd_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    return;
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut tile_poll = Poll::Pending;
+                while Instant::now() < deadline {
+                    worker_wakes.fetch_add(1, Ordering::AcqRel);
+                    tile_poll = fut.as_mut().poll(&mut cx);
+                    if tile_poll.is_ready() {
+                        break;
+                    }
+                    if wake_rx.recv_timeout(Duration::from_millis(50)).is_err() {
+                        break;
+                    }
+                }
+                let tile_pending = tile_poll.is_pending();
+                let _ = step_tx.send(tile_poll.map(|r| r.map(|_| ())));
+                if !tile_pending {
+                    return;
+                }
+                if cmd_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    return;
+                }
+                let finish_deadline = Instant::now() + Duration::from_secs(10);
+                let finished = loop {
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(result) => break result,
+                        Poll::Pending => {
+                            if Instant::now() >= finish_deadline {
+                                break Err("timed out waiting for waveform after tile backing published".into());
+                            }
+                            let _ = wake_rx.recv_timeout(Duration::from_millis(20));
+                        }
+                    }
+                };
+                let _ = step_tx.send(Poll::Ready(finished.map(|h| {
+                    assert!(h.waveform.is_some(), "Visible waveform result missing waveform counts");
+                    assert_eq!(h.pixels, u64::from(extent[0]) * u64::from(extent[1]));
+                    matches(&h, expected, ("pending_visible", preview));
+                })));
+            });
+
+            match step_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Poll::Pending) => {}
+                Ok(Poll::Ready(other)) => {
+                    panic!("preview={preview}: artwork_statistics must yield Poll::Pending while RasterRevision is pending, got {other:?}");
+                }
+                Err(_) => {
+                    control.cancel();
+                    let _ = handle.join();
+                    panic!("preview={preview}: artwork_statistics blocked synchronously instead of yielding Poll::Pending while RasterRevision is pending");
+                }
+            }
+
+            let pending_tile = RasterTile::pending(descriptor);
+            let key = TileKey { plane: RasterPlane::Color, coordinate: [0, 0] };
+            pending_rev
+                .publish(Ok(RasterData { tiles: RasterTiles::from([(key, pending_tile.clone())]), watercolor: None }))
+                .unwrap();
+            let _ = cmd_tx.send(());
+
+            match step_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Poll::Pending) => {}
+                Ok(Poll::Ready(other)) => {
+                    panic!("preview={preview}: artwork_statistics must yield Poll::Pending while RasterTile backing is pending, got {other:?}");
+                }
+                Err(_) => {
+                    control.cancel();
+                    let _ = handle.join();
+                    panic!("preview={preview}: artwork_statistics blocked synchronously instead of yielding Poll::Pending while RasterTile backing is pending");
+                }
+            }
+
+            let tile_blob = TileBlob::encode(descriptor, &tile_pixels).unwrap();
+            pending_tile.publish(Ok(tile_blob)).unwrap();
+            let _ = cmd_tx.send(());
+
+            match step_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Poll::Ready(Ok(()))) => {}
+                other => {
+                    control.cancel();
+                    let _ = handle.join();
+                    panic!("preview={preview}: artwork_statistics failed after pending backing published: {other:?}");
+                }
+            }
+            handle.join().unwrap();
+            assert!(wakes.load(Ordering::Acquire) >= 1);
+        }
+
+        let cancel_rev = RasterRevision::pending();
+        doc.artwork.paint.get_mut(upper_handle).unwrap().raster = cancel_rev;
+        let cancel_control = CaptureControl::default();
+        let worker_control = cancel_control.clone();
+        let worker_gpu = gpu();
+        let request = ArtworkStatisticsRequest {
+            query: ArtworkQuery::new(&doc, ArtworkSource::Visible),
+            preview: false,
+            selection: false,
+            waveform: true,
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let cancel_thread = std::thread::spawn(move || {
+            let mut fut = std::pin::pin!(worker_gpu.artwork_statistics(request, worker_control));
+            let (wake_tx, wake_rx) = mpsc::channel();
+            let waker = Waker::from(Arc::new(CountWake(AtomicUsize::new(0), wake_tx)));
+            let mut cx = Context::from_waker(&waker);
+            let first = fut.as_mut().poll(&mut cx);
+            let _ = done_tx.send(first.is_pending());
+            if first.is_pending() {
+                let woke = wake_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+                let second = fut.as_mut().poll(&mut cx);
+                let _ = done_tx.send(woke && matches!(second, Poll::Ready(Err(_))));
+            }
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        cancel_control.cancel();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        cancel_thread.join().unwrap();
+    }
 }
 
 #[test]
