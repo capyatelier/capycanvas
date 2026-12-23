@@ -635,7 +635,6 @@ impl<T, O> OwnedHits<T, O> {
         })
     }
 
-    #[cfg(debug_assertions)]
     pub(crate) fn has_overflowing_viewport_for(&self, scroll_id: ScrollId) -> bool {
         self.inner.regions.iter().zip(&self.inner.scroll_viewports)
             .any(|(region, &vp)| vp.is_overflowing() && region.scroll_id == Some(scroll_id))

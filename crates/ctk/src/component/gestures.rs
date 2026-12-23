@@ -352,7 +352,6 @@ fn contact_id(source: PointerSource) -> u64 {
     match source { PointerSource::Touch { id } => id, _ => 0 }
 }
 
-#[cfg(debug_assertions)]
 fn assert_scroll_path_valid<C: Component>(
     ctx: &C::EventCtx<'_>,
     hits: &OwnedHits<C::Target, C::Key>,
@@ -703,8 +702,7 @@ impl<C: Component> Components<C> {
             if directional.is_none() && ordinary.is_some_and(GestureOffers::direct) {
                 return self.press_directly(ctx, hits, scrolls, path, event, current);
             }
-            #[cfg(debug_assertions)]
-            if drag_scroll_source {
+            if cfg!(debug_assertions) && drag_scroll_source {
                 assert_scroll_path_valid::<C>(ctx, hits, &path, &meta, has_scroll);
             }
             if directional.is_none() && ordinary.is_none() && !has_scroll {
