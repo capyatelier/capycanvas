@@ -40,7 +40,9 @@ const POOL_DWELL_MAX_SECONDS: f32 = 1.2;
 const POOL_DWELL_DECAY_SECONDS: f32 = 0.03;
 const POOL_NIB_DIAMETER: f32 = 64.0;
 const BARREL_TWIST_RESPONSE_SECONDS: f32 = 0.025;
-const HOVER_HEADING_RESET_SECONDS: f32 = 0.25;
+const HOVER_NOISE_RADIUS_PX: f32 = 3.5;
+const HOVER_HEADING_SMOOTH_PX: f32 = 8.0;
+const HOVER_HEADING_JUMP_PX: f32 = 160.0;
 const MIN_DAB_DISTANCE: f32 = 0.25;
 const TAP_DISTANCE_PX: f32 = 1.;
 const REST_WINDOW_MICROS: u32 = 100_000;
@@ -209,6 +211,52 @@ struct OrderedPath {
     taper: Option<Box<ordered_taper::OrderedTaper>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HoverHeading {
+    anchor: Option<Point>,
+    heading: Option<[f32; 2]>,
+    fresh: bool,
+    epoch: u64,
+}
+
+impl HoverHeading {
+    fn advance(&mut self, surface_position: Point) -> Option<[f32; 2]> {
+        let Some(anchor) = self.anchor else {
+            self.anchor = Some(surface_position);
+            self.fresh = true;
+            return self.heading;
+        };
+        let (dx, dy) = (surface_position.x - anchor.x, surface_position.y - anchor.y);
+        let dist = dx.hypot(dy);
+        if !dist.is_finite() || dist >= HOVER_HEADING_JUMP_PX {
+            self.anchor = Some(surface_position);
+            self.fresh = true;
+            return self.heading;
+        }
+        if dist <= HOVER_NOISE_RADIUS_PX {
+            return self.heading;
+        }
+        self.anchor = Some(surface_position);
+        let target = dy.atan2(dx);
+        let angle = if self.fresh {
+            self.fresh = false;
+            target
+        } else if let Some([hx, hy]) = self.heading {
+            let current = hy.atan2(hx);
+            let delta = (target - current + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            let alpha = 1.0 - (-dist / HOVER_HEADING_SMOOTH_PX).exp();
+            current + delta * alpha
+        } else {
+            target
+        };
+        let vec = [angle.cos(), angle.sin()];
+        self.heading = Some(vec);
+        Some(vec)
+    }
+}
+
 /// Stateful emitter for one stroke. Reset it with the committed stroke ID so
 /// live rendering and transient stroke correction produce the same variation.
 /// Colors are straight linear document RGB; HSL dynamics use its encoded RGB.
@@ -221,8 +269,7 @@ pub struct DabGenerator {
     path: OrderedPath,
     diameter_scale: f32,
     barrel_twist: bool,
-    hover_heading_leash: f32,
-    hover_heading_anchor: Option<Point>,
+    hover_heading: HoverHeading,
     fan_slide: f32,
     touchdown: Point,
     tap_peak: Option<DynamicPoint>,
@@ -336,8 +383,7 @@ impl Default for DabGenerator {
             path: OrderedPath::default(),
             diameter_scale: 1.0,
             barrel_twist: false,
-            hover_heading_leash: 0.0,
-            hover_heading_anchor: None,
+            hover_heading: HoverHeading::default(),
             fan_slide: 0.,
             touchdown: Point { x: 0., y: 0. },
             tap_peak: None,
@@ -459,11 +505,61 @@ impl DabGenerator {
     /// Resolve a cursor contact through the painting dynamics without advancing
     /// spacing, random state or committed input. Hover updates sensors only.
     pub fn cursor_contacts(&mut self, point: StrokePoint, brush: &BrushSnapshot) -> Vec<Dab> {
+        self.cursor_contacts_with_heading(point, brush, None)
+    }
+
+    pub(crate) fn sync_hover_epoch(&mut self, epoch: u64) {
+        if self.hover_heading.epoch != epoch {
+            self.reset();
+            self.hover_heading.epoch = epoch;
+        }
+    }
+
+    pub(crate) fn hover_cursor_contacts(
+        &mut self,
+        point: StrokePoint,
+        brush: &BrushSnapshot,
+        surface_position: Point,
+        surface_to_document: [f32; 6],
+    ) -> Vec<Dab> {
+        let doc_heading = self.hover_heading.advance(surface_position).and_then(|[hx, hy]| {
+            let [a, b, c, d, _, _] = surface_to_document;
+            let dx = a.mul_add(hx, c * hy);
+            let dy = b.mul_add(hx, d * hy);
+            (dx.hypot(dy) > f32::EPSILON).then_some([dx, dy])
+        });
+        self.cursor_contacts_with_heading(point, brush, Some(doc_heading))
+    }
+
+    fn cursor_contacts_with_heading(
+        &mut self,
+        point: StrokePoint,
+        brush: &BrushSnapshot,
+        hover_heading: Option<Option<[f32; 2]>>,
+    ) -> Vec<Dab> {
         self.init_contact_caches(brush);
         let lanes = if brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable {
             ordered_filter::eval_response_lanes(brush.natural_curves.as_deref(), point.pressure)
         } else { [point.pressure; 5] };
+        let prev_initial = self.initial_direction;
         let mut current = self.characterize_lanes(point, lanes);
+        if let Some(heading) = hover_heading {
+            self.initial_direction = prev_initial;
+            let (turns, unwrapped) = if let Some([hdx, hdy]) = heading {
+                let turns = (hdy.atan2(hdx) / std::f32::consts::TAU).rem_euclid(1.0);
+                let unwrapped = self.last.map_or(turns, |last| mix_angle_unwrapped(last.direction_unwrapped, turns, 1.0, 1.0));
+                if self.initial_direction.is_none() {
+                    self.initial_direction = Some(unwrapped);
+                }
+                (turns, unwrapped)
+            } else if let Some(last) = self.last {
+                (last.direction_turns, last.direction_unwrapped)
+            } else {
+                (0.0, 0.0)
+            };
+            current.direction_turns = turns;
+            current.direction_unwrapped = unwrapped;
+        }
         if let Some(breakup) = self.breakup.as_deref_mut() {
             breakup.response.level = 0.0;
             breakup.history.clear();
@@ -1130,10 +1226,6 @@ impl DabGenerator {
     /// constant from a pen without a rotation sensor.
     pub fn set_barrel_twist(&mut self, measured: bool) {
         self.barrel_twist = measured;
-    }
-
-    pub(crate) fn set_hover_heading_leash(&mut self, leash: f32) {
-        self.hover_heading_leash = if leash.is_finite() { leash.max(0.0) } else { 0.0 };
     }
 
     pub fn reset_for_replay(&mut self, stroke: &Stroke) {
@@ -1925,32 +2017,8 @@ impl DabGenerator {
                 self.pool_dwell *= (-seconds / POOL_DWELL_DECAY_SECONDS).exp();
             }
         }
-        let heading_delta = if self.hover_heading_leash > 0.0 {
-            let anchor = if seconds > HOVER_HEADING_RESET_SECONDS {
-                self.hover_heading_anchor = Some(point.position);
-                point.position
-            } else {
-                *self.hover_heading_anchor.get_or_insert(last.point.position)
-            };
-            let (hdx, hdy) = (point.position.x - anchor.x, point.position.y - anchor.y);
-            let hdist = hdx.hypot(hdy);
-            if hdist > self.hover_heading_leash {
-                let scale = self.hover_heading_leash / hdist;
-                self.hover_heading_anchor = Some(Point {
-                    x: point.position.x - hdx * scale,
-                    y: point.position.y - hdy * scale,
-                });
-                Some((hdx, hdy))
-            } else {
-                None
-            }
-        } else if distance > f32::EPSILON {
-            Some((dx, dy))
-        } else {
-            None
-        };
-        let (direction_turns, direction_unwrapped) = if let Some((hdx, hdy)) = heading_delta {
-            let turns = (hdy.atan2(hdx) / std::f32::consts::TAU).rem_euclid(1.0);
+        let (direction_turns, direction_unwrapped) = if distance > f32::EPSILON {
+            let turns = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
             let unwrapped = mix_angle_unwrapped(last.direction_unwrapped, turns, 1.0, 1.0);
             if self.initial_direction.is_none() {
                 self.initial_direction = Some(unwrapped);
@@ -4042,12 +4110,10 @@ mod tests {
     }
 
     #[test]
-    fn hover_heading_leash_ignores_jitter_tracks_glides_and_resets_after_pause() {
+    fn hover_heading_rejects_jitter_tracks_short_turns_and_sparse_steps_and_resets_on_jump() {
         let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::AllaPrima);
         assert!(brush.shape.follow_direction > 0.5);
-        let mut generator = DabGenerator::default();
-        generator.cursor_seed(StrokeId(11), &brush);
-        generator.set_hover_heading_leash(16.0);
+        let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let sample = |x: f32, y: f32, elapsed_micros: u32| StrokePoint {
             position: Point { x, y },
             pressure: 1.0,
@@ -4055,37 +4121,74 @@ mod tests {
             twist: 0.0,
             elapsed_micros,
         };
-        let angle = |g: &mut DabGenerator, p: StrokePoint| {
-            let dab = g.cursor_contacts(p, &brush)[0];
+        let hover_angle = |g: &mut DabGenerator, x: f32, y: f32, elapsed_micros: u32| {
+            let p = sample(x, y, elapsed_micros);
+            let dab = g.hover_cursor_contacts(p, &brush, Point { x, y }, identity)[0];
             dab.rotation[1].atan2(dab.rotation[0])
         };
         let angle_diff = |a: f32, b: f32| (a - b).sin().atan2((a - b).cos()).abs();
 
-        let initial = angle(&mut generator, sample(100.0, 100.0, 0));
-        let mut t = 8_000;
-        for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (-2.0, 2.0), (3.0, -1.0), (-1.0, -3.0), (0.0, 0.0)] {
-            let got = angle(&mut generator, sample(100.0 + dx, 100.0 + dy, t));
+        let mut generator = DabGenerator::default();
+        generator.cursor_seed(StrokeId(11), &brush);
+        let initial = hover_angle(&mut generator, 100.0, 100.0, 0);
+        let mut t = 4_000;
+        for (dx, dy) in [
+            (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0),
+            (-2.0, 2.0), (3.0, -1.0), (-1.0, -3.0), (0.0, 0.0),
+        ] {
+            let got = hover_angle(&mut generator, 100.0 + dx, 100.0 + dy, t);
             assert!(angle_diff(got, initial) < 1e-5, "jitter ({dx}, {dy}) rotated hover: {got} vs {initial}");
-            t += 8_000;
+            t += 4_000;
         }
 
-        let mut right = initial;
-        for step in 1..=15 {
-            right = angle(&mut generator, sample(100.0 + 4.0 * step as f32, 100.0, t));
-            t += 8_000;
+        let mut short_up = initial;
+        for step in 1..=8 {
+            short_up = hover_angle(&mut generator, 100.0, 100.0 - step as f32, t);
+            t += 4_000;
         }
-        assert!(angle_diff(right, brush.angle_radians) < 0.05, "rightward glide heading {right} vs {}", brush.angle_radians);
+        let expected_up = brush.angle_radians - std::f32::consts::FRAC_PI_2;
+        assert!(angle_diff(short_up, expected_up) < 0.05, "8 px start upward failed: {short_up} vs {expected_up}");
 
-        let mut down = right;
-        for step in 1..=20 {
-            down = angle(&mut generator, sample(160.0, 100.0 + 4.0 * step as f32, t));
-            t += 8_000;
+        let mut short_right = short_up;
+        for step in 1..=10 {
+            short_right = hover_angle(&mut generator, 100.0 + step as f32, 92.0, t);
+            t += 4_000;
+        }
+        assert!(angle_diff(short_right, short_up) > 0.8, "10 px turn did not show: {short_right} vs {short_up}");
+        assert!(angle_diff(short_right, brush.angle_radians) < 0.75, "10 px turn trailed too far: {short_right} vs {}", brush.angle_radians);
+
+        let mut right = short_right;
+        for step in 1..=10 {
+            right = hover_angle(&mut generator, 110.0 + 4.0 * step as f32, 92.0, t);
+            t += 4_000;
+        }
+        assert!(angle_diff(right, brush.angle_radians) < 0.05, "rightward glide heading {right}");
+
+        let mut reversed = right;
+        for step in 1..=12 {
+            reversed = hover_angle(&mut generator, 150.0 - step as f32, 92.0, t);
+            t += 4_000;
+        }
+        assert!(angle_diff(reversed, right) > 1.5, "12 px reversal failed to turn: {reversed} vs {right}");
+
+        let mut sparse = DabGenerator::default();
+        sparse.cursor_seed(StrokeId(12), &brush);
+        let sparse_init = hover_angle(&mut sparse, 100.0, 100.0, 0);
+        let mut st = 400_000;
+        let mut sparse_down = sparse_init;
+        for step in 1..=6 {
+            sparse_down = hover_angle(&mut sparse, 100.0, 100.0 + 6.0 * step as f32, st);
+            st += 400_000;
         }
         let expected_down = brush.angle_radians + std::f32::consts::FRAC_PI_2;
-        assert!(angle_diff(down, expected_down) < 0.35, "downward glide heading {down} vs {expected_down}");
+        assert!(angle_diff(sparse_down, expected_down) < 0.1, "sparse 400 ms steps failed to rotate: {sparse_down} vs {expected_down}");
 
-        let after_pause = angle(&mut generator, sample(500.0, 500.0, t + 500_000));
-        assert!(angle_diff(after_pause, down) < 1e-5, "pause jump snapped heading: {after_pause} vs {down}");
+        let after_jump = hover_angle(&mut sparse, 500.0, 500.0, st + 8_000);
+        assert!(angle_diff(after_jump, sparse_down) < 1e-5, "fast jump snapped heading: {after_jump} vs {sparse_down}");
+        let jump_jitter = hover_angle(&mut sparse, 501.0, 499.0, st + 16_000);
+        assert!(angle_diff(jump_jitter, sparse_down) < 1e-5, "jitter after jump rotated: {jump_jitter} vs {sparse_down}");
+        let after_jump_move = hover_angle(&mut sparse, 500.0, 494.0, st + 24_000);
+        assert!(angle_diff(after_jump_move, expected_up) < 0.05, "move after jump dragged old heading: {after_jump_move} vs {expected_up}");
     }
 
     #[test]
