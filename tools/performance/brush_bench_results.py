@@ -17,7 +17,6 @@ WEB_PROFILES = ("dev-perf", "release")
 WEB_APP_ID = "art.capycanvas.web"
 FILES = ("meta.json", "frames.csv", "samples.csv", "events.jsonl", "done.json")
 NS_MS = 1_000_000
-QUIET_NS = 2_000_000_000
 MAX_SPREAD = .05
 MIN_MOVING_NS = 2_000_000_000
 INVALID_EVENTS = {"device_lost", "error", "overflow", "late_callbacks", "input_mismatch",
@@ -471,17 +470,8 @@ def held_mark(mark, holds):
 
 
 def limit_to_stroke(rows, samples):
-    down, up = samples[0]["sent_ns"], samples[-1]["sent_ns"]
-    last = up
-    observed = []
-    for row in rows:
-        if row["t_ns"] < down:
-            continue
-        if row["t_ns"] > last + QUIET_NS:
-            break
-        observed.append(row)
-        last = max(last, row["t_ns"])
-    return observed
+    down = samples[0]["sent_ns"]
+    return [row for row in rows if row["t_ns"] >= down]
 
 
 def measure_contact(samples, rows, done_rows, finals, unpainted_spans, events, rate, refresh, source, timestamps, previous_up):

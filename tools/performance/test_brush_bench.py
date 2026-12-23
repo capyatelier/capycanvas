@@ -400,6 +400,29 @@ def test_next_stroke_and_lag_use_same_contact_after_lift(tmp_path):
     assert "gap_p99_ms" not in result["verdicts"]
 
 
+@pytest.mark.parametrize("shown", [True, False])
+def test_ink_that_lands_more_than_two_seconds_after_lift_counts_against_first_ink_and_lag(tmp_path, shown):
+    def last_hatch_lands_after(finish):
+        case = Case(tmp_path / str(finish), gesture="hatching", repeats=1, duration_ms=5300, shown=shown)
+        for i in range(10):
+            case.stroke(0, 10 * SECOND + i * 500 * MS, duration=400, step=16, finish=finish if i == 9 else 40)
+        case.frames = [row for row in case.frames if row["stroke"] != "1009" or row["final_stroke"] == "1009"]
+        return case.result()
+
+    gpu = 0 if shown else 2
+    for finish in (1900, 2100):
+        result = last_hatch_lands_after(finish)
+        last = result["repeats"][0]["contact_rows"][9]
+        assert result["status"] == "miss"
+        assert last["first_ink_ms"] == 400 + finish - gpu
+        assert result["metrics"]["first_ink_ms"] == 400 + finish - gpu
+        assert result["metrics"]["next_ink_ms"] == 400 + finish - gpu
+        assert not last["missing_indices"]
+        assert len(last["lag_ms"]) == 25
+        assert min(last["lag_ms"]) >= finish
+        assert not result["verdicts"]["first_ink_ms"]
+
+
 def test_flicks_are_latency_only_not_invalid_for_few_updates(tmp_path):
     case = Case(tmp_path, gesture="flicks", repeats=1, duration_ms=2100)
     for i in range(6):
