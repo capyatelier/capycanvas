@@ -21803,7 +21803,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
 }
 
 #[test]
-fn layers_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
+fn layers_drawer_scales_with_opener_tile_and_phone_while_keeping_docked_unchanged() {
     use ctk_scene::DrawCmd;
     use layer_ui::{DrawerScale, HeaderSize, Panel, TileStyle, ToolbarControl, WorkspacePreset, WorkspaceState};
     let viewport = [1600.0, 900.0];
@@ -22002,10 +22002,11 @@ fn layers_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() 
     phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 2);
     phone_host.update_snapshot(phone_snap.clone(), 100_000_000);
     let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 800_000_000);
+    let phone_scale = layer_ui::PhoneLayout::drawer_scale();
     let phone_layer = &phone_snap.document.layers[0];
-    assert_eq!(author_bounds(&phone_host, &format!("layer-row-{}", phone_layer.id)).height, 40.0);
-    assert_eq!(author_bounds(&phone_host, &format!("layer-{}-content", phone_layer.id)).width, 30.0);
-    assert_eq!(author_bounds(&phone_host, "layer-blend").height, 26.0);
+    assert_eq!(author_bounds(&phone_host, &format!("layer-row-{}", phone_layer.id)).height, phone_scale.layer_row_height());
+    assert_eq!(author_bounds(&phone_host, &format!("layer-{}-content", phone_layer.id)).width, phone_scale.layer_thumb_size());
+    assert_eq!(author_bounds(&phone_host, "layer-blend").height, phone_scale.layer_action_button());
 }
 
 #[test]

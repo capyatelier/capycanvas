@@ -828,7 +828,7 @@ pub fn phone_drawer_natural_height(
         }
         return None;
     }
-    let outer_inset = if drawer.uses_phone_list_scale() || drawer.is_layers() {
+    let outer_inset = if drawer.uses_phone_list_scale() {
         0.0
     } else {
         (metrics.drawer.padding - metrics.spacing.panel_inset).max(0.0)

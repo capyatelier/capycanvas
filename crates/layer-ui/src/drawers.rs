@@ -914,7 +914,7 @@ impl ContentDrawer {
     }
     pub fn uses_phone_list_scale(&self) -> bool {
         self.is_picker()
-            || self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Adjustments | Panel::FilterTypes))
+            || self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Adjustments | Panel::FilterTypes | Panel::Layers))
     }
     pub fn tile_scale_in(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
         match self.anchor {
@@ -2262,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn layers_drawer_scales_from_header_and_toolbar_openers_and_keeps_column_and_phone_unscaled() {
+    fn layers_drawer_scales_from_header_toolbar_and_phone_openers_and_keeps_column_unscaled() {
         let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
         let header_layers = layout
             .header
@@ -2374,7 +2374,7 @@ mod tests {
             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(phone_layers_tile) },
         )
         .unwrap();
-        assert!(phone_drawer.tile_scale(&paint, VIEWPORT).is_none());
+        assert_eq!(phone_drawer.tile_scale(&paint, VIEWPORT), Some(PhoneLayout::drawer_scale()));
         let phone_brushes = ContentDrawer::for_picker(
             DrawerPicker::Brush { family: crate::BrushSetFamily::Drawing },
             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(phone_layers_tile) },
@@ -2531,6 +2531,35 @@ mod tests {
             let layers_groups = customization.column_drawer_groups(&tabbed, &phone, viewport);
             assert_eq!(layers_placement.corner_radius(), SURFACE_RADIUS, "{style:?} non-toolbar column drawer");
             assert_eq!(layers_groups[0].corner_radii, [SURFACE_RADIUS; 4], "{style:?} non-toolbar column group");
+        }
+    }
+
+    #[test]
+    fn phone_list_scale_includes_layers_and_keeps_other_non_list_panels_unscaled() {
+        let layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+        let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet };
+        let expected = Some(PhoneLayout::drawer_scale());
+
+        for panel in [Panel::Layers, Panel::Adjustments, Panel::FilterTypes] {
+            let drawer = ContentDrawer::for_control(ToolbarControl::Panel { panel }, anchor).unwrap();
+            assert!(drawer.uses_phone_list_scale(), "{panel:?} must use phone list scale");
+            assert_eq!(drawer.tile_scale(&layout, VIEWPORT), expected, "{panel:?} phone tile_scale");
+        }
+
+        for picker in [
+            DrawerPicker::Brush { family: crate::BrushSetFamily::Drawing },
+            DrawerPicker::Filters,
+            DrawerPicker::Select,
+        ] {
+            let drawer = ContentDrawer::for_picker(picker, anchor);
+            assert!(drawer.uses_phone_list_scale(), "{picker:?} must use phone list scale");
+            assert_eq!(drawer.tile_scale(&layout, VIEWPORT), expected, "{picker:?} phone tile_scale");
+        }
+
+        for panel in [Panel::Color, Panel::Palettes, Panel::ToolSettings, Panel::Properties] {
+            let drawer = ContentDrawer::for_control(ToolbarControl::Panel { panel }, anchor).unwrap();
+            assert!(!drawer.uses_phone_list_scale(), "{panel:?} must stay unscaled on phone");
+            assert!(drawer.tile_scale(&layout, VIEWPORT).is_none(), "{panel:?} phone tile_scale");
         }
     }
 }

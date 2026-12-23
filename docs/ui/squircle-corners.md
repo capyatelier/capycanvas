@@ -52,7 +52,7 @@ divider lines grow across their allocated slot with the shared end insets.
   `row_radius + padding` (26/39/52px; 26/35/43px title bar). Phone slide-up
   sheets share the 48px phone tile's 35px outer corner (or larger to follow
   hardware screen corners) and single 11px padding, while scaling list rows and
-  headers only for list-row sheets (Brushes, Filters/Adjustments, Select,
+  headers only for list-row sheets (Brushes, Layers, Filters/Adjustments, Select,
   Command search). Column-rail drawers stay unscaled. Floating dialogs (the
   brush editor, settings, pickers, alerts, canvas panels and command search)
   take the Medium drawer corner, 39px (`DrawerScale::dialog()`); command search

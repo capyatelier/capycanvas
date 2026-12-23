@@ -6005,7 +6005,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
         }).expect("Layers row hit");
         let layers_layout = phone.sheet_layout(false);
         let expected_layer_w = sheet.width - layers_layout.content_padding[0] - layers_layout.content_padding[2];
-        assert_eq!(layer_row.height, 40.0, "{host_name}/Layers: unscaled row height");
+        assert_eq!(layer_row.height, tablet_sketch_scale.layer_row_height(), "{host_name}/Layers: Medium row height");
         assert!((layer_row.width - expected_layer_w).abs() <= 1.0, "{host_name}/Layers: edge-to-edge width {} vs {expected_layer_w}", layer_row.width);
         assert_eq!(quad_radius_for(&built, layer_row), Some(0.0), "{host_name}/Layers: full-bleed square row");
         let layer_header = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
@@ -6013,8 +6013,8 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
                 .filter(|&ok| ok)
                 .map(|_| *r)
         }).next().expect("Layers blend button");
-        assert_eq!(layer_header.height, 26.0, "{host_name}/Layers: unscaled blend dropdown height");
-        assert!((layer_header.y - (sheet.y + expected_pad)).abs() <= 0.5, "{host_name}/Layers: header top {} vs {expected_pad}", layer_header.y - sheet.y);
+        assert_eq!(layer_header.height, tablet_sketch_scale.layer_action_button(), "{host_name}/Layers: Medium blend dropdown height");
+        assert!((layer_header.y - (sheet.y + tablet_sketch_scale.layer_edge_inset())).abs() <= 0.5, "{host_name}/Layers: header top {} vs {}", layer_header.y - sheet.y, tablet_sketch_scale.layer_edge_inset());
 
         h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
         let built = h.frame();
@@ -8976,7 +8976,7 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
             } else {
                 layer_ui_kit::CAPY_METRICS.for_phone_sheet()
             };
-            let outer_inset = if list_scaled || drawer.is_layers() {
+            let outer_inset = if list_scaled {
                 0.0
             } else {
                 (metrics.drawer.padding - metrics.spacing.panel_inset).max(0.0)
@@ -10812,4 +10812,317 @@ fn phone_brush_settings_sheet_header_holds_reset_and_edit_brush_at_the_right_wit
     let _ = h.frame();
     assert!(!h.session.state().workspace.layout.bar_settings.contains_key(&key));
     assert_eq!(shown(&h.snap), before);
+}
+
+#[test]
+fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::hit::{ComponentKey, DrawerId, PanelSlot};
+    use crate::panels::PanelPart;
+    use layer_ui::{ColorPanelLayout, LayerAction, PhoneDrawerAnchor, PhoneSheetKind};
+    use layer_ui_kit::components::form::FormTarget;
+    use layer_ui_kit::components::layer_row::BubbleCardLayout;
+    use layer_ui_kit::components::panel_layout::LayerPanelLayout;
+
+    let scale = PhoneLayout::drawer_scale();
+    let expected_metrics = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+    assert_eq!(scale.layer_row_height(), 48.0);
+    assert_eq!(scale.layer_thumb_size(), 40.0);
+    assert_eq!(scale.layer_action_button(), 35.0);
+    assert_eq!(scale.layer_disclosure_footer_height(), 65.0);
+
+    let author_bounds = |h: &PhoneHarness, author: &str| -> ctk_scene::Rect {
+        let tree = h.host.build_accessibility_tree();
+        let b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("missing a11y node {author:?}"));
+        ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    };
+
+    let assert_no_horizontal_overflow = |h: &PhoneHarness, content: ctk_scene::Rect, label: &str| {
+        let layout = h.host.latest_layout();
+        for (rect, _, owner, _) in layout.hits.iter_entries() {
+            if matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::Phone), Panel::Layers | Panel::Properties)) {
+                assert!(
+                    rect.x >= content.x - 0.5 && rect.max_x() <= content.max_x() + 0.5,
+                    "{label}: hit rect {rect:?} overflows sheet content {content:?}",
+                );
+            }
+        }
+        let tree = h.host.build_accessibility_tree();
+        for (_, node) in &tree.nodes {
+            let Some(author) = node.author_id() else { continue };
+            if !(author.starts_with("layer-") || author.starts_with("property-")) {
+                continue;
+            }
+            let Some(b) = node.bounds() else { continue };
+            let r = ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+            assert!(
+                r.x >= content.x - 0.5 && r.max_x() <= content.max_x() + 0.5,
+                "{label}: a11y node {author:?} rect {r:?} overflows sheet content {content:?}",
+            );
+        }
+    };
+
+    let verify_layers_sheet = |h: &mut PhoneHarness, label: &str, expect_fitted: bool| {
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+        let built = h.frame();
+        let phone = h.layout();
+        let sheet_body = h
+            .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
+            .unwrap_or_else(|| panic!("{label}: missing phone DrawerBody"));
+        let sheet_layout = phone.sheet_layout(false);
+        let content = ctk_scene::Rect::new(
+            sheet_body.x + sheet_layout.content_padding[0],
+            sheet_body.y + sheet_layout.content_padding[1],
+            (sheet_body.width - sheet_layout.content_padding[0] - sheet_layout.content_padding[2]).max(1.0),
+            (sheet_body.height - sheet_layout.content_padding[1] - sheet_layout.content_padding[3]).max(1.0),
+        );
+        let expected_fit = expected_metrics.fit_layer_row_width(content.width);
+        let expected_thumb = expected_fit.drawer.layer_thumb_size;
+        if expect_fitted {
+            assert!(expected_thumb < 40.0 && expected_thumb > 30.0, "{label}: expected fitted thumb in (30, 40), got {expected_thumb}");
+        } else {
+            assert_eq!(expected_thumb, 40.0, "{label}: expected full Medium 40 px thumb");
+        }
+
+        let layer = h.snap.document.layers[0].clone();
+        let row_r = author_bounds(h, &format!("layer-row-{}", layer.id));
+        let eye_r = author_bounds(h, &format!("layer-{}-visibility", layer.id));
+        let sel_r = author_bounds(h, &format!("layer-{}-selection", layer.id));
+        let thumb_r = author_bounds(h, &format!("layer-{}-content", layer.id));
+        let name_r = author_bounds(h, &format!("layer-{}-name", layer.id));
+        assert_eq!(row_r.height, 48.0, "{label}: row height must be 48 px");
+        assert!((row_r.width - content.width).abs() <= 1.0, "{label}: row width {} vs {}", row_r.width, content.width);
+        assert_eq!(thumb_r.width, expected_thumb, "{label}: thumb width");
+        assert_eq!(thumb_r.height, expected_thumb, "{label}: thumb height");
+        assert!(eye_r.max_x() <= sel_r.x + 0.5, "{label}: eye overlaps sel");
+        assert!(sel_r.max_x() <= thumb_r.x + 0.5, "{label}: sel overlaps thumb");
+        assert!(name_r.width >= layer_ui_kit::metrics::layers::LABEL_MIN_WIDTH - 0.5, "{label}: label too narrow: {}", name_r.width);
+        if layer.has_mask {
+            let link_r = author_bounds(h, &format!("layer-{}-link", layer.id));
+            let mask_r = author_bounds(h, &format!("layer-{}-mask", layer.id));
+            assert_eq!(mask_r.width, expected_thumb, "{label}: mask thumb width");
+            assert!(thumb_r.max_x() <= link_r.x + 0.5 && link_r.max_x() <= mask_r.x + 0.5 && mask_r.max_x() <= name_r.x + 0.5, "{label}: mask slots overlap");
+        } else {
+            assert!(thumb_r.max_x() <= name_r.x + 0.5, "{label}: thumb overlaps name");
+        }
+        if layer.locked || layer.alpha_locked {
+            let lock_r = author_bounds(h, &format!("layer-{}-lock", layer.id));
+            assert!(name_r.max_x() <= lock_r.x + 0.5 && lock_r.max_x() <= content.max_x() + 0.5, "{label}: lock badge overlaps or overflows");
+            assert!(
+                built.scene.display_list.commands.iter().any(|c| matches!(
+                    c,
+                    DrawCmd::Icon { icon, rect, .. }
+                    if (icon.as_str() == "layer-lock-symbolic" || icon.as_str() == "layer-alpha-lock-symbolic")
+                        && (rect.width - expected_fit.icon.chevron).abs() < 0.05
+                )),
+                "{label}: row lock icon must scale to {}",
+                expected_fit.icon.chevron,
+            );
+        }
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::Icon { icon, rect, .. }
+                if icon.as_str() == "layer-eye-symbolic" && (rect.width - expected_fit.icon.md).abs() < 0.05
+            )),
+            "{label}: row eye icon must scale to {}",
+            expected_fit.icon.md,
+        );
+
+        let blend_r = author_bounds(h, "layer-blend");
+        let opacity_r = author_bounds(h, "layer-opacity-slider");
+        assert_eq!(blend_r.height, scale.layer_action_button(), "{label}: blend height");
+        assert_eq!(opacity_r.height, scale.layer_action_button(), "{label}: opacity slider height");
+        assert!(blend_r.max_x() <= opacity_r.x + 0.5, "{label}: blend overlaps opacity");
+        let mut prev_toggle_max_x = content.x;
+        for author in ["layer-alpha-lock", "layer-edit-lock", "layer-attachment", "layer-reference"] {
+            let r = author_bounds(h, author);
+            assert_eq!(r.height, scale.layer_action_button(), "{label}: {author} height");
+            assert_eq!(r.width, scale.layer_action_button(), "{label}: {author} width");
+            assert!(r.x >= prev_toggle_max_x - 0.5, "{label}: {author} overlaps previous toggle");
+            prev_toggle_max_x = r.max_x();
+        }
+
+        let new_r = author_bounds(h, "layer-new");
+        let del_r = author_bounds(h, "layer-delete");
+        let more_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                (panel == Panel::Layers && matches!(p, PanelPart::LayerFooterMore { .. })).then_some(*r)
+            }).flatten()
+        }).unwrap_or_else(|| panic!("{label}: missing Layers footer More button"));
+        assert_eq!(new_r.height, scale.layer_action_button(), "{label}: footer new button height");
+        assert_eq!(del_r.height, scale.layer_action_button(), "{label}: footer delete button height");
+        assert_eq!(more_r.height, scale.layer_action_button(), "{label}: footer More button height");
+        let mut footer_btns: Vec<ctk_scene::Rect> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                let is_footer = panel == Panel::Layers
+                    && (r.y - more_r.y).abs() <= 1.0
+                    && matches!(p, PanelPart::Action { .. } | PanelPart::Menu { .. } | PanelPart::LocalButton { .. } | PanelPart::LayerFooterMore { .. });
+                is_footer.then_some(*r)
+            }).flatten()
+        }).collect();
+        footer_btns.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for pair in footer_btns.windows(2) {
+            assert!(pair[0].max_x() <= pair[1].x + 0.5, "{label}: footer buttons overlap: {:?} vs {:?}", pair[0], pair[1]);
+        }
+
+        let disc_r = author_bounds(h, "layer-properties-disclosure");
+        assert_eq!(disc_r.height, scale.layer_disclosure_footer_height() - 1.0, "{label}: disclosure height");
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::Icon { icon, rect, .. }
+                if icon.as_str() == "layer-more-small-symbolic" && (rect.width - scale.icon_size()).abs() < 0.05
+            )),
+            "{label}: footer icon must scale to {}",
+            scale.icon_size(),
+        );
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::Icon { icon, rect, .. }
+                if icon.as_str() == "layer-properties-symbolic" && (rect.width - scale.icon_size()).abs() < 0.05
+            )),
+            "{label}: disclosure icon must scale to {}",
+            scale.icon_size(),
+        );
+        assert_no_horizontal_overflow(h, content, label);
+
+        let disc_actions = h.tap(PhoneHarness::center(disc_r));
+        h.apply(disc_actions);
+        let _ = h.frame();
+        assert_eq!(h.snap.customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true), "{label}: disclosure opens properties");
+        let props_disc_r = author_bounds(h, "layer-properties-disclosure");
+        assert_eq!(props_disc_r.height, scale.layer_disclosure_footer_height() - 1.0, "{label}: properties return disclosure height");
+        assert_no_horizontal_overflow(h, content, &format!("{label}/properties"));
+        let back_actions = h.tap(PhoneHarness::center(props_disc_r));
+        h.apply(back_actions);
+        let _ = h.frame();
+        assert_eq!(h.snap.customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(false), "{label}: disclosure returns to layers");
+    };
+
+    for dark in [false, true] {
+        let mut h411 = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h411.dark = dark;
+        let first_id = h411.snap.document.layers[0].id;
+        h411.apply([UiAction::Layer { action: LayerAction::AlphaLock { id: first_id, value: true } }]);
+        verify_layers_sheet(&mut h411, &format!("portrait-411 dark={dark}"), false);
+
+        let phone = h411.layout();
+        let base = phone.sheet_layout(false);
+        let presented_rows = h411.snap.document.layer_tools.presented_rows(&h411.snap.document.layers);
+        let expected_layers_h = LayerPanelLayout::measure(presented_rows, false, &expected_metrics).0
+            + BubbleCardLayout::disclosure_footer_height(
+                base.open.width,
+                true,
+                false,
+                &h411.snap.document.layer_properties.disclosure,
+                &expected_metrics,
+            );
+        let (_, natural_short) = super::phone_drawer_natural_extent(&phone, &h411.snap, false).expect("short Layers natural extent");
+        assert!((natural_short - expected_layers_h.ceil()).abs() <= 1.0, "portrait-411 dark={dark}: natural {natural_short} vs {expected_layers_h}");
+        let short_body = h411
+            .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
+            .expect("short Layers body");
+        assert!((short_body.height - natural_short).abs() <= 2.0, "portrait-411 dark={dark}: short sheet height {} vs {natural_short}", short_body.height);
+        let short_policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet), Some(natural_short), false);
+        assert_eq!(short_policy.stops.len(), 2, "portrait-411 dark={dark}: short Layers merges to 2 stops");
+
+        for _ in 0..4 {
+            h411.apply([UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }]);
+        }
+        let _ = h411.frame();
+        let (_, natural_tall) = super::phone_drawer_natural_extent(&phone, &h411.snap, false).expect("5-layer natural extent");
+        assert!(natural_tall > base.open.height, "portrait-411 dark={dark}: 5 Medium rows ({natural_tall}) must exceed normal open ({})", base.open.height);
+        let tall_policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet), Some(natural_tall), false);
+        assert_eq!(tall_policy.stops, base.stops, "portrait-411 dark={dark}: 5 Medium rows must use 3-stop sheet");
+        assert_eq!(tall_policy.stops.len(), 3);
+
+        let mut h360 = PhoneHarness::new(Platform::Android, [360.0, 780.0], 1.0, WorkspacePreset::Painter);
+        h360.dark = dark;
+        let id360 = h360.snap.document.layers[0].id;
+        h360.apply([
+            UiAction::Layer { action: LayerAction::AddMask { id: id360, replace: false } },
+            UiAction::Layer { action: LayerAction::AlphaLock { id: id360, value: true } },
+        ]);
+        verify_layers_sheet(&mut h360, &format!("portrait-360 dark={dark}"), true);
+
+        let mut hland = PhoneHarness::new(Platform::Android, [891.0, 411.0], 1.0, WorkspacePreset::Painter);
+        hland.dark = dark;
+        let id_land = hland.snap.document.layers[0].id;
+        hland.apply([UiAction::Layer { action: LayerAction::AlphaLock { id: id_land, value: true } }]);
+        assert!(hland.layout().landscape);
+        verify_layers_sheet(&mut hland, &format!("landscape-891x411 dark={dark}"), false);
+
+        let mut hland_narrow = PhoneHarness::new(Platform::Ios, [844.0, 390.0], 1.0, WorkspacePreset::Painter);
+        hland_narrow.dark = dark;
+        hland_narrow.set_insets(ctk::WindowInsets {
+            safe_area: ctk::EdgeInsets { left: 59.0, top: 0.0, right: 59.0, bottom: 21.0 },
+            corners: ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+            ..Default::default()
+        });
+        let id_ln = hland_narrow.snap.document.layers[0].id;
+        hland_narrow.apply([
+            UiAction::Layer { action: LayerAction::AddMask { id: id_ln, replace: false } },
+            UiAction::Layer { action: LayerAction::AlphaLock { id: id_ln, value: true } },
+        ]);
+        verify_layers_sheet(&mut hland_narrow, &format!("landscape-844x390-safe dark={dark}"), true);
+    }
+
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+    let _ = h.frame();
+    let sheet_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+    let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
+    let expected_wheel = ColorPanelLayout::new(sheet_open.width - 2.0 * phone_sheet_m.drawer.padding).unwrap().wheel[2];
+    let wheel_d = h.host.latest_layout().hits.iter().find_map(|(_, hit)| {
+        h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+            PanelPart::ColorWheelStage { wheel, .. } if panel == Panel::Color => Some(wheel.width),
+            _ => None,
+        }).flatten()
+    }).expect("Color wheel");
+    assert!((wheel_d - expected_wheel).abs() <= 1.0, "Color wheel size changed: {wheel_d} vs {expected_wheel}");
+
+    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Palettes } }]);
+    let _ = h.frame();
+    let chooser_r = author_bounds(&h, "palette-chooser");
+    assert_eq!(chooser_r.height, 26.0, "Palettes chooser height must stay unscaled at 26 px");
+    let swatch = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+            (panel == Panel::Palettes && matches!(p, PanelPart::PaletteSwatch { .. })).then_some(*r)
+        }).flatten()
+    }).expect("Palettes swatch");
+    let pal_w = sheet_open.width - 2.0 * (phone_sheet_m.drawer.padding - phone_sheet_m.spacing.panel_inset).max(0.0);
+    let pal_grid = layer_ui_kit::components::charts::PalettePanelRects::grid(pal_w, &phone_sheet_m);
+    assert!((swatch.width - (pal_grid.pitch - pal_grid.gap) as f32).abs() <= 1.5, "Palettes swatch size changed");
+
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let _ = h.frame();
+    let menu_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+        h.host.latest_layout().parts.phone_menu(*hit)
+            .filter(|p| matches!(p, PhoneMenuPart::Row(_)))
+            .map(|_| *r)
+    }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("Menu row");
+    assert_eq!(menu_row.height, 32.0, "Menu row height must stay unscaled at 32 px");
+
+    h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+    let built_bs = h.frame();
+    let bs_close = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.form_part(*hit)
+            .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
+            .map(|_| *r)
+    }).expect("BrushSettings Close");
+    assert_eq!(bs_close.height, 30.0, "BrushSettings header button must stay unscaled at 30 px");
+    let bs_sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(true).open);
+    let pad_rect = built_bs.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+        DrawCmd::QuadSdf { rect, .. } if (rect.width - (bs_sheet.width - 22.0)).abs() <= 1.5 && rect.height >= 50.0 && rect.height <= 80.0 => Some(rect),
+        _ => None,
+    }).expect("BrushSettings preview pad");
+    assert_eq!(pad_rect.height, 64.0, "BrushSettings preview pad must stay unscaled at 64 px");
 }

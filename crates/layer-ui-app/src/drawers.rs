@@ -418,7 +418,7 @@ impl MountedDockSurface {
                             };
                             crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID, local.grip_hit, bottom_clearance);
                         } else {
-                            let outer_inset = if list_scaled || drawer.is_layers() {
+                            let outer_inset = if list_scaled {
                                 0.0
                             } else {
                                 (theme.metrics.drawer.padding - theme.metrics.spacing.panel_inset).max(0.0)
