@@ -823,7 +823,9 @@ pub fn paint_brush_preview_row<T, O>(
             if let Some(chev_state) = lib.and_then(|l| l.chevron) {
                 let cw = (m.icon.md + 8.0).min(preview_w * 0.25);
                 let ch = m.icon.md.max(name_style.line_height).min(row_rect.height);
-                let r = Rect::new(trail_max_x - cw, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
+                let slot = Rect::new(0.0, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
+                let ink = crate::icons::ink_rect(m.icons.submenu_arrow, centered_square(slot, m.icon.md.min(cw).min(ch)));
+                let r = slot.translate(row_rect.max_x() - (ink.y - row_rect.y) - ink.max_x(), 0.0);
                 Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
                 chevron_rect = Some(r);
                 trail_max_x = r.x - m.spacing.xs;
@@ -2423,7 +2425,15 @@ mod tests {
                 }
                 assert!((idle_layout.label_rect.max_x() - preview.max_x()).abs() < 0.5, "the name ends at the stroke's right edge");
                 let chevron = active_layout.chevron_rect.expect("the active row shows its chevron");
-                assert!((chevron.max_x() - preview.max_x()).abs() < 0.5, "the chevron sits at the right edge: {chevron:?}");
+                let arrow = theme.metrics.icons.submenu_arrow;
+                let glyph = active_cmds.iter().find_map(|c| match c {
+                    DrawCmd::Icon { icon, rect, .. } if icon.as_str() == arrow => Some(*rect),
+                    _ => None,
+                }).expect("chevron glyph");
+                let ink = crate::icons::ink_rect(arrow, glyph);
+                let (right, top, bottom) = (340.0 - ink.max_x(), ink.y, row_h - ink.max_y());
+                assert!((right - top).abs() <= 1.0 && (bottom - top).abs() <= 1.0, "the chevron ink is as far from the right edge as from the top and bottom: {right} {top} {bottom}");
+                assert!(chevron.max_x() <= 340.0 && chevron.intersect(glyph) == glyph, "the chevron's hit area holds its glyph inside the row: {chevron:?}");
                 assert!((chevron.y + chevron.height * 0.5 - row_h * 0.5).abs() < 0.5, "the chevron is centred in the row: {chevron:?} in {row_h}");
                 assert!(active_layout.label_rect.max_x() <= chevron.x, "the name clears the chevron: {active_layout:?}");
                 assert_eq!(active_layout.label_rect.y, idle_layout.label_rect.y, "the chevron leaves the name where it was");

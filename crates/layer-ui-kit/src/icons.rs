@@ -2,8 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ctk_render::IconSet;
+use ctk_scene::Rect;
 
 const CAPY_ICONS: &[(&str, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/capy_icons.rs"));
+const ICON_VIEWBOX: f32 = 16.0;
+const INK_BOXES: &[(&str, [f32; 4])] = &[("go-next", [4.0, 1.0, 12.0, 15.0])];
 
 fn resolve_icon_alias(name: &str) -> &str {
     match name {
@@ -25,16 +28,24 @@ fn resolve_icon_alias(name: &str) -> &str {
     }
 }
 
+fn icon_stem(alias: &str) -> &str {
+    alias.strip_prefix("layer-").unwrap_or(alias).strip_suffix("-symbolic").unwrap_or(alias)
+}
+
+pub fn ink_rect(name: &str, icon: Rect) -> Rect {
+    let stem = icon_stem(resolve_icon_alias(name));
+    INK_BOXES.iter().find(|(ink, _)| *ink == stem).map_or(icon, |&(_, [x0, y0, x1, y1])| {
+        let s = icon.width / ICON_VIEWBOX;
+        Rect::new(icon.x + x0 * s, icon.y + y0 * s, (x1 - x0) * s, (y1 - y0) * s)
+    })
+}
+
 struct CapyIcons(HashMap<&'static str, &'static str>);
 
 impl IconSet for CapyIcons {
     fn svg(&self, name: &str) -> Option<&'static str> {
         let alias = resolve_icon_alias(name);
-        let stripped = alias
-            .strip_prefix("layer-")
-            .unwrap_or(alias)
-            .strip_suffix("-symbolic")
-            .unwrap_or(alias);
+        let stripped = icon_stem(alias);
         self.0
             .get(alias)
             .or_else(|| self.0.get(stripped))
@@ -75,6 +86,31 @@ mod tests {
             }).sum();
             assert!((coverage - width).abs() < 0.15, "{name} stroke covers {coverage} px, expected {width}");
         }
+    }
+
+    #[test]
+    fn ink_boxes_match_the_drawn_glyph() {
+        let icons = capy_icons();
+        for &(name, _) in INK_BOXES {
+            let svg = icons.svg(name).unwrap().replace("currentColor", "#ffffff");
+            let tree = resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
+            let px = 64;
+            let mut pixels = resvg::tiny_skia::Pixmap::new(px, px).unwrap();
+            resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(4.0, 4.0), &mut pixels.as_mut());
+            let inked: Vec<(u32, u32)> = (0..px * px).filter(|i| pixels.pixels()[*i as usize].alpha() > 0).map(|i| (i % px, i / px)).collect();
+            let span = |axis: fn(&(u32, u32)) -> u32| {
+                let (lo, hi) = (inked.iter().map(axis).min().unwrap(), inked.iter().map(axis).max().unwrap() + 1);
+                [lo as f32 * 0.25, hi as f32 * 0.25]
+            };
+            let ([x0, x1], [y0, y1]) = (span(|p| p.0), span(|p| p.1));
+            let ink = ink_rect(name, Rect::new(0.0, 0.0, ICON_VIEWBOX, ICON_VIEWBOX));
+            for (drawn, listed) in [(x0, ink.x), (y0, ink.y), (x1, ink.max_x()), (y1, ink.max_y())] {
+                assert!((drawn - listed).abs() <= 0.25, "{name}: drawn ink {:?} vs listed {ink:?}", [x0, y0, x1, y1]);
+            }
+        }
+        let plain = Rect::new(3.0, 4.0, 20.0, 20.0);
+        assert_eq!(ink_rect("layer-plus-symbolic", plain), plain);
+        assert_eq!(ink_rect("go-next-symbolic", plain), Rect::new(8.0, 5.25, 10.0, 17.5));
     }
 
     #[test]
