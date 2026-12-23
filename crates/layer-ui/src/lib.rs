@@ -263,7 +263,7 @@ pub use customization::{ToolbarNameRefusal,
 pub use interaction::{
     NavigationMode, control_takes_key, settings_search_key,
     ChromeEvent, ChromeFacts, InputReply, Modifiers, PenButton, PointerButton, PointerKind, ScrollAmount, SheetEdgeSample,
-    StylusAction, TouchPolicy, UiInput,
+    StylusAction, TouchCancelReason, TouchPolicy, UiInput,
 };
 pub use layout::{
     Axis, BarEntry, Bounds, CollapsedColumn, CollapsedColumnPlacement, CollapsedGroup, OpenColumn,

@@ -3,7 +3,7 @@ use crate::camera::Fit;
 use crate::interaction::NavigationContact;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct ViewPosition {
+pub(crate) struct ViewPosition {
     zoom: f32,
     rotation: f32,
     flipped: [bool; 2],
@@ -169,6 +169,127 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.navigation.rotation_snap.reset();
         self.touch.reset_rotation();
         self.navigation.previous = Some(ViewPosition::capture(&self.state.camera));
+    }
+    pub(super) fn restore_camera_view(&mut self, from: &Camera) -> bool {
+        let changed = self.state.camera.zoom != from.zoom
+            || self.state.camera.translation != from.translation
+            || self.state.camera.rotation != from.rotation
+            || self.state.camera.flipped != from.flipped;
+        if changed {
+            self.state.camera.zoom = from.zoom;
+            self.state.camera.translation = from.translation;
+            self.state.camera.rotation = from.rotation;
+            self.state.camera.flipped = from.flipped;
+            self.state.camera.revision += 1;
+            self.sync_camera();
+        }
+        changed
+    }
+    pub(super) fn capture_gesture_camera(&mut self, rollback_armed: bool) {
+        if self.interaction.gesture_camera.is_none() {
+            self.interaction.gesture_camera = Some(crate::interaction::GestureCamera {
+                camera: self.state.camera.clone(),
+                previous_view: self.navigation.previous,
+                initial_fit: self.initial_fit,
+                last_revision: self.state.camera.revision,
+                moved: false,
+                rollback_armed,
+                keep_view: false,
+                members: Vec::new(),
+            });
+        }
+    }
+    pub(super) fn add_gesture_camera_member(&mut self, id: u64, position: [f32; 2]) {
+        if !position.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if let Some(gesture) = self.interaction.gesture_camera.as_mut()
+            && gesture.rollback_armed
+        {
+            if let Some((_, stored)) = gesture.members.iter_mut().find(|(member, _)| *member == id) {
+                *stored = position;
+            } else {
+                gesture.members.push((id, position));
+            }
+        }
+    }
+    pub(super) fn note_gesture_camera_position(&mut self, id: u64, position: [f32; 2]) {
+        if !position.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if let Some(gesture) = self.interaction.gesture_camera.as_mut()
+            && let Some((_, stored)) = gesture.members.iter_mut().find(|(member, _)| *member == id)
+        {
+            *stored = position;
+        }
+    }
+    pub(super) fn gesture_camera_member_position(&self, id: u64) -> Option<[f32; 2]> {
+        self.interaction
+            .gesture_camera
+            .as_ref()
+            .and_then(|gesture| gesture.members.iter().find_map(|&(member, pos)| (member == id).then_some(pos)))
+    }
+    pub(super) fn prepare_gesture_camera_motion(&mut self) {
+        let Some(gesture) = self.interaction.gesture_camera.as_mut() else { return };
+        if self.state.camera.viewport != gesture.camera.viewport {
+            self.interaction.gesture_camera = None;
+            return;
+        }
+        if self.state.camera.revision != gesture.last_revision {
+            if gesture.moved {
+                self.interaction.gesture_camera = None;
+            } else {
+                gesture.camera = self.state.camera.clone();
+                gesture.previous_view = self.navigation.previous;
+                gesture.initial_fit = self.initial_fit;
+                gesture.last_revision = self.state.camera.revision;
+            }
+        }
+    }
+    pub(super) fn note_gesture_camera_motion(&mut self, revision_before: u64) {
+        if self.state.camera.revision != revision_before
+            && let Some(gesture) = self.interaction.gesture_camera.as_mut()
+        {
+            gesture.moved = true;
+            gesture.last_revision = self.state.camera.revision;
+        }
+    }
+    pub(super) fn restore_gesture_camera(&mut self, snapshot: crate::interaction::GestureCamera) -> Option<UiChange> {
+        if snapshot.camera.viewport != self.state.camera.viewport
+            || (snapshot.rollback_armed && self.state.camera.revision != snapshot.last_revision)
+        {
+            return None;
+        }
+        self.navigation.free = None;
+        self.navigation.rotation_snap.reset();
+        self.touch.reset_rotation();
+        self.navigation.previous = snapshot.previous_view;
+        self.initial_fit = snapshot.initial_fit;
+        self.restore_camera_view(&snapshot.camera).then(|| self.changed(regions::CAMERA, true))
+    }
+    pub(super) fn finish_gesture_camera_member(&mut self, id: u64, keep_view: bool) {
+        if let Some(gesture) = self.interaction.gesture_camera.as_mut()
+            && let Some(index) = gesture.members.iter().position(|&(member, _)| member == id)
+        {
+            gesture.members.remove(index);
+            gesture.keep_view |= keep_view;
+        }
+    }
+    pub(super) fn settle_gesture_camera(&mut self) -> Option<UiChange> {
+        let touch_nav_active = self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.navigation.is_some());
+        if self.touch.contacts.active() || touch_nav_active {
+            return None;
+        }
+        let gesture = self.interaction.gesture_camera.as_ref()?;
+        if !gesture.members.is_empty() {
+            return None;
+        }
+        let snapshot = self.interaction.gesture_camera.take()?;
+        if snapshot.rollback_armed && !snapshot.keep_view {
+            self.restore_gesture_camera(snapshot)
+        } else {
+            None
+        }
     }
     pub(super) fn free_camera(&self) -> Camera {
         let mut camera = self.state.camera.clone();
@@ -355,7 +476,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn quick_pinch(&mut self, outward: bool, start_ns: u64) -> Option<UiChange> {
-        let before = self.interaction.gesture_camera.take()?;
+        let before = self.interaction.gesture_camera.take()?.camera;
         let document = self.engine.document().composition().size;
         let fit = self.canvas_fit();
         let mut target = self.state.camera.clone();

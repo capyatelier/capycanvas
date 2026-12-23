@@ -313,10 +313,13 @@ Default policy rules (`PalmPolicy::PenAware`):
 - **Independent lanes**: Pen, Touch, and Mouse keep separate capture, gesture,
   pressed-target, and slop state. Lifting a resting touch never releases a
   Pen or Mouse capture.
-- **Pen over resting touch**: Once Pen lands (on UI, a popup, or the canvas),
-  any resting Touch contact on UI or canvas is cancelled and suppressed until
-  it lifts; its later motion and lift cannot activate, hold, dismiss a popup,
-  or hold a canvas operation open.
+- **Pen over resting touch**: When Pen first hovers, resting Touch contacts
+  inside the palm zone are cancelled; once Pen lands (on UI, a popup, or the
+  canvas), any resting Touch contact on UI or canvas is cancelled and
+  suppressed until it lifts; its later motion and lift cannot activate, hold,
+  dismiss a popup, or hold a canvas operation open. Canvas navigation is
+  undone when every contact that made it ended in a rollback cancel; contacts
+  outside the zone cancelled by the pen landing keep their movement.
 - **Palm during pen**: Touch contacts that arrive while Pen is down or actively
   hovering are suppressed until they lift; they cannot capture UI, clear Pen
   hover, close tooltips, dismiss open popups or drawers, or start a canvas

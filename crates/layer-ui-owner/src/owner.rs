@@ -2918,6 +2918,28 @@ impl OwnerRuntime {
         }
     }
 
+    pub(crate) fn abandon_content_touches(&mut self) {
+        let mut live: Vec<(u64, [f32; 2])> = self.touch_points.iter().map(|(&id, &pos)| (id, pos)).collect();
+        for (id, pos) in self.session.live_touch_contacts() {
+            if !live.iter().any(|(existing, _)| *existing == id) {
+                live.push((id, pos));
+            }
+        }
+        let now_ns = self.now_ns();
+        for (id, position_physical) in live {
+            self.handle_touch(crate::owner_state::CanvasTouch {
+                route: ctk_runtime::router::ContactRoute::Direct,
+                id,
+                phase: ContactPhase::Cancel,
+                position_physical,
+                time: ctk_runtime::router::InputTimestamp::same(now_ns),
+                gestures_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback,
+            });
+        }
+        self.touch_points.clear();
+    }
+
     fn apply_input(&mut self, input: layer_ui::UiInput) {
         if matches!(input, layer_ui::UiInput::Blur) {
             self.painting_pen = None;
@@ -3567,7 +3589,12 @@ impl OwnerRuntime {
         let reply = match sheet {
             Some(layer_ui::InputReply { sheet_press: Some(pressed), .. }) if self.dismissing_canvas_contact(ToolKind::Finger, id, ContactPhase::Down, pressed) => {
                 let _ = self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical);
-                crate::owner_state::CanvasTouch { phase: ContactPhase::Cancel, route: ctk_runtime::router::ContactRoute::Direct, ..contact }
+                crate::owner_state::CanvasTouch {
+                    phase: ContactPhase::Cancel,
+                    route: ctk_runtime::router::ContactRoute::Direct,
+                    cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                    ..contact
+                }
                     .apply(&mut self.session, viewport, scale)
             }
             Some(layer_ui::InputReply { sheet_press: Some(_), .. }) => contact.apply(&mut self.session, viewport, scale),
@@ -8863,7 +8890,7 @@ mod tests {
         for (step, (id, phase, position)) in [(1, ContactPhase::Down, first), (2, ContactPhase::Down, second),
             (2, ContactPhase::Move, moved), (2, ContactPhase::Up, moved), (1, ContactPhase::Up, first)].into_iter().enumerate() {
             let ns = (step as u64 + 1) * 16_000_000;
-            let change = session.canvas_touch(id, phase, position, viewport, false, false, ns).unwrap().change;
+            let change = session.canvas_touch(id, phase, position, viewport, false, false, ns, layer_ui::TouchCancelReason::Rollback).unwrap().change;
             snap = snap.publish_session(&mut session, change, 0);
             if classify_snapshot_delivery(change.regions, SnapshotSource::CanvasFrame { external_regions: change.regions },
                 false, session.engine().has_active_stroke(), false) == SnapshotDelivery::SendNow {
@@ -8964,7 +8991,7 @@ mod tests {
         };
         let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase, position_physical: [f32; 2], ms: u64, revision: u64| {
             owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch { id, phase, position_physical,
-                time: InputTimestamp::same(ms * 1_000_000), route: ContactRoute::SingleGesture(revision), gestures_only: false }]));
+                time: InputTimestamp::same(ms * 1_000_000), route: ContactRoute::SingleGesture(revision), gestures_only: false, cancel_reason: layer_ui::TouchCancelReason::Rollback }]));
             owner.turn();
         };
         let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
@@ -9294,7 +9321,7 @@ mod tests {
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
         let touch = crate::owner_state::CanvasTouch { id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
-            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, gestures_only: false };
+            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, gestures_only: false, cancel_reason: layer_ui::TouchCancelReason::Rollback };
         owner.send(OwnerMsg::Touch(vec![touch]));
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
@@ -11498,6 +11525,10 @@ mod tests {
                             position_physical: t.position_physical,
                             time: t.time,
                             gestures_only: t.gestures_only,
+                            cancel_reason: match t.cancel_reason {
+                                ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
+                                ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
+                            },
                         }).collect()));
                     }
                     _ => {}
@@ -14742,6 +14773,7 @@ mod tests {
                     time: InputTimestamp { event_ns: ns, receipt_ns: ns },
                     route: ContactRoute::Direct,
                     gestures_only: false,
+                    cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 }]));
                 owner.turn();
             };
@@ -14811,6 +14843,7 @@ mod tests {
                 time: InputTimestamp { event_ns: ns, receipt_ns: ns },
                 route: ContactRoute::Direct,
                 gestures_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback,
             }]));
             owner.turn();
         };
@@ -14958,5 +14991,616 @@ mod tests {
         owner.settle(32);
         assert_eq!(owner.session().engine().metrics().committed_strokes, strokes_before);
         assert_eq!(owner.session().engine().checkpoint(), paint_cp);
+    }
+
+    #[test]
+    fn pen_arrival_rolls_back_palm_pan_and_pinch_before_first_dab_through_router() {
+        use ctk_runtime::router::{
+            ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput,
+        };
+        use ctk_runtime::state::{CompMsg, CompSender, ShellLayout, ShellUiSender, SurfaceSize};
+        use layer_ui::{FingerDrawing, PreferenceAction, PreferenceId, PreferenceValue, UiAction};
+
+        struct QuietShell;
+        impl ctk_runtime::platform::LoopWaker for QuietShell { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        impl ctk_runtime::platform::ShellHandle for QuietShell { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
+
+        let ms = 1_000_000u64;
+        let run_case = |mode: FingerDrawing, two_finger: bool, hover_only: bool, scale: f32| {
+            let logical = [1200u32, 800u32];
+            let mut owner = super::fixture::OwnerFixture::launch(logical, None, Default::default());
+            owner.turn();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.settle(64);
+            assert!(owner.worker.complete_launch_frame());
+            owner.settle(64);
+            if (scale - 1.0).abs() > 1e-3 {
+                owner.send(OwnerMsg::CanvasGeometry {
+                    layout: Arc::new(ShellLayout {
+                        geometry_epoch: 2,
+                        size: SurfaceSize::Logical(logical),
+                        scale: scale.into(),
+                        configured: true,
+                        ..Default::default()
+                    }),
+                });
+                owner.settle(32);
+            }
+            owner.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::FingerDrawing,
+                    value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|m| *m == mode).unwrap() as u32),
+                },
+            });
+            owner.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::DrawingHand,
+                    value: PreferenceValue::Choice(layer_ui::DrawingHand::ALL.iter().position(|h| *h == layer_ui::DrawingHand::Right).unwrap() as u32),
+                },
+            });
+            owner.settle(32);
+
+            let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
+            shared.shell.layout.store(Arc::new(ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical(logical),
+                scale: scale.into(),
+                configured: true,
+                ..Default::default()
+            }));
+            shared.ui.set_palm(ctk_runtime::state::PresentedPalm {
+                policy: ctk::PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+                pen_seen: true,
+            });
+            let (ui_tx, _ui_rx) = mpsc::channel::<ctk_runtime::state::UiMsg<(), ()>>();
+            let (comp_tx, _comp_rx) = mpsc::channel::<CompMsg>();
+            let mut router = InputRouter::new(
+                shared.runtime_core(),
+                CompSender::new(comp_tx, Arc::new(QuietShell)),
+                ShellUiSender::from_ui_tx(ctk_runtime::state::ChannelSender::new(ui_tx, Arc::new(QuietShell))),
+            );
+            let pen_device = Arc::new(content_input::InputDevice {
+                id: 7,
+                class: content_input::DeviceClass::Pen,
+                identity: content_input::DeviceIdentity {
+                    vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None,
+                },
+                axes: content_input::Axes::PRESSURE,
+                features: content_input::DeviceFeatures::HOVER,
+                buttons: 1,
+                tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+            });
+            let pen_info = crate::capy_app::headless_pen_device_info(&pen_device);
+            let mut norm = content_input::ContactNormalizer::new();
+            let sink = crate::capy_app::CapyContentSink::new(
+                owner.sender(),
+                Arc::new(crate::capy_app::headless_pen_device_info),
+            );
+            let route = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, input: RouterInput| {
+                router.handle(input, |action| match action {
+                    RouterAction::ContentTouch(contacts) => {
+                        ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Touch(contacts));
+                    }
+                    RouterAction::ContentContact { batch, route } => {
+                        ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route });
+                    }
+                    RouterAction::ContentPointerHover(h) => {
+                        ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::PointerHover(h));
+                    }
+                    _ => {}
+                });
+                owner.turn();
+            };
+
+            let cam0 = owner.session().state().camera.clone();
+            let cp0 = owner.session().engine().checkpoint();
+            let strokes0 = owner.session().engine().metrics().committed_strokes;
+            let t0 = owner.clock.now_ns();
+            if two_finger {
+                route(&mut owner, &mut router, RouterInput::Touch {
+                    scale,
+                    contacts: vec![
+                        TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([660.0, 480.0]), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) },
+                        TouchInput { slot: 2, phase: ctk::PointerPhase::Down, position_logical: Some([760.0, 520.0]), press_grant: None, time: InputTimestamp::same(t0 + 12 * ms) },
+                    ],
+                });
+                route(&mut owner, &mut router, RouterInput::Touch {
+                    scale,
+                    contacts: vec![
+                        TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([640.0, 460.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) },
+                        TouchInput { slot: 2, phase: ctk::PointerPhase::Move, position_logical: Some([800.0, 560.0]), press_grant: None, time: InputTimestamp::same(t0 + 32 * ms) },
+                    ],
+                });
+            } else {
+                route(&mut owner, &mut router, RouterInput::Touch {
+                    scale,
+                    contacts: vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([680.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) }],
+                });
+                route(&mut owner, &mut router, RouterInput::Touch {
+                    scale,
+                    contacts: vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([720.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }],
+                });
+            }
+            assert_ne!(owner.session().state().camera.view(), cam0.view(), "precondition: palm gesture moved camera");
+
+            let pen_pos_phys = [600.0 * scale, 450.0 * scale];
+            let send_pen = |owner: &mut super::fixture::OwnerFixture, norm: &mut content_input::ContactNormalizer, router: &mut InputRouter, phase: PenPhase, pressure: f32, pos: [f32; 2], t: u64| {
+                let sample = content_input::Sample { position: pos, pressure, tilt: [0.35, 0.0], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
+                let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
+                for batch in norm.normalize_real(meta, &[sample]) {
+                    router.handle(RouterInput::Contact(ContactInput { batch, scale, modifiers: ctk::KeyModifiers::default(), press_grant: None }), |action| {
+                        match action {
+                            RouterAction::ContentTouch(contacts) => {
+                                ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Touch(contacts));
+                            }
+                            RouterAction::ContentContact { batch, route } => {
+                                ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route });
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+                owner.turn();
+            };
+
+            if hover_only {
+                send_pen(&mut owner, &mut norm, &mut router, PenPhase::Hover, 0.0, pen_pos_phys, t0 + 50 * ms);
+                assert_eq!(owner.session().state().camera.view(), cam0.view(),
+                    "hover arrival must restore camera (mode={mode:?}, two_finger={two_finger}, scale={scale})");
+                assert_eq!(owner.session().engine().checkpoint(), cp0);
+                assert_eq!(owner.session().engine().metrics().committed_strokes, strokes0);
+            } else {
+                send_pen(&mut owner, &mut norm, &mut router, PenPhase::Down, 0.5, pen_pos_phys, t0 + 50 * ms);
+                assert_eq!(owner.session().state().camera.view(), cam0.view(),
+                    "pen Down without hover must restore camera before first pen dab (mode={mode:?}, two_finger={two_finger}, scale={scale})");
+                send_pen(&mut owner, &mut norm, &mut router, PenPhase::Move, 0.5, [pen_pos_phys[0] + 40.0 * scale, pen_pos_phys[1]], t0 + 70 * ms);
+                send_pen(&mut owner, &mut norm, &mut router, PenPhase::Up, 0.0, [pen_pos_phys[0] + 40.0 * scale, pen_pos_phys[1]], t0 + 90 * ms);
+                owner.settle(32);
+                assert_eq!(owner.session().engine().metrics().committed_strokes, strokes0 + 1, "pen must produce one stroke");
+            }
+            let _ = pen_info;
+            let cam_after = owner.session().state().camera.clone();
+            let cp_after = owner.session().engine().checkpoint();
+            route(&mut owner, &mut router, RouterInput::Touch {
+                scale,
+                contacts: vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Up, position_logical: Some([720.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 120 * ms) }],
+            });
+            assert_eq!(owner.session().state().camera.view(), cam_after.view(), "late Up must have no effect");
+            assert_eq!(owner.session().engine().checkpoint(), cp_after, "late Up must not touch history");
+        };
+
+        run_case(FingerDrawing::MoveCanvas, false, true, 1.0);
+        run_case(FingerDrawing::MoveCanvas, false, false, 1.0);
+        run_case(FingerDrawing::Off, true, true, 1.0);
+        run_case(FingerDrawing::Off, true, false, 2.0);
+    }
+
+    #[test]
+    fn pen_arrival_owner_matrix_covers_mapping_ui_down_hands_pose_change_and_controls() {
+        use ctk_runtime::router::{
+            ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput,
+        };
+        use ctk_runtime::state::{CompMsg, CompSender, ShellLayout, ShellUiSender, SurfaceSize};
+        use layer_ui::{
+            CommandId, DrawingHand, FingerDrawing, LayerAction, PreferenceAction, PreferenceId,
+            PreferenceValue, UiAction,
+        };
+
+        struct QuietShell;
+        impl ctk_runtime::platform::LoopWaker for QuietShell { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        impl ctk_runtime::platform::ShellHandle for QuietShell { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
+
+        let ms = 1_000_000u64;
+        let setup = |mode: FingerDrawing, hand: DrawingHand, scale: f32, vector: bool| {
+            let logical = [1200u32, 800u32];
+            let mut owner = super::fixture::OwnerFixture::launch(logical, None, Default::default());
+            owner.turn();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.settle(64);
+            assert!(owner.worker.complete_launch_frame());
+            owner.settle(64);
+            if (scale - 1.0).abs() > 1e-3 {
+                owner.send(OwnerMsg::CanvasGeometry {
+                    layout: Arc::new(ShellLayout {
+                        geometry_epoch: 2, size: SurfaceSize::Logical(logical), scale: scale.into(), configured: true, ..Default::default()
+                    }),
+                });
+                owner.settle(32);
+            }
+            owner.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::FingerDrawing,
+                    value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|m| *m == mode).unwrap() as u32),
+                },
+            });
+            owner.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::DrawingHand,
+                    value: PreferenceValue::Choice(DrawingHand::ALL.iter().position(|h| *h == hand).unwrap() as u32),
+                },
+            });
+            if vector {
+                owner.dispatch(UiAction::Layer { action: LayerAction::NewVector });
+                owner.turn();
+                owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+                owner.settle(32);
+                owner.dispatch(UiAction::Invoke { command: CommandId::Pen });
+                owner.turn();
+                owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            }
+            owner.settle(32);
+
+            let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
+            shared.shell.layout.store(Arc::new(ShellLayout {
+                geometry_epoch: 1, size: SurfaceSize::Logical(logical), scale: scale.into(), configured: true, ..Default::default()
+            }));
+            let mut hit_builder = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            hit_builder.push(ctk_scene::Rect::new(0.0, 0.0, 200.0, 800.0), true, None);
+            shared.ui.set_hit_regions(hit_builder.build());
+            let ctk_hand = match hand {
+                DrawingHand::Auto => ctk::DrawingHand::Auto,
+                DrawingHand::Left => ctk::DrawingHand::Left,
+                DrawingHand::Right => ctk::DrawingHand::Right,
+            };
+            shared.ui.set_palm(ctk_runtime::state::PresentedPalm {
+                policy: ctk::PalmPolicy { drawing_hand: ctk_hand, ignore_fingers_on_controls: false },
+                pen_seen: true,
+            });
+            let (ui_tx, _ui_rx) = mpsc::channel::<ctk_runtime::state::UiMsg<(), ()>>();
+            let (comp_tx, _comp_rx) = mpsc::channel::<CompMsg>();
+            let router = InputRouter::new(
+                shared.runtime_core(),
+                CompSender::new(comp_tx, Arc::new(QuietShell)),
+                ShellUiSender::from_ui_tx(ctk_runtime::state::ChannelSender::new(ui_tx, Arc::new(QuietShell))),
+            );
+            let sink = crate::capy_app::CapyContentSink::new(
+                owner.sender(),
+                Arc::new(crate::capy_app::headless_pen_device_info),
+            );
+            let pen_device = Arc::new(content_input::InputDevice {
+                id: 7, class: content_input::DeviceClass::Pen,
+                identity: content_input::DeviceIdentity {
+                    vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None,
+                },
+                axes: content_input::Axes::PRESSURE, features: content_input::DeviceFeatures::HOVER,
+                buttons: 1, tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+            });
+            (owner, router, sink, pen_device, content_input::ContactNormalizer::new())
+        };
+        let route_touch = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, sink: &crate::capy_app::CapyContentSink, scale: f32, contacts: Vec<TouchInput>| {
+            router.handle(RouterInput::Touch { scale, contacts }, |action| {
+                if let RouterAction::ContentTouch(touches) = action {
+                    ctk_runtime::router::ContentEventSink::on_content_event(sink, ctk_runtime::router::RoutedContentEvent::Touch(touches));
+                }
+            });
+            owner.turn();
+        };
+        let route_pen = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, sink: &crate::capy_app::CapyContentSink, pen_device: &Arc<content_input::InputDevice>, norm: &mut content_input::ContactNormalizer, scale: f32, phase: PenPhase, pos_logical: [f32; 2], tilt: [f32; 2], t: u64| {
+            let sample = content_input::Sample {
+                position: [pos_logical[0] * scale, pos_logical[1] * scale],
+                pressure: if phase == PenPhase::Hover { 0.0 } else { 0.5 },
+                tilt, twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None,
+            };
+            let meta = content_input::BatchMeta::new(Arc::clone(pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
+            for batch in norm.normalize_real(meta, &[sample]) {
+                router.handle(RouterInput::Contact(ContactInput { batch, scale, modifiers: ctk::KeyModifiers::default(), press_grant: None }), |action| {
+                    match action {
+                        RouterAction::ContentTouch(touches) => {
+                            ctk_runtime::router::ContentEventSink::on_content_event(sink, ctk_runtime::router::RoutedContentEvent::Touch(touches));
+                        }
+                        RouterAction::ContentContact { batch, route } => {
+                            ctk_runtime::router::ContentEventSink::on_content_event(sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route });
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            owner.turn();
+        };
+
+        {
+            let scale = 2.0;
+            let (mut owner, mut router, sink, pen_device, mut norm) = setup(FingerDrawing::MoveCanvas, DrawingHand::Right, scale, true);
+            let cam0 = owner.session().state().camera.clone();
+            let t0 = owner.clock.now_ns();
+            route_touch(&mut owner, &mut router, &sink, scale, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([680.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) }]);
+            route_touch(&mut owner, &mut router, &sink, scale, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([760.0, 540.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }]);
+            let moved_cam = owner.session().state().camera.clone();
+            assert_ne!(moved_cam.view(), cam0.view());
+            let pen_logical = [600.0, 450.0];
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, scale, PenPhase::Down, pen_logical, [0.35, 0.0], t0 + 50 * ms);
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, scale, PenPhase::Move, [640.0, 450.0], [0.35, 0.0], t0 + 70 * ms);
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, scale, PenPhase::Up, [640.0, 450.0], [0.35, 0.0], t0 + 90 * ms);
+            owner.settle(32);
+            assert_eq!(owner.session().state().camera.view(), cam0.view());
+            let layer = owner.session().engine().document().working.occurrence.unwrap();
+            let vlayer = owner.session().engine().document().scene().vector_layer(layer).unwrap();
+            assert_eq!(vlayer.path_count(), 1, "exactly one vector stroke");
+            let first_pt = vlayer.paths().next().unwrap().1.geometry.subpaths()[0].anchor(0).point();
+            let expected = cam0.input_transform().map(layer_core::Point { x: pen_logical[0] * scale, y: pen_logical[1] * scale });
+            let stale = moved_cam.input_transform().map(layer_core::Point { x: pen_logical[0] * scale, y: pen_logical[1] * scale });
+            assert!((first_pt[0] as f32 - expected.x).hypot(first_pt[1] as f32 - expected.y) < 1.0,
+                "first pen dab must map under restored view: got {first_pt:?}, expected {expected:?}, stale {stale:?}");
+            assert!((first_pt[0] as f32 - stale.x).hypot(first_pt[1] as f32 - stale.y) > 40.0);
+        }
+
+        {
+            let (mut owner, mut router, sink, pen_device, mut norm) = setup(FingerDrawing::MoveCanvas, DrawingHand::Right, 1.0, false);
+            let cam0 = owner.session().state().camera.clone();
+            let cp0 = owner.session().engine().checkpoint();
+            let strokes0 = owner.session().engine().metrics().committed_strokes;
+            let t0 = owner.clock.now_ns();
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([260.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) }]);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([300.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }]);
+            assert_ne!(owner.session().state().camera.view(), cam0.view());
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Down, [120.0, 450.0], [0.35, 0.0], t0 + 50 * ms);
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Up, [120.0, 450.0], [0.35, 0.0], t0 + 70 * ms);
+            owner.settle(32);
+            assert_eq!(owner.session().state().camera.view(), cam0.view(), "UI-bound pen Down must still restore palm canvas pan");
+            assert_eq!(owner.session().engine().checkpoint(), cp0, "UI-bound pen Down must not write history");
+            assert_eq!(owner.session().engine().metrics().committed_strokes, strokes0, "UI-bound pen Down must emit no ink");
+        }
+
+        for (hand, tilt, finger_pos, pen_down_in, pen_down_out) in [
+            (DrawingHand::Left, [-0.35, 0.0], [520.0, 500.0], [600.0, 450.0], [320.0, 450.0]),
+            (DrawingHand::Auto, [0.0, 0.0], [600.0, 540.0], [600.0, 450.0], [600.0, 680.0]),
+        ] {
+            for into_zone_at_down in [true, false] {
+                let (mut owner, mut router, sink, pen_device, mut norm) = setup(FingerDrawing::MoveCanvas, hand, 1.0, false);
+                let cam0 = owner.session().state().camera.clone();
+                let t0 = owner.clock.now_ns();
+                route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some(finger_pos), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) }]);
+                route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([finger_pos[0] + 40.0, finger_pos[1]]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }]);
+                let moved = owner.session().state().camera.clone();
+                assert_ne!(moved.view(), cam0.view());
+                route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Hover, pen_down_out, tilt, t0 + 40 * ms);
+                assert_eq!(owner.session().state().camera.view(), moved.view(), "{hand:?}: outside finger must not cancel on hover");
+                let down_pos = if into_zone_at_down { pen_down_in } else { pen_down_out };
+                route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Down, down_pos, tilt, t0 + 60 * ms);
+                if into_zone_at_down {
+                    assert_eq!(owner.session().state().camera.view(), cam0.view(), "{hand:?}: changed pose moving finger into zone at Down must roll back");
+                } else {
+                    assert_eq!(owner.session().state().camera.view(), moved.view(), "{hand:?}: finger staying outside at Down must keep view");
+                }
+            }
+        }
+
+        {
+            let (mut owner, mut router, sink, pen_device, mut norm) = setup(FingerDrawing::Off, DrawingHand::Right, 1.0, false);
+            let cam0 = owner.session().state().camera.clone();
+            let t0 = owner.clock.now_ns();
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([680.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) }]);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([740.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }]);
+            assert_eq!(owner.session().state().camera.view(), cam0.view(), "Off mode single finger does not pan");
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Up, position_logical: Some([740.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 40 * ms) }]);
+
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![
+                TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([300.0, 350.0]), press_grant: None, time: InputTimestamp::same(t0 + 60 * ms) },
+                TouchInput { slot: 2, phase: ctk::PointerPhase::Down, position_logical: Some([420.0, 350.0]), press_grant: None, time: InputTimestamp::same(t0 + 62 * ms) },
+            ]);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![
+                TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([260.0, 300.0]), press_grant: None, time: InputTimestamp::same(t0 + 80 * ms) },
+                TouchInput { slot: 2, phase: ctk::PointerPhase::Move, position_logical: Some([470.0, 420.0]), press_grant: None, time: InputTimestamp::same(t0 + 82 * ms) },
+            ]);
+            let pinched = owner.session().state().camera.clone();
+            assert_ne!(pinched.view(), cam0.view());
+            assert!(pinched.rotation.abs() > 0.05, "rotating pinch actually rotated camera");
+            let cp_before_stroke = owner.session().engine().checkpoint();
+            let art_before_stroke = owner.session().engine().document().artwork.clone();
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Down, [900.0, 500.0], [0.35, 0.0], t0 + 100 * ms);
+            assert_eq!(owner.session().state().camera.view(), pinched.view(), "outside pinch keeps view on pen Down");
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Move, [940.0, 500.0], [0.35, 0.0], t0 + 120 * ms);
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Up, [940.0, 500.0], [0.35, 0.0], t0 + 140 * ms);
+            owner.settle(32);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![
+                TouchInput { slot: 1, phase: ctk::PointerPhase::Up, position_logical: Some([260.0, 300.0]), press_grant: None, time: InputTimestamp::same(t0 + 150 * ms) },
+                TouchInput { slot: 2, phase: ctk::PointerPhase::Up, position_logical: Some([470.0, 420.0]), press_grant: None, time: InputTimestamp::same(t0 + 152 * ms) },
+            ]);
+            assert_eq!(owner.session().state().camera.view(), pinched.view(), "retained pinch must survive suppressed touch lifts");
+            let cp_after_stroke = owner.session().engine().checkpoint();
+            assert_ne!(cp_after_stroke, cp_before_stroke, "pen stroke must advance checkpoint");
+            assert_ne!(owner.session().engine().document().artwork, art_before_stroke, "pen stroke must alter artwork");
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Hover, [900.0, 500.0], [0.35, 0.0], t0 + 200 * ms);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![
+                TouchInput { slot: 3, phase: ctk::PointerPhase::Down, position_logical: Some([300.0, 350.0]), press_grant: None, time: InputTimestamp::same(t0 + 220 * ms) },
+                TouchInput { slot: 4, phase: ctk::PointerPhase::Down, position_logical: Some([400.0, 350.0]), press_grant: None, time: InputTimestamp::same(t0 + 224 * ms) },
+            ]);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![
+                TouchInput { slot: 3, phase: ctk::PointerPhase::Up, position_logical: Some([300.0, 350.0]), press_grant: None, time: InputTimestamp::same(t0 + 260 * ms) },
+                TouchInput { slot: 4, phase: ctk::PointerPhase::Up, position_logical: Some([400.0, 350.0]), press_grant: None, time: InputTimestamp::same(t0 + 264 * ms) },
+            ]);
+            assert_eq!(owner.session().engine().checkpoint(), cp_before_stroke, "outside two-finger Undo tap must return to exact pre-stroke checkpoint");
+            assert_eq!(owner.session().engine().document().artwork, art_before_stroke, "outside two-finger Undo tap must return to exact pre-stroke artwork");
+            assert!(owner.session().command(CommandId::Redo).enabled, "outside two-finger Undo must leave Redo available");
+        }
+
+        for case in [0u8, 1, 2] {
+            let (mut owner, mut router, sink, pen_device, mut norm) = setup(FingerDrawing::On, DrawingHand::Right, 1.0, false);
+            let cp0 = owner.session().engine().checkpoint();
+            let art0 = owner.session().engine().document().artwork.clone();
+            let strokes0 = owner.session().engine().metrics().committed_strokes;
+            let t0 = owner.clock.now_ns();
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([680.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) }]);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([740.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }]);
+            owner.turn();
+            assert!(owner.session().engine().has_active_stroke(), "case={case}: precondition finger stroke must be visibly active");
+            match case {
+                0 => {
+                    route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Hover, [600.0, 450.0], [0.35, 0.0], t0 + 50 * ms);
+                    owner.settle(16);
+                    assert!(!owner.session().engine().has_active_stroke(), "in-zone hover must withdraw active finger stroke");
+                    assert_eq!(owner.session().engine().checkpoint(), cp0);
+                    assert_eq!(owner.session().engine().document().artwork, art0);
+                    assert_eq!(owner.session().engine().metrics().committed_strokes, strokes0);
+                    route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Up, position_logical: Some([740.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 90 * ms) }]);
+                    owner.settle(16);
+                    assert_eq!(owner.session().engine().checkpoint(), cp0);
+                    assert_eq!(owner.session().engine().document().artwork, art0);
+                }
+                1 => {
+                    route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Down, [120.0, 450.0], [0.35, 0.0], t0 + 50 * ms);
+                    route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Up, [120.0, 450.0], [0.35, 0.0], t0 + 70 * ms);
+                    owner.settle(16);
+                    assert!(!owner.session().engine().has_active_stroke(), "out-of-zone UI-bound pen Down must still withdraw active finger stroke");
+                    assert_eq!(owner.session().engine().checkpoint(), cp0);
+                    assert_eq!(owner.session().engine().document().artwork, art0);
+                    assert_eq!(owner.session().engine().metrics().committed_strokes, strokes0);
+                    route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Up, position_logical: Some([740.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 90 * ms) }]);
+                    owner.settle(16);
+                    assert_eq!(owner.session().engine().checkpoint(), cp0);
+                    assert_eq!(owner.session().engine().document().artwork, art0);
+                }
+                _ => {
+                    route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Up, position_logical: Some([740.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 50 * ms) }]);
+                    owner.settle(32);
+                    assert_eq!(owner.session().engine().metrics().committed_strokes, strokes0 + 1, "control: normal finger Up must commit once");
+                    assert_ne!(owner.session().engine().checkpoint(), cp0);
+                    assert_ne!(owner.session().engine().document().artwork, art0);
+                }
+            }
+        }
+
+        {
+            let (mut owner, mut router, sink, pen_device, mut norm) = setup(FingerDrawing::MoveCanvas, DrawingHand::Right, 1.0, false);
+            let top = owner.session().state().layers[0].id;
+            let source = owner.runtime().shared.model.snapshot.load_full().as_ref().as_ref().unwrap().controls
+                .find_action(layer_ui::ControlSurface::LayerProperties, &UiAction::Effect {
+                    action: layer_ui::EffectAction::LayerOpacity { layer: top, opacity: 0.0 },
+                })
+                .expect("LayerOpacity control offer");
+            let cid = layer_ui::ContactId::new(1, std::num::NonZeroU64::new(9).unwrap());
+            let turn = owner.session().state().phone.turn_generation;
+            let cam0 = owner.session().state().camera.clone();
+            let t0 = owner.clock.now_ns();
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([680.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 10 * ms) }]);
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([720.0, 500.0]), press_grant: None, time: InputTimestamp::same(t0 + 30 * ms) }]);
+            let panned = owner.session().state().camera.clone();
+            assert_ne!(panned.view(), cam0.view());
+            owner.dispatch(layer_ui::ControlInput::down(source, cid, turn, UiAction::Effect {
+                action: layer_ui::EffectAction::Gesture {
+                    phase: ContactPhase::Down,
+                    action: Box::new(layer_ui::EffectAction::LayerOpacity { layer: top, opacity: 0.4 }),
+                },
+            }));
+            owner.turn();
+            route_touch(&mut owner, &mut router, &sink, 1.0, vec![TouchInput { slot: 1, phase: ctk::PointerPhase::Move, position_logical: Some([735.0, 505.0]), press_grant: None, time: InputTimestamp::same(t0 + 50 * ms) }]);
+            assert_eq!(owner.session().state().camera.view(), panned.view());
+            route_pen(&mut owner, &mut router, &sink, &pen_device, &mut norm, 1.0, PenPhase::Hover, [600.0, 450.0], [0.35, 0.0], t0 + 70 * ms);
+            assert_eq!(owner.session().state().camera.view(), cam0.view(), "in-zone hover while other-hand opacity slider is down must restore pan");
+            owner.dispatch(layer_ui::ControlInput::moved(cid, UiAction::Effect {
+                action: layer_ui::EffectAction::Gesture {
+                    phase: ContactPhase::Move,
+                    action: Box::new(layer_ui::EffectAction::LayerOpacity { layer: top, opacity: 0.65 }),
+                },
+            }));
+            owner.dispatch(layer_ui::ControlInput::up(cid, UiAction::Effect {
+                action: layer_ui::EffectAction::Gesture {
+                    phase: ContactPhase::Up,
+                    action: Box::new(layer_ui::EffectAction::LayerOpacity { layer: top, opacity: 0.65 }),
+                },
+            }));
+            owner.turn();
+            assert!((owner.session().state().layers[0].opacity - 0.65).abs() < 0.01, "other-hand opacity slider must stay live and commit");
+        }
+
+        {
+            const ACTION_DOWN: i32 = 0;
+            const ACTION_UP: i32 = 1;
+            const ACTION_MOVE: i32 = 2;
+            const ACTION_CANCEL: i32 = 3;
+            const ACTION_POINTER_DOWN: i32 = 5;
+            const ACTION_POINTER_UP: i32 = 6;
+            const ACTION_POINTER_INDEX_SHIFT: i32 = 8;
+            const FLAG_CANCELED: i32 = 0x20;
+            const TOOL_TYPE_FINGER: i32 = 1;
+            const TOOL_TYPE_PALM: i32 = 5;
+
+            let (mut owner, mut router, sink, _pen_device, _norm) = setup(FingerDrawing::MoveCanvas, DrawingHand::Right, 1.0, false);
+            let t0 = owner.clock.now_ns();
+            let c0 = owner.session().state().camera.clone();
+            let android = |owner: &mut super::fixture::OwnerFixture, router: &mut ctk_runtime::router::InputRouter, action, flags, pointers: &[(i32, i32, [f32; 2], u64)]| {
+                route_touch(owner, router, &sink, 1.0, ctk_android::finger_touch_inputs(action, flags, pointers));
+            };
+
+            android(&mut owner, &mut router, ACTION_DOWN, 0, &[(7, TOOL_TYPE_FINGER, [400.0, 350.0], t0 + 10 * ms)]);
+            android(&mut owner, &mut router, ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT), 0, &[
+                (7, TOOL_TYPE_FINGER, [400.0, 350.0], t0 + 12 * ms),
+                (8, TOOL_TYPE_FINGER, [600.0, 350.0], t0 + 12 * ms),
+            ]);
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[
+                (7, TOOL_TYPE_FINGER, [360.0, 320.0], t0 + 30 * ms),
+                (8, TOOL_TYPE_FINGER, [650.0, 400.0], t0 + 30 * ms),
+            ]);
+            let moved_pair = owner.session().state().camera.clone();
+            assert_ne!(moved_pair.view(), c0.view(), "motion before palm reclassification must move camera");
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[
+                (7, TOOL_TYPE_FINGER, [330.0, 305.0], t0 + 40 * ms),
+                (8, TOOL_TYPE_PALM, [650.0, 400.0], t0 + 40 * ms),
+            ]);
+            let survivor_moved = owner.session().state().camera.clone();
+            assert_ne!(survivor_moved.view(), c0.view(), "Android TOOL_TYPE_PALM cancel on slot 8 must keep survivor slot 7 active");
+            assert_ne!(survivor_moved.view(), moved_pair.view(), "survivor slot 7 must continue panning after slot 8 palm reclassification");
+            android(&mut owner, &mut router, ACTION_UP, FLAG_CANCELED, &[
+                (7, TOOL_TYPE_FINGER, [330.0, 305.0], t0 + 50 * ms),
+            ]);
+            assert_eq!(owner.session().state().camera.view(), c0.view(), "Android flagged final ACTION_UP (FLAG_CANCELED) must restore original view");
+
+            android(&mut owner, &mut router, ACTION_DOWN, 0, &[(12, TOOL_TYPE_FINGER, [400.0, 350.0], t0 + 60 * ms)]);
+            android(&mut owner, &mut router, ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT), 0, &[
+                (12, TOOL_TYPE_FINGER, [400.0, 350.0], t0 + 62 * ms),
+                (13, TOOL_TYPE_FINGER, [600.0, 350.0], t0 + 62 * ms),
+            ]);
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[
+                (12, TOOL_TYPE_FINGER, [370.0, 330.0], t0 + 75 * ms),
+                (13, TOOL_TYPE_FINGER, [640.0, 390.0], t0 + 75 * ms),
+            ]);
+            let before_idx1_cancel = owner.session().state().camera.clone();
+            assert_ne!(before_idx1_cancel.view(), c0.view());
+            android(&mut owner, &mut router, ACTION_POINTER_UP | (1 << ACTION_POINTER_INDEX_SHIFT), FLAG_CANCELED, &[
+                (12, TOOL_TYPE_FINGER, [370.0, 330.0], t0 + 82 * ms),
+                (13, TOOL_TYPE_FINGER, [640.0, 390.0], t0 + 82 * ms),
+            ]);
+            assert_eq!(owner.session().state().camera.view(), before_idx1_cancel.view(), "flagged nonzero pointer index cancel must leave survivor slot 12 alive");
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[
+                (12, TOOL_TYPE_FINGER, [335.0, 310.0], t0 + 90 * ms),
+            ]);
+            assert_ne!(owner.session().state().camera.view(), before_idx1_cancel.view(), "survivor slot 12 must keep panning after nonzero index cancel");
+            assert_ne!(owner.session().state().camera.view(), c0.view());
+            android(&mut owner, &mut router, ACTION_UP, FLAG_CANCELED, &[
+                (12, TOOL_TYPE_FINGER, [335.0, 310.0], t0 + 98 * ms),
+            ]);
+            assert_eq!(owner.session().state().camera.view(), c0.view(), "flagged final ACTION_UP on survivor slot 12 must restore original view");
+
+            android(&mut owner, &mut router, ACTION_DOWN, 0, &[(9, TOOL_TYPE_FINGER, [450.0, 400.0], t0 + 110 * ms)]);
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[(9, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 130 * ms)]);
+            assert_ne!(owner.session().state().camera.view(), c0.view());
+            android(&mut owner, &mut router, ACTION_CANCEL, 0, &[(9, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 140 * ms)]);
+            assert_eq!(owner.session().state().camera.view(), c0.view(), "Android full ACTION_CANCEL must restore original view");
+
+            android(&mut owner, &mut router, ACTION_DOWN, 0, &[(10, TOOL_TYPE_FINGER, [450.0, 400.0], t0 + 160 * ms)]);
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[(10, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 180 * ms)]);
+            let kept = owner.session().state().camera.clone();
+            assert_ne!(kept.view(), c0.view());
+            android(&mut owner, &mut router, ACTION_UP, 0, &[(10, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 190 * ms)]);
+            assert_eq!(owner.session().state().camera.view(), kept.view(), "Android ordinary ACTION_UP must keep moved view");
+
+            android(&mut owner, &mut router, ACTION_DOWN, 0, &[(11, TOOL_TYPE_FINGER, [450.0, 400.0], t0 + 210 * ms)]);
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[(11, TOOL_TYPE_FINGER, [510.0, 420.0], t0 + 230 * ms)]);
+            assert_ne!(owner.session().state().camera.view(), kept.view());
+            android(&mut owner, &mut router, ACTION_DOWN, 0, &[(11, TOOL_TYPE_FINGER, [480.0, 410.0], t0 + 250 * ms)]);
+            assert_eq!(owner.session().state().camera.view(), kept.view(), "replacement ACTION_DOWN must cancel old slot back to kept baseline");
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[(11, TOOL_TYPE_FINGER, [550.0, 440.0], t0 + 270 * ms)]);
+            let repl_moved = owner.session().state().camera.clone();
+            assert_ne!(repl_moved.view(), kept.view());
+            android(&mut owner, &mut router, ACTION_UP, 0, &[(11, TOOL_TYPE_FINGER, [550.0, 440.0], t0 + 290 * ms)]);
+            assert_eq!(owner.session().state().camera.view(), repl_moved.view(), "replacement contact owns its own fresh baseline");
+            android(&mut owner, &mut router, ACTION_DOWN, 0, &[(11, TOOL_TYPE_FINGER, [480.0, 410.0], t0 + 310 * ms)]);
+            android(&mut owner, &mut router, ACTION_MOVE, 0, &[(11, TOOL_TYPE_FINGER, [540.0, 440.0], t0 + 330 * ms)]);
+            assert_ne!(owner.session().state().camera.view(), repl_moved.view());
+            android(&mut owner, &mut router, ACTION_CANCEL, 0, &[(11, TOOL_TYPE_FINGER, [540.0, 440.0], t0 + 340 * ms)]);
+            assert_eq!(owner.session().state().camera.view(), repl_moved.view(), "cancel after replacement baseline restores to replacement baseline");
+        }
     }
 }

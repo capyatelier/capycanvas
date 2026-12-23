@@ -10035,7 +10035,7 @@ fn a_second_touch_disarms_a_stale_sheet_is_refused_and_swapped_sides_use_the_can
     let disarmed = h.session.sheet_edge_touch(9, C::Move, [above[0], above[1] - 80.0], h.viewport, None, h.now + 16 * MS).unwrap();
     assert!(disarmed.is_some_and(|r| r.sheet_press == Some(above) && r.sheet_edge == [None, None]), "a second touch disarms the pending grab and presses where it began");
 
-    let _ = h.session.canvas_touch(9, C::Cancel, above, h.viewport, false, false, h.now + 32 * MS).unwrap();
+    let _ = h.session.canvas_touch(9, C::Cancel, above, h.viewport, false, false, h.now + 32 * MS, layer_ui::TouchCancelReason::Rollback).unwrap();
     h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
     h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
     let _ = h.frame();

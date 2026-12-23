@@ -1736,6 +1736,89 @@ fn resting_palm_during_grace_keeps_protection_across_overlapping_ids_without_ren
 }
 
 #[test]
+fn pen_arrival_classifier_anchors_in_zone_preserves_outside_on_hover_and_keeps_view_on_down() {
+    use crate::{ContactArbiter, DrawingHand, PEN_RECENT_NS, PalmGeometry, PenTouchAction, TouchDecision, TouchRisk};
+
+    let ms = 1_000_000u64;
+    let geom = PalmGeometry::new([1200.0, 900.0], None);
+
+    let mut right = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
+    assert_eq!(right.admit_touch(1, PointerPhase::Down, Some([680.0, 500.0]), 10 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+    assert_eq!(right.admit_touch(2, PointerPhase::Down, Some([350.0, 300.0]), 12 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+    let hover = right.observe_pen_hover_with_touches([600.0, 450.0], Some([0.35, 0.0]), 20 * ms, geom, &[(1, [680.0, 500.0]), (2, [350.0, 300.0])]);
+    assert_eq!(hover, vec![(1, PenTouchAction::Cancel), (2, PenTouchAction::Continue)]);
+    assert!(right.is_touch_suppressed(1) && !right.is_touch_suppressed(2));
+
+    let hover_move = right.observe_pen_hover_with_touches([300.0, 260.0], Some([0.35, 0.0]), 30 * ms, geom, &[(2, [350.0, 300.0])]);
+    assert!(hover_move.is_empty());
+
+    right.end_pen_hover(40 * ms);
+    assert_eq!(right.pen_recent_until_ns(), u64::MAX, "retrospectively anchored palm must hold recency after hover exit");
+    let reentry = right.observe_pen_hover_with_touches([280.0, 260.0], Some([0.35, 0.0]), 100 * ms, geom, &[(2, [350.0, 300.0])]);
+    assert_eq!(reentry, vec![(2, PenTouchAction::Cancel)], "hover re-entry during grace/anchor must re-evaluate at new pose");
+    assert_eq!(right.admit_touch(1, PointerPhase::Up, Some([680.0, 500.0]), 200 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(right.admit_touch(2, PointerPhase::Up, Some([350.0, 300.0]), 250 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    right.end_pen_hover(260 * ms);
+    assert_eq!(right.pen_recent_until_ns(), 260 * ms + PEN_RECENT_NS);
+
+    let mut down = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
+    assert_eq!(down.admit_touch(10, PointerPhase::Down, Some([680.0, 500.0]), 10 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+    assert_eq!(down.admit_touch(11, PointerPhase::Down, Some([200.0, 200.0]), 12 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+    let actions = down.on_pen_down(7, [600.0, 450.0], Some([0.35, 0.0]), 20 * ms, geom, &[(10, [680.0, 500.0]), (11, [200.0, 200.0])]);
+    assert_eq!(actions, vec![(10, PenTouchAction::Cancel), (11, PenTouchAction::CancelKeepView)]);
+    down.on_pen_event(7, PointerPhase::Up, Some([600.0, 450.0]), Some([0.35, 0.0]), 40 * ms);
+    assert_eq!(down.pen_recent_until_ns(), u64::MAX, "in-zone Down contact is anchored");
+    assert_eq!(down.admit_touch(10, PointerPhase::Up, Some([680.0, 500.0]), 50 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(down.pen_recent_until_ns(), 50 * ms + PEN_RECENT_NS, "outside CancelKeepView contact must not anchor");
+
+    let mut left = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Left, ignore_fingers_on_controls: false });
+    let left_actions = left.on_pen_down(7, [600.0, 450.0], Some([-0.35, 0.0]), 20 * ms, geom, &[(20, [520.0, 500.0]), (21, [680.0, 500.0])]);
+    assert_eq!(left_actions, vec![(20, PenTouchAction::Cancel), (21, PenTouchAction::CancelKeepView)]);
+
+    let mut unknown = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: false });
+    let unknown_actions = unknown.on_pen_down(7, [600.0, 450.0], Some([0.0, 0.0]), 20 * ms, geom, &[(30, [600.0, 540.0]), (31, [600.0, 320.0])]);
+    assert_eq!(unknown_actions, vec![(30, PenTouchAction::Cancel), (31, PenTouchAction::CancelKeepView)]);
+}
+
+#[test]
+fn focus_loss_end_live_pens_preserves_anchor_and_grace_rester_across_regain() {
+    use crate::{ContactArbiter, DrawingHand, PEN_RECENT_NS, PalmGeometry, PenTouchAction, TouchDecision, TouchRisk};
+
+    let ms = 1_000_000u64;
+    let pen_pos = [600.0, 450.0];
+    let in_zone = [680.0, 500.0];
+    let geom = PalmGeometry::new([1200.0, 900.0], None);
+
+    let mut anchor = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
+    assert_eq!(anchor.admit_touch(1, PointerPhase::Down, Some(in_zone), 10 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+    assert_eq!(anchor.observe_pen_hover_with_touches(pen_pos, Some([0.35, 0.0]), 20 * ms, geom, &[(1, in_zone)]), vec![(1, PenTouchAction::Cancel)]);
+    anchor.end_pen_hover(30 * ms);
+    anchor.end_live_pens(100 * ms);
+    assert_eq!(anchor.pen_recent_until_ns(), u64::MAX, "focus loss must keep held anchor protection and pose");
+    assert_eq!(anchor.admit_touch(2, PointerPhase::Down, Some(in_zone), 1_500 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress,
+        "after focus loss and regain while anchor A rests past 1 s, in-zone B must stay blocked");
+    assert_eq!(anchor.admit_touch(2, PointerPhase::Up, Some(in_zone), 1_550 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(anchor.admit_touch(1, PointerPhase::Up, Some(in_zone), 1_600 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(anchor.pen_recent_until_ns(), 1_600 * ms + PEN_RECENT_NS, "anchor A release must start a fresh 1 s grace");
+    assert_eq!(anchor.admit_touch(3, PointerPhase::Down, Some(in_zone), 2_100 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    let _ = anchor.admit_touch(3, PointerPhase::Up, Some(in_zone), 2_120 * ms, geom, TouchRisk::Standard);
+    assert_eq!(anchor.admit_touch(4, PointerPhase::Down, Some(in_zone), 2_700 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+
+    let mut rester = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
+    rester.on_pen_event(7, PointerPhase::Down, Some(pen_pos), Some([0.35, 0.0]), 100 * ms);
+    rester.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.35, 0.0]), 200 * ms);
+    assert_eq!(rester.admit_touch(10, PointerPhase::Down, Some(in_zone), 500 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    rester.end_live_pens(700 * ms);
+    assert_eq!(rester.pen_recent_until_ns(), u64::MAX, "focus loss must keep held grace-rester protection and pose");
+    assert_eq!(rester.admit_touch(11, PointerPhase::Down, Some(in_zone), 1_500 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress,
+        "after focus loss and regain while grace rester A rests past original grace, in-zone B must stay blocked");
+    assert_eq!(rester.admit_touch(11, PointerPhase::Up, Some(in_zone), 1_550 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(rester.admit_touch(10, PointerPhase::Up, Some(in_zone), 1_600 * ms, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(rester.pen_recent_until_ns(), 200 * ms + PEN_RECENT_NS, "grace-rester release must not start a new 1 s grace");
+    assert_eq!(rester.admit_touch(12, PointerPhase::Down, Some(in_zone), 1_650 * ms, geom, TouchRisk::Standard), TouchDecision::Allow);
+}
+
+#[test]
 fn coasting_nested_scroll_owns_down_immediately_for_inner_outer_and_both() {
     use crate::{CompositorMotionState, Effect, ScrollHitOffset};
     use ParentedEvent as E;

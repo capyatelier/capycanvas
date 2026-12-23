@@ -356,6 +356,25 @@ pub(crate) enum Restore {
     Tool(ToolChoice),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchCancelReason {
+    #[default]
+    Rollback,
+    KeepView,
+}
+
+#[derive(Clone)]
+pub(crate) struct GestureCamera {
+    pub camera: crate::Camera,
+    pub previous_view: Option<crate::session::ViewPosition>,
+    pub initial_fit: bool,
+    pub last_revision: u64,
+    pub moved: bool,
+    pub rollback_armed: bool,
+    pub keep_view: bool,
+    pub members: Vec<(u64, [f32; 2])>,
+}
+
 /// A tool or mode key held down: releasing it after use returns to `restore`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Spring {
@@ -395,7 +414,7 @@ pub(crate) struct Interaction {
     /// The current and previous tools the artist chose, ignoring holds.
     pub tools: [Option<ToolChoice>; 2],
     pub applying_hold: bool,
-    pub gesture_camera: Option<crate::Camera>,
+    pub gesture_camera: Option<GestureCamera>,
     pub touch_policy: TouchPolicy,
     pub axes: NavigationAxes,
 }

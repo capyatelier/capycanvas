@@ -2274,6 +2274,7 @@ impl OwnerRuntime {
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
         }
+        self.abandon_content_touches();
         self.apply_input(layer_ui::UiInput::Blur);
         self.return_to_drawing_folder();
         self.gallery.state.rename = None;
@@ -18826,6 +18827,77 @@ mod tests {
             vec![Some(CanvasSwitchIntent::SurfaceOnly)],
             "a delete completing while still on Gallery must stay SurfaceOnly"
         );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hand_transfer_and_open_gallery_retires_both_members_for_next_pan_cancel() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        use layer_ui::{ContactPhase, FingerDrawing, PreferenceAction, PreferenceId, PreferenceValue};
+
+        let (dir, roots) = temp_roots("hand-transfer-gallery");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("primary");
+        let fallback = dir.join("fallback");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Doc Hand", Some([512, 512]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::FingerDrawing,
+                value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|m| *m == FingerDrawing::On).unwrap() as u32),
+            },
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Hand });
+        owner.settle(32);
+
+        let touch = |owner: &mut OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2]| {
+            owner.clock.advance_ms(20);
+            let ns = owner.clock.now_ns();
+            owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                id,
+                phase,
+                position_physical: pos,
+                time: InputTimestamp::same(ns),
+                route: ContactRoute::Direct,
+                gestures_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback,
+            }]));
+            owner.turn();
+        };
+
+        let cam0 = owner.session().state().camera.clone();
+        touch(&mut owner, 71, ContactPhase::Down, [400.0, 400.0]);
+        touch(&mut owner, 71, ContactPhase::Move, [460.0, 420.0]);
+        let after_71 = owner.session().state().camera.clone();
+        assert_ne!(after_71.view(), cam0.view());
+        touch(&mut owner, 72, ContactPhase::Down, [650.0, 450.0]);
+        touch(&mut owner, 72, ContactPhase::Move, [720.0, 490.0]);
+        assert_ne!(owner.session().state().camera.view(), after_71.view());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        assert_eq!(owner.session().state().camera.view(), cam0.view(),
+            "opening Gallery with transferred Hand contacts 71 and 72 down must cancel both and restore view");
+        assert!(!owner.session().has_live_content_touch());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ReturnToCanvas });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        let before_73 = owner.session().state().camera.clone();
+        touch(&mut owner, 73, ContactPhase::Down, [400.0, 400.0]);
+        touch(&mut owner, 73, ContactPhase::Move, [470.0, 430.0]);
+        assert_ne!(owner.session().state().camera.view(), before_73.view());
+        touch(&mut owner, 73, ContactPhase::Cancel, [470.0, 430.0]);
+        assert_eq!(owner.session().state().camera.view(), before_73.view(),
+            "fresh-ID pan and Cancel after returning from Gallery must restore cleanly");
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

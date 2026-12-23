@@ -696,6 +696,9 @@ impl PalmGeometry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchDecision { Allow, Suppress }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenTouchAction { Continue, Cancel, CancelKeepView }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PenPose { pos: [f32; 2], auto_hand: Option<DrawingHand> }
 
@@ -791,10 +794,39 @@ impl ContactArbiter {
         }
     }
 
+    fn classify_active_touches(&mut self, cancel_outside: bool, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+        let mut actions = Vec::with_capacity(touches.len());
+        for &(id, pos) in touches {
+            if self.in_palm_zone(pos, geometry) {
+                self.suppress_touch(id);
+                self.grace_resters.retain(|&known| known != id);
+                if !self.anchors.contains(&id) { self.anchors.push(id); }
+                actions.push((id, PenTouchAction::Cancel));
+            } else if cancel_outside {
+                self.suppress_touch(id);
+                actions.push((id, PenTouchAction::CancelKeepView));
+            } else {
+                actions.push((id, PenTouchAction::Continue));
+            }
+        }
+        actions
+    }
+
     pub fn observe_pen_hover(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64) {
         self.pen_seen = true;
         if !self.pen_active() { self.pen_hovering = true; }
         self.record_pen_pose(pos, tilt, false, time_ns);
+    }
+
+    pub fn observe_pen_hover_with_touches(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+        let entry = !self.pen_hovering && !self.pen_active();
+        self.observe_pen_hover(pos, tilt, time_ns);
+        if entry { self.classify_active_touches(false, geometry, touches) } else { Vec::new() }
+    }
+
+    pub fn on_pen_down(&mut self, tool_id: u64, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, touches: &[(u64, [f32; 2])]) -> Vec<(u64, PenTouchAction)> {
+        self.on_pen_event(tool_id, PointerPhase::Down, Some(pos), tilt, time_ns);
+        self.classify_active_touches(true, geometry, touches)
     }
 
     pub fn end_pen_hover(&mut self, time_ns: u64) {
@@ -878,13 +910,12 @@ impl ContactArbiter {
         self.grace_resters.clear();
     }
 
-    pub fn end_pens(&mut self) {
+    pub fn end_live_pens(&mut self, time_ns: u64) {
+        if !self.pen_contacts.is_empty() || self.pen_hovering {
+            self.note_pen_time(time_ns);
+        }
         self.pen_contacts.clear();
         self.pen_hovering = false;
-        self.anchors.clear();
-        self.grace_resters.clear();
-        self.last_pen_ns = None;
-        self.last_pen = None;
     }
 }
 

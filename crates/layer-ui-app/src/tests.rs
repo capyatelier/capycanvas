@@ -27205,17 +27205,17 @@ fn ignore_fingers_on_controls_full_switch_journey_preserves_canvas_and_restores_
     assert!(!host.menu_live() && blocked.ops.is_empty(), "ordinary button blocked while switch is on");
 
     let cam0 = session.camera().clone();
-    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Down, [500., 450.], vp, false, false, 30 * ms).unwrap();
-    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Move, [620., 480.], vp, false, false, 50 * ms).unwrap();
-    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Up, [620., 480.], vp, false, false, 70 * ms).unwrap();
+    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Down, [500., 450.], vp, false, false, 30 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
+    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Move, [620., 480.], vp, false, false, 50 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
+    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Up, [620., 480.], vp, false, false, 70 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
     assert_ne!(*session.camera(), cam0, "one-finger canvas pan stays unchanged while switch is on");
     let cam1 = session.camera().clone();
-    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Down, [450., 450.], vp, false, false, 90 * ms).unwrap();
-    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Down, [650., 450.], vp, false, false, 95 * ms).unwrap();
-    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Move, [400., 450.], vp, false, false, 110 * ms).unwrap();
-    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Move, [700., 450.], vp, false, false, 110 * ms).unwrap();
-    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Up, [400., 450.], vp, false, false, 130 * ms).unwrap();
-    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Up, [700., 450.], vp, false, false, 135 * ms).unwrap();
+    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Down, [450., 450.], vp, false, false, 90 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
+    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Down, [650., 450.], vp, false, false, 95 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
+    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Move, [400., 450.], vp, false, false, 110 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
+    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Move, [700., 450.], vp, false, false, 110 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
+    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Up, [400., 450.], vp, false, false, 130 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
+    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Up, [700., 450.], vp, false, false, 135 * ms, layer_ui::TouchCancelReason::Rollback).unwrap();
     assert_ne!(*session.camera(), cam1, "two-finger pinch stays unchanged while switch is on");
 
     let edit_r = host.target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::Edit)).expect("Edit button");

@@ -226,6 +226,26 @@ fn calibration_touch_loupe_samples_released_contact_without_changing_paint_color
     assert_eq!(s.engine.backend().dabs, 0);
 }
 
+#[test]
+fn calibration_loupe_cancel_does_not_leak_gesture_camera_member_into_next_pan() {
+    let mut s = calibration_session();
+    s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    arm_calibration(&mut s);
+    picker_pointer(&mut s, 8, ContactPhase::Down, PointerKind::Touch, [400., 400.]);
+    picker_hold_frame(&mut s);
+    picker_pointer(&mut s, 8, ContactPhase::Cancel, PointerKind::Touch, [400., 400.]);
+    assert!(s.eyedropper.picking.previous.is_none());
+
+    let before_pan = s.state.camera.clone();
+    let vp = [1000.0, 1000.0];
+    s.canvas_touch(9, ContactPhase::Down, [400., 400.], vp, false, false, 1_500_000_000, TouchCancelReason::Rollback).unwrap();
+    s.canvas_touch(9, ContactPhase::Move, [460., 430.], vp, false, false, 1_520_000_000, TouchCancelReason::Rollback).unwrap();
+    assert_ne!(s.state.camera.view(), before_pan.view());
+    s.canvas_touch(9, ContactPhase::Cancel, [460., 430.], vp, false, false, 1_540_000_000, TouchCancelReason::Rollback).unwrap();
+    assert_eq!(s.state.camera.view(), before_pan.view(),
+        "cancelling calibration loupe contact must not leave a stale member blocking next pan rollback");
+}
+
 fn calibration_touch_hold(s: &mut UiSession<Recorder>) {
     arm_calibration(s);
     picker_pointer(s, 8, ContactPhase::Down, PointerKind::Touch, [400., 400.]);

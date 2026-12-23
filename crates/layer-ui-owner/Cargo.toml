@@ -41,6 +41,7 @@ layer-workspace = { path = "../layer-workspace", features = ["native"] }
 [dev-dependencies]
 layer-engine = { path = "../layer-engine", features = ["bench"] }
 ctk-headless = { path = "../ctk-headless" }
+ctk-android = { path = "../ctk-android", features = ["test-support"] }
 ctk-runtime = { path = "../ctk-runtime", features = ["test-support"] }
 layer-core = { path = "../layer-core", features = ["test-support"] }
 layer-psd = { path = "../layer-psd", features = ["test-support"] }

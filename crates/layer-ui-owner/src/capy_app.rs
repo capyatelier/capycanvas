@@ -687,6 +687,13 @@ fn to_contact_phase(phase: PointerPhase) -> ContactPhase {
     }
 }
 
+fn to_touch_cancel_reason(reason: ctk_runtime::router::TouchCancelReason) -> layer_ui::TouchCancelReason {
+    match reason {
+        ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
+        ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
+    }
+}
+
 fn to_pointer_button(button: MouseButton) -> PointerButton {
     match button {
         MouseButton::Primary => PointerButton::Primary,
@@ -880,6 +887,7 @@ impl ContentEventSink for CapyContentSink {
                     position_physical: contact.position_physical,
                     time: contact.time,
                     gestures_only: contact.gestures_only,
+                    cancel_reason: to_touch_cancel_reason(contact.cancel_reason),
                 }).collect()));
             }
             RoutedContentEvent::Pinch {

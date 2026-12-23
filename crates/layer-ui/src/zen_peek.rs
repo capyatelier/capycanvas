@@ -70,6 +70,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.zen_peek = ZenPeek { edge: Some(edge), swipe: None };
                 self.touch.clear();
+                self.interaction.gesture_camera = None;
                 true
             }
             ContactPhase::Up | ContactPhase::Cancel => {

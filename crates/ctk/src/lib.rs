@@ -59,7 +59,7 @@ pub use dispatch::{
     LARGE_CONTROL_DOUBLE_TAP_DIST, LEFT_HAND_ZONE_END_DEG, LEFT_HAND_ZONE_START_DEG, MouseButton, MultiTap,
     NOMINAL_PT_PER_MM, AckedSeq, OptimisticValue, ActivateOn, Activation, PALM_ZONE_RADIUS_MM,
     PALM_ZONE_SHORT_SIDE_FRACTION, PEN_RECENT_NS, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry, PalmPolicy,
-    PalmTouch, ContainerDrag, ContainerHandle, PointerEvent, PointerPhase, PointerSource, RIGHT_HAND_ZONE_END_DEG,
+    PalmTouch, PenTouchAction, ContainerDrag, ContainerHandle, PointerEvent, PointerPhase, PointerSource, RIGHT_HAND_ZONE_END_DEG,
     RIGHT_HAND_ZONE_START_DEG, ScrollGesture, ScrollInput, TapBinding, TapRole, TouchDecision, TouchRisk,
     UNKNOWN_HAND_ZONE_END_DEG, UNKNOWN_HAND_ZONE_START_DEG, button_pointer_update, click_button_pointer,
 };

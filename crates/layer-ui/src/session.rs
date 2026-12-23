@@ -43,6 +43,7 @@ pub(crate) mod calibration;
 mod targeted_curve;
 #[path = "navigation.rs"]
 mod navigation;
+pub(crate) use navigation::ViewPosition;
 #[path = "straight_line.rs"]
 mod straight_line;
 #[path = "brush_size_drag.rs"]
@@ -1340,6 +1341,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Small event/reply boundary shared by native and Wasm hosts. Pen samples
     /// are only queued when `paint` is true, without serializing UiState.
     pub fn input(&mut self, input: UiInput) -> Result<InputReply, String> {
+        self.input_inner(input, TouchCancelReason::Rollback)
+    }
+    pub(super) fn input_inner(&mut self, input: UiInput, cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
         self.storage_activity.touch();
         self.release_switch_contacts();
         if matches!(input, UiInput::Pointer { phase: ContactPhase::Down, .. }) {
@@ -1365,9 +1369,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some((time_ns, due)) if due <= time_ns => self.advance_touch_gestures(time_ns)?,
             _ => UiChange::default(),
         };
-        let mut reply = match self.hold_switch_input(&input) {
+        let mut reply = match self.hold_switch_input(&input, cancel_reason) {
             Some(reply) => reply,
-            None => self.route_input(input)?,
+            None => self.route_input(input, cancel_reason)?,
         };
         reply.change = held.merged(reply.change);
         if !self.touch.contacts.active() { self.finger.withdrawn = false; }
@@ -1381,7 +1385,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ..reply
         })
     }
-    fn route_input(&mut self, mut input: UiInput) -> Result<InputReply, String> {
+    fn route_input(&mut self, mut input: UiInput, cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
         if matches!(input, UiInput::LayerTouch { .. }) {
             return self.layer_touch_input(input);
         }
@@ -1402,6 +1406,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !position.iter().all(|v|v.is_finite()) {
             let previous=self.interaction.pointer.filter(|p|p.id==*id && p.kind==*kind).map(|p|p.position)
                 .or_else(||(*kind==PointerKind::Touch).then(||self.touch.contacts.contact_position(*id)).flatten())
+                .or_else(||(*kind==PointerKind::Touch).then(||self.gesture_camera_member_position(*id)).flatten())
                 .or_else(||self.eyedropper.picking.consumed.contains(&(*kind,*id))
                     .then(||self.eyedropper.picking.position.unwrap_or([0.;2])));
             if matches!(phase,ContactPhase::Up|ContactPhase::Cancel) && let Some(previous)=previous {
@@ -1409,6 +1414,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 return Ok(InputReply::default());
             }
+        }
+        if let UiInput::Pointer { id, phase: ContactPhase::Move, kind: PointerKind::Touch, position, .. } = &input {
+            self.note_gesture_camera_position(*id, *position);
         }
         let touch_scope = match &input {
             UiInput::Pointer { kind: PointerKind::Touch, phase, .. } => Some((0, *phase)),
@@ -1423,7 +1431,45 @@ impl<R: CanvasRenderer> UiSession<R> {
         let silent_touch = self.touch.gestures_only && matches!(input, UiInput::Pointer { kind: PointerKind::Touch, .. });
         if !silent_touch && self.finger_input(&input, &mut reply)? { return Ok(reply); }
         reply.change = reply.change.merged(self.release_held_picker(&input));
+        let touch_end = match &input {
+            UiInput::Pointer { id, phase: phase @ (ContactPhase::Up | ContactPhase::Cancel), kind: PointerKind::Touch, .. } => {
+                Some((*id, *phase == ContactPhase::Up || cancel_reason == TouchCancelReason::KeepView))
+            }
+            _ => None,
+        };
         let gesture = self.recognize_touch_gesture(&input);
+        let mut settled = false;
+        let mut reply = self.route_recognized_input(input, silent_touch, gesture, touch_end, &mut settled, reply)?;
+        self.complete_recognized_touch(touch_end, &mut settled, &mut reply);
+        if !self.touch.contacts.active() {
+            self.touch.gestures_only = false;
+            self.touch.down_pen_recent = false;
+        }
+        reply.change.canvas_wake |= self.touch_repeat_pending();
+        Ok(reply)
+    }
+    fn complete_recognized_touch(&mut self, touch_end: Option<(u64, bool)>, settled: &mut bool, reply: &mut InputReply) {
+        if *settled {
+            return;
+        }
+        *settled = true;
+        if let Some((id, keep_view)) = touch_end {
+            self.finish_gesture_camera_member(id, keep_view);
+        }
+        if let Some(change) = self.settle_gesture_camera() {
+            reply.change = reply.change.merged(change);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn route_recognized_input(
+        &mut self,
+        mut input: UiInput,
+        silent_touch: bool,
+        gesture: Option<(crate::interaction::TouchGesture, u64)>,
+        touch_end: Option<(u64, bool)>,
+        settled: &mut bool,
+        mut reply: InputReply,
+    ) -> Result<InputReply, String> {
         let mut contact = None;
         if self.workspace_transition && !matches!(input, UiInput::ReleaseKeys) {
             reply.handled = true;
@@ -1969,6 +2015,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     spring.used = true;
                 }
                 if kind == PointerKind::Touch && phase == ContactPhase::Down
+                    && self.navigation_idle()
                     && self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.id != id && p.navigation.is_some())
                 {
                     let change = self.cancel_navigation_contact()?;
@@ -2010,6 +2057,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                         && (paint || trial_swallows || self.navigation_idle())
                         && button != PointerButton::Other
                     {
+                        let camera_nav = !paint && !trial_swallows
+                            && matches!(self.navigation_mode(), Some(NavigationMode::Pan | NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate));
+                        if kind == PointerKind::Touch && camera_nav {
+                            self.capture_gesture_camera(true);
+                            self.add_gesture_camera_member(id, position);
+                        } else if !finger_contact {
+                            self.interaction.gesture_camera = None;
+                        }
                         if !finger_contact { self.touch.clear(); }
                         let navigation = (!paint && !trial_swallows).then(|| self.begin_navigation(button, position));
                         self.interaction.pointer = Some(PointerContact {
@@ -2034,7 +2089,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                         } else if let Some(change) = self.clone_source_input(id, phase, position) {
                             reply.change = reply.change.merged(change);
                         } else if let Some(mut navigation) = contact.navigation {
+                            let touch_camera_nav = kind == PointerKind::Touch
+                                && matches!(navigation.mode, NavigationMode::Pan | NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate);
+                            if touch_camera_nav && phase != ContactPhase::Cancel {
+                                self.prepare_gesture_camera_motion();
+                            }
+                            let revision_before = self.state.camera.revision;
                             let change = self.navigate_pointer(&mut navigation, contact.position, phase, position)?;
+                            if touch_camera_nav {
+                                self.note_gesture_camera_motion(revision_before);
+                            }
                             reply.change = reply.change.merged(change);
                             contact.navigation = Some(navigation);
                         }
@@ -2115,11 +2179,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((gesture, time_ns)) = gesture {
             self.perform_touch_gesture(gesture, time_ns, &mut reply)?;
         }
-        if !self.touch.contacts.active() {
-            self.touch.gestures_only = false;
-            self.touch.down_pen_recent = false;
-        }
-        reply.change.canvas_wake |= self.touch_repeat_pending();
+        self.complete_recognized_touch(touch_end, settled, &mut reply);
         self.settle_holds_into(&mut reply)?;
         if self.notices.publishing() {
             reply.change = reply.change.merged(self.changed(0, false));
@@ -6353,21 +6413,48 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Up => ContactPhase::Up, PenPhase::Cancel => ContactPhase::Cancel,
             PenPhase::Hover => return self.changed(0, false),
         };
-        self.touch_navigation(phase, Some((id, position)))
+        let mut change = self.touch_navigation(phase, Some((id, position)));
+        if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
+            self.finish_gesture_camera_member(id, phase == ContactPhase::Up);
+            if let Some(restored) = self.settle_gesture_camera() {
+                change = change.merged(restored);
+            }
+        }
+        change
     }
     fn touch_navigation(&mut self, phase: ContactPhase, raw: Option<(u64, [f32; 2])>) -> UiChange {
         self.storage_activity.touch();
-        if !self.navigation_idle() { self.touch.clear(); return self.changed(0, false); }
-        if !self.touch.is_active() && phase == ContactPhase::Down { self.remember_view(); }
+        let idle = self.navigation_idle();
         if let Some((id, point)) = raw {
+            let known = self.touch.contacts.contact_position(id).is_some();
+            if !known && !idle {
+                return self.changed(0, false);
+            }
+            if phase == ContactPhase::Down && idle {
+                if !self.touch.contacts.active() {
+                    self.capture_gesture_camera(true);
+                }
+                self.add_gesture_camera_member(id, point);
+                if !self.touch.is_active() { self.remember_view(); }
+            } else if phase == ContactPhase::Move {
+                self.note_gesture_camera_position(id, point);
+            }
             self.touch.sample(id, phase, point, 0, self.interaction.touch_policy, true);
+        } else if idle && !self.touch.is_active() && phase == ContactPhase::Down {
+            self.remember_view();
+        }
+        if !idle {
+            return self.changed(0, false);
         }
         let single_pan = !self.touch.gestures_only
             && (self.layer_interaction.tool == LayerCanvasTool::Hand || self.finger_mode() == FingerDrawing::MoveCanvas);
+        self.prepare_gesture_camera_motion();
+        let revision_before = self.state.camera.revision;
         let mut camera = self.free_camera();
         if let Some(anchor) = self.touch.apply(&mut camera, single_pan, &self.state.settings) {
             self.finish_fill_reveal();
             self.show_camera(camera, anchor);
+            self.note_gesture_camera_motion(revision_before);
             self.changed(regions::CAMERA, true)
         } else {
             self.changed(0, false)
@@ -6498,6 +6585,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if resized || rotated {
             self.state.camera.resize_rotated(physical, turns);
             self.touch.clear();
+            self.interaction.gesture_camera = None;
             self.restored_view = None;
         }
         self.logical_viewport = Some(logical);

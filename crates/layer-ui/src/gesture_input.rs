@@ -37,11 +37,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiInput::Pointer { id, phase, kind: PointerKind::Touch, position, time_ns, .. }
             | UiInput::TrackpadTouch { id, phase, position, time_ns } => {
                 let indirect = matches!(input, UiInput::TrackpadTouch { .. });
-                if phase == ContactPhase::Down && !self.touch.contacts.active() {
-                    if self.navigation.pinch.take().is_some() && let Some((_, fit)) = &mut self.navigation.quick_fit {
-                        *fit = self.state.camera.view();
-                    }
-                    self.interaction.gesture_camera = Some(self.state.camera.clone());
+                let known = self.touch.contacts.contact_position(id).is_some();
+                let calibration = self.eyedropper.picking.previous.is_some()
+                    && self.eyedropper.calibration.is_some()
+                    && !indirect;
+                if !indirect && phase == ContactPhase::Down && !known && !self.navigation_idle() && !self.finger.recognizing() && !calibration {
+                    return None;
+                }
+                if phase == ContactPhase::Down && !self.touch.contacts.active()
+                    && self.navigation.pinch.take().is_some()
+                    && let Some((_, fit)) = &mut self.navigation.quick_fit
+                {
+                    *fit = self.state.camera.view();
                 }
                 let eligible = !self.workspace_transition
                     && !self.workspace_read_only()
@@ -49,10 +56,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !self.interaction.facts.popup_open
                     && self.state.command_search.is_none()
                     && (self.interaction.pointer.is_none() || self.finger.recognizing())
-                    && (self.eyedropper.picking.previous.is_none() || (self.eyedropper.calibration.is_some() && !indirect
+                    && (self.eyedropper.picking.previous.is_none() || (calibration
                         && (self.touch.contacts.only(id) || !self.touch.contacts.active())))
                     && (self.touch_canvas_idle() || self.finger.recognizing())
                     && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.gestures_only || self.touch.contacts.active() || !self.object_touch_hit(position));
+                if phase == ContactPhase::Down && eligible && self.eyedropper.picking.previous.is_none() {
+                    if !self.touch.contacts.active() {
+                        self.capture_gesture_camera(!indirect);
+                    }
+                    if !indirect {
+                        self.add_gesture_camera_member(id, position);
+                    }
+                }
                 let policy = self.interaction.touch_policy;
                 self.touch.sample(id, phase, position, time_ns, policy, eligible)
                     .filter(|gesture| !indirect || matches!(gesture, TouchGesture::Scrub | TouchGesture::QuickPinch { .. }))
@@ -98,18 +113,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         reply.handled = true;
-        if let Some(camera) = self.interaction.gesture_camera.take()
-            && camera.viewport == self.state.camera.viewport
+        if let Some(snapshot) = self.interaction.gesture_camera.take()
+            && let Some(change) = self.restore_gesture_camera(snapshot)
         {
-            self.navigation.free = None;
-            self.navigation.rotation_snap.reset();
-            self.touch.reset_rotation();
-            if camera != self.state.camera {
-                let revision = self.state.camera.revision + 1;
-                self.state.camera = Camera { revision, ..camera };
-                self.sync_camera();
-                reply.change = reply.change.merged(self.changed(regions::CAMERA, true));
-            }
+            reply.change = reply.change.merged(change);
         }
         if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled) {
             let prev = std::mem::replace(&mut self.palm_guarded_dispatch, palm_guarded);

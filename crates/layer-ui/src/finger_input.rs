@@ -34,6 +34,36 @@ impl FingerInput {
     pub fn recognizing(&self) -> bool { self.contact.is_some() || self.withdrawn }
 }
 impl<R: CanvasRenderer> UiSession<R> {
+    pub fn has_live_content_touch(&self) -> bool {
+        self.finger.has_contact()
+            || self.finger.raw.is_some()
+            || self.touch.contacts.active()
+            || self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch)
+            || self.interaction.gesture_camera.as_ref().is_some_and(|g| !g.members.is_empty())
+    }
+    pub fn live_touch_contacts(&self) -> Vec<(u64, [f32; 2])> {
+        let mut contacts: Vec<(u64, [f32; 2])> = Vec::new();
+        let mut push = |id: u64, pos: [f32; 2]| {
+            if !contacts.iter().any(|(existing, _)| *existing == id) {
+                contacts.push((id, pos));
+            }
+        };
+        for id in self.touch.contacts.ids() {
+            push(id, self.touch.contacts.contact_position(id).unwrap_or([0.0, 0.0]));
+        }
+        if let Some(pointer) = self.interaction.pointer.filter(|p| p.kind == PointerKind::Touch) {
+            push(pointer.id, pointer.position);
+        }
+        if let Some(contact) = self.finger.contact.as_ref() {
+            push(contact.id, [0.0, 0.0]);
+        }
+        if let Some(gesture) = self.interaction.gesture_camera.as_ref() {
+            for &(id, pos) in &gesture.members {
+                push(id, pos);
+            }
+        }
+        contacts
+    }
     pub fn set_device_class(&mut self, device: DeviceClass) -> UiChange {
         self.finger.device = device;
         self.state.phone.device_class = device;
@@ -101,10 +131,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.selection_tools.restore_contact(draft.selection);
                 self.show_vector_path_preview()?;
             }
-            if self.state.camera.viewport == contact.camera.viewport && self.state.camera != contact.camera {
-                let revision = self.state.camera.revision + 1;
-                self.state.camera = Camera { revision, ..contact.camera };
-                self.sync_camera();
+            if self.state.camera.viewport == contact.camera.viewport
+                && self.state.camera.revision == contact.camera.revision
+            {
+                self.restore_camera_view(&contact.camera);
             }
         }
         self.finger.withdrawn = true;
@@ -172,6 +202,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.finger.pen = Some(id);
                     }
                     self.touch.clear();
+                    self.interaction.gesture_camera = None;
                 } else if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) && self.finger.pen == Some(id) {
                     self.finger.pen = None;
                 }

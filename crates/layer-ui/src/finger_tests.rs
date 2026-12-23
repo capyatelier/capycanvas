@@ -792,3 +792,61 @@ fn continuous_navigation_preserves_off_draw_and_move_canvas_through_lift_and_new
         assert_eq!(s.state.camera != cam_before, mode == FingerDrawing::MoveCanvas, "{mode:?}");
     }
 }
+
+#[test]
+fn painting_finger_across_queued_up_stays_in_three_finger_tap_pinch_and_hold() {
+    let start_a_then_b = |drain_first: bool| -> UiSession<Recorder> {
+        let mut s = finger_session();
+        assert!(finger_sample(&mut s, 1, ContactPhase::Down, [300., 300.], 0).paint);
+        finger_sample(&mut s, 1, ContactPhase::Move, [340., 300.], 10);
+        s.frame(1_020_000_000, 1_020_000_000).unwrap();
+        assert!(s.engine.has_active_stroke(), "precondition: A stroke active");
+        finger_sample(&mut s, 1, ContactPhase::Up, [340., 300.], 40);
+        if drain_first {
+            for step in 1..=8 {
+                let t = 1_000_000_000 + (40 + step * 10) * 1_000_000;
+                s.frame(t, t).unwrap();
+            }
+            assert!(!s.engine.has_active_stroke() && !s.engine.has_pending_input());
+        }
+        let b_ms = if drain_first { 130 } else { 42 };
+        assert!(finger_sample(&mut s, 2, ContactPhase::Down, [400., 400.], b_ms).paint, "B gets provisional paint");
+        s
+    };
+
+    for drain_first in [false, true] {
+        let mut s = start_a_then_b(drain_first);
+        let shift = if drain_first { 90 } else { 0 };
+        finger_sample(&mut s, 3, ContactPhase::Down, [520., 400.], 60 + shift);
+        finger_sample(&mut s, 4, ContactPhase::Down, [640., 400.], 70 + shift);
+        finger_frames(&mut s, 80 + shift);
+        assert!(s.engine.can_undo() && !s.engine.can_redo(), "drain={drain_first}: A committed and B withdrawn");
+        finger_sample(&mut s, 2, ContactPhase::Up, [400., 400.], 140 + shift);
+        finger_sample(&mut s, 3, ContactPhase::Up, [520., 400.], 150 + shift);
+        finger_sample(&mut s, 4, ContactPhase::Up, [640., 400.], 160 + shift);
+        assert!(s.engine.can_undo() && !s.engine.can_redo(),
+            "drain={drain_first}: B, C, D must be recognized as three fingers (Redo disabled), not two-finger Undo of A");
+    }
+
+    let mut pinch = start_a_then_b(false);
+    let cam0 = pinch.state.camera.clone();
+    finger_sample(&mut pinch, 3, ContactPhase::Down, [520., 400.], 60);
+    finger_sample(&mut pinch, 2, ContactPhase::Move, [340., 360.], 80);
+    finger_sample(&mut pinch, 3, ContactPhase::Move, [580., 450.], 85);
+    assert_ne!(pinch.state.camera.view(), cam0.view(), "B and C across queued A Up must still pinch");
+    finger_sample(&mut pinch, 2, ContactPhase::Up, [340., 360.], 110);
+    finger_sample(&mut pinch, 3, ContactPhase::Up, [580., 450.], 115);
+
+    let mut hold = start_a_then_b(false);
+    let due_ns = 1_042_000_000 + hold.touch_policy().hold_ns();
+    finger_frames(&mut hold, 45);
+    let layer_render::FrameDemand::WaitUntil(deadline) = hold.ui_demand() else {
+        panic!("holding B alone across queued A Up must wait for its eyedropper hold deadline");
+    };
+    assert_eq!(hold.clock_deadline_ns(deadline, 1_050_000_000), due_ns);
+    hold.frame(due_ns, due_ns).unwrap();
+    assert!(hold.state.layer_tools.tool.picks_color(), "holding B alone across queued A Up must open eyedropper");
+    finger_sample(&mut hold, 2, ContactPhase::Up, [400., 400.], 520);
+    finger_frames(&mut hold, 525);
+    assert_eq!(hold.engine.metrics().committed_strokes, 1, "B hold must not commit a second stroke");
+}

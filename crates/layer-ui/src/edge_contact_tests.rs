@@ -243,10 +243,10 @@ fn a_touch_on_a_warp_node_inside_the_work_area_never_holds_for_an_edge() {
         let moved = edge(&mut s, 2, ContactPhase::Move, PointerKind::Touch, [point[0], point[1] - 24.], 20);
         assert!(!moved.edge_hold && !moved.handled);
         let physical = point.map(|v| v * scale);
-        s.canvas_touch(3, ContactPhase::Down, physical, VIEW, true, false, 30_000_000).unwrap();
-        let moved = s.canvas_touch(3, ContactPhase::Move, [physical[0], physical[1] - 24. * scale], VIEW, true, false, 40_000_000).unwrap();
+        s.canvas_touch(3, ContactPhase::Down, physical, VIEW, true, false, 30_000_000, TouchCancelReason::Rollback).unwrap();
+        let moved = s.canvas_touch(3, ContactPhase::Move, [physical[0], physical[1] - 24. * scale], VIEW, true, false, 40_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(moved.edge_cursor.is_none(), "the canvas retains its warp node during real touch routing");
-        s.canvas_touch(3, ContactPhase::Cancel, physical, VIEW, true, false, 50_000_000).unwrap();
+        s.canvas_touch(3, ContactPhase::Cancel, physical, VIEW, true, false, 50_000_000, TouchCancelReason::Rollback).unwrap();
     }
 }
 
@@ -259,7 +259,7 @@ fn a_routed_canvas_touch_drags_the_border_only_after_single_contact_normal_motio
         let start = [divider.bounds.x + divider.bounds.width + 16., 500.];
         assert!(session.layout(VIEW).work_area.contains(start[0], start[1]));
         let sample = |s: &mut UiSession<Recorder>, phase, point: [f32; 2], solo, ms| {
-            s.canvas_touch(3, phase, point.map(|v| v * scale), VIEW, solo, false, ms * 1_000_000_u64).unwrap()
+            s.canvas_touch(3, phase, point.map(|v| v * scale), VIEW, solo, false, ms * 1_000_000_u64, TouchCancelReason::Rollback).unwrap()
         };
         for (dx, dy, eligible, claimed) in [(2., 48., true, false), (48., 0., false, false), (48., 0., true, true)] {
             let before = column_edge(&session).bounds.x;
@@ -340,7 +340,7 @@ fn tablet_paint_finger_draw_at_top_canvas_starts_lasso_not_edge_grab() {
 
         let touch_stroke = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
             let time_ns = ms * 1_000_000;
-            let reply = s.canvas_touch(id, phase, pos, TABLET_VIEW, true, false, time_ns).unwrap();
+            let reply = s.canvas_touch(id, phase, pos, TABLET_VIEW, true, false, time_ns, TouchCancelReason::Rollback).unwrap();
             if reply.paint {
                 let pen = PenEvent {
                     device_id: 1000 + id,
@@ -374,11 +374,11 @@ fn tablet_paint_finger_draw_at_top_canvas_starts_lasso_not_edge_grab() {
         let layers_before = after.groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
         let near_layers = [layers_div.bounds.x - 20., 400.];
         assert!(after.work_area.contains(near_layers[0], near_layers[1]));
-        let down = s.canvas_touch(2, ContactPhase::Down, near_layers, TABLET_VIEW, true, false, 50_000_000).unwrap();
+        let down = s.canvas_touch(2, ContactPhase::Down, near_layers, TABLET_VIEW, true, false, 50_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(s.edge_contacts.pending.is_none() && !down.edge_hold, "{mode:?}: drawing finger 20 dp inside canvas must not grab Layers edge");
-        let mv = s.canvas_touch(2, ContactPhase::Move, [near_layers[0] - 40., 400.], TABLET_VIEW, true, false, 60_000_000).unwrap();
+        let mv = s.canvas_touch(2, ContactPhase::Move, [near_layers[0] - 40., 400.], TABLET_VIEW, true, false, 60_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(mv.edge_cursor.is_none(), "{mode:?}: drawing finger swipe from canvas must not resize Layers");
-        s.canvas_touch(2, ContactPhase::Up, [near_layers[0] - 40., 440.], TABLET_VIEW, true, false, 70_000_000).unwrap();
+        s.canvas_touch(2, ContactPhase::Up, [near_layers[0] - 40., 440.], TABLET_VIEW, true, false, 70_000_000, TouchCancelReason::Rollback).unwrap();
         let layers_after = s.layout(TABLET_VIEW).groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
         assert_eq!(layers_after, layers_before, "{mode:?}: Layers width must not change");
     }
@@ -505,12 +505,12 @@ fn non_drawing_finger_twenty_dp_inside_canvas_still_grabs_layers_edge() {
         let start = [d.bounds.x - 20., 400.];
         assert!(s.layout(TABLET_VIEW).work_area.contains(start[0], start[1]));
         let before = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
-        s.canvas_touch(9, ContactPhase::Down, start, TABLET_VIEW, true, false, 10_000_000).unwrap();
+        s.canvas_touch(9, ContactPhase::Down, start, TABLET_VIEW, true, false, 10_000_000, TouchCancelReason::Rollback).unwrap();
         assert!(s.edge_contacts.pending.is_some(), "{mode:?} pen_seen={pen_seen}: finger 20 dp inside canvas grabs Layers edge");
-        let mv = s.canvas_touch(9, ContactPhase::Move, [start[0] - 40., 400.], TABLET_VIEW, true, false, 20_000_000).unwrap();
+        let mv = s.canvas_touch(9, ContactPhase::Move, [start[0] - 40., 400.], TABLET_VIEW, true, false, 20_000_000, TouchCancelReason::Rollback).unwrap();
         assert_eq!(mv.edge_cursor, Some("col-resize"), "{mode:?} pen_seen={pen_seen}");
         s.frame(250_000_000, 0).unwrap();
-        s.canvas_touch(9, ContactPhase::Up, [start[0] - 40., 400.], TABLET_VIEW, true, false, 260_000_000).unwrap();
+        s.canvas_touch(9, ContactPhase::Up, [start[0] - 40., 400.], TABLET_VIEW, true, false, 260_000_000, TouchCancelReason::Rollback).unwrap();
         let after = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
         assert!(after > before + 10., "{mode:?} pen_seen={pen_seen}: Layers resized {before} -> {after}");
     }
@@ -549,36 +549,36 @@ fn gestures_only_canvas_finger_stays_silent_alone_navigates_with_two_and_undoes_
     assert!(s.command(CommandId::Undo).enabled);
 
     let cam0 = s.camera().clone();
-    let down = s.canvas_touch(1, ContactPhase::Down, [400., 400.], TABLET_VIEW, true, true, 10_000_000).unwrap();
+    let down = s.canvas_touch(1, ContactPhase::Down, [400., 400.], TABLET_VIEW, true, true, 10_000_000, TouchCancelReason::Rollback).unwrap();
     assert!(!down.paint, "gestures_only finger must not paint even with FingerDrawing::On");
-    let mv = s.canvas_touch(1, ContactPhase::Move, [480., 440.], TABLET_VIEW, true, true, 30_000_000).unwrap();
+    let mv = s.canvas_touch(1, ContactPhase::Move, [480., 440.], TABLET_VIEW, true, true, 30_000_000, TouchCancelReason::Rollback).unwrap();
     assert!(!mv.paint);
     assert_eq!(*s.camera(), cam0, "single gestures_only finger must not pan");
 
     s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
-    let _ = s.canvas_touch(1, ContactPhase::Move, [520., 460.], TABLET_VIEW, true, true, 40_000_000).unwrap();
+    let _ = s.canvas_touch(1, ContactPhase::Move, [520., 460.], TABLET_VIEW, true, true, 40_000_000, TouchCancelReason::Rollback).unwrap();
     assert_eq!(*s.camera(), cam0, "single gestures_only finger must not pan in MoveCanvas mode");
 
-    let _ = s.canvas_touch(2, ContactPhase::Down, [640., 400.], TABLET_VIEW, false, true, 50_000_000).unwrap();
-    let _ = s.canvas_touch(1, ContactPhase::Move, [560., 480.], TABLET_VIEW, false, true, 70_000_000).unwrap();
-    let _ = s.canvas_touch(2, ContactPhase::Move, [720., 440.], TABLET_VIEW, false, true, 70_000_000).unwrap();
+    let _ = s.canvas_touch(2, ContactPhase::Down, [640., 400.], TABLET_VIEW, false, true, 50_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(1, ContactPhase::Move, [560., 480.], TABLET_VIEW, false, true, 70_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(2, ContactPhase::Move, [720., 440.], TABLET_VIEW, false, true, 70_000_000, TouchCancelReason::Rollback).unwrap();
     assert_ne!(*s.camera(), cam0, "adding a second finger must navigate the canvas");
-    let _ = s.canvas_touch(1, ContactPhase::Up, [560., 480.], TABLET_VIEW, false, true, 90_000_000).unwrap();
-    let _ = s.canvas_touch(2, ContactPhase::Up, [720., 440.], TABLET_VIEW, false, true, 95_000_000).unwrap();
+    let _ = s.canvas_touch(1, ContactPhase::Up, [560., 480.], TABLET_VIEW, false, true, 90_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(2, ContactPhase::Up, [720., 440.], TABLET_VIEW, false, true, 95_000_000, TouchCancelReason::Rollback).unwrap();
 
-    let _ = s.canvas_touch(3, ContactPhase::Down, [420., 400.], TABLET_VIEW, false, true, 200_000_000).unwrap();
-    let _ = s.canvas_touch(4, ContactPhase::Down, [520., 400.], TABLET_VIEW, false, true, 205_000_000).unwrap();
-    let _ = s.canvas_touch(3, ContactPhase::Up, [420., 400.], TABLET_VIEW, false, true, 250_000_000).unwrap();
-    let _ = s.canvas_touch(4, ContactPhase::Up, [520., 400.], TABLET_VIEW, false, true, 255_000_000).unwrap();
+    let _ = s.canvas_touch(3, ContactPhase::Down, [420., 400.], TABLET_VIEW, false, true, 200_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(4, ContactPhase::Down, [520., 400.], TABLET_VIEW, false, true, 205_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(3, ContactPhase::Up, [420., 400.], TABLET_VIEW, false, true, 250_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(4, ContactPhase::Up, [520., 400.], TABLET_VIEW, false, true, 255_000_000, TouchCancelReason::Rollback).unwrap();
     assert_eq!(s.state().layers.len(), layers_before - 1, "two-finger tap must still Undo while pen is recent");
 
     s.state.settings.gestures.insert("touch.tap.2".into(), CommandId::DeleteLayer.shortcut_id());
     s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
     let count_before_guarded_tap = s.state().layers.len();
-    let _ = s.canvas_touch(5, ContactPhase::Down, [420., 400.], TABLET_VIEW, false, true, 400_000_000).unwrap();
-    let _ = s.canvas_touch(6, ContactPhase::Down, [520., 400.], TABLET_VIEW, false, true, 405_000_000).unwrap();
-    let _ = s.canvas_touch(5, ContactPhase::Up, [420., 400.], TABLET_VIEW, false, true, 450_000_000).unwrap();
-    let _ = s.canvas_touch(6, ContactPhase::Up, [520., 400.], TABLET_VIEW, false, true, 455_000_000).unwrap();
+    let _ = s.canvas_touch(5, ContactPhase::Down, [420., 400.], TABLET_VIEW, false, true, 400_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(6, ContactPhase::Down, [520., 400.], TABLET_VIEW, false, true, 405_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(5, ContactPhase::Up, [420., 400.], TABLET_VIEW, false, true, 450_000_000, TouchCancelReason::Rollback).unwrap();
+    let _ = s.canvas_touch(6, ContactPhase::Up, [520., 400.], TABLET_VIEW, false, true, 455_000_000, TouchCancelReason::Rollback).unwrap();
     assert_eq!(s.state().layers.len(), count_before_guarded_tap, "remapped high-risk two-finger tap must be refused while pen is recent");
 
     s.pen(event(&s, 1, PenPhase::Down, 1.));
@@ -588,15 +588,15 @@ fn gestures_only_canvas_finger_stays_silent_alone_navigates_with_two_and_undoes_
     let scrub = |s: &mut UiSession<Recorder>, base_id: u64, base_ns: u64, gestures_only: bool| {
         let pts = |dx: f32| [[300. + dx, 400.], [380. + dx, 400.], [460. + dx, 400.]];
         for (i, p) in pts(0.).into_iter().enumerate() {
-            let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Down, p, TABLET_VIEW, false, gestures_only, base_ns).unwrap();
+            let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Down, p, TABLET_VIEW, false, gestures_only, base_ns, TouchCancelReason::Rollback).unwrap();
         }
         for (step, dx) in [(1u64, 60.), (2, 0.), (3, 60.)] {
             for (i, p) in pts(dx).into_iter().enumerate() {
-                let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Move, p, TABLET_VIEW, false, gestures_only, base_ns + step * 100_000_000).unwrap();
+                let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Move, p, TABLET_VIEW, false, gestures_only, base_ns + step * 100_000_000, TouchCancelReason::Rollback).unwrap();
             }
         }
         for (i, p) in pts(60.).into_iter().enumerate() {
-            let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Up, p, TABLET_VIEW, false, gestures_only, base_ns + 400_000_000).unwrap();
+            let _ = s.canvas_touch(base_id + i as u64, ContactPhase::Up, p, TABLET_VIEW, false, gestures_only, base_ns + 400_000_000, TouchCancelReason::Rollback).unwrap();
         }
     };
     let checkpoint_before_scrub = s.engine.checkpoint();
@@ -609,10 +609,10 @@ fn gestures_only_canvas_finger_stays_silent_alone_navigates_with_two_and_undoes_
     assert!(s.command(CommandId::Redo).enabled);
     let ck_before_redo = s.engine.checkpoint();
     for (i, x) in [320., 400., 480.].into_iter().enumerate() {
-        let _ = s.canvas_touch(30 + i as u64, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 3_000_000_000 + i as u64 * 1_000_000).unwrap();
+        let _ = s.canvas_touch(30 + i as u64, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 3_000_000_000 + i as u64 * 1_000_000, TouchCancelReason::Rollback).unwrap();
     }
     for (i, x) in [320., 400., 480.].into_iter().enumerate() {
-        let _ = s.canvas_touch(30 + i as u64, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 3_050_000_000 + i as u64 * 1_000_000).unwrap();
+        let _ = s.canvas_touch(30 + i as u64, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 3_050_000_000 + i as u64 * 1_000_000, TouchCancelReason::Rollback).unwrap();
     }
     assert_ne!(s.engine.checkpoint(), ck_before_redo, "three-finger Redo tap must still work while pen is recent");
 }
@@ -700,10 +700,10 @@ fn palm_guarded_adjustment_clip_and_raise_lower_block_adjustments_and_allow_pain
     let was_clipped = s.state().layers.iter().find(|l| l.id == adj_id).unwrap().relationship.is_some();
     s.state.settings.gestures.insert("touch.tap.2".into(), "layer.clip".into());
     for (id, x) in [(40, 420.), (41, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 100_000_000).unwrap();
+        let _ = s.canvas_touch(id, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 100_000_000, TouchCancelReason::Rollback).unwrap();
     }
     for (id, x) in [(40, 420.), (41, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 150_000_000).unwrap();
+        let _ = s.canvas_touch(id, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 150_000_000, TouchCancelReason::Rollback).unwrap();
     }
     assert_eq!(s.state().layers.iter().find(|l| l.id == adj_id).unwrap().relationship.is_some(), was_clipped,
         "guarded remapped two-finger layer.clip must not clip/unclip adjustment");
@@ -771,10 +771,10 @@ fn palm_guarded_cycle_fill_blocks_lasso_fill_exit_from_quick_mask_and_allows_ord
     assert!(s.state().layer_tools.mask_editing.is_some());
     s.state.settings.gestures.insert("touch.tap.2".into(), "tools.fill".into());
     for (id, x) in [(50, 420.), (51, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 100_000_000).unwrap();
+        let _ = s.canvas_touch(id, ContactPhase::Down, [x, 400.], TABLET_VIEW, false, true, 100_000_000, TouchCancelReason::Rollback).unwrap();
     }
     for (id, x) in [(50, 420.), (51, 520.)] {
-        let _ = s.canvas_touch(id, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 150_000_000).unwrap();
+        let _ = s.canvas_touch(id, ContactPhase::Up, [x, 400.], TABLET_VIEW, false, true, 150_000_000, TouchCancelReason::Rollback).unwrap();
     }
     assert!(s.state().layer_tools.mask_editing.is_some(), "guarded two-finger CycleTool(Fill) to LassoFill must not exit Quick Mask");
 
@@ -936,7 +936,7 @@ fn claimed_back_handoff_across_grace_expiry_pinches_without_painting() {
         (2, ContactPhase::Up, [340.0, 400.0], false, 1_244 * ms),
     ];
     for (id, phase, pos, gestures_only, t) in seq {
-        let reply = s.canvas_touch(id, phase, pos, vp, false, gestures_only, t).unwrap();
+        let reply = s.canvas_touch(id, phase, pos, vp, false, gestures_only, t, TouchCancelReason::Rollback).unwrap();
         assert!(!reply.paint, "handoff touch ({id}, {phase:?}, gestures_only={gestures_only}) must not paint");
     }
     assert_eq!(s.engine.metrics().committed_strokes, 0, "handoff pinch across grace expiry must not paint a stroke");

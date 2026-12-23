@@ -646,7 +646,11 @@ fn real_router_palm_blockers_cover_straddling_gestures_resolved_actions_preferen
                             ctk::PointerPhase::Up => layer_ui::ContactPhase::Up,
                             ctk::PointerPhase::Cancel | ctk::PointerPhase::Leave => layer_ui::ContactPhase::Cancel,
                         };
-                        let _ = session.canvas_touch(tc.id, cphase, tc.position_physical, vp, false, tc.gestures_only, tc.time.event_ns);
+                        let cancel_reason = match tc.cancel_reason {
+                            ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
+                            ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
+                        };
+                        let _ = session.canvas_touch(tc.id, cphase, tc.position_physical, vp, false, tc.gestures_only, tc.time.event_ns, cancel_reason);
                     }
                 }
             }

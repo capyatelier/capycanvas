@@ -60,7 +60,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn canvas_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
-        viewport: [f32; 2], gesture_candidate: bool, gestures_only: bool, time_ns: u64) -> Result<InputReply, String> {
+        viewport: [f32; 2], gesture_candidate: bool, gestures_only: bool, time_ns: u64,
+        cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
         if phase == ContactPhase::Down {
             if !self.touch.contacts.active() {
                 self.touch.gestures_only = gestures_only;
@@ -83,7 +84,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let mut edge = self.input(UiInput::EdgeContact { id, phase, kind: PointerKind::Touch,
                 contact: EdgeContact::Free, position: point, viewport, time_ns })?;
             if !active && edge.handled && phase == ContactPhase::Move {
-                let cancelled = self.input(pointer(ContactPhase::Cancel))?;
+                let cancelled = self.input_inner(pointer(ContactPhase::Cancel), TouchCancelReason::Rollback)?;
                 edge.change = edge.change.merged(cancelled.change);
                 edge.cancel_paint = true;
                 edge.paint_cancelled = cancelled.paint_cancelled;
@@ -93,7 +94,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(edge);
             }
         }
-        let out = self.input(pointer(phase));
+        let out = self.input_inner(pointer(phase), cancel_reason);
         self.touch.current_pen_recent = false;
         out
     }
@@ -127,7 +128,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             edges[usize::from(axis == contact_gestures::Axis::Vertical)] = Some(EdgeReach { target: axis, line: point, distance: 0. });
             self.edge_contacts.sheet = contact_gestures::EdgeGrab::new(point, edges, None)
                 .map(|grab| SheetContact { id, revision: live, down: (point, time_ns), pressed: position, grab: Some(grab), held: false });
-            let mut reply = self.canvas_touch(id, phase, position, viewport, false, false, time_ns)?;
+            let mut reply = self.canvas_touch(id, phase, position, viewport, false, false, time_ns, TouchCancelReason::Rollback)?;
             reply.edge_pending = self.edge_contacts.sheet.is_some();
             return Ok(Some(reply));
         };
@@ -151,7 +152,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.edge_contacts.sheet = Some(contact);
             }
             P::Claimed(_) => {
-                reply = self.canvas_touch(id, ContactPhase::Cancel, position, viewport, false, false, time_ns)?;
+                reply = self.canvas_touch(id, ContactPhase::Cancel, position, viewport, false, false, time_ns, TouchCancelReason::Rollback)?;
                 (reply.handled, reply.cancel_paint) = (true, true);
                 reply.sheet_edge = [Some(contact.sample(ContactPhase::Down, contact.down.0, contact.down.1)), Some(contact.sample(ContactPhase::Move, point, time_ns))];
                 contact.grab = None;

@@ -2014,3 +2014,612 @@ fn a_delayed_cancelling_touch_never_fires_a_pending_hold_or_repeat() {
     finger(&mut moved, 40, ContactPhase::Move, [301., 400.], 420);
     assert_ne!(moved.engine.checkpoint(), before, "positive control: ordinary Move after hold deadline still fires Undo");
 }
+
+#[test]
+fn direct_touch_navigation_cancel_restores_view_once_across_tools_blur_and_partial_cancel() {
+    let mut s = painted_session();
+    s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    let cam0 = s.state.camera.clone();
+    finger(&mut s, 1, ContactPhase::Down, [400., 400.], 0);
+    finger(&mut s, 1, ContactPhase::Move, [460., 430.], 30);
+    assert_ne!(s.state.camera.view(), cam0.view(), "MoveCanvas 1-finger drag moves camera");
+    let reply = s.input(pointer_input(1, ContactPhase::Cancel, PointerKind::Touch, PointerButton::Primary, [460., 430.], 1_050_000_000)).unwrap();
+    assert_eq!(s.state.camera.view(), cam0.view(), "cancelling sole MoveCanvas drag must restore original view");
+    assert_ne!(reply.change.regions & regions::CAMERA, 0);
+
+    let mut pinch = painted_session();
+    pinch.state.settings.finger_drawing = FingerDrawing::Off;
+    let prev_before = pinch.navigation.previous;
+    let fit_before = pinch.initial_fit;
+    let p0 = pinch.state.camera.clone();
+    finger(&mut pinch, 10, ContactPhase::Down, [350., 400.], 0);
+    finger(&mut pinch, 11, ContactPhase::Down, [550., 400.], 5);
+    finger(&mut pinch, 10, ContactPhase::Move, [310., 360.], 30);
+    finger(&mut pinch, 11, ContactPhase::Move, [620., 460.], 35);
+    let moved_pinch = pinch.state.camera.clone();
+    assert_ne!(moved_pinch.view(), p0.view());
+    finger(&mut pinch, 10, ContactPhase::Cancel, [310., 360.], 40);
+    assert_eq!(pinch.state.camera.view(), moved_pinch.view(), "partial cancel must not jump while survivor remains");
+    finger(&mut pinch, 11, ContactPhase::Cancel, [620., 460.], 45);
+    assert_eq!(pinch.state.camera.view(), p0.view(), "all-cancel rotating pinch must restore original view once last member leaves");
+    assert!(pinch.navigation.previous == prev_before);
+    assert_eq!(pinch.initial_fit, fit_before);
+
+    let mut up_then_cancel = painted_session();
+    up_then_cancel.state.settings.finger_drawing = FingerDrawing::Off;
+    let u0 = up_then_cancel.state.camera.clone();
+    finger(&mut up_then_cancel, 20, ContactPhase::Down, [350., 400.], 0);
+    finger(&mut up_then_cancel, 21, ContactPhase::Down, [550., 400.], 5);
+    finger(&mut up_then_cancel, 20, ContactPhase::Move, [310., 360.], 30);
+    finger(&mut up_then_cancel, 21, ContactPhase::Move, [620., 460.], 35);
+    let u1 = up_then_cancel.state.camera.clone();
+    assert_ne!(u1.view(), u0.view());
+    finger(&mut up_then_cancel, 20, ContactPhase::Up, [310., 360.], 40);
+    finger(&mut up_then_cancel, 21, ContactPhase::Cancel, [620., 460.], 45);
+    assert_eq!(up_then_cancel.state.camera.view(), u1.view(), "Up then Cancel must keep the moved view");
+
+    for command in [CommandId::Hand, CommandId::Zoom, CommandId::RotateView] {
+        let mut nav = painted_session();
+        nav.state.settings.finger_drawing = FingerDrawing::On;
+        invoke(&mut nav, command);
+        let n0 = nav.state.camera.clone();
+        finger(&mut nav, 30, ContactPhase::Down, [400., 400.], 0);
+        finger(&mut nav, 30, ContactPhase::Move, [490., 450.], 30);
+        assert_ne!(nav.state.camera.view(), n0.view(), "{command:?}: drag moves camera");
+        finger(&mut nav, 30, ContactPhase::Cancel, [490., 450.], 40);
+        assert_eq!(nav.state.camera.view(), n0.view(), "{command:?}: cancelling touch NavigationContact must restore original view");
+    }
+
+    let mut blurred = painted_session();
+    blurred.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    let b0 = blurred.state.camera.clone();
+    finger(&mut blurred, 40, ContactPhase::Down, [400., 400.], 0);
+    finger(&mut blurred, 40, ContactPhase::Move, [470., 440.], 30);
+    let moved_blur = blurred.state.camera.clone();
+    assert_ne!(moved_blur.view(), b0.view());
+    let blur = blurred.input(UiInput::Blur).unwrap();
+    assert_eq!(blurred.state.camera.view(), moved_blur.view(), "Blur alone must leave canvas camera intact");
+    assert_eq!(blur.change.regions & regions::CAMERA, 0);
+    let cancel = blurred.input(pointer_input(40, ContactPhase::Cancel, PointerKind::Touch, PointerButton::Primary, [470., 440.], 1_060_000_000)).unwrap();
+    assert_eq!(blurred.state.camera.view(), b0.view(), "Cancel after Blur must still restore original view once");
+    assert_ne!(cancel.change.regions & regions::CAMERA, 0);
+    blurred.gesture([400., 400.], [440., 420.], 1.0, 0.0).unwrap();
+    let after_ext = blurred.state.camera.clone();
+    finger(&mut blurred, 40, ContactPhase::Cancel, [470., 440.], 80);
+    assert_eq!(blurred.state.camera.view(), after_ext.view(), "second stale Cancel after restore must have no effect");
+}
+
+#[test]
+fn other_hand_opacity_slider_preserves_move_canvas_rollback_and_controls() {
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
+        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+    };
+    for (end_phase, reason, expect_restore) in [
+        (ContactPhase::Cancel, TouchCancelReason::Rollback, true),
+        (ContactPhase::Up, TouchCancelReason::Rollback, false),
+        (ContactPhase::Cancel, TouchCancelReason::KeepView, false),
+    ] {
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+        let top = s.state.layers[0].id;
+        let cam0 = s.state.camera.clone();
+        touch(&mut s, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+        touch(&mut s, 1, ContactPhase::Move, [440., 400.], 20, TouchCancelReason::Rollback);
+        let panned = s.state.camera.clone();
+        assert_ne!(panned.view(), cam0.view());
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Gesture {
+                phase: ContactPhase::Down,
+                action: Box::new(EffectAction::LayerOpacity { layer: top, opacity: 0.35 }),
+            },
+        }).unwrap();
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Gesture {
+                phase: ContactPhase::Move,
+                action: Box::new(EffectAction::LayerOpacity { layer: top, opacity: 0.6 }),
+            },
+        }).unwrap();
+        assert!(s.effect_gesture.is_some());
+        touch(&mut s, 1, ContactPhase::Move, [455., 405.], 35, TouchCancelReason::Rollback);
+        assert_eq!(s.state.camera.view(), panned.view(), "intervening Move while opacity slider is down must not move camera");
+        let ended = touch(&mut s, 1, end_phase, [455., 405.], 50, reason);
+        if expect_restore {
+            assert_eq!(s.state.camera.view(), cam0.view(), "Cancel while opacity slider is live must restore pan");
+            assert_ne!(ended.change.regions & regions::CAMERA, 0);
+        } else {
+            assert_eq!(s.state.camera.view(), panned.view(), "{end_phase:?}/{reason:?} while opacity slider is live must keep pan");
+        }
+        assert!(s.effect_gesture.is_some(), "other-hand opacity slider must stay live");
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Gesture {
+                phase: ContactPhase::Up,
+                action: Box::new(EffectAction::LayerOpacity { layer: top, opacity: 0.6 }),
+            },
+        }).unwrap();
+        assert!((s.state.layers[0].opacity - 0.6).abs() < 0.01);
+    }
+}
+
+#[test]
+fn workspace_transition_swallowed_cancel_and_up_retire_gesture_camera_member() {
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
+        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+    };
+    for (end_phase, expect_restore) in [(ContactPhase::Cancel, true), (ContactPhase::Up, false)] {
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+        let cam0 = s.state.camera.clone();
+        touch(&mut s, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+        touch(&mut s, 1, ContactPhase::Move, [450., 420.], 20, TouchCancelReason::Rollback);
+        let panned = s.state.camera.clone();
+        assert_ne!(panned.view(), cam0.view());
+        s.begin_workspace_transition().unwrap();
+        let reply = touch(&mut s, 1, end_phase, [450., 420.], 35, TouchCancelReason::Rollback);
+        if expect_restore {
+            assert_eq!(s.state.camera.view(), cam0.view(), "Cancel during workspace transition must restore pan");
+            assert_ne!(reply.change.regions & regions::CAMERA, 0);
+        } else {
+            assert_eq!(s.state.camera.view(), panned.view(), "Up during workspace transition must keep pan");
+        }
+        s.end_workspace_transition();
+        let before_next = s.state.camera.clone();
+        touch(&mut s, 2, ContactPhase::Down, [400., 400.], 60, TouchCancelReason::Rollback);
+        touch(&mut s, 2, ContactPhase::Move, [460., 430.], 80, TouchCancelReason::Rollback);
+        assert_ne!(s.state.camera.view(), before_next.view());
+        touch(&mut s, 2, ContactPhase::Cancel, [460., 430.], 95, TouchCancelReason::Rollback);
+        assert_eq!(s.state.camera.view(), before_next.view(),
+            "after {end_phase:?} during workspace transition, a fresh-ID pan and Cancel must restore");
+    }
+}
+
+#[test]
+fn direct_touch_cancel_matrix_covers_orders_guards_switch_async_and_android_cases() {
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
+        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+    };
+
+    for rollback_first in [true, false] {
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::Off;
+        let c0 = s.state.camera.clone();
+        touch(&mut s, 1, ContactPhase::Down, [350., 400.], 0, TouchCancelReason::Rollback);
+        touch(&mut s, 2, ContactPhase::Down, [550., 400.], 5, TouchCancelReason::Rollback);
+        touch(&mut s, 1, ContactPhase::Move, [300., 360.], 25, TouchCancelReason::Rollback);
+        touch(&mut s, 2, ContactPhase::Move, [620., 450.], 30, TouchCancelReason::Rollback);
+        let moved = s.state.camera.clone();
+        assert_ne!(moved.view(), c0.view());
+        let (a, b) = if rollback_first {
+            ((1, TouchCancelReason::Rollback), (2, TouchCancelReason::KeepView))
+        } else {
+            ((2, TouchCancelReason::KeepView), (1, TouchCancelReason::Rollback))
+        };
+        touch(&mut s, a.0, ContactPhase::Cancel, [300., 360.], 40, a.1);
+        assert_eq!(s.state.camera.view(), moved.view(), "rollback_first={rollback_first}: first cancel must not jump");
+        touch(&mut s, b.0, ContactPhase::Cancel, [620., 450.], 45, b.1);
+        assert_eq!(s.state.camera.view(), moved.view(), "rollback_first={rollback_first}: mixed KeepView+Rollback must keep view in either order");
+    }
+
+    let mut cancel_then_up = painted_session();
+    cancel_then_up.state.settings.finger_drawing = FingerDrawing::Off;
+    let c0 = cancel_then_up.state.camera.clone();
+    touch(&mut cancel_then_up, 1, ContactPhase::Down, [350., 400.], 0, TouchCancelReason::Rollback);
+    touch(&mut cancel_then_up, 2, ContactPhase::Down, [550., 400.], 5, TouchCancelReason::Rollback);
+    touch(&mut cancel_then_up, 1, ContactPhase::Move, [310., 360.], 25, TouchCancelReason::Rollback);
+    touch(&mut cancel_then_up, 2, ContactPhase::Move, [610., 440.], 30, TouchCancelReason::Rollback);
+    let mid = cancel_then_up.state.camera.clone();
+    touch(&mut cancel_then_up, 1, ContactPhase::Cancel, [310., 360.], 40, TouchCancelReason::Rollback);
+    assert_eq!(cancel_then_up.state.camera.view(), mid.view(), "partial cancel lets survivor continue without jumping");
+    touch(&mut cancel_then_up, 2, ContactPhase::Move, [650., 470.], 55, TouchCancelReason::Rollback);
+    let cont = cancel_then_up.state.camera.clone();
+    assert_ne!(cont.view(), mid.view(), "survivor continues panning after partial cancel");
+    touch(&mut cancel_then_up, 2, ContactPhase::Up, [650., 470.], 70, TouchCancelReason::Rollback);
+    assert_eq!(cancel_then_up.state.camera.view(), cont.view(), "Cancel then Up keeps continued view");
+    assert_ne!(cont.view(), c0.view());
+
+    let mut partial_then_cancel = painted_session();
+    partial_then_cancel.state.settings.finger_drawing = FingerDrawing::Off;
+    let p0 = partial_then_cancel.state.camera.clone();
+    touch(&mut partial_then_cancel, 1, ContactPhase::Down, [350., 400.], 0, TouchCancelReason::Rollback);
+    touch(&mut partial_then_cancel, 2, ContactPhase::Down, [550., 400.], 5, TouchCancelReason::Rollback);
+    touch(&mut partial_then_cancel, 1, ContactPhase::Move, [310., 360.], 25, TouchCancelReason::Rollback);
+    touch(&mut partial_then_cancel, 2, ContactPhase::Move, [610., 440.], 30, TouchCancelReason::Rollback);
+    touch(&mut partial_then_cancel, 1, ContactPhase::Cancel, [310., 360.], 40, TouchCancelReason::Rollback);
+    touch(&mut partial_then_cancel, 2, ContactPhase::Move, [650., 470.], 55, TouchCancelReason::Rollback);
+    touch(&mut partial_then_cancel, 99, ContactPhase::Up, [10., 10.], 60, TouchCancelReason::Rollback);
+    touch(&mut partial_then_cancel, 2, ContactPhase::Cancel, [650., 470.], 70, TouchCancelReason::Rollback);
+    assert_eq!(partial_then_cancel.state.camera.view(), p0.view(),
+        "unknown non-member Up must not block rollback when all real members cancel");
+
+    let mut blur_after_cancel = painted_session();
+    blur_after_cancel.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    let b0 = blur_after_cancel.state.camera.clone();
+    touch(&mut blur_after_cancel, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+    touch(&mut blur_after_cancel, 1, ContactPhase::Move, [460., 430.], 25, TouchCancelReason::Rollback);
+    touch(&mut blur_after_cancel, 1, ContactPhase::Cancel, [460., 430.], 35, TouchCancelReason::Rollback);
+    assert_eq!(blur_after_cancel.state.camera.view(), b0.view());
+    blur_after_cancel.gesture([400., 400.], [440., 420.], 1.0, 0.0).unwrap();
+    let ext = blur_after_cancel.state.camera.clone();
+    let blur_reply = blur_after_cancel.input(UiInput::Blur).unwrap();
+    assert_eq!(blur_reply.change.regions & regions::CAMERA, 0, "Blur after TouchCancelAll must be idempotent");
+    assert_eq!(blur_after_cancel.state.camera.view(), ext.view());
+
+    for command in [CommandId::Hand, CommandId::Zoom, CommandId::RotateView] {
+        for cancel_second_first in [true, false] {
+            let mut nav = painted_session();
+            nav.state.settings.finger_drawing = FingerDrawing::On;
+            invoke(&mut nav, command);
+            let n0 = nav.state.camera.clone();
+            touch(&mut nav, 71, ContactPhase::Down, [300., 350.], 0, TouchCancelReason::Rollback);
+            touch(&mut nav, 71, ContactPhase::Move, [400., 390.], 20, TouchCancelReason::Rollback);
+            let after1 = nav.state.camera.clone();
+            assert_ne!(after1.view(), n0.view());
+            touch(&mut nav, 72, ContactPhase::Down, [650., 450.], 30, TouchCancelReason::Rollback);
+            assert_eq!(nav.state.camera.view(), after1.view(), "{command:?}: 2nd finger takeover must stay continuous");
+            touch(&mut nav, 72, ContactPhase::Move, [750., 510.], 45, TouchCancelReason::Rollback);
+            let after2 = nav.state.camera.clone();
+            assert_ne!(after2.view(), after1.view());
+            let (first_id, second_id) = if cancel_second_first { (72, 71) } else { (71, 72) };
+            touch(&mut nav, first_id, ContactPhase::Cancel, [750., 510.], 55, TouchCancelReason::Rollback);
+            assert_eq!(nav.state.camera.view(), after2.view(), "{command:?}: partial NavigationContact cancel must not jump");
+            touch(&mut nav, second_id, ContactPhase::Cancel, [400., 390.], 65, TouchCancelReason::Rollback);
+            assert_eq!(nav.state.camera.view(), n0.view(), "{command:?}: cancelling both transferred NavigationContacts restores pre-gesture view");
+        }
+    }
+
+    let mut raw = painted_session();
+    raw.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    let r0 = raw.state.camera.clone();
+    raw.touch(1, PenPhase::Down, [400., 400.]);
+    raw.touch(1, PenPhase::Move, [460., 430.]);
+    assert_ne!(raw.state.camera.view(), r0.view());
+    raw.touch(1, PenPhase::Cancel, [460., 430.]);
+    assert_eq!(raw.state.camera.view(), r0.view(), "raw UiSession::touch Cancel restores view");
+    raw.touch(2, PenPhase::Down, [400., 400.]);
+    raw.touch(2, PenPhase::Move, [460., 430.]);
+    let kept = raw.state.camera.clone();
+    raw.touch(2, PenPhase::Up, [460., 430.]);
+    assert_eq!(raw.state.camera.view(), kept.view(), "raw UiSession::touch Up keeps view");
+
+    let mut resized = painted_session();
+    resized.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    touch(&mut resized, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+    touch(&mut resized, 1, ContactPhase::Move, [470., 440.], 25, TouchCancelReason::Rollback);
+    resized.set_viewport_rotated([800., 1000.], [800, 1000], 1).unwrap();
+    let after_rot = resized.state.camera.clone();
+    touch(&mut resized, 1, ContactPhase::Cancel, [470., 440.], 40, TouchCancelReason::Rollback);
+    assert_eq!(resized.state.camera.view(), after_rot.view(), "resize/rotation discards snapshot");
+
+    let mut ext_before = painted_session();
+    ext_before.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    touch(&mut ext_before, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+    invoke(&mut ext_before, CommandId::ZoomIn);
+    let zoomed = ext_before.state.camera.clone();
+    touch(&mut ext_before, 1, ContactPhase::Move, [470., 440.], 25, TouchCancelReason::Rollback);
+    assert_ne!(ext_before.state.camera.view(), zoomed.view());
+    touch(&mut ext_before, 1, ContactPhase::Cancel, [470., 440.], 40, TouchCancelReason::Rollback);
+    assert_eq!(ext_before.state.camera.view(), zoomed.view(), "independent camera change before first touch motion becomes rollback target");
+
+    let mut ext_after = painted_session();
+    ext_after.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    touch(&mut ext_after, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+    touch(&mut ext_after, 1, ContactPhase::Move, [470., 440.], 25, TouchCancelReason::Rollback);
+    invoke(&mut ext_after, CommandId::ZoomIn);
+    let zoomed_after = ext_after.state.camera.clone();
+    touch(&mut ext_after, 1, ContactPhase::Cancel, [470., 440.], 40, TouchCancelReason::Rollback);
+    assert_eq!(ext_after.state.camera.view(), zoomed_after.view(), "independent camera change after touch motion discards rollback snapshot");
+
+    let mut locked = painted_session();
+    locked.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    let l0 = locked.state.camera.clone();
+    touch(&mut locked, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+    touch(&mut locked, 1, ContactPhase::Move, [470., 440.], 25, TouchCancelReason::Rollback);
+    locked.state.camera.zoom_locked = true;
+    locked.state.camera.rotation_locked = true;
+    touch(&mut locked, 1, ContactPhase::Cancel, [470., 440.], 40, TouchCancelReason::Rollback);
+    assert_eq!(locked.state.camera.view(), l0.view());
+    assert!(locked.state.camera.zoom_locked && locked.state.camera.rotation_locked, "restore must preserve current locks");
+
+    let mut finger_guard = painted_session();
+    finger_guard.state.settings.finger_drawing = FingerDrawing::On;
+    touch(&mut finger_guard, 1, ContactPhase::Down, [400., 400.], 0, TouchCancelReason::Rollback);
+    invoke(&mut finger_guard, CommandId::ZoomIn);
+    finger_guard.state.camera.zoom_locked = true;
+    let after_zoom = finger_guard.state.camera.clone();
+    touch(&mut finger_guard, 1, ContactPhase::Cancel, [400., 400.], 30, TouchCancelReason::Rollback);
+    assert_eq!(finger_guard.state.camera.view(), after_zoom.view(), "withdraw_finger must not clobber independent camera change");
+    assert!(finger_guard.state.camera.zoom_locked, "withdraw_finger must preserve current locks");
+
+    for reason in [TouchCancelReason::Rollback, TouchCancelReason::KeepView] {
+        let mut prev = painted_session();
+        prev.state.settings.finger_drawing = FingerDrawing::On;
+        let _switch = prev.open_document_switch();
+        touch(&mut prev, 1, ContactPhase::Down, [350., 400.], 0, TouchCancelReason::Rollback);
+        touch(&mut prev, 2, ContactPhase::Down, [550., 400.], 5, TouchCancelReason::Rollback);
+        touch(&mut prev, 1, ContactPhase::Move, [300., 360.], 25, TouchCancelReason::Rollback);
+        touch(&mut prev, 2, ContactPhase::Move, [620., 450.], 30, TouchCancelReason::Rollback);
+        touch(&mut prev, 1, ContactPhase::Cancel, [300., 360.], 40, reason);
+        touch(&mut prev, 2, ContactPhase::Cancel, [620., 450.], 45, reason);
+
+        let mut next = painted_session();
+        next.state.settings.finger_drawing = FingerDrawing::On;
+        let next0 = next.state.camera.clone();
+        next.adopt_switch_contacts(&prev);
+        drop(_switch);
+        next.release_switch_contacts();
+        assert_eq!(
+            next.state.camera.view() == next0.view(),
+            reason == TouchCancelReason::Rollback,
+            "document-switch replay must preserve cancel_reason={reason:?}"
+        );
+    }
+
+    let mut fill_s = painted_session();
+    fill_s.state.settings.finger_drawing = FingerDrawing::Off;
+    invoke(&mut fill_s, CommandId::Fill);
+    let fill_cp = fill_s.engine.checkpoint();
+    let fill_art = fill_s.engine.document().artwork.clone();
+    touch(&mut fill_s, 1, ContactPhase::Down, [200., 240.], 10, TouchCancelReason::Rollback);
+    fill_s.frame(1_020_000_000, 1_020_000_000).unwrap();
+    let fill_req = fill_s.renderer_mut().region_requests.last().unwrap().clone();
+    touch(&mut fill_s, 1, ContactPhase::Cancel, [200., 240.], 25, TouchCancelReason::Rollback);
+    let fill_px = std::sync::Arc::new(layer_core::SelectionPixels::bytes([8, 1], [0, 0, 8, 1], vec![0xffffffff; 2]).unwrap());
+    fill_s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+        translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        request_id: fill_req.request_id, pixels: fill_px, placement: layer_core::Affine::IDENTITY, tonal_sample: None,
+    });
+    fill_s.frame(1_040_000_000, 1_040_000_000).unwrap();
+    assert_eq!(fill_s.engine.checkpoint(), fill_cp, "stale async fill reply after finger Cancel must not change history");
+    assert_eq!(fill_s.engine.document().artwork, fill_art, "stale async fill reply after finger Cancel must not alter artwork");
+    assert!(fill_s.engine.document().working.selection.is_none());
+
+    let mut pick_s = painted_session();
+    pick_s.state.settings.finger_drawing = FingerDrawing::Off;
+    let pick_colors = pick_s.state.colors.clone();
+    let pick_tool = pick_s.state.layer_tools.tool;
+    touch(&mut pick_s, 1, ContactPhase::Down, [250., 300.], 10, TouchCancelReason::Rollback);
+    pick_s.frame(1_450_000_000, 1_450_000_000).unwrap();
+    assert!(pick_s.state.layer_tools.tool.picks_color(), "precondition: finger hold opened picker");
+    pick_s.frame(1_455_000_000, 1_455_000_000).unwrap();
+    let pick_req = pick_s.renderer_mut().sample_requests.last().unwrap().request_id;
+    touch(&mut pick_s, 1, ContactPhase::Cancel, [250., 300.], 460, TouchCancelReason::Rollback);
+    pick_s.renderer_mut().sample_reply = Some(layer_render::ColorSample {
+        request_id: pick_req, rgba: [1.0, 0.0, 0.0, 1.0], layer: None,
+    });
+    pick_s.frame(1_480_000_000, 1_480_000_000).unwrap();
+    assert_eq!(pick_s.state.colors, pick_colors, "stale async picker reply after finger Cancel must not change color");
+    assert_eq!(pick_s.state.layer_tools.tool, pick_tool, "cancelled finger picker must restore previous tool");
+}
+
+#[test]
+fn finger_landing_during_slider_is_ignored_without_panning_or_spoiling_rollback() {
+    let vp = [1000.0, 1000.0];
+    let send = |s: &mut UiSession<Recorder>, raw: bool, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
+        if raw {
+            let pen_phase = match phase {
+                ContactPhase::Down => PenPhase::Down,
+                ContactPhase::Move => PenPhase::Move,
+                ContactPhase::Up => PenPhase::Up,
+                ContactPhase::Cancel => PenPhase::Cancel,
+            };
+            let _ = s.touch(id, pen_phase, pos);
+        } else {
+            let _ = s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap();
+        }
+    };
+    let slider = |s: &mut UiSession<Recorder>, phase: ContactPhase, opacity: f32| {
+        let top = s.state.layers[0].id;
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Gesture {
+                phase,
+                action: Box::new(EffectAction::LayerOpacity { layer: top, opacity }),
+            },
+        }).unwrap();
+    };
+
+    for raw in [false, true] {
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+        let cam0 = s.state.camera.clone();
+        slider(&mut s, ContactPhase::Down, 0.4);
+        send(&mut s, raw, 1, ContactPhase::Down, [400., 400.], 10);
+        slider(&mut s, ContactPhase::Up, 0.4);
+        send(&mut s, raw, 1, ContactPhase::Move, [450., 400.], 40);
+        send(&mut s, raw, 1, ContactPhase::Up, [450., 400.], 70);
+        assert_eq!(s.state.camera.view(), cam0.view(), "raw={raw}: finger Down while slider held must not pan after slider lifts");
+
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+        let cam0 = s.state.camera.clone();
+        send(&mut s, raw, 1, ContactPhase::Down, [400., 400.], 0);
+        send(&mut s, raw, 1, ContactPhase::Move, [440., 400.], 20);
+        let panned = s.state.camera.clone();
+        assert_ne!(panned.view(), cam0.view());
+        slider(&mut s, ContactPhase::Down, 0.45);
+        send(&mut s, raw, 2, ContactPhase::Down, [600., 500.], 30);
+        send(&mut s, raw, 2, ContactPhase::Up, [600., 500.], 40);
+        send(&mut s, raw, 1, ContactPhase::Cancel, [440., 400.], 50);
+        assert_eq!(s.state.camera.view(), cam0.view(), "raw={raw}: B landing and lifting during slider must not set keep_view for A");
+        slider(&mut s, ContactPhase::Up, 0.45);
+
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+        let cam0 = s.state.camera.clone();
+        send(&mut s, raw, 1, ContactPhase::Down, [400., 400.], 0);
+        send(&mut s, raw, 1, ContactPhase::Move, [440., 400.], 20);
+        assert_ne!(s.state.camera.view(), cam0.view());
+        slider(&mut s, ContactPhase::Down, 0.5);
+        send(&mut s, raw, 2, ContactPhase::Down, [600., 500.], 30);
+        send(&mut s, raw, 1, ContactPhase::Cancel, [440., 400.], 40);
+        assert_eq!(s.state.camera.view(), cam0.view(), "raw={raw}: Cancel A before B lifts must restore immediately without waiting for B");
+        let rev_after_restore = s.state.camera.revision;
+        send(&mut s, raw, 2, ContactPhase::Up, [600., 500.], 55);
+        assert_eq!(s.state.camera.revision, rev_after_restore, "raw={raw}: later B Up must not restore a second time");
+        slider(&mut s, ContactPhase::Up, 0.5);
+    }
+}
+
+#[test]
+fn queued_alt_eyedropper_hold_settles_after_touch_camera_rollback_and_controls() {
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64, reason| {
+        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, reason).unwrap()
+    };
+    let send_key = |s: &mut UiSession<Recorder>, name: &str, pressed: bool, modifiers: Modifiers| {
+        s.input(UiInput::Key {
+            key: name.into(),
+            latin: None,
+            pressed,
+            repeat: false,
+            modifiers,
+            divider: None,
+            editing: false,
+        }).unwrap()
+    };
+
+    for (end_phase, reason, expect_restore) in [
+        (ContactPhase::Cancel, TouchCancelReason::Rollback, true),
+        (ContactPhase::Up, TouchCancelReason::Rollback, false),
+        (ContactPhase::Cancel, TouchCancelReason::KeepView, false),
+    ] {
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::On;
+        let cam0 = s.state.camera.clone();
+        send_key(&mut s, " ", true, Modifiers::default());
+        touch(&mut s, 1, ContactPhase::Down, [400., 400.], 10, TouchCancelReason::Rollback);
+        touch(&mut s, 1, ContactPhase::Move, [440., 400.], 25, TouchCancelReason::Rollback);
+        let panned = s.state.camera.clone();
+        assert_ne!(panned.view(), cam0.view());
+        send_key(&mut s, " ", false, Modifiers::default());
+        send_key(&mut s, "Alt", true, Modifiers { alt: true, ..Modifiers::default() });
+        assert!(!s.state.layer_tools.tool.picks_color(), "Alt eyedropper hold must stay queued while pan contact is down");
+        touch(&mut s, 1, end_phase, [440., 400.], 40, reason);
+        assert!(s.state.layer_tools.tool.picks_color(), "{end_phase:?}/{reason:?}: queued Alt eyedropper hold must activate on terminal");
+        if expect_restore {
+            assert_eq!(s.state.camera.view(), cam0.view(), "rollback Cancel with queued Alt hold must restore original view before eyedropper opens");
+        } else {
+            assert_eq!(s.state.camera.view(), panned.view(), "{end_phase:?}/{reason:?} with queued Alt hold must keep panned view");
+        }
+        send_key(&mut s, "Alt", false, Modifiers::default());
+    }
+}
+
+#[test]
+fn positionless_cancel_prefers_last_real_position_and_cannot_sample_paint_or_record() {
+    use layer_engine::recording::{self, Record, StopReason};
+
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64| {
+        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
+    };
+
+    let mut fill_s = painted_session();
+    fill_s.state.settings.finger_drawing = FingerDrawing::Off;
+    invoke(&mut fill_s, CommandId::Fill);
+    let cp0 = fill_s.engine.checkpoint();
+    let art0 = fill_s.engine.document().artwork.clone();
+    touch(&mut fill_s, 1, ContactPhase::Down, [200., 240.], 10);
+    fill_s.input(UiInput::Blur).unwrap();
+    fill_s.stroke_recording().start("positionless").unwrap();
+    let samples_before = fill_s.renderer_mut().sample_requests.len();
+    let reply = touch(&mut fill_s, 1, ContactPhase::Cancel, [f32::NAN, f32::NAN], 30);
+    assert!(!reply.paint);
+    for ms in [40u64, 60] {
+        let now = 1_000_000_000 + ms * 1_000_000;
+        fill_s.frame(now, now).unwrap();
+    }
+    assert_eq!(fill_s.renderer_mut().sample_requests.len(), samples_before, "positionless terminal must not sample color");
+    assert!(fill_s.renderer_mut().region_requests.is_empty(), "positionless Cancel after Fill+Blur must not start a region request");
+    assert_eq!(fill_s.stroke_lifecycle(), StrokeLifecycle::Idle);
+    assert_eq!(fill_s.engine.checkpoint(), cp0);
+    assert_eq!(fill_s.engine.document().artwork, art0);
+    let raw_points: Vec<[f32; 2]> = {
+        let mut rec = fill_s.stroke_recording();
+        rec.stop(StopReason::Manual);
+        recording::read(rec.bytes().unwrap().as_slice())
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Raw { event, .. } => Some([event.surface_position.x, event.surface_position.y]),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(raw_points.iter().all(|&p| p == [200., 240.]), "any recorded Raw point must use last real position, never [0, 0]: {raw_points:?}");
+
+    let mut hand_s = painted_session();
+    hand_s.state.settings.finger_drawing = FingerDrawing::On;
+    invoke(&mut hand_s, CommandId::Hand);
+    let cam0 = hand_s.state.camera.clone();
+    touch(&mut hand_s, 71, ContactPhase::Down, [400., 400.], 10);
+    touch(&mut hand_s, 71, ContactPhase::Move, [460., 420.], 20);
+    touch(&mut hand_s, 72, ContactPhase::Down, [650., 450.], 30);
+    touch(&mut hand_s, 72, ContactPhase::Move, [720., 490.], 40);
+    let live = hand_s.live_touch_contacts();
+    assert!(live.contains(&(71, [460., 420.])), "transferred Hand member must retain its last real position: {live:?}");
+    hand_s.input(UiInput::Blur).unwrap();
+    touch(&mut hand_s, 72, ContactPhase::Cancel, [f32::NAN, f32::NAN], 50);
+    touch(&mut hand_s, 71, ContactPhase::Cancel, [f32::NAN, f32::NAN], 55);
+    assert_eq!(hand_s.state.camera.view(), cam0.view(), "positionless Cancels using last real positions must restore view");
+}
+
+#[test]
+fn blur_retains_fill_finger_id_so_finite_cancel_discards_deferred_fill_down() {
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64| {
+        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
+    };
+
+    let mut s = painted_session();
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    invoke(&mut s, CommandId::Fill);
+    s.renderer_mut().painting_unready = true;
+    touch(&mut s, 1, ContactPhase::Down, [200., 240.], 10);
+    assert!(s.holding_input(), "precondition: unready Fill Down enters deferred queue");
+    s.input(UiInput::Blur).unwrap();
+    touch(&mut s, 1, ContactPhase::Cancel, [200., 240.], 25);
+    assert!(!s.holding_input(), "finite Cancel after Blur must discard deferred Fill Down immediately");
+    s.renderer_mut().painting_unready = false;
+    for ms in [40u64, 60, 80] {
+        let now = 1_000_000_000 + ms * 1_000_000;
+        s.frame(now, now).unwrap();
+    }
+    assert!(s.renderer_mut().region_requests.is_empty(), "cancelled deferred Fill Down must not start a region request");
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::Idle);
+    assert!(!s.engine.has_active_stroke());
+}
+
+#[test]
+fn nonfinite_cancel_cancels_active_fill_gesture_without_blur() {
+    let vp = [1000.0, 1000.0];
+    let touch = |s: &mut UiSession<Recorder>, id, phase, pos, ms: u64| {
+        s.canvas_touch(id, phase, pos, vp, false, false, 1_000_000_000 + ms * 1_000_000, TouchCancelReason::Rollback).unwrap()
+    };
+
+    let mut s = painted_session();
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    invoke(&mut s, CommandId::Fill);
+    let cp0 = s.engine.checkpoint();
+    let art0 = s.engine.document().artwork.clone();
+    let undo0 = s.engine.can_undo();
+    touch(&mut s, 1, ContactPhase::Down, [200., 240.], 10);
+    s.frame(1_020_000_000, 1_020_000_000).unwrap();
+    let req = s.renderer_mut().region_requests.last().unwrap().clone();
+    touch(&mut s, 1, ContactPhase::Cancel, [f32::NAN, f32::NAN], 25);
+    let px = std::sync::Arc::new(layer_core::SelectionPixels::bytes([8, 1], [0, 0, 8, 1], vec![0xffffffff; 2]).unwrap());
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+        translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        request_id: req.request_id, pixels: px, placement: layer_core::Affine::IDENTITY, tonal_sample: None,
+    });
+    for ms in [40u64, 60] {
+        let now = 1_000_000_000 + ms * 1_000_000;
+        s.frame(now, now).unwrap();
+    }
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::Idle, "non-finite Cancel must cancel active Fill gesture");
+    assert_eq!(s.engine.checkpoint(), cp0);
+    assert_eq!(s.engine.document().artwork, art0);
+    assert_eq!(s.engine.can_undo(), undo0);
+    assert!(s.engine.document().working.selection.is_none());
+}

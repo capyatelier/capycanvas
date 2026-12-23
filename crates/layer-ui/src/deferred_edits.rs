@@ -40,7 +40,7 @@ pub struct DocumentSwitch {
 }
 #[derive(Clone)]
 enum SwitchInput {
-    Pointer(UiInput),
+    Pointer(UiInput, TouchCancelReason),
     Pen(PenEvent),
 }
 #[derive(Clone, Default)]
@@ -254,7 +254,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn carries_switch_contact(&self, id: u64) -> bool {
         self.switch_contacts.contacts.contains(&id) || self.switch_contacts.carried.contains(&id)
     }
-    pub(super) fn hold_switch_input(&mut self, input: &UiInput) -> Option<InputReply> {
+    pub(super) fn hold_switch_input(&mut self, input: &UiInput, cancel_reason: TouchCancelReason) -> Option<InputReply> {
         let UiInput::Pointer { id, phase, kind, .. } = *input else { return None };
         let starts = phase == ContactPhase::Down && (kind != PointerKind::Touch || self.finger_drawing())
             && self.switch_contacts.request.strong_count() > 0;
@@ -265,7 +265,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !held { return None; }
         switch.contacts.retain(|contact| *contact != id);
         if !matches!(phase, ContactPhase::Up | ContactPhase::Cancel) { switch.contacts.push(id); }
-        switch.held.push_back((id, SwitchInput::Pointer(input.clone())));
+        switch.held.push_back((id, SwitchInput::Pointer(input.clone(), cancel_reason)));
         self.bound_switch_contacts();
         Some(InputReply { handled: true, paint: true, change: self.changed(0, false), ..Default::default() })
     }
@@ -300,7 +300,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut painting = false;
         for (_, input) in held {
             match input {
-                SwitchInput::Pointer(input) => painting = match self.input(input) {
+                SwitchInput::Pointer(input, cancel_reason) => painting = match self.input_inner(input, cancel_reason) {
                     Ok(reply) => reply.paint,
                     Err(error) => { self.notify(error); false }
                 },

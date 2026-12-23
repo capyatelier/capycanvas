@@ -35,6 +35,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         // Contacts already resting on the canvas must not resume navigation
         // after picking. This also invalidates their pending native holds.
         self.touch.cancel_navigation();
+        self.interaction.gesture_camera = None;
         self.eyedropper.cancel();
         self.eyedropper.preview_only = true;
         let previous = self.layer_interaction.tool;
@@ -264,6 +265,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.touch.clear();
         (self.touch.down_pen_recent, self.touch.current_pen_recent) = (down_recent, current_recent);
         self.touch.sample(held, ContactPhase::Down, position, down_ns, self.interaction.touch_policy, true);
+        self.capture_gesture_camera(true);
+        self.add_gesture_camera_member(held, position);
         self.changed(regions::COLOR_PREVIEW | regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION, true)
     }
 
