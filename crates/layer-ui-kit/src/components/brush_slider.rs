@@ -144,11 +144,14 @@ impl BrushSliderGeometry {
         }
     }
 
-    pub fn in_grab_zone(&self, pos: [f32; 2], fill: f32, density: ctk::DisplayDensity) -> bool {
+    pub fn grab_reach(&self, fill: f32, density: ctk::DisplayDensity) -> f32 {
         let thumb = self.thumb_rect_at(fill);
         let half_thumb = if self.vertical { thumb.height * 0.5 } else { thumb.width * 0.5 };
-        let reach = density.mm_to_logical_px(BRUSH_SLIDER_GRAB_ZONE_HALF_MM).max(half_thumb);
-        thumb.contains(pos) || self.distance_from_knob_along(pos, fill) <= reach
+        density.mm_to_logical_px(BRUSH_SLIDER_GRAB_ZONE_HALF_MM).max(half_thumb)
+    }
+
+    pub fn in_grab_zone(&self, pos: [f32; 2], fill: f32, density: ctk::DisplayDensity) -> bool {
+        self.thumb_rect_at(fill).contains(pos) || self.distance_from_knob_along(pos, fill) <= self.grab_reach(fill, density)
     }
 
     pub fn is_press_on_knob(
@@ -715,7 +718,7 @@ pub struct PhoneEdgeSliderController<K = ToolbarContext> {
     reveals: [ctk::EdgeReveal; 2],
     pinned_open: Option<usize>,
     keyboard_focus: [bool; 2],
-    park_at_ns: Option<(usize, u64)>,
+    double_tap: Option<(usize, u64)>,
 }
 
 impl<K: Copy> Default for PhoneEdgeSliderController<K> {
@@ -731,7 +734,7 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
             reveals: [ctk::EdgeReveal::new(false); 2],
             pinned_open: None,
             keyboard_focus: [false; 2],
-            park_at_ns: None,
+            double_tap: None,
         }
     }
 
@@ -772,7 +775,6 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
     pub fn is_open(&self, index: usize) -> bool {
         index < 2
             && (self.pinned_open == Some(index)
-                || self.held_open() == Some(index)
                 || self.is_contact_on(index)
                 || self.keyboard_focus[index])
     }
@@ -781,12 +783,12 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         self.pinned_open.is_some()
     }
 
-    pub fn held_open(&self) -> Option<usize> {
-        self.park_at_ns.map(|(index, _)| index)
+    pub fn double_tap_slider(&self) -> Option<usize> {
+        self.double_tap.map(|(index, _)| index)
     }
 
     pub fn wake_at_ns(&self) -> Option<u64> {
-        self.park_at_ns.map(|(_, at)| at)
+        self.double_tap.map(|(_, at)| at)
     }
 
     pub fn hit_test_press(
@@ -900,7 +902,7 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         let event = self.slider.release(pos);
         if let Some(index) = active_idx.filter(|&i| i < 2) {
             self.pinned_open = (self.slider.preview_tile() == Some(index as u32)).then_some(index);
-            self.park_at_ns = (tapped && self.pinned_open.is_none()).then(|| (index, now_ns.saturating_add(double_tap_ns)));
+            self.double_tap = (tapped && self.pinned_open.is_none()).then(|| (index, now_ns.saturating_add(double_tap_ns)));
             self.reveal_active(None, now_ns, reduced);
         }
         event
@@ -909,7 +911,7 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
     pub fn cancel(&mut self, now_ns: u64, reduced: bool) -> BrushSliderEvent {
         let event = self.slider.cancel();
         self.pinned_open = None;
-        self.park_at_ns = None;
+        self.double_tap = None;
         self.reveal_active(None, now_ns, reduced);
         event
     }
@@ -919,7 +921,7 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
             return false;
         }
         let had_pinned = self.pinned_open.take().is_some();
-        let held = self.park_at_ns.take().is_some();
+        let held = self.double_tap.take().is_some();
         let hid = self.slider.dismiss_preview();
         self.reveal_active(None, now_ns, reduced);
         had_pinned || held || hid
@@ -939,11 +941,8 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         }
     }
 
-    pub fn step(&mut self, now_ns: u64, reduced: bool) -> bool {
-        let mut changed = self.park_at_ns.take_if(|&mut (_, at)| now_ns >= at).is_some();
-        if changed {
-            self.reveal_active(None, now_ns, reduced);
-        }
+    pub fn step(&mut self, now_ns: u64) -> bool {
+        let mut changed = self.double_tap.take_if(|&mut (_, at)| now_ns >= at).is_some();
         for reveal in &mut self.reveals {
             changed |= reveal.finish(now_ns);
         }
@@ -957,10 +956,10 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         now_ns: u64,
         reduced: bool,
     ) -> bool {
-        let mut changed = self.step(now_ns, reduced);
+        let mut changed = self.step(now_ns);
         let available = sliders_visible && sheet_progress < PHONE_SLIDER_SHEET_HIDE_PROGRESS;
         if !available {
-            changed |= self.pinned_open.take().is_some() | self.park_at_ns.take().is_some();
+            changed |= self.pinned_open.take().is_some() | self.double_tap.take().is_some();
             changed |= self.slider.dismiss_preview();
         }
         for i in 0..2 {
@@ -2356,7 +2355,7 @@ mod tests {
         assert_eq!(ctrl.release(origin, 1_520 * MS, tap_window(), false), BrushSliderEvent::None);
         assert!(ctrl.has_open_preview());
         assert!(ctrl.shows_preview(0, true, 0.0));
-        let _ = ctrl.step(10_000 * MS, false);
+        let _ = ctrl.step(10_000 * MS);
         assert!(ctrl.shows_preview(0, true, 0.0));
         assert!(ctrl.dismiss_preview(10_100 * MS, true));
         assert!(!ctrl.shows_preview(0, true, 0.0));
@@ -2885,33 +2884,34 @@ mod tests {
                     };
                     let before = *value;
                     if let BrushSliderEvent::Updated { value: next, commit: true, .. } = up { *value = next; }
-                    (down, at_down, moving, up, preview(&docked, &ctrl), before)
+                    (down, at_down, moving, up, preview(&docked, &ctrl), before, peeking.is_none() || ctrl.is_open(0))
                 };
                 let label = format!("{rail} {source:?}");
                 let far = [knob(value)[0], knob(value)[1] - note10.mm_to_logical_px(15.0)];
                 if peeking == Some(true) {
-                    let (down, at_down, _, up, after, _) = press(&[far], &mut value, &mut now);
+                    let (down, at_down, _, up, after, ..) = press(&[far], &mut value, &mut now);
                     assert_eq!((down, up, value, at_down, after), (BrushSliderEvent::None, BrushSliderEvent::None, 24.0, true, true), "{label}: the parked first tap unparks with the preview");
-                    let (_, _, _, up, after, _) = press(&[knob(value)], &mut value, &mut now);
-                    assert_eq!((up, after), (BrushSliderEvent::None, false), "{label}: a knob tap closes");
+                    let (_, _, _, up, after, _, open) = press(&[knob(value)], &mut value, &mut now);
+                    assert_eq!((up, after, open), (BrushSliderEvent::None, false, false), "{label}: a knob tap closes and parks at once");
+                    continue;
                 }
-                let (down, at_down, _, _, after, before) = press(&[far], &mut value, &mut now);
+                let (down, at_down, _, _, after, before, _) = press(&[far], &mut value, &mut now);
                 assert!(matches!(down, BrushSliderEvent::Updated { commit: false, .. }) && value > before && !at_down && !after, "{label}: a track tap moves the knob without the preview");
-                let (down, _, _, up, after, before) = press(&[knob(value)], &mut value, &mut now);
+                let (down, _, _, up, after, before, _) = press(&[knob(value)], &mut value, &mut now);
                 assert_eq!((down, up, value, after), (BrushSliderEvent::None, BrushSliderEvent::None, before, true), "{label}: a knob tap opens without moving the knob");
-                let (_, at_down, _, _, after, before) = press(&[[far[0], far[1] + 60.0]], &mut value, &mut now);
+                let (_, at_down, _, _, after, before, _) = press(&[[far[0], far[1] + 60.0]], &mut value, &mut now);
                 assert!(value < before && at_down && after, "{label}: a track tap while open moves the knob and keeps the preview");
-                let (down, _, _, up, after, before) = press(&[knob(value)], &mut value, &mut now);
+                let (down, _, _, up, after, before, _) = press(&[knob(value)], &mut value, &mut now);
                 assert_eq!((down, up, value, after), (BrushSliderEvent::None, BrushSliderEvent::None, before, false), "{label}: a knob tap closes without moving the knob");
-                let (_, at_down, moving, up, after, before) = press(&[far, [far[0], far[1] - 2.0], [far[0], far[1] - 40.0]], &mut value, &mut now);
+                let (_, at_down, moving, up, after, before, _) = press(&[far, [far[0], far[1] - 2.0], [far[0], far[1] - 40.0]], &mut value, &mut now);
                 assert!(matches!(up, BrushSliderEvent::Updated { commit: true, .. }) && value != before && (at_down, moving, after) == (false, true, false), "{label}: a track drag shows the preview only while it moves");
-                if peeking.is_some() { assert_eq!(ctrl.held_open(), None, "{label}: a drag parks at lift"); }
+                if peeking.is_some() { assert_eq!(ctrl.double_tap_slider(), None, "{label}: a drag leaves no double-tap window"); }
             }
         }
     }
 
     #[test]
-    fn a_knob_tap_that_closes_the_preview_parks_the_rail_once_the_double_tap_window_passes() {
+    fn a_knob_tap_that_closes_the_preview_parks_the_rail_at_once_and_keeps_its_double_tap_window() {
         let loc = Localizer::shared(UiLanguage::English);
         let numeric = ToolbarNumericBinding::BrushSize.numeric();
         let fill = crate::components::number_row::resolve_slider_fill_and_text(&numeric, 24.0).0;
@@ -2921,22 +2921,23 @@ mod tests {
         let (ms, window) = (1_000_000_u64, tap_window());
         let tap = |ctrl: &mut PhoneEdgeSliderController<()>, at: u64| {
             let spec = BrushSliderContactSpec { tile: BrushSliderTile { id: 0, binding: ToolbarNumericBinding::BrushSize }, numeric: numeric.clone(), target: (), pos: knob, value: 24.0, fill, geometry: geom };
-            let _ = ctrl.begin_press(0, true, spec, ctk::PointerSource::Touch { id: 1 }, ctk::DisplayDensity::default(), ctk::GesturePolicy::logical(1.0), &[], &loc, at, true);
-            ctrl.release(knob, at + 16 * ms, window, true)
+            let _ = ctrl.begin_press(0, true, spec, ctk::PointerSource::Touch { id: 1 }, ctk::DisplayDensity::default(), ctk::GesturePolicy::logical(1.0), &[], &loc, at, false);
+            ctrl.release(knob, at + 16 * ms, window, false)
         };
         let closed = |close: &dyn Fn(&mut PhoneEdgeSliderController<()>, u64)| {
             let mut ctrl = PhoneEdgeSliderController::<()>::new();
             let _ = (tap(&mut ctrl, 0), tap(&mut ctrl, 400 * ms));
-            assert!(!ctrl.has_open_preview() && ctrl.is_open(0) && ctrl.reveals[0].is_open(), "the preview hides at once and the rail waits");
-            assert_eq!(ctrl.wake_at_ns(), Some(416 * ms + window));
+            assert!(!ctrl.has_open_preview() && !ctrl.is_open(0) && !ctrl.reveals[0].is_open(), "the preview hides and the rail parks at once");
+            assert!(ctrl.reveal_progress(0, 432 * ms) < ctrl.reveal_progress(0, 416 * ms), "the rail moves on the next frame");
+            assert_eq!((ctrl.double_tap_slider(), ctrl.wake_at_ns()), (Some(0), Some(416 * ms + window)));
             close(&mut ctrl, 420 * ms);
-            !ctrl.is_open(0) && !ctrl.reveals[0].is_open() && ctrl.wake_at_ns().is_none()
+            !ctrl.is_open(0) && ctrl.wake_at_ns().is_none()
         };
-        assert!(!closed(&|ctrl, now| { let _ = ctrl.step(now, true); }), "the window has not passed");
-        assert!(closed(&|ctrl, _| { let _ = ctrl.step(416 * ms + window, true); }), "the rail parks once the window passes");
-        assert!(closed(&|ctrl, now| { let _ = ctrl.dismiss_preview(now, true); }), "every close parks at once");
-        assert!(closed(&|ctrl, now| { let _ = ctrl.sync(true, 1.0, now, true); }), "a sheet parks at once");
-        assert!(closed(&|ctrl, now| { let _ = ctrl.cancel(now, true); }), "a cancel parks at once");
+        assert!(!closed(&|ctrl, now| { let _ = ctrl.step(now); }), "the window has not passed");
+        assert!(closed(&|ctrl, _| { let _ = ctrl.step(416 * ms + window); }), "the window ends on time");
+        assert!(closed(&|ctrl, now| { let _ = ctrl.dismiss_preview(now, true); }), "every close ends the window");
+        assert!(closed(&|ctrl, now| { let _ = ctrl.sync(true, 1.0, now, true); }), "a sheet ends the window");
+        assert!(closed(&|ctrl, now| { let _ = ctrl.cancel(now, true); }), "a cancel ends the window");
     }
 
     #[test]

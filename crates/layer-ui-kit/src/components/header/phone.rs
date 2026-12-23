@@ -81,6 +81,21 @@ pub fn phone_slider_layouts(
     (active, rest)
 }
 
+pub fn phone_slider_open_rect(layout: &PhoneLayout, index: usize) -> Rect {
+    let active = bounds_to_rect(layout.slider_active_rect(index));
+    if active.is_empty() { bounds_to_rect(layout.slider_rect(index)) } else { active }
+}
+
+pub fn phone_slider_double_tap_zone(layout: &PhoneLayout, index: usize, fill: f32, density: ctk::DisplayDensity) -> Rect {
+    let rest = phone_slider_layout(layout, bounds_to_rect(layout.slider_rect(index)), fill);
+    let rail = phone_slider_layout(layout, phone_slider_open_rect(layout, index), fill).with_rest_envelope(&rest);
+    let (thumb, reach) = (rail.geometry.thumb_rect_at(fill), rail.geometry.grab_reach(fill, density));
+    let across = rail.track_peek_hit.union(rail.touch_thumb_hit);
+    Rect::new(across.x, thumb.y + thumb.height * 0.5 - reach, across.width, reach * 2.0)
+        .union(rail.touch_thumb_hit)
+        .union(rail.drawn_thumb)
+}
+
 pub fn phone_slider_geometry_in(layout: &PhoneLayout, rect: Rect) -> BrushSliderGeometry {
     phone_slider_layout(layout, rect, 0.5).geometry
 }
@@ -216,7 +231,7 @@ pub struct PhoneSlidersContent<'a> {
     pub root_transform: TransformId,
     pub effect: EffectId,
     pub preview: Option<PhoneSliderPreviewMount<'a>>,
-    pub held: Option<(usize, u64)>,
+    pub double_tap: Option<(usize, Rect, u64)>,
 }
 
 pub struct PhoneGridNeighbor<'a> {
@@ -464,10 +479,11 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
             }
         });
 
-        let opener = |index: usize| hit_layouts[index].track_peek_hit.union(hit_layouts[index].touch_thumb_hit);
-        if let Some((index, generation)) = content.held {
-            let bounds = ctk_scene::PopupOutline::rectangular(opener(index));
-            out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: bounds.rect, bounds, consume_outside: false });
+        if let Some((index, zone, generation)) = content.double_tap {
+            let hit = controls.hit(PhonePart::Slider(index));
+            out.with_exclusive_touch(|out| out.hit_unconditional(zone, hit));
+            let bounds = ctk_scene::PopupOutline::rectangular(zone);
+            out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: zone, bounds, consume_outside: false });
         }
         if let Some(preview) = &content.preview
             && let Some(Some(entry)) = content.entries.get(preview.index)
@@ -478,7 +494,9 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
             let bm_probe = LocalHit::probe(mount, bm_part.key());
             let bm_state = out.interaction_for_owned(&owner, &bm_probe, Some(bm_part.node()));
             let card_hit = controls.hit(PhonePart::SliderPreview);
-            let opener = opener(preview.index);
+            let opener = hit_layouts[preview.index]
+                .track_peek_hit
+                .union(hit_layouts[preview.index].touch_thumb_hit);
             let _ = mount_brush_slider_preview(
                 out,
                 theme,
@@ -741,7 +759,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
-            held: None,
+            double_tap: None,
             preview: None,
         };
         let ((parts, _slider_parts), commands) = capture_local([390.0, 844.0], |ctx| {
@@ -892,7 +910,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
-            held: None,
+            double_tap: None,
             preview: Some(PhoneSliderPreviewMount {
                 index: 0,
                 generation: 1,
@@ -1016,7 +1034,7 @@ mod tests {
                 ],
                 root_transform: TransformId::ROOT,
                 effect: EffectId::ROOT,
-                held: None,
+                double_tap: None,
                 preview: None,
             };
             let mut slider_parts_out = None;
@@ -1236,7 +1254,7 @@ mod tests {
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
-            held: None,
+            double_tap: None,
             preview: None,
         };
 
@@ -1661,7 +1679,7 @@ mod tests {
                     entries,
                     root_transform: TransformId::ROOT,
                     effect: EffectId::ROOT,
-                    held: None,
+                    double_tap: None,
                     preview: None,
                 };
                 let ((_, painted), _) = capture_local(viewport, |ctx| {
@@ -1717,7 +1735,7 @@ mod tests {
                 ],
                 root_transform: TransformId::ROOT,
                 effect: EffectId::ROOT,
-                held: None,
+                double_tap: None,
                 preview: Some(PhoneSliderPreviewMount {
                     index: preview_index,
                     generation: 1,

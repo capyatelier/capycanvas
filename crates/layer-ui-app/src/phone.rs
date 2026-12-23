@@ -26,7 +26,7 @@ use layer_ui_kit::components::header::overlays::OverlayPart as KitOverlayPart;
 use layer_ui_kit::components::header::phone::{
     PHONE_BAR_NODE_ID, PhoneBarContent, PhoneGridNeighbor, PhoneGridReorder, PhonePart,
     PhoneSliderMountEntry, PhoneSliderPreviewMount, PhoneSlidersContent, mount_phone_bar,
-    mount_phone_sliders, phone_slider_geometry_in, phone_slider_layouts, phone_sliders_translation,
+    mount_phone_sliders, phone_slider_double_tap_zone, phone_slider_geometry_in, phone_slider_layouts, phone_slider_open_rect, phone_sliders_translation,
     phone_window_control_metrics,
 };
 use layer_ui_kit::components::header::phone_menu::{
@@ -819,7 +819,7 @@ impl PhoneHostState {
     pub(crate) fn step_timers(&mut self, now_ns: u64, reduced: bool) -> bool {
         (self.last_now_ns, self.last_reduced) = (now_ns, reduced);
         let (_, pager_changed) = self.pager.step(self.pager.pending, now_ns, reduced);
-        let slider_changed = self.sliders.step(now_ns, reduced);
+        let slider_changed = self.sliders.step(now_ns);
         pager_changed || slider_changed
     }
 
@@ -1378,17 +1378,28 @@ pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<Lo
     })
 }
 
+fn slider_fill(phone_state: &PhoneHostState, snap: &UiSnapshot, index: usize) -> Option<f32> {
+    let bound = snap.controls.resolve_phone_slider(index)?;
+    let value = phone_state.slider_optimistic[index].unwrap_or(bound.field.value);
+    Some(resolve_slider_fill_and_text(&bound.field.numeric, value).0)
+}
+
 fn slider_layout_pairs_in(phone_state: &PhoneHostState, snap: &UiSnapshot, layout: &PhoneLayout, now_ns: u64) -> ([PhoneEdgeSliderLayout; 2], [PhoneEdgeSliderLayout; 2]) {
     let mut rects = phone_state.sliders.rects(layout, phone_state.sheet.track.progress(now_ns), now_ns);
-    let fills = std::array::from_fn(|i| {
-        let Some(bound) = snap.controls.resolve_phone_slider(i) else {
-            rects[i] = Rect::ZERO;
-            return 0.0;
-        };
-        let value = phone_state.slider_optimistic[i].unwrap_or(bound.field.value);
-        resolve_slider_fill_and_text(&bound.field.numeric, value).0
-    });
+    let fills = std::array::from_fn(|i| slider_fill(phone_state, snap, i).unwrap_or_else(|| {
+        rects[i] = Rect::ZERO;
+        0.0
+    }));
     phone_slider_layouts(layout, rects, fills)
+}
+
+fn slider_double_tap_zone(phone_state: &PhoneHostState, snap: &UiSnapshot, layout: &PhoneLayout, density: ctk::DisplayDensity) -> Option<(usize, Rect)> {
+    let index = phone_state.sliders.double_tap_slider()?;
+    Some((index, phone_slider_double_tap_zone(layout, index, slider_fill(phone_state, snap, index)?, density)))
+}
+
+fn slider_double_tap_at(phone_state: &PhoneHostState, snap: &UiSnapshot, layout: &PhoneLayout, density: ctk::DisplayDensity, pos: [f32; 2]) -> Option<usize> {
+    slider_double_tap_zone(phone_state, snap, layout, density).filter(|(_, zone)| zone.contains(pos)).map(|(index, _)| index)
 }
 
 type PhoneReorderState = (ReorderDrag<(u32, usize, u64)>, usize, u64);
@@ -1427,10 +1438,11 @@ pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: PhonePart, ev: &Point
         PhonePart::Slider(_) | PhonePart::SliderTrack(_) => {
             let Some(snap) = ctx.snapshot() else { return ctk::LeafOffers::NONE };
             let (layouts, rest) = slider_layout_pairs_in(&ctx.state().phone, snap, layout, ctx.now_ns());
-            let Some((index, _)) = ctx.state().phone.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos) else {
+            let double_tap = slider_double_tap_at(&ctx.state().phone, snap, layout, ctx.state().window_chrome.chrome().display_density, ev.pos);
+            let Some(index) = double_tap.or_else(|| ctx.state().phone.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos).map(|(i, _)| i)) else {
                 return ctk::LeafOffers::NONE;
             };
-            let hidden = layout.sliders_peek && !ctx.state().phone.sliders.is_open(index);
+            let hidden = double_tap.is_none() && layout.sliders_peek && !ctx.state().phone.sliders.is_open(index);
             let tap = (!hidden).then(|| {
                 snap.controls.resolve_phone_slider(index).and_then(|bound| {
                     bound.reset.map(|_| ctk::TapBinding::CONTROL.keyed(ctk::hash_key((
@@ -1698,12 +1710,15 @@ impl PhoneSlidersComponent {
             });
             Some((idx, generation, bookmark_flags[idx], stamp))
         });
-        let held = inputs.read(move |ctx| ctx.state().phone.sliders.held_open().map(|index| (index, ctx.state().phone.slider_preview_generation(mount))));
+        let double_tap = inputs.read(move |ctx| {
+            let (index, zone) = slider_double_tap_zone(&ctx.state().phone, ctx.frame().snapshot?, phone_layout(ctx)?, ctx.state().window_chrome.chrome().display_density)?;
+            Some((index, zone, ctx.state().phone.slider_preview_generation(mount)))
+        });
         let sliders_effect = inputs.read(|ctx| ctx.frame().phone_sliders_effect);
         self.output.requested_toolbar_stamp = preview.is_some();
         inputs.publish(
-            (out, mount, layout, theme, loc, values, preview, sliders_effect, held),
-            |ctx, (out, mount, layout, theme, loc, values, preview, sliders_effect, held)| {
+            (out, mount, layout, theme, loc, values, preview, sliders_effect, double_tap),
+            |ctx, (out, mount, layout, theme, loc, values, preview, sliders_effect, double_tap)| {
                 let allocator = &ctx.state().allocator;
                 let rest_rects = [0, 1].map(|i| bounds_to_rect(layout.slider_rect(i)));
                 let titles = [0, 1].map(|i| {
@@ -1751,7 +1766,7 @@ impl PhoneSlidersComponent {
                     root_transform,
                     effect: sliders_effect,
                     preview,
-                    held,
+                    double_tap,
                 });
                 ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Phone(parts));
             },
@@ -1878,7 +1893,8 @@ impl PhoneSlidersComponent {
         if !sliders_visible(&snap, &phone) { return Update::ignored(); }
         if event.phase != PointerPhase::Down { return Update::consumed().veto_tap(); }
         let (layouts, rest_layouts) = slider_layout_pairs_in(&ctx.state().phone, &snap, &phone, event.now_ns);
-        let Some((index, _)) = ctx.state().phone.sliders.hit_test_press(&layouts, &rest_layouts, event.source, event.pos) else {
+        let double_tap = slider_double_tap_at(&ctx.state().phone, &snap, &phone, event.display_density, event.pos);
+        let Some(index) = double_tap.or_else(|| ctx.state().phone.sliders.hit_test_press(&layouts, &rest_layouts, event.source, event.pos).map(|(i, _)| i)) else {
             return Update::ignored();
         };
         let Some(bound) = snap.controls.resolve_phone_slider(index) else {
@@ -1890,7 +1906,7 @@ impl PhoneSlidersComponent {
         }
         let (bind, numeric, value, setting_id) = (bound.binding, bound.field.numeric.clone(), bound.field.value, bound.field.id);
         let fill = resolve_slider_fill_and_text(&numeric, value).0;
-        let on_knob = layouts[index].is_press_on_knob(&rest_layouts[index], fill, event.source, event.display_density, event.pos);
+        let on_knob = double_tap.is_some() || layouts[index].is_press_on_knob(&rest_layouts[index], fill, event.source, event.display_density, event.pos);
         if event.is_double_click() {
             if !on_knob { return Update::ignored(); }
             let Some(reset_ref) = bound.reset else { return Update::ignored(); };
@@ -1903,12 +1919,10 @@ impl PhoneSlidersComponent {
             ))).with_rebuild();
         }
         let tile = BrushSliderTile { id: index as u32, binding: bind };
-        let (rest, active) = (bounds_to_rect(phone.slider_rect(index)), bounds_to_rect(phone.slider_active_rect(index)));
-        let strip = if active.is_empty() { rest } else { active };
         let bookmarks = if numeric.same_rules(&bind.numeric()) {
             layer_ui_kit::components::brush_slider::bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, bind)
         } else { Vec::new() };
-        let spec = BrushSliderContactSpec { tile, numeric, target: snap.brush.toolbar_context, pos: event.pos, value, fill, geometry: phone_slider_geometry_in(&phone, strip) };
+        let spec = BrushSliderContactSpec { tile, numeric, target: snap.brush.toolbar_context, pos: event.pos, value, fill, geometry: phone_slider_geometry_in(&phone, phone_slider_open_rect(&phone, index)) };
         ctx.state_mut().phone.slider_held_lane = Some(ContactLane::of(event.source));
         ctx.state_mut().phone.slider_preview_serial = ctx.state().phone.slider_preview_serial.wrapping_add(1);
         let contact_id = crate::panels::alloc_contact_id(crate::panels::STREAM_PHONE_SLIDER);

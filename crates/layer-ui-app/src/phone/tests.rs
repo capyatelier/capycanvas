@@ -10308,7 +10308,7 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
         let t1_d: Vec<_> = h.touch(97, PointerPhase::Down, pt, 2).into_ui_actions().collect();
         let t1_u: Vec<_> = h.touch(97, PointerPhase::Up, pt, 16).into_ui_actions().collect();
         h.apply(t1_d.into_iter().chain(t1_u));
-        assert!(h.host.next_timer_ns().is_some() && !h.frame().panels.requested_toolbar_stamp, "note10 4.5 mm grab-zone tap closes the preview and holds the rail for a double tap");
+        assert!(h.host.next_timer_ns().is_some() && !h.frame().panels.requested_toolbar_stamp, "note10 4.5 mm grab-zone tap closes the preview and keeps its double-tap window");
         let t2_d: Vec<_> = h.touch(98, PointerPhase::Down, pt, 80).into_ui_actions().collect();
         let t2_u: Vec<_> = h.touch(98, PointerPhase::Up, pt, 16).into_ui_actions().collect();
         h.apply(t2_d.into_iter().chain(t2_u));
@@ -10323,49 +10323,67 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
 }
 
 #[test]
-fn a_knob_tap_closes_the_open_rail_preview_without_drawing_and_parks_after_the_double_tap_window() {
+fn a_knob_tap_closes_the_rail_preview_and_parks_at_once_while_its_knob_still_takes_a_double_tap() {
+    let default_size = {
+        let mut ref_h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        ref_h.apply([UiAction::ResetToolSetting { id: "size".into() }]);
+        ref_h.snap.brush.brush.diameter
+    };
     let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
     h.host.set_window_chrome(ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default())
         .with_display_density(ctk::DisplayDensity::from_android_dpi(401.0, 401.0, 2.625)));
-    h.apply([UiAction::SetToolSetting { id: "size".into(), value: 84.0 }]);
+    h.host.set_reduced_motion(false);
+    h.apply([UiAction::SetToolSetting { id: "size".into(), value: 123.0 }]);
     let numeric = h.snap.controls.resolve_phone_slider(0).expect("size rail").field.numeric.clone();
-    let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
-    let thumb = geom.thumb_rect_at(crate::panel_ctx::resolve_slider_fill_and_text(&numeric, 84.0).0);
+    let fill = crate::panel_ctx::resolve_slider_fill_and_text(&numeric, 123.0).0;
+    let thumb = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0).thumb_rect_at(fill);
     let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size rail track");
     let knob = [track.x + track.width * 0.5, thumb.y + thumb.height * 0.5];
+    let zone = layer_ui_kit::components::header::phone::phone_slider_double_tap_zone(&h.layout(), 0, fill, ctk::DisplayDensity::from_android_dpi(401.0, 401.0, 2.625));
+    let beside = [zone.x + 1.0, knob[1]];
     let rail = |h: &mut PhoneHarness| {
         let built = h.frame();
         let rect = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
             DrawCmd::GlassRail { rect, tapered: true, transform, .. } => Some(built.scene.transforms.transform_rect(*transform, *rect)),
             _ => None,
         }).expect("size rail");
-        (rect, built.panels.requested_toolbar_stamp, built.scene.hit_regions.1)
+        (rect, built.panels.requested_toolbar_stamp, built.scene.hit_regions.hit_test(beside).is_some(), built.scene.hit_regions.1)
     };
-    let (parked, _, _) = rail(&mut h);
+    let (parked, _, beside_hit, _) = rail(&mut h);
+    assert!(!beside_hit, "the knob zone beside the parked rail is canvas");
     let open_then_tap_knob = |h: &mut PhoneHarness| {
         let opened = h.tap(knob);
         h.apply(opened);
-        let (out, preview, _) = rail(h);
-        assert!(out != parked && preview, "the first tap unparks the rail with its preview");
-        h.now += 500 * MS;
+        for _ in 0..40 { let _ = h.frame(); }
+        let (open, preview, _, _) = rail(h);
+        assert!(open != parked && preview, "the first tap unparks the rail with its preview");
         let tapped: Vec<_> = h.touch(7, PointerPhase::Down, knob, 2).into_ui_actions().chain(h.touch(7, PointerPhase::Up, knob, 16).into_ui_actions()).collect();
         assert!(tapped.iter().all(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { .. } | layer_ui::ControlInput::Up { .. } })), "a knob tap draws nothing: {tapped:?}");
         h.apply(tapped);
-        assert_eq!(h.snap.brush.brush.diameter, 84.0, "a knob tap keeps the value");
-        let (held, preview, receipt) = rail(h);
-        assert!(held == out && !preview, "the preview hides at once and the rail waits for a double tap");
-        receipt.expect("the waiting rail passes outside presses through to the canvas")
+        assert_eq!(h.snap.brush.brush.diameter, 123.0, "a knob tap keeps the value");
+        let (first, preview, beside_hit, receipt) = rail(h);
+        let (next, ..) = rail(h);
+        assert!(first != open && next != first && !preview, "the preview hides and the rail parks in the same frame");
+        assert!(beside_hit, "the knob takes a second tap while the rail parks");
+        receipt.expect("the knob zone passes outside presses through to the canvas")
     };
     let receipt = open_then_tap_knob(&mut h);
-    assert!(!receipt.consume_outside && receipt.opener.contains(knob));
-    let due = h.host.next_timer_ns().expect("the rail parks when the double-tap window ends");
+    assert!(!receipt.consume_outside && receipt.bounds.rect == zone);
+    let due = h.host.next_timer_ns().expect("the knob zone closes when the double-tap window ends");
     h.now = due;
     let _ = h.host.tick_timers(due);
-    assert_eq!(rail(&mut h).0, parked, "the rail parks once the window passes");
-    let receipt = open_then_tap_knob(&mut h);
-    assert!(h.host.dismiss_transient(Some(receipt.generation)).consumed, "a canvas press closes the waiting rail at once");
-    let (rect, preview, receipt) = rail(&mut h);
-    assert!(rect == parked && !preview && receipt.is_none() && h.host.next_timer_ns().is_none());
+    let (_, _, beside_hit, receipt) = rail(&mut h);
+    assert!(!beside_hit && receipt.is_none(), "after the window the old knob spot is canvas");
+    for _ in 0..40 { let _ = h.frame(); }
+    assert_eq!(rail(&mut h).0, parked);
+    let _ = open_then_tap_knob(&mut h);
+    let down = h.touch(8, PointerPhase::Down, knob, 40);
+    assert!(down.consumed, "the second knob tap stays in the UI");
+    let reset: Vec<_> = down.into_ui_actions().chain(h.touch(8, PointerPhase::Up, knob, 16).into_ui_actions()).collect();
+    h.apply(reset);
+    assert!((h.snap.brush.brush.diameter - default_size).abs() < 1e-3, "a double tap resets the size");
+    let (rect, preview, beside_hit, receipt) = rail(&mut h);
+    assert!(rect != parked && !preview && !beside_hit && receipt.is_none() && h.host.next_timer_ns().is_none(), "the reset keeps parking");
 }
 
 fn finger_drawing(mode: u32) -> UiAction {
