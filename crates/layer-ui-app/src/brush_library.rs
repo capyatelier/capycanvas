@@ -373,8 +373,6 @@ impl BrushLibraryHost {
     fn sync_search_state(&mut self, query: &str, reveal: bool, focused: Option<NodeId>, font_size: f32, scale: f32) {
         if reveal {
             self.search_open = !query.is_empty();
-        } else if !query.is_empty() {
-            self.search_open = true;
         }
         let search_node = item_node(LibraryItem::Search, FormTarget::Field);
         if !self.search.is_open() || (focused != search_node && self.search.value() != query) {

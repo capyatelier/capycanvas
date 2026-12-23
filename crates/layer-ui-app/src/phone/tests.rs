@@ -2253,6 +2253,40 @@ fn steer9_search_ime_preedit_filters_results_immediately() {
 }
 
 #[test]
+fn closing_a_drawer_search_stays_closed_when_a_snapshot_from_before_the_close_arrives() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::DrawerPicker;
+    use layer_ui_kit::components::form::FormTarget;
+
+    let parts = |h: &PhoneHarness, item: BrushItem, target: FormTarget| -> Vec<ctk_scene::Rect> {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().filter_map(|(r, hit)| layout.parts.form_part(*hit).filter(|p| p.item == DialogItem::Brush(item) && p.target == target).map(|_| *r)).collect()
+    };
+    for (drawer, picker) in [("Filters", DrawerPicker::Filters), ("Brushes", DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing })] {
+        let mut h = PhoneHarness::new(Platform::Ios, [402.0, 874.0], 1.0, WorkspacePreset::Painter);
+        h.session.set_device_class(layer_ui::DeviceClass::Phone);
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker } }]);
+        let _ = h.frame();
+        let toggle = parts(&h, BrushItem::SearchToggle, FormTarget::Activate);
+        let acts = h.tap(PhoneHarness::center(*toggle.first().unwrap_or_else(|| panic!("{drawer}: search button"))));
+        h.apply(acts);
+        let out = h.host.ime_event(&ctk::ImeEvent { commit: Some("bl".into()), ..Default::default() }, h.now);
+        h.apply(out.into_ui_actions());
+        let _ = h.frame();
+        let close = parts(&h, BrushItem::SearchToggle, FormTarget::Activate);
+        let acts = h.tap(PhoneHarness::center(*close.first().unwrap_or_else(|| panic!("{drawer}: close search"))));
+        h.publish();
+        h.apply(acts);
+        for _ in 0..3 { let _ = h.frame(); }
+        assert!(parts(&h, BrushItem::Library(LibraryItem::Search), FormTarget::Field).is_empty(),
+            "{drawer}: closing search keeps it closed after a snapshot from before the close");
+        assert!(!h.host.text_input_active(), "{drawer}: the keyboard stays hidden");
+    }
+}
+
+#[test]
 fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() {
     for (viewport, kb_bottom) in [([390.0, 844.0], 430.0), ([844.0, 390.0], 170.0)] {
         let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
