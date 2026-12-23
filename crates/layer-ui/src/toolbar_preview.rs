@@ -104,8 +104,21 @@ pub fn slider_bookmark_value(
     if !position.is_finite() || !travel.is_finite() || travel <= 0. {
         return Err(NumericError::InvalidPosition.message(localizer));
     }
+    Ok(match slider_bookmark_at(control, values, position, travel) {
+        Some(value) => value as f64,
+        None => numeric
+            .resolve(0., NumericOperation::Position { position }).map_err(|reason| reason.message(localizer))?
+            .value,
+    })
+}
+
+pub fn slider_bookmark_at(control: ToolbarControl, values: &[f32], position: f64, travel: f64) -> Option<f32> {
+    let numeric = control.slider()?.numeric();
+    if !position.is_finite() || !travel.is_finite() || travel <= 0. {
+        return None;
+    }
     let tolerance = (18. / travel).min(0.15);
-    let nearest = values
+    values
         .iter()
         .filter_map(|&value| {
             numeric.validate(value, "Bookmark").ok()?;
@@ -116,14 +129,8 @@ pub fn slider_bookmark_value(
             Some(((fill - position).abs(), value))
         })
         .filter(|(distance, _)| *distance <= tolerance)
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    Ok(if let Some((_, value)) = nearest {
-        value as f64
-    } else {
-        numeric
-            .resolve(0., NumericOperation::Position { position }).map_err(|reason| reason.message(localizer))?
-            .value
-    })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, value)| value)
 }
 
 #[derive(Serialize)]

@@ -9453,6 +9453,55 @@ fn steer36_hidden_phone_rail_finger_tap_peeks_and_drag_snaps_past_slop() {
 }
 
 #[test]
+fn parked_phone_rail_tap_on_a_saved_size_switches_to_it_and_a_second_tap_opens() {
+    use ctk::{DisplayDensity, WindowChromeState};
+    let note10 = DisplayDensity::from_android_dpi(401.0, 401.0, 2.625);
+    for (viewport, parks) in [([411.0, 869.0], true), ([869.0, 411.0], false)] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.host.set_window_chrome(
+            WindowChromeState::from_flags(false, false, Default::default(), Default::default()).with_display_density(note10),
+        );
+        for value in [14.0, 93.0] {
+            h.apply([
+                UiAction::SetToolSetting { id: "size".into(), value },
+                UiAction::ToggleSliderBookmark { control: ToolbarControl::BrushSizeSlider },
+            ]);
+        }
+        h.apply([UiAction::SetToolSetting { id: "size".into(), value: 30.0 }]);
+        assert_eq!(h.layout().sliders_peek, parks);
+        let numeric = h.snap.controls.resolve_phone_slider(0).expect("size rail").field.numeric.clone();
+        let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
+        let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size rail track");
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(&numeric, 93.0).0;
+        let tick = [track.x + track.width * 0.5, geom.travel_rect.max_y() - fill * geom.travel_rect.height];
+        let settled_rail = |h: &mut PhoneHarness| {
+            h.now += 1_000 * MS;
+            let built = h.frame();
+            let rail = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::GlassRail { rect, tapered: true, transform, .. } => Some(built.scene.transforms.transform_rect(*transform, *rect)),
+                _ => None,
+            }).expect("size rail");
+            (rail, built.panels.requested_toolbar_stamp)
+        };
+        let (parked, _) = settled_rail(&mut h);
+
+        let first = h.tap(tick);
+        h.apply(first);
+        assert_eq!(h.snap.brush.brush.diameter, 93.0, "{viewport:?}: a tap on the saved 93 px tick switches to it");
+        let (rail, preview) = settled_rail(&mut h);
+        assert!(rail == parked && preview != parks, "{viewport:?}: a parked rail stays parked without a preview; a landscape rail shows its preview");
+        if !parks { continue; }
+
+        let second_down: Vec<_> = h.touch(2, PointerPhase::Down, tick, 100).into_ui_actions().collect();
+        let second_up: Vec<_> = h.touch(2, PointerPhase::Up, tick, 20).into_ui_actions().collect();
+        h.apply(second_down.into_iter().chain(second_up));
+        assert_eq!(h.snap.brush.brush.diameter, 93.0, "{viewport:?}: tapping the current saved location keeps it");
+        let (rail, preview) = settled_rail(&mut h);
+        assert!(rail != parked && preview, "{viewport:?}: tapping the current saved location opens the rail");
+    }
+}
+
+#[test]
 fn steer36_landscape_phone_rail_snaps_at_press_without_waiting_for_peek() {
     use ctk::{DisplayDensity, WindowChromeState};
     use layer_ui::{ControlInput, PreferenceAction, PreferenceId, PreferenceValue};

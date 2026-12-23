@@ -136,7 +136,10 @@ layout. Content and toolbar panels use the same phone sheet path.
   value and brush preview card beside the thumb toward the middle of the screen
   on the shared floating glass surface. Drags are relative from the press, so
   press and slide-in do not change the value. On release the slider springs
-  back to the edge (`edge_slider_out` ~0.28 s).
+  back to the edge (`edge_slider_out` ~0.28 s). A stationary tap on a parked
+  slider's saved-value mark, within the mark snapping distance, switches to
+  that value and leaves the slider parked with no preview card; a tap on the
+  mark of the current value springs it out as usual.
 - **Landscape.** The top edge stays clear for the system notification swipe.
   Sliders stand on the short edge across from the grid (right edge, or left
   edge after Swap Sides), 8 px from the edge (`SLIDER_EDGE_GAP`), fully on

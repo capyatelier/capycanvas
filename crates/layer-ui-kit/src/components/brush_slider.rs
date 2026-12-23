@@ -10,7 +10,7 @@ use layer_ui::{
     Axis, BRUSH_THUMB_SHAPE, Edge, Localizer, NumericControl, NumericOperation, PhoneLayout,
     Settings, SliderBookmark, TOOLBAR_SLIDER_MOUSE_SLOP, TOOLBAR_SLIDER_PAINT, TileStyle,
     ToolbarContext, ToolbarControl, ToolbarNumericBinding, ToolbarSliderStyle,
-    slider_bookmark_value, slider_preview_layout, toolbar_slider_dragging_with_slop,
+    slider_bookmark_at, slider_bookmark_value, slider_preview_layout, toolbar_slider_dragging_with_slop,
     toolbar_slider_preview_placement, toolbar_slider_readout_metrics, toolbar_slider_scale,
     toolbar_slider_styled_layout,
 };
@@ -214,6 +214,7 @@ struct BrushSliderContact<K> {
     moved: bool,
     relative: bool,
     deferred: bool,
+    pick: Option<(f32, f32)>,
     geometry: BrushSliderGeometry,
 }
 
@@ -237,6 +238,7 @@ impl<K: Copy> BrushSliderState<K> {
     pub fn is_dragging(&self) -> bool { self.contact.is_some() }
     pub fn is_moved(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.moved) }
     pub fn is_relative(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.relative) }
+    pub fn is_picking(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.pick.is_some()) }
     pub fn shows_preview(&self) -> bool { self.preview_tile.is_some() }
     pub fn open_preview(&mut self, tile_id: u32) { self.preview_tile = Some(tile_id); }
     pub fn dismiss_preview(&mut self) -> bool {
@@ -257,13 +259,18 @@ impl<K: Copy> BrushSliderState<K> {
         loc: &Localizer,
     ) -> BrushSliderEvent {
         let slop = brush_slider_drag_slop(source, policy);
-        let initial_fill = spec
-            .numeric
-            .resolve(f64::from(spec.value), NumericOperation::Format)
-            .map_or(spec.fill.clamp(0.0, 1.0), |r| (r.fill as f32).clamp(0.0, 1.0));
+        let resolved = |value: f32| spec.numeric.resolve(f64::from(value), NumericOperation::Format).ok().map(|r| (r.value as f32, r.fill as f32));
+        let initial_fill = resolved(spec.value).map_or(spec.fill, |(_, fill)| fill).clamp(0.0, 1.0);
         let is_touch = crate::pointer_kind(source) == Some(layer_ui::PointerKind::Touch);
         let in_grab_zone = spec.geometry.in_grab_zone(spec.pos, initial_fill, density);
-        self.open_preview(spec.tile.id);
+        let position = spec.geometry.position_for_point(spec.pos);
+        let travel = f64::from(spec.geometry.travel_length().max(1.0));
+        let marks_apply = spec.numeric.same_rules(&spec.tile.binding.numeric());
+        let pick = (hidden && marks_apply)
+            .then(|| slider_bookmark_at(spec.tile.control(), bookmarks, f64::from(position), travel).and_then(resolved))
+            .flatten()
+            .filter(|&(value, _)| resolved(spec.value).is_none_or(|(current, _)| current != value));
+        self.preview_tile = pick.is_none().then_some(spec.tile.id);
         if hidden || (is_touch && in_grab_zone) {
             self.contact = Some(BrushSliderContact {
                 tile: spec.tile,
@@ -279,20 +286,14 @@ impl<K: Copy> BrushSliderState<K> {
                 moved: false,
                 relative: is_touch && in_grab_zone,
                 deferred: true,
+                pick,
                 geometry: spec.geometry,
             });
             return BrushSliderEvent::None;
         }
-        let position = spec.geometry.position_for_point(spec.pos);
-        let snapped = if spec.numeric.same_rules(&spec.tile.binding.numeric()) {
-            slider_bookmark_value(
-                spec.tile.control(),
-                bookmarks,
-                f64::from(position),
-                f64::from(spec.geometry.travel_length().max(1.0)),
-                loc,
-            )
-            .unwrap_or(f64::from(spec.value))
+        let snapped = if marks_apply {
+            slider_bookmark_value(spec.tile.control(), bookmarks, f64::from(position), travel, loc)
+                .unwrap_or(f64::from(spec.value))
         } else {
             spec.numeric
                 .resolve(f64::from(spec.value), NumericOperation::Position { position: f64::from(position) })
@@ -316,6 +317,7 @@ impl<K: Copy> BrushSliderState<K> {
             moved: false,
             relative: false,
             deferred: false,
+            pick: None,
             geometry: spec.geometry,
         });
         BrushSliderEvent::Updated { value: next, fill, commit: false }
@@ -329,6 +331,7 @@ impl<K: Copy> BrushSliderState<K> {
             c.slop,
         );
         if !c.moved { return BrushSliderEvent::None; }
+        if c.pick.take().is_some() { self.preview_tile = Some(c.tile.id); }
         let position = if c.relative {
             let step_along = if c.geometry.vertical {
                 c.last_pos[1] - pos[1]
@@ -355,6 +358,9 @@ impl<K: Copy> BrushSliderState<K> {
         if c.moved {
             self.preview_tile = None;
             return BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: true };
+        }
+        if let Some((value, fill)) = c.pick {
+            return BrushSliderEvent::Updated { value, fill, commit: true };
         }
         self.preview_tile = Some(c.tile.id);
         if c.deferred {
@@ -814,9 +820,10 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
     }
 
     fn is_contact_on(&self, index: usize) -> bool {
-        self.slider
-            .target()
-            .is_some_and(|(tile, _)| tile.id as usize == index)
+        !self.slider.is_picking()
+            && self.slider
+                .target()
+                .is_some_and(|(tile, _)| tile.id as usize == index)
     }
 
     fn set_reveal(&mut self, index: usize, open: bool, now_ns: u64, reduced: bool) {
@@ -858,7 +865,7 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         let hidden = rests_peeking && !self.is_open(index);
         self.pinned_open = None;
         let event = self.slider.begin_contact(spec, source, density, policy, hidden, bookmarks, loc);
-        self.reveal_active(Some(index), now_ns, reduced);
+        self.reveal_active((!self.slider.is_picking()).then_some(index), now_ns, reduced);
         event
     }
 
@@ -2693,6 +2700,80 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn parked_rail_tap_on_a_saved_location_switches_to_it_and_stays_parked() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let note10 = ctk::DisplayDensity::from_android_dpi(401.0, 401.0, 2.625);
+        let policy = ctk::GesturePolicy::logical(1.0);
+        let touch = ctk::PointerSource::Touch { id: 1 };
+        let ms = 1_000_000_u64;
+        let safe_rect = Rect::new(0.0, 0.0, 411.0, 869.0);
+        for (binding, saved, current) in [
+            (ToolbarNumericBinding::BrushSize, [14.0_f32, 93.0], 30.0_f32),
+            (ToolbarNumericBinding::BrushStrength, [0.2, 0.8], 0.5),
+        ] {
+            let numeric = binding.numeric();
+            let fill_of = |value: f32| crate::components::number_row::resolve_slider_fill_and_text(&numeric, value).0;
+            let geom = PhoneEdgeSliderLayout::compute(Rect::new(363.0, 120.0, 40.0, 320.0), safe_rect, fill_of(current)).geometry;
+            let at_fill = |fill: f32| [geom.travel_rect.x + geom.travel_rect.width * 0.5, geom.travel_rect.max_y() - fill * geom.travel_rect.height];
+            let tick = |value: f32| at_fill(fill_of(value));
+            let between = (fill_of(saved[0]) + fill_of(saved[1])) * 0.5;
+            assert!((between - fill_of(saved[0])).abs() > 18.0 / geom.travel_length(), "{binding:?}: the gap between ticks is wider than the snap tolerance");
+            let spec = |pos: [f32; 2], value: f32| BrushSliderContactSpec {
+                tile: BrushSliderTile { id: 0, binding },
+                numeric: numeric.clone(),
+                target: (),
+                pos,
+                value,
+                fill: fill_of(value),
+                geometry: geom,
+            };
+            let tap = |ctrl: &mut PhoneEdgeSliderController<()>, peeking: bool, pos: [f32; 2], value: f32, marks: &[f32]| {
+                let down = ctrl.begin_press(0, peeking, spec(pos, value), touch, note10, policy, marks, &loc, 100 * ms, false);
+                let revealed_on_press = ctrl.reveals[0].is_open();
+                (down, revealed_on_press, ctrl.release(pos, 120 * ms, false))
+            };
+
+            let mut ctrl = PhoneEdgeSliderController::<()>::new();
+            let (down, revealed, up) = tap(&mut ctrl, true, tick(saved[1]), current, &saved);
+            assert_eq!(down, BrushSliderEvent::None, "{binding:?}");
+            assert!(!revealed, "{binding:?}: a tap on a saved location does not slide the rail out");
+            assert!(matches!(up, BrushSliderEvent::Updated { value, commit: true, .. } if value == saved[1]), "{binding:?}: {up:?}");
+            assert!(!ctrl.is_open(0) && !ctrl.has_open_preview() && !ctrl.reveals[0].is_open(), "{binding:?}: the rail stays parked");
+            assert_eq!(ctrl.slider().preview_tile(), None, "{binding:?}: no preview");
+
+            let (down, revealed, up) = tap(&mut ctrl, true, tick(saved[1]), saved[1], &saved);
+            assert_eq!((down, up), (BrushSliderEvent::None, BrushSliderEvent::None), "{binding:?}: the current saved location opens");
+            assert!(revealed && ctrl.is_open(0) && ctrl.has_open_preview(), "{binding:?}");
+
+            let mut ctrl = PhoneEdgeSliderController::<()>::new();
+            let (down, revealed, up) = tap(&mut ctrl, true, at_fill(between), current, &saved);
+            assert_eq!((down, up), (BrushSliderEvent::None, BrushSliderEvent::None), "{binding:?}: a tap off the ticks keeps the value");
+            assert!(revealed && ctrl.is_open(0) && ctrl.has_open_preview(), "{binding:?}: a tap off the ticks opens");
+
+            let drag = |marks: &[f32]| {
+                let mut ctrl = PhoneEdgeSliderController::<()>::new();
+                let start = tick(saved[1]);
+                let mut events = vec![ctrl.begin_press(0, true, spec(start, current), touch, note10, policy, marks, &loc, 100 * ms, false)];
+                events.push(ctrl.move_pointer([start[0], start[1] + 1.0]));
+                events.push(ctrl.move_pointer([start[0], start[1] + 30.0]));
+                let _ = ctrl.sync(true, 0.0, 116 * ms, false);
+                let open_while_dragging = ctrl.reveals[0].is_open() && ctrl.slider().preview_tile() == Some(0);
+                events.push(ctrl.release([start[0], start[1] + 30.0], 132 * ms, false));
+                (events, open_while_dragging, ctrl.has_open_preview())
+            };
+            let (marked, open_while_dragging, pinned) = drag(&saved);
+            assert_eq!((marked.clone(), pinned), { let (plain, _, pinned) = drag(&[]); (plain, pinned) }, "{binding:?}: a drag from a tick is a plain drag");
+            assert!(open_while_dragging, "{binding:?}: the rail and preview show once the drag starts");
+
+            let mut ctrl = PhoneEdgeSliderController::<()>::new();
+            let (down, _, up) = tap(&mut ctrl, false, tick(saved[1]), current, &saved);
+            assert!(matches!(down, BrushSliderEvent::Updated { value, commit: false, .. } if value == saved[1]), "{binding:?}: an unparked rail snaps on press");
+            assert!(matches!(up, BrushSliderEvent::Updated { value, commit: true, .. } if value == saved[1]), "{binding:?}");
+            assert!(ctrl.has_open_preview(), "{binding:?}: an unparked rail tap still opens its preview");
         }
     }
 
