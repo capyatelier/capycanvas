@@ -1880,6 +1880,7 @@ impl UiRenderer {
         self.frame_begun = true;
         self.layer_cache.begin_frame();
         self.icon_atlas.begin_frame();
+        self.glyph_atlas.begin_frame();
         if self.shadow_atlas_full {
             self.shadow_atlas_full = false;
             let cur = self.layer_cache.frame();

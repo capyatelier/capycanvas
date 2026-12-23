@@ -1951,6 +1951,50 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
 }
 
 #[test]
+fn glyph_atlas_makes_room_for_new_text_by_dropping_glyphs_earlier_frames_drew() {
+    let (device, queue) = headless_device();
+    let mut atlas = crate::text::GlyphAtlas::new(&device);
+    let draw = |atlas: &mut crate::text::GlyphAtlas, size: f32| {
+        let run = TextRun::new(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            Rect::new(0.0, 0.0, 8192.0, size * 2.0),
+            size,
+            [1.0; 4],
+            TransformId::ROOT,
+            None,
+            EffectId::ROOT,
+        );
+        let shaped = atlas.shape_text_run(&run, 1.0).glyphs.clone();
+        let placed = shaped
+            .iter()
+            .filter_map(|sg| atlas.placed_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, [sg.x_px, sg.y_px], ctk_scene::Rotation::IDENTITY))
+            .map(|(_, cached, _)| cached.uv)
+            .collect::<Vec<_>>();
+        (shaped.len(), placed)
+    };
+    for step in 0..24 {
+        atlas.begin_frame();
+        let size = 96.0 + step as f32 * 4.0;
+        let (shaped, placed) = draw(&mut atlas, size);
+        assert_eq!(placed.len(), shaped, "letters at {size} px went missing once the atlas filled");
+    }
+
+    atlas.begin_frame();
+    let (_, kept) = draw(&mut atlas, 96.0);
+    let overflow = (0..24).find(|step| {
+        let (shaped, placed) = draw(&mut atlas, 120.0 + *step as f32 * 4.0);
+        placed.len() < shaped
+    });
+    let overflow = overflow.expect("one frame of every size fills the atlas");
+    assert_eq!(draw(&mut atlas, 96.0).1, kept, "a glyph drawn this frame moved");
+
+    atlas.begin_frame();
+    let size = 120.0 + overflow as f32 * 4.0;
+    let (shaped, placed) = draw(&mut atlas, size);
+    assert_eq!(placed.len(), shaped, "letters that missed a full frame stayed missing at {size} px");
+}
+
+#[test]
 fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
     let (device, queue) = headless_device();
     let mut atlas = crate::text::GlyphAtlas::new(&device);

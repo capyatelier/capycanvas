@@ -5,7 +5,7 @@ use ctk_scene::{
     FontFamilyKind, Rect, Rotation, Size, TextAlign, TextMeasureRequest, TextMeasurer, TextRun, TextStyle,
     TextTruncate, f32_key,
 };
-use etagere::{AtlasAllocator, size2};
+use etagere::{AllocId, Allocation, AtlasAllocator, size2};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontFeature,
     FontFeatures, FontWeight, GenericFamily, Language, Layout, LayoutContext, LineHeight,
@@ -36,6 +36,13 @@ pub(crate) struct CachedGlyph {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) is_color: bool,
+    alloc: AllocId,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GlyphSlot {
+    glyph: Option<CachedGlyph>,
+    used: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -281,7 +288,9 @@ pub struct GlyphAtlas {
     pen_commands: Vec<Command>,
     fonts: FontInstances,
     hinting_instances: HashMap<(u32, u32), Option<HintingInstance>>,
-    glyphs: HashMap<GlyphCacheKey, Option<CachedGlyph>>,
+    glyphs: HashMap<GlyphCacheKey, GlyphSlot>,
+    frame: u64,
+    out_of_room: bool,
     layouts: HashMap<TextCacheKey, ShapedText>,
     shape_count: u64,
     raster_count: u64,
@@ -319,12 +328,15 @@ impl GlyphAtlas {
             fonts: FontInstances::default(),
             hinting_instances: HashMap::new(),
             glyphs: HashMap::new(),
+            frame: 0,
+            out_of_room: false,
             layouts: HashMap::new(),
             shape_count: 0,
             raster_count: 0,
         }
     }
 
+    pub(crate) fn begin_frame(&mut self) { self.frame += 1; }
     pub(crate) fn alpha_view(&self) -> &wgpu::TextureView { &self.alpha_view }
     pub(crate) fn color_view(&self) -> &wgpu::TextureView { &self.color_view }
     pub fn shape_count(&self) -> u64 { self.shape_count }
@@ -469,8 +481,9 @@ impl GlyphAtlas {
         let size_px = size_px.clamp(1.0, 256.0);
         let size_q = (size_px * 4.0).round() as u32;
         let key = GlyphCacheKey { font_id, glyph_id, size_q, phase, turn_q };
-        if let Some(&cached) = self.glyphs.get(&key) {
-            return cached;
+        if let Some(slot) = self.glyphs.get_mut(&key) {
+            slot.used = self.frame;
+            return slot.glyph;
         }
 
         let interned = self.fonts.fonts.get(font_id as usize)?;
@@ -505,7 +518,9 @@ impl GlyphAtlas {
             self.try_rasterize_outline(queue, font_id, size_q, &font_ref, gid, size_px, Transform::new(cos, sin, -sin, cos, x, y), location)
         });
 
-        self.glyphs.insert(key, entry);
+        if !std::mem::take(&mut self.out_of_room) || entry.is_some() {
+            self.glyphs.insert(key, GlyphSlot { glyph: entry, used: self.frame });
+        }
         if entry.is_some() {
             self.raster_count = self.raster_count.saturating_add(1);
         }
@@ -547,7 +562,7 @@ impl GlyphAtlas {
         let upright = transform.xy == 0. && transform.yx == 0.;
         let (mask, placement) = rasterize_outline_mask(&outline, size, location, hinted.as_ref().filter(|_| upright),
             transform, &mut self.pen_commands, &mut self.zeno_scratch)?;
-        let uv = self.upload_alpha(queue, placement.width, placement.height, &mask)?;
+        let (uv, alloc) = self.upload_alpha(queue, placement.width, placement.height, &mask)?;
         Some(CachedGlyph {
             uv,
             bearing_x: placement.left as f32,
@@ -555,6 +570,7 @@ impl GlyphAtlas {
             width: placement.width,
             height: placement.height,
             is_color: false,
+            alloc,
         })
     }
 
@@ -614,14 +630,14 @@ impl GlyphAtlas {
             BitmapOrigin::BottomLeft => -(glyph.inner_bearing_y * scale + dst_h as f32),
         };
 
-        let (uv, is_color) = if is_alpha_only {
+        let ((uv, alloc), is_color) = if is_alpha_only {
             let scaled = if dst_w == src_w && dst_h == src_h { raw_rgba } else { resize_bilinear::<1>(&raw_rgba, src_w, src_h, dst_w, dst_h) };
             (self.upload_alpha(queue, dst_w, dst_h, &scaled)?, false)
         } else {
             let scaled = if dst_w == src_w && dst_h == src_h { raw_rgba } else { resize_bilinear::<4>(&raw_rgba, src_w, src_h, dst_w, dst_h) };
             (self.upload_color(queue, dst_w, dst_h, &scaled)?, true)
         };
-        Some(CachedGlyph { uv, bearing_x, bearing_y, width: dst_w, height: dst_h, is_color })
+        Some(CachedGlyph { uv, bearing_x, bearing_y, width: dst_w, height: dst_h, is_color, alloc })
     }
 
     fn try_rasterize_colr(
@@ -683,7 +699,7 @@ impl GlyphAtlas {
             return None;
         }
 
-        let uv = self.upload_color(queue, width, height, &rgba)?;
+        let (uv, alloc) = self.upload_color(queue, width, height, &rgba)?;
         Some(CachedGlyph {
             uv,
             bearing_x: min_x,
@@ -691,29 +707,51 @@ impl GlyphAtlas {
             width,
             height,
             is_color: true,
+            alloc,
         })
     }
 
-    fn upload_alpha(&mut self, queue: &wgpu::Queue, width: u32, height: u32, data: &[u8]) -> Option<[f32; 4]> {
-        upload_atlas_region(&mut self.alpha_allocator, &self.alpha_texture, queue, width, height, 1, data)
+    fn upload_alpha(&mut self, queue: &wgpu::Queue, width: u32, height: u32, data: &[u8]) -> Option<([f32; 4], AllocId)> {
+        let alloc = self.allocate(false, width, height)?;
+        Some((upload_atlas_region(&alloc, &self.alpha_texture, queue, width, height, 1, data), alloc.id))
     }
 
-    fn upload_color(&mut self, queue: &wgpu::Queue, width: u32, height: u32, rgba: &[u8]) -> Option<[f32; 4]> {
-        upload_atlas_region(&mut self.color_allocator, &self.color_texture, queue, width, height, 4, rgba)
+    fn upload_color(&mut self, queue: &wgpu::Queue, width: u32, height: u32, rgba: &[u8]) -> Option<([f32; 4], AllocId)> {
+        let alloc = self.allocate(true, width, height)?;
+        Some((upload_atlas_region(&alloc, &self.color_texture, queue, width, height, 4, rgba), alloc.id))
+    }
+
+    fn allocate(&mut self, color: bool, width: u32, height: u32) -> Option<Allocation> {
+        let size = size2((width + GLYPH_PADDING * 2) as i32, (height + GLYPH_PADDING * 2) as i32);
+        loop {
+            let allocator = if color { &mut self.color_allocator } else { &mut self.alpha_allocator };
+            if let Some(alloc) = allocator.allocate(size) {
+                return Some(alloc);
+            }
+            let stale = self.glyphs.iter()
+                .filter(|(_, slot)| slot.used < self.frame && slot.glyph.is_some_and(|glyph| glyph.is_color == color))
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(&key, _)| key);
+            let Some(glyph) = stale.and_then(|key| self.glyphs.remove(&key)).and_then(|slot| slot.glyph) else {
+                self.out_of_room = true;
+                return None;
+            };
+            let allocator = if color { &mut self.color_allocator } else { &mut self.alpha_allocator };
+            allocator.deallocate(glyph.alloc);
+        }
     }
 }
 
 fn upload_atlas_region(
-    allocator: &mut AtlasAllocator,
+    alloc: &Allocation,
     texture: &wgpu::Texture,
     queue: &wgpu::Queue,
     width: u32,
     height: u32,
     bpp: u32,
     data: &[u8],
-) -> Option<[f32; 4]> {
+) -> [f32; 4] {
     let (alloc_w, alloc_h) = (width + GLYPH_PADDING * 2, height + GLYPH_PADDING * 2);
-    let alloc = allocator.allocate(size2(alloc_w as i32, alloc_h as i32))?;
     let (ox, oy) = (alloc.rectangle.min.x as u32, alloc.rectangle.min.y as u32);
     let (x, y) = (ox + GLYPH_PADDING, oy + GLYPH_PADDING);
     let row_bytes = (width * bpp) as usize;
@@ -735,7 +773,7 @@ fn upload_atlas_region(
         wgpu::Extent3d { width: alloc_w, height: alloc_h, depth_or_array_layers: 1 },
     );
     let inv = 1.0 / GLYPH_ATLAS_SIZE as f32;
-    Some([x as f32 * inv, y as f32 * inv, (x + width) as f32 * inv, (y + height) as f32 * inv])
+    [x as f32 * inv, y as f32 * inv, (x + width) as f32 * inv, (y + height) as f32 * inv]
 }
 
 fn truncate_with_ellipsis(
