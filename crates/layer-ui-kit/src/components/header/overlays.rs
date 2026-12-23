@@ -887,22 +887,46 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     page: &PageDialog<'p, I, K>, body: &'p str, dialog: NodeId, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme, missing_images: &mut Vec<u64>,
 ) {
-    let motion = view.motion(dialog, page.presentation);
-    let present = if page.intent.role == layer_ui::DialogRole::CanvasPanel { ctk::Presented::BottomSheet } else { motion.present };
-    let (viewport, motion) = (view.viewport, DialogMotion { present, ..motion });
+    let (viewport, motion) = (view.viewport, page_motion(page, dialog, view));
     let surface = PageSurface { dialog, viewport, motion };
     if let Some(prefer_wide) = alert_frame(page) {
         return paint_alert_page(out, controls, page, body, surface, loc, theme, prefer_wide, missing_images);
     }
+    let [scrim, card] = [OverlayPart::DialogScrim, OverlayPart::DialogCard].map(|part| controls.hit(part));
+    page_surface::<O, A, I, K>(out, page, dialog, viewport, motion, controls.owner, [scrim, card], theme)
+        .paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, loc, theme, missing_images) });
+}
+
+fn page_motion<I, K>(page: &PageDialog<'_, I, K>, dialog: NodeId, view: &DialogView<'_, I, K>) -> DialogMotion {
+    let motion = view.motion(dialog, page.presentation);
+    let present = if page.intent.role == layer_ui::DialogRole::CanvasPanel { ctk::Presented::BottomSheet } else { motion.present };
+    DialogMotion { present, ..motion }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_surface<'p, O, A, I: Copy + Eq + Hash, K>(
+    out: &PaintCtx<'_, LocalHit, O>, page: &'p PageDialog<'_, I, K>, dialog: NodeId, viewport: [f32; 2], motion: DialogMotion, owner: O,
+    [scrim, card]: [LocalHit; 2], theme: &CapyTheme,
+) -> DialogSurface<'p, CapyDialog, LocalHit, O> {
     let frame = page_frame(page.presentation, viewport, page_natural(out, page, theme), 0.0, 0.0);
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
     let initial = page.end.as_ref().or(page.start.as_ref()).map_or(dialog, |b| OverlayPart::<A, I>::Form(b.item).node().expect("form parts have nodes"));
-    let owner = controls.owner;
     DialogSurface {
         class: page.class, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.name, description: "",
-        parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
-        scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
-    }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, loc, theme, missing_images) });
+        parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true, scrim, card, owner, motion,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_page_surface<O: Copy + Eq + Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, parts: &mut ctk::PartTable<OverlayPart<A, I>>, owner: O, mount: MountId,
+    page: &PageDialog<'_, I, K>, dialog: NodeId, view: &DialogView<'_, I, K>, theme: &CapyTheme,
+    body: impl FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut ctk::PartTable<OverlayPart<A, I>>, Rect),
+) {
+    let [scrim, card] = [OverlayPart::DialogScrim, OverlayPart::DialogCard].map(|part| reg_overlay(parts, mount, part));
+    let mut body = Some(body);
+    page_surface::<O, A, I, K>(out, page, dialog, view.viewport, page_motion(page, dialog, view), owner, [scrim, card], theme)
+        .paint(out, theme, |ctx, _, slot, rect| if slot == DialogSlot::Body && let Some(body) = body.take() { body(ctx, parts, rect) });
 }
 
 fn header_button<'p, A, I: Copy + Hash>(

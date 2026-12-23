@@ -1818,10 +1818,18 @@ fn steer8_landscape_insert_tools_and_editor_pages_cover_full_page_and_damage() {
     if !built.scene.full_redraw {
         assert_covers_rect(&built.scene.dirty_rects, full, "landscape Insert Tools first-frame damage");
     }
-    let panels = glass_panels(&built);
+    h.now += 1000 * MS;
+    let settled = h.frame();
+    let surfaces: Vec<_> = settled.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::QuadSdf { rect, fill: [_, _, _, 1.0], transform, .. } => {
+            let [dx, dy] = world_translation(&settled.scene.transforms, *transform);
+            Some(rect.translate(dx, dy))
+        }
+        _ => None,
+    }).collect();
     assert!(
-        panels.iter().any(|(r, _)| r.x <= 1.0 && r.y <= 1.0 && r.max_x() >= vp[0] - 1.0 && r.max_y() >= vp[1] - 1.0),
-        "landscape Insert Tools glass panel covers full width 0..{}: {panels:?}",
+        surfaces.iter().any(|r| r.x <= 1.0 && r.y <= 1.0 && r.max_x() >= vp[0] - 1.0 && r.max_y() >= vp[1] - 1.0),
+        "landscape Insert Tools page surface covers full width 0..{}: {surfaces:?}",
         vp[0]
     );
     let cancel_rect = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| {
@@ -2434,13 +2442,12 @@ fn steer9_insert_tools_card_contains_first_row_and_landscape_splits_beside_form(
         assert_eq!(h.layout().swapped, swapped);
         h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
         let built = h.frame();
-        let panels = glass_panels(&built);
-        let full_idx = panels.iter().rposition(|(r, _)| r.width >= vp[0] - 1.0 && r.height >= vp[1] - 1.0)
-            .expect("landscape Insert Tools full-page glass panel");
-        let prev_glass = panels[full_idx + 1..].iter()
+        let layout = h.host.latest_layout();
+        let prev_glass = layout.hits.iter()
+            .filter(|(_, hit)| layout.parts.form_part(**hit).is_some_and(|p| p.item == crate::dialogs::DialogItem::ToolPreview))
             .map(|(r, _)| *r)
-            .find(|r| r.width > 20.0 && r.height > 20.0 && r.width < vp[0] * 0.6)
-            .expect("landscape Insert Tools preview glass panel");
+            .reduce(ctk_scene::Rect::union)
+            .expect("landscape Insert Tools preview tiles");
         let picker = h.snap.tool_picker.as_deref().expect("tool picker open");
         let choice_labels: std::collections::BTreeSet<&str> = picker.choices.iter().map(|c| c.label.as_str()).collect();
         let mut visible_choices = std::collections::BTreeSet::new();
@@ -12112,5 +12119,39 @@ fn insert_tools_dragged_group_paints_above_the_page_over_the_list() {
             "{viewport:?}: the lifted tile is the topmost paint under the finger, not {top:?}");
         let released: Vec<_> = h.touch(9, PointerPhase::Up, finger, 16).into_ui_actions().collect();
         assert!(released.is_empty(), "{viewport:?}: letting go over the list cancels: {released:?}");
+    }
+}
+
+#[test]
+fn insert_tools_page_shares_the_new_drawing_page_surface_and_header_buttons() {
+    use crate::dialogs::DialogItem;
+    use layer_ui::DialogHeaderAction;
+    fn page_look(h: &mut PhoneHarness) -> Vec<String> {
+        let built = h.frame();
+        let layout = h.host.latest_layout();
+        let button = |action| layout.hits.iter().find_map(|(rect, hit)| {
+            layout.parts.form_part(*hit).filter(|p| p.item == DialogItem::Header(action)).map(|_| *rect)
+        }).unwrap_or_else(|| panic!("{action:?} header button"));
+        let topmost = |point: [f32; 2]| built.scene.display_list.commands.iter().rev()
+            .find(|cmd| !matches!(cmd, DrawCmd::TextRun(_) | DrawCmd::Icon { .. } | DrawCmd::QuadSdf { fill: [_, _, _, 0.0], .. }) && cmd.local_bounds().contains(point))
+            .map(|cmd| match cmd { DrawCmd::QuadSdf { fill, .. } => format!("fill {fill:?}"), other => format!("{other:?}") })
+            .expect("paint under the point");
+        let (cancel, confirm) = (button(DialogHeaderAction::Cancel), button(DialogHeaderAction::Primary));
+        let beside = [cancel.max_x() + 4.0, cancel.y + cancel.height * 0.5];
+        vec![topmost(beside), topmost([cancel.x + 2.0, cancel.y + cancel.height * 0.5]), topmost([confirm.max_x() - 2.0, confirm.y + confirm.height * 0.5])]
+    }
+    for dark in [false, true] {
+        for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+            let mut new_drawing = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+            new_drawing.dark = dark;
+            new_drawing.apply([UiAction::Invoke { command: CommandId::NewDocument }, UiAction::OpenNewDrawing { screen: None, untitled: 2 }]);
+            let mut add_tools = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+            add_tools.dark = dark;
+            add_tools.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+            let id = add_tools.snap.tool_picker.as_deref().unwrap().id;
+            add_tools.apply([UiAction::Customize { action: CustomizationAction::PickerSelect { id, control: ToolbarControl::Command { command: CommandId::Select }, selected: true } }]);
+            assert_eq!(page_look(&mut add_tools), page_look(&mut new_drawing),
+                "dark {dark} {viewport:?}: Add Tools page background, Cancel and confirm fills match New drawing");
+        }
     }
 }

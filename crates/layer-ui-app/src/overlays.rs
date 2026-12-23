@@ -1179,9 +1179,8 @@ fn build_phone_popup(
     frame: &crate::host::BuildFrameCtx<'_>, preview_drag: Option<&ToolPreviewDrag>, loc: &layer_ui::Localizer, theme: &layer_ui_kit::CapyTheme,
     view: &mut DialogView<'_, DialogItem, PropertyTarget>, missing: &mut Vec<u64>,
 ) -> Option<ctk::PartTable<OverlayPart>> {
-    use layer_ui::PhoneSheetKind;
     use layer_ui_kit::components::header::overlays::{
-        paint_alert_prompt_sheet, paint_page_alert_sheet, paint_page_form_scroll,
+        paint_alert_prompt_sheet, paint_page_alert_sheet, paint_page_form_scroll, paint_page_surface,
         paint_progress_sheet,
     };
     let base = |out: &mut CapyPaintCtx<'_>, notice: Option<NoticeToast<'_>>, pages: Vec<PageDialog<'_, DialogItem, PropertyTarget>>, missing: &mut Vec<u64>| {
@@ -1235,31 +1234,14 @@ fn build_phone_popup(
             let (top, overlay) = (view.pages.pop().unwrap(), out.begin_overlay());
             let mut parts = base(out, view.notice.take(), Vec::new(), missing);
             let (full, dialog) = (Rect::from_size(phone.viewport), layer_ui_kit::components::header::ids::page_dialog_node(0));
-            let policy = phone.sheet_policy(PhoneSheetKind::Alert, None, false);
-            let mut full_policy = policy;
-            full_policy.layout.full_page = true;
-            full_policy.layout.full_bounds = layer_ui_kit::rect_to_bounds(full);
-            let full_extent = layer_ui_kit::components::phone_sheet::EdgeSheetSample::base_extent(&full_policy);
-            let sample = layer_ui_kit::components::phone_sheet::EdgeSheetSample::from_policy(phone.viewport, &full_policy, full_extent, 0.0, theme);
-            let page_pres = frame.snapshot.map_or_else(
-                || layer_ui::dialog_presentation_for_phone(DialogRole::Editor, phone.viewport, Some(phone), layer_ui::Bounds { x: 0.0, y: 0.0, width: phone.viewport[0], height: phone.viewport[1] }),
-                |snap| snap.dialog_presentation(DialogRole::Editor, phone.viewport, Some(phone)),
-            );
-            let safe = match page_pres {
-                DialogPresentation::Page(b) | DialogPresentation::CanvasPanel(b) => bounds_to_rect(b),
-                DialogPresentation::Floating => bounds_to_rect(phone.safe_content_rect),
-            };
-            let pad = theme.metrics.form.sheet_margin;
-            let inner_w = (safe.width - pad * 2.0).max(layer_ui::PhoneLayout::TILE_SIZE);
-            let card_hit = overlay_reg(&mut parts, mount, OverlayPart::DialogCard);
             let mut lifted = None;
-            layer_ui_kit::components::phone_sheet::paint_edge_sheet(out, theme, &sample, None, ctk_scene::GlassMode::CanvasBlur, |out, _| {
-                out.hit_unconditional(full, card_hit);
-                let hdr_r = Rect::new(safe.x, safe.y, safe.width, theme.metrics.form.header_height);
-                layer_ui_kit::components::header::overlays::paint_page_header_bar(out, &mut parts, ComponentKey::Popups, mount, dialog, &top, hdr_r, theme);
+            paint_page_surface(out, &mut parts, ComponentKey::Popups, mount, &top, dialog, view, theme, |out, parts, page| {
+                let pad = theme.metrics.form.sheet_margin;
+                let hdr_r = Rect::new(page.x, page.y, page.width, theme.metrics.form.header_height);
+                layer_ui_kit::components::header::overlays::paint_page_header_bar(out, parts, ComponentKey::Popups, mount, dialog, &top, hdr_r, theme);
                 let max_cols = phone.max_cols.max(1);
                 let content_top = hdr_r.max_y() + theme.metrics.spacing.sm;
-                let content_r = Rect::new(safe.x + pad, content_top, inner_w, (safe.max_y() - content_top).max(0.0));
+                let content_r = Rect::new(page.x + pad, content_top, (page.width - pad * 2.0).max(layer_ui::PhoneLayout::TILE_SIZE), (page.max_y() - content_top).max(0.0));
                 let (prev_rect, body_r) = layer_ui_kit::components::phone_sheet::PhoneGridPreviewLayout::insert_tools_split(
                     content_r, preview, max_cols, phone.landscape, phone.swapped, theme,
                 );
@@ -1275,20 +1257,15 @@ fn build_phone_popup(
                     let inserted = preview.insert_index..preview.insert_index + preview.inserted_count;
                     for (index, &rect) in layout.tile_rects.iter().enumerate().filter(|(_, rect)| !rect.is_empty()) {
                         let target = if inserted.contains(&index) { FormTarget::Grip(index) } else { FormTarget::Option(index) };
-                        let hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::ToolPreview, target }));
+                        let hit = overlay_reg(parts, mount, OverlayPart::Form(FormPart { item: DialogItem::ToolPreview, target }));
                         out.hit(rect, hit);
                     }
                     lifted = Some((spec, layout));
                 }
                 if !body_r.is_empty() {
                     let form_h = top.form.height(out, theme, body_r.width.max(layer_ui::PhoneLayout::TILE_SIZE), top.style);
-                    paint_page_form_scroll(out, &mut parts, ComponentKey::Popups, mount, dialog, &top, body_r, form_h, loc, theme, missing);
+                    paint_page_form_scroll(out, parts, ComponentKey::Popups, mount, dialog, &top, body_r, form_h, loc, theme, missing);
                 }
-            });
-            out.a11y_owned(Some(layer_ui_kit::components::header::ids::ROOT_NODE_ID), dialog, ComponentKey::Popups, || {
-                let mut n = ctk::a11y::container_node(accesskit::Role::Dialog, "page-dialog", top.name, ctk::a11y::ak_rect(full), Vec::new());
-                n.set_modal();
-                n
             });
             out.set_base_rect(full, false);
             out.end_overlay(overlay);
