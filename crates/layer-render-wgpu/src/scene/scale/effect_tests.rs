@@ -635,19 +635,22 @@ fn global_filter_keeps_its_scale_cache_across_consecutive_frames() {
 }
 
 #[test]
-fn native_filters_beyond_the_display_budget_render_and_settle_at_a_coarser_level() {
+fn a_filtered_drawing_beyond_the_display_budget_renders_and_settles_at_a_coarser_level() {
     let extent = [9504, 6336];
     let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
     let blur = effect(&mut doc, "gaussian_blur");
     set_effect_value(&mut doc, blur, "sigma", EffectValue::Number(3.));
     insert_occurrence(&mut doc, blur, 0);
-    let mut r = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
+    let mut r = crate::memory::memory_tests::renderer(doc.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(512 << 20), ..Default::default() }).unwrap();
     let mut frame = packet(doc.scene(), extent);
-    frame.view.width_px = 3840;
-    frame.view.height_px = 2160;
-    frame.view.document_to_surface = [0.54, 0., 0., 0.54, -400., -300.];
+    let size = [5132, 3421];
+    [frame.view.width_px, frame.view.height_px] = size;
+    frame.view.document_to_surface = [0.54, 0., 0., 0.54, 0., 0.];
     crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);
-    assert!(matches!(request_at(&r, frame, 0), Err(GpuRasterError::ExtentUnsupported)));
+    let mut ample = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
+    crate::memory::memory_tests::legacy_scene_frame(&mut ample, frame);
+    assert_eq!(request(&ample, frame).unwrap().plan.level, 0);
     let chosen = request(&r, frame).unwrap();
     assert!(chosen.plan.level >= 1);
     submit_published(&mut r, frame);
@@ -668,12 +671,12 @@ fn native_filters_beyond_the_display_budget_render_and_settle_at_a_coarser_level
     assert_eq!(source.len(), source_plan.size[0] as usize * source_plan.size[1] as usize);
     assert!(source.iter().flatten().all(|value| value.is_finite()));
     drop(source);
-    let (texture, target) = create_target(&r.device, [3840, 2160], wgpu::TextureFormat::Rgba8UnormSrgb, "coarser budget frame");
+    let (texture, target) = create_target(&r.device, size, wgpu::TextureFormat::Rgba8UnormSrgb, "coarser budget frame");
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb).unwrap();
     pollster::block_on(presenter.prepare(&r)).unwrap();
     presenter.present(&r, &target, frame.view, [1., 0., 1., 1.]).unwrap();
     let shown = crate::layer_tests::page_bytes(&r, &texture);
-    assert_eq!(shown.len(), 3840 * 2160 * 4);
+    assert_eq!(shown.len(), size.iter().map(|side| *side as usize).product::<usize>() * 4);
     assert!(shown.as_chunks::<4>().0.iter().all(|pixel| *pixel == [255; 4]), "the complete view shows the opaque white field through the blur, not the magenta surround");
     let composed = r.metrics.composited_pixels;
     crate::test_support::submit_ready(&mut r, idle).unwrap();

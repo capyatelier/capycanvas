@@ -119,12 +119,6 @@ pub(super) fn stripes(cell: PixelRect, level: u32, fits: &mut impl FnMut(PixelRe
     Some(parts)
 }
 
-pub(super) fn view_grid(transform: [f32; 6], min_level: i32, mut fits_device: impl FnMut(i32) -> bool) -> Option<i32> {
-    let normal = display_mips::view_level_signed(transform, min_level, 4)?;
-    let coarsest = display_mips::view_level_signed(transform, min_level, display_mips::MAX_LEVEL as i32)?;
-    (normal..=coarsest.max(normal)).find(|&level| fits_device(level))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,23 +325,6 @@ mod tests {
         assert_eq!(stripes(PixelRect::new(0, 0, 9, 6), level, &mut single).unwrap().len(), 6);
         let mut never = |_: PixelRect| false;
         assert_eq!(stripes(cell, level, &mut never), None);
-    }
-
-    #[test]
-    fn a_gigapixel_fit_coarsens_to_the_finest_level_whose_texel_stays_within_a_device_pixel() {
-        let side = 131_072u32;
-        let scale = 1. / 128.;
-        let transform = [scale, 0., 0., scale, 0., 0.];
-        let root_bytes = |level: u32| u64::from(side >> level).pow(2) * 16;
-        assert_eq!(root_bytes(4), 1 << 30);
-        let budget = (1u64 << 30) - 1;
-        let mut tried = Vec::new();
-        let level = view_grid(transform, 0, |level| {tried.push(level); (side >> level as u32) <= 8192 && root_bytes(level as u32) <= budget});
-        assert_eq!(level, Some(5));
-        assert_eq!(tried, vec![4, 5]);
-        assert_eq!(view_grid(transform, 0, |level| root_bytes(level as u32) <= 16 << 20), Some(7));
-        assert_eq!(view_grid(transform, 0, |level| root_bytes(level as u32) < 16 << 20), None, "a texel wider than a device pixel is never a candidate");
-        assert_eq!(view_grid([1., 0., 0., 1., 0., 0.], 0, |level| level > 0), None, "100% admits only level zero");
     }
 
     struct Worksheet { cells: usize, writes: Vec<(SourceTarget, [u32; 2], [u32; 4])>, coordinates: BTreeSet<[u32; 2]> }

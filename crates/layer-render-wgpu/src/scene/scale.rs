@@ -371,16 +371,14 @@ pub(crate) fn request(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Result<Req
     };
     let level = display_mips::view_level_signed(packet.view.document_to_surface, min_level, 4).ok_or(GpuRasterError::InvalidExtent)?;
     let coarsest = display_mips::Plan::new(packet.document_extent)?.level;
-    let mut result = request_at(r, packet, level);
-    for coarser in level + 1..=coarsest.max(level) {
-        if !matches!(result, Err(GpuRasterError::ExtentUnsupported)) { break; }
-        result = request_at(r, packet, coarser);
+    let limit = r.memory.display_limit();
+    let mut sharpest = Err(GpuRasterError::ExtentUnsupported);
+    for level in level..=coarsest.max(level) {
+        let request = request_at(r, packet, level);
+        if request.as_ref().is_ok_and(|request| window_bytes(r, packet, request.plan) <= limit) { return request; }
+        if matches!(sharpest, Err(GpuRasterError::ExtentUnsupported)) { sharpest = request; }
     }
-    let fits = |request: &Request| window_bytes(r, packet, request.plan) <= r.memory.display_limit();
-    let Ok(selected) = result.as_ref().map(|request| request.plan.level) else { return result; };
-    if result.as_ref().is_ok_and(fits) { return result; }
-    cell_plan::view_grid(packet.view.document_to_surface, min_level, |level| level > selected && request_at(r, packet, level).is_ok_and(|request| fits(&request)))
-        .map_or(result, |level| request_at(r, packet, level))
+    sharpest
 }
 
 fn window_bytes(r: &WgpuRasterizer, packet: FramePacket<'_>, plan: display_mips::Plan) -> u64 {
