@@ -199,13 +199,16 @@ define_class!(
         fn pencil_hovered(&self, recognizer: &UIHoverGestureRecognizer) {
             let received_ns = uptime_ns();
             let mut pencil = self.ivars().pencil.borrow_mut();
-            if pencil.drawing() {
-                return;
-            }
             let state = recognizer.state();
             if state == UIGestureRecognizerState::Ended || state == UIGestureRecognizerState::Cancelled {
-                let contact = pencil.contact();
-                with_state(|state| state.route(RouterInput::ContactLeave { contact, time_ns: received_ns }));
+                pencil.leave_hover();
+                if !pencil.drawing() {
+                    let contact = pencil.contact();
+                    with_state(|state| state.route(RouterInput::ContactLeave { contact, time_ns: received_ns }));
+                }
+                return;
+            }
+            if pencil.drawing() {
                 return;
             }
             if state != UIGestureRecognizerState::Began && state != UIGestureRecognizerState::Changed {

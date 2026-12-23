@@ -142,9 +142,10 @@ define_class!(
                     ..DeviceIdentity::default()
                 });
             }
-            drop(tablet);
             if !event.isEnteringProximity() {
-                let contact = self.ivars().tablet.borrow().contact();
+                tablet.leave_hover();
+                let contact = tablet.contact();
+                drop(tablet);
                 with_state(|state| state.route(RouterInput::ContactLeave { contact, time_ns: seconds_to_ns(event.timestamp()) }));
             }
         }
