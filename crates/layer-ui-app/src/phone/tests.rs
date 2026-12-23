@@ -17042,6 +17042,91 @@ fn steer47_round3_a_back_swipe_from_the_opening_slide_ends_at_the_parent_fit_and
 }
 
 #[test]
+fn a_back_swipe_started_before_an_opened_page_is_presented_goes_back() {
+    for (lag, frames_after) in [0u64, 3].into_iter().flat_map(|lag| (1..=4u64).map(move |n| (lag, n))) {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let t0 = h.now;
+        let mut seq = 0u64;
+        let frame = |h: &mut PhoneHarness, ms: &mut u64, seq: &mut u64| {
+            h.now = t0 + *ms * MS;
+            let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            *seq += 1;
+            h.host.record_submitted_scene(*seq);
+            if *seq > lag { h.host.ack_scene_presented(*seq - lag); }
+            if !built.actions.is_empty() { h.apply(built.actions); }
+            *ms += 16;
+        };
+        let send = |h: &mut PhoneHarness, ms: u64, phase, pos: [f32; 2]| {
+            h.now = t0 + ms * MS;
+            let ev = PointerEvent::from_source(PointerSource::Touch { id: 9 }, phase, pos, h.viewport, h.now).with_device_ns(h.now);
+            let actions: Vec<_> = h.host.dispatch_pointer(ev).into_ui_actions().collect();
+            let backs = actions.iter().filter(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })).count();
+            if !actions.is_empty() { h.apply(actions); }
+            backs
+        };
+        let mut ms = 1;
+        while ms < 1000 { frame(&mut h, &mut ms, &mut seq); }
+        let main = h.snap.layout.phone.menu_navigation.current();
+        let at = h.snap.phone_menu.as_deref().unwrap().pages.iter().find(|p| p.id == main).unwrap()
+            .sections.iter().enumerate()
+            .find_map(|(si, sec)| sec.iter().enumerate().find_map(|(ri, row)| row.target.as_ref().is_some_and(|r| r.page == Some(layer_ui::MenuPageId::Drawings)).then_some([si, ri])))
+            .expect("a Drawings row");
+        let row = PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(at)).expect("Drawings row"));
+        for phase in [PointerPhase::Down, PointerPhase::Up] { send(&mut h, ms, phase, row); frame(&mut h, &mut ms, &mut seq); }
+        assert_eq!(h.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::Drawings), "the row tap opens Drawings");
+        for _ in 1..frames_after { frame(&mut h, &mut ms, &mut seq); }
+        let y = row[1] + 60.0;
+        let mut backs = send(&mut h, ms, PointerPhase::Down, [165.0, y]);
+        frame(&mut h, &mut ms, &mut seq);
+        for i in 1..=13 { backs += send(&mut h, ms, PointerPhase::Move, [165.0 + 240.0 * i as f32 / 13.0, y]); frame(&mut h, &mut ms, &mut seq); }
+        backs += send(&mut h, ms, PointerPhase::Up, [405.0, y]);
+        for _ in 0..60 { frame(&mut h, &mut ms, &mut seq); }
+        let after_up = frames_after * 16;
+        assert_eq!((h.snap.layout.phone.menu_navigation.current(), backs), (main.clone(), 1), "presented lag {lag}: a back swipe {after_up} ms after lifting from the Drawings row sends one Back and returns to Main");
+    }
+}
+
+#[test]
+fn a_back_swipe_offered_on_one_menu_page_never_acts_on_the_page_that_replaced_it() {
+    use layer_ui::MenuPageId;
+    let open = |page: MenuPageId| {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+        h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page, menu: None } }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        h
+    };
+    let fit = open(MenuPageId::OneFingerDrag).menu_part_rect(PhoneMenuPart::Body).expect("One Finger Drag fit").height;
+    for case in ["published before the move", "built before the move", "reopened before the move"] {
+        let mut h = open(MenuPageId::Drawings);
+        let y = h.menu_part_rect(PhoneMenuPart::Body).expect("Drawings sheet").max_y() - 120.0;
+        let _ = h.touch(41, PointerPhase::Down, [135.0, y], 0);
+        if case == "reopened before the move" { h.session.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap(); }
+        h.session.dispatch(UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag, menu: None } }).unwrap();
+        h.publish();
+        if case != "published before the move" { let _ = h.frame(); }
+        let mut sent = Vec::new();
+        for (x, phase) in [(155.0, PointerPhase::Move), (270.0, PointerPhase::Move), (383.0, PointerPhase::Move), (383.0, PointerPhase::Up)] {
+            sent.extend(h.touch(41, phase, [x, y], 16).into_ui_actions());
+            let _ = h.frame();
+        }
+        let backs = sent.iter().filter(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })).count();
+        h.apply(sent);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        let route = h.snap.layout.phone.menu_navigation.current();
+        let height = h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet").height;
+        assert!(
+            backs == 0 && route.page == Some(MenuPageId::OneFingerDrag) && (height - fit).abs() <= 0.5,
+            "{case}: a swipe offered on Drawings sent {backs} Back actions and left {route:?} at height {height:.2}; One Finger Drag fits {fit:.2}"
+        );
+    }
+}
+
+#[test]
 fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_energy_step_and_settles_at_its_fit() {
     use crate::brush_settings::BrushItem;
     use crate::dialogs::DialogItem;
@@ -17246,6 +17331,10 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
     ];
 
     let seat_rows = [
+        (1, "swipe Back 32 ms after lifting from the Drawings row"),
+        (2, "swipe Back 48 ms after lifting from the Drawings row"),
+        (3, "swipe Back 64 ms after lifting from the Drawings row"),
+        (4, "swipe Back 80 ms after lifting from the Drawings row"),
         (5, "swipe Back 96 ms after lifting from the Drawings row"),
         (6, "swipe Back 112 ms after lifting from the Drawings row"),
         (8, "swipe Back 144 ms after lifting from the Drawings row"),

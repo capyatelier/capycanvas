@@ -1947,22 +1947,23 @@ pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<Lo
     if !matches!(leaf.owner, ComponentKey::PhoneMenu | ComponentKey::PhoneMenuShell) { return None; }
     if ctx.state().phone.sheet.is_held() || ctx.state().phone.menu_swipe.track.is_held() { return None; }
     if matches!(ctx.parts().phone_menu(leaf.target)?, PhoneMenuPart::Grip | PhoneMenuPart::Outside | PhoneMenuPart::Strip(_) | PhoneMenuPart::FooterAction(_)) { return None; }
-    let nav = &ctx.snapshot()?.layout.phone.menu_navigation;
-    nav.parent()?;
     let width = ctx.state().phone.menu_list_width.get();
     if width <= 1.0 { return None; }
-    let (rtl, route) = (ctx.state().window_chrome.chrome().rtl, nav.current());
-    let page_key = hash_key(route.name());
+    let rtl = ctx.state().window_chrome.chrome().rtl;
+    let identity = |snap: &UiSnapshot| (snap.layout.phone.sheet_serial, snap.layout.phone.menu_serial);
+    let (shown, shown_route) = ctx.snapshot().map(|snap| (identity(snap), snap.layout.phone.menu_navigation.current()))?;
     directional_swipe_claim(leaf, rect, ev, GestureAxis::Horizontal, SwipeDirection::from_rtl_back(rtl), move |ctx: &mut CapyEventCtx<'_>, start, ev| {
-        let Some(snap) = ctx.snapshot_arc() else { return false };
-        let Some(parent) = snap.layout.phone.menu_navigation.parent() else { return false };
-        if !menu_open(&snap) { return false; }
+        let (Some(snap), Some(live)) = (ctx.state().layout.snapshot.clone(), ctx.state().snapshot.as_deref()) else { return false };
+        let (sheet_serial, menu_serial) = identity(&snap);
+        if !menu_open(&snap) || identity(live) != (sheet_serial, menu_serial) || sheet_serial != shown.0 { return false; }
+        let nav = &snap.layout.phone.menu_navigation;
+        let (Some(parent), route) = (nav.parent(), nav.current()) else { return false };
+        if menu_serial != shown.1 && parent != shown_route { return false; }
+        let page_key = hash_key(route.name());
         let phone = ctx.layout().resolved.as_ref().and_then(|r| r.phone.clone());
-        let menu_serial = snap.layout.phone.menu_serial;
-        let sheet_serial = snap.layout.phone.sheet_serial;
         let sign = SwipeDirection::from_rtl_back(rtl).sign();
         let state = ctx.state_mut();
-        if state.phone.sheet.is_held() || state.phone.menu_swipe.track.is_held() { return false; }
+        if state.phone.sheet.is_held() || state.phone.menu_swipe.track.is_held() || state.phone.menu_swipe.pending_commit.is_some() { return false; }
         let (reduced, kb, built) = (state.motion.reduced_motion(), state.phone.keyboard_focused, state.layout.menu_page);
         let initial = state.phone.pick_up_menu_page(phone.as_ref(), page_key, built, sign, ev.now_ns, reduced).clamp(0.0, width);
         state.phone.menu_swipe.begin(page_key, ev.source, route.clone(), parent.clone(), (menu_serial, sheet_serial), width, rtl, initial, start, ev.now_ns);
