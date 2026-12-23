@@ -5314,6 +5314,32 @@ mod tests {
     }
 
     #[test]
+    fn settings_bar_slider_numbers_show_the_slider_arrow() {
+        use ctk_scene::CursorIcon;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let mut t = 100_000_000u64;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![]);
+        let readouts: Vec<(Rect, bool)> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |p, part| match part {
+                PanelPart::NumericReadout { bar_track, .. } if p == Panel::ToolSettings => Some((*rect, bar_track.is_some())),
+                _ => None,
+            }).flatten()
+        }).collect();
+        assert!(readouts.iter().any(|(_, bar)| *bar), "the settings bar shows a slider number");
+        for (rect, bar) in readouts {
+            let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let expected = if bar { CursorIcon::Default } else { CursorIcon::NsResize };
+            for source in [ctk::PointerSource::Mouse { button: MouseButton::Primary }, ctk::PointerSource::Pen { tool_id: 7 }] {
+                t += 1_000_000;
+                let _ = host.pointer_hover_with(Some(center), Some(source), Default::default(), t);
+                assert_eq!(host.desired_cursor(), expected, "{source:?} over a {} number at {rect:?}", if bar { "settings bar" } else { "Tool panel" });
+            }
+        }
+    }
+
+    #[test]
     fn settings_bar_drags_from_more_button_keeping_default_hover_cursor_and_tap_menu() {
         use ctk_scene::CursorIcon;
         use layer_ui::SettingsBarPosition as P;

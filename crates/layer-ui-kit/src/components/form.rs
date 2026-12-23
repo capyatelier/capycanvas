@@ -2492,6 +2492,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     MountedNumericControl {
         slider: Some((slider_hit, slider_node, track, true)),
         readout: Some((readout_hit, readout_node)),
+        readout_drags_track: false,
         parent: binding.parent,
         author: "",
         label: num.label,

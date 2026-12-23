@@ -549,6 +549,7 @@ impl<'a> PanelContentContext<'a> {
         layer_ui_kit::components::number_row::MountedNumericControl {
             slider,
             readout: Some((readout_hit, readout_node)),
+            readout_drags_track: bar_track.is_some(),
             parent,
             author: &author,
             label: &label,

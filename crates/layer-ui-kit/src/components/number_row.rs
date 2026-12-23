@@ -79,6 +79,7 @@ impl NumericNode {
 pub struct MountedNumericControl<'a> {
     pub slider: Option<(ctk::LocalHit, accesskit::NodeId, Rect, bool)>,
     pub readout: Option<(ctk::LocalHit, accesskit::NodeId)>,
+    pub readout_drags_track: bool,
     pub parent: accesskit::NodeId,
     pub author: &'a str,
     pub label: &'a str,
@@ -121,7 +122,7 @@ impl MountedNumericControl<'_> {
             let editing = self.editor.is_some();
             if self.enabled {
                 let focus = if editing { MountedFocus::NumericText } else { MountedFocus::Numeric };
-                let cursor = ctk::CursorRole::NumericReadout { editing }.icon();
+                let cursor = if self.readout_drags_track && !editing { CursorIcon::Default } else { ctk::CursorRole::NumericReadout { editing }.icon() };
                 let world = MountedControl { hit, spec: focus.control(node, cursor), shape: MountedHitShape::Rect }
                     .bind(ctx, owner, self.layout.readout_rect, clip);
                 if let Some((field, _)) = self.editor {

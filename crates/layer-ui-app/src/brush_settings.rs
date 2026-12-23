@@ -1696,6 +1696,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         MountedNumericControl {
             slider: slider_node.map(|node| (slider_hit, node, layout.hit_rect, true)),
             readout: readout_node.map(|node| (readout_hit, node)),
+            readout_drags_track: false,
             parent,
             author: "",
             label: &dynamic.setting.label,
