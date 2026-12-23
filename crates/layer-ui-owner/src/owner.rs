@@ -1727,9 +1727,12 @@ impl OwnerRuntime {
         let Some(localization) = self.language.publish(self.session.localization_input_busy()) else { return };
         self.localization = localization.clone();
         self.session.set_localization(localization.clone());
-        if let Some(workspaces) = self.workspaces.as_mut() { workspaces.set_localization(localization); }
+        let relabeled = match self.workspaces.as_mut() {
+            Some(workspaces) => if workspaces.set_localization(localization) { workspaces.tick(&mut self.session, wall_now_ms()) } else { UiChange::default() },
+            None => UiChange::default(),
+        };
         let change = UiChange { revision: self.session.state().revision, regions: layer_ui::regions::ALL, presentation_wake: true, ..Default::default() };
-        self.apply_workspace_change(change);
+        self.apply_workspace_change(relabeled.merged(change));
     }
 
     fn sync_window_title(&mut self) {
@@ -7086,6 +7089,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let _ = owner.ui_messages();
+            let relabeled_without_a_tick = owner.app_mut().rt.workspaces.as_mut().unwrap().set_localization(Localizer::shared(layer_ui::UiLanguage::French));
+            assert!(relabeled_without_a_tick, "sync={sync_dispatch}: the workspace controller must have work pending before the dispatch");
 
             let french = edit_language(layer_ui::UiLanguage::French);
             if sync_dispatch {
@@ -7355,6 +7360,40 @@ mod tests {
         owner.publish_system_settings(ctk_runtime::services::SystemSettings { languages: vec!["ko-KR".into()], ..Default::default() });
         for _ in 0..20 { owner.turn(); }
         assert_eq!(owner.language(), language);
+    }
+
+    #[test]
+    fn a_live_language_change_relabels_the_workspace_switcher_in_the_snapshot_that_shows_it() {
+        let dir = std::env::temp_dir().join(format!("capy-owner-switcher-language-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut owner = super::fixture::OwnerFixture::released_detached(Platform::Gtk, layer_host::StorageRoots::within(&dir));
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |o| o.runtime().workspaces.as_ref().is_some_and(|w| w.view.ready)
+            && o.runtime().shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| !s.layout.workspace_switcher.is_empty())));
+        let names = |snapshot: &layer_ui::UiSnapshot| snapshot.layout.workspace_switcher.iter().map(|choice| choice.name.clone()).collect::<Vec<_>>();
+        let english = names(owner.runtime().shared.model.snapshot.load().as_ref().as_ref().unwrap());
+        let _ = owner.ui.try_iter().count();
+        let chord = ctk::KeyModifiers { ctrl: true, alt: true, shift: true, ..Default::default() };
+        owner.key_with(0x6c, "l", true, chord);
+        owner.key_with(0x6c, "l", false, chord);
+        let language = crate::capy_app::next_shipped_language(UiLanguage::English);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let shown = loop {
+            owner.turn();
+            let shown = owner.ui.try_iter().filter_map(|message| match message { UiMsg::Snapshot(snapshot) => Some(snapshot), _ => None })
+                .find(|snapshot| snapshot.settings.localization.language() == language);
+            if let Some(snapshot) = shown { break snapshot; }
+            assert!(std::time::Instant::now() < deadline, "{language:?} was never published");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let workspaces = owner.runtime().workspaces.as_ref().unwrap();
+        let expected = shown.layout.workspace_switcher.iter()
+            .map(|choice| workspaces.manager.items().into_iter().find(|item| item.id == choice.id).map(|item| workspaces.manager.summary_display_name(&item)).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names(&shown), expected);
+        assert_ne!(names(&shown), english);
     }
 
     type OsAppearance = (layer_ui::Theme, layer_ui::HexColor, bool, bool);
