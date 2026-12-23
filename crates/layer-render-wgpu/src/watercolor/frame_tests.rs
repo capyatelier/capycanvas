@@ -2838,10 +2838,10 @@ fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_re
     let extent = [256, 256];
     let style = wash();
     let non_tick = 2_000_000u64;
-    let t0 = web_time::Instant::now() + Duration::from_secs(10);
 
     let setup = |name: &str| {
         let mut r = pinned_renderer(Default::default()).unwrap();
+        let t0 = web_time::Instant::now() + Duration::from_secs(10);
         let layer = paint_document(extent, name);
         let t = target(&layer);
         let seed = blue([96., 128.], 28.);
@@ -3044,7 +3044,6 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
     let extent = [256, 256];
     let style = wash();
     let non_tick = 4_666_666u64;
-    let t0 = web_time::Instant::now() + Duration::from_secs(10);
 
     let make_doc = || {
         let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
@@ -3055,6 +3054,7 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
 
     let run_case = |interleave_b: bool| {
         let mut r = pinned_renderer(Default::default()).unwrap();
+        let t0 = web_time::Instant::now() + Duration::from_secs(10);
         let (mut doc, ta, tb) = make_doc();
         r.wet.set_display_rate(60);
 
@@ -3118,8 +3118,6 @@ fn interleaved_aba_same_tick_packet_matches_across_b_positions() {
     let extent = [256, 256];
     let style = wash();
     let non_tick = 4_666_666u64;
-    let t0 = web_time::Instant::now() + Duration::from_secs(10);
-    let t1 = t0 + Duration::from_nanos(16_666_667);
 
     let run = |full_cost_ns: u64, b_pos: usize| {
         let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
@@ -3127,6 +3125,8 @@ fn interleaved_aba_same_tick_packet_matches_across_b_positions() {
         let (_, tb) = crate::test_support::add_paint(&mut artwork, "Layer B", extent);
         let doc = Document::from_artwork(artwork).unwrap();
         let mut r = pinned_renderer(Default::default()).unwrap();
+        let t0 = web_time::Instant::now() + Duration::from_secs(10);
+        let t1 = t0 + Duration::from_nanos(16_666_667);
 
         let seed_a = blue([72., 128.], 24.);
         let seed_b = ink([180., 128.], 24., [0.8, 0.2, 0.2, 1.]);
@@ -3713,8 +3713,6 @@ fn new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after_a() {
     let extent = [256, 256];
     let style = wash();
     let non_tick = 4_666_666u64;
-    let t0 = web_time::Instant::now() + Duration::from_secs(10);
-    let t1 = t0 + Duration::from_nanos(16_666_667);
 
     let run = |b_first: bool| {
         let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
@@ -3722,6 +3720,8 @@ fn new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after_a() {
         let (_, tb) = crate::test_support::add_paint(&mut artwork, "Layer B", extent);
         let doc = Document::from_artwork(artwork).unwrap();
         let mut r = pinned_renderer(Default::default()).unwrap();
+        let t0 = web_time::Instant::now() + Duration::from_secs(10);
+        let t1 = t0 + Duration::from_nanos(16_666_667);
 
     let prep_b = ink([160., 128.], 4., [0.2, 0.2, 0.2, 1.0]);
         let seed_a = [blue([96., 128.], 24.); 4];
