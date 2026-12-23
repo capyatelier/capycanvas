@@ -16,7 +16,7 @@ from bench_analyze import quantile
 from brush_bench_plan import DEEP_NAMES, LADDER_SIZES, brushes, make_plan, read_plan, select_named, write_plan
 from brush_bench_results import (
     FRAME_FLOAT, FRAME_INT, FRAME_TEXT, INVALID_EVENTS, SAMPLE_FLOAT, SAMPLE_INT, SAMPLE_TEXT,
-    late_cause, reduce, ladder_placement,
+    late_cause, reduce, ladder_placement, summarize, sweep_targets,
 )
 
 MS = 1_000_000
@@ -478,6 +478,28 @@ def test_stage_split_in_reduction(tmp_path):
     assert result["status"] == "miss"
     assert result["stages"]["GPU"] > 0
     assert "GPU" in cli.report_html([reduce(case.directory)])
+
+
+@pytest.mark.parametrize("missing_updates,expected", [(0, True), (2, True), (3, False)])
+def test_t8_gpen_rate_allows_one_frame_per_contact_edge(missing_updates, expected):
+    durations = (5.974811001, 5.978826155, 5.981765155)
+    counts = (358, 359, 359)
+    contacts = [dict(contact=str(i), moving_s=duration, completed_moving_s=duration,
+                     planned_moving_s=6.0, fresh_updates=count - (missing_updates if i == 0 else 0),
+                     completed_updates=count - (missing_updates if i == 0 else 0), gaps_ms=[16.7],
+                     lag_ms=[20.0], age_ms=[20.0], first_ink_ms=25.198231, finish_ms=249.801307,
+                     next_contact=False, next_ink_ms=None, trailing_stalls=0, missing_indices=[], late=[])
+                for i, (duration, count) in enumerate(zip(durations, counts))]
+    limits = sweep_targets("low", 59.99999880000002)
+    result = summarize(contacts, True, limits)
+    assert result["fresh_updates"] == 1076 - missing_updates
+    assert result["moving_s"] == pytest.approx(17.935402311)
+    assert result["metrics"]["fresh_per_s"] == pytest.approx((1076 - missing_updates) / 17.935402311)
+    assert result["metrics"]["fresh_per_s"] < limits["fresh_per_s"]
+    assert result["completed_canvas_per_s"] == result["metrics"]["fresh_per_s"]
+    assert result["verdicts"]["fresh_per_s"] is expected
+    assert result["completed_canvas_rate_met"] is expected
+    assert (result["margins"]["fresh_per_s"] >= 0) is expected
 
 
 def test_repeat_spread_marks_rerun(tmp_path):

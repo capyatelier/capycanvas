@@ -545,6 +545,11 @@ def summarize(contacts, score_rate, limits):
             continue
         limit = limits[name]
         higher = name == "fresh_per_s"
+        if higher and duration:
+            required = duration * limit - len(contacts)
+            verdicts[name] = fresh >= required
+            margins[name] = (fresh - required) / (duration * limit)
+            continue
         verdicts[name] = meets(value, limit, higher)
         if limit or value:
             margins[name] = ((value - limit if higher else limit - value) / limit) if limit else -value
@@ -570,6 +575,8 @@ def summarize(contacts, score_rate, limits):
     return {
         "contacts": len(contacts), "planned_moving_s": planned, "moving_s": duration, "fresh_updates": fresh,
         "completed_updates": completed, "completed_canvas_per_s": completed / completed_duration if completed_duration else None,
+        "completed_canvas_rate_met": (completed >= completed_duration * limits["fresh_per_s"] - len(contacts)
+                                      if score_rate and completed_duration else None),
         "completed_basis": "successful GPU-done canvas_update publications, including genuine refinements",
         "scheduled_age_p95_ms": quantile(ages, .95), "metrics": metric, "verdicts": verdicts,
         "margins": margins, "margin": margin, "misses": misses, "issues": issues,
