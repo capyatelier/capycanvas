@@ -3476,3 +3476,34 @@ fn bristle_clump_settings_edit_in_the_bristles_section_and_survive_saved_state_a
     let stock = crate::ToolMemory::configured_for_export(preset, &Default::default(), &Default::default(), &Default::default(), Default::default(), None).unwrap();
     assert_eq!(stock.contact.unwrap().bristles, Some(layer_core::BrushBristles::default()));
 }
+
+#[test]
+fn closes_from_header_is_false_on_phone_and_true_for_floating_windows() {
+    let english = Localizer::shared(UiLanguage::English);
+    let bounds = Bounds { x: 0.0, y: 0.0, width: 400.0, height: 600.0 };
+    for (anchored, tile_scale) in [
+        (false, None),
+        (false, Some(crate::PhoneLayout::drawer_scale().factor())),
+        (true, None),
+        (true, Some(crate::PhoneLayout::drawer_scale().factor())),
+    ] {
+        let mut phone_view = crate::brush_settings::unavailable_view(bounds, false, true, &english);
+        phone_view.anchored = anchored;
+        phone_view.tile_scale = tile_scale;
+        assert!(!phone_view.closes_from_header(), "phone view (anchored={anchored}, scale={tile_scale:?}) must not close from header");
+    }
+    let mut floating_desktop = crate::brush_settings::unavailable_view(bounds, false, false, &english);
+    floating_desktop.anchored = false;
+    floating_desktop.tile_scale = Some(crate::DrawerScale::dialog().factor());
+    assert!(floating_desktop.closes_from_header());
+
+    let mut anchored_tile_drawer = crate::brush_settings::unavailable_view(bounds, false, false, &english);
+    anchored_tile_drawer.anchored = true;
+    anchored_tile_drawer.tile_scale = Some(crate::DrawerScale::dialog().factor());
+    assert!(!anchored_tile_drawer.closes_from_header());
+
+    let mut unscaled_anchored = crate::brush_settings::unavailable_view(bounds, false, false, &english);
+    unscaled_anchored.anchored = true;
+    unscaled_anchored.tile_scale = None;
+    assert!(unscaled_anchored.closes_from_header());
+}

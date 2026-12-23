@@ -639,6 +639,12 @@ pub fn sheet_natural_extent(
     }
 }
 
+pub fn phone_sheet_grip_a11y_node(label: &str, bounds: Rect) -> accesskit::Node {
+    let mut node = ctk::a11y::labeled_button("phone-sheet-grip", label, bounds);
+    node.add_action(accesskit::Action::Collapse);
+    node
+}
+
 pub fn paint_edge_sheet<T, O, R>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,

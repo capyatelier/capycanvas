@@ -318,7 +318,7 @@ impl MountedDockSurface {
 
                     if drawer.is_picker() {
                         out.with_surface_motion(animating, |out| {
-                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, drawer_parent, None, [0.0; 2]);
+                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, drawer_parent, None, false, [0.0; 2]);
                         });
                     } else {
                         let hdr = hdr_paint(snapshot);
@@ -416,7 +416,7 @@ impl MountedDockSurface {
                             } else {
                                 [0.0; 2]
                             };
-                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID, local.grip_hit, bottom_clearance);
+                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID, local.grip_hit, true, bottom_clearance);
                         } else {
                             let outer_inset = if list_scaled {
                                 0.0

@@ -52,6 +52,7 @@ impl FloatingPanelId {
 }
 
 pub fn drawing_tab_node_id(id: &str) -> NodeId { keyed_node(DRAWING_TAB_BASE, id) }
+pub fn phone_sheet_grip_node_id(parent: NodeId) -> NodeId { keyed_node(parent.0, "phone-sheet-grip") }
 pub fn command_id_slug(command: CommandId) -> String { slugify_camel(&format!("{command:?}")) }
 
 #[cfg(test)]

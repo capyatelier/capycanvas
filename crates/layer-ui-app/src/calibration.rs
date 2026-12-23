@@ -71,6 +71,14 @@ fn item(item: CalibrationItem) -> DialogItem { DialogItem::Calibration(item) }
 fn button(calibration_item: CalibrationItem, label: &str, class: CapyButton, enabled: bool) -> PageButton<'_, DialogItem> {
     PageButton { item: part(calibration_item, FormTarget::Activate), label, icon: None, kind: PageButtonKind::Text, class, enabled }
 }
+fn close_button(panel: &PressureCalibrationView) -> PageButton<'_, DialogItem> {
+    PageButton {
+        icon: Some("layer-window-close-symbolic"),
+        kind: PageButtonKind::Close,
+        ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true)
+    }
+}
+
 fn part(calibration: CalibrationItem, target: FormTarget) -> FormPart<DialogItem> { FormPart { item: item(calibration), target } }
 
 pub(crate) fn curve_epoch(snap: Option<&UiSnapshot>) -> Option<(bool, u32, u64)> {
@@ -153,7 +161,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                 bounds: base_rect, narrow: true, modal: false, start: None,
                 eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, title_tooltip: "", title_part: None, name: None, name_error: None, rename: None, search: None, search_clear: None,
                 grip: part(CalibrationItem::Grip, FormTarget::Activate),
-                tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
+                tools: vec![close_button(panel)],
                 tool_rule_before: None, side: None, form: form(calibration), form_style: layer_ui_kit::components::form::FormStyle::Panel, scroll: state.calibration.form.scroll(), rail_scroll: None, strip: None, pool: &state.allocator,
                 scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None, toggle_bar: None,
                 scrollbars: frame.scrollbars, stack: None,
@@ -173,7 +181,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                     out.pen_surface(content);
                     let embedded = FloatingPanel { bounds: content, ..probe };
                     let mut missing = Vec::new();
-                    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &sheet_theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node(), grip: local.grip_hit }, &mut missing);
+                    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &sheet_theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node(), grip: local.grip_hit, phone_sheet: true }, &mut missing);
                     if let Some((bar, footer)) = filter_footer {
                         layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
                             out, &mut parts, ComponentKey::Calibration, mount, &sheet_theme, footer, bar, open_menu,
@@ -214,7 +222,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         start: None,
         eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, title_tooltip: "", title_part: None, name: None, name_error: None, rename: None, search: None, search_clear: None,
         grip: part(CalibrationItem::Grip, FormTarget::Activate),
-        tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
+        tools: vec![close_button(panel)],
         tool_rule_before: None,
         side: None, form: form(calibration), form_style: layer_ui_kit::components::form::FormStyle::Panel, scroll: state.calibration.form.scroll(), rail_scroll: None, strip: None, pool: &state.allocator,
         scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None, toggle_bar: None,

@@ -1610,7 +1610,7 @@ impl BrushSettingsView {
         self.tile_scale.map(crate::DrawerScale::from_factor)
     }
     pub fn closes_from_header(&self) -> bool {
-        !self.anchored || self.phone || self.tile_scale.is_none()
+        !self.phone && (!self.anchored || self.tile_scale.is_none())
     }
 }
 

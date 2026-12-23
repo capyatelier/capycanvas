@@ -1,5 +1,5 @@
 use super::*;
-use super::ids::DRAWING_WORKSPACE_ROOT_NODE_ID;
+use super::ids::{DRAWING_WORKSPACE_ROOT_NODE_ID, phone_sheet_grip_node_id};
 use super::mounted::{ChromeControl, ChromeMount};
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node};
@@ -14,7 +14,7 @@ use crate::components::controls::paint_separator;
 use crate::components::header::{PhoneFooterTarget, canvas_bar_has_footer_controls};
 use crate::components::phone_sheet::{
     EDGE_SHEET_FILTER_FOOTER_HEIGHT, EdgeSheetSample, mount_edge_sheet_filter_footer_controls,
-    paint_edge_sheet,
+    paint_edge_sheet, phone_sheet_grip_a11y_node,
 };
 use crate::components::surface::header_pill;
 use crate::{CapyMenu, CapySeparator};
@@ -236,6 +236,7 @@ pub struct PhoneMenuContent<'a, K> {
     pub rtl: bool,
     pub page_key: fn(u64) -> K,
     pub close_width: f32,
+    pub close_label: &'a str,
     pub viewport: [f32; 2],
     pub scroll: &'a ScrollView,
     pub scrollbars: &'a ctk::ScrollbarReveal,
@@ -428,6 +429,13 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                 if let Some(grip_band) = layout.grip_band_hit(style.pad_y) {
                     let hit = controls.hit(PhoneMenuPart::Grip);
                     out.hit_unconditional(grip_band, hit);
+                }
+                if let Some(grip_rect) = layout.grip_hit.filter(|r| !r.is_empty()) {
+                    let grip_node = phone_sheet_grip_node_id(PHONE_MENU_NODE_ID);
+                    out.a11y(None, grip_node, || {
+                        phone_sheet_grip_a11y_node(content.close_label, grip_rect)
+                    });
+                    children.push(grip_node);
                 }
 
                 if let Some(footer) = layout.footer_rect {
@@ -685,6 +693,7 @@ mod tests {
             rtl,
             page_key: |k| k,
             close_width: view.close_width,
+            close_label: "Close",
             viewport,
             scroll,
             scrollbars,

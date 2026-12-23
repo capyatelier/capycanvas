@@ -1070,7 +1070,7 @@ pub struct SearchDialog<'a, C, F, O, K, B> {
     pub scrim: LocalHit,
     pub card: LocalHit,
     pub input_hit: LocalHit,
-    pub close_hit: LocalHit,
+    pub close_hit: Option<LocalHit>,
     pub owner: O,
     pub transform: TransformId,
     pub ids: SearchDialogIds<'a>,
@@ -1260,9 +1260,10 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
     ) {
         let ids = &self.ids;
         let icon_size = self.field_style(ctx, theme).icon.map_or(SEARCH_CHECK_SIZE, |(_, size)| size);
-        let close_rect = Rect::new(rect.max_x() - rect.height, rect.y, rect.height, rect.height);
+        let close_rect = self.close_hit.map(|_| Rect::new(rect.max_x() - rect.height, rect.y, rect.height, rect.height));
         let unit_width = if self.unit.is_empty() { 0.0 } else { ctx.measure_text(self.unit, style.body, None).width.ceil() + self.frame.gap };
-        let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - unit_width - rect.x).max(80.0), rect.height);
+        let right_edge = close_rect.map_or(rect.max_x(), |r| r.x - self.frame.gap);
+        let input_rect = Rect::new(rect.x, rect.y, (right_edge - unit_width - rect.x).max(80.0), rect.height);
         if !self.unit.is_empty() {
             let line = style.body.line_height;
             ctx.declare(Rect::new(input_rect.max_x() + self.frame.gap, rect.y + (rect.height - line) * 0.5, unit_width - self.frame.gap, line))
@@ -1276,16 +1277,20 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
         self.state.field.place(Some(input_rect));
         ctx.hit(input_rect, self.input_hit);
         MountedFocus::Text.register(ctx, self.owner, self.input_hit, ids.input);
-        let close = theme.dialog_style(self.class, ctx.tone, ctx.interaction_for_owned(&self.owner, &self.close_hit, Some(ids.close)));
-        ctx.declare(close_rect)
-            .radius(close.row_radius.min(close_rect.height * 0.5)).fill(close.close_fill).border(close.close_border)
-            .icon(close.close_icon, close.close_icon_color, Some(icon_size))
-            .finish();
-        ctx.hit(close_rect, self.close_hit);
+        if let Some((close_hit, close_rect)) = self.close_hit.zip(close_rect) {
+            let close = theme.dialog_style(self.class, ctx.tone, ctx.interaction_for_owned(&self.owner, &close_hit, Some(ids.close)));
+            ctx.declare(close_rect)
+                .radius(close.row_radius.min(close_rect.height * 0.5)).fill(close.close_fill).border(close.close_border)
+                .icon(close.close_icon, close.close_icon_color, Some(icon_size))
+                .finish();
+            ctx.hit(close_rect, close_hit);
+        }
         if !ctx.declares_a11y() { return; }
         ctx.a11y(Some(ids.dialog), ids.input, || self.state.field.accessibility(ids.input_author, self.input_label, input_rect, false));
         ctx.a11y(Some(ids.input), crate::a11y::text_run_id(ids.input), || self.state.field.text_run(input_rect));
-        ctx.a11y(Some(ids.dialog), ids.close, || labeled_button(ids.close_author, self.close_label, close_rect));
+        if let Some(close_rect) = close_rect {
+            ctx.a11y(Some(ids.dialog), ids.close, || labeled_button(ids.close_author, self.close_label, close_rect));
+        }
     }
 }
 
@@ -1356,7 +1361,7 @@ mod tests {
             row_h: 32.0, row_gap: 2.0, state: &search_state,
             results: SearchResultsScroll { pool: &pool, key: 3, class: DefaultClass, scrollbars: &scrollbars, hit: hit(8) }, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query", placeholder: "Search",
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
-            scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
+            scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: Some(hit(6)), owner: 7, transform: TransformId::ROOT,
             ids: SearchDialogIds {
                 parent: NodeId(1), dialog: NodeId(30), input: NodeId(31),
                 close: NodeId(33), results: NodeId(34),
@@ -2170,7 +2175,7 @@ mod tests {
         let mut search_state = SearchDialogState::new(ScrollAreaKey(3));
         let _ = search_state.sync(true, None, "brush", 13.0);
         let (pool, scrollbars) = (StableTransformPool::<u64>::new(), crate::ScrollbarReveal::default());
-        for (show_results, expected) in [(true, &[5, 6, 8, 10, 11][..]), (false, &[5, 6][..])] {
+        for (show_results, expected) in [(true, &[5, 8, 10, 11][..]), (false, &[5][..])] {
             let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let layout = SearchDialog {
                 class: DefaultDialogClass::Search, field_class: Default::default(), viewport,
@@ -2179,7 +2184,7 @@ mod tests {
                 results: SearchResultsScroll { pool: &pool, key: 3, class: DefaultClass, scrollbars: &scrollbars, hit: hit(8) }, unit: "", detail: "Switches to Brush", empty: "No matches",
                 dialog_title: "Search", input_label: "Query", placeholder: "Search",
                 close_label: "Close", results_label: "Results", selected: 0, show_results, result_count: 2,
-                scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
+                scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: None, owner: 7, transform: TransformId::ROOT,
                 ids: SearchDialogIds {
                     parent: NodeId(1), dialog: NodeId(40), input: NodeId(41),
                     close: NodeId(42), results: NodeId(43),
@@ -2336,7 +2341,7 @@ mod tests {
                 scrim: hit(1),
                 card: hit(2),
                 input_hit: hit(5),
-                close_hit: hit(6),
+                close_hit: (!embedded).then(|| hit(6)),
                 owner: 7,
                 transform: TransformId::ROOT,
                 ids: SearchDialogIds {

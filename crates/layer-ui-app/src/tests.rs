@@ -23953,7 +23953,8 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         let (recent_r, ..) = find_text(&built, "Recent").expect("phone rail Recent text");
         let search_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
         let add_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
-        let close_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Close), T::Activate));
+        let close_node = dialog_node(DialogItem::Brush(B::Close), T::Activate);
+        assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != close_node), "320px phone library omits header close button");
         let phone_title_style = layer_ui_kit::CAPY_METRICS.for_drawer(layer_ui::PhoneLayout::drawer_scale()).drawer.title;
         let natural_w = ctk::with_shared_measurer(|m| {
             m.measure(ctk_scene::TextMeasureRequest::new(long_title, phone_title_style.into())).width
@@ -23965,7 +23966,7 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         assert!(recent_r.x > recent_icon_r.x, "320px phone rail Recent text sits beside icon");
         assert!(title_r.max_x() < search_r.x, "long title must end before search: title={title_r:?} search={search_r:?}");
         assert!(title_r.width < natural_w, "long title must be narrower than natural width ({natural_w}) so it truncates");
-        assert!(search_r.max_x() <= add_r.x + 0.01 && add_r.max_x() <= close_r.x + 0.01);
+        assert!(search_r.max_x() <= add_r.x + 0.01);
     }
 }
 

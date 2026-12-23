@@ -2065,14 +2065,20 @@ fn steer9_search_grip_tap_keeps_body_close_and_footer_inside_viewport() {
     let settled_open = ls.frame();
     let right_max = glass_panels(&settled_open).into_iter().map(|(r, _)| r.max_x()).fold(0.0f32, f32::max);
     assert!(right_max <= 837.0, "landscape Search at 390px open stop stays within x<=836: max_x={right_max}");
-    let close_rect = ls.host.latest_layout().hits.iter().find_map(|(r, h)| {
-        ls.host.latest_layout().parts.with_overlay(*h, |p| matches!(p, crate::overlays::OverlayPart::CommandSearchClose))
+    assert!(
+        ls.host.latest_layout().hits.iter().all(|(_, h)| {
+            ls.host.latest_layout().parts.with_overlay(*h, |p| matches!(p, crate::overlays::OverlayPart::CommandSearchClose)) != Some(true)
+        }),
+        "landscape Search phone sheet must not mount CommandSearchClose"
+    );
+    let input_rect = ls.host.latest_layout().hits.iter().find_map(|(r, h)| {
+        ls.host.latest_layout().parts.with_overlay(*h, |p| matches!(p, crate::overlays::OverlayPart::CommandSearchInput))
             .filter(|&b| b)
             .map(|_| *r)
-    }).expect("landscape Search close button hit");
+    }).expect("landscape Search input hit");
     assert!(
-        close_rect.x >= 0.0 && close_rect.max_x() <= 837.0,
-        "landscape Search close button stays inside viewport after grip tap: {close_rect:?}"
+        input_rect.x >= 0.0 && input_rect.max_x() <= 837.0,
+        "landscape Search input stays inside viewport after grip tap: {input_rect:?}"
     );
     let grip2 = ls.host.latest_layout().hits.iter().find_map(|(r, h)| {
         ls.host.latest_layout().parts.form_part(*h)
@@ -5950,13 +5956,20 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
         assert!(brush_rect.height >= expected_row_h, "{host_name}/Brushes: brush row height {}", brush_rect.height);
         assert!(((sheet.max_x() - brush_rect.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/Brushes: brush right pad {}", sheet.max_x() - brush_rect.max_x());
         assert_eq!(quad_radius_for(&built, brush_rect), Some(expected_row_r), "{host_name}/Brushes: brush row radius");
-        let close_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        assert!(
+            h.host.latest_layout().hits.iter().all(|(_, hit)| {
+                h.host.latest_layout().parts.form_part(*hit)
+                    .is_none_or(|p| p.item != DialogItem::Brush(BrushItem::Close))
+            }),
+            "{host_name}/Brushes: phone sheet must not mount Close button"
+        );
+        let add_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
             h.host.latest_layout().parts.form_part(*hit)
-                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Add) && p.target == FormTarget::Activate)
                 .map(|_| *r)
-        }).expect("Brushes Close button");
-        assert!(close_rect.x >= sheet.x && close_rect.max_x() <= sheet.max_x() - expected_right_pad + 4.0, "{host_name}/Brushes: Close fits inside header");
-        assert!(close_rect.y >= sheet.y && close_rect.max_y() <= sheet.y + tablet_sketch_scale.header_height() + 1.0, "{host_name}/Brushes: Close inside 60 px header (not shifted by 18 px grip)");
+        }).expect("Brushes Add button");
+        assert!(add_rect.x >= sheet.x && add_rect.max_x() <= sheet.max_x() - expected_right_pad + 4.0, "{host_name}/Brushes: Add fits inside header");
+        assert!(add_rect.y >= sheet.y && add_rect.max_y() <= sheet.y + tablet_sketch_scale.header_height() + 1.0, "{host_name}/Brushes: Add inside 60 px header (not shifted by 18 px grip)");
 
         h.apply([
             UiAction::Invoke { command: CommandId::Lasso },
@@ -6045,15 +6058,22 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
         h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
         let built = h.frame();
         let (sheet, _) = check_sheet_frame("BrushSettings", &built, true, false);
-        let bs_close = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
-            h.host.latest_layout().parts.form_part(*hit)
-                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
-                .map(|_| *r)
-        }).expect("BrushSettings Close button");
-        assert_eq!(bs_close.height, 30.0, "{host_name}/BrushSettings: unscaled header button height");
         assert!(
-            bs_close.y >= sheet.y + expected_pad && bs_close.max_y() <= sheet.y + 56.0,
-            "{host_name}/BrushSettings: header button {bs_close:?} inside unscaled 55 px header (sheet y={})",
+            h.host.latest_layout().hits.iter().all(|(_, hit)| {
+                h.host.latest_layout().parts.form_part(*hit)
+                    .is_none_or(|p| p.item != DialogItem::Brush(BrushItem::Close))
+            }),
+            "{host_name}/BrushSettings: phone sheet must not mount Close button"
+        );
+        let bs_menu = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Menu) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("BrushSettings Menu button");
+        assert_eq!(bs_menu.height, 30.0, "{host_name}/BrushSettings: unscaled header button height");
+        assert!(
+            bs_menu.y >= sheet.y + expected_pad && bs_menu.max_y() <= sheet.y + 56.0,
+            "{host_name}/BrushSettings: header button {bs_menu:?} inside unscaled 55 px header (sheet y={})",
             sheet.y,
         );
 
@@ -6141,17 +6161,26 @@ fn phone_sheet_header_drag_moves_sheet_while_header_buttons_keep_hits() {
                 .is_some_and(|p| p.item == DialogItem::Brush(BrushItem::Library(crate::brush_library::LibraryItem::Search)) && p.target == FormTarget::Field)
         });
         assert!(search_field_visible, "{viewport:?}: tapping Search header button top edge opens search");
-        let close_btn = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
-            h.host.latest_layout().parts.form_part(*hit)
-                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
-                .map(|_| *r)
-        }).expect("Brushes Close button");
-        let close_actions = h.tap([close_btn.x + close_btn.width * 0.5, close_btn.y + 2.0]);
         assert!(
-            close_actions.iter().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })),
-            "{viewport:?}: tapping Close header button top edge fires Close: {close_actions:?}"
+            h.host.latest_layout().hits.iter().all(|(_, hit)| {
+                h.host.latest_layout().parts.form_part(*hit)
+                    .is_none_or(|p| p.item != DialogItem::Brush(BrushItem::Close))
+            }),
+            "{viewport:?}: Brushes phone sheet must not mount Close button"
         );
-        h.apply(close_actions);
+        let clear_btn = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::SearchToggle) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("Brushes Search clear button");
+        let _ = h.tap([clear_btn.x + clear_btn.width * 0.5, clear_btn.y + 2.0]);
+        let _ = h.frame();
+        let search_closed = h.host.latest_layout().hits.iter().all(|(_, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .is_none_or(|p| p.item != DialogItem::Brush(BrushItem::Library(crate::brush_library::LibraryItem::Search)))
+        });
+        assert!(search_closed, "{viewport:?}: tapping Search clear closes search");
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
         h.now += 1_000 * MS;
         let _ = h.frame();
 
@@ -6179,17 +6208,28 @@ fn phone_sheet_header_drag_moves_sheet_while_header_buttons_keep_hits() {
         h.now += 1_000 * MS;
         let _ = h.frame();
         let bs_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(true).open);
-        let bs_close = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
-            h.host.latest_layout().parts.form_part(*hit)
-                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
-                .map(|_| *r)
-        }).expect("BrushSettings Close button");
-        let bs_close_actions = h.tap(PhoneHarness::center(bs_close));
         assert!(
-            bs_close_actions.iter().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })),
-            "{viewport:?}: tapping BrushSettings Close fires Close: {bs_close_actions:?}"
+            h.host.latest_layout().hits.iter().all(|(_, hit)| {
+                h.host.latest_layout().parts.form_part(*hit)
+                    .is_none_or(|p| p.item != DialogItem::Brush(BrushItem::Close))
+            }),
+            "{viewport:?}: BrushSettings phone sheet must not mount Close button"
         );
-        h.apply(bs_close_actions);
+        let bs_search = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::SearchToggle) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("BrushSettings Search button");
+        let _ = h.tap(PhoneHarness::center(bs_search));
+        let _ = h.frame();
+        assert!(
+            h.host.latest_layout().hits.iter().any(|(_, hit)| {
+                h.host.latest_layout().parts.form_part(*hit)
+                    .is_some_and(|p| p.item == DialogItem::Brush(BrushItem::Search) && p.target == FormTarget::Field)
+            }),
+            "{viewport:?}: tapping BrushSettings Search opens header search field"
+        );
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
         h.now += 1_000 * MS;
         let _ = h.frame();
 
@@ -11113,12 +11153,12 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
 
     h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
     let built_bs = h.frame();
-    let bs_close = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+    let bs_undo = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
         h.host.latest_layout().parts.form_part(*hit)
-            .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
+            .filter(|p| p.item == DialogItem::Brush(BrushItem::Undo) && p.target == FormTarget::Activate)
             .map(|_| *r)
-    }).expect("BrushSettings Close");
-    assert_eq!(bs_close.height, 30.0, "BrushSettings header button must stay unscaled at 30 px");
+    }).expect("BrushSettings Undo");
+    assert_eq!(bs_undo.height, 30.0, "BrushSettings header button must stay unscaled at 30 px");
     let bs_sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(true).open);
     let pad_rect = built_bs.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
         DrawCmd::QuadSdf { rect, .. } if (rect.width - (bs_sheet.width - 22.0)).abs() <= 1.5 && rect.height >= 50.0 && rect.height <= 80.0 => Some(rect),
@@ -11173,6 +11213,405 @@ fn phone_layers_properties_opacity_slider_keeps_label_above_track() {
                 .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
                 .unwrap_or_else(|| panic!("{label}: missing phone DrawerBody"));
             crate::tests::assert_properties_opacity_slider_clear_of_label(&h.host, &built, sheet_body, &metrics, &label);
+        }
+    }
+}
+
+#[test]
+fn phone_brushes_and_brush_editor_have_no_header_close_and_clear_corner_radius() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let phone_scale = PhoneLayout::drawer_scale();
+    let corner_r = phone_scale.corner_radius();
+    let pad = phone_scale.padding();
+
+    let hit_rect = |h: &PhoneHarness, item: BrushItem| -> Option<ctk_scene::Rect> {
+        h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(item) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        })
+    };
+    let text_rect = |built: &crate::BuiltScene, text: &str| -> Option<ctk_scene::Rect> {
+        built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == text => Some(cmd.world_bounds(&built.scene.transforms)),
+            _ => None,
+        })
+    };
+    let close_icons = |h: &PhoneHarness, built: &crate::BuiltScene| -> Vec<(String, ctk_scene::Rect)> {
+        let pills = h.layout().window_pills;
+        built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::Icon { icon, .. } if icon.as_str().contains("window-close") => {
+                let b = cmd.world_bounds(&built.scene.transforms);
+                let center = [b.x + b.width * 0.5, b.y + b.height * 0.5];
+                let in_window_pill = pills.into_iter().flatten().any(|p| layer_ui_kit::bounds_to_rect(p).contains(center));
+                (!in_window_pill).then(|| (icon.to_string(), b))
+            }
+            _ => None,
+        }).collect()
+    };
+    let clears_top_right_corner = |sheet: ctk_scene::Rect, rect: ctk_scene::Rect, radius: f32| -> bool {
+        let cx = sheet.max_x() - radius;
+        let cy = sheet.y + radius;
+        let dx = (rect.max_x() - cx).max(0.0);
+        let dy = (cy - rect.y).max(0.0);
+        dx * dx + dy * dy <= radius * radius + 1.0
+    };
+    let check_initial_focus = |h: &PhoneHarness, ctx: &str| {
+        let close_node = crate::overlays::OverlayPart::Form(FormPart {
+            item: DialogItem::Brush(BrushItem::Close),
+            target: FormTarget::Activate,
+        }).node();
+        let focus = crate::brush_settings::initial_focus_node(Some(&h.snap));
+        assert_ne!(focus, close_node, "{ctx}: initial_focus_node must not point to absent Close");
+        if let Some(node) = focus {
+            let tree = h.host.build_accessibility_tree();
+            assert!(
+                tree.nodes.iter().any(|(id, _)| *id == node),
+                "{ctx}: initial_focus_node {node:?} must exist in the accessibility tree"
+            );
+        }
+    };
+
+    for viewport in [[411.0, 891.0], [360.0, 640.0], [891.0, 411.0]] {
+        let landscape = viewport[0] > viewport[1];
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            let ctx = format!("{viewport:?} dark={dark}");
+
+            for (label, tall, open) in [
+                ("Brushes drawer", false, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }),
+                ("BrushLibrary standalone", true, UiAction::Invoke { command: CommandId::BrushLibrary }),
+            ] {
+                h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+                h.apply([open]);
+                let built = h.frame();
+                let sheet_layout = h.layout().sheet_layout(tall);
+                let open_rect = layer_ui_kit::bounds_to_rect(sheet_layout.open);
+                assert!(hit_rect(&h, BrushItem::Close).is_none(), "{ctx}/{label}: no Close hit");
+                assert!(close_icons(&h, &built).is_empty(), "{ctx}/{label}: no window-close icon: {:?}", close_icons(&h, &built));
+                check_initial_focus(&h, &format!("{ctx}/{label}"));
+
+                let search = hit_rect(&h, BrushItem::SearchToggle).expect("SearchToggle hit");
+                let add = hit_rect(&h, BrushItem::Add).expect("Add hit");
+                let title = text_rect(&built, "Brushes").expect("Brushes title");
+                assert!(title.x >= open_rect.x + pad - 0.5, "{ctx}/{label}: title clears left pad: {title:?} in {open_rect:?}");
+                assert!(title.max_x() < search.x, "{ctx}/{label}: title left of Search");
+                assert!(search.max_x() <= add.x + 0.5 && search.intersect(add).is_empty(), "{ctx}/{label}: Search left of Add without overlap");
+                assert!(add.max_x() <= open_rect.max_x() - pad + 4.0, "{ctx}/{label}: Add clears right pad");
+                assert!(add.y >= open_rect.y && add.max_y() <= open_rect.y + phone_scale.header_height() + 1.0, "{ctx}/{label}: Add inside header");
+                let add_visual = ctk_scene::Rect::new(
+                    add.x + (add.width - phone_scale.header_button_visual()) * 0.5,
+                    add.y + (add.height - phone_scale.header_button_visual()) * 0.5,
+                    phone_scale.header_button_visual(),
+                    phone_scale.header_button_visual(),
+                );
+                let top_right_r = if landscape { sheet_layout.corner_radii[1] } else { corner_r };
+                assert!(
+                    clears_top_right_corner(open_rect, add_visual, top_right_r),
+                    "{ctx}/{label}: Add visual {add_visual:?} must clear top-right corner radius {top_right_r} of {open_rect:?}"
+                );
+            }
+
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+            let built = h.frame();
+            let tall_rect = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(true).open);
+            assert!(hit_rect(&h, BrushItem::Close).is_none(), "{ctx}/EditBrush: no Close hit");
+            assert!(close_icons(&h, &built).is_empty(), "{ctx}/EditBrush: no window-close icon: {:?}", close_icons(&h, &built));
+            check_initial_focus(&h, &format!("{ctx}/EditBrush"));
+            let undo = hit_rect(&h, BrushItem::Undo).expect("Undo hit");
+            let redo = hit_rect(&h, BrushItem::Redo).expect("Redo hit");
+            let search = hit_rect(&h, BrushItem::SearchToggle).expect("SearchToggle hit");
+            let more = hit_rect(&h, BrushItem::Menu).expect("Menu hit");
+            assert!(undo.max_x() <= redo.x && redo.max_x() < search.x && search.max_x() <= more.x, "{ctx}/EditBrush: tool order");
+            assert!(more.max_x() <= tall_rect.max_x() - pad + 1.0, "{ctx}/EditBrush: More clears right pad");
+            assert!(
+                clears_top_right_corner(tall_rect, more, corner_r),
+                "{ctx}/EditBrush: More {more:?} must clear top-right corner radius {corner_r} of {tall_rect:?}"
+            );
+
+            h.apply([UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Hand } }]);
+            let _ = h.frame();
+            check_initial_focus(&h, &format!("{ctx}/EditBrush unavailable"));
+            h.apply([UiAction::Invoke { command: CommandId::DrawingBrush }]);
+
+            h.apply([
+                UiAction::Invoke { command: CommandId::Lasso },
+                UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } },
+            ]);
+            let _ = h.frame();
+            check_initial_focus(&h, &format!("{ctx}/Select"));
+            assert!(hit_rect(&h, BrushItem::Close).is_none(), "{ctx}/Select: no Close hit");
+            h.apply([UiAction::Invoke { command: CommandId::DrawingBrush }]);
+        }
+    }
+}
+
+#[test]
+fn every_phone_sheet_has_no_header_close_and_exposes_accessible_grip_dismiss() {
+    use accesskit::{Action, ActionRequest, Role, TreeId};
+    use crate::brush_settings::BrushItem;
+    use crate::calibration::CalibrationItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    use layer_ui_kit::components::header::ids::COMMAND_SEARCH_CLOSE_NODE_ID;
+
+    let assert_no_close_chrome = |h: &PhoneHarness, built: &crate::BuiltScene, ctx: &str| {
+        let layout = h.host.latest_layout();
+        for (_, hit) in layout.hits.iter() {
+            if let Some(fp) = layout.parts.form_part(*hit) {
+                assert_ne!(fp.item, DialogItem::Brush(BrushItem::Close), "{ctx}: mounted BrushItem::Close");
+                assert_ne!(fp.item, DialogItem::Calibration(CalibrationItem::Close), "{ctx}: mounted CalibrationItem::Close");
+            }
+            assert_ne!(
+                layout.parts.with_overlay(*hit, |p| matches!(p, crate::overlays::OverlayPart::CommandSearchClose)),
+                Some(true),
+                "{ctx}: mounted CommandSearchClose"
+            );
+        }
+        let tree = h.host.build_accessibility_tree();
+        assert!(
+            tree.nodes.iter().all(|(id, _)| *id != COMMAND_SEARCH_CLOSE_NODE_ID),
+            "{ctx}: mounted COMMAND_SEARCH_CLOSE_NODE_ID"
+        );
+        let pills = h.layout().window_pills;
+        let close_icons: Vec<(String, ctk_scene::Rect)> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::Icon { icon, .. } if icon.as_str().contains("window-close") => {
+                let b = cmd.world_bounds(&built.scene.transforms);
+                let center = [b.x + b.width * 0.5, b.y + b.height * 0.5];
+                let in_window_pill = pills.into_iter().flatten().any(|p| layer_ui_kit::bounds_to_rect(p).contains(center));
+                (!in_window_pill).then(|| (icon.to_string(), b))
+            }
+            _ => None,
+        }).collect();
+        assert!(close_icons.is_empty(), "{ctx}: unexpected window-close icon: {close_icons:?}");
+    };
+
+    let assert_grip_dismisses = |h: &mut PhoneHarness, ctx: &str, action: Action| {
+        let tree = h.host.build_accessibility_tree();
+        let (grip_id, grip) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("phone-sheet-grip"))
+            .map(|(id, n)| (*id, n))
+            .unwrap_or_else(|| panic!("{ctx}: missing phone-sheet-grip in accessibility tree"));
+        assert_eq!(grip.role(), Role::Button, "{ctx}: grip role");
+        assert!(grip.supports_action(Action::Click), "{ctx}: grip supports Click");
+        assert!(grip.supports_action(Action::Collapse), "{ctx}: grip supports Collapse");
+        let b = grip.bounds().expect("grip bounds");
+        assert!(b.width() > 0.0 && b.height() > 0.0, "{ctx}: non-empty grip bounds: {b:?}");
+
+        let out = h.host.apply_accessibility_action(
+            ActionRequest { action, target_tree: TreeId::ROOT, target_node: grip_id, data: None },
+            h.now + MS,
+        );
+        let actions: Vec<_> = out.into_ui_actions().collect();
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
+            "{ctx}: {action:?} on grip must emit DismissSheet, got {actions:?}"
+        );
+        h.apply(actions);
+        let _ = h.frame();
+        assert_eq!(h.snap.active_phone_sheet, None, "{ctx}: sheet closed after {action:?} on grip");
+    };
+
+    for viewport in [[411.0, 891.0], [360.0, 640.0], [891.0, 411.0]] {
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            let prefix = format!("{viewport:?} dark={dark}");
+
+            let simple_sheets: Vec<(&str, Vec<UiAction>)> = vec![
+                ("Picker::Brush(Drawing)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]),
+                ("Picker::Brush(Sculpt)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Sculpt } } }]),
+                ("Picker::Brush(Eraser)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Eraser } } }]),
+                ("Picker::Select", vec![UiAction::Invoke { command: CommandId::Lasso }, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } }]),
+                ("Picker::Filters", vec![UiAction::Invoke { command: CommandId::DrawingBrush }, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]),
+                ("Picker::FillAndShape", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::FillAndShape } }]),
+                ("Panel::Layers", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]),
+                ("Panel::Color", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]),
+                ("Panel::Palettes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Palettes } }]),
+                ("Panel::Navigator", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Navigator } }]),
+                ("Panel::ToolSettings", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }]),
+                ("Panel::FilterTypes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::FilterTypes } }]),
+                ("Panel::Adjustments", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Adjustments } }]),
+                ("Panel::Proof", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Proof } }]),
+                ("BrushSettings::Editor", vec![UiAction::Invoke { command: CommandId::EditBrush }]),
+                ("BrushSettings::Library", vec![UiAction::Invoke { command: CommandId::BrushLibrary }]),
+                ("Calibration::Pressure", vec![UiAction::Invoke { command: CommandId::PenPressure }]),
+                ("Calibration::Tilt", vec![UiAction::Invoke { command: CommandId::PenTilt }]),
+                ("CommandSearch", vec![UiAction::Invoke { command: CommandId::SearchCommands }]),
+                ("Menu", vec![UiAction::Phone { action: PhoneAction::Menu }]),
+                ("SettingsBar", vec![
+                    UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
+                    UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } },
+                ]),
+                ("CanvasPanel::Refine", vec![UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::GrowSelection }]),
+                ("CanvasPanel::Separation", vec![UiAction::Invoke { command: CommandId::Deselect }, UiAction::Invoke { command: CommandId::FrequencySeparation }]),
+            ];
+
+            for (idx, (name, actions)) in simple_sheets.into_iter().enumerate() {
+                let ctx = format!("{prefix}/{name}");
+                h.apply(actions);
+                let built = h.frame();
+                assert!(h.snap.active_phone_sheet.is_some(), "{ctx}: sheet opened");
+                assert_no_close_chrome(&h, &built, &ctx);
+                let dismiss_action = if idx % 2 == 0 { Action::Collapse } else { Action::Click };
+                assert_grip_dismisses(&mut h, &ctx, dismiss_action);
+            }
+
+            for (name, cmd) in [
+                ("Alert::CanvasSize", CommandId::CanvasSize),
+                ("Alert::ImageSize", CommandId::ImageSize),
+                ("Page::Settings", CommandId::Settings),
+            ] {
+                let ctx = format!("{prefix}/{name}");
+                h.apply([UiAction::Invoke { command: cmd }]);
+                let built = h.frame();
+                assert_no_close_chrome(&h, &built, &ctx);
+                if let Some(dismiss) = crate::dialogs::page_dialog_dismissal(&h.snap) {
+                    h.apply([dismiss]);
+                } else {
+                    h.apply([UiAction::CloseSettings]);
+                }
+                let _ = h.frame();
+            }
+
+            let paper_layer = layer_ui::occurrence_token(h.session.engine().document().bottom_paper().unwrap());
+            h.session.set_paper_library(Vec::new()).unwrap();
+            h.apply([
+                UiAction::SelectLayer { id: paper_layer },
+                UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { layer: paper_layer } },
+            ]);
+            let built = h.frame();
+            assert_no_close_chrome(&h, &built, &format!("{prefix}/Page::PaperPicker"));
+            if let Some(dismiss) = crate::dialogs::page_dialog_dismissal(&h.snap) {
+                h.apply([dismiss]);
+                let _ = h.frame();
+            }
+
+            h.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+            let export_id = h.session.state().requests.last().unwrap().id;
+            let source = h.session.capture_project_export(export_id).unwrap();
+            let caps = layer_ui::ExportDialogCapabilities {
+                formats: vec![layer_ui::ExportFormat::Jpeg, layer_ui::ExportFormat::Png],
+                profile_import: false,
+            };
+            h.session.begin_export_dialog(
+                export_id,
+                layer_ui::ExportDialogContext::new(source, caps, Vec::new()),
+                layer_ui::ExportPresets::default(),
+            ).unwrap();
+            h.publish();
+            h.settle();
+            let built = h.frame();
+            assert_no_close_chrome(&h, &built, &format!("{prefix}/Page::ExportRoot"));
+            if let Some(dismiss) = crate::dialogs::page_dialog_dismissal(&h.snap) {
+                h.apply([dismiss]);
+                let _ = h.frame();
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_and_tablet_floating_panels_keep_header_close_x() {
+    use crate::brush_settings::BrushItem;
+    use crate::calibration::CalibrationItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    use layer_ui_kit::components::header::ids::COMMAND_SEARCH_CLOSE_NODE_ID;
+
+    for (label, platform, viewport) in [
+        ("desktop", Platform::Gtk, [1440.0, 960.0]),
+        ("tablet", Platform::Android, [1024.0, 768.0]),
+    ] {
+        for command in [
+            CommandId::BrushLibrary,
+            CommandId::EditBrush,
+            CommandId::PenPressure,
+            CommandId::PenTilt,
+            CommandId::SearchCommands,
+        ] {
+            let mut session = test_session_with_preset(platform, viewport.map(|v| v as u32), WorkspacePreset::Painter);
+            session.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
+            session.dispatch(UiAction::Invoke { command }).unwrap();
+            let mut host = WorkspaceHost::with_platform(platform);
+            host.set_accessibility_active(true);
+            host.set_reduced_motion(true);
+            let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+            for step in 0..4u64 {
+                let now = (step + 1) * 100 * MS;
+                host.update_snapshot(snap.clone(), now);
+                let built = host.build_scene(viewport, 1.0, Some(false), now);
+                if built.actions.is_empty() {
+                    break;
+                }
+                for act in built.actions {
+                    session.dispatch(act).unwrap();
+                }
+                snap = snap_from(&mut session, Some(&snap), step + 2);
+            }
+            let built = host.build_scene(viewport, 1.0, Some(false), 600 * MS);
+            let layout = host.latest_layout();
+            let tree = host.build_accessibility_tree();
+
+            match command {
+                CommandId::BrushLibrary | CommandId::EditBrush => {
+                    let close_part = FormPart { item: DialogItem::Brush(BrushItem::Close), target: FormTarget::Activate };
+                    let close_rect = layout.hits.iter().find_map(|(r, h)| {
+                        layout.parts.form_part(*h).filter(|p| *p == close_part).map(|_| *r)
+                    }).unwrap_or_else(|| panic!("{label}/{command:?}: expected floating BrushItem::Close"));
+                    let close_node = crate::overlays::OverlayPart::Form(close_part).node().unwrap();
+                    assert!(tree.nodes.iter().any(|(id, _)| *id == close_node), "{label}/{command:?}: Close a11y node");
+                    let has_icon = built.scene.display_list.commands.iter().any(|cmd| matches!(
+                        cmd,
+                        DrawCmd::Icon { icon, .. } if icon.as_str().contains("window-close")
+                    ));
+                    assert!(has_icon, "{label}/{command:?}: expected close icon");
+                    let click = host.dispatch_pointer(PointerEvent::mouse(
+                        MouseButton::Primary, PointerPhase::Down, PhoneHarness::center(close_rect), viewport, 700 * MS,
+                    ));
+                    assert!(
+                        click.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })),
+                        "{label}/{command:?}: clicking Close closes brush panel"
+                    );
+                }
+                CommandId::PenPressure | CommandId::PenTilt => {
+                    let close_part = FormPart { item: DialogItem::Calibration(CalibrationItem::Close), target: FormTarget::Activate };
+                    let close_rect = layout.hits.iter().find_map(|(r, h)| {
+                        layout.parts.form_part(*h).filter(|p| *p == close_part).map(|_| *r)
+                    }).unwrap_or_else(|| panic!("{label}/{command:?}: expected floating CalibrationItem::Close"));
+                    let close_node = crate::overlays::OverlayPart::Form(close_part).node().unwrap();
+                    assert!(tree.nodes.iter().any(|(id, _)| *id == close_node), "{label}/{command:?}: Close a11y node");
+                    let click = host.dispatch_pointer(PointerEvent::mouse(
+                        MouseButton::Primary, PointerPhase::Down, PhoneHarness::center(close_rect), viewport, 700 * MS,
+                    ));
+                    assert!(
+                        click.ui_actions().any(|a| matches!(
+                            a,
+                            UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Cancel, .. }
+                                | UiAction::TiltCalibration { action: layer_ui::TiltCalibrationAction::Panel { action: layer_ui::PressureCalibrationAction::Cancel }, .. }
+                        )),
+                        "{label}/{command:?}: clicking Close cancels calibration"
+                    );
+                }
+                CommandId::SearchCommands => {
+                    assert!(
+                        layout.hits.iter().any(|(_, h)| {
+                            layout.parts.with_overlay(*h, |p| matches!(p, crate::overlays::OverlayPart::CommandSearchClose)) == Some(true)
+                        }),
+                        "{label}/SearchCommands: expected floating CommandSearchClose"
+                    );
+                    assert!(
+                        tree.nodes.iter().any(|(id, _)| *id == COMMAND_SEARCH_CLOSE_NODE_ID),
+                        "{label}/SearchCommands: expected COMMAND_SEARCH_CLOSE_NODE_ID"
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
     }
 }

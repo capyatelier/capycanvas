@@ -45,14 +45,15 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   first chip's text on narrow layouts) and shortens with an ellipsis before the
   right-hand tools; the search magnifier sits immediately left of `+` (New
   Brush, New Set, Import Brushes…, Back Up Brushes…), followed by `×` only when
-  floating or on phones (tile drawers close from their opener or Escape).
+  floating (tile drawers close from their opener or Escape, and phone sheets
+  close by the grip, a swipe, an outside tap or Back).
   Tapping search opens the search field from the left over the title with `×`
   inside the right end of the field while `+` stays on the right, and closing
   search restores the title and focuses the search button; dragging the header,
   including over the title, still moves the floating window. On the
   Settings page, Back (`‹`), the eyebrow with change count over the brush name,
-  Undo and Redo, the search magnifier, ⋮, and `×` only when floating or on
-  phones sit in the header; tapping search expands the search field between Back
+  Undo and Redo, the search magnifier, ⋮, and `×` only when floating sit in the
+  header; tapping search expands the search field between Back
   and the right-side buttons. Keyboard type-to-search opens and feeds the same
   field on both pages. On the Brushes page, tapping the already-selected set opens its menu (Rename,
   Duplicate, Export… and Delete Set for own sets), matching long press and

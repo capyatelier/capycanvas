@@ -732,6 +732,9 @@ impl Component for CapyComponent {
     fn accessibility_action(
         &mut self, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
     ) -> Option<Update<AppIntent>> {
+        if let Some(upd) = crate::phone::sheet_accessibility_action(ctx, req) {
+            return Some(upd);
+        }
         match self {
             Self::Header(_) => header::accessibility_action(ctx, req),
             Self::PhoneSliders(_) => crate::phone::sliders_accessibility_action(ctx, req),

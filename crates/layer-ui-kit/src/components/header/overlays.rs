@@ -1477,7 +1477,7 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
 #[derive(Clone, Copy)]
 pub enum PanelHost {
     Floating { viewport: [f32; 2] },
-    Embedded { parent: NodeId, grip: Option<Rect> },
+    Embedded { parent: NodeId, grip: Option<Rect>, phone_sheet: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1551,10 +1551,19 @@ where
         let part = OverlayPart::Form(btn.item);
         (btn, part.node().expect("form parts have nodes"), controls.tipped_hit(part, btn.label))
     });
-    let tools: Vec<_> = panel.tools.iter().map(|tool| {
+    let phone_sheet = matches!(host, PanelHost::Embedded { phone_sheet: true, .. });
+    let mut tool_rule_before = panel.tool_rule_before;
+    let mut tools = Vec::with_capacity(panel.tools.len());
+    for (raw_index, tool) in panel.tools.iter().enumerate() {
+        if phone_sheet && tool.kind == PageButtonKind::Close {
+            if let Some(rule) = &mut tool_rule_before && raw_index < *rule {
+                *rule = rule.saturating_sub(1);
+            }
+            continue;
+        }
         let part = OverlayPart::Form(tool.item);
-        (tool, part.node().expect("form parts have nodes"), controls.hit(part))
-    }).collect();
+        tools.push((tool, part.node().expect("form parts have nodes"), controls.hit(part)));
+    }
     let draggable_grip = matches!(host, PanelHost::Floating { .. });
     let grip = draggable_grip.then(|| controls.hit(OverlayPart::Form(panel.grip)));
     let embedded_grip = match host {
@@ -1649,7 +1658,7 @@ where
                 } else {
                     Rect::new(right, rect.y + (rect.height - side) * 0.5, side, side)
                 };
-                let rule = (panel.tool_rule_before == Some(index)).then(|| {
+                let rule = (tool_rule_before == Some(index)).then(|| {
                     let rule_h = bsh::RULE_HEIGHT.min(rect.height);
                     let rule_x = right - bsh::RULE_MARGIN - 1.0;
                     right = rule_x - bsh::RULE_MARGIN;
@@ -2169,7 +2178,8 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
         scrim: reg_overlay(parts, mount, OverlayPart::DialogScrim),
         card: reg_overlay(parts, mount, OverlayPart::DialogCard),
         input_hit: reg_overlay(parts, mount, OverlayPart::CommandSearchInput),
-        close_hit: reg_overlay(parts, mount, OverlayPart::CommandSearchClose),
+        close_hit: matches!(mode, SearchHostMode::Floating { .. })
+            .then(|| reg_overlay(parts, mount, OverlayPart::CommandSearchClose)),
         owner,
         transform,
         ids: SearchDialogIds {
@@ -3072,7 +3082,7 @@ mod tests {
                         let host = if floating {
                             PanelHost::Floating { viewport: vp }
                         } else {
-                            PanelHost::Embedded { parent: a11y::ROOT_NODE_ID, grip: None }
+                            PanelHost::Embedded { parent: a11y::ROOT_NODE_ID, grip: None, phone_sheet: false }
                         };
                         let _ = mount_panel_with_body::<u8, u8, u8, u64, _>(
                             ctx, 0, mount, &theme, &panel, host,
@@ -3211,6 +3221,95 @@ mod tests {
                 "dark={}: dialog surface border ({border_idx}) must paint after opaque sidebar fill ({sidebar_idx})",
                 theme.palette.dark,
             );
+        }
+    }
+
+    #[test]
+    fn phone_sheet_embedded_floating_panel_omits_close_tools_while_floating_keeps_them() {
+        let vp = [411.0, 891.0];
+        let bounds = Rect::new(8.0, 380.0, 395.0, 503.0);
+        let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+        let theme = CapyTheme::dark_default().for_phone_sheet();
+        for (host, expect_close) in [
+            (PanelHost::Embedded { parent: a11y::ROOT_NODE_ID, grip: None, phone_sheet: true }, false),
+            (PanelHost::Embedded { parent: a11y::ROOT_NODE_ID, grip: None, phone_sheet: false }, true),
+            (PanelHost::Floating { viewport: vp }, true),
+        ] {
+            let pool = StableTransformPool::<u64>::default();
+            let scroll = ScrollView::new(ctk::ScrollAreaKey(12));
+            let scrollbars = ctk::ScrollbarReveal::default();
+            let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let mut parts_out = None;
+            comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                let panel = FloatingPanel {
+                    id: a11y::FloatingPanelId::Calibration,
+                    bounds,
+                    narrow: true,
+                    modal: false,
+                    start: None,
+                    eyebrow: "",
+                    title: "Pen Pressure",
+                    title_tooltip: "",
+                    title_part: None,
+                    name: None,
+                    name_error: None,
+                    rename: None,
+                    search: None,
+                    search_clear: None,
+                    grip: FormPart { item: 1u8, target: crate::components::form::FormTarget::Activate },
+                    tools: vec![
+                        PageButton {
+                            item: FormPart { item: 2u8, target: crate::components::form::FormTarget::Activate },
+                            label: "More",
+                            icon: Some("layer-more-symbolic"),
+                            class: CapyButton::Standard,
+                            kind: PageButtonKind::Text,
+                            enabled: true,
+                        },
+                        PageButton {
+                            item: FormPart { item: 3u8, target: crate::components::form::FormTarget::Activate },
+                            label: "Close",
+                            icon: Some("layer-window-close-symbolic"),
+                            class: CapyButton::Standard,
+                            kind: PageButtonKind::Close,
+                            enabled: true,
+                        },
+                    ],
+                    tool_rule_before: None,
+                    side: None,
+                    form: Form { blocks: Vec::new() },
+                    form_style: FormStyle::Panel,
+                    scroll: &scroll,
+                    rail_scroll: None,
+                    strip: None,
+                    pool: &pool,
+                    scroll_key: 12u64,
+                    slider_key: |k| k,
+                    scrollbars: &scrollbars,
+                    pad: None,
+                    toggle_bar: None,
+                    motion: DialogMotion { transform: ctk_scene::TransformId::ROOT, present: ctk::Presented::Panel, pull: None },
+                    page: DialogPage { key: 0, direction: std::cmp::Ordering::Equal, transform: ctk_scene::TransformId::ROOT },
+                    stack: None,
+                    footer: PanelFooter { buttons: Vec::new(), lead: 0 },
+                };
+                parts_out = Some(mount_panel_with_body::<u8, u8, u8, u64, _>(
+                    ctx, 0, mount, &theme, &panel, host, |_, _, _, _| {},
+                ));
+            })));
+            let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            let mut target = asm.splice_target();
+            comps.build_scene(&(), vp, 1.0, &mut target);
+            let parts = parts_out.unwrap();
+            let has_close_part = parts.find_hit(mount, |p| matches!(p, OverlayPart::Form(FormPart { item: 3u8, .. }))).is_some();
+            let has_more_part = parts.find_hit(mount, |p| matches!(p, OverlayPart::Form(FormPart { item: 2u8, .. }))).is_some();
+            let has_close_icon = asm.list.commands.iter().any(|cmd| matches!(
+                cmd,
+                ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str().contains("window-close")
+            ));
+            assert!(has_more_part);
+            assert_eq!(has_close_part, expect_close);
+            assert_eq!(has_close_icon, expect_close);
         }
     }
 }

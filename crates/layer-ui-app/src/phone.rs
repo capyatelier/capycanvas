@@ -39,7 +39,7 @@ use layer_ui_kit::components::phone_sheet::{
     WORKSPACE_NAME_BAR_HEIGHT, WorkspaceNameBarState, edge_sheet_axis_sign,
     edge_sheet_filter_covered, edge_sheet_retained_key, paint_edge_sheet,
     phone_menu_swipe_settle_spec, phone_pager_axis, phone_pager_settle_spec, phone_pager_stride,
-    workspace_name_dot_offset, workspace_name_label_offset,
+    phone_sheet_grip_a11y_node, workspace_name_dot_offset, workspace_name_label_offset,
 };
 use layer_ui_kit::{CAPY_METRICS, CapyTheme, bounds_to_rect, rect_to_bounds};
 
@@ -969,6 +969,38 @@ pub(crate) fn sliders_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
     phone_layout(ctx).map_or([0.0, 0.0], |phone| phone_sliders_translation(phone, ctx.frame().phone_sheet_progress))
 }
 
+fn sheet_a11y_node(kind: PhoneSheetKind) -> Option<accesskit::NodeId> {
+    match kind {
+        PhoneSheetKind::Menu => Some(layer_ui_kit::components::header::phone_menu::PHONE_MENU_NODE_ID),
+        PhoneSheetKind::SettingsBar => Some(crate::a11y::settings_bar_sheet_node_id()),
+        PhoneSheetKind::Drawer(_) => Some(crate::a11y::TOOL_DRAWER_NODE_ID),
+        PhoneSheetKind::BrushSettings => Some(layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node()),
+        PhoneSheetKind::CommandSearch => Some(crate::a11y::COMMAND_BAR_NODE_ID),
+        PhoneSheetKind::Calibration => Some(layer_ui_kit::components::header::ids::FloatingPanelId::Calibration.node()),
+        PhoneSheetKind::CanvasPanel(_) => Some(layer_ui_kit::components::header::ids::page_dialog_node(0)),
+        PhoneSheetKind::Alert => None,
+    }
+}
+
+pub(crate) fn sheet_accessibility_action(
+    ctx: &CapyEventCtx<'_>,
+    req: &accesskit::ActionRequest,
+) -> Option<Update<AppIntent>> {
+    if !matches!(req.action, accesskit::Action::Click | accesskit::Action::Collapse) {
+        return None;
+    }
+    let _ = ctx.layout().resolved.as_ref()?.phone.as_ref()?;
+    let active = ctx.state().phone.sheet.active()?;
+    let parent = sheet_a11y_node(active)?;
+    if req.target_node != layer_ui_kit::components::header::ids::phone_sheet_grip_node_id(parent) {
+        return None;
+    }
+    let sheet = ctx.snapshot().map(|s| s.layout.phone.sheet_serial);
+    Some(Update::intent(AppIntent::from(UiAction::Phone {
+        action: PhoneAction::DismissSheet { sheet },
+    })).with_rebuild())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_phone_sheet<R>(
     out: &mut CapyPaintCtx<'_>, state: &HostState, theme: &CapyTheme, phone: &PhoneLayout,
@@ -985,7 +1017,15 @@ pub(crate) fn paint_phone_sheet<R>(
     let res = out.with_accessibility(!presented.retiring, |out| {
         out.with_interactive(!presented.retiring, |out| {
             paint_edge_sheet(out, theme, &presented.sample, Some(presented.transform), GlassMode::CanvasBlur, |out, local| {
-                content(out, &presented, local, local.content_rect, try_bar.zip(local.footer_rect))
+                let res = content(out, &presented, local, local.content_rect, try_bar.zip(local.footer_rect));
+                if let (Some(parent), Some(grip_rect)) = (sheet_a11y_node(kind), local.grip_hit.filter(|r| !r.is_empty())) {
+                    let close_label = snap.settings.localization.text(MessageId::COMMON_CLOSE);
+                    let grip_node = layer_ui_kit::components::header::ids::phone_sheet_grip_node_id(parent);
+                    out.a11y(Some(parent), grip_node, || {
+                        phone_sheet_grip_a11y_node(close_label.as_ref(), grip_rect)
+                    });
+                }
+                res
             })
         })
     });
@@ -2032,6 +2072,7 @@ impl PhoneMenuComponent {
                     other => other,
                 };
                 let label = snap.settings.localization.text(MessageId::MENU_MAIN_MENU);
+                let close_label = snap.settings.localization.text(MessageId::COMMON_CLOSE);
                 let parts = out.with_accessibility(!presented.retiring, |out| out.with_interactive(!presented.retiring, |out| {
                     mount_phone_menu(out, ComponentKey::PhoneMenu, mount, &theme, &PhoneMenuContent {
                         view, sheet: presented.sample, sheet_transform: Some(presented.transform), filter_footer: try_bar,
@@ -2041,7 +2082,8 @@ impl PhoneMenuComponent {
                             direction: this.direction,
                             transform: state.allocator.id_for(PropertyTarget::DialogPage(layer_ui_kit::components::header::phone_menu::PHONE_MENU_NODE_ID)),
                         },
-                        page_swipe, rtl, page_key: PropertyTarget::PageLayer, close_width: view.close_width, viewport,
+                        page_swipe, rtl, page_key: PropertyTarget::PageLayer, close_width: view.close_width,
+                        close_label: close_label.as_ref(), viewport,
                         scroll: state.phone.menu_nav.scroll(), scrollbars: &scrollbars, pool: &state.allocator,
                         scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
                     }, &label)

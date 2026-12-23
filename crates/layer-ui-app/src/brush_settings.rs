@@ -120,15 +120,28 @@ pub(crate) fn naming_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId
 
 pub(crate) fn initial_focus_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
     let view = view(snap)?;
-    let fallback = if view.closes_from_header() { BrushItem::Close } else { BrushItem::SearchToggle };
+    let header_fallback = |has_search: bool| {
+        let item = if view.closes_from_header() {
+            Some(BrushItem::Close)
+        } else if has_search {
+            Some(BrushItem::SearchToggle)
+        } else if view.can_back {
+            Some(BrushItem::Library(LibraryItem::Back))
+        } else {
+            None
+        };
+        item.and_then(|item| OverlayPart::Form(part(item, FormTarget::Activate)).node())
+    };
     if view.page == LibraryPage::Library {
+        let has_search = view.library.is_some()
+            || view.drawer_picker.as_deref().is_some_and(|p| p.picker.has_search());
         return BrushLibraryHost::initial_focus_node(view)
-            .or_else(|| OverlayPart::Form(part(fallback, FormTarget::Activate)).node());
+            .or_else(|| header_fallback(has_search));
     }
     let section = view.sections.iter().position(|group| group.section == view.section);
     section
         .and_then(|index| OverlayPart::Form(part(BrushItem::Sections, FormTarget::Option(index))).node())
-        .or_else(|| OverlayPart::Form(part(fallback, FormTarget::Activate)).node())
+        .or_else(|| header_fallback(view.available))
 }
 
 pub(crate) fn open_pen_dynamics(state: &mut HostState, setting: &str) -> bool {
@@ -515,7 +528,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                     } else {
                         [0.0; 2]
                     };
-                    let (mut parts, tile_requests) = paint_panel(ctx, snap, out, mount, &sheet_theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node(), grip: local.grip_hit }, Some(content), bottom_clearance)?;
+                    let (mut parts, tile_requests) = paint_panel(ctx, snap, out, mount, &sheet_theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node(), grip: local.grip_hit, phone_sheet: true }, Some(content), bottom_clearance)?;
                     if let Some((bar, footer)) = filter_footer {
                         layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
                             out, &mut parts, ComponentKey::BrushSettings, mount, &sheet_theme, footer, bar, open_menu,
@@ -564,10 +577,11 @@ pub(crate) fn build_in_drawer(
     rect: Rect,
     parent: accesskit::NodeId,
     grip: Option<Rect>,
+    phone_sheet: bool,
     bottom_clearance: [f32; 2],
 ) {
     let Some(mount) = out.mount_id(&ComponentKey::BrushSettings) else { return };
-    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, theme, PanelHost::Embedded { parent, grip }, Some(rect), bottom_clearance) else {
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, theme, PanelHost::Embedded { parent, grip, phone_sheet }, Some(rect), bottom_clearance) else {
         return;
     };
     ctx.state().demand.borrow_mut().requested_tile_images.extend(tile_requests);
@@ -598,7 +612,10 @@ fn paint_panel(
     let tool = |brush: BrushItem, label, icon, enabled| PageButton {
         item: part(brush, FormTarget::Activate), label, icon: Some(icon), kind: PageButtonKind::Text, class: CapyButton::Standard, enabled,
     };
-    let close = tool(BrushItem::Close, &*view.close_tooltip, "layer-window-close-symbolic", true);
+    let close = PageButton {
+        kind: PageButtonKind::Close,
+        ..tool(BrushItem::Close, &*view.close_tooltip, "layer-window-close-symbolic", true)
+    };
     let section_node = ctk::a11y::keyed_node(FloatingPanelId::BrushSettings.node().0, "section");
     let page_motion = form.page(state.allocator.id_for(PropertyTarget::DialogPage(section_node)));
     let stack = Some(ctk::DialogPage {
