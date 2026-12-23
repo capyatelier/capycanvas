@@ -1384,17 +1384,29 @@ pub fn paint_brush_slider_preview<T, O>(
     );
     ctx.record_damage(card);
 
+    let bm = Rect::new(
+        card.max_x() - preview.bookmark.width - dx_bm,
+        card.y + dy + preview.bookmark.y,
+        preview.bookmark.width,
+        preview.bookmark.height,
+    );
+    let cap_x = card.x + preview.caption.x + dx_cap;
+    let cap_w = (bm.x - cap_x - m.spacing.xs).max(caption_w).min((bm.x - cap_x).max(0.0));
+    let cap = Rect::new(
+        cap_x,
+        card.y + dy + preview.caption.y,
+        cap_w,
+        preview.caption.height,
+    );
+    let lh = m.typography.body.line_height;
+    let cap_text = Rect::new(cap.x, cap.y + (cap.height - lh) * 0.5, cap.width, lh);
     let stamp = if fitted {
         let body_top = card.y + dy + preview.bookmark.height;
         let body_h = (card.max_y() - 8.0 - body_top).max(1.0);
         let max_d = preview.stamp.width.min((body_h - 8.0).max(1.0));
-        let d = superellipse_fit_square(card_w, card_h, body_top - card.y + body_h * 0.5, max_d, ctx.corner_curve());
-        Rect::new(
-            card.x + (card_w - d) * 0.5,
-            body_top + (body_h - d) * 0.5,
-            d,
-            d,
-        )
+        let center_y = (cap_text.max_y() + card.max_y()) * 0.5;
+        let d = superellipse_fit_square(card_w, card_h, center_y - card.y, max_d, ctx.corner_curve());
+        Rect::new(card.x + (card_w - d) * 0.5, center_y - d * 0.5, d, d)
     } else {
         bounds_to_rect(preview.stamp).translate(card.x + extra_w * 0.5, card.y)
     };
@@ -1428,22 +1440,6 @@ pub fn paint_brush_slider_preview<T, O>(
         });
     }
 
-    let bm = Rect::new(
-        card.max_x() - preview.bookmark.width - dx_bm,
-        card.y + dy + preview.bookmark.y,
-        preview.bookmark.width,
-        preview.bookmark.height,
-    );
-    let cap_x = card.x + preview.caption.x + dx_cap;
-    let cap_w = (bm.x - cap_x - m.spacing.xs).max(caption_w).min((bm.x - cap_x).max(0.0));
-    let cap = Rect::new(
-        cap_x,
-        card.y + dy + preview.caption.y,
-        cap_w,
-        preview.caption.height,
-    );
-    let lh = m.typography.body.line_height;
-    let cap_text = Rect::new(cap.x, cap.y + (cap.height - lh) * 0.5, cap.width, lh);
     ctx.declare(cap_text)
         .text(preview.text.as_str(), m.typography.body, c.text, TextAlign::Start)
         .text_tabular_nums(true)
@@ -2991,12 +2987,16 @@ mod tests {
                     arm_clearance >= today_arm_margin,
                     "{name}: bookmark plus arm clearance {arm_clearance:.2} < today {today_arm_margin:.2}",
                 );
-                if control == ToolbarControl::BrushStrengthSlider {
-                    let stamp_rect = scene.display_list.commands.iter().find_map(|cmd| match *cmd {
-                        DrawCmd::Image { texture_id: 77, rect, .. } => Some(rect),
-                        _ => None,
-                    }).expect("Strength preview dab rect");
-                    assert!(stamp_rect.width > 0.0 && stamp_rect.y >= bm.max_y(), "{name}: Strength dab must sit below header");
+                let stamp_rect = scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                    DrawCmd::Image { texture_id: 77, rect, .. } => Some(rect),
+                    _ => None,
+                }).expect("preview stamp rect");
+                if control == ToolbarControl::BrushSizeSlider {
+                    assert_eq!(stamp_rect, bounds_to_rect(base_preview.stamp).translate(card.x + expected_extra_w * 0.5, card.y), "{name}: Size stamp stays put");
+                } else {
+                    assert!(stamp_rect.width > 0.0 && stamp_rect.y >= text_rect.max_y().max(bm.max_y() - inset), "{name}: Strength dab must sit below the caption and bookmark glyph");
+                    let (above, below) = (stamp_rect.y - text_rect.max_y(), card.max_y() - stamp_rect.max_y());
+                    assert!((above - below).abs() <= 0.5, "{name}: dab gap below caption {above:.2} != gap above card bottom {below:.2}");
                     for corner in [
                         [stamp_rect.x, stamp_rect.y],
                         [stamp_rect.max_x(), stamp_rect.y],
