@@ -1544,7 +1544,7 @@ pub enum CapyButton {
     Tile,
     ImageChoice,
     CircleIcon,
-    ToggleChip,
+    Glyph,
     AccentToggle,
     ListRow,
     CompactAction,
@@ -2196,13 +2196,7 @@ impl ButtonCatalog for CapyTheme {
                 s.icon_size = m.icon.sm;
                 s.pad_x = m.spacing.sm;
             }
-            CapyButton::ToggleChip => {
-                s.radius = m.radius.control;
-                if sel {
-                    s.fill = c.selection;
-                    set_fg(&mut s, c.accent);
-                }
-            }
+            CapyButton::Glyph => {}
             CapyButton::ListRow => {
                 s.radius = m.drawer.row_radius;
                 if sel {
@@ -2283,7 +2277,7 @@ impl ButtonCatalog for CapyTheme {
             } else if hov {
                 s.fill = alpha_over(s.fill, c.accent_fg, ACCENT_BUTTON_HOVER_ALPHA);
             }
-        } else if !matches!(class, CapyButton::Destructive | CapyButton::SecondaryDestructive) && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response | CapyButton::Raised | CapyButton::ColorStrip)) {
+        } else if !matches!(class, CapyButton::Destructive | CapyButton::SecondaryDestructive | CapyButton::Glyph) && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response | CapyButton::Raised | CapyButton::ColorStrip)) {
             if pre {
                 s.fill = alpha_over(s.fill, c.text, press_a);
             } else if hov && !(class == CapyButton::Pill && sel) {

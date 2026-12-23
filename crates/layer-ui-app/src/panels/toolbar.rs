@@ -1071,8 +1071,8 @@ mod tests {
     }
 
     #[test]
-    fn sketch_brush_slider_preview_bookmark_toggles_through_delta_snapshots_with_matching_squircle_highlight() {
-        use ctk_scene::{DrawCmd, Radii, ShapeKind};
+    fn sketch_brush_slider_preview_bookmark_toggles_through_delta_snapshots_as_a_bare_glyph() {
+        use ctk_scene::DrawCmd;
         let vp = [1440.0, 900.0];
         let cases = [
             (Platform::Gtk, ctk::PointerSource::Mouse { button: MouseButton::Primary }),
@@ -1134,25 +1134,21 @@ mod tests {
                     matches!(part, PanelPart::Action { action, .. } if *action == bm_action).then_some(*r)
                 }).flatten()).expect("bookmark button hit rect");
                 let bm_center = [bm_rect.x + bm_rect.width * 0.5, bm_rect.y + bm_rect.height * 0.5];
-                let expected_radius = layer_ui::TileStyle::Medium.corner_radius();
-                let highlight_shape = |scene: &ctk_scene::SceneTransaction| {
-                    scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                        DrawCmd::QuadSdf { rect, radii, shape, fill, .. } if *rect == bm_rect && fill[3] > 0.0 => Some((*radii, *shape)),
-                        _ => None,
-                    })
-                };
+                let shaded = |scene: &ctk_scene::SceneTransaction| scene.display_list.commands.iter().any(|cmd| {
+                    matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. } if !rect.intersect(bm_rect).is_empty() && fill[3] > 0.0)
+                });
 
                 now += 10_000_000;
                 host.pointer_hover_with(Some(bm_center), Some(ctk::PointerSource::Mouse { button: MouseButton::Primary }), Default::default(), now);
                 let hovered = build(&mut host, &mut now, &mut seq).scene;
-                assert_eq!(highlight_shape(&hovered), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} unbookmarked hover shape");
+                assert!(!shaded(&hovered), "{platform:?}/{source:?}/{control:?} unbookmarked hover");
 
                 let mut fired = Vec::new();
                 now += 10_000_000;
                 let down_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, bm_center, vp, now));
                 fired.extend(publish(&mut host, &mut session, &mut snap, down_out, &mut now, &mut seq));
                 let pressed = build(&mut host, &mut now, &mut seq).scene;
-                assert_eq!(highlight_shape(&pressed), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} unbookmarked active shape");
+                assert!(!shaded(&pressed), "{platform:?}/{source:?}/{control:?} unbookmarked press");
                 now += 10_000_000;
                 let up_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, bm_center, vp, now));
                 fired.extend(publish(&mut host, &mut session, &mut snap, up_out, &mut now, &mut seq));
@@ -1160,14 +1156,14 @@ mod tests {
                 assert!(fired.contains(&bm_action), "{platform:?}/{source:?}/{control:?} toggle emitted");
                 assert_eq!(bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, binding).len(), 1, "{platform:?}/{source:?}/{control:?} published bookmark");
                 assert!(bookmarked.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-minus-symbolic")), "{platform:?}/{source:?}/{control:?} flips to minus");
-                assert_eq!(highlight_shape(&bookmarked), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} bookmarked rest shape");
+                assert!(!shaded(&bookmarked), "{platform:?}/{source:?}/{control:?} bookmarked rest");
 
                 fired.clear();
                 now += 10_000_000;
                 let down_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, bm_center, vp, now));
                 fired.extend(publish(&mut host, &mut session, &mut snap, down_out, &mut now, &mut seq));
                 let bm_pressed = build(&mut host, &mut now, &mut seq).scene;
-                assert_eq!(highlight_shape(&bm_pressed), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} bookmarked active shape");
+                assert!(!shaded(&bm_pressed), "{platform:?}/{source:?}/{control:?} bookmarked press");
                 now += 10_000_000;
                 let up_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, bm_center, vp, now));
                 fired.extend(publish(&mut host, &mut session, &mut snap, up_out, &mut now, &mut seq));
@@ -1292,6 +1288,11 @@ mod tests {
                     .collect();
                 let highlight = changed.iter().copied().min_by(|a, b| (a.0.width * a.0.height).total_cmp(&(b.0.width * b.0.height)))
                     .or_else(|| hover_quads.iter().copied().find(|q| approx(q.0, hit_rect)));
+                if is_bookmark {
+                    assert!(highlight.is_none(), "{preset:?}: the preview bookmark draws only its glyph: {highlight:?}");
+                    saw_slider_bookmark = true;
+                    continue;
+                }
                 let Some((hl_rect, _, hl_shape, hl_radii)) = highlight else { continue };
 
                 assert!(approx(hl_rect, hit_rect),
@@ -1309,7 +1310,6 @@ mod tests {
                     }
                 }
                 audited += 1;
-                saw_slider_bookmark |= is_bookmark;
             }
             now += 10_000_000;
             host.pointer_hover_with(None, None, Default::default(), now);

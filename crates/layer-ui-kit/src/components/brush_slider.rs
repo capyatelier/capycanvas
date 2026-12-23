@@ -1452,12 +1452,14 @@ pub fn paint_brush_slider_preview<T, O>(
 
     let bookmark = spec.show_bookmark.then(|| {
         let bm_icon = if spec.bookmarked { "layer-minus-symbolic" } else { "layer-plus-symbolic" };
-        Button::new(CapyButton::ToggleChip, bm)
-            .icon(bm_icon)
-            .icon_size(preview.icon)
-            .radius(preview.radius)
-            .state(spec.bookmark_state.with(Interaction::SELECTED, spec.bookmarked))
-            .paint_declared(ctx, theme)
+        ctx.press_surface("slider-bookmark", bm, spec.bookmark_state, theme.press(), |ctx, state| {
+            Button::new(CapyButton::Glyph, bm)
+                .icon(bm_icon)
+                .icon_size(preview.icon)
+                .radius(preview.radius)
+                .state(state)
+                .paint_declared(ctx, theme)
+        })
     });
 
     Some(BrushSliderPreviewLayout {
@@ -3107,6 +3109,87 @@ mod tests {
         assert!(card.x >= free_rect.x - 0.5 && card.max_x() <= free_rect.max_x() + 0.5);
         assert!(card.intersect(window_pill).is_empty(), "preview {card:?} overlapped window_pill {window_pill:?}");
         assert!(card.intersect(grid).is_empty(), "preview {card:?} overlapped grid {grid:?}");
+    }
+
+    #[test]
+    fn preview_bookmark_is_a_bare_caption_coloured_glyph_that_shrinks_on_contact() {
+        use ctk::{BuildInputs, Component, Components, CompositorMotionState, PodDamageTracker};
+        let loc = Localizer::shared(UiLanguage::English);
+        struct Probe<'a> {
+            theme: &'a CapyTheme,
+            loc: &'a Localizer,
+            bookmarked: bool,
+            layout: Option<BrushSliderPreviewLayout>,
+        }
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = Interaction;
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 0 }
+            fn can_reuse(&self) -> bool { false }
+            fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, u8, u8>) {
+                let state = inputs.read(|&s| s);
+                self.layout = paint_brush_slider_preview(ctx, self.theme, &BrushSliderPreviewSpec {
+                    control: ToolbarControl::BrushSizeSlider,
+                    tile_style: TileStyle::Medium,
+                    axis: Axis::Vertical,
+                    value: 45.0,
+                    handle_rect: Rect::new(12.0, 200.0, 28.0, 12.0),
+                    strip_rect: Rect::new(8.0, 120.0, 54.0, 258.0),
+                    viewport: Rect::new(0.0, 0.0, 800.0, 600.0),
+                    free_rect: None,
+                    stamp_texture: Some((77, 128, 128, 1.0, 1.0)),
+                    show_bookmark: true,
+                    bookmarked: self.bookmarked,
+                    bookmark_state: state,
+                    localizer: self.loc,
+                });
+            }
+        }
+        let run = |theme: &CapyTheme, bookmarked: bool, state: Interaction, reduced: bool| {
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.set_reduced_motion(reduced);
+            comps.push(Probe { theme, loc: &loc, bookmarked, layout: None });
+            let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_selected(&state, ([800.0, 600.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
+            let mut motion = CompositorMotionState::new();
+            let (scene, _) = asm.finalize([800.0, 600.0], 1, true, 10_000_000, &mut PodDamageTracker::new(), &mut motion);
+            let bookmark = comps.get(&0).unwrap().layout.and_then(|l| l.bookmark).expect("bookmark");
+            (scene, motion, bookmark)
+        };
+        let pressed = Interaction::CONTACT | Interaction::PRESSED;
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let (_, _, rest_cell) = run(&theme, false, Interaction::NONE, false);
+            for bookmarked in [false, true] {
+                let glyph = if bookmarked { "layer-minus-symbolic" } else { "layer-plus-symbolic" };
+                for (state, reduced) in [(Interaction::NONE, false), (Interaction::HOVER, false), (pressed, false), (pressed, true)] {
+                    let (scene, motion, cell) = run(&theme, bookmarked, state, reduced);
+                    let why = format!("dark={} bookmarked={bookmarked} state={state:?} reduced={reduced}", theme.palette.dark);
+                    let cmds = &scene.display_list.commands;
+                    assert_eq!(cell, rest_cell, "{why}: hit cell stays the full tile");
+                    assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, .. } if !rect.intersect(cell.rect).is_empty())), "{why}: no fill behind the glyph");
+                    let caption = cmds.iter().find_map(|c| match c { DrawCmd::TextRun(run) => Some(run.color), _ => None }).expect("caption");
+                    let (tint, transform) = cmds.iter().find_map(|c| match *c {
+                        DrawCmd::Icon { icon, tint, transform, .. } if icon.as_str() == glyph => Some((tint, transform)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{why}: {glyph}"));
+                    assert_eq!(tint, caption, "{why}: glyph matches caption colour");
+                    assert_eq!(caption, theme.palette.text.0, "{why}");
+                    if state.is_contacted() && !reduced {
+                        assert_eq!(motion.declared_scales().len(), 1, "{why}");
+                        let decl = motion.declared_scales()[0];
+                        let want = theme.press().scale_for(cell.rect);
+                        assert!((decl.target - want).abs() < 1e-5, "{why}");
+                        assert_eq!(transform, decl.transform, "{why}: glyph shrinks");
+                        assert_eq!(scene.transforms.world_scale(decl.transform), [want, want], "{why}");
+                    } else {
+                        assert!(motion.declared_scales().is_empty(), "{why}: no shrink");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
