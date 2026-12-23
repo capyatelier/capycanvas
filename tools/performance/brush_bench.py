@@ -289,7 +289,9 @@ def report_html(reports, failures=(), ladders=()):
                                  f"<th>Completed/s</th><th>Gap p99</th><th>Repeat thermal</th><th>Status</th></tr></thead><tbody>{''.join(minutes)}</tbody></table>")
                 variants.extend((minute, f"minute {minute['minute']}") for minute in row["minutes"])
             for variant, label in variants:
-                if variant is None or (variant["status"] == "pass" and (not diagnostic or label != "steady")):
+                if variant is None or (variant["status"] == "pass" and label != "steady"):
+                    continue
+                if variant["status"] == "pass" and not diagnostic and row["observation_source"] != "gpu_done":
                     continue
                 resolved = row["resolved_size_px"]
                 size = f"{resolved:g} px" if resolved is not None else "unresolved size"
@@ -304,6 +306,8 @@ def report_html(reports, failures=(), ladders=()):
                     status = variant["verdicts"].get(metric)
                     if measured is not None:
                         metric_name = METRIC_NAMES[metric]
+                        if metric == "fresh_per_s" and row["observation_source"] == "gpu_done":
+                            metric_name = "Refresh-binned fresh/s"
                         if row["preview_biased"] and metric in PREVIEW_BIASED_METRICS:
                             metric_name += " (possibly preview-biased)"
                         values.append(f"<li class=\"{'pass' if status is True else 'miss' if status is False else 'unscored'}\">{metric_name} "
@@ -329,12 +333,14 @@ def report_html(reports, failures=(), ladders=()):
                                     f"present {late['present_id']}</li>" for late in largest)
                 phase_text = ("<p>GPU phase timings unavailable on this device.</p>"
                               if report["meta"]["device"].get("phases_unavailable") is True else "")
+                completion_text = (f"<p>Raw completions/s {format_number(variant['completions_per_s'])}</p>"
+                                   if row["observation_source"] == "gpu_done" else "")
                 destination = diagnostics if diagnostic else details
                 destination.append(f"<details><summary>{escape(title)} <strong>{variant['status']}</strong></summary>"
                                f"<ul>{''.join(values)}</ul><p>Late updates — {escape(causes)}</p>"
                                f"<ul>{issues}</ul>{layer_text}<p>Timing source: {escape(row['observation_source'])}; "
                                f"confirmed coverage {row['coverage']['confirmed_fraction']:.1%}; "
-                               f"completed canvas/s {format_number(variant['completed_canvas_per_s'])}</p>{phase_text}"
+                               f"completed canvas/s {format_number(variant['completed_canvas_per_s'])}</p>{completion_text}{phase_text}"
                                f"<ul>{late_rows}</ul>"
                                f"<p>{escape(report['directory'])}</p></details>")
     devices = sorted(devices)

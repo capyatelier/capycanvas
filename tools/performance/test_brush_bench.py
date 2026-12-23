@@ -16,7 +16,7 @@ from bench_analyze import quantile
 from brush_bench_plan import DEEP_NAMES, LADDER_SIZES, brushes, make_plan, read_plan, select_named, write_plan
 from brush_bench_results import (
     FRAME_FLOAT, FRAME_INT, FRAME_TEXT, INVALID_EVENTS, SAMPLE_FLOAT, SAMPLE_INT, SAMPLE_TEXT,
-    late_cause, reduce, ladder_placement, summarize, sweep_targets,
+    late_cause, reduce, ladder_placement, summarize, sweep_targets, motion_metrics,
 )
 
 MS = 1_000_000
@@ -500,6 +500,55 @@ def test_t8_gpen_rate_allows_one_frame_per_contact_edge(missing_updates, expecte
     assert result["verdicts"]["fresh_per_s"] is expected
     assert result["completed_canvas_rate_met"] is expected
     assert (result["margins"]["fresh_per_s"] >= 0) is expected
+
+
+def test_tcl_gpu_done_bins_the_captured_completion_windows_at_refresh():
+    fixture = json.loads((Path(__file__).parent / "fixtures/brush-bench-tcl-refresh.json").read_text())
+    refresh = fixture["refresh_hz"]
+    contacts = []
+    for index, (record, expected) in enumerate(zip(fixture["contacts"], (356, 355, 355))):
+        start = (index + 1) * 20 * SECOND + 123456789
+        end = start + record["duration_ns"]
+        rows = [dict(t_ns=start + offset, ink_through_ns=start + offset, canvas_update=1,
+                     tile_misses=0, present_id=i, gpu_ms=None, owner_ms=0, engine_ms=0,
+                     render_cpu_ms=0, phases="", submit_ns=start + offset, handoff_ns=start + offset,
+                     gpu_done_ns=start + offset, shown_ns=start + offset)
+                for i, offset in enumerate(record["completion_offsets_ns"], 1)]
+        windows = [(start, end)]
+        binned, raw, duration, gaps, stalls, _ = motion_metrics(
+            rows, windows, windows, [], [], 1000 / refresh, refresh, "gpu_done", False)
+        shown, shown_raw, shown_duration, shown_gaps, _, _ = motion_metrics(
+            rows, windows, windows, [], [], 1000 / refresh, refresh, "shown", False)
+        assert binned == expected
+        assert abs(binned - record["scanouts"]) <= 3
+        assert raw == shown == shown_raw == len(record["completion_offsets_ns"])
+        assert duration == shown_duration == record["duration_ns"] / 1e9
+        assert gaps == shown_gaps
+        contacts.append(dict(contact=str(index), moving_s=duration, completed_moving_s=duration,
+                             planned_moving_s=6, fresh_updates=binned, fresh_completions=raw,
+                             completed_updates=raw, gaps_ms=gaps, lag_ms=[20], age_ms=[20],
+                             first_ink_ms=20, finish_ms=30, next_contact=False, next_ink_ms=None,
+                             trailing_stalls=stalls, missing_indices=[], late=[]))
+    result = summarize(contacts, True, sweep_targets("low", refresh))
+    assert result["fresh_updates"] == 1066
+    assert result["metrics"]["fresh_per_s"] == pytest.approx(1066 / result["moving_s"])
+    assert result["completions_per_s"] == pytest.approx(2153 / result["moving_s"])
+    assert result["metrics"]["fresh_per_s"] < 60 < result["completions_per_s"]
+    assert result["verdicts"]["fresh_per_s"] is False
+
+
+def test_gpu_done_report_shows_binned_and_raw_rates(tmp_path):
+    case = Case(tmp_path, shown=False)
+    for repeat in range(3):
+        case.stroke(repeat, (10 + repeat * 10) * SECOND, step=8)
+    case.write()
+    report = reduce(tmp_path)
+    row = report["runs"][0]
+    assert row["observation_source"] == "gpu_done"
+    assert row["metrics"]["fresh_per_s"] < row["completions_per_s"]
+    html = cli.report_html([report])
+    assert "Refresh-binned fresh/s" in html
+    assert "Raw completions/s" in html
 
 
 def test_repeat_spread_marks_rerun(tmp_path):

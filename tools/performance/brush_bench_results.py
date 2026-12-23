@@ -432,6 +432,8 @@ def motion_metrics(rows, windows, planned, holds, events, budget, refresh, sourc
     fresh = [row for row in fresh_updates(rows) if not held_mark(row["ink_through_ns"], holds)]
     measured = []
     count = trailing_stalls = 0
+    periods = set() if source == "gpu_done" and fresh else None
+    phase = fresh[0]["t_ns"] if periods is not None else None
     gaps, late = [], []
     for index, ((begin, end), (planned_begin, planned_end)) in enumerate(zip(windows, planned)):
         interval = [row for row in fresh if begin <= row["t_ns"] <= end
@@ -440,6 +442,8 @@ def motion_metrics(rows, windows, planned, holds, events, budget, refresh, sourc
             begin = interval[0]["t_ns"]
         measured.append((begin, end))
         count += len(interval)
+        if periods is not None:
+            periods.update(math.floor((row["t_ns"] - phase) * refresh / 1e9) for row in interval)
         if end - (interval[-1]["t_ns"] if interval else begin) > 100 * NS_MS:
             trailing_stalls += 1
         history = [interval[0]["tile_misses"]] if interval and interval[0]["tile_misses"] is not None else []
@@ -459,7 +463,7 @@ def motion_metrics(rows, windows, planned, holds, events, budget, refresh, sourc
                              "gpu_done_ns": frame["gpu_done_ns"], "shown_ns": frame["shown_ns"]})
             if frame["tile_misses"] is not None:
                 history = (history + [frame["tile_misses"]])[-10:]
-    return count, span_seconds(measured), gaps, trailing_stalls, late
+    return len(periods) if periods is not None else count, count, span_seconds(measured), gaps, trailing_stalls, late
 
 
 def held_mark(mark, holds):
@@ -486,7 +490,7 @@ def measure_contact(samples, rows, done_rows, finals, unpainted_spans, events, r
     rows = limit_to_stroke(rows, samples)
     done_rows = limit_to_stroke(done_rows, samples)
     fresh = fresh_updates(rows)
-    count, duration, gaps, trailing, late = motion_metrics(rows, windows, planned_windows, holds, events, 1000 / rate, refresh, source, timestamps)
+    count, completions, duration, gaps, trailing, late = motion_metrics(rows, windows, planned_windows, holds, events, 1000 / rate, refresh, source, timestamps)
     updates = [row for row in done_rows if row["canvas_update"]]
     done_start = updates[0]["t_ns"] if updates else None
     done_windows = [(max(begin, done_start), end) if done_start is not None else (begin, end)
@@ -513,6 +517,7 @@ def measure_contact(samples, rows, done_rows, finals, unpainted_spans, events, r
         "planned_down_ns": samples[0]["time_ns"], "planned_up_ns": samples[-1]["time_ns"],
         "planned_hold_s": span_seconds(holds),
         "planned_moving_s": span_seconds(planned_windows), "moving_s": duration, "fresh_updates": count,
+        "fresh_completions": completions if source == "gpu_done" else None,
         "completed_updates": completed, "completed_moving_s": span_seconds(done_windows), "gaps_ms": gaps,
         "trailing_stalls": trailing, "lag_ms": lag, "age_ms": age, "first_ink_ms": first_ink,
         "finish_ms": (final["t_ns"] - up) / NS_MS if final else None,
@@ -529,6 +534,10 @@ def summarize(contacts, score_rate, limits):
     completed_duration = sum(contact["completed_moving_s"] for contact in contacts)
     planned = sum(contact["planned_moving_s"] for contact in contacts)
     fresh = sum(contact["fresh_updates"] for contact in contacts)
+    completions = [contact.get("fresh_completions") for contact in contacts]
+    completion_rate = None
+    if contacts and all(count is not None for count in completions):
+        completion_rate = sum(completions) / duration if duration else 0 if planned else None
     completed = sum(contact["completed_updates"] for contact in contacts)
     metric = {
         "fresh_per_s": fresh / duration if duration else 0 if planned else None,
@@ -574,6 +583,7 @@ def summarize(contacts, score_rate, limits):
         margin = None
     return {
         "contacts": len(contacts), "planned_moving_s": planned, "moving_s": duration, "fresh_updates": fresh,
+        "completions_per_s": completion_rate,
         "completed_updates": completed, "completed_canvas_per_s": completed / completed_duration if completed_duration else None,
         "completed_canvas_rate_met": (completed >= completed_duration * limits["fresh_per_s"] - len(contacts)
                                       if score_rate and completed_duration else None),
