@@ -66,7 +66,7 @@ pub enum BackGesture {
     Cancelled,
 }
 
-pub type PresentedScene<'a> = (u64, Option<&'a [ctk::PresentedScroll]>);
+pub type PresentedScene<'a> = (u64, Option<&'a [ctk::PresentedScroll]>, Option<&'a [(ctk_scene::TransformId, [f32; 2])]>);
 
 #[derive(Clone, Debug)]
 pub struct BuiltScene {
@@ -245,9 +245,9 @@ pub(crate) struct LayoutTree {
     pub(crate) sampled_transform_offsets: Option<TransformOffsets>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
-    pub(crate) sheet_edge: Option<crate::phone::SheetEdge>,
     pub(crate) sheet_outline: Option<(layer_ui::Bounds, Option<layer_ui::Bounds>)>,
     pub(crate) content_dismissal: Option<(u64, ContentDismissalTarget)>,
+    pub(crate) sheet_extent: Option<(layer_ui::PhoneSheetKind, f32)>,
 }
 impl Default for LayoutTree {
     fn default() -> Self {
@@ -274,9 +274,9 @@ impl Default for LayoutTree {
             sampled_transform_offsets: None,
             semantics: None,
             menu_a11y: None,
-            sheet_edge: None,
             sheet_outline: None,
             content_dismissal: None,
+            sheet_extent: None,
         }
     }
 }
@@ -1083,9 +1083,13 @@ impl WorkspaceHost {
             || self.state.phone.has_open_slider_preview()
             || self.state.panels.has_toolbar_preview()
     }
-    fn input_layout_at(&mut self, seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> Option<Arc<LayoutTree>> {
-        let layout = if seq == 0 { &self.state.layout } else { self.inputs.at(seq)? }.clone();
-        layout.scroll_hit_offsets((seq == 0).then_some(&self.state), captured, &mut self.scroll_offsets);
+    fn input_layout_at(&mut self, (seq, captured, captured_transforms): PresentedScene<'_>) -> Option<Arc<LayoutTree>> {
+        let mut layout = if seq == 0 { &self.state.layout } else { self.inputs.at(seq)? }.clone();
+        let (sc, tr) = if seq == 0 { (None, None) } else { (captured, captured_transforms) };
+        layout.scroll_hit_offsets((seq == 0).then_some(&self.state), sc, &mut self.scroll_offsets);
+        if let Some(transforms) = tr.filter(|offs| !offs.is_empty()) && layout.hits.transform_offsets() != transforms {
+            Arc::make_mut(&mut Arc::make_mut(&mut layout).hits).set_transform_offsets(transforms);
+        }
         Some(layout)
     }
     fn presented_input_layout(&mut self) -> Arc<LayoutTree> {
@@ -1125,6 +1129,12 @@ impl WorkspaceHost {
     pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> { self.state.retained_hover() }
     pub fn platform(&self) -> Platform { self.state.platform }
     pub(crate) fn latest_layout(&self) -> &LayoutTree { &self.state.layout }
+    #[cfg(test)]
+    pub(crate) fn sheet_rect(&self, now_ns: u64) -> Option<Rect> {
+        let layout = &self.state.layout;
+        let phone = layout.resolved.as_ref()?.phone.as_ref()?;
+        self.state.phone.sheet.edge(phone, self.state.phone.keyboard_focused, layout.theme.as_ref()?, now_ns).map(|e| e.rect)
+    }
     pub fn hit_probe(&self, pts: &[[f32; 2]]) -> Vec<Option<String>> {
         let presented = self.presented_layout();
         let layout = presented.as_ref().unwrap_or(&self.state.layout);
@@ -1275,8 +1285,8 @@ impl WorkspaceHost {
         let snap = self.state.snapshot.clone()?;
         let target = match scene {
             None => layer_ui::FileDropTarget::Canvas,
-            Some((seq, captured)) => {
-                let layout = self.input_layout_at(seq, captured)?;
+            Some(scene) => {
+                let layout = self.input_layout_at(scene)?;
                 ctk::drop_target_at(&layout.hits, &self.scroll_offsets, pos, |hit| layout.parts.file_drop_target(&layout.hits, &self.scroll_offsets, hit, pos))
                     .or_else(|| (!crate::overlays::modal_open(&snap) && names.is_some_and(|n| n.iter().any(|f| {
                         let p = std::path::Path::new(f);
@@ -1322,7 +1332,7 @@ impl WorkspaceHost {
         let lane = ctk::ContactLane::of(claim.source);
         if self.components.has_lane_capture(lane) { return UiEventOutcome::default(); }
         let geometry_seq = if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
-        let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }).or_else(|| self.input_layout_at(0, None)) else {
+        let Some(layout) = self.input_layout_at((geometry_seq, captured, None)).or_else(|| self.input_layout_at((0, None, None))) else {
             return UiEventOutcome::default();
         };
         let Some(binding) = self.state.phone.sheet.active().and_then(|kind| crate::phone::sheet_grip_binding(&layout.hits, &layout.parts, kind)) else {
@@ -2099,12 +2109,15 @@ impl WorkspaceHost {
         })
     }
     pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
+        self.secondary_click_for_sample(event, (scene_seq, captured, None))
+    }
+    pub fn secondary_click_for_sample(&mut self, event: SecondaryClickEvent, (scene_seq, captured, transforms): PresentedScene<'_>) -> UiEventOutcome {
         let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
         if let Some(out) = self.record_modifier_secondary_click(event.source, event.modifiers) {
             return merge_snapped_outcome(snapped, out);
         }
         let geometry_seq = if snapped.is_some() { 0 } else if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
-        let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
+        let Some(layout) = self.input_layout_at((geometry_seq, captured, transforms)) else {
             return snapped.unwrap_or_default();
         };
         self.pending_layer_context = None;
@@ -2705,10 +2718,13 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn scroll_event_for_scene(&mut self, scroll: ScrollInput, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
+        self.scroll_event_for_sample(scroll, (scene_seq, captured, None))
+    }
+    pub fn scroll_event_for_sample(&mut self, scroll: ScrollInput, (scene_seq, captured, transforms): PresentedScene<'_>) -> UiEventOutcome {
         let now_ns = scroll.now_ns;
         let revealed = self.state.shell.observe_wheel(now_ns);
         let seq = if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
-        let Some(layout) = self.input_layout_at(seq, if seq == 0 { None } else { captured }) else { return UiEventOutcome { needs_rebuild: revealed, ..UiEventOutcome::default() }; };
+        let Some(layout) = self.input_layout_at((seq, captured, transforms)) else { return UiEventOutcome { needs_rebuild: revealed, ..UiEventOutcome::default() }; };
         let focused = self.components.focused_node();
         let win = ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
             |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns));
@@ -2925,15 +2941,9 @@ impl WorkspaceHost {
         } else {
             self.inputs.presented_seq()
         };
-        let Some(mut layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
+        let Some(mut layout) = self.input_layout_at((geometry_seq, captured, captured_transforms)) else {
             return snapped.unwrap_or_default();
         };
-        if geometry_seq != 0
-            && let Some(transforms) = captured_transforms.filter(|offs| !offs.is_empty())
-            && layout.hits.transform_offsets() != transforms
-        {
-            Arc::make_mut(&mut Arc::make_mut(&mut layout).hits).set_transform_offsets(transforms);
-        }
         if down
             && !use_current_layout
             && geometry_seq != 0
@@ -2944,7 +2954,7 @@ impl WorkspaceHost {
                 .any(|(_, target)| self.components.mounts().key_of(target.mount) == Some(&ComponentKey::TransitionBackdrop))
         {
             use_current_layout = true;
-            let Some(current) = self.input_layout_at(0, None) else {
+            let Some(current) = self.input_layout_at((0, None, None)) else {
                 return snapped.unwrap_or_default();
             };
             layout = current;

@@ -116,10 +116,10 @@ impl Component for CapyComponent {
     type Msg = AppIntent;
 
     fn directional_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent) -> Option<ctk::DirectionalClaim<Self>> {
-        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev).or_else(|| crate::phone::sheet_edge_claim(ctx, leaf, rect, ev,
-            crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev)
-                .or_else(|| crate::phone::phone_pager_claim(ctx, leaf, rect, ev))
-                .or_else(|| crate::phone::phone_menu_swipe_claim(ctx, leaf, rect, ev))))
+        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev)
+            .or_else(|| crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev))
+            .or_else(|| crate::phone::phone_pager_claim(ctx, leaf, rect, ev))
+            .or_else(|| crate::phone::phone_menu_swipe_claim(ctx, leaf, rect, ev))
     }
     fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
@@ -158,6 +158,28 @@ impl Component for CapyComponent {
             return None;
         }
         layout.scroll_bindings.get(&layout.parts.scroll_key(*hit)?).copied()
+    }
+    fn scroll_parent(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ScrollParentDecl> {
+        crate::phone::sheet_scroll_parent(ctx, hit)
+    }
+    fn admits_scroll_parent(
+        ctx: &CapyEventCtx<'_>,
+        parent: &RoutedHit<LocalHit, ComponentKey>,
+        leaf: &RoutedHit<LocalHit, ComponentKey>,
+        leaf_rect: Rect,
+        leaf_offers: ctk::LeafOffers,
+        ev: &ctk::PointerEvent,
+        decl: ctk::ScrollParentDecl,
+    ) -> bool {
+        crate::phone::admits_sheet_scroll_parent(ctx, parent, leaf, leaf_rect, leaf_offers, ev, decl)
+    }
+    fn with_scroll_parent<R>(
+        &mut self,
+        ctx: &mut CapyEventCtx<'_>,
+        hit: &LocalHit,
+        f: impl FnOnce(&mut dyn ctk::ScrollParent<AppIntent>) -> R,
+    ) -> Option<R> {
+        crate::phone::with_sheet_scroll_parent(ctx, hit, f)
     }
     fn takes_wheel(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         use crate::panels::PanelPart as P;
@@ -220,7 +242,7 @@ impl Component for CapyComponent {
                 use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
                 return match part {
                     M::Outside => L::NONE,
-                    M::Page => R::swipe_handle(ctk::GestureAxis::Horizontal).into(),
+                    M::Page | M::Body => G::NONE.into(),
                     _ => G::TAP_YIELDING_DRAGS.into(),
                 };
             }
@@ -2012,13 +2034,15 @@ pub(crate) fn build_scene_inner(
         _ => (None, None),
     };
     scene.hit_regions.9 = presented_content_dismissal.map(Box::new);
+    let sheet_extent = resolved_owned.as_deref().and_then(|r| r.phone.as_ref())
+        .and_then(|phone| state.phone.sheet.built_viewport_extent(phone, state.phone.keyboard_focused, now_ns));
     state.layout = Arc::new(crate::host::LayoutTree {
         theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, usable_viewport,
-        scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None, semantics: None, menu_a11y: None, sheet_edge,
-        sheet_outline, content_dismissal,
+        scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None,
+        semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal,
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(

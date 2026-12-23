@@ -37,9 +37,10 @@ use layer_ui_kit::components::header::{CanvasBarTarget, PhoneFooterTarget};
 use layer_ui_kit::components::phone_sheet::{
     EDGE_SHEET_FILTER_FOOTER_HEIGHT, EdgeSheetRetainedKey, EdgeSheetSample, NameBarFade,
     WORKSPACE_NAME_BAR_HEIGHT, WorkspaceNameBarState, edge_sheet_axis_sign,
-    edge_sheet_filter_covered, edge_sheet_retained_key, paint_edge_sheet,
-    phone_menu_swipe_settle_spec, phone_pager_axis, phone_pager_settle_spec, phone_pager_stride,
-    phone_sheet_grip_a11y_node, workspace_name_dot_offset, workspace_name_label_offset,
+    edge_sheet_filter_covered, edge_sheet_retained_key, edge_sheet_scroll_parent,
+    paint_edge_sheet, phone_menu_swipe_settle_spec, phone_pager_axis, phone_pager_settle_spec,
+    phone_pager_stride, phone_sheet_grip_a11y_node, workspace_name_dot_offset,
+    workspace_name_label_offset,
 };
 use layer_ui_kit::{CAPY_METRICS, CapyTheme, bounds_to_rect, rect_to_bounds};
 
@@ -83,7 +84,9 @@ pub(crate) struct PhoneSheetHost {
     retiring: Option<(PhoneSheetKind, Arc<UiSnapshot>)>,
     natural_open: Cell<Option<(PhoneSheetKind, f32)>>,
     slide_extent: Option<f32>,
-    grip_sheet_serial: Option<u64>,
+    chain_revision: Option<u64>,
+    held_sheet_serial: Option<u64>,
+    held_lane: Option<ContactLane>,
     last_kb_expanded: bool,
     last_policy: Option<PhoneSheetPolicy>,
     stop_before_search: Option<usize>,
@@ -97,7 +100,9 @@ impl Default for PhoneSheetHost {
             retiring: None,
             natural_open: Cell::new(None),
             slide_extent: None,
-            grip_sheet_serial: None,
+            chain_revision: None,
+            held_sheet_serial: None,
+            held_lane: None,
             last_kb_expanded: false,
             last_policy: None,
             stop_before_search: None,
@@ -153,6 +158,38 @@ impl PhoneSheetHost {
     pub(crate) fn active(&self) -> Option<PhoneSheetKind> { self.active }
     pub(crate) fn is_open(&self) -> bool { self.active.is_some() }
     pub(crate) fn is_held(&self) -> bool { self.track.is_held() }
+    pub(crate) fn is_owned_by(&self, source: ctk::PointerSource) -> bool { self.track.is_owned_by(source) }
+    pub(crate) fn chain_revision(&self) -> Option<u64> { self.chain_revision }
+    pub(crate) fn held_sheet_serial(&self) -> Option<u64> { self.held_sheet_serial }
+    fn clear_hold(&mut self) -> Option<u64> {
+        self.chain_revision = None;
+        self.held_lane = None;
+        self.held_sheet_serial.take()
+    }
+    pub(crate) fn built_viewport_extent(&self, phone: &PhoneLayout, kb: bool, now_ns: u64) -> Option<(PhoneSheetKind, f32)> {
+        let kind = self.active?;
+        let policy = self.policy(phone, kind, kb);
+        let live_ext = SheetTrack::sample(&self.track, now_ns);
+        let slide_ext = self.slide_extent_for(&policy);
+        Some((kind, EdgeSheetSample::retained_extent_for(&policy, slide_ext, live_ext)))
+    }
+    pub(crate) fn cancel_held_before_replace(
+        &mut self, phone: Option<&PhoneLayout>, kb: bool, now_ns: u64, reduced: bool,
+    ) -> Option<ContactLane> {
+        if !self.track.is_held() {
+            return self.held_lane.take();
+        }
+        if let Some(source) = self.track.contact() {
+            let spec = phone.zip(self.active).map_or_else(
+                || SettleSpec::stops(vec![0.0], CAPY_METRICS.phone_motion.edge_sheet_spring, CAPY_METRICS.phone_motion.edge_sheet_fling),
+                |(phone, kind)| Self::settle_spec(&self.policy(phone, kind, kb)),
+            );
+            let _ = self.track.cancel_owned(&spec, source, now_ns, reduced);
+        }
+        let lane = self.held_lane;
+        let _ = self.clear_hold();
+        lane
+    }
     pub(crate) fn retiring_kind(&self) -> Option<PhoneSheetKind> { self.retiring.as_ref().map(|(k, _)| *k) }
     pub(crate) fn has_motion(&self, now_ns: u64) -> bool { self.track.settling(now_ns) }
     pub(crate) fn owns(&self, pred: impl FnOnce(PhoneSheetKind) -> bool) -> bool {
@@ -261,7 +298,8 @@ impl PhoneSheetHost {
     ) {
         let kb = flags.kb;
         let Some(phone) = phone else {
-            (self.active, self.retiring, self.slide_extent, self.grip_sheet_serial) = (None, None, None, None);
+            (self.active, self.retiring, self.slide_extent) = (None, None, None);
+            let _ = self.clear_hold();
             self.track.snap_to(0, 0.0);
             self.last_policy = None;
             return;
@@ -275,7 +313,8 @@ impl PhoneSheetHost {
             (Some(old), None) => {
                 let policy = self.policy(phone, old, kb);
                 let live_ext = SheetTrack::sample(&self.track, now_ns);
-                (self.active, self.grip_sheet_serial, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, None, false, None, None);
+                (self.active, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, false, None, None);
+                let _ = self.clear_hold();
                 if reduced || live_ext <= 0.5 {
                     (self.retiring, self.slide_extent) = (None, None);
                     self.track.snap_to(0, 0.0);
@@ -293,7 +332,8 @@ impl PhoneSheetHost {
                 let next_kb = prev_kind.is_none() && kb;
                 let policy = self.policy(phone, new, next_kb);
                 let prev_started_expanded = prev_kind.is_some_and(|k| self.policy(phone, k, kb).starts_expanded);
-                (self.retiring, self.active, self.grip_sheet_serial) = (None, Some(new), None);
+                (self.retiring, self.active) = (None, Some(new));
+                let _ = self.clear_hold();
                 (self.last_kb_expanded, self.last_policy, self.stop_before_search) = (kb && phone.keyboard > 0.0, Some(policy.clone()), None);
                 let max_stop = policy.stops.len().saturating_sub(1);
                 let open_ext = policy.stops.get(1).copied().unwrap_or(1.0);
@@ -396,7 +436,8 @@ impl PhoneSheetHost {
             let (axis, sign) = edge_sheet_axis_sign(policy.edge);
             if !self.track.begin_grip(kind, ev, axis, sign) { return Update::ignored(); }
             self.slide_extent = Some(open_ext);
-            self.grip_sheet_serial = presented_serial;
+            self.held_sheet_serial = presented_serial;
+            self.held_lane = Some(ContactLane::of(ev.source));
             return Update::consumed().with_capture();
         }
         match self.track.grip_pointer(&spec, ev, reduced) {
@@ -404,16 +445,19 @@ impl PhoneSheetHost {
             SheetTrackStep::Held => Update::consumed().with_capture(),
             SheetTrackStep::Moved => Update::consumed().with_rebuild(),
             SheetTrackStep::Tapped => {
-                self.grip_sheet_serial = None;
+                let _ = self.clear_hold();
                 self.slide_extent = Some(open_ext);
                 self.animate_stop(&policy, policy.tap_toggle_stop(self.track.stop()), ev.now_ns, reduced);
                 Update::consumed().with_release().with_rebuild()
             }
-            SheetTrackStep::Released { stop: 0, .. } => Update::intent(AppIntent::from(UiAction::Phone {
-                action: PhoneAction::DismissSheet { sheet: self.grip_sheet_serial.take() },
-            })).with_release().with_rebuild(),
+            SheetTrackStep::Released { stop: 0, .. } => {
+                let sheet = self.clear_hold();
+                Update::intent(AppIntent::from(UiAction::Phone {
+                    action: PhoneAction::DismissSheet { sheet },
+                })).with_release().with_rebuild()
+            }
             SheetTrackStep::Released { .. } | SheetTrackStep::Cancelled => {
-                self.grip_sheet_serial = None;
+                let _ = self.clear_hold();
                 Update::consumed().with_release().with_rebuild()
             }
         }
@@ -572,11 +616,11 @@ struct PhoneMenuSwipeHost {
 }
 
 impl PhoneMenuSwipeHost {
-    fn begin(&mut self, key: u64, route: PhoneMenuRoute, menu_serial: u64, width: f32, rtl: bool, start: SwipeClaimStart) {
+    fn begin(&mut self, key: u64, source: ctk::PointerSource, route: PhoneMenuRoute, menu_serial: u64, width: f32, rtl: bool, start: SwipeClaimStart) {
         let width = width.max(1.0);
         let initial = PageSwipeTrack::sample(&self.track, start.now_ns).clamp(0.0, width);
         (self.route, self.menu_serial, self.width, self.held_lane) = (Some(route), Some(menu_serial), width, Some(start.lane));
-        self.track.press_from(key, start.origin[0], SwipeDirection::from_rtl_back(rtl).sign(), initial, start.device_ns, start.now_ns);
+        self.track.press_owned(key, source, start.origin[0], SwipeDirection::from_rtl_back(rtl).sign(), initial, start.device_ns, start.now_ns);
     }
     fn step(&mut self, now_ns: u64) -> bool {
         let d = self.track.finish(now_ns);
@@ -833,6 +877,8 @@ impl PhoneHostState {
         self.last_turn_generation = next.phone_turn_generation;
         let reset = active_phone != self.last_phone_active || (active_phone && next_landscape != self.last_landscape) || turned;
         if reset {
+            let sheet_lane = self.sheet.cancel_held_before_replace(phone, flags.kb, now_ns, reduced);
+            self.mark_lane(sheet_lane);
             self.mark_lane(self.pager.held_lane);
             self.mark_lane(self.menu_swipe.held_lane);
             self.mark_lane(self.slider_held_lane);
@@ -857,6 +903,14 @@ impl PhoneHostState {
             || (next_drawer.is_none() && self.sheet.retiring_kind().is_none())
         {
             self.drawer_scroll.sync_offset(0.0, None);
+        }
+        if self.sheet.is_held()
+            && (active_sheet_in(next) != self.sheet.active()
+                || self.sheet.held_sheet_serial().is_some_and(|s| s != next.layout.phone.sheet_serial)
+                || self.sheet.chain_revision().is_some_and(|rev| next.phone_sheet_edge_revision != Some(rev)))
+        {
+            let sheet_lane = self.sheet.cancel_held_before_replace(phone, flags.kb, now_ns, reduced);
+            self.mark_lane(sheet_lane);
         }
         self.sheet.sync_snapshot(prev, next, phone, flags, now_ns, reduced);
         self.pager.sync_snapshot(next, phone, now_ns, reduced);
@@ -1042,6 +1096,44 @@ pub(crate) fn paint_phone_sheet<R>(
     (presented, res)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_overlay_phone_sheet<R>(
+    out: &mut CapyPaintCtx<'_>, state: &HostState, theme: &CapyTheme, phone: &PhoneLayout,
+    kind: PhoneSheetKind, snap: &UiSnapshot, now_ns: u64,
+    owner: ComponentKey, mount: ctk::MountId, dialog_node: accesskit::NodeId,
+    grip_item: crate::dialogs::DialogItem, grip_cursor: Option<ctk_scene::CursorIcon>, skip_retiring_grip: bool,
+    content: impl FnOnce(&mut CapyPaintCtx<'_>, &PresentedPhoneSheet, &EdgeSheetSample, Rect, LocalHit) -> Option<(ctk::PartTable<OverlayPart>, R)>,
+) -> (PresentedPhoneSheet, Option<(ctk::PartTable<OverlayPart>, R)>) {
+    let open_menu = crate::overlays::open_canvas_menu(state);
+    let body_key = OverlayPart::EdgeSheetBody.part_key();
+    let grip_part = OverlayPart::Form(layer_ui_kit::components::form::FormPart {
+        item: grip_item,
+        target: layer_ui_kit::components::form::FormTarget::Activate,
+    });
+    paint_phone_sheet(out, state, theme, phone, kind, snap, now_ns, true, |out, presented, local, rect, filter_footer| {
+        let body_region = local.hit_body(out, LocalHit::probe(mount, body_key));
+        out.with_hit_parent(Some(body_region), |out| {
+            let (mut parts, extra) = content(out, presented, local, rect, LocalHit::probe(mount, grip_part.part_key()))?;
+            let _ = parts.register_hit(mount, body_key, OverlayPart::EdgeSheetBody);
+            let hit = parts.register_hit(mount, grip_part.part_key(), grip_part);
+            if let Some((bar, footer)) = filter_footer {
+                layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
+                    out, &mut parts, owner, mount, theme, footer, bar, open_menu, dialog_node, bind_phone_footer_part,
+                );
+            }
+            if let Some(grip_rect) = local.grip_band_hit(theme.metrics.drawer.padding)
+                && !(skip_retiring_grip && presented.retiring)
+            {
+                match grip_cursor {
+                    Some(cursor) => { out.hit_unconditional_cursor(grip_rect, cursor, hit); }
+                    None => { out.hit_unconditional(grip_rect, hit); }
+                }
+            }
+            Some((parts, extra))
+        })
+    })
+}
+
 pub(crate) fn bind_phone_footer_part(
     context: CanvasBarContext, target: CanvasBarTarget<'_>, enabled: bool,
 ) -> Option<OverlayPart> {
@@ -1138,6 +1230,9 @@ fn filter_try_bar_bounds(snap: &UiSnapshot, phone: &PhoneLayout) -> Option<Bound
 }
 
 pub(crate) fn handle_sheet_grip_pointer(state: &mut HostState, layout: &LayoutTree, ev: &PointerEvent, on_grip: bool, kb: bool) -> Update<AppIntent> {
+    if !state.phone.sheet.is_held() && state.phone.menu_swipe.track.is_held() {
+        return Update::ignored();
+    }
     let Some(phone) = layout.resolved.as_ref().and_then(|r| r.phone.as_ref()) else { return Update::ignored() };
     let presented_serial = state.presented_snapshot(layout).map(|s| s.layout.phone.sheet_serial);
     let (kb, reduced) = (kb || state.phone.keyboard_focused, state.motion.reduced_motion());
@@ -1156,24 +1251,6 @@ pub(crate) fn phone_sheet_theme(base: &CapyTheme) -> CapyTheme {
 pub(crate) struct SheetEdge {
     pub(crate) rect: Rect,
     edge: layer_ui::Edge,
-}
-
-impl SheetEdge {
-    pub(crate) fn grab(self, point: [f32; 2], [outward, inward]: [f32; 2]) -> Option<ctk::EdgeGrab<GestureAxis>> {
-        use layer_ui::Edge as E;
-        let (r, axis) = (self.rect, GestureAxis::from(self.edge.axis()));
-        let along = usize::from(axis == GestureAxis::Vertical);
-        let (line, outside_low) = match self.edge {
-            E::Bottom => (r.y, true),
-            E::Top => (r.max_y(), false),
-            E::Left => (r.max_x(), false),
-            E::Right => (r.x, true),
-        };
-        let span = if along == 1 { [r.x, r.width] } else { [r.y, r.height] };
-        let mut edges = [None; 2];
-        edges[along] = ctk::EdgeReach::across(axis, along, [line, 0.], span, point, |low| if low == outside_low { outward } else { inward });
-        ctk::EdgeGrab::new(point, edges, None)
-    }
 }
 
 pub(crate) fn is_sheet_grip(parts: &crate::targets::ScenePartTables, hit: LocalHit) -> bool {
@@ -1199,18 +1276,61 @@ fn sheet_owns(kind: layer_ui::PhoneSheetKind, owner: ComponentKey) -> bool {
     }
 }
 
-fn is_sheet_background(parts: &crate::targets::ScenePartTables, hit: LocalHit, axis: GestureAxis) -> bool {
+fn is_sheet_body(parts: &crate::targets::ScenePartTables, hit: LocalHit) -> bool {
     matches!(parts.workspace(hit), Some(crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
-        || (parts.phone_menu(hit) == Some(PhoneMenuPart::Page) && axis == GestureAxis::Vertical)
-        || parts.with_overlay(hit, |part| matches!(part, OverlayPart::DialogCard)) == Some(true)
+        || parts.phone_menu(hit) == Some(PhoneMenuPart::Body)
+        || parts.with_overlay(hit, |part| matches!(part, OverlayPart::EdgeSheetBody)) == Some(true)
         || parts.with_panel(hit, |_, part| matches!(part, crate::panels::PanelPart::Local { key } if *key == crate::panels::tool_settings::BAR_EDITOR_SURFACE_KEY)) == Some(true)
 }
 
-fn yields_to_sheet_edge(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent, axis: GestureAxis) -> bool {
+pub(crate) fn sheet_scroll_parent(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ScrollParentDecl> {
+    let layout = ctx.layout();
+    if !is_sheet_body(&layout.parts, *hit) { return None; }
+    let phone = layout.resolved.as_ref()?.phone.as_ref()?;
+    let presented_snap = layout.snapshot.as_ref()?;
+    let presented_rev = presented_snap.phone_sheet_edge_revision?;
+    if ctx.state().snapshot.as_ref().and_then(|s| s.phone_sheet_edge_revision) != Some(presented_rev) {
+        return None;
+    }
+    let kind = ctx.state().phone.sheet.active()?;
+    if active_sheet_in(presented_snap) != Some(kind) { return None; }
+    let policy = ctx.state().phone.sheet.policy(phone, kind, ctx.state().phone.keyboard_focused);
+    edge_sheet_scroll_parent(&policy, presented_rev)
+}
+
+fn is_sheet_footer_menu(parts: &crate::targets::ScenePartTables, hit: LocalHit) -> bool {
+    matches!(parts.phone_menu(hit), Some(PhoneMenuPart::FooterAction(PhoneFooterTarget::Menu(_))))
+        || matches!(parts.workspace(hit), Some(crate::workspace::WorkspacePart::PhoneSheetFilterAction { target: PhoneFooterTarget::Menu(_), .. }))
+        || parts.with_panel(hit, |_, part| matches!(part, crate::panels::PanelPart::PhoneSheetFilterAction { target: PhoneFooterTarget::Menu(_), .. })) == Some(true)
+        || parts.with_overlay(hit, |part| matches!(part, KitOverlayPart::CanvasBarMenu { .. })) == Some(true)
+}
+
+pub(crate) fn admits_sheet_scroll_parent(
+    ctx: &CapyEventCtx<'_>,
+    _parent: &RoutedHit<LocalHit, ComponentKey>,
+    leaf: &RoutedHit<LocalHit, ComponentKey>,
+    _leaf_rect: Rect,
+    leaf_offers: ctk::LeafOffers,
+    ev: &PointerEvent,
+    decl: ctk::ScrollParentDecl,
+) -> bool {
     use ctk::Component as _;
-    is_sheet_background(&ctx.layout().parts, leaf.target, axis) || match CapyComponent::gesture_offers(ctx, &leaf.target, ev, rect).gestures {
-        Some(offers) => !offers.owns_drag(),
-        None => CapyComponent::scroll_area(ctx, &leaf.target).is_some(),
+    let layout = ctx.layout();
+    if ctx.state().phone.sheet.is_held() || ctx.state().phone.menu_swipe.track.is_held() {
+        return false;
+    }
+    let Some(kind) = ctx.state().phone.sheet.active() else { return false };
+    if !sheet_owns(kind, leaf.owner) { return false; }
+    if is_sheet_grip(&layout.parts, leaf.target) || is_sheet_footer_menu(&layout.parts, leaf.target) { return false; }
+    if is_sheet_body(&layout.parts, leaf.target) {
+        return ev.source.contact_device().is_some();
+    }
+    if ev.source.contact_device().is_none() || leaf_offers.tap.is_some_and(|t| t.role == ctk::TapRole::Text) {
+        return false;
+    }
+    match leaf_offers.gestures {
+        Some(offers) => !offers.is_direct() && (offers.prefers_scroll() || !offers.admits_axis_drag(decl.axis)),
+        None => ctk::allows_drag_scroll(ev.source) && CapyComponent::scroll_area(ctx, &leaf.target).is_some(),
     }
 }
 
@@ -1254,29 +1374,109 @@ pub(crate) fn presented_edge_candidate(
     })
 }
 
-pub(crate) fn sheet_edge_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent,
-    mut fallback: Option<DirectionalClaim<CapyComponent>>) -> Option<DirectionalClaim<CapyComponent>> {
-    use ctk::{ClaimProgress as P, EdgeGrabProgress as E};
-    let layout = ctx.layout();
-    let revision = |snapshot: &Option<Arc<layer_ui::UiSnapshot>>| snapshot.as_ref().and_then(|s| s.phone_sheet_edge_revision);
-    let (Some(edge), Some(kind), Some(presented)) = (layout.sheet_edge, ctx.state().phone.sheet.active(), revision(&layout.snapshot)) else { return fallback };
-    let axis = GestureAxis::from(edge.edge.axis());
-    if !edge.rect.contains(ev.pos) || ev.source.contact_device().is_none() || !sheet_owns(kind, leaf.owner) || !yields_to_sheet_edge(ctx, leaf, rect, ev, axis) {
-        return fallback;
+struct PhoneSheetScrollParent<'a> {
+    sheet: &'a mut PhoneSheetHost,
+    kind: PhoneSheetKind,
+    policy: PhoneSheetPolicy,
+    spec: SettleSpec,
+    built_extent: f32,
+    menu_swipe_held: bool,
+    reduced: bool,
+    presented_serial: Option<u64>,
+    revision: u64,
+}
+
+impl ctk::ScrollParent<AppIntent> for PhoneSheetScrollParent<'_> {
+    fn is_full(&self, now_ns: u64) -> bool {
+        self.sheet.track.is_full(&self.spec, now_ns)
     }
-    let scrolls = layout.scroll_bindings.iter().any(|(_, b)| b.axis == axis && b.max_scroll_y > 0. && b.viewport_rect.contains(ev.pos) && edge.rect.union(b.viewport_rect) == edge.rect);
-    let Some(grab) = edge.grab(ev.pos, [0., ctk::inward_edge_reach(scrolls)]) else { return fallback };
-    let Some(binding) = sheet_grip_binding(&layout.hits, &layout.parts, kind) else { return fallback };
-    let mut grab = Some(grab);
-    Some(DirectionalClaim { track: Box::new(move |ctx, ev, axis| match grab.as_mut().map(|grab| grab.track(ev.pos)) {
-        Some(E::Pending) => P::Pending,
-        Some(E::Claimed(_)) if revision(&ctx.state().snapshot) == Some(presented) => P::Accepted(binding.clone()),
-        Some(E::Claimed(_)) => P::Cancelled,
-        _ => {
-            grab = None;
-            fallback.as_mut().map_or(P::Declined, |claim| (claim.track)(ctx, ev, axis))
+
+    fn unbuilt_extent_growth(&self, now_ns: u64) -> f32 {
+        (SheetTrack::sample(&self.sheet.track, now_ns) - self.built_extent).max(0.0)
+    }
+
+    fn begin_chain(&mut self, lane: ContactLane, source: ctk::PointerSource, device_ns: u64, now_ns: u64) -> bool {
+        if self.menu_swipe_held || !self.sheet.track.begin_chain(self.kind, source, device_ns, now_ns) {
+            return false;
         }
-    }) })
+        let open_ext = self.policy.stops.get(1).copied().unwrap_or(1.0);
+        self.sheet.slide_extent = Some(open_ext);
+        self.sheet.chain_revision = Some(self.revision);
+        self.sheet.held_sheet_serial = self.presented_serial;
+        self.sheet.held_lane = Some(lane);
+        true
+    }
+
+    fn pre_scroll(&mut self, source: ctk::PointerSource, delta: f32, device_ns: u64, now_ns: u64) -> ctk::ScrollParentStep<AppIntent> {
+        ctk::ScrollParentStep::from_used(self.sheet.track.pre_scroll(&self.spec, source, delta, device_ns, now_ns, self.reduced))
+    }
+
+    fn post_scroll(&mut self, source: ctk::PointerSource, delta: f32, allow_overshoot: bool, device_ns: u64, now_ns: u64) -> ctk::ScrollParentStep<AppIntent> {
+        ctk::ScrollParentStep::from_used(self.sheet.track.post_scroll(&self.spec, source, delta, allow_overshoot, device_ns, now_ns, self.reduced))
+    }
+
+    fn release(&mut self, source: ctk::PointerSource, handoff: ctk::ReleaseHandoff, now_ns: u64) -> Update<AppIntent> {
+        let step = self.sheet.track.release_chain(&self.spec, source, handoff, now_ns, self.reduced);
+        if step == SheetTrackStep::Ignored {
+            return Update::ignored();
+        }
+        let sheet = self.sheet.clear_hold();
+        match step {
+            SheetTrackStep::Released { stop: 0, .. } => Update::intent(AppIntent::from(UiAction::Phone {
+                action: PhoneAction::DismissSheet { sheet },
+            })).with_rebuild(),
+            _ => Update::consumed().with_rebuild(),
+        }
+    }
+
+    fn finish_at_full(&mut self, source: ctk::PointerSource, _now_ns: u64) -> Update<AppIntent> {
+        if !self.sheet.track.finish_chain_at_full(&self.spec, source) {
+            return Update::ignored();
+        }
+        let _ = self.sheet.clear_hold();
+        Update::consumed().with_rebuild()
+    }
+
+    fn cancel(&mut self, source: ctk::PointerSource, now_ns: u64) -> Update<AppIntent> {
+        if self.sheet.track.cancel_owned(&self.spec, source, now_ns, self.reduced) {
+            let _ = self.sheet.clear_hold();
+        }
+        Update::consumed().with_rebuild()
+    }
+}
+
+pub(crate) fn with_sheet_scroll_parent<R>(
+    ctx: &mut CapyEventCtx<'_>,
+    hit: &LocalHit,
+    f: impl FnOnce(&mut dyn ctk::ScrollParent<AppIntent>) -> R,
+) -> Option<R> {
+    let layout = ctx.layout_arc();
+    if !is_sheet_body(&layout.parts, *hit) { return None; }
+    let phone = layout.resolved.as_ref()?.phone.as_ref()?;
+    let state = ctx.state_mut();
+    let kind = state.phone.sheet.active()?;
+    let revision = state.snapshot.as_ref().and_then(|s| s.phone_sheet_edge_revision)?;
+    let presented_serial = state.presented_snapshot(&layout).map(|s| s.layout.phone.sheet_serial);
+    let kb = state.phone.keyboard_focused;
+    let reduced = state.motion.reduced_motion();
+    let policy = state.phone.sheet.policy(phone, kind, kb);
+    let built_extent = layout.sheet_extent
+        .filter(|(k, _)| *k == kind)
+        .map_or_else(|| policy.stops.get(1).copied().unwrap_or(1.0), |(_, ext)| ext);
+    let menu_swipe_held = state.phone.menu_swipe.track.is_held();
+    let spec = PhoneSheetHost::settle_spec(&policy);
+    let mut adapter = PhoneSheetScrollParent {
+        sheet: &mut state.phone.sheet,
+        kind,
+        policy,
+        spec,
+        built_extent,
+        menu_swipe_held,
+        reduced,
+        presented_serial,
+        revision,
+    };
+    Some(f(&mut adapter))
 }
 
 fn slider_id(index: usize) -> SliderId { if index == 0 { SliderId::ToolbarSize(u32::MAX) } else { SliderId::ToolbarStrength(u32::MAX) } }
@@ -1359,6 +1559,7 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
 
 pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent) -> Option<DirectionalClaim<CapyComponent>> {
     if leaf.owner != ComponentKey::PhoneMenu { return None; }
+    if ctx.state().phone.sheet.is_held() || ctx.state().phone.menu_swipe.track.is_held() { return None; }
     if matches!(ctx.parts().phone_menu(leaf.target)?, PhoneMenuPart::Grip | PhoneMenuPart::Outside | PhoneMenuPart::Strip(_) | PhoneMenuPart::FooterAction(_)) { return None; }
     let nav = &ctx.snapshot()?.layout.phone.menu_navigation;
     nav.parent()?;
@@ -1371,8 +1572,9 @@ pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<Lo
         if !menu_open(snap) || snap.layout.phone.menu_navigation.parent().is_none() { return false; }
         let menu_serial = snap.layout.phone.menu_serial;
         let state = ctx.state_mut();
+        if state.phone.sheet.is_held() || state.phone.menu_swipe.track.is_held() { return false; }
         let reduced = state.motion.reduced_motion();
-        state.phone.menu_swipe.begin(page_key, route.clone(), menu_serial, width, rtl, start);
+        state.phone.menu_swipe.begin(page_key, ev.source, route.clone(), menu_serial, width, rtl, start);
         let _ = state.phone.menu_swipe.track.drag(&phone_menu_swipe_settle_spec(width), ev.pos[0], ev.device_ns, ev.now_ns, reduced);
         true
     })
@@ -2154,11 +2356,11 @@ impl PhoneMenuComponent {
 
     pub(crate) fn handle_pointer(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent, _interaction: Interaction) -> Update<AppIntent> {
         let part = hit.and_then(|hit| ctx.parts().phone_menu(hit));
-        if ctx.state().phone.sheet.is_held() || part == Some(PhoneMenuPart::Grip) {
+        if ctx.state().phone.sheet.is_owned_by(event.source) {
             let layout = ctx.layout_arc();
             return handle_sheet_grip_pointer(ctx.state_mut(), &layout, event, part == Some(PhoneMenuPart::Grip), false);
         }
-        if ctx.state().phone.menu_swipe.track.is_held() {
+        if ctx.state().phone.menu_swipe.track.is_owned_by(event.source) {
             let reduced = ctx.state().motion.reduced_motion();
             let ms = &mut ctx.state_mut().phone.menu_swipe;
             let (step, back, route, menu) = (
@@ -2184,6 +2386,13 @@ impl PhoneMenuComponent {
                 }
             };
         }
+        if ctx.state().phone.sheet.is_held() || ctx.state().phone.menu_swipe.track.is_held() {
+            return Update::ignored();
+        }
+        if part == Some(PhoneMenuPart::Grip) {
+            let layout = ctx.layout_arc();
+            return handle_sheet_grip_pointer(ctx.state_mut(), &layout, event, true, false);
+        }
         if part == Some(PhoneMenuPart::Outside) { return Update::consumed(); }
         let Some(snap) = ctx.snapshot_arc() else { return Update::ignored() };
         let route = snap.layout.phone.menu_navigation.current();
@@ -2193,7 +2402,7 @@ impl PhoneMenuComponent {
             });
         }
         match part {
-            Some(PhoneMenuPart::Page) | None => button_pointer_update(event, Update::consumed),
+            Some(PhoneMenuPart::Page | PhoneMenuPart::Body) | None => button_pointer_update(event, Update::consumed),
             Some(part) => button_pointer_update(event, || phone_menu_update(ctx, &snap, &route, part)),
         }
     }
@@ -2273,7 +2482,7 @@ fn menu_action(snap: &UiSnapshot, route: &PhoneMenuRoute, part: PhoneMenuPart) -
         PhoneMenuPart::Switcher => view.switcher.as_ref().map(|s| stamp_menu_open(s.action.clone(), snap.layout.phone.menu_serial)),
         PhoneMenuPart::SwitcherChoice(i) => view.switcher.as_ref()?.choices.get(i)?.action.clone(),
         PhoneMenuPart::SwitcherOptions => view.switcher.as_ref().and_then(|s| s.options.action.clone()).map(|a| stamp_menu_open(a, snap.layout.phone.menu_serial)),
-        PhoneMenuPart::Grip | PhoneMenuPart::Page | PhoneMenuPart::Outside | PhoneMenuPart::FooterAction(_) => None,
+        PhoneMenuPart::Grip | PhoneMenuPart::Body | PhoneMenuPart::Page | PhoneMenuPart::Outside | PhoneMenuPart::FooterAction(_) => None,
     }
 }
 

@@ -39,6 +39,7 @@ pub enum PhoneMenuPart {
     Switcher,
     SwitcherChoice(usize),
     SwitcherOptions,
+    Body,
     Page,
     Outside,
 }
@@ -291,6 +292,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
 
     out.with_modal_focus(ctk::ModalFocus { scope: ctk::FocusScopeId::modal(PHONE_MENU_NODE_ID), initial }, |out| {
         let style = phone_menu_style(theme);
+        let body_hit = controls.hit(PhoneMenuPart::Body);
         let page_hit = controls.hit(PhoneMenuPart::Page);
         let local_rect = if content.sheet_transform.is_some() {
             sample.open_rect
@@ -305,7 +307,14 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
             content.sheet_transform,
             GlassMode::CanvasBlur,
             |out, layout| {
-                out.hit_unconditional(local_rect, page_hit);
+                let body_region = out.hit_unconditional_shaped(
+                    local_rect,
+                    ctk_scene::ShapeKind::Squircle,
+                    layout.outer_radii,
+                    ctk_scene::CursorIcon::Default,
+                    body_hit,
+                );
+                out.with_hit_parent(Some(body_region), |out| {
 
                 let list = layout.content_rect;
                 if let Some(current) = page(content.view, content.route) && !list.is_empty() {
@@ -516,6 +525,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                         }
                     }
                 }
+                });
             },
         );
     });

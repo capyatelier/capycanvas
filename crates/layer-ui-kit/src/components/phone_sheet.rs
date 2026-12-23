@@ -49,6 +49,15 @@ pub const fn edge_sheet_axis_sign(edge: Edge) -> (usize, f32) {
     }
 }
 
+pub fn edge_sheet_scroll_parent(policy: &PhoneSheetPolicy, revision: u64) -> Option<ctk::ScrollParentDecl> {
+    if !policy.show_grip || policy.layout.full_page {
+        return None;
+    }
+    let (axis, sign) = edge_sheet_axis_sign(policy.edge);
+    let axis = if axis == 0 { ctk::GestureAxis::Horizontal } else { ctk::GestureAxis::Vertical };
+    Some(ctk::ScrollParentDecl { axis, sign, revision })
+}
+
 pub const fn edge_sheet_slide_offset(edge: Edge, closed_delta: f32) -> [f32; 2] {
     match edge {
         Edge::Bottom => [0.0, closed_delta],

@@ -16637,7 +16637,7 @@ fn p3_10_a_file_drag_over_a_layer_row_still_redraws_chrome_a_new_snapshot_change
     assert_eq!(h.tree().invocable("stroke-recording").1.label(), Some("Start stroke recording"));
     let layer = h.snap.document.layers.first().map(|row| row.id).expect("a layer row");
     let row = h.host.target_rect(TargetQuery::LayerRow(layer)).expect("the layer row is mounted");
-    let (out, hint) = h.host.file_drag(crate::FileDrag::Hover, [row.x + row.width * 0.5, row.y + row.height * 0.5], Some(&["photo.png"]), Some((0, None)));
+    let (out, hint) = h.host.file_drag(crate::FileDrag::Hover, [row.x + row.width * 0.5, row.y + row.height * 0.5], Some(&["photo.png"]), Some((0, None, None)));
     assert!(out.needs_rebuild && hint.is_some_and(|hint| matches!(hint.target, layer_ui::FileDropTarget::Layer { .. })), "the drag hovers a layer row");
     let mut next = (*h.snap).clone();
     next.recording_button = layer_ui::snapshot::RecordingButton { phase: layer_ui::snapshot::RecordingPhase::Recording, saving: false };
@@ -20526,10 +20526,10 @@ fn sketch_brush_drawer_renders_library_and_settings_pages_inside_content_drawer(
     assert!(host.active_menu_popup().is_some(), "second tap on chosen set opens set menu");
     let _ = host.close_menu_popup();
 
-    let (_, drop_on_set) = host.file_drag(crate::FileDrag::Hover, set_pt, Some(&["pack.capybrushes"]), Some((0, None)));
+    let (_, drop_on_set) = host.file_drag(crate::FileDrag::Hover, set_pt, Some(&["pack.capybrushes"]), Some((0, None, None)));
     assert_eq!(drop_on_set.map(|h| h.target), Some(layer_ui::FileDropTarget::BrushLibrary { set: Some(active_set) }));
     let blank_pt = [drawer_rect.x + drawer_rect.width - 12.0, drawer_rect.y + drawer_rect.height - 12.0];
-    let (_, drop_on_drawer) = host.file_drag(crate::FileDrag::Hover, blank_pt, Some(&["pack.capybrushes"]), Some((0, None)));
+    let (_, drop_on_drawer) = host.file_drag(crate::FileDrag::Hover, blank_pt, Some(&["pack.capybrushes"]), Some((0, None, None)));
     assert_eq!(drop_on_drawer.map(|h| h.target), Some(layer_ui::FileDropTarget::BrushLibrary { set: None }));
 
     let oil_set = SetKey::Builtin(ToolGroup::Oil);
@@ -24969,7 +24969,8 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             let mut host = WorkspaceHost::with_platform(Platform::Android);
             host.set_accessibility_active(true);
             host.update_snapshot(snap.clone(), 0);
-            for step in 0..25 { let _ = host.build_scene(vp, 1.0, Some(true), step * 20_000_000); }
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 500_000_000);
             let scroll = host.direct_scroll_targets().into_iter()
                 .find(|s| s.key == crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key() && s.max_scroll_y > 10.0)
                 .expect("overflowing phone Color+Palettes drawer scroll");
@@ -24978,9 +24979,34 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             }).expect("ColorWheelStage in phone drawer");
             let margin_pt = [stage.x + 2.0, stage.y + 30.0];
             assert!(scroll.viewport_rect.contains(margin_pt));
-            let before = host.scroll_offset(scroll.key);
-            let (actions, _, _) = drag(&mut host, vp, src, margin_pt, [0.0, -48.0], 600_000_000);
-            assert!(host.scroll_offset(scroll.key) > before + 10.0, "{dev}: ColorWheelStage corner margin must scroll phone drawer");
+            let before_h = host.target_rect(crate::TargetQuery::Drawer).expect("partial phone Color drawer").height;
+            let (expand_actions, _, _) = drag(&mut host, vp, src, margin_pt, [0.0, -48.0], 600_000_000);
+            let _ = host.build_scene(vp, 1.0, Some(true), 680_000_000);
+            let after_h = host.target_rect(crate::TargetQuery::Drawer).expect("expanded phone Color drawer").height;
+            assert!(after_h > before_h + 20.0, "{dev}: ColorWheelStage corner margin expands partial phone drawer before scrolling: {before_h} -> {after_h}");
+            assert!(expand_actions.is_empty(), "{dev}: ColorWheelStage corner margin emitted {expand_actions:?}");
+            let grip = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.workspace(*hit), Some(crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).then_some(*r)
+            }).expect("phone sheet grip");
+            let grip_pt = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, grip_pt, vp, 700_000_000).with_device_ns(700_000_000));
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, grip_pt, vp, 716_000_000).with_device_ns(716_000_000));
+            let _ = host.build_scene(vp, 1.0, Some(true), 740_000_000);
+            let mid_h = host.target_rect(crate::TargetQuery::Drawer).expect("expanding phone Color drawer").height;
+            let _ = host.build_scene(vp, 1.0, Some(true), 1_240_000_000);
+            let full_h = host.target_rect(crate::TargetQuery::Drawer).expect("full phone Color drawer").height;
+            assert!(full_h > mid_h && mid_h > before_h, "{dev}: grip tap animates open -> full: before={before_h} mid={mid_h} full={full_h}");
+            let full_scroll = host.direct_scroll_targets().into_iter()
+                .find(|s| s.key == crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key() && s.max_scroll_y > 10.0)
+                .expect("overflowing full phone Color+Palettes drawer scroll");
+            let full_stage = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Color, PP::ColorWheelStage { .. }))).then_some(*r)
+            }).expect("ColorWheelStage in full phone drawer");
+            let full_margin = [full_stage.x + 2.0, full_stage.y + 30.0];
+            assert!(full_scroll.viewport_rect.contains(full_margin));
+            let before = host.scroll_offset(full_scroll.key);
+            let (actions, _, _) = drag(&mut host, vp, src, full_margin, [0.0, -48.0], 1_300_000_000);
+            assert!(host.scroll_offset(full_scroll.key) > before + 10.0, "{dev}: ColorWheelStage corner margin must scroll full phone drawer");
             assert!(actions.is_empty(), "{dev}: ColorWheelStage corner margin emitted {actions:?}");
         }
     }

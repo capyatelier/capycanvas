@@ -364,9 +364,11 @@ impl ToolSettingsPanel {
         let touch_targets = ctx.snapshot.settings.platform.touch_primary();
         let has_toggle = !tool_key.starts_with("filter/");
         let phone_sheet = ctx.phone_sheet;
+        let mut sheet_prev_parent = None;
         let popup = if let Some(sheet) = phone_sheet {
             let bg_hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
-            let _ = sheet.sample.hit_body(&mut ctx.paint, bg_hit);
+            let body_region = sheet.sample.hit_body(&mut ctx.paint, bg_hit);
+            sheet_prev_parent = Some(ctx.paint.swap_hit_parent(Some(body_region)));
             if let Some(band) = sheet.grip_band_hit {
                 let content = sheet.sample.content_rect;
                 let header = Rect { height: SettingsBarPopover::phone_header_band(ctx.theme).min(content.height), ..content };
@@ -617,6 +619,9 @@ impl ToolSettingsPanel {
                 );
             }
         });
+        if let Some(previous) = sheet_prev_parent {
+            ctx.paint.restore_hit_parent(previous);
+        }
         if let Some((source_id, drag)) = &self.bar_drag
             && let Some((vis_idx, &(_, _, item))) = rows.iter().enumerate().find(|(_, (_, e, _))| hash_key(e.id.as_str()) == *source_id)
         {

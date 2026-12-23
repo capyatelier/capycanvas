@@ -908,8 +908,12 @@ pub(crate) fn key_press_to_ui_input(
     })
 }
 
-fn input_geometry(presentation: Option<&ctk_runtime::state::PresentedHitSnapshot>) -> (u64, Option<&[ctk::PresentedScroll]>) {
-    presentation.map_or((0, None), |receipt| (receipt.scene_seq, Some(receipt.scroll_offsets.as_ref())))
+fn input_geometry(presentation: Option<&ctk_runtime::state::PresentedHitSnapshot>) -> layer_ui_app::PresentedScene<'_> {
+    presentation.map_or((0, None, None), |receipt| (
+        receipt.scene_seq,
+        Some(receipt.scroll_offsets.as_ref()),
+        Some(receipt.transform_offsets.as_ref()),
+    ))
 }
 
 pub(crate) fn undo_redo_shortcut(
@@ -1286,8 +1290,7 @@ impl CtkApp for CapyCtkApp {
                     .with_palm(palm)
                     .with_modifiers(modifiers)
                     .with_press_grant(press_grant);
-                let (scene_seq, captured) = input_geometry(presentation.as_deref());
-                let captured_transforms = presentation.as_deref().map(|receipt| receipt.transform_offsets.as_ref());
+                let (scene_seq, captured, captured_transforms) = input_geometry(presentation.as_deref());
                 let out = self.host.dispatch_pointer_for_sample(ev, scene_seq, captured, captured_transforms);
                 self.convert_outcome(out, now_ns)
             }
@@ -1299,16 +1302,9 @@ impl CtkApp for CapyCtkApp {
                 input_ns: _,
                 now_ns,
             } => {
-                let (scene_seq, captured) = input_geometry(presentation.as_deref());
-                let out = self.host.secondary_click_for_scene(
-                    ctk::SecondaryClickEvent {
-                        source,
-                        pos,
-                        modifiers,
-                        now_ns,
-                    },
-                    scene_seq,
-                    captured,
+                let out = self.host.secondary_click_for_sample(
+                    ctk::SecondaryClickEvent { source, pos, modifiers, now_ns },
+                    input_geometry(presentation.as_deref()),
                 );
                 self.convert_outcome(out, now_ns)
             }
@@ -1317,9 +1313,8 @@ impl CtkApp for CapyCtkApp {
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Scroll { pos, delta, gesture, modifiers, presentation, input_ns, now_ns } => {
-                let (scene_seq, captured) = input_geometry(presentation.as_deref());
                 let scroll = ctk::ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers).with_gesture(gesture, input_ns);
-                let out = self.host.scroll_event_for_scene(scroll, scene_seq, captured);
+                let out = self.host.scroll_event_for_sample(scroll, input_geometry(presentation.as_deref()));
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Key { key: ctk::KeyEvent::Modifiers(modifiers), .. } => {
@@ -1406,7 +1401,7 @@ impl CtkApp for CapyCtkApp {
                 self.convert_outcome(out, now_ns)
             }
             AppInput::EdgeClaimBegin { claim, viewport, presentation, now_ns } => {
-                let (scene_seq, captured) = input_geometry(Some(presentation.as_ref()));
+                let (scene_seq, captured, _) = input_geometry(Some(presentation.as_ref()));
                 let out = self.host.begin_edge_claim(claim, viewport, scene_seq, captured, now_ns);
                 self.convert_outcome(out, now_ns)
             }
@@ -1419,8 +1414,8 @@ impl CtkApp for CapyCtkApp {
                 };
                 let files = payload.map(|payload| payload.files);
                 let names = files.as_ref().map(|files| files.iter().map(|file| file.name()).collect::<Vec<_>>());
-                let (scene_seq, captured) = input_geometry(presentation.as_deref());
-                let (out, hint) = self.host.file_drag(drag, position_logical, names.as_deref(), presentation.is_some().then_some((scene_seq, captured)));
+                let scene = input_geometry(presentation.as_deref());
+                let (out, hint) = self.host.file_drag(drag, position_logical, names.as_deref(), presentation.is_some().then_some(scene));
                 if matches!(phase, DropPhase::Enter | DropPhase::Move) { feedback.decide(hint.as_ref().is_some_and(|hint| hint.accepted)); }
                 let mut outcome = self.convert_outcome(out, now_ns);
                 if let (FileDrag::Drop, Some(hint), Some(files)) = (drag, hint, files.filter(|files| !files.is_empty())) {

@@ -32,7 +32,7 @@ pub use a11y::{DRAWING_CANVAS_NODE_ID, LAYERS_LIST_NODE_ID, LAYER_BLEND_NODE_ID,
 pub use dialogs::page_dialog_dismissal;
 pub use drawers::measure_column_drawers_action;
 pub use hit::TargetQuery;
-pub use host::{AppOutputOp, BackGesture, BuiltScene, FileDrag, UiEventOutcome, WorkspaceHost};
+pub use host::{AppOutputOp, BackGesture, BuiltScene, FileDrag, PresentedScene, UiEventOutcome, WorkspaceHost};
 pub use inventory::{ElementKind, WorkspaceInventory};
 pub use panels::layers::LAYER_THUMB_POOL_CAPACITY;
 pub use panels::proof::PROOF_DIAL_TEXTURE_EDGE;

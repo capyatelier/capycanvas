@@ -174,28 +174,19 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             let content_h = probe.natural_height(out, &sheet_theme);
             let natural = layer_ui_kit::components::phone_sheet::sheet_natural_extent(&base_policy, content_w, content_h, 0.0, &sheet_theme);
             let loc = &snap.settings.localization;
-            let open_menu = crate::overlays::open_canvas_menu(state);
-            let (presented, parts) = crate::phone::paint_phone_sheet(
-                out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::Calibration, snap, frame.now_ns, true,
-                |out, _, local, content, filter_footer| {
+            let (presented, built) = crate::phone::paint_overlay_phone_sheet(
+                out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::Calibration, snap, frame.now_ns,
+                ComponentKey::Calibration, mount, FloatingPanelId::Calibration.node(),
+                DialogItem::Calibration(CalibrationItem::Grip), Some(ctk_scene::CursorIcon::Grab), false,
+                |out, _, local, content, _| {
                     out.pen_surface(content);
                     let embedded = FloatingPanel { bounds: content, ..probe };
                     let mut missing = Vec::new();
-                    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &sheet_theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node(), grip: local.grip_hit, phone_sheet: true }, &mut missing);
-                    if let Some((bar, footer)) = filter_footer {
-                        layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
-                            out, &mut parts, ComponentKey::Calibration, mount, &sheet_theme, footer, bar, open_menu,
-                            FloatingPanelId::Calibration.node(), crate::phone::bind_phone_footer_part,
-                        );
-                    }
-                    if let Some(grip_hit) = local.grip_band_hit(sheet_theme.metrics.drawer.padding) {
-                        let grip = OverlayPart::Form(part(CalibrationItem::Grip, FormTarget::Activate));
-                        let hit = parts.register_hit(mount, grip.part_key(), grip);
-                        out.hit_unconditional_cursor(grip_hit, ctk_scene::CursorIcon::Grab, hit);
-                    }
-                    parts
+                    let parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &sheet_theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node(), grip: local.grip_hit, phone_sheet: true }, &mut missing);
+                    Some((parts, ()))
                 },
             );
+            let parts = built.map_or_else(ctk::PartTable::new, |(p, ())| p);
             if !presented.retiring {
                 out.a11y_owned(Some(layer_ui_kit::components::header::ids::ROOT_NODE_ID), FloatingPanelId::Calibration.node(), ComponentKey::Calibration, || {
                     ctk::a11y::container_node(accesskit::Role::Dialog, "floating-panel", &panel.title, ctk::a11y::ak_rect(presented.sample.open_rect), Vec::new())

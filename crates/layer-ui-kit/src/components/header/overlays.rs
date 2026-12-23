@@ -45,7 +45,7 @@ pub enum OverlayPart<A, I = ()> {
     RestartCanvas,
     CopyError,
     WorkspaceStatusAction { action: layer_ui::ManagerAction },
-    DialogScrim, DialogCard,
+    DialogScrim, DialogCard, EdgeSheetBody,
     CloseConfirmAction { id: u32, decision: CloseDecision },
     WorkspaceCloseRecoveryAction { discard: bool },
     SessionRecoveryAction { serial: u64, choice: RestoreChoice },
@@ -67,6 +67,8 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::Form(FormPart { target: FormTarget::Readout, .. }) => crate::drag_roles::readout(source, false),
             Self::Form(FormPart { target: FormTarget::Surface, .. }) => Some(ctk::GestureOffers::direct_surface()),
             Self::Form(_) => Some(ctk::GestureOffers::TAP_YIELDING_DRAGS),
+            Self::CommandSearchClose | Self::CommandSearchResult(_)
+            | Self::CanvasBarAction { .. } => crate::drag_roles::button_in_scroll(source),
             _ => None,
         }
     }
@@ -111,6 +113,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::DialogScrim => hash_key(2u8),
             Self::CloseConfirmAction { id, decision } => hash_key((3u8, *id, std::mem::discriminant(decision))),
             Self::DialogCard => hash_key(4u8),
+            Self::EdgeSheetBody => hash_key(23u8),
             Self::WorkspaceCloseRecoveryAction { discard } => hash_key((5u8, *discard)),
             Self::SessionRecoveryAction { serial, choice } => hash_key((18u8, *serial, std::mem::discriminant(choice))),
             Self::CommandSearchInput => hash_key(7u8),
@@ -1631,7 +1634,10 @@ where
     };
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let scrim = matches!(host, PanelHost::Floating { .. }).then(|| controls.hit(OverlayPart::DialogScrim));
-    let card = controls.hit(OverlayPart::DialogCard);
+    let card = match host {
+        PanelHost::Floating { .. } => controls.hit(OverlayPart::DialogCard),
+        PanelHost::Embedded { .. } => controls.hit(OverlayPart::EdgeSheetBody),
+    };
     let mut body = Some(body);
     let name_error_anchor = std::cell::Cell::new(None::<(Rect, Rect)>);
     let mut paint_slot = |ctx: &mut PaintCtx<'_, LocalHit, O>, style: &DialogStyle, slot: DialogSlot, rect: Rect| match slot {
@@ -1948,20 +1954,22 @@ where
         }
         PanelHost::Embedded { .. } => {
             let style = theme.dialog_style(class, out.tone, Interaction::NONE);
-            out.hit_unconditional(panel.bounds, card);
+            let body_region = out.hit_unconditional_shaped(panel.bounds, ctk_scene::ShapeKind::Squircle, Radii::ZERO, ctk_scene::CursorIcon::Default, card);
             out.stamp_owner(owner);
-            if let Some((grip_rect, grip_hit)) = embedded_grip {
-                for shape in [layout.header, grip_rect] {
-                    out.hit_unconditional_cursor(shape, ctk_scene::CursorIcon::Grab, grip_hit);
-                    out.stamp_owner(owner);
+            out.with_hit_parent(Some(body_region), |out| {
+                if let Some((grip_rect, grip_hit)) = embedded_grip {
+                    for shape in [layout.header, grip_rect] {
+                        out.hit_unconditional_cursor(shape, ctk_scene::CursorIcon::Grab, grip_hit);
+                        out.stamp_owner(owner);
+                    }
                 }
-            }
-            paint_slot(out, &style, DialogSlot::Header, layout.header);
-            paint_slot(out, &style, DialogSlot::Body, layout.body);
-            if !footer.is_empty() && !layout.footer.is_empty() {
-                paint_slot(out, &style, DialogSlot::Footer, layout.footer);
-            }
-            paint_adornments(out);
+                paint_slot(out, &style, DialogSlot::Header, layout.header);
+                paint_slot(out, &style, DialogSlot::Body, layout.body);
+                if !footer.is_empty() && !layout.footer.is_empty() {
+                    paint_slot(out, &style, DialogSlot::Footer, layout.footer);
+                }
+                paint_adornments(out);
+            });
             out.stamp_owner(owner);
         }
     }

@@ -16515,7 +16515,7 @@ mod tests {
         use layer_ui::Panel;
         use layer_ui_app::TargetQuery;
 
-        let mut h = PhoneRouterHarness::new(false, [411, 891]);
+        let mut h = PhoneRouterHarness::new(false, [411, 760]);
         h.set_finger_drawing(1);
         for _ in 0..6 {
             h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
@@ -16561,12 +16561,22 @@ mod tests {
             h.owner.session().state().layer_properties.title,
             h.owner.session().state().layer_properties.controls.len(),
         );
-        let scroll_x = bw_props.x + 12.0;
-        let scroll_y = bw_props.y + bw_props.height * 0.7;
-        h.send_touch(&[(11, ctk::PointerPhase::Down, [scroll_x, scroll_y])]);
-        h.send_touch(&[(11, ctk::PointerPhase::Move, [scroll_x, scroll_y - 120.0])]);
-        h.send_touch(&[(11, ctk::PointerPhase::Up, [scroll_x, scroll_y - 120.0])]);
-        h.settle();
+        let drag_list_up = |h: &mut PhoneRouterHarness, id: i32| {
+            let rect = h.query(TargetQuery::Drawer).expect("Properties drawer");
+            let (x, y) = (rect.x + 12.0, rect.y + rect.height * 0.7);
+            h.send_touch(&[(id, ctk::PointerPhase::Down, [x, y])]);
+            h.send_touch(&[(id, ctk::PointerPhase::Move, [x, y - 120.0])]);
+            h.send_touch(&[(id, ctk::PointerPhase::Up, [x, y - 120.0])]);
+            h.settle();
+            h.query(TargetQuery::Drawer).expect("Properties drawer")
+        };
+        let bw_full = drag_list_up(&mut h, 11);
+        assert!(
+            bw_full.y < bw_props.y - 40.0 && h.shared.ui.presented_hits().scroll_offsets.iter().all(|s| s.offset_y <= 1.0),
+            "dragging the Properties list up expands its drawer before the list scrolls: {bw_props:?} -> {bw_full:?}, scrolls {:?}",
+            h.shared.ui.presented_hits().scroll_offsets,
+        );
+        drag_list_up(&mut h, 13);
         assert!(
             h.shared.ui.presented_hits().scroll_offsets.iter().any(|s| s.offset_y > 1.0),
             "Properties page scrolled before outside press: {:?}",

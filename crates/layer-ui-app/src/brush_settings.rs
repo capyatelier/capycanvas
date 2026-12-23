@@ -531,24 +531,13 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             let Some(phone) = frame.resolved.and_then(|r| r.phone.as_ref()) else { return };
             let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::BrushSettings).or(frame.snapshot) else { return };
             let sheet_theme = phone_theme(&frame.theme, snap);
-            let open_menu = crate::overlays::open_canvas_menu(state);
-            let (presented, built) = crate::phone::paint_phone_sheet(
-                out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::BrushSettings, snap, frame.now_ns, true,
-                |out, _, local, content, filter_footer| {
+            let (presented, built) = crate::phone::paint_overlay_phone_sheet(
+                out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::BrushSettings, snap, frame.now_ns,
+                ComponentKey::BrushSettings, mount, FloatingPanelId::BrushSettings.node(),
+                DialogItem::Brush(BrushItem::Grip), Some(ctk_scene::CursorIcon::Grab), false,
+                |out, _, local, content, _| {
                     let bottom_clearance = local.scroll_bottom_extra(content, &sheet_theme);
-                    let (mut parts, tile_requests) = paint_panel(ctx, snap, out, mount, &sheet_theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node(), grip: local.grip_hit, phone_sheet: true }, Some(content), bottom_clearance)?;
-                    if let Some((bar, footer)) = filter_footer {
-                        layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
-                            out, &mut parts, ComponentKey::BrushSettings, mount, &sheet_theme, footer, bar, open_menu,
-                            FloatingPanelId::BrushSettings.node(), crate::phone::bind_phone_footer_part,
-                        );
-                    }
-                    if let Some(grip_hit) = local.grip_band_hit(sheet_theme.metrics.drawer.padding) {
-                        let grip = OverlayPart::Form(part(BrushItem::Grip, FormTarget::Activate));
-                        let hit = parts.register_hit(mount, grip.part_key(), grip);
-                        out.hit_unconditional_cursor(grip_hit, ctk_scene::CursorIcon::Grab, hit);
-                    }
-                    Some((parts, tile_requests))
+                    paint_panel(ctx, snap, out, mount, &sheet_theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node(), grip: local.grip_hit, phone_sheet: true }, Some(content), bottom_clearance)
                 },
             );
             if !presented.retiring {
