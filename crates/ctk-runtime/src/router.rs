@@ -9,7 +9,8 @@ use ctk::{
     ContactArbiter, ImeEvent, KeyModifiers, MouseButton, OutputScale, PalmGeometry, PalmPolicy, PalmTouch, Point,
     PointerPhase, PointerSource, PressGrant, TouchDecision, TouchRisk, WindowLogical,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -490,6 +491,34 @@ enum PressRoute {
     },
 }
 
+const ESTIMATE_ROUTE_CAPACITY: usize = 4096;
+
+#[derive(Default)]
+struct EstimateRoutes {
+    routes: HashMap<(u64, u64, NonZeroU64), bool>,
+    order: VecDeque<(u64, u64, NonZeroU64)>,
+}
+
+impl EstimateRoutes {
+    fn record(&mut self, device_id: u64, contact: u64, token: NonZeroU64, to_content: bool) {
+        let key = (device_id, contact, token);
+        if let Some(existing) = self.routes.get_mut(&key) {
+            *existing = to_content;
+            return;
+        }
+        while self.routes.len() >= ESTIMATE_ROUTE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.routes.remove(&oldest);
+        }
+        self.routes.insert(key, to_content);
+        self.order.push_back(key);
+    }
+
+    fn get(&self, device_id: u64, contact: u64, token: NonZeroU64) -> Option<bool> {
+        self.routes.get(&(device_id, contact, token)).copied()
+    }
+}
+
 pub struct InputRouter {
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
@@ -503,6 +532,7 @@ pub struct InputRouter {
     pending_touch: Vec<PendingTouchSample>,
     content_touch_candidate: Option<(u64, u64)>,
     pen_captures: HashMap<u64, ContactCapture>,
+    pen_estimate_routes: EstimateRoutes,
     pen_over_chrome: bool,
     pinch_scale: Option<f32>,
     pinch_ignored: bool,
@@ -538,6 +568,7 @@ impl InputRouter {
             pending_touch: Vec::new(),
             content_touch_candidate: None,
             pen_captures: HashMap::new(),
+            pen_estimate_routes: EstimateRoutes::default(),
             pen_over_chrome: false,
             pinch_scale: None,
             pinch_ignored: false,
@@ -2385,6 +2416,7 @@ impl InputRouter {
         if batch.validate().is_err() {
             return;
         }
+        let device_id = batch.device().id;
         let tool_id = batch.contact();
         let scale = scale.max(f32::EPSILON);
         let logical = |sample: &ValidatedSample| [sample.position[0] / scale, sample.position[1] / scale];
@@ -2404,10 +2436,42 @@ impl InputRouter {
                         _ => PenRoute::Ui,
                     };
                 }
+                let to_content = route == PenRoute::Content;
+                for sample in batch.samples() {
+                    if let Some(estimate) = sample.estimate {
+                        self.pen_estimate_routes.record(device_id, tool_id, estimate.token, to_content);
+                    }
+                }
                 route
             }
-            BatchKind::Predicted | BatchKind::Correction => {
+            BatchKind::Predicted => {
                 if self.pen_captures.get(&tool_id).is_none_or(|c| c.target == CaptureTarget::Content) {
+                    self.flush_touch(&mut *emit);
+                    PenRoute::Content
+                } else {
+                    PenRoute::Consumed
+                }
+            }
+            BatchKind::Correction => {
+                let mut saw_content = false;
+                let mut saw_non_content = false;
+                for sample in batch.samples() {
+                    if let Some(estimate) = sample.estimate {
+                        match self.pen_estimate_routes.get(device_id, tool_id, estimate.token) {
+                            Some(true) => saw_content = true,
+                            Some(false) => saw_non_content = true,
+                            None => {}
+                        }
+                    }
+                }
+                let to_content = if saw_non_content {
+                    false
+                } else if saw_content {
+                    true
+                } else {
+                    self.pen_captures.get(&tool_id).is_none_or(|c| c.target == CaptureTarget::Content)
+                };
+                if to_content {
                     self.flush_touch(&mut *emit);
                     PenRoute::Content
                 } else {
@@ -8699,5 +8763,104 @@ mod tests {
             assert!(send_pen(&mut f_pen, 3, pen_end, [72.0, 200.0], 30).iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
             assert_eq!(dismissals(&f_pen), usize::from(!cancel), "pen non-consuming dismisses only at Up");
         }
+    }
+
+    #[test]
+    fn post_lift_corrections_from_ui_pen_tap_do_not_leak_to_content() {
+        use content_input::{Estimate, PressButton};
+        let mut f = RouterFixture::new();
+        let mut pen = ContactNormalizer::new();
+        let est = |token, more_expected| Some(Estimate { token: NonZeroU64::new(token).unwrap(), more_expected });
+        let sample = |phase, position, time_ns, estimate| Sample {
+            estimate,
+            ..test_sample(phase, position, time_ns)
+        };
+        let contact = |batch| RouterInput::Contact(ContactInput {
+            batch,
+            scale: 1.0,
+            modifiers: KeyModifiers::default(),
+            press_grant: None,
+        });
+        let has_content = |actions: &[RouterAction]| actions.iter().any(|a| matches!(a, RouterAction::ContentContact { .. }));
+        let ui_phases = |rx: &mpsc::Receiver<ShellUiMsg>| -> Vec<PointerPhase> {
+            rx.try_iter().filter_map(|m| match m {
+                ShellUiMsg::Pointer { phase, source: PointerSource::Pen { .. }, .. } => Some(phase),
+                _ => None,
+            }).collect()
+        };
+
+        let down = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Down, [120.0, 80.0], 10, est(1, true))]);
+        let up = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Up, [120.0, 80.0], 20, est(2, true))]);
+        assert!(!has_content(&f.send(contact(down))));
+        assert!(!has_content(&f.send(contact(up))));
+        assert_eq!(ui_phases(&f.ui_rx), vec![PointerPhase::Down, PointerPhase::Up]);
+
+        let c1_partial = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Down, [120.0, 80.0], 10, est(1, true))]);
+        let c1_final = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Down, [120.0, 80.0], 10, est(1, false))]);
+        let c2_final = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Up, [120.0, 80.0], 20, est(2, false))]);
+        assert!(!has_content(&f.send(contact(c1_partial))), "partial correction for UI tap must not leak after lift");
+        assert!(!has_content(&f.send(contact(c1_final))), "final correction for UI tap must not leak after lift");
+        assert!(!has_content(&f.send(contact(c2_final))), "lift correction for UI tap must not leak after lift");
+
+        // Popup dismissal (PressRoute::Dismiss) records as non-content too.
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
+        regions.4 = Some(ctk_scene::PresentedMenu {
+            generation: 1,
+            panes: Arc::from([ctk_scene::PresentedMenuPane {
+                id: 1,
+                rows_id: 10,
+                outline: ctk_scene::PopupOutline::rectangular(Rect::new(300.0, 200.0, 120.0, 80.0)),
+                rows: Arc::from([(0, Rect::new(300.0, 200.0, 120.0, 30.0))]),
+            }]),
+        });
+        f.shared.ui.set_menu_live(true);
+        f.shared.ui.publish_presented_hits(1, regions);
+        let dismiss_down = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Down, [600.0, 400.0], 40, est(3, true))]);
+        let dismiss_up = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Up, [600.0, 400.0], 50, est(4, true))]);
+        assert!(!has_content(&f.send(contact(dismiss_down))));
+        assert!(!has_content(&f.send(contact(dismiss_up))));
+        let c3 = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Down, [600.0, 400.0], 40, est(3, false))]);
+        let c4 = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Up, [600.0, 400.0], 50, est(4, false))]);
+        assert!(!has_content(&f.send(contact(c3))), "post-lift correction for popup dismissal must not leak to content");
+        assert!(!has_content(&f.send(contact(c4))), "post-lift correction for popup dismissal lift must not leak to content");
+    }
+
+    #[test]
+    fn canvas_stroke_corrections_reach_content_even_during_later_ui_pen_capture() {
+        use content_input::{Estimate, PressButton};
+        let mut f = RouterFixture::new();
+        let mut pen = ContactNormalizer::new();
+        let est = |token, more_expected| Some(Estimate { token: NonZeroU64::new(token).unwrap(), more_expected });
+        let sample = |phase, position, time_ns, estimate| Sample {
+            estimate,
+            ..test_sample(phase, position, time_ns)
+        };
+        let contact = |batch| RouterInput::Contact(ContactInput {
+            batch,
+            scale: 1.0,
+            modifiers: KeyModifiers::default(),
+            press_grant: None,
+        });
+        let has_content = |actions: &[RouterAction]| actions.iter().any(|a| matches!(a, RouterAction::ContentContact { .. }));
+
+        let stroke_down = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Down, [600.0, 400.0], 10, est(10, true))]);
+        let stroke_up = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Up, [620.0, 400.0], 20, None)]);
+        assert!(has_content(&f.send(contact(stroke_down))));
+        assert!(has_content(&f.send(contact(stroke_up))));
+
+        let ui_down = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Down, [120.0, 80.0], 30, est(11, true))]);
+        assert!(!has_content(&f.send(contact(ui_down))));
+
+        let stroke_c1 = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Down, [600.0, 400.0], 10, est(10, false))]);
+        let stroke_c2 = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Down, [600.0, 400.0], 10, est(10, false))]);
+        let ui_c_during = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Down, [120.0, 80.0], 30, est(11, false))]);
+        assert!(has_content(&f.send(contact(stroke_c1))), "canvas correction must still reach content during a later UI capture");
+        assert!(has_content(&f.send(contact(stroke_c2))), "repeated final correction for canvas token must still reach content");
+        assert!(!has_content(&f.send(contact(ui_c_during))), "UI tap correction during capture must be consumed");
+
+        let ui_up = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Up, [120.0, 80.0], 40, None)]);
+        assert!(!has_content(&f.send(contact(ui_up))));
+        let ui_c_after = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Correction, &[sample(PenPhase::Down, [120.0, 80.0], 30, est(11, false))]);
+        assert!(!has_content(&f.send(contact(ui_c_after))), "UI tap correction after lift must stay consumed");
     }
 }
