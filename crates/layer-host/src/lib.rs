@@ -4222,7 +4222,7 @@ mod tests {
         assert!(menu["sections"].is_array());
         assert_eq!(menu, json!(app.session.canvas_bar_menu(bar.context, 0)));
         fn find(sections: &[Vec<layer_ui::ContextMenuItem>], action: &UiAction) -> Option<UiAction> {
-            sections.iter().flatten().find_map(|item| item.action.clone().filter(|a| a == action).or_else(|| find(&item.sections, action)))
+            sections.iter().flatten().find_map(|item| item.action.clone().filter(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { action: inner, .. } } if **inner == *action)).or_else(|| find(&item.sections, action)))
         }
         let more = app.session.canvas_bar_menu(bar.context, 0).unwrap();
         let nearest = find(&more.sections, &UiAction::Invoke { command: CommandId::TransformNearest }).expect("More offers Interpolation");
@@ -4868,6 +4868,17 @@ mod tests {
         assert!(app.resize(100, 100, 0.0).is_err());
     }
 
+    fn apply_filter_trial(host: &mut NativeHost) {
+        use layer_ui::{EffectAction, ToolOption};
+        let apply = host.session.state().settings_bar.as_ref().expect("trial settings bar").completion.iter().find_map(|item| match &item.option {
+            ToolOption::Choice { items, .. } => items.iter().map(|choice| &choice.action).find(|action| matches!(action, UiAction::Effect { action: EffectAction::ApplyTrial { .. } })).cloned(),
+            _ => None,
+        }).expect("the trial bar offers Apply");
+        let change = layer_ui::UiChange { revision: host.session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let controls = layer_ui::UiSnapshot::from_state(host.session.state(), change, 0).publish_session(&mut host.session, change, 0).controls;
+        host.dispatch(controls.wrap_action(layer_ui::ControlSurface::SettingsBar, apply).unwrap()).unwrap();
+    }
+
     #[test]
     fn filter_trial_with_selection_renders_and_matches_apply_pixels() {
         use layer_ui::{CommandId, EffectAction, ToolOption};
@@ -4960,17 +4971,7 @@ mod tests {
                 assert_eq!(preview[4], before[4], "{effect} plain: edge outside selection stays unchanged");
                 assert_eq!(preview[5], before[5], "{effect} plain: far tile outside selection stays unchanged");
             }
-            let bar = host.session.state().settings_bar.clone().expect("trial settings bar");
-            let apply = bar.completion.iter().find_map(|item| match &item.option {
-                ToolOption::Choice { items, .. } => items.first().map(|choice| choice.action.clone()),
-                _ => None,
-            }).expect("apply button action");
-                    let change = layer_ui::UiChange { revision: host.session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
-        let controls = layer_ui::UiSnapshot::from_state(host.session.state(), change, 0)
-            .publish_session(&mut host.session, change, 0)
-            .controls;
-        let apply_action = controls.wrap_action(layer_ui::ControlSurface::SettingsBar, apply).unwrap();
-        host.dispatch(apply_action).unwrap();
+            apply_filter_trial(&mut host);
             settle(&mut host);
             assert!(!host.session.has_filter_trial(), "{effect} inverted={inverted}: trial committed");
             let applied = presented(&host, &probes);
@@ -5076,20 +5077,10 @@ mod tests {
             let pixels = presented(&host, &[start_doc, end_doc]);
             assert!(pixels[0][0] < 30 && pixels[1][0] > 225, "style={style}: start={:?} end={:?}", pixels[0], pixels[1]);
         }
-        let bar = host.session.state().settings_bar.clone().expect("gradient bar");
-        let apply = bar.completion.iter().find_map(|item| match &item.option {
-            ToolOption::Choice { items, .. } => items.first().map(|c| c.action.clone()),
-            _ => None,
-        }).expect("apply");
         let preview = presented(&host, &[Point { x: 256., y: 256. }, Point { x: 400., y: 256. }]);
-                let change = layer_ui::UiChange { revision: host.session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
-        let controls = layer_ui::UiSnapshot::from_state(host.session.state(), change, 0)
-            .publish_session(&mut host.session, change, 0)
-            .controls;
-        let apply_action = controls.wrap_action(layer_ui::ControlSurface::SettingsBar, apply).unwrap();
-        host.dispatch(apply_action).unwrap();
+        apply_filter_trial(&mut host);
         settle(&mut host);
-        assert!(host.session.state().settings_bar.is_none(), "applying gradient_fill exits the trial");
+        assert!(!host.session.has_filter_trial(), "applying gradient_fill exits the trial");
         let applied = presented(&host, &[Point { x: 256., y: 256. }, Point { x: 400., y: 256. }]);
         assert_eq!(preview, applied, "gradient_fill handle preview matches committed pixels");
         host.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();

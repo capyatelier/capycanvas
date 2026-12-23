@@ -531,7 +531,12 @@ mod tests {
             host.dispatch(UiAction::Invoke { command }).unwrap();
             let bytes = host.take_model_update_bytes().unwrap().unwrap();
             let patch: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(bytes.len() < 8 * 1024, "{command:?}: {} bytes", bytes.len());
+            let changes = patch["model_update"].as_array().unwrap();
+            assert!(!changes.is_empty());
+            for change in changes {
+                let path = change[0].as_array().unwrap().iter().map(|key| format!("/{}", key.as_str().unwrap())).collect::<String>();
+                assert_ne!(retained.pointer(&path), Some(&change[1]), "{command:?} resends {path}");
+            }
             apply(&mut retained, patch);
             let expected = expected_model(&host);
             assert_eq!(retained, expected);
