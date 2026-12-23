@@ -2842,8 +2842,9 @@ impl OwnerRuntime {
         let mut changed = self.session.frame(now_ns, presentation_ns)?;
         #[cfg(any(test, feature = "bench"))]
         self.record_frame(started, now_ns);
-        if let Some(position) = changed.cancel_finger.and_then(|id| self.touch_points.remove(&id)) {
-            self.emit_pointer_pen(ContactPhase::Cancel, position, now_ns, ToolKind::Finger);
+        if let Some(id) = changed.cancel_finger && self.touch_points.remove(&id).is_some() {
+            self.cursor_dirty = true;
+            self.needs_present = true;
         }
         self.session
             .renderer_mut()
@@ -2926,10 +2927,14 @@ impl OwnerRuntime {
             if reply.cancel_paint {
                 self.cursor_dirty = true;
                 self.needs_present = true;
-                let now_ns = self.now_ns();
-                let points: Vec<_> = self.touch_points.drain().map(|(_, pos)| pos).collect();
-                for pos in points {
-                    self.emit_pointer_pen(ContactPhase::Cancel, pos, now_ns, ToolKind::Finger);
+                if reply.paint_cancelled {
+                    self.touch_points.clear();
+                } else {
+                    let now_ns = self.now_ns();
+                    let points: Vec<_> = self.touch_points.drain().map(|(_, pos)| pos).collect();
+                    for pos in points {
+                        self.emit_pointer_pen(ContactPhase::Cancel, pos, now_ns, ToolKind::Finger);
+                    }
                 }
             }
             if reply.change.regions != 0 || reply.change.needs_present() {
@@ -3575,10 +3580,12 @@ impl OwnerRuntime {
         };
         let Ok(reply) = reply else { return };
         self.apply_pointer_reply(&reply, time.receipt_ns);
-        if reply.cancel_paint
-            && let Some(pos) = self.touch_points.remove(&id)
-        {
-            self.emit_pointer_pen(ContactPhase::Cancel, pos, time.event_ns, ToolKind::Finger);
+        if reply.cancel_paint {
+            if reply.paint_cancelled {
+                self.touch_points.clear();
+            } else if let Some(pos) = self.touch_points.remove(&id) {
+                self.emit_pointer_pen(ContactPhase::Cancel, pos, time.event_ns, ToolKind::Finger);
+            }
         }
         if reply.paint {
             if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
@@ -3939,7 +3946,12 @@ impl OwnerLoopState {
                     position: [event.surface_position.x, event.surface_position.y],
                     time_ns: event.timestamp_ns,
                 })
-                .map(|reply| self.rt.apply_pointer_reply(&reply, event.timestamp_ns))
+                .map(|reply| {
+                    if reply.cancel_paint && reply.paint_cancelled {
+                        self.rt.touch_points.clear();
+                    }
+                    self.rt.apply_pointer_reply(&reply, event.timestamp_ns)
+                })
                 .unwrap_or(false);
             if paint {
                 if let Some(trace) = self.rt.recorder.as_ref()
@@ -14676,5 +14688,94 @@ mod tests {
 
         tap!(12, blend_pt);
         assert!(router.has_active_menu(), "after turning ignore_fingers_on_controls off, the exact same Blend tap must open its menu");
+    }
+
+    #[test]
+    fn cancelled_finger_point_preserves_open_polygon_and_vector_path_draft_through_owner() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        use layer_ui::{
+            CommandId, FigurePaint, FigureShape, FingerDrawing, LayerAction, LayerCanvasTool,
+            PreferenceAction, PreferenceId, PreferenceValue, SelectionTool, UiAction,
+        };
+
+        for vector in [false, true] {
+            let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, Default::default());
+            owner.turn();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.settle(64);
+            assert!(owner.worker.complete_launch_frame());
+            owner.settle(64);
+            assert!(!owner.runtime().snapshot.launch.visible);
+
+            let mut seq = 0u64;
+            let mut dispatch = |owner: &mut super::fixture::OwnerFixture, action: UiAction| {
+                seq += 1;
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns(), palm_guarded: false });
+                owner.turn();
+            };
+            dispatch(&mut owner, UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::FingerDrawing,
+                    value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|m| *m == FingerDrawing::On).unwrap() as u32),
+                },
+            });
+            if vector {
+                dispatch(&mut owner, UiAction::Invoke { command: CommandId::NewVectorLayer });
+                dispatch(&mut owner, UiAction::Layer {
+                    action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } },
+                });
+                owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            } else {
+                dispatch(&mut owner, UiAction::Layer {
+                    action: LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Polygon } },
+                });
+            }
+            owner.settle(64);
+            let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2]| {
+                owner.clock.advance_ms(20);
+                let ns = owner.clock.now_ns();
+                owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                    id,
+                    phase,
+                    position_physical: pos,
+                    time: InputTimestamp { event_ns: ns, receipt_ns: ns },
+                    route: ContactRoute::Direct,
+                    gestures_only: false,
+                }]));
+                owner.turn();
+            };
+            let pts = [[400.0, 300.0], [560.0, 300.0], [560.0, 460.0]];
+            for (i, pos) in pts.into_iter().enumerate() {
+                touch(&mut owner, 10 + i as u64, ContactPhase::Down, pos);
+                touch(&mut owner, 10 + i as u64, ContactPhase::Up, pos);
+            }
+            let draft_cmd = if vector { CommandId::FinishPath } else { CommandId::CompleteSelection };
+            assert!(owner.session().command(draft_cmd).enabled, "precondition: 3-point draft must be open (vector={vector})");
+            let checkpoint = owner.session().engine().checkpoint();
+            assert!(owner.session().engine().document().working.selection.is_none());
+
+            touch(&mut owner, 20, ContactPhase::Down, [400.0, 460.0]);
+            touch(&mut owner, 20, ContactPhase::Cancel, [400.0, 460.0]);
+            assert!(owner.session().command(draft_cmd).enabled,
+                "cancelling sole finger point through owner must preserve open draft (vector={vector})");
+
+            touch(&mut owner, 25, ContactPhase::Down, [400.0, 460.0]);
+            touch(&mut owner, 26, ContactPhase::Down, [640.0, 460.0]);
+            touch(&mut owner, 25, ContactPhase::Cancel, [400.0, 460.0]);
+            touch(&mut owner, 26, ContactPhase::Up, [640.0, 460.0]);
+            assert!(owner.session().command(draft_cmd).enabled,
+                "withdrawing finger point via second contact through owner must preserve open draft (vector={vector})");
+
+            touch(&mut owner, 30, ContactPhase::Down, pts[0]);
+            touch(&mut owner, 30, ContactPhase::Up, pts[0]);
+            if vector {
+                assert_ne!(owner.session().engine().checkpoint(), checkpoint,
+                    "cancelling sole finger point through owner must preserve open vector path draft so closing on point 0 commits");
+            } else {
+                assert!(owner.session().engine().document().working.selection.is_some(),
+                    "cancelling sole finger point through owner must preserve open polygon draft so closing on point 0 selects");
+            }
+        }
     }
 }

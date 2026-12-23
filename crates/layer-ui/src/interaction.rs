@@ -281,6 +281,7 @@ pub struct InputReply {
     pub handled: bool,
     pub paint: bool,
     pub cancel_paint: bool,
+    pub paint_cancelled: bool,
     pub dismiss_popups: bool,
     pub chrome_hidden: bool,
     /// Whether to show the standalone Capy while chrome is hidden.

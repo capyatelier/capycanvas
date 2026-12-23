@@ -3426,3 +3426,44 @@ fn pulling_bubble_from_full_height_brush_drawer_clears_stale_drawer_bounds_and_s
     contact(&mut s, grab, ContactPhase::Up, inside_old_drawer).unwrap();
     assert_eq!(s.state.workspace.layout.bubbles.bubbles.len(), 1);
 }
+
+#[test]
+fn withdrawing_sole_finger_clears_bubble_stroke_fade_and_publishes_bubble_region() {
+    let mut s = desk();
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    take_control(&mut s, ToolbarControl::Panel { panel: Panel::Layers }, FAR);
+    let id = s.bubbles().into_iter().find(|v| v.kind == BubbleKind::Layers).unwrap().id;
+    let at = [FAR[0] + 10., FAR[1] + 10.];
+    let t = 1_000_000_000u64;
+    let down = s.input(pointer_input(1, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, at, t)).unwrap();
+    assert!(down.paint);
+    s.pen(PenEvent {
+        device_id: 1,
+        sequence: 1,
+        timestamp_ns: t,
+        surface_position: layer_core::Point { x: at[0], y: at[1] },
+        tool: layer_engine::ToolKind::Finger,
+        phase: PenPhase::Down,
+        ..event(&s, 1, PenPhase::Down, 1.)
+    });
+    assert!(s.bubble_fade().0 && s.bubble_fade().1.contains(&id));
+    let cancel = s.input(pointer_input(1, ContactPhase::Cancel, PointerKind::Touch, PointerButton::Primary, at, t + 20_000_000)).unwrap();
+    assert!(cancel.cancel_paint && cancel.paint_cancelled);
+    assert!(!s.bubble_fade().0, "withdrawing a finger must clear bubble stroke fade without waiting for a second raw Cancel");
+    assert_ne!(cancel.change.regions & regions::BUBBLES, 0);
+
+    s.object_tool(LayerCanvasTool::Selection { kind: SelectionTool::Rectangle }).unwrap();
+    let mdown = s.input(pointer_input(2, ContactPhase::Down, PointerKind::Mouse, PointerButton::Primary, at, t + 40_000_000)).unwrap();
+    assert!(mdown.paint);
+    s.pen(PenEvent {
+        device_id: 2,
+        sequence: 2,
+        timestamp_ns: t + 40_000_000,
+        surface_position: layer_core::Point { x: at[0], y: at[1] },
+        tool: layer_engine::ToolKind::Mouse,
+        phase: PenPhase::Down,
+        ..event(&s, 2, PenPhase::Down, 1.)
+    });
+    let esc = s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+    assert!(esc.cancel_paint && !esc.paint_cancelled, "non-withdrawn cancellation leaves raw terminal ownership with the host");
+}

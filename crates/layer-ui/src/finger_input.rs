@@ -80,7 +80,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_provisional_vector_anchor()?;
         self.release_finger_cursor();
         if let Some(raw) = raw && let Some(event) = self.take_pen_cancel(raw, layer_engine::ToolKind::Finger) {
-            self.admit_pen(event);
+            self.bubble_stroke(event.phase, [event.surface_position.x, event.surface_position.y]);
+            if !self.straight_line_pen(event) {
+                self.admit_pen(event);
+            }
         }
         if let Some(pointer) = pointer {
             self.clone_source_input(pointer.id, ContactPhase::Cancel, pointer.position);
@@ -106,10 +109,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.finger.withdrawn = true;
         reply.cancel_paint = true;
+        reply.paint_cancelled = true;
         self.refresh_document();
         self.refresh_tools();
         self.refresh_commands();
-        reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA, true));
+        let bubbles = self.take_bubble_changes();
+        reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA | bubbles, true));
         Ok(())
     }
     pub(super) fn finger_input(&mut self, input: &UiInput, reply: &mut InputReply) -> Result<bool, String> {

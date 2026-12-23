@@ -530,7 +530,7 @@ impl NativeHost {
             self.session.set_display_period(self.display_period);
             let change=self.session.frame(now,presentation)?;
             if let Some(id) = change.cancel_finger && self.last_pen.is_some_and(|p| p.tool == ToolKind::Finger && p.device_id == id) {
-                self.cancel_pen()?;
+                self.last_pen = None;
             }
             self.apply_change(previous,change);
         }
@@ -636,7 +636,13 @@ impl NativeHost {
         self.keep_zen_button = reply.keep_zen_button;
         self.apply_change(previous, reply.change);
         if reply.cancel_paint {
-            self.cancel_pen()?;
+            if reply.paint_cancelled {
+                if self.last_pen.is_some_and(|p| p.tool == ToolKind::Finger) {
+                    self.last_pen = None;
+                }
+            } else {
+                self.cancel_pen()?;
+            }
         }
         Ok(reply)
     }

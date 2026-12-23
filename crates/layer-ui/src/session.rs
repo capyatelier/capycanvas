@@ -1987,11 +1987,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if self.touch.contacts.decided() == Some(contact_gestures::Intent::Scrub) {
                         reply.handled = true;
                     } else if self.interaction.pointer.is_none() && !self.state.settings_open {
-                        reply.change = if !silent_touch && self.edge_swipe(id, phase, position) {
+                        let change = if !silent_touch && self.edge_swipe(id, phase, position) {
                             self.changed(regions::LAYOUT, false)
                         } else {
                             self.touch_navigation(phase, None)
                         };
+                        reply.change = reply.change.merged(change);
                         reply.handled = true;
                     }
                 } else {
@@ -2028,11 +2029,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         reply.handled = true;
                         reply.paint = contact.paint;
                         if let Some(change) = self.filter_handle_input(id, kind, phase, position) {
-                            reply.change = change;
+                            reply.change = reply.change.merged(change);
                         } else if let Some(change) = self.clone_source_input(id, phase, position) {
-                            reply.change = change;
+                            reply.change = reply.change.merged(change);
                         } else if let Some(mut navigation) = contact.navigation {
-                            reply.change = self.navigate_pointer(&mut navigation, contact.position, phase, position)?;
+                            let change = self.navigate_pointer(&mut navigation, contact.position, phase, position)?;
+                            reply.change = reply.change.merged(change);
                             contact.navigation = Some(navigation);
                         }
                         self.interaction.pointer =
@@ -6101,6 +6103,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.hold_switch_pen(event) { return; }
         if event.tool == layer_engine::ToolKind::Finger && self.finger.withdrawn { return; }
         let Some(event)=self.filter_pen(event) else {return;};
+        if event.tool == layer_engine::ToolKind::Finger {
+            self.finger.raw = (!matches!(event.phase, PenPhase::Up | PenPhase::Cancel)).then_some(event.device_id);
+        }
         if self.straight_line_pen(event) { return; }
         if event.flags.contains(layer_engine::SampleFlags::CORRECTION) { return self.admit_pen(event); }
         if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
@@ -6108,12 +6113,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.finish_fill_reveal();
             self.finish_launch_reveal();
         }
-        if event.tool == layer_engine::ToolKind::Finger {
-            self.finger.raw = (!matches!(event.phase, PenPhase::Up | PenPhase::Cancel)).then_some(event.device_id);
-            if matches!(event.phase, PenPhase::Down | PenPhase::Move) && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
-                && self.interaction.pointer.is_some_and(|pointer| pointer.paint && self.finger.owns(pointer.id)) {
-                self.cursor.place(Some(event));
-            }
+        if event.tool == layer_engine::ToolKind::Finger
+            && matches!(event.phase, PenPhase::Down | PenPhase::Move) && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && self.interaction.pointer.is_some_and(|pointer| pointer.paint && self.finger.owns(pointer.id))
+        {
+            self.cursor.place(Some(event));
         }
         self.prepare_tilt_input(event);
         if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {

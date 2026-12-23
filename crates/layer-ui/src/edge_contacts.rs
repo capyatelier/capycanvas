@@ -86,6 +86,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let cancelled = self.input(pointer(ContactPhase::Cancel))?;
                 edge.change = edge.change.merged(cancelled.change);
                 edge.cancel_paint = true;
+                edge.paint_cancelled = cancelled.paint_cancelled;
             }
             if active || edge.handled || edge.edge_hold {
                 self.touch.current_pen_recent = false;
