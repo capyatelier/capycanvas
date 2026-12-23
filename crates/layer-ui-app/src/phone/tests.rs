@@ -12084,3 +12084,33 @@ fn insert_tools_rows_lay_out_every_label_and_description_in_full() {
         assert!(rows_seen >= 3, "{viewport:?}: {rows_seen} rows on screen");
     }
 }
+
+#[test]
+fn insert_tools_dragged_group_paints_above_the_page_over_the_list() {
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+        let id = h.snap.tool_picker.as_deref().unwrap().id;
+        h.apply([UiAction::Customize { action: CustomizationAction::PickerSelect { id, control: ToolbarControl::Command { command: CommandId::Select }, selected: true } }]);
+        let find = |h: &PhoneHarness, part: FormPart<DialogItem>| {
+            let layout = h.host.latest_layout();
+            layout.hits.iter().find_map(|(rect, hit)| (layout.parts.form_part(*hit) == Some(part)).then_some(*rect))
+        };
+        let preview = h.snap.tool_picker.as_deref().unwrap().phone_preview.clone().unwrap();
+        let grip = find(&h, FormPart { item: DialogItem::ToolPreview, target: FormTarget::Grip(preview.insert_index) }).expect("picked tool tile");
+        let row = find(&h, FormPart { item: DialogItem::ToolChoices, target: FormTarget::Option(1) }).expect("list row");
+        let (start, finger) = (PhoneHarness::center(grip), PhoneHarness::center(row));
+        let _ = h.touch(9, PointerPhase::Down, start, 2);
+        let _ = h.touch(9, PointerPhase::Move, [start[0] + 6.0, start[1] + 6.0], 16);
+        let _ = h.touch(9, PointerPhase::Move, finger, 16);
+        let built = h.frame();
+        let top = built.scene.display_list.commands.iter().rev().find(|cmd| cmd.local_bounds().contains(finger)).expect("paint under the finger");
+        let bounds = top.local_bounds();
+        assert!((bounds.width - grip.width).abs() < 0.5 && (bounds.height - grip.height).abs() < 0.5,
+            "{viewport:?}: the lifted tile is the topmost paint under the finger, not {top:?}");
+        let released: Vec<_> = h.touch(9, PointerPhase::Up, finger, 16).into_ui_actions().collect();
+        assert!(released.is_empty(), "{viewport:?}: letting go over the list cancels: {released:?}");
+    }
+}

@@ -1594,35 +1594,10 @@ pub fn paint_phone_grid_preview<T, O>(
     let radii = phone_grid_radii(layout.grid_rect, theme);
     header_pill(ctx, theme, CapySurface::HeaderBar, layout.grid_rect, radii);
     ctx.record_damage(layout.grid_rect);
-    let scale = (layout.tile_size / PhoneLayout::TILE_SIZE).clamp(0.35, 1.0);
-    let icon_size = layer_ui::HeaderSize::Medium.icon() as f32 * scale;
-    let capy_icon_size = layout.tile_size * CAPY_ICON_RATIO;
-    let (from, count) = (spec.preview.insert_index, spec.preview.inserted_count);
-    let inserted = |index: usize| (from..from + count).contains(&index);
-    let cell = |index: usize| match spec.drag {
-        Some(drag) if inserted(index) => layout.tile_rects[index].translate(drag.offset[0], drag.offset[1]),
-        Some(drag) => {
-            let existing = if index < from { index } else { index - count };
-            layout.tile_rects.get(if existing < drag.insert_index { existing } else { existing + count }).copied().unwrap_or(Rect::ZERO)
-        }
-        None => layout.tile_rects[index],
-    };
-    let paint = |ctx: &mut PaintCtx<'_, T, O>, index: usize, tile: &PhoneTileView| {
-        let rect = cell(index);
-        if rect.is_empty() { return; }
-        let size = if tile.kind == PhoneTileKind::Capy { capy_icon_size } else { icon_size };
-        let has_variants = tile.tile.as_ref().is_some_and(|v| v.has_variants);
-        let state = Interaction::default().with(Interaction::SELECTED, inserted(index)).with(Interaction::DISABLED, !tile.enabled);
-        let lifted = spec.drag.is_some() && inserted(index);
-        paint_grid_tile(ctx, theme, None, rect, tile_view_glyph(tile, spec.color_pair), size, state, false, has_variants, lifted, false);
-        if inserted(index) && !lifted {
-            ctx.declare(rect).radii(phone_grid_radii(rect, theme)).border(Border::new(c.accent, m.border.emphasis)).finish();
-        }
-    };
-
+    let inserted = |index: usize| (spec.preview.insert_index..spec.preview.insert_index + spec.preview.inserted_count).contains(&index);
     ctx.with_clip(layout.grid_rect, radii, |ctx| {
-        for (index, tile) in spec.preview.tiles.iter().enumerate().filter(|(index, _)| spec.drag.is_none() || !inserted(*index)) {
-            paint(ctx, index, tile);
+        for index in (0..spec.preview.tiles.len()).filter(|&index| spec.drag.is_none() || !inserted(index)) {
+            paint_preview_tile(ctx, theme, spec, &layout, index);
         }
         if spec.preview.inserted_count == 0 && !layout.tile_rects.is_empty() {
             let bar_w = m.drop_hint_border;
@@ -1644,12 +1619,38 @@ pub fn paint_phone_grid_preview<T, O>(
             if !marker.is_empty() { ctx.declare(marker).pill().fill(c.accent).finish(); }
         }
     });
-    if spec.drag.is_some() {
-        for (index, tile) in spec.preview.tiles.iter().enumerate().filter(|(index, _)| inserted(*index)) {
-            paint(ctx, index, tile);
-        }
-    }
     layout
+}
+
+pub fn paint_phone_grid_preview_lifted<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &PhoneGridPreviewSpec<'_>, layout: &PhoneGridPreviewLayout) {
+    if spec.drag.is_none() || layout.grid_rect.is_empty() { return; }
+    for index in spec.preview.insert_index..spec.preview.insert_index + spec.preview.inserted_count {
+        paint_preview_tile(ctx, theme, spec, layout, index);
+    }
+}
+
+fn paint_preview_tile<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &PhoneGridPreviewSpec<'_>, layout: &PhoneGridPreviewLayout, index: usize) {
+    let (from, count) = (spec.preview.insert_index, spec.preview.inserted_count);
+    let inserted = (from..from + count).contains(&index);
+    let rect = match spec.drag {
+        Some(drag) if inserted => layout.tile_rects[index].translate(drag.offset[0], drag.offset[1]),
+        Some(drag) => {
+            let existing = if index < from { index } else { index - count };
+            layout.tile_rects.get(if existing < drag.insert_index { existing } else { existing + count }).copied().unwrap_or(Rect::ZERO)
+        }
+        None => layout.tile_rects[index],
+    };
+    if rect.is_empty() { return; }
+    let tile = &spec.preview.tiles[index];
+    let scale = (layout.tile_size / PhoneLayout::TILE_SIZE).clamp(0.35, 1.0);
+    let size = if tile.kind == PhoneTileKind::Capy { layout.tile_size * CAPY_ICON_RATIO } else { layer_ui::HeaderSize::Medium.icon() as f32 * scale };
+    let has_variants = tile.tile.as_ref().is_some_and(|v| v.has_variants);
+    let state = Interaction::default().with(Interaction::SELECTED, inserted).with(Interaction::DISABLED, !tile.enabled);
+    let lifted = spec.drag.is_some() && inserted;
+    paint_grid_tile(ctx, theme, None, rect, tile_view_glyph(tile, spec.color_pair), size, state, false, has_variants, lifted, false);
+    if inserted && !lifted {
+        ctx.declare(rect).radii(phone_grid_radii(rect, theme)).border(Border::new(theme.palette.accent, theme.metrics.border.emphasis)).finish();
+    }
 }
 
 #[cfg(test)]

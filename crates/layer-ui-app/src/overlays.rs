@@ -1252,6 +1252,7 @@ fn build_phone_popup(
             let pad = theme.metrics.form.sheet_margin;
             let inner_w = (safe.width - pad * 2.0).max(layer_ui::PhoneLayout::TILE_SIZE);
             let card_hit = overlay_reg(&mut parts, mount, OverlayPart::DialogCard);
+            let mut lifted = None;
             layer_ui_kit::components::phone_sheet::paint_edge_sheet(out, theme, &sample, None, ctk_scene::GlassMode::CanvasBlur, |out, _| {
                 out.hit_unconditional(full, card_hit);
                 let hdr_r = Rect::new(safe.x, safe.y, safe.width, theme.metrics.form.header_height);
@@ -1267,15 +1268,17 @@ fn build_phone_popup(
                     let drag = preview_drag.filter(|drag| drag.picker == picker.id).map(|drag| layer_ui_kit::components::phone_sheet::PhoneGridPreviewDrag {
                         insert_index: drag.insert_index, offset: drag.reorder.drag.delta(),
                     });
-                    let layout = layer_ui_kit::components::phone_sheet::paint_phone_grid_preview(out, theme, &layer_ui_kit::components::phone_sheet::PhoneGridPreviewSpec {
+                    let spec = layer_ui_kit::components::phone_sheet::PhoneGridPreviewSpec {
                         bounds: prev_r, preview, color_pair, max_cols, landscape: phone.landscape, swapped: phone.swapped, drag,
-                    });
+                    };
+                    let layout = layer_ui_kit::components::phone_sheet::paint_phone_grid_preview(out, theme, &spec);
                     let inserted = preview.insert_index..preview.insert_index + preview.inserted_count;
                     for (index, &rect) in layout.tile_rects.iter().enumerate().filter(|(_, rect)| !rect.is_empty()) {
                         let target = if inserted.contains(&index) { FormTarget::Grip(index) } else { FormTarget::Option(index) };
                         let hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::ToolPreview, target }));
                         out.hit(rect, hit);
                     }
+                    lifted = Some((spec, layout));
                 }
                 if !body_r.is_empty() {
                     let form_h = top.form.height(out, theme, body_r.width.max(layer_ui::PhoneLayout::TILE_SIZE), top.style);
@@ -1289,6 +1292,9 @@ fn build_phone_popup(
             });
             out.set_base_rect(full, false);
             out.end_overlay(overlay);
+            if let Some((spec, layout)) = lifted {
+                layer_ui_kit::components::phone_sheet::paint_phone_grid_preview_lifted(out, theme, &spec, &layout);
+            }
             return Some(parts);
         }
         return None;
