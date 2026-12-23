@@ -4,7 +4,7 @@ use layer_core::{Point, authored::vector::{Anchor, AnchorKind, AnchorRef, ItemId
 use layer_render::CursorSegment;
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct PointRef { path: ItemId, at: AnchorRef }
 
 #[derive(Clone, Copy)]
@@ -47,17 +47,30 @@ fn bend_anchor(anchor: Anchor, outgoing: bool, push: [f64; 2]) -> Anchor {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
-    fn points_layer(&self) -> Option<OccurrenceHandle> {
+    pub(super) fn points_layer(&self) -> Option<OccurrenceHandle> {
         self.editing_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::EditPoints)
     }
-    pub(super) fn vector_points_touch_target(&self, point: [f64; 2]) -> bool {
-        let Some(layer) = self.points_layer().filter(|layer| !self.engine.document().is_locked(*layer)) else { return false };
-        let scene = self.engine.document().scene();
-        let Some(object) = scene.vector_layer(layer) else { return false };
-        let [ox, oy] = scene.occurrence_offset64(layer);
-        let local = [point[0] - ox, point[1] - oy];
-        let reach = self.vector_pick_reach(layer_engine::ToolKind::Finger);
-        self.point_part(object, local, reach).is_some() || object.paths().any(|(_, path)| path.pickable() && path.hit(local, reach))
+    pub(super) fn hash_vector_points_hits(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (self.vector_points.layer, &self.vector_points.selected).hash(state);
+        for (id, g) in &self.vector_points.geometries { (id, Arc::as_ptr(g) as usize).hash(state); }
+        if let Some(Gesture::Drag { edited: Some(edited), .. }) = &self.vector_points.gesture {
+            (1u8, edited.len()).hash(state);
+            for (pos, path) in edited {
+                (pos, path.id).hash(state);
+                for a in path.geometry.subpaths().iter().flat_map(|s| s.anchors()) {
+                    (a.point().map(f64::to_bits), a.in_handle().map(f64::to_bits), a.out_handle().map(f64::to_bits)).hash(state);
+                }
+            }
+        } else { 0u8.hash(state); }
+    }
+
+    pub(super) fn vector_points_hit_data(&self, object: &VectorObject) -> (Vec<[f64; 2]>, Vec<PathItem>) {
+        let handles = self.vector_points.selected.iter()
+            .filter(|r| self.point_selected(object, **r)).filter_map(|r| anchor_of(object, *r))
+            .flat_map(|a| [(a.incoming(), a.in_handle()), (a.outgoing(), a.out_handle())])
+            .filter(|(_, offset)| *offset != [0.; 2]).map(|(at, _)| at).collect();
+        (handles, self.edited_paths(object).into_iter().cloned().collect())
     }
     fn edited_paths<'a>(&'a self, object: &'a VectorObject) -> Vec<&'a PathItem> {
         let replaced = match &self.vector_points.gesture { Some(Gesture::Drag { edited: Some(edited), .. }) => Some(edited), _ => None };

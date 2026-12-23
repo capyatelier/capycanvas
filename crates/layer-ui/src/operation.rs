@@ -1136,23 +1136,30 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.update_transform()?;
         Ok(true)
     }
-    /// Whether a finger at `position` manipulates a transform: a handle or
-    /// the inside of an open transform's box, or the selected area under
-    /// Move, which drags the selected pixels.
-    pub(super) fn transform_touch_hit(&self, position: [f32; 2]) -> bool {
-        if self.cropping() {
-            return self.crop_touch_hit(position);
+    pub(super) fn hash_operation_hits(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        if let Some(c) = &self.operation.crop {
+            (1u8, c.straighten, c.frame.center.x.to_bits(), c.frame.center.y.to_bits(), c.frame.size.map(f32::to_bits), c.frame.angle.to_bits()).hash(h);
+        } else if let Some(t) = &self.operation.current {
+            (2u8, t.basis.0.map(f32::to_bits), t.mode as u8, t.node, t.corners().map(|p| [p.x.to_bits(), p.y.to_bits()])).hash(h);
+            for (_, p) in t.handles(self.ruler_reach()) { [p.x.to_bits(), p.y.to_bits()].hash(h); }
+        } else { 0u8.hash(h); }
+    }
+
+    pub(super) fn transform_hit_snapshot(&self) -> Option<super::canvas_hits::TransformHit> {
+        use super::canvas_hits::TransformHit as Hit;
+        if let Some(c) = &self.operation.crop {
+            return Some(if c.straighten { Hit::All } else { Hit::Active {
+                basis: Affine::IDENTITY, inverse: Affine::IDENTITY, handles: c.frame.handles().map(|(_, p)| p).collect(), corners: None, reach: self.ruler_reach(),
+            }});
         }
-        let p = self.state.camera.input_transform().map(Point { x: position[0], y: position[1] });
-        let Some(t) = self.operation.current.as_ref() else {
-            return self.moves_selected_pixels()
-                && self.engine.document().working.selection.as_ref().is_some_and(|s| {
-                    let b = s.coverage_bounds();
-                    s.inverted != (b.min.x <= p.x && p.x < b.max.x && b.min.y <= p.y && p.y < b.max.y)
-                });
-        };
-        let Some(inverse) = t.basis.inverse() else { return false; };
-        t.hit(inverse.map(p), self.ruler_reach()).is_some()
+        if let Some(t) = self.operation.current.as_ref() {
+            let (inverse, reach) = (t.basis.inverse()?, self.ruler_reach());
+            return Some(Hit::Active { basis: t.basis, inverse, handles: t.handles(reach).into_iter().map(|(_, p)| p).collect(), corners: Some(t.corners()), reach });
+        }
+        self.moves_selected_pixels().then(|| self.engine.document().working.selection.as_ref().map(|sel| {
+            Hit::Selection { bounds: sel.coverage_bounds(), inverted: sel.inverted }
+        })).flatten()
     }
     /// Let the renderer prepare, while the canvas is idle, the Move drag of
     /// the selected pixels that the next press would start.

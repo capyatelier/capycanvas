@@ -203,6 +203,22 @@ pub(crate) struct SessionReports {
     popup_open: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentDismissalTarget {
+    PhoneSheet(u64),
+    Desktop { close_expanded: bool, columns: Vec<u32> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentDismissalKey {
+    Phone(u64, layer_ui::PhoneSheetKind),
+    Desktop {
+        drawer: Option<(layer_ui::DrawerAnchor, Option<layer_ui::DrawerPicker>)>,
+        expanded: Option<Panel>,
+        columns: Vec<u32>,
+    },
+}
+
 #[derive(Clone)]
 pub(crate) struct LayoutTree {
     pub(crate) theme: Option<CapyTheme>,
@@ -227,6 +243,8 @@ pub(crate) struct LayoutTree {
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
     pub(crate) sheet_edge: Option<crate::phone::SheetEdge>,
+    pub(crate) sheet_outline: Option<(layer_ui::Bounds, Option<layer_ui::Bounds>)>,
+    pub(crate) content_dismissal: Option<(u64, ContentDismissalTarget)>,
 }
 impl Default for LayoutTree {
     fn default() -> Self {
@@ -253,15 +271,14 @@ impl Default for LayoutTree {
             semantics: None,
             menu_a11y: None,
             sheet_edge: None,
+            sheet_outline: None,
+            content_dismissal: None,
         }
     }
 }
 impl ctk::pointer::ContentGestureRegion for LayoutTree {
     fn content_revision(&self, point: [f32; 2]) -> Option<u64> {
         let snapshot = self.snapshot.as_ref()?;
-        if let Some(edge) = self.sheet_edge.filter(|edge| !edge.rect.contains(point) && !snapshot.finger_drawing()) {
-            return edge.grab(point, [ctk::outward_edge_reach(true, false), 0.]).and(snapshot.phone_sheet_edge_revision);
-        }
         self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, snapshot.finger_drawing())
             .map(|grab| grab.source_revision(snapshot.edge_workspace_revision))
     }
@@ -465,6 +482,8 @@ pub(crate) struct HostState {
     pub(crate) navigator_generation: u64,
     pub(crate) navigator_ready_generation: Option<u64>,
     pub(crate) navigator_handoff: Option<layer_ui::NavigatorHandoff>,
+    pub(crate) content_dismissal_gen: u64,
+    pub(crate) content_dismissal_key: Option<ContentDismissalKey>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -567,7 +586,18 @@ impl HostState {
             navigator_generation: 0,
             navigator_ready_generation: None,
             navigator_handoff: None,
+            content_dismissal_gen: 0,
+            content_dismissal_key: None,
         }
+    }
+    pub(crate) fn content_dismissal_generation(&mut self, key: Option<ContentDismissalKey>) -> Option<u64> {
+        if self.content_dismissal_key != key {
+            self.content_dismissal_key = key;
+            if self.content_dismissal_key.is_some() {
+                self.content_dismissal_gen = self.content_dismissal_gen.wrapping_add(1).max(1);
+            }
+        }
+        self.content_dismissal_key.is_some().then_some(self.content_dismissal_gen)
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
         self.layout.theme.unwrap_or_else(|| self.resolved_theme(dark))
@@ -1229,18 +1259,59 @@ impl WorkspaceHost {
         let available = |id| snap.commands.iter().any(|command| command.id == id && command.enabled);
         Some(target.hint(names, available, &snap.settings.localization))
     }
-    pub fn sheet_edge_contact(&mut self, sample: layer_ui::SheetEdgeSample, now_ns: u64) -> UiEventOutcome {
-        let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
-        let (held, down) = (self.state.phone.sheet.is_held(), sample.phase == layer_ui::ContactPhase::Down);
-        let live = held != down && layout.snapshot.as_ref().is_some_and(|snap| snap.phone_sheet_edge_revision == Some(sample.revision));
-        if !live && !held { return UiEventOutcome::default(); }
-        let phase = if live { ctk::GesturePhase::from(sample.phase) } else { ctk::GesturePhase::Cancel };
-        let ev = PointerEvent::touch(sample.id, phase.into(), sample.position, layout.viewport, now_ns).with_device_ns(sample.time_ns);
-        let update = crate::phone::handle_sheet_grip_pointer(&mut self.state, &layout, &ev, live && down, false);
-        let mut win = WindowOutcome { needs_rebuild: true, ..Default::default() };
-        self.state.apply_update(&mut self.components, update, &mut win);
-        win.consumed &= live;
+    pub fn dismiss_content(&mut self, generation: u64, now_ns: u64) -> UiEventOutcome {
+        let Some(target) = self.state.layout.content_dismissal.as_ref().filter(|(g, _)| *g == generation).map(|(_, t)| t.clone()) else {
+            return UiEventOutcome::default();
+        };
+        let mut win = WindowOutcome { needs_rebuild: true, consumed: true, ..Default::default() };
+        match target {
+            ContentDismissalTarget::PhoneSheet(serial) => {
+                win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { sheet: Some(serial) } })));
+            }
+            ContentDismissalTarget::Desktop { close_expanded, columns } => {
+                for column in columns {
+                    win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::CloseColumn { column } })));
+                }
+                if close_expanded {
+                    win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::CloseExpanded })));
+                }
+            }
+        }
         self.finish_outcome(win, now_ns)
+    }
+
+    pub fn begin_edge_claim(
+        &mut self,
+        claim: ctk::EdgeClaim,
+        viewport: [f32; 2],
+        scene_seq: u64,
+        captured: Option<&[ctk::PresentedScroll]>,
+        now_ns: u64,
+    ) -> UiEventOutcome {
+        if self.state.snapshot.as_deref().and_then(|s| s.phone_sheet_edge_revision) != Some(claim.revision) || self.state.phone.sheet.is_held() {
+            return UiEventOutcome::default();
+        }
+        let lane = ctk::ContactLane::of(claim.source);
+        if self.components.has_lane_capture(lane) { return UiEventOutcome::default(); }
+        let geometry_seq = if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
+        let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }).or_else(|| self.input_layout_at(0, None)) else {
+            return UiEventOutcome::default();
+        };
+        let Some(binding) = self.state.phone.sheet.active().and_then(|kind| crate::phone::sheet_grip_binding(&layout.hits, &layout.parts, kind)) else {
+            return UiEventOutcome::default();
+        };
+        if claim.grip_binding != 0 && crate::phone::grip_binding_id(&binding.0) != claim.grip_binding {
+            return UiEventOutcome::default();
+        }
+        let (ctx_layout, focused) = (layout.clone(), self.components.focused_node());
+        let mut win = ctk::dispatch_bound_pointer_begin(
+            &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, claim, viewport, now_ns, binding,
+            |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), None, sc, focused, now_ns),
+        );
+        if win.has_intents() { win.needs_rebuild = true; }
+        let out = self.finish_outcome(win, now_ns);
+        if self.components.has_lane_capture(lane) { self.inputs.capture_for(lane, geometry_seq, layout); }
+        out
     }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
         let reduced = self.state.motion.reduced_motion();
@@ -2902,7 +2973,7 @@ impl WorkspaceHost {
         let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
             crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
         });
-        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position, canvas: None }, contact_tab, viewport)
+        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position }, contact_tab, viewport)
     }
 
     fn chrome_event(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<SessionCommand> {
@@ -2913,11 +2984,11 @@ impl WorkspaceHost {
         let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
             && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
         let drawer = if layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
-            crate::phone::sheet_outline(&self.state, snapshot, layout)
+            crate::phone::sheet_outline(layout)
         } else {
             snapshot.customization.drawer.as_ref()
                 .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline)
-                .or_else(|| crate::phone::sheet_outline(&self.state, snapshot, layout))
+                .or_else(|| crate::phone::sheet_outline(layout))
         };
         let facts = layer_ui::ChromeFacts {
             popup_open: self.popup_open(),
@@ -3423,7 +3494,7 @@ mod edge_back_tests {
         let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts, viewport: vp }).unwrap();
 
         let contact = session.input(layer_ui::UiInput::Chrome {
-            event: layer_ui::ChromeEvent::Contact { position: [720.0, 450.0], canvas: Some(layer_ui::PointerKind::Mouse) },
+            event: layer_ui::ChromeEvent::Contact { position: [720.0, 450.0] },
             facts,
             viewport: vp,
         }).unwrap();

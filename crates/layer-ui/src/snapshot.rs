@@ -173,6 +173,8 @@ pub struct UiSnapshot {
     pub document_id: [u8; 16],
     pub edge_workspace_revision: u64,
     pub phone_sheet_edge_revision: Option<u64>,
+    pub canvas_object_hits: Option<layer_render::SharedHitTest>,
+    pub filter_trial_active: bool,
     pub change: UiChange,
     pub acked_action_seq: u64,
     pub workspace_ready: bool,
@@ -492,6 +494,8 @@ impl UiSnapshot {
             document_id: [0; 16],
             edge_workspace_revision: crate::layout::edge_workspace_revision(None, 0),
             phone_sheet_edge_revision: None,
+            canvas_object_hits: None,
+            filter_trial_active: false,
             change,
             acked_action_seq,
             workspace_ready: state.workspace_ready,
@@ -683,6 +687,8 @@ impl UiSnapshot {
             revision: state.revision,
             edge_workspace_revision: self.edge_workspace_revision,
             phone_sheet_edge_revision: self.phone_sheet_edge_revision,
+            canvas_object_hits: self.canvas_object_hits.clone(),
+            filter_trial_active: self.filter_trial_active,
             document_id: self.document_id,
             change,
             acked_action_seq,
@@ -928,6 +934,12 @@ impl UiSnapshot {
         next.document_id = session.engine().document().artwork.id.bytes();
         next.edge_workspace_revision = session.edge_workspace_revision();
         next.phone_sheet_edge_revision = session.phone_sheet_edge_revision();
+        next.filter_trial_active = session.has_filter_trial();
+        next.canvas_object_hits = if next.phone_sheet_edge_revision.is_some() {
+            session.canvas_object_hits()
+        } else {
+            None
+        };
         next.workspace_adoption_serial = session.controls.adoption_serial;
         next.launch = session.launch_state(crate::LaunchReadiness::default());
         let mask = change.regions;

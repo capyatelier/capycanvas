@@ -78,10 +78,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.touch.contacts.cancel();
                 None
             }
-            UiInput::Blur => {
-                self.touch.clear();
-                None
-            }
             _ => None,
         }
     }
@@ -155,7 +151,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let single = self.finger_hold_contact();
         if let Some(gesture) = self.touch.contacts.advance(now_ns) {
             if let Some((id, position)) = single {
-                self.hold_sheet_edge_contact(id);
                 return self.hold_finger_picker(id, position, now_ns);
             }
             self.perform_touch_gesture(gesture, now_ns, &mut reply)?;

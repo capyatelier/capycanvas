@@ -681,8 +681,11 @@ impl ShellBridge {
         self.publish_layout(true);
         let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&self.shared.shell.layout.load(), serial, resizing, input_ns);
         if focus_changed {
-            self.ui_tx
-                .send(ShellUiMsg::WindowFocus(self.window.activated));
+            self.route_input(RouterInput::WindowFocus {
+                focused: self.window.activated,
+                scale: self.window.scale as f32,
+                time: InputTimestamp::same(input_ns),
+            });
         }
         self.shared
             .telemetry
@@ -1040,7 +1043,11 @@ impl ShellBridge {
                 if self.window.activated != focused {
                     self.window.activated = focused;
                     self.publish_layout(false);
-                    self.ui_tx.send(ShellUiMsg::WindowFocus(focused));
+                    self.route_input(RouterInput::WindowFocus {
+                        focused,
+                        scale: self.window.scale as f32,
+                        time: InputTimestamp::same(now),
+                    });
                 }
             }
             HeadlessEvent::Insets { insets, rotation } => {
@@ -1048,6 +1055,13 @@ impl ShellBridge {
                 self.window.rotation = rotation;
                 let serial = self.window.next_serial();
                 self.send_configure(serial, false, false, now);
+            }
+            HeadlessEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state)) => {
+                self.route_input(RouterInput::Lifecycle {
+                    state,
+                    scale: self.window.scale as f32,
+                    time: InputTimestamp::same(now),
+                });
             }
             HeadlessEvent::Platform(event) => event.publish(&self.shared, &self.comp_tx, &self.ui_tx),
             HeadlessEvent::CloseWindow => {

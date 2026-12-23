@@ -8868,7 +8868,7 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
                 ..Default::default()
             };
             let reply = h.session.input(layer_ui::UiInput::Chrome {
-                event: layer_ui::ChromeEvent::Contact { position: outside_canvas, canvas: Some(layer_ui::PointerKind::Touch) },
+                event: layer_ui::ChromeEvent::Contact { position: outside_canvas },
                 facts,
                 viewport: vp,
             }).unwrap();
@@ -10438,45 +10438,93 @@ fn a_drag_on_the_wheel_ring_near_the_color_drawer_top_stays_on_the_wheel() {
 #[test]
 fn a_finger_just_outside_the_color_drawer_top_grabs_the_sheet_and_a_tap_there_reaches_the_canvas() {
     let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
-    let region = h.host.content_gesture_region().expect("phone content gesture region");
+    let built = h.frame();
+    let candidate = built.scene.hit_regions.edge_candidate().expect("phone edge candidate").clone();
+    assert!(!candidate.closing_only);
     let above = [sheet.x + 40.0, sheet.y - 12.0];
-    let revision = region.content_revision(above);
-    assert!(revision.is_some(), "the canvas 12 pt above the sheet is in its edge band");
-    assert!(region.content_revision([sheet.x + 40.0, sheet.y - 48.0]).is_none(), "the band ends 36 pt out");
-    let (cancels, forwarded, retired) = canvas_edge_drag(&mut h, 7, above, [above[0], above[1] - 160.0], revision);
-    assert_eq!(cancels, 1, "the canvas is cancelled exactly once");
-    assert!(forwarded >= 3 && retired == 0, "the sheet gets the press, its motion and the release");
+    assert!(candidate.contains(above), "the canvas 12 pt above the sheet is in its edge band");
+    assert!(candidate.contains([sheet.x + 40.0, sheet.y - 1.0]), "1 pt outside is in the band");
+    assert!(candidate.contains([sheet.x + 40.0, sheet.y - 36.0]), "36 pt outside is in the band");
+    assert!(!candidate.contains([sheet.x + 40.0, sheet.y - 37.0]), "37 pt outside is past the band");
+    assert!(!candidate.contains([sheet.x + 40.0, sheet.y - 48.0]), "the band ends 36 pt out");
+    assert!(h.host.content_gesture_region().and_then(|r| r.content_revision(above)).is_none(), "sheets do not use workspace content_revision");
+    let claimed = canvas_edge_drag(&mut h, 7, above, [above[0], above[1] - 160.0], &candidate);
+    assert!(claimed, "the sheet gets the press, its motion and the release");
     h.now += 1_000 * MS;
     let _ = h.frame();
     let moved = h.host.target_rect(crate::TargetQuery::Drawer).expect("Color drawer after canvas-side drag");
     assert!(moved.height > sheet.height + 40.0, "dragging from just outside expands the sheet: {sheet:?} -> {moved:?}");
 
-    let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
-    let above = [sheet.x + 40.0, sheet.y - 12.0];
-    let revision = h.host.content_gesture_region().and_then(|r| r.content_revision(above));
-    let tap = canvas_edge_drag(&mut h, 8, above, above, revision);
-    assert_eq!(tap, (0, 0, 1), "a tap there goes back to the canvas on release");
+    let (mut h, _sheet) = open_color_drawer([390.0, 844.0], false);
+    let built = h.frame();
+    let candidate = built.scene.hit_regions.edge_candidate().expect("phone edge candidate").clone();
+    let dismissal = built.scene.hit_regions.content_dismissal().expect("phone content dismissal").clone();
+    assert_eq!(edge_claim_for(&candidate, [0.0, 0.0]), None);
+    let acts: Vec<_> = h.host.dismiss_content(dismissal.generation, h.now).into_ui_actions().collect();
+    assert!(!acts.is_empty(), "a tap outside resolves to dismissal");
+    h.apply(acts);
     let _ = h.frame();
-    let after = h.host.target_rect(crate::TargetQuery::Drawer).expect("Color drawer after tap");
-    assert!((after.height - sheet.height).abs() < 0.5, "a tap outside leaves the sheet still");
+    assert!(h.host.target_rect(crate::TargetQuery::Drawer).is_none(), "dismiss_content closes the drawer");
 }
 
-fn canvas_edge_drag(h: &mut PhoneHarness, id: u64, from: [f32; 2], to: [f32; 2], revision: Option<u64>) -> (usize, usize, usize) {
-    use layer_ui::ContactPhase as C;
-    let mid = [from[0] + (to[0] - from[0]) * 0.25, from[1] + (to[1] - from[1]) * 0.25];
-    let (mut cancels, mut forwarded, mut retired) = (0, 0, 0);
-    for (phase, pos) in [(C::Down, from), (C::Move, mid), (C::Move, to), (C::Up, to)] {
-        h.now += 16 * MS;
-        let Some(reply) = h.session.sheet_edge_touch(id, phase, pos.map(|v| v * h.scale), h.viewport, revision, h.now).unwrap() else { continue };
-        cancels += usize::from(reply.cancel_paint);
-        retired += usize::from(reply.sheet_press.is_some());
-        for sample in reply.sheet_edge.into_iter().flatten() {
-            forwarded += 1;
-            let acts: Vec<_> = h.host.sheet_edge_contact(sample, h.now).into_ui_actions().collect();
-            h.apply(acts);
-        }
+fn edge_claim_for(candidate: &ctk_scene::PresentedEdgeCandidate, delta: [f32; 2]) -> Option<bool> {
+    ctk::edge_claim(
+        delta,
+        usize::from(candidate.axis != 0),
+        candidate.closing_only.then_some(candidate.closing_sign),
+        ctk::EDGE_GRAB_DISTANCE,
+    )
+}
+
+fn test_edge_claim(
+    source: PointerSource,
+    candidate: &ctk_scene::PresentedEdgeCandidate,
+    down_pos: [f32; 2],
+    down_ns: u64,
+    pos: [f32; 2],
+    input_ns: u64,
+) -> ctk::EdgeClaim {
+    ctk::EdgeClaim {
+        source,
+        axis: if candidate.axis == 0 { ctk::GestureAxis::Horizontal } else { ctk::GestureAxis::Vertical },
+        revision: candidate.revision,
+        grip_binding: candidate.grip_binding,
+        down_pos,
+        down_ns,
+        pos,
+        input_ns,
     }
-    (cancels, forwarded, retired)
+}
+
+fn canvas_edge_drag(h: &mut PhoneHarness, id: u64, from: [f32; 2], to: [f32; 2], candidate: &ctk_scene::PresentedEdgeCandidate) -> bool {
+    let mid = [from[0] + (to[0] - from[0]) * 0.25, from[1] + (to[1] - from[1]) * 0.25];
+    let delta = [mid[0] - from[0], mid[1] - from[1]];
+    if edge_claim_for(candidate, delta) != Some(true) {
+        return false;
+    }
+    let down_ns = h.now + 16 * MS;
+    h.now = down_ns + 16 * MS;
+    let source = PointerSource::Touch { id };
+    let begin = h.host.begin_edge_claim(
+        test_edge_claim(source, candidate, from, down_ns, mid, h.now),
+        h.viewport,
+        0,
+        None,
+        h.now,
+    );
+    if !begin.consumed {
+        return false;
+    }
+    let acts: Vec<_> = begin.into_ui_actions().collect();
+    h.apply(acts);
+    for (phase, pos) in [(PointerPhase::Move, to), (PointerPhase::Up, to)] {
+        h.now += 16 * MS;
+        let acts: Vec<_> = h.host.dispatch_pointer(
+            PointerEvent::from_source(source, phase, pos, h.viewport, h.now).with_device_ns(h.now),
+        ).into_ui_actions().collect();
+        h.apply(acts);
+    }
+    true
 }
 
 #[test]
@@ -10491,42 +10539,48 @@ fn pens_mice_and_drawing_fingers_get_no_band_outside_the_sheet() {
         assert!((after.height - sheet.height).abs() < 0.5, "{source:?} outside the sheet leaves it still");
     }
     h.apply([finger_drawing(1)]);
-    let _ = h.frame();
+    let built = h.frame();
     assert!(h.snap.settings.settings.finger_drawing == layer_ui::FingerDrawing::On && h.host.target_rect(crate::TargetQuery::Drawer).is_some());
-    assert!(h.host.content_gesture_region().and_then(|r| r.content_revision(above)).is_none(), "a drawing finger keeps the canvas");
+    assert!(h.host.content_gesture_region().and_then(|r| r.content_revision(above)).is_none());
+    let candidate = built.scene.hit_regions.edge_candidate().expect("drawing-on closing strip per D2");
+    assert!(candidate.closing_only && candidate.contains(above));
+    assert_eq!(edge_claim_for(candidate, [0.0, 20.0]), Some(true));
+    assert_eq!(edge_claim_for(candidate, [0.0, -20.0]), Some(false));
 }
 
 #[test]
 fn a_second_touch_disarms_a_stale_sheet_is_refused_and_swapped_sides_use_the_canvas_facing_edge() {
-    use layer_ui::ContactPhase as C;
     let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
     let above = [sheet.x + 40.0, sheet.y - 12.0];
-    let revision = h.host.content_gesture_region().and_then(|r| r.content_revision(above));
-    let down = h.session.sheet_edge_touch(9, C::Down, above, h.viewport, revision, h.now).unwrap();
-    assert!(down.is_some_and(|r| r.edge_pending), "a lone finger arms the sheet edge");
-    let disarmed = h.session.sheet_edge_touch(9, C::Move, [above[0], above[1] - 80.0], h.viewport, None, h.now + 16 * MS).unwrap();
-    assert!(disarmed.is_some_and(|r| r.sheet_press == Some(above) && r.sheet_edge == [None, None]), "a second touch disarms the pending grab and presses where it began");
+    let built = h.frame();
+    let stale_candidate = built.scene.hit_regions.edge_candidate().expect("Color edge candidate").clone();
+    let stale_dismissal = built.scene.hit_regions.content_dismissal().expect("Color dismissal").clone();
+    assert!(stale_candidate.contains(above));
 
-    let _ = h.session.canvas_touch(9, C::Cancel, above, h.viewport, false, false, h.now + 32 * MS, layer_ui::TouchCancelReason::Rollback).unwrap();
     h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
     h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
-    let _ = h.frame();
-    let fresh = h.host.content_gesture_region().and_then(|r| r.content_revision(above));
-    assert!(fresh.is_some() && fresh != revision, "a reopened sheet has a new revision");
-    let stale = h.session.sheet_edge_touch(10, C::Down, above, h.viewport, revision, h.now).unwrap();
-    assert!(stale.is_none(), "the session refuses a revision from the replaced sheet");
-    let sample = layer_ui::SheetEdgeSample { id: 10, phase: C::Down, position: above, time_ns: h.now, revision: revision.unwrap() };
-    assert!(!h.host.sheet_edge_contact(sample, h.now).consumed, "the UI refuses a stale sheet serial");
+    let built = h.frame();
+    let fresh_candidate = built.scene.hit_regions.edge_candidate().expect("reopened Color edge candidate").clone();
+    let fresh_dismissal = built.scene.hit_regions.content_dismissal().expect("reopened Color dismissal").clone();
+    assert_ne!(fresh_candidate.revision, stale_candidate.revision, "a reopened sheet has a new revision");
+    assert_ne!(fresh_dismissal.generation, stale_dismissal.generation, "a reopened sheet has a new dismissal generation");
+    assert!(!h.host.begin_edge_claim(
+        test_edge_claim(PointerSource::Touch { id: 10 }, &stale_candidate, above, h.now, [above[0], above[1] - 30.0], h.now + 16 * MS),
+        h.viewport,
+        0,
+        None,
+        h.now + 16 * MS,
+    ).consumed, "the UI refuses a stale sheet revision");
+    assert!(h.host.dismiss_content(stale_dismissal.generation, h.now).ops.is_empty(), "the UI refuses a stale dismissal generation");
 
     let (mut h, sheet) = open_color_drawer([844.0, 390.0], true);
-    let region = h.host.content_gesture_region().expect("landscape content gesture region");
+    let built = h.frame();
+    let candidate = built.scene.hit_regions.edge_candidate().expect("landscape edge candidate").clone();
     let canvas_side = if sheet.x < h.viewport[0] * 0.5 { sheet.max_x() + 12.0 } else { sheet.x - 12.0 };
     let outside = [canvas_side, sheet.y + sheet.height * 0.5];
-    let revision = region.content_revision(outside);
-    assert!(revision.is_some(), "swapped sides put the band on the canvas-facing edge: {sheet:?}");
+    assert!(candidate.contains(outside), "swapped sides put the band on the canvas-facing edge: {sheet:?}");
     let away = if sheet.x < h.viewport[0] * 0.5 { 160.0 } else { -160.0 };
-    let (cancels, _, _) = canvas_edge_drag(&mut h, 11, outside, [outside[0] + away, outside[1]], revision);
-    assert_eq!(cancels, 1);
+    assert!(canvas_edge_drag(&mut h, 11, outside, [outside[0] + away, outside[1]], &candidate));
     h.now += 1_000 * MS;
     let _ = h.frame();
     let moved = h.host.target_rect(crate::TargetQuery::Drawer).expect("landscape Color drawer");
@@ -10557,26 +10611,18 @@ fn top_hit(h: &PhoneHarness, point: [f32; 2]) -> Option<ctk::LocalHit> {
 
 #[test]
 fn a_drawing_finger_at_a_side_sheet_boundary_keeps_its_stroke() {
-    use layer_ui::ContactPhase as C;
-    for (mode, band) in [(1, false), (3, true)] {
+    for (mode, closing_only) in [(1, true), (3, false)] {
         let (mut h, sheet) = open_color_drawer([844.0, 390.0], true);
         h.apply([finger_drawing(mode)]);
-        let _ = h.frame();
-        let region = h.host.content_gesture_region().expect("content gesture region");
+        let built = h.frame();
         assert!(sheet.x < h.viewport[0] * 0.5, "swapped sides put Color on the left: {sheet:?}");
-        for x in [sheet.max_x(), sheet.max_x() + 1.0] {
-            assert_eq!(region.content_revision([x, sheet.y + sheet.height * 0.5]).is_some(), band, "finger mode {mode} at x = {x}, sheet {sheet:?}");
-        }
+        let candidate = built.scene.hit_regions.edge_candidate().expect("side sheet edge candidate");
+        assert_eq!(candidate.closing_only, closing_only);
+        assert!(candidate.contains([sheet.max_x() + 1.0, sheet.y + sheet.height * 0.5]));
+        assert!(!candidate.contains([sheet.max_x() - 1.0, sheet.y + sheet.height * 0.5]));
+        assert_eq!(edge_claim_for(candidate, [-20.0, 0.0]), Some(true));
+        assert_eq!(edge_claim_for(candidate, [20.0, 0.0]), Some(!closing_only));
     }
-    let (mut h, sheet) = open_color_drawer([844.0, 390.0], true);
-    h.apply([finger_drawing(3)]);
-    let _ = h.frame();
-    let at = [sheet.max_x() + 12.0, sheet.y + sheet.height * 0.5];
-    let revision = h.host.content_gesture_region().and_then(|r| r.content_revision(at));
-    assert!(revision.is_some());
-    h.session.dispatch(finger_drawing(1)).unwrap();
-    let down = h.session.sheet_edge_touch(12, C::Down, at, h.viewport, revision, h.now).unwrap();
-    assert!(!down.is_some_and(|r| r.edge_pending), "a finger that draws now is never held for the sheet");
 }
 
 #[test]
@@ -10615,15 +10661,24 @@ fn a_mouse_drag_on_a_tool_settings_track_near_the_sheet_edge_stays_on_the_track(
 fn a_validated_claim_moves_the_sheet_after_its_edge_has_moved_past_the_press() {
     let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
     let above = [sheet.x + 40.0, sheet.y - 12.0];
-    let revision = h.host.content_gesture_region().and_then(|r| r.content_revision(above)).expect("the press is in the band");
+    let built = h.frame();
+    let candidate = built.scene.hit_regions.edge_candidate().expect("the press is in the band").clone();
+    assert!(candidate.contains(above));
     let acts = pointer_drag(&mut h, PointerSource::Touch { id: 93 }, [sheet.x + 40.0, sheet.y + 20.0], [sheet.x + 40.0, sheet.y - 140.0]);
     h.apply(acts);
     h.now += 1_000 * MS;
     let _ = h.frame();
     let moved = h.host.target_rect(crate::TargetQuery::Drawer).expect("expanded Color");
     assert!(moved.y < above[1] - 12.0, "the edge has passed the press: {moved:?}");
-    let down = layer_ui::SheetEdgeSample { id: 13, phase: layer_ui::ContactPhase::Down, position: above, time_ns: h.now, revision };
-    assert!(h.host.sheet_edge_contact(down, h.now).consumed, "the UI takes the claim on the same sheet without re-testing the old point");
+    let out = h.host.begin_edge_claim(
+        test_edge_claim(PointerSource::Touch { id: 13 }, &candidate, above, h.now, [above[0], above[1] + 24.0], h.now + 16 * MS),
+        h.viewport,
+        0,
+        None,
+        h.now + 16 * MS,
+    );
+    assert!(out.consumed, "the UI takes the claim on the same sheet without re-testing the old point");
+    let _ = h.touch(13, PointerPhase::Cancel, [above[0], above[1] + 24.0], 16);
 }
 
 #[test]
@@ -10686,21 +10741,31 @@ fn a_modal_over_a_picker_keeps_its_drags_from_the_picker_edge() {
 }
 
 #[test]
-fn a_blur_ends_a_pending_or_claimed_sheet_contact() {
-    use layer_ui::ContactPhase as C;
-    for claimed in [false, true] {
-        let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
-        let above = [sheet.x + 40.0, sheet.y - 12.0];
-        let revision = h.host.content_gesture_region().and_then(|r| r.content_revision(above));
-        assert!(h.session.sheet_edge_touch(14, C::Down, above, h.viewport, revision, h.now).unwrap().is_some_and(|r| r.edge_pending));
-        if claimed {
-            let claim = h.session.sheet_edge_touch(14, C::Move, [above[0], above[1] - 30.0], h.viewport, revision, h.now + 16 * MS).unwrap();
-            assert!(claim.is_some_and(|r| r.cancel_paint));
-        }
-        h.session.input(layer_ui::UiInput::Blur).unwrap();
-        let after = h.session.sheet_edge_touch(14, C::Move, [above[0], above[1] - 60.0], h.viewport, revision, h.now + 32 * MS).unwrap();
-        assert!(after.is_none_or(|r| r.sheet_edge == [None, None] && !r.cancel_paint), "claimed {claimed}: a blur ends the sheet contact: {after:?}");
-    }
+fn a_cancel_ends_a_claimed_sheet_edge_contact() {
+    let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
+    let above = [sheet.x + 40.0, sheet.y - 12.0];
+    let built = h.frame();
+    let candidate = built.scene.hit_regions.edge_candidate().expect("Color edge candidate").clone();
+    let begin = h.host.begin_edge_claim(
+        test_edge_claim(PointerSource::Touch { id: 14 }, &candidate, above, h.now, [above[0], above[1] - 30.0], h.now + 16 * MS),
+        h.viewport,
+        0,
+        None,
+        h.now + 16 * MS,
+    );
+    assert!(begin.consumed);
+    let _ = h.frame();
+    let dragged = h.host.target_rect(crate::TargetQuery::Drawer).expect("dragged Color");
+    assert!(dragged.height > sheet.height + 10.0);
+    let cancel = h.touch(14, PointerPhase::Cancel, [above[0], above[1] - 30.0], 16);
+    assert!(cancel.consumed);
+    let _ = h.frame();
+    let after_cancel = h.host.target_rect(crate::TargetQuery::Drawer).expect("Color after cancel");
+    let stray = h.touch(14, PointerPhase::Move, [above[0], above[1] - 90.0], 16);
+    assert!(!stray.consumed);
+    let _ = h.frame();
+    let settled = h.host.target_rect(crate::TargetQuery::Drawer).expect("Color after stray move");
+    assert!((settled.height - after_cancel.height).abs() < 1.0);
 }
 
 #[test]
@@ -10723,25 +10788,19 @@ fn a_standalone_brush_settings_pill_tap_reaches_the_sheet_grip() {
 }
 
 #[test]
-fn a_hold_above_the_color_drawer_keeps_picking_when_it_then_moves_across_the_edge() {
-    use layer_ui::ContactPhase as C;
+fn dismissing_the_color_drawer_closes_it_without_starting_color_picking() {
     let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
     h.apply([finger_drawing(3)]);
-    let _ = h.frame();
+    let built = h.frame();
+    let candidate = built.scene.hit_regions.edge_candidate().expect("Color edge candidate").clone();
+    let dismissal = built.scene.hit_regions.content_dismissal().expect("Color dismissal").clone();
     let above = [sheet.x + 40.0, sheet.y - 12.0];
-    let revision = h.host.content_gesture_region().and_then(|r| r.content_revision(above));
-    assert!(h.session.sheet_edge_touch(15, C::Down, above, h.viewport, revision, h.now).unwrap().is_some_and(|r| r.edge_pending));
-    let due = h.now + h.session.touch_policy().hold_ns() + MS;
-    h.session.frame(due, due).unwrap();
-    let held = h.session.color_picker_overlay().expect("the hold opens the loupe").sample;
-    let up = [above[0], above[1] - 40.0];
-    let moved = h.session.sheet_edge_touch(15, C::Move, up, h.viewport, revision, due + 16 * MS).unwrap();
-    assert!(moved.is_some_and(|r| !r.cancel_paint && r.sheet_edge == [None, None] && r.sheet_press == Some(above)),
-        "a hold declines the sheet and presses where it began: {moved:?}");
-    let _ = h.session.input(layer_ui::UiInput::Pointer { id: 15, phase: C::Move, kind: layer_ui::PointerKind::Touch,
-        button: layer_ui::PointerButton::Primary, position: up, time_ns: due + 16 * MS }).unwrap();
-    let followed = h.session.color_picker_overlay().map(|overlay| overlay.sample);
-    assert!(followed.is_some_and(|sample| sample != held), "picking follows the finger from {held:?}: {followed:?}");
+    assert!(candidate.contains(above) && candidate.hold_ns > 0 && dismissal.consume_touch);
+    let acts: Vec<_> = h.host.dismiss_content(dismissal.generation, h.now + candidate.hold_ns + MS).into_ui_actions().collect();
+    h.apply(acts);
+    let _ = h.frame();
+    assert!(h.host.target_rect(crate::TargetQuery::Drawer).is_none());
+    assert!(h.session.color_picker_overlay().is_none());
 }
 
 #[test]
@@ -12783,4 +12842,35 @@ fn phone_menu_file_drawings_row_tap_opens_drawings_page_and_stays_open() {
     h.apply(back_acts);
     let _ = h.frame();
     assert_eq!(h.snap.layout.phone.menu_navigation.current().page, None);
+}
+
+#[test]
+fn queued_taller_sheet_frame_does_not_overwrite_presented_sheet_outline() {
+    let (mut h, open_rect) = open_color_drawer([390.0, 844.0], false);
+    h.host.record_submitted_scene(1);
+    h.host.ack_scene_presented(1);
+    let grip_pt = [open_rect.x + open_rect.width * 0.5, open_rect.y + 8.0];
+    let src = PointerSource::Touch { id: 101 };
+    let _ = h.host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Down, grip_pt, h.viewport, h.now).with_device_ns(h.now));
+    let _ = h.host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Up, grip_pt, h.viewport, h.now + 16 * MS).with_device_ns(h.now + 16 * MS));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    h.host.record_submitted_scene(2);
+    let queued_rect = h.host.latest_layout().sheet_edge.expect("queued expanded sheet").rect;
+    assert!(queued_rect.y + 40.0 < open_rect.y, "queued frame is taller: open={open_rect:?} queued={queued_rect:?}");
+    let mid_y = (open_rect.y + queued_rect.y) * 0.5;
+    let bar = h.snap.phone_bar.as_deref().expect("phone bar").clone();
+    let tile_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(bar.tiles[0].id)).expect("grid tile"));
+    let ev = PointerEvent::from_source(PointerSource::Touch { id: 102 }, PointerPhase::Down, tile_pt, h.viewport, h.now + 32 * MS).with_device_ns(h.now + 32 * MS);
+    let out = h.host.dispatch_pointer_for_scene(ev, 1, None);
+    let presented_bounds = out.ops.iter().find_map(|op| match op {
+        AppOutputOp::Action(crate::SessionCommand::Chrome { facts, .. }) => facts.content_drawer,
+        _ => None,
+    }).expect("presented chrome facts content_drawer");
+    assert!(
+        !presented_bounds.contains(open_rect.x + 40.0, mid_y),
+        "presented frame outline must stay at y={} instead of queued y={}: got {presented_bounds:?}",
+        open_rect.y,
+        queued_rect.y,
+    );
 }

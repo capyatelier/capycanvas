@@ -162,7 +162,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             let f = ctx.frame();
             let Some(phone) = f.resolved.and_then(|r| r.phone.as_ref()) else { return 0.0 };
             if !phone.landscape { return f.phone_sheet_progress; }
-            let covered = bar_rect.zip(ctx.state().phone.sheet.visible_bounds())
+            let covered = bar_rect.zip(ctx.state().phone.sheet.current_visible_bounds(phone, ctx.state().phone.keyboard_focused, &f.theme, f.now_ns))
                 .is_some_and(|(bar, sheet)| phone.filter_try_covered_by_sheet(sheet, bar));
             if covered { f.phone_sheet_progress } else { 0.0 }
         })

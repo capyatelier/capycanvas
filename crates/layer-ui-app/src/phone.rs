@@ -81,7 +81,6 @@ pub(crate) struct PhoneSheetHost {
     active: Option<PhoneSheetKind>,
     track: SheetTrack<PhoneSheetKind>,
     retiring: Option<(PhoneSheetKind, Arc<UiSnapshot>)>,
-    visible_bounds: Cell<Option<Bounds>>,
     natural_open: Cell<Option<(PhoneSheetKind, f32)>>,
     slide_extent: Option<f32>,
     grip_sheet_serial: Option<u64>,
@@ -96,7 +95,6 @@ impl Default for PhoneSheetHost {
             active: None,
             track: SheetTrack::new(0.0, 0),
             retiring: None,
-            visible_bounds: Cell::new(None),
             natural_open: Cell::new(None),
             slide_extent: None,
             grip_sheet_serial: None,
@@ -157,7 +155,6 @@ impl PhoneSheetHost {
     pub(crate) fn is_held(&self) -> bool { self.track.is_held() }
     pub(crate) fn retiring_kind(&self) -> Option<PhoneSheetKind> { self.retiring.as_ref().map(|(k, _)| *k) }
     pub(crate) fn has_motion(&self, now_ns: u64) -> bool { self.track.settling(now_ns) }
-    pub(crate) fn visible_bounds(&self) -> Option<Bounds> { self.visible_bounds.get() }
     pub(crate) fn owns(&self, pred: impl FnOnce(PhoneSheetKind) -> bool) -> bool {
         self.active.or_else(|| self.retiring_kind()).is_some_and(pred)
     }
@@ -220,8 +217,7 @@ impl PhoneSheetHost {
     ) -> [f32; 2] {
         let policy = self.policy(phone, kind, kb);
         let slide_ext = self.slide_extent_for(&policy);
-        let (vis, off) = EdgeSheetSample::live_offset_slide(phone.viewport, &policy, slide_ext, SheetTrack::sample(&self.track, now_ns), theme);
-        self.visible_bounds.set(Some(rect_to_bounds(vis)));
+        let (_, off) = EdgeSheetSample::live_offset_slide(phone.viewport, &policy, slide_ext, SheetTrack::sample(&self.track, now_ns), theme);
         off
     }
 
@@ -266,7 +262,6 @@ impl PhoneSheetHost {
         let kb = flags.kb;
         let Some(phone) = phone else {
             (self.active, self.retiring, self.slide_extent, self.grip_sheet_serial) = (None, None, None, None);
-            self.visible_bounds.set(None);
             self.track.snap_to(0, 0.0);
             self.last_policy = None;
             return;
@@ -280,9 +275,9 @@ impl PhoneSheetHost {
             (Some(old), None) => {
                 let policy = self.policy(phone, old, kb);
                 let live_ext = SheetTrack::sample(&self.track, now_ns);
-                (self.active, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, false, None, None);
+                (self.active, self.grip_sheet_serial, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, None, false, None, None);
                 if reduced || live_ext <= 0.5 {
-                    (self.retiring, self.visible_bounds, self.slide_extent) = (None, Cell::new(None), None);
+                    (self.retiring, self.slide_extent) = (None, None);
                     self.track.snap_to(0, 0.0);
                 } else {
                     self.retiring = prev.map(|p| (old, p.clone()));
@@ -298,7 +293,7 @@ impl PhoneSheetHost {
                 let next_kb = prev_kind.is_none() && kb;
                 let policy = self.policy(phone, new, next_kb);
                 let prev_started_expanded = prev_kind.is_some_and(|k| self.policy(phone, k, kb).starts_expanded);
-                (self.retiring, self.active) = (None, Some(new));
+                (self.retiring, self.active, self.grip_sheet_serial) = (None, Some(new), None);
                 (self.last_kb_expanded, self.last_policy, self.stop_before_search) = (kb && phone.keyboard > 0.0, Some(policy.clone()), None);
                 let max_stop = policy.stops.len().saturating_sub(1);
                 let open_ext = policy.stops.get(1).copied().unwrap_or(1.0);
@@ -359,7 +354,6 @@ impl PhoneSheetHost {
         if self.active.is_none() && !self.track.is_held() && !self.track.settling(now_ns) {
             self.retiring = None;
             self.slide_extent = None;
-            self.visible_bounds.set(None);
             return (0.0, settled);
         }
         if phone.is_none() || self.active.or_else(|| self.retiring_kind()).is_none() {
@@ -384,8 +378,7 @@ impl PhoneSheetHost {
             out.set_root_transform(tx);
             tx
         } else {
-            let (vis, off) = EdgeSheetSample::live_offset_slide(phone.viewport, &policy, slide_ext, live_ext, theme);
-            self.visible_bounds.set(Some(rect_to_bounds(vis)));
+            let (_, off) = EdgeSheetSample::live_offset_slide(phone.viewport, &policy, slide_ext, live_ext, theme);
             out.alloc_transform(allocator, PropertyTarget::PhoneSheet, off, [1.0, 1.0])
         };
         PresentedPhoneSheet { sample, transform, retiring }
@@ -400,10 +393,10 @@ impl PhoneSheetHost {
         let open_ext = policy.stops.get(1).copied().unwrap_or(1.0);
         if !self.track.is_held() {
             if !on_grip || ev.phase != PointerPhase::Down { return Update::ignored(); }
+            let (axis, sign) = edge_sheet_axis_sign(policy.edge);
+            if !self.track.begin_grip(kind, ev, axis, sign) { return Update::ignored(); }
             self.slide_extent = Some(open_ext);
             self.grip_sheet_serial = presented_serial;
-            let (axis, sign) = edge_sheet_axis_sign(policy.edge);
-            self.track.begin_grip(kind, ev, axis, sign);
             return Update::consumed().with_capture();
         }
         match self.track.grip_pointer(&spec, ev, reduced) {
@@ -1221,6 +1214,46 @@ fn yields_to_sheet_edge(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, Compo
     }
 }
 
+pub(crate) fn sheet_grip_binding(
+    hits: &crate::hit::SceneHits,
+    parts: &crate::targets::ScenePartTables,
+    kind: layer_ui::PhoneSheetKind,
+) -> Option<(RoutedHit<LocalHit, ComponentKey>, Rect)> {
+    hits.iter_owned().find_map(|(bounds, owner, hit)| {
+        (sheet_owns(kind, *owner) && is_sheet_grip(parts, *hit))
+            .then_some((RoutedHit { owner: *owner, target: *hit }, *bounds))
+    })
+}
+
+pub(crate) fn grip_binding_id(hit: &RoutedHit<LocalHit, ComponentKey>) -> u64 {
+    ctk::hash_key((hit.target.mount, hit.target.part_key))
+}
+
+pub(crate) fn presented_edge_candidate(
+    snap: &UiSnapshot,
+    edge: SheetEdge,
+    hits: &crate::hit::SceneHits,
+    parts: &crate::targets::ScenePartTables,
+    kind: layer_ui::PhoneSheetKind,
+    policy: ctk::GesturePolicy,
+) -> Option<ctk_scene::PresentedEdgeCandidate> {
+    let revision = snap.phone_sheet_edge_revision?;
+    let (hit, _) = sheet_grip_binding(hits, parts, kind)?;
+    let (axis, open_sign) = edge_sheet_axis_sign(edge.edge);
+    Some(ctk_scene::PresentedEdgeCandidate {
+        revision,
+        sheet_rect: edge.rect,
+        axis: axis as u8,
+        closing_sign: -open_sign,
+        reach: ctk::outward_edge_reach(true, false),
+        closing_only: snap.finger_drawing(),
+        grip_binding: grip_binding_id(&hit),
+        touch_slop: policy.slop,
+        hold_ns: policy.hold_ns(),
+        exclusions: snap.canvas_object_hits.clone(),
+    })
+}
+
 pub(crate) fn sheet_edge_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent,
     mut fallback: Option<DirectionalClaim<CapyComponent>>) -> Option<DirectionalClaim<CapyComponent>> {
     use ctk::{ClaimProgress as P, EdgeGrabProgress as E};
@@ -1233,8 +1266,7 @@ pub(crate) fn sheet_edge_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit
     }
     let scrolls = layout.scroll_bindings.iter().any(|(_, b)| b.axis == axis && b.max_scroll_y > 0. && b.viewport_rect.contains(ev.pos) && edge.rect.union(b.viewport_rect) == edge.rect);
     let Some(grab) = edge.grab(ev.pos, [0., ctk::inward_edge_reach(scrolls)]) else { return fallback };
-    let binding = layout.hits.iter_owned().find_map(|(bounds, owner, hit)| (sheet_owns(kind, *owner) && is_sheet_grip(&layout.parts, *hit)).then_some((RoutedHit { owner: *owner, target: *hit }, *bounds)));
-    let Some(binding) = binding else { return fallback };
+    let Some(binding) = sheet_grip_binding(&layout.hits, &layout.parts, kind) else { return fallback };
     let mut grab = Some(grab);
     Some(DirectionalClaim { track: Box::new(move |ctx, ev, axis| match grab.as_mut().map(|grab| grab.track(ev.pos)) {
         Some(E::Pending) => P::Pending,
@@ -2033,14 +2065,8 @@ impl Default for PhoneMenuComponent {
 
 pub(crate) fn menu_open(snap: &UiSnapshot) -> bool { snap.layout.phone.menu && snap.phone_menu.is_some() }
 pub(crate) fn menu_visible(ctx: &CapyCtx<'_>) -> bool { visible(ctx) && ctx.state().phone.sheet.owns(|k| k == PhoneSheetKind::Menu) }
-pub(crate) fn sheet_outline(state: &HostState, snap: &UiSnapshot, layout: &LayoutTree) -> Option<(Bounds, Option<Bounds>)> {
-    let phone = layout.resolved.as_ref()?.phone.as_ref()?;
-    let active = active_sheet_in(snap)?;
-    if !matches!(active, PhoneSheetKind::Drawer(_) | PhoneSheetKind::Menu | PhoneSheetKind::SettingsBar) { return None; }
-    let connection = (active == PhoneSheetKind::SettingsBar)
-        .then(|| snap.bar_presentation(CanvasBarSlot::Settings).and_then(|p| p.layout).map(|l| l.bounds))
-        .flatten();
-    Some((state.phone.sheet.visible_bounds().unwrap_or_else(|| phone.sheet_layout(false).open), connection))
+pub(crate) fn sheet_outline(layout: &LayoutTree) -> Option<(Bounds, Option<Bounds>)> {
+    layout.sheet_outline
 }
 
 impl PhoneMenuComponent {

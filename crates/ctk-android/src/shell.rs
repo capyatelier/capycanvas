@@ -15,11 +15,11 @@ use ctk_runtime::platform::{
     FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, ScrollMotion, TouchInput,
+    ContactInput, InputRouter, InputTimestamp, RouterInput, ScrollMotion, TouchInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, RuntimeCore, ScreenMetrics, ShellCmd, ShellLayout,
-    ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
+    CompMsg, CompSender, DisplayRotation, PinnedPresentation, PopupOpenSpec, PopupSlot, RuntimeCore,
+    ScreenMetrics, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use ctk_scene::Rect;
 use std::collections::HashMap;
@@ -202,17 +202,10 @@ impl ShellState {
         Point::<PhysicalPx>::from_array(physical).to_logical(OutputScale::new(self.scale())).to_array()
     }
 
-    fn dispatch_router_action(&mut self, action: RouterAction) {
-        ctk_runtime::router::dispatch_content_action(self.content.sink(), action);
-    }
-
     fn route_input(&mut self, input: RouterInput) {
         self.content.sync(&self.shared);
-        let mut actions = Vec::new();
-        self.router.handle(input, |action| actions.push(action));
-        for action in actions {
-            self.dispatch_router_action(action);
-        }
+        let sink = self.content.sink();
+        self.router.handle(input, |action| ctk_runtime::router::dispatch_content_action(sink, action));
     }
 
     fn apply_view(&mut self, view: ViewState, input_ns: u64) {
@@ -229,8 +222,11 @@ impl ShellState {
     fn publish_lifecycle(&mut self) {
         let state = crate::lifecycle::presented(self.activity, self.view.visible);
         let time = InputTimestamp::same(ctk_runtime::linux::monotonic_ns());
-        self.route_input(RouterInput::Lifecycle { state, scale: self.scale() as f32, time });
-        self.window_focus.publish_lifecycle(state, &self.ui_tx);
+        let scale = self.scale() as f32;
+        self.route_input(RouterInput::Lifecycle { state, scale, time });
+        if let Some(focused) = self.window_focus.sync(state) {
+            self.route_input(RouterInput::WindowFocus { focused, scale, time });
+        }
     }
 
     fn publish_layout(&mut self, input_ns: u64) {
@@ -351,7 +347,7 @@ impl ShellState {
                     let view = self.host.view();
                     self.apply_view(view, ctk_runtime::linux::monotonic_ns());
                 }
-                ShellEvent::Motion(event) => self.route_motion(&event),
+                ShellEvent::Motion(event, pinned) => self.route_motion(&event, pinned),
                 ShellEvent::Ime(edit) => {
                     if let Some(ime) = self.ime.edit(edit) {
                         self.route_input(RouterInput::Ime { ime, time_ns: ctk_runtime::linux::monotonic_ns() });
@@ -367,7 +363,10 @@ impl ShellState {
                 ShellEvent::Appearance => self.services.appearance_changed(),
                 ShellEvent::Focus(focused) => {
                     let state = crate::lifecycle::presented(self.activity, self.view.visible);
-                    self.window_focus.publish_focus(focused, state, &self.ui_tx);
+                    if let Some(effective) = self.window_focus.set_focus(focused, state) {
+                        let time = InputTimestamp::same(ctk_runtime::linux::monotonic_ns());
+                        self.route_input(RouterInput::WindowFocus { focused: effective, scale: self.scale() as f32, time });
+                    }
                 }
                 ShellEvent::Back => self.route_input(RouterInput::Back { time_ns: ctk_runtime::linux::monotonic_ns() }),
                 ShellEvent::BackGesture(phase) => self.route_input(RouterInput::BackGesture {
@@ -383,7 +382,7 @@ impl ShellState {
         }
     }
 
-    fn route_motion(&mut self, event: &MotionEvent) {
+    fn route_motion(&mut self, event: &MotionEvent, pinned: Option<PinnedPresentation>) {
         let action = event.action();
         let flags = event.flags();
         let modifiers = motion::modifiers(event.meta_state());
@@ -413,7 +412,7 @@ impl ShellState {
         let pointers = (0..event.pointer_count()).map(|pointer| (event.pointer_id(pointer), event.tool_type(pointer)));
         let fingers = motion::finger_samples(action, flags, pointers, |pointer, contact| event.samples(pointer, contact));
         let contacts = fingers.iter().map(|&(id, phase, sample)| self.touch_input(id, phase, &sample, event.receipt_ns)).collect();
-        if let Some(frame) = RouterInput::touch_frame(self.scale() as f32, contacts) {
+        if let Some(frame) = RouterInput::touch_frame_with(self.scale() as f32, contacts, pinned) {
             self.route_input(frame);
         }
     }
@@ -524,7 +523,7 @@ fn spawn_shell_thread(
             };
             let requests = Arc::new(FrameRequests::new(Arc::clone(&looper)));
             let timeline = Arc::new(FrameTimeline::default());
-            let view = host.connect(looper.clone());
+            let view = host.connect(looper.clone(), Arc::clone(&shared));
             let clock = match FrameClock::new(Arc::clone(&shared), comp_tx.clone(), Arc::clone(&requests), Arc::clone(&timeline), view.refresh_hz) {
                 Ok(clock) => clock,
                 Err(error) => {
@@ -582,8 +581,12 @@ fn spawn_shell_thread(
                 return;
             }
             while !state.stopped.load(Ordering::Acquire) {
-                looper.poll();
+                let timeout_ms = state.router.next_deadline_ns().map_or(-1, |due| {
+                    due.saturating_sub(ctk_runtime::linux::monotonic_ns()).div_ceil(1_000_000).min(i32::MAX as u64) as i32
+                });
+                looper.poll(timeout_ms);
                 state.drain_events();
+                state.route_input(RouterInput::Tick { time_ns: ctk_runtime::linux::monotonic_ns() });
                 state.drain_commands();
                 state.content.sync(&state.shared);
                 clock.service(state.view.visible);

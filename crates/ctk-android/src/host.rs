@@ -2,9 +2,10 @@ use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
 use crate::lifecycle::{Attachment, CurrentActivity};
-use crate::motion::MotionEvent;
+use crate::motion::{EventQueue, MotionEvent};
 use crate::services::{ChooserIntent, ClipContents};
 use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
+use ctk_runtime::state::{PinnedPresentation, RuntimeCore};
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue, JValueOwned};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint};
 use jni::{JNIEnv, JavaVM};
@@ -81,7 +82,7 @@ pub(crate) struct ViewState {
 
 pub(crate) enum ShellEvent {
     View,
-    Motion(MotionEvent),
+    Motion(MotionEvent, Option<PinnedPresentation>),
     Drop { drag: DragSession, phase: DropPhase, physical: [f32; 2], files: Option<Vec<FileHandle>> },
     Ime(ctk_runtime::ime::ImeEdit),
     Key(ctk::KeyEvent),
@@ -104,7 +105,7 @@ struct Inbox {
     touch_settings: crate::services::TouchSettingsSnapshot,
     dark: Option<bool>,
     drag: DragSession,
-    events: Vec<ShellEvent>,
+    queue: EventQueue<ShellEvent>,
     wake: Option<Arc<dyn Wake>>,
 }
 
@@ -369,8 +370,8 @@ impl Host {
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.touch_settings == next { return; }
         inbox.touch_settings = next;
-        if let Some(wake) = inbox.wake.clone() {
-            inbox.events.push(ShellEvent::TouchSettings);
+        if let Some(wake) = inbox.wake.clone() && inbox.queue.push(ShellEvent::TouchSettings) {
+            drop(inbox);
             wake.wake();
         }
     }
@@ -383,42 +384,58 @@ impl Host {
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.dark == next { return; }
         inbox.dark = next;
-        if let Some(wake) = inbox.wake.clone() {
-            inbox.events.push(ShellEvent::Appearance);
+        if let Some(wake) = inbox.wake.clone() && inbox.queue.push(ShellEvent::Appearance) {
+            drop(inbox);
             wake.wake();
         }
     }
 
-    pub(crate) fn connect(&self, wake: Arc<dyn Wake>) -> ViewState {
+    pub(crate) fn connect(&self, wake: Arc<dyn Wake>, shared: Arc<RuntimeCore>) -> ViewState {
         let mut inbox = self.inbox.lock().unwrap();
         inbox.wake = Some(wake);
-        inbox.events.clear();
-        inbox.view
+        let dropped = inbox.queue.connect(shared);
+        let view = inbox.view;
+        drop(inbox);
+        drop(dropped);
+        view
     }
 
     pub(crate) fn disconnect(&self) {
         let mut inbox = self.inbox.lock().unwrap();
         inbox.wake = None;
-        inbox.events.clear();
+        let dropped = inbox.queue.disconnect();
+        drop(inbox);
+        drop(dropped);
     }
 
     pub(crate) fn take_events(&self) -> Vec<ShellEvent> {
-        std::mem::take(&mut self.inbox.lock().unwrap().events)
+        self.inbox.lock().unwrap().queue.take()
     }
 
     fn update_view(&self, update: impl FnOnce(&mut ViewState)) {
         let mut inbox = self.inbox.lock().unwrap();
         update(&mut inbox.view);
-        if let Some(wake) = inbox.wake.clone() {
-            inbox.events.push(ShellEvent::View);
+        if let Some(wake) = inbox.wake.clone() && inbox.queue.push(ShellEvent::View) {
+            drop(inbox);
             wake.wake();
         }
     }
 
     fn post(&self, event: ShellEvent) {
         let mut inbox = self.inbox.lock().unwrap();
-        if let Some(wake) = inbox.wake.clone() {
-            inbox.events.push(event);
+        if let Some(wake) = inbox.wake.clone() && inbox.queue.push(event) {
+            drop(inbox);
+            wake.wake();
+        }
+    }
+
+    fn post_motion(&self, event: MotionEvent) {
+        let finger_down = event.has_finger_down();
+        let mut inbox = self.inbox.lock().unwrap();
+        if let Some(wake) = inbox.wake.clone()
+            && inbox.queue.push_motion(finger_down, |pinned| ShellEvent::Motion(event, pinned))
+        {
+            drop(inbox);
             wake.wake();
         }
     }
@@ -786,7 +803,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
         let Some(host) = HOST.get() else { return };
         let receipt_ns = ctk_runtime::linux::monotonic_ns();
         if let Some(event) = MotionEvent::from_java(&env, &event, receipt_ns, predicted != 0, prediction_available != 0) {
-            host.post(ShellEvent::Motion(event));
+            host.post_motion(event);
         }
     })
 }

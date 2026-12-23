@@ -3466,7 +3466,7 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
 }
 
 #[test]
-fn a_pen_or_finger_stroke_on_the_canvas_closes_the_open_drawer_and_paints_from_its_first_sample() {
+fn a_pen_stroke_on_the_canvas_closes_the_open_drawer_and_paints_while_a_finger_only_closes() {
     use layer_engine::{PenPhase, ToolKind, recording::Record};
     let records = recorded_strokes("drawer-strokes", |headless, _| {
         let timeout = Duration::from_secs(10);
@@ -3492,15 +3492,18 @@ fn a_pen_or_finger_stroke_on_the_canvas_closes_the_open_drawer_and_paints_from_i
                     headless.advance_ms(ctk::PEN_RECENT_NS / 1_000_000);
                     headless.touch_drag(0, start, at(1.), 10, 8);
                 }
-                assert!(headless.wait_until(timeout, || app.query_owner().is_ok_and(|q| q.document_revision > before && !q.pending_document_edits)),
-                    "{case}: the stroke paints");
-                headless.wait_settled(timeout).unwrap();
-                assert!(snapshot(headless).customization.drawer.is_none(), "{case}: the stroke closes the drawer");
+                let settled = headless.wait_settled(timeout).unwrap();
+                assert!(snapshot(headless).customization.drawer.is_none(), "{case}: the contact closes the drawer");
+                if pen {
+                    assert!(settled.document_revision > before, "{case}: the pen stroke paints");
+                } else {
+                    assert_eq!(settled.document_revision, before, "{case}: outside finger closes without painting (D1)");
+                }
             }
         }
     });
     let downs = |tool| records.iter().filter(|record| matches!(record, Record::Raw { event, .. } if event.tool == tool && event.phase == PenPhase::Down)).count();
-    assert_eq!((downs(ToolKind::Pen), downs(ToolKind::Finger)), (2, 2), "each stroke paints from the contact that closed the drawer");
+    assert_eq!((downs(ToolKind::Pen), downs(ToolKind::Finger)), (2, 0), "only pen strokes paint from the contact that closed the drawer (D1)");
 }
 
 #[test]

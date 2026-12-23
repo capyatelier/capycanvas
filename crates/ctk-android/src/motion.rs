@@ -1,5 +1,7 @@
 use ctk::{KeyModifiers, MouseButton};
 use ctk_runtime::router::ScrollMotion;
+use ctk_runtime::state::{PinnedPresentation, RuntimeCore};
+use std::sync::Arc;
 
 const ACTION_MASK: i32 = 0xff;
 const ACTION_POINTER_INDEX_SHIFT: i32 = 8;
@@ -136,6 +138,29 @@ pub fn finger_touch_inputs(
     .collect()
 }
 
+pub(crate) fn has_finger_down(action: i32, tool_types: impl IntoIterator<Item = i32>) -> bool {
+    matches!(action & ACTION_MASK, ACTION_DOWN | ACTION_POINTER_DOWN)
+        && tool_types.into_iter().nth(((action >> ACTION_POINTER_INDEX_SHIFT) & ACTION_MASK) as usize).is_some_and(|t| tool(t) == Tool::Finger)
+}
+
+pub(crate) struct EventQueue<E> { shared: Option<Arc<RuntimeCore>>, events: Vec<E> }
+
+impl<E> Default for EventQueue<E> {
+    fn default() -> Self { Self { shared: None, events: Vec::new() } }
+}
+
+impl<E> EventQueue<E> {
+    pub(crate) fn connect(&mut self, shared: Arc<RuntimeCore>) -> Vec<E> { self.shared = Some(shared); std::mem::take(&mut self.events) }
+    pub(crate) fn disconnect(&mut self) -> Vec<E> { self.shared = None; std::mem::take(&mut self.events) }
+    pub(crate) fn push(&mut self, event: E) -> bool { self.shared.is_some() && { self.events.push(event); true } }
+    pub(crate) fn push_motion(&mut self, finger_down: bool, build: impl FnOnce(Option<PinnedPresentation>) -> E) -> bool {
+        let Some(shared) = self.shared.as_ref() else { return false };
+        self.events.push(build(finger_down.then(|| PinnedPresentation::pin(shared))));
+        true
+    }
+    pub(crate) fn take(&mut self) -> Vec<E> { std::mem::take(&mut self.events) }
+}
+
 pub(crate) fn tool(tool_type: i32) -> Tool {
     match tool_type {
         TOOL_TYPE_STYLUS => Tool::Pen,
@@ -244,6 +269,10 @@ mod event {
 
         pub(crate) fn tool_type(&self, pointer: usize) -> i32 {
             unsafe { ndk_sys::AMotionEvent_getToolType(self.ptr(), pointer) }
+        }
+
+        pub(crate) fn has_finger_down(&self) -> bool {
+            super::has_finger_down(self.action(), (0..self.pointer_count()).map(|pointer| self.tool_type(pointer)))
         }
 
         pub(crate) fn history_size(&self) -> usize {
@@ -417,5 +446,106 @@ mod tests {
         assert_eq!((replaced[0].id, replaced[0].phase, replaced[0].cancel_reason), (d5[0].id, ctk::PointerPhase::Cancel, TouchCancelReason::Rollback));
         assert_eq!(replaced[1].phase, ctk::PointerPhase::Down);
         assert_ne!(replaced[1].id, d5[0].id);
+    }
+
+    #[test]
+    fn r3_item1_delayed_android_motion_dequeue_classifies_against_enqueue_snapshot_and_disconnect_unpins() {
+        use ctk_runtime::platform::LoopWaker;
+        use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput};
+        use ctk_runtime::state::{CompSender, ShellUiSender};
+        use std::sync::mpsc;
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        let ms = 1_000_000u64;
+        let shared = Arc::new(RuntimeCore::default());
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(
+            Arc::clone(&shared),
+            CompSender::new(comp_tx, Arc::new(NoopWaker)),
+            ShellUiSender::from_channel(ui_tx),
+        );
+
+        let sheet = ctk_scene::Rect::new(0.0, 446.0, 390.0, 398.0);
+        let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let _ = hits.push(sheet, true, None);
+        let open_regions = hits.build()
+            .with_edge_candidate(Some(ctk_scene::PresentedEdgeCandidate {
+                revision: 1,
+                sheet_rect: sheet,
+                axis: 1,
+                closing_sign: 1.0,
+                reach: 36.0,
+                closing_only: true,
+                grip_binding: 12,
+                touch_slop: 8.0,
+                hold_ns: 450 * ms,
+                exclusions: None,
+            }))
+            .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
+                generation: 1,
+                outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
+                consume_mouse: true,
+                consume_touch: true,
+                consume_pen: false,
+                pending_touch_chord: true,
+                touch_slop: 8.0,
+            }));
+        shared.ui.publish_presented_hits(1, open_regions.clone());
+
+        let mut queue: EventQueue<(i32, [f32; 2], u64, Option<PinnedPresentation>)> = EventQueue::default();
+        let _ = queue.connect(Arc::clone(&shared));
+
+        let down_action = ACTION_DOWN;
+        assert!(has_finger_down(down_action, [1]));
+        assert!(!has_finger_down(down_action, [TOOL_TYPE_STYLUS]));
+        assert!(!has_finger_down(ACTION_MOVE, [1]));
+        assert!(queue.push_motion(has_finger_down(down_action, [1]), |pin| (down_action, [48.0, 434.0], 10 * ms, pin)));
+        shared.ui.publish_presented_hits(2, ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        assert_eq!(shared.ui.presentation().1, 1, "queued finger Down must pin its press presentation across sheet closure");
+
+        let mut content_phases = Vec::new();
+        let mut route_event = |action: i32, pos: [f32; 2], t_ns: u64, pin: Option<PinnedPresentation>| {
+            let sample = Sample { position: pos, pressure: 1.0, tilt: [0.0; 2], distance: 0.0, time_ns: t_ns };
+            let fingers = finger_samples(action, 0, [(0, 1)], |_, _| vec![sample]);
+            let contacts: Vec<_> = fingers
+                .into_iter()
+                .map(|(slot, phase, s)| TouchInput {
+                    slot,
+                    phase,
+                    position_logical: Some(s.position),
+                    press_grant: None,
+                    time: InputTimestamp::same(s.time_ns),
+                })
+                .collect();
+            if let Some(frame) = RouterInput::touch_frame_with(1.0, contacts, pin) {
+                router.handle(frame, |act| {
+                    if let RouterAction::ContentTouch(items) = act {
+                        content_phases.extend(items.into_iter().map(|c| c.phase));
+                    }
+                });
+            }
+        };
+
+        for (action, pos, t_ns, pin) in queue.take() {
+            route_event(action, pos, t_ns, pin);
+        }
+        route_event(ACTION_MOVE, [48.0, 494.0], 20 * ms, None);
+        route_event(ACTION_UP, [48.0, 494.0], 30 * ms, None);
+
+        assert!(content_phases.is_empty(), "delayed Android Down against closing sheet must emit zero content phases: {content_phases:?}");
+        assert_eq!(shared.ui.presentation().1, 2, "delayed Android Down must release its pin after dequeue");
+
+        shared.ui.publish_presented_hits(3, open_regions);
+        assert!(queue.push_motion(has_finger_down(ACTION_DOWN, [1]), |pin| (ACTION_DOWN, [48.0, 434.0], 40 * ms, pin)));
+        shared.ui.publish_presented_hits(4, ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        assert_eq!(shared.ui.presentation().1, 3);
+        drop(queue.disconnect());
+        assert_eq!(shared.ui.presentation().1, 4, "disconnecting with a queued motion must drop its PinnedPresentation and unpin");
     }
 }

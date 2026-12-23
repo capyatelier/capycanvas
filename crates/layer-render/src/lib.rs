@@ -23,6 +23,7 @@ mod panel_mesh;
 #[cfg(test)]
 mod panel_profile;
 pub use corner_curve::CAPY_CORNER_CURVE;
+pub use display_geometry::{PointHitTest, SharedHitTest};
 pub use panel_mesh::{panel_mesh, panel_mesh_with_coverage};
 pub use cursor_icons::{TOOL_CURSOR_ICONS, TOOL_CURSOR_HOTSPOTS, tool_cursor_marker};
 pub use selection::{SelectionGradient, SelectionOverlay, SelectionPaint, SelectionPaintMode, SelectionPaintResult};

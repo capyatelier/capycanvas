@@ -20,7 +20,7 @@ use ctk_runtime::platform::{
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, ThreadLoopHost,
 };
 use ctk_runtime::router::{
-    ContactInput, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
+    ContactInput, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
     ScrollSource, TouchInput,
 };
 use ctk_runtime::state::{
@@ -61,14 +61,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GWL_STYLE,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowArranged, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowArranged, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SC_RESTORE, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SendMessageW,
-    SetCursor, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+    SetCursor, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT,
     WM_KEYDOWN, WM_NCRBUTTONUP, EnableMenuItem, GetSystemMenu, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, SC_CLOSE, SC_MAXIMIZE,
@@ -78,12 +78,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSEXW, WINDOWPLACEMENT, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WINDOWPLACEMENT, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const ROUTER_TICK_TIMER_ID: usize = 1;
 
 use crate::a11y::{WM_APP_A11Y, Win32A11yHub, Win32AccessibilityBridge, Win32ShellA11y};
 use crate::clock::{
@@ -881,6 +882,7 @@ struct ShellState {
     pointer_grant_gens: HashMap<u32, u64>,
     contact_move: Option<ContactMove>,
     routed_touch_frame: Option<u32>,
+    router_deadline_ns: Option<u64>,
     services: Arc<crate::services::Win32Services>,
 }
 
@@ -1084,16 +1086,22 @@ impl ShellState {
         }
     }
 
-    fn dispatch_router_action(&mut self, action: RouterAction) {
-        ctk_runtime::router::dispatch_content_action(self.content.sink(), action);
-    }
-
     fn route_input(&mut self, input: RouterInput) {
         self.sync_content_sink();
-        let mut actions = Vec::new();
-        self.router.handle(input, |act| actions.push(act));
-        for action in actions {
-            self.dispatch_router_action(action);
+        let sink = self.content.sink();
+        self.router.handle(input, |act| ctk_runtime::router::dispatch_content_action(sink, act));
+        let next = self.router.next_deadline_ns();
+        if next != self.router_deadline_ns {
+            self.router_deadline_ns = next;
+            match next {
+                Some(due) => {
+                    let delay_ms = due.saturating_sub(qpc_now_ns()).div_ceil(1_000_000).clamp(1, u32::MAX as u64) as u32;
+                    let _ = unsafe { SetTimer(Some(self.hwnd), ROUTER_TICK_TIMER_ID, delay_ms, None) };
+                }
+                None => {
+                    let _ = unsafe { KillTimer(Some(self.hwnd), ROUTER_TICK_TIMER_ID) };
+                }
+            }
         }
     }
 
@@ -1720,17 +1728,15 @@ impl ShellState {
             time: InputTimestamp::same(now),
         });
         if pressed && button == MouseButton::Secondary {
-            let mut actions = Vec::new();
+            self.sync_content_sink();
+            let sink = self.content.sink();
             let handled = self.router.try_secondary_click(
                 PointerSource::Mouse { button: MouseButton::Secondary },
                 Some(pos_logical),
                 modifiers,
                 now,
-                |act| actions.push(act),
+                |act| ctk_runtime::router::dispatch_content_action(sink, act),
             );
-            for action in actions {
-                self.dispatch_router_action(action);
-            }
             if handled {
                 return;
             }
@@ -2005,10 +2011,19 @@ unsafe extern "system" fn wnd_proc(
             for batch in events { batch.raise(); }
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == ROUTER_TICK_TIMER_ID => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.router_deadline_ns = None;
+                let _ = unsafe { KillTimer(Some(hwnd), ROUTER_TICK_TIMER_ID) };
+                state.route_input(RouterInput::Tick { time_ns: qpc_now_ns() });
+            }
+            return LRESULT(0);
+        }
         WM_SETFOCUS => {
             let events = {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.ui_tx.send(ShellUiMsg::WindowFocus(true));
+                    let scale = state.scale.max(0.5) as f32;
+                    state.route_input(RouterInput::WindowFocus { focused: true, scale, time: InputTimestamp::same(qpc_now_ns()) });
                     state.a11y.update_focus(true)
                 } else {
                     None
@@ -2022,7 +2037,8 @@ unsafe extern "system" fn wnd_proc(
         WM_KILLFOCUS => {
             let events = {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.ui_tx.send(ShellUiMsg::WindowFocus(false));
+                    let scale = state.scale.max(0.5) as f32;
+                    state.route_input(RouterInput::WindowFocus { focused: false, scale, time: InputTimestamp::same(qpc_now_ns()) });
                     state.a11y.update_focus(false)
                 } else {
                     None
@@ -2062,7 +2078,8 @@ unsafe extern "system" fn wnd_proc(
                     let mut layout = (*state.shared.shell.layout.load_full()).clone();
                     layout.activated = active;
                     state.shared.shell.layout.store(Arc::new(layout));
-                    state.ui_tx.send(ShellUiMsg::WindowFocus(active));
+                    let scale = state.scale.max(0.5) as f32;
+                    state.route_input(RouterInput::WindowFocus { focused: active, scale, time: InputTimestamp::same(qpc_now_ns()) });
                     state.a11y.update_focus(active)
                 } else {
                     None
@@ -2420,6 +2437,7 @@ fn spawn_win32_shell_thread(
                     pointer_grant_gens: HashMap::new(),
                     contact_move: None,
                     routed_touch_frame: None,
+                    router_deadline_ns: None,
                     services: Arc::new(crate::services::Win32Services::new(Arc::clone(&hwnd_for_shell))),
                 }));
 

@@ -1898,12 +1898,127 @@ pub(crate) fn build_scene_inner(
     }
     let sheet_edge = resolved_owned.as_deref().and_then(|r| r.phone.as_ref())
         .and_then(|phone| state.phone.sheet.edge(phone, state.phone.keyboard_focused, &theme, now_ns));
+    let sheet_outline = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()).and_then(|phone| {
+        let snap = snapshot.as_deref()?;
+        let active = crate::phone::active_sheet_in(snap)?;
+        if !matches!(active, layer_ui::PhoneSheetKind::Drawer(_) | layer_ui::PhoneSheetKind::Menu | layer_ui::PhoneSheetKind::SettingsBar) { return None; }
+        let bounds = state.phone.sheet.current_visible_bounds(phone, state.phone.keyboard_focused, &theme, now_ns).unwrap_or_else(|| phone.sheet_layout(false).open);
+        let connection = (active == layer_ui::PhoneSheetKind::SettingsBar)
+            .then(|| snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).and_then(|p| p.layout).map(|l| l.bounds)).flatten();
+        Some((bounds, connection))
+    });
+    let canvas_interactive = snapshot.as_deref().is_some_and(|snap| {
+        !state.workspace_close_recovery_open && snap.command_search.is_none()
+            && layer_ui::pending_close_confirm(&snap.host.requests).is_none()
+            && !crate::overlays::modal_open(snap) && !zen_hidden && state.gallery_open.is_none()
+    });
+    let policy = components.gesture_policy();
+    scene.hit_regions.8 = if canvas_interactive
+        && let (Some(snap), Some(edge), Some(kind)) = (snapshot.as_deref(), sheet_edge, state.phone.sheet.active())
+    {
+        crate::phone::presented_edge_candidate(snap, edge, &hits, &parts, kind, policy).map(Box::new)
+    } else {
+        None
+    };
+    let push_outline = |out: &mut Vec<ctk_scene::PopupOutline>, b: layer_ui::Bounds| {
+        out.push(ctk_scene::PopupOutline::rectangular(layer_ui_kit::bounds_to_rect(b)));
+    };
+    let push_pair = |out: &mut Vec<_>, (b, c): (layer_ui::Bounds, Option<layer_ui::Bounds>)| {
+        push_outline(out, b);
+        if let Some(c) = c { push_outline(out, c); }
+    };
+    let push_collapsed = |out: &mut Vec<_>, c: &layer_ui::CollapsedColumnPlacement| {
+        push_outline(out, c.bounds);
+        if let Some(open) = &c.open {
+            push_outline(out, open.bounds);
+            for (_, conn) in &open.connections { push_outline(out, conn.bounds); }
+        }
+    };
+    let dismissal_spec = if canvas_interactive && let Some(snap) = snapshot.as_deref() {
+        let is_filters_trial = |d: &layer_ui::ContentDrawer| {
+            d.picker == Some(layer_ui::DrawerPicker::Filters) && snap.filter_trial_active
+        };
+        if let Some(phone) = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()) {
+            crate::phone::active_sheet_in(snap).and_then(|active| {
+                let (cm, ct, cp, chord) = match active {
+                    layer_ui::PhoneSheetKind::Menu | layer_ui::PhoneSheetKind::SettingsBar => (true, true, true, true),
+                    layer_ui::PhoneSheetKind::Drawer(_) => {
+                        let d = snap.customization.drawer.as_ref().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact)?;
+                        let pass = is_filters_trial(d);
+                        (!pass, !pass, false, !pass)
+                    }
+                    _ => return None,
+                };
+                let mut outlines = Vec::new();
+                if let Some(pair) = sheet_outline { push_pair(&mut outlines, pair); }
+                push_outline(&mut outlines, phone.grid);
+                Some((
+                    crate::host::ContentDismissalKey::Phone(snap.layout.phone.sheet_serial, active),
+                    crate::host::ContentDismissalTarget::PhoneSheet(snap.layout.phone.sheet_serial),
+                    (outlines, cm, ct, cp, chord),
+                ))
+            })
+        } else {
+            let (mut columns, mut outlines) = (Vec::new(), Vec::new());
+            if snap.workspace_update.drag.is_none() {
+                let resolved = resolved_owned.as_deref();
+                for d in snap.customization.column_drawers.iter().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact) {
+                    let layer_ui::DrawerAnchor::Column { column, .. } = d.anchor else { continue; };
+                    if !columns.contains(&column) { columns.push(column); }
+                    if let Some(r) = resolved && let Some(strip) = r.collapsed.iter().find(|c| c.id == column) {
+                        for c in r.collapsed.iter().filter(|c| c.stack == strip.stack) { push_outline(&mut outlines, c.bounds); }
+                        push_collapsed(&mut outlines, strip);
+                    }
+                    if let Some(shown) = drawers.iter().find(|shown| shown.anchor == d.anchor) { push_pair(&mut outlines, shown.outline()); }
+                }
+                for stack in snap.layout.workspace.layout.column_stacks.iter().filter(|s| s.auto_hide && s.open_column.is_some()) {
+                    if !columns.contains(&stack.column) { columns.push(stack.column); }
+                    if let Some(r) = resolved {
+                        for c in r.collapsed.iter().filter(|c| c.stack == stack.column) { push_collapsed(&mut outlines, c); }
+                    }
+                }
+            }
+            let drawer = snap.customization.drawer.as_ref().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact);
+            if let Some(shown) = drawer.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
+                push_pair(&mut outlines, shown.outline());
+            }
+            if let Some((exp, _)) = expansion.as_ref() { push_outline(&mut outlines, exp.bounds); }
+            let close_expanded = snap.customization.expanded.is_some() || drawer.is_some();
+            (close_expanded || !columns.is_empty()).then(|| {
+                let filters_trial = drawer.is_some_and(is_filters_trial);
+                let has_expanded = snap.customization.expanded.is_some();
+                let consume = has_expanded || !columns.is_empty() || !filters_trial;
+                (
+                    crate::host::ContentDismissalKey::Desktop { drawer: drawer.map(|d| (d.anchor, d.picker)), expanded: snap.customization.expanded, columns: columns.clone() },
+                    crate::host::ContentDismissalTarget::Desktop { close_expanded, columns },
+                    (outlines, consume, consume, has_expanded, consume),
+                )
+            })
+        }
+    } else {
+        None
+    };
+    let (key, target, presented) = match dismissal_spec {
+        Some((k, t, p)) => (Some(k), Some(t), Some(p)),
+        None => (None, None, None),
+    };
+    let (content_dismissal, presented_content_dismissal) = match (state.content_dismissal_generation(key), target, presented) {
+        (Some(generation), Some(target), Some((outlines, consume_mouse, consume_touch, consume_pen, pending_touch_chord))) => (
+            Some((generation, target)),
+            Some(ctk_scene::PresentedContentDismissal {
+                generation, outlines: Arc::from(outlines), consume_mouse, consume_touch, consume_pen, pending_touch_chord, touch_slop: policy.slop,
+            }),
+        ),
+        _ => (None, None),
+    };
+    scene.hit_regions.9 = presented_content_dismissal.map(Box::new);
     state.layout = Arc::new(crate::host::LayoutTree {
         theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, usable_viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None, menu_a11y: None, sheet_edge,
+        sheet_outline, content_dismissal,
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(

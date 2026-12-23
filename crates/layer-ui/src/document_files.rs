@@ -1675,6 +1675,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn discard_closed_document(&mut self, document: Document) -> Result<UiChange, String> {
         self.clear_trial_effect_gesture();
+        if let Ok(abandoned) = self.abandon_touch_contacts() {
+            self.defer_publication(abandoned.change);
+        }
         if let Ok(blurred) = self.input(UiInput::Blur) {
             self.defer_publication(blurred.change);
         }

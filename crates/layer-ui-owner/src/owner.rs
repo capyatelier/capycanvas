@@ -750,8 +750,6 @@ struct OwnerRuntime {
     view_ui_ns: u64,
     view_ui_deferred: bool,
     touch_points: HashMap<u64, [f32; 2]>,
-    chrome_facts: layer_ui::ChromeFacts,
-    dismissing_contacts: Vec<(ToolKind, u64)>,
     touch_seq: u64,
     pinch_anchor: Option<([f32; 2], f32)>,
     action_seq: ctk::AckedSeq,
@@ -2719,9 +2717,6 @@ impl OwnerRuntime {
     }
 
     fn lifecycle(&mut self, state: Lifecycle) {
-        if state != Lifecycle::Active {
-            self.apply_input(layer_ui::UiInput::Blur);
-        }
         self.session.renderer_mut().set_hidden(!state.presents());
         self.needs_present |= state.presents();
         if matches!(state, Lifecycle::Active) && self.close_state == WindowCloseState::Open {
@@ -2983,6 +2978,13 @@ impl OwnerRuntime {
         }
     }
 
+    pub(crate) fn has_live_content_touch(&self) -> bool {
+        !self.touch_points.is_empty() || self.session.has_live_content_touch()
+    }
+    pub(super) fn routed_blur(&mut self) {
+        debug_assert!(!self.has_live_content_touch());
+        self.apply_input(layer_ui::UiInput::Blur);
+    }
     pub(crate) fn abandon_content_touches(&mut self) {
         let mut live: Vec<(u64, [f32; 2])> = self.touch_points.iter().map(|(&id, &pos)| (id, pos)).collect();
         for (id, pos) in self.session.live_touch_contacts() {
@@ -3000,6 +3002,7 @@ impl OwnerRuntime {
                 time: ctk_runtime::router::InputTimestamp::same(now_ns),
                 gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                navigation_only: false,
             });
         }
         self.touch_points.clear();
@@ -3008,7 +3011,6 @@ impl OwnerRuntime {
     fn apply_input(&mut self, input: layer_ui::UiInput) {
         if matches!(input, layer_ui::UiInput::Blur) {
             self.painting_pen = None;
-            self.touch_points.clear();
         }
         if let Ok(reply) = self.session.input(input) {
             if reply.cancel_paint {
@@ -3623,61 +3625,15 @@ impl OwnerRuntime {
     }
 
     fn chrome_input(&mut self, event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2]) -> bool {
-        self.chrome_facts = facts;
         let Ok(reply) = self.session.input(UiInput::Chrome { event, facts, viewport }) else { return false };
         self.apply_pointer_reply(&reply, 0);
         reply.handled
     }
 
-    fn dismissing_canvas_contact(&mut self, tool: ToolKind, id: u64, phase: ContactPhase, position_physical: [f32; 2]) -> bool {
-        match phase {
-            ContactPhase::Down => {
-                let position = position_physical.map(|v| v / self.scale.factor());
-                let viewport = self.logical_viewport();
-                let dismissing = self.chrome_input(layer_ui::ChromeEvent::Contact { position, canvas: Some(tool.into()) }, self.chrome_facts, viewport);
-                if dismissing { self.dismissing_contacts.push((tool, id)); }
-                dismissing
-            }
-            ContactPhase::Move => self.dismissing_contacts.contains(&(tool, id)),
-            ContactPhase::Up | ContactPhase::Cancel => {
-                let before = self.dismissing_contacts.len();
-                self.dismissing_contacts.retain(|contact| *contact != (tool, id));
-                self.dismissing_contacts.len() != before
-            }
-        }
-    }
-
-    fn forward_sheet_edge(&self, samples: impl IntoIterator<Item = layer_ui::SheetEdgeSample>) {
-        for sample in samples {
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SheetEdge(sample), Delivery::Inline));
-        }
-    }
-
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
-        let crate::owner_state::CanvasTouch { id, phase, position_physical, time, gestures_only, .. } = contact;
+        let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
         let (viewport, scale) = (self.logical_viewport(), self.scale.factor());
-        let suppress_direct = gestures_only && phase == ContactPhase::Down;
-        let sheet = (!suppress_direct).then(|| contact.sheet_edge(&mut self.session, viewport)).flatten();
-        let reply = match sheet {
-            Some(layer_ui::InputReply { sheet_press: Some(pressed), .. }) if self.dismissing_canvas_contact(ToolKind::Finger, id, ContactPhase::Down, pressed) => {
-                let _ = self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical);
-                crate::owner_state::CanvasTouch {
-                    phase: ContactPhase::Cancel,
-                    route: ctk_runtime::router::ContactRoute::Direct,
-                    cancel_reason: layer_ui::TouchCancelReason::Rollback,
-                    ..contact
-                }
-                    .apply(&mut self.session, viewport, scale)
-            }
-            Some(layer_ui::InputReply { sheet_press: Some(_), .. }) => contact.apply(&mut self.session, viewport, scale),
-            Some(reply) => {
-                self.forward_sheet_edge(reply.sheet_edge.into_iter().flatten());
-                Ok(reply)
-            }
-            None if !suppress_direct && self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) => return,
-            None => contact.apply(&mut self.session, viewport, scale),
-        };
-        let Ok(reply) = reply else { return };
+        let Ok(reply) = contact.apply(&mut self.session, viewport, scale) else { return };
         self.apply_pointer_reply(&reply, time.receipt_ns);
         if reply.cancel_paint {
             if reply.paint_cancelled {
@@ -3861,8 +3817,6 @@ impl OwnerRuntime {
             view_ui_ns: 0,
             view_ui_deferred: false,
             touch_points: HashMap::new(),
-            chrome_facts: layer_ui::ChromeFacts::default(),
-            dismissing_contacts: Default::default(),
             touch_seq: 0,
             pinch_anchor: None,
             action_seq: ctk::AckedSeq::new(),
@@ -4007,12 +3961,6 @@ impl OwnerLoopState {
     }
 
     fn handle_pen_event(&mut self, event: PenEvent, pen_down_arrived: &mut bool, immediate_expedite: &mut bool) {
-        let phase = match event.phase {
-            PenPhase::Hover => None, PenPhase::Down => Some(ContactPhase::Down), PenPhase::Move => Some(ContactPhase::Move),
-            PenPhase::Up => Some(ContactPhase::Up), PenPhase::Cancel => Some(ContactPhase::Cancel),
-        };
-        if let Some(phase) = phase
-            && self.rt.dismissing_canvas_contact(event.tool, event.device_id, phase, [event.surface_position.x, event.surface_position.y]) { return; }
         let Some(contact) = self.rt.session.filter_pen_contact(event) else {
             return;
         };
@@ -4116,7 +4064,6 @@ impl OwnerLoopState {
                 self.rt.update_cursor();
             }
             OwnerMsg::Pointer { phase, .. } if !self.rt.workspace_admits(&phase) => {}
-            OwnerMsg::Pointer { id, phase, position_physical, .. } if self.rt.dismissing_canvas_contact(ToolKind::Mouse, id, phase, position_physical) => {}
             OwnerMsg::Chrome { event, facts, viewport } => { self.rt.chrome_input(event, facts, viewport); }
             OwnerMsg::Pointer { id, phase, button, position_physical, time_ns } => {
                 if phase == ContactPhase::Down {
@@ -4651,11 +4598,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
             OwnerMsg::ShowDrawings => { let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender)); }
-            OwnerMsg::Blur => {
-                let cancel = self.rt.session.cancel_sheet_edge_contact();
-                self.rt.forward_sheet_edge(cancel);
-                self.rt.apply_input(layer_ui::UiInput::Blur)
-            }
+            OwnerMsg::Blur => self.rt.routed_blur(),
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
                     self.rt.report_tab_switch_failure(err);
@@ -7775,7 +7718,7 @@ mod tests {
         use layer_ui::Theme;
         let dark = ctk_runtime::services::SystemSettings { dark: Some(true), ..Default::default() };
         let light = ctk_runtime::services::SystemSettings { dark: Some(false), ..Default::default() };
-        let mut owner = super::fixture::OwnerFixture::phone_launch([390, 844], dark.clone());
+        let mut owner = super::fixture::OwnerFixture::phone_device([390, 844], dark.clone());
         assert_eq!(owner.state().settings.theme, None);
         assert_eq!(owner.state().theme, Theme::Dark);
         assert_eq!(owner.runtime().snapshot.settings.theme, Theme::Dark);
@@ -9102,349 +9045,184 @@ mod tests {
 
     #[test]
     fn act_t_a_phone_sheet_edge_press_resolves_at_its_origin_against_its_own_sheet() {
-        use ctk_runtime::router::{ContactRoute, InputTimestamp};
-        use layer_ui::{ContactPhase as C, Panel, PhoneAction};
-        let viewport = [390.0_f32, 844.0];
-        let mut owner = super::fixture::OwnerFixture::phone([390, 844]);
-        owner.turn();
-        owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
-            id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(3) } });
-        owner.turn();
-        let open = |owner: &mut super::fixture::OwnerFixture| {
-            owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
-            owner.turn();
-            let sheet = owner.session().phone_layout().expect("phone layout").sheet_layout(false).open;
-            owner.send(OwnerMsg::Chrome { event: layer_ui::ChromeEvent::Refresh,
-                facts: layer_ui::ChromeFacts { content_drawer: Some(sheet), ..Default::default() }, viewport });
-            owner.turn();
-            let _ = owner.ui.try_iter().count();
-            (sheet, owner.session().phone_sheet_edge_revision().expect("Color has an edge"))
-        };
-        let close = |owner: &mut super::fixture::OwnerFixture| {
-            owner.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } });
-            owner.turn();
-        };
-        let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase, position_physical: [f32; 2], ms: u64, revision: u64| {
-            owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch { id, phase, position_physical,
-                time: InputTimestamp::same(ms * 1_000_000), route: ContactRoute::SingleGesture(revision), gestures_only: false, cancel_reason: layer_ui::TouchCancelReason::Rollback }]));
-            owner.turn();
-        };
-        let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
+        use ctk::PointerPhase::{Cancel, Down, Move, Up};
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
 
-        for end in [C::Up, C::Cancel] {
-            let (a, revision_a) = open(&mut owner);
+        let mut h = PhoneRouterHarness::new(false, [390, 844]);
+        h.set_finger_drawing(3);
+
+        for end in [Up, Cancel] {
+            let a = h.open_panel(Panel::Color);
             let above = [a.x + 40.0, a.y - 12.0];
-            touch(&mut owner, 1, C::Down, above, 1, revision_a);
-            assert!(drawer_open(&owner), "a press in the band waits before it dismisses");
-            close(&mut owner);
-            let (_, revision_b) = open(&mut owner);
-            assert_ne!(revision_a, revision_b);
-            touch(&mut owner, 1, end, above, 2, revision_a);
-            assert!(drawer_open(&owner), "{end:?} of a contact from the replaced sheet leaves the new sheet open");
-            close(&mut owner);
+            h.send_touch(&[(1, Down, above)]);
+            assert!(h.drawer_open(), "a press in the band waits before it dismisses");
+            h.dismiss_sheet();
+            let _ = h.open_panel(Panel::Color);
+            h.send_touch(&[(1, end, above)]);
+            assert!(h.drawer_open(), "{end:?} of a contact from the replaced sheet leaves the new sheet open");
+            h.dismiss_sheet();
         }
 
-        let (s, revision) = open(&mut owner);
-        touch(&mut owner, 2, C::Down, [s.x + 40.0, s.y - 2.0], 10, revision);
-        touch(&mut owner, 2, C::Up, [s.x + 40.0, s.y + 2.0], 11, revision);
-        assert!(!drawer_open(&owner), "a press just outside that lifts inside dismisses like a press outside");
+        let s = h.open_panel(Panel::Color);
+        h.send_touch(&[(2, Down, [s.x + 40.0, s.y - 2.0])]);
+        h.send_touch(&[(2, Up, [s.x + 40.0, s.y + 2.0])]);
+        assert!(!h.drawer_open(), "a press just outside that lifts inside dismisses like a press outside");
 
-        let (s, revision) = open(&mut owner);
-        touch(&mut owner, 3, C::Down, [s.x + 40.0, s.y - 12.0], 20, revision);
-        touch(&mut owner, 3, C::Cancel, [s.x + 40.0, s.y - 12.0], 21, revision);
-        assert!(drawer_open(&owner), "a cancelled press makes no outside press");
-        close(&mut owner);
+        let s = h.open_panel(Panel::Color);
+        h.send_touch(&[(3, Down, [s.x + 40.0, s.y - 12.0])]);
+        h.send_touch(&[(3, Cancel, [s.x + 40.0, s.y - 12.0])]);
+        assert!(h.drawer_open(), "a cancelled press makes no outside press");
+        h.dismiss_sheet();
 
-        let (s, stale) = open(&mut owner);
-        close(&mut owner);
-        let _ = open(&mut owner);
-        touch(&mut owner, 4, C::Down, [s.x + 40.0, s.y - 12.0], 30, stale);
-        assert!(!drawer_open(&owner), "a stale band press dismisses on its Down as any outside press");
-        touch(&mut owner, 4, C::Up, [s.x + 40.0, s.y - 12.0], 31, stale);
-
-        let (s, revision) = open(&mut owner);
+        let s = h.open_panel(Panel::Color);
         let above = [s.x + 40.0, s.y - 12.0];
-        touch(&mut owner, 5, C::Down, above, 40, revision);
-        touch(&mut owner, 5, C::Move, [above[0], above[1] - 30.0], 41, revision);
-        let samples: Vec<_> = owner.ui.try_iter().filter_map(|message| match message {
-            UiMsg::App(CapyUiEvent::SheetEdge(sample), _) => Some(sample),
-            _ => None,
-        }).collect();
-        assert!(matches!(samples.as_slice(), [down, moved] if down.id == 5 && down.phase == C::Down && down.position == above && down.time_ns == 40_000_000
-            && moved.phase == C::Move && moved.time_ns == 41_000_000 && down.revision == revision), "the sheet gets the original press and the claiming motion: {samples:?}");
-        assert!(drawer_open(&owner));
-        owner.send(OwnerMsg::Blur);
-        owner.turn();
-        touch(&mut owner, 5, C::Move, [above[0], above[1] - 60.0], 42, revision);
-        let after: Vec<_> = owner.ui.try_iter().filter_map(|message| match message {
-            UiMsg::App(CapyUiEvent::SheetEdge(sample), _) => Some(sample.phase),
-            _ => None,
-        }).collect();
-        assert_eq!(after, [C::Cancel], "a blur cancels the held sheet once and ends the contact");
+        h.send_touch(&[(5, Down, above)]);
+        h.send_touch(&[(5, Move, [above[0], above[1] - 30.0])]);
+        let grown = h.query(TargetQuery::Drawer).expect("Color stays open while dragged");
+        assert!(h.drawer_open() && grown.height > s.height + 10.0, "the sheet moves on claim: {s:?} -> {grown:?}");
+        h.owner.clock.advance_ms(16);
+        let at = h.owner.clock.now_ns();
+        h.route(ctk_runtime::router::RouterInput::Lifecycle {
+            state: ctk_runtime::lifecycle::Lifecycle::Inactive,
+            scale: 1.0,
+            time: ctk_runtime::router::InputTimestamp::same(at),
+        });
+        h.settle();
+        let settled_after_blur = h.query(TargetQuery::Drawer).expect("Color stays open after blur cancel");
+        h.send_touch(&[(5, Move, [above[0], above[1] - 90.0])]);
+        let after = h.query(TargetQuery::Drawer).expect("Color stays put after blur");
+        assert!((after.height - settled_after_blur.height).abs() < 1.0, "a blur cancels the held sheet once and ends the contact: {settled_after_blur:?} vs {after:?}");
     }
 
     #[test]
     fn act_t_phone_sheet_edge_contacts_cross_the_router_owner_and_ui() {
-        use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
-        use ctk_runtime::router::{dispatch_content_action, ContentEventSink, InputRouter, InputTimestamp, RouterInput, TouchInput};
-        use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
-        use layer_ui::{Panel, PhoneAction};
-        use layer_ui_app::TargetQuery;
-        use std::time::Duration;
-        struct Quiet;
-        impl ctk_runtime::platform::LoopWaker for Quiet { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
-        impl ctk_runtime::platform::AccessibilityPlatform for Quiet {
-            fn is_active(&self) -> bool { false }
-            fn set_focused(&mut self, _: bool) {}
-            fn set_root_bounds(&mut self, _: f64, _: f64) {}
-            fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
-        }
-        impl ctk_runtime::platform::ShellHandle for Quiet { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
-
-        let mut owner = super::fixture::OwnerFixture::phone([390, 844]);
-        for _ in 0..3 {
-            owner.turn();
-            owner.report_launch_presented();
-        }
-        owner.turn();
-        owner.dispatch(UiAction::SystemMotionChanged { reduced: true });
-        owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
-            id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(3) } });
-        owner.turn();
-        let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::default());
-        shared.shell.layout.store(Arc::new(ShellLayout { geometry_epoch: 1, size: SurfaceSize::Logical([390, 844]), configured: true, ..Default::default() }));
-        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
-        let (comp_tx, comp_rx) = mpsc::channel();
-        let _ui = ctk_runtime::ui::start_ui_loop(ui_slot,
-            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
-            Arc::clone(&shared), ui_tx.clone(), ui_rx, CompSender::new(comp_tx, Arc::new(Quiet)), Box::new(|_, _, _| Box::new(Quiet)),
-            Arc::new(CapyActionSink::new(owner.sender())), Arc::new(Quiet), Arc::new(ctk_runtime::services::UnsupportedServices::default())).unwrap();
-        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
-        let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(Quiet)), ShellUiSender::from_ui_tx(ui_tx.clone()));
-        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info)));
-        let settle = |owner: &mut super::fixture::OwnerFixture| {
-            for _ in 0..4 {
-                owner.turn();
-                for message in owner.ui.try_iter() { let _ = ui_tx.send(message); }
-                let (tx, rx) = mpsc::channel();
-                ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
-                rx.recv_timeout(Duration::from_secs(5)).expect("ui sync");
-            }
-            let frame = comp_rx.try_iter().filter_map(|message| match message { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last();
-            if let Some(frame) = frame { shared.ui.present_frame(&frame); }
-        };
-        let query = |target| {
-            let (tx, rx) = mpsc::channel();
-            ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::Inline)).unwrap();
-            rx.recv_timeout(Duration::from_secs(5)).expect("query")
-        };
-        let base = owner.clock.now_ns();
-        let mut ms = 0;
-        let mut touch = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, contacts: &[(i32, ctk::PointerPhase, [f32; 2])]| {
-            ms += 16;
-            let contacts = contacts.iter().map(|&(slot, phase, p)| TouchInput { slot, phase, position_logical: Some(p), press_grant: None, time: InputTimestamp::same(base + ms * 1_000_000) }).collect();
-            router.handle(RouterInput::Touch { scale: 1., contacts }, |action| { dispatch_content_action(Some(&sink), action); });
-            settle(owner);
-        };
-        let open = |owner: &mut super::fixture::OwnerFixture| {
-            owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
-            settle(owner);
-            settle(owner);
-            query(TargetQuery::Drawer).expect("Color drawer")
-        };
-        let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
         use ctk::PointerPhase::{Cancel, Down, Move, Up};
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
 
-        let sheet = open(&mut owner);
+        let mut h = PhoneRouterHarness::new(false, [390, 844]);
+        h.set_finger_drawing(3);
+
+        let sheet = h.open_panel(Panel::Color);
         let above = [sheet.x + 40.0, sheet.y - 12.0];
         for (dy, phase) in [(0.0, Down), (-40.0, Move), (-80.0, Move), (-80.0, Up)] {
-            touch(&mut owner, &mut router, &[(0, phase, [above[0], above[1] + dy])]);
+            h.send_touch(&[(0, phase, [above[0], above[1] + dy])]);
         }
-        let grown = query(TargetQuery::Drawer).expect("Color stays open after the edge drag");
-        assert!(drawer_open(&owner) && grown.height > sheet.height + 40.0, "a drag from just outside grows the sheet: {sheet:?} -> {grown:?}");
+        let grown = h.query(TargetQuery::Drawer).expect("Color stays open after the edge drag");
+        assert!(h.drawer_open() && grown.height > sheet.height + 40.0, "a drag from just outside grows the sheet: {sheet:?} -> {grown:?}");
 
-        let sheet = query(TargetQuery::Drawer).unwrap();
+        let sheet = h.query(TargetQuery::Drawer).unwrap();
         let above = [sheet.x + 40.0, sheet.y - 12.0];
-        touch(&mut owner, &mut router, &[(1, Down, above)]);
-        assert!(drawer_open(&owner), "the outside press waits for the gesture to decide");
-        touch(&mut owner, &mut router, &[(1, Up, above)]);
-        assert!(!drawer_open(&owner), "a tap just outside closes the drawer");
+        h.send_touch(&[(1, Down, above)]);
+        assert!(h.drawer_open(), "the outside press waits for the gesture to decide");
+        h.send_touch(&[(1, Up, above)]);
+        assert!(!h.drawer_open(), "a tap just outside closes the drawer");
 
-        let sheet = open(&mut owner);
+        let sheet = h.open_panel(Panel::Color);
         let above = [sheet.x + 40.0, sheet.y - 12.0];
-        touch(&mut owner, &mut router, &[(2, Down, above)]);
-        touch(&mut owner, &mut router, &[(2, Cancel, above)]);
-        assert!(drawer_open(&owner), "a cancelled contact makes no outside press");
+        h.send_touch(&[(2, Down, above)]);
+        h.send_touch(&[(2, Cancel, above)]);
+        assert!(h.drawer_open(), "a cancelled contact makes no outside press");
 
-        touch(&mut owner, &mut router, &[(3, Down, above)]);
-        touch(&mut owner, &mut router, &[(4, Down, [195.0, 200.0])]);
-        touch(&mut owner, &mut router, &[(3, Move, [above[0], above[1] - 40.0]), (4, Move, [195.0, 240.0])]);
-        assert!(!drawer_open(&owner), "a second finger turns the press into an outside press where it began");
-        touch(&mut owner, &mut router, &[(3, Up, [above[0], above[1] - 40.0]), (4, Up, [195.0, 240.0])]);
+        let cam_before = h.owner.session().camera().clone();
+        h.send_touch(&[(3, Down, above)]);
+        h.send_touch(&[(4, Down, [195.0, 200.0])]);
+        h.send_touch(&[(3, Move, [above[0], above[1] - 40.0]), (4, Move, [195.0, 240.0])]);
+        assert!(h.drawer_open(), "a second finger within the chord window hands both to canvas navigation without dismissing (D3)");
+        assert_ne!(h.owner.session().camera().zoom, cam_before.zoom, "the two fingers pinch-navigate the canvas");
+        h.send_touch(&[(3, Up, [above[0], above[1] - 40.0]), (4, Up, [195.0, 240.0])]);
 
-        let sheet = open(&mut owner);
+        let sheet = h.query(TargetQuery::Drawer).expect("Color still open");
         let above = [sheet.x + 40.0, sheet.y - 12.0];
         let modifiers = ctk::KeyModifiers::default();
-        let time = InputTimestamp::same(base + 2_000_000_000);
-        router.handle(RouterInput::PointerMove { buttons: None, position_logical: above, scale: 1., modifiers, time }, |action| { dispatch_content_action(Some(&sink), action); });
-        router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers, press_grant: None, time }, |action| { dispatch_content_action(Some(&sink), action); });
-        settle(&mut owner);
-        assert!(!drawer_open(&owner), "a mouse press just outside dismisses on its press, as before");
-        router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers, press_grant: None, time }, |action| { dispatch_content_action(Some(&sink), action); });
-        settle(&mut owner);
+        h.owner.clock.advance_ms(2_000);
+        let time = InputTimestamp::same(h.owner.clock.now_ns());
+        h.route(RouterInput::PointerMove { buttons: None, position_logical: above, scale: 1., modifiers, time });
+        h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers, press_grant: None, time });
+        h.settle();
+        assert!(!h.drawer_open(), "a mouse press just outside dismisses on its press, as before");
+        h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers, press_grant: None, time });
+        h.settle();
 
-        let sheet = open(&mut owner);
+        let sheet = h.open_panel(Panel::Color);
         let above = [sheet.x + 40.0, sheet.y - 12.0];
-        touch(&mut owner, &mut router, &[(5, Down, above)]);
-        owner.clock.advance_ms(3_000);
-        settle(&mut owner);
-        let held = owner.session().color_picker_overlay().expect("a hold just outside opens the loupe").sample;
-        touch(&mut owner, &mut router, &[(5, Move, [above[0], above[1] - 40.0])]);
-        let followed = owner.session().color_picker_overlay().map(|overlay| overlay.sample);
-        assert!(followed.is_some_and(|sample| sample != held), "picking follows the finger across the edge from {held:?}: {followed:?}");
-        assert!(!drawer_open(&owner), "the hold declines the sheet and closes it like a press outside");
-        touch(&mut owner, &mut router, &[(5, Up, [above[0], above[1] - 40.0])]);
+        h.send_touch(&[(5, Down, above)]);
+        h.owner.clock.advance_ms(3_000);
+        h.settle();
+        assert!(h.owner.session().color_picker_overlay().is_none(), "a pending strip Down does not start canvas hold picker");
+        h.send_touch(&[(5, Move, [above[0], above[1] - 40.0])]);
+        assert!(!h.drawer_open(), "the hold declines the sheet and closes it like a press outside");
+        h.send_touch(&[(5, Up, [above[0], above[1] - 40.0])]);
     }
 
     #[test]
     fn phone_sheet_edge_palm_recent_down_stays_out_while_admitted_drag_survives_hover() {
-        use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
-        use ctk_runtime::router::{ContactInput, ContentEventSink, InputRouter, InputTimestamp, RouterInput, TouchInput, dispatch_content_action};
-        use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
-        use layer_ui::{Panel, PhoneAction};
-        use layer_ui_app::TargetQuery;
-        use std::time::Duration;
-        struct Quiet;
-        impl ctk_runtime::platform::LoopWaker for Quiet { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
-        impl ctk_runtime::platform::AccessibilityPlatform for Quiet {
-            fn is_active(&self) -> bool { false }
-            fn set_focused(&mut self, _: bool) {}
-            fn set_root_bounds(&mut self, _: f64, _: f64) {}
-            fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
-        }
-        impl ctk_runtime::platform::ShellHandle for Quiet { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
-
-        let ms = 1_000_000u64;
-        let mut owner = super::fixture::OwnerFixture::phone([390, 844]);
-        for _ in 0..3 {
-            owner.turn();
-            owner.report_launch_presented();
-        }
-        owner.turn();
-        owner.dispatch(UiAction::SystemMotionChanged { reduced: true });
-        owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
-            id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(3) } });
-        owner.turn();
-        let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
-        shared.shell.layout.store(Arc::new(ShellLayout { geometry_epoch: 1, size: SurfaceSize::Logical([390, 844]), configured: true, ..Default::default() }));
-        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
-        let (comp_tx, comp_rx) = mpsc::channel();
-        let _ui = ctk_runtime::ui::start_ui_loop(ui_slot,
-            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
-            Arc::clone(&shared), ui_tx.clone(), ui_rx, CompSender::new(comp_tx, Arc::new(Quiet)), Box::new(|_, _, _| Box::new(Quiet)),
-            Arc::new(CapyActionSink::new(owner.sender())), Arc::new(Quiet), Arc::new(ctk_runtime::services::UnsupportedServices::default())).unwrap();
-        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
-        let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(Quiet)), ShellUiSender::from_ui_tx(ui_tx.clone()));
-        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info)));
-        let pen_device = Arc::new(content_input::InputDevice {
-            id: 9,
-            class: content_input::DeviceClass::Pen,
-            identity: content_input::DeviceIdentity {
-                vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None,
-            },
-            axes: content_input::Axes::PRESSURE,
-            features: content_input::DeviceFeatures::HOVER,
-            buttons: 1,
-            tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
-        });
-        let mut norm = content_input::ContactNormalizer::new();
-        let settle = |owner: &mut super::fixture::OwnerFixture| {
-            for _ in 0..4 {
-                owner.turn();
-                for message in owner.ui.try_iter() { let _ = ui_tx.send(message); }
-                let (tx, rx) = mpsc::channel();
-                ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
-                rx.recv_timeout(Duration::from_secs(5)).expect("ui sync");
-            }
-            let frame = comp_rx.try_iter().filter_map(|message| match message { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last();
-            if let Some(frame) = frame {
-                shared.ui.present_frame(&frame);
-                let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
-            }
-        };
-        let query = |target| {
-            let (tx, rx) = mpsc::channel();
-            ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::Inline)).unwrap();
-            rx.recv_timeout(Duration::from_secs(5)).expect("query")
-        };
-        let mut hover_leave = |router: &mut InputRouter, at_ns: u64| {
-            let sample = content_input::Sample { position: [350.0, 100.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2, time_ns: at_ns, phase: PenPhase::Hover, estimate: None };
-            let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 9, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, at_ns);
-            for batch in norm.normalize_real(meta, &[sample]) {
-                router.handle(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), |a| { dispatch_content_action(Some(&sink), a); });
-            }
-            router.handle(RouterInput::ContactLeave { contact: 9, time_ns: at_ns + 10 * ms }, |a| { dispatch_content_action(Some(&sink), a); });
-        };
-        let touch_now = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, contacts: &[(i32, ctk::PointerPhase, [f32; 2])]| {
-            let at_ns = owner.clock.now_ns();
-            let contacts = contacts.iter().map(|&(slot, phase, p)| TouchInput { slot, phase, position_logical: Some(p), press_grant: None, time: InputTimestamp::same(at_ns) }).collect();
-            router.handle(RouterInput::Touch { scale: 1.0, contacts }, |action| { dispatch_content_action(Some(&sink), action); });
-            settle(owner);
-        };
-        let open = |owner: &mut super::fixture::OwnerFixture| {
-            owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
-            settle(owner);
-            settle(owner);
-            query(TargetQuery::Drawer).expect("Color drawer")
-        };
-        let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
         use ctk::PointerPhase::{Down, Move, Up};
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
 
-        let sheet = open(&mut owner);
+        let mut h = PhoneRouterHarness::new(false, [390, 844]);
+        h.set_finger_drawing(3);
+
+        let sheet = h.open_panel(Panel::Color);
         let above = [sheet.x + 40.0, sheet.y - 12.0];
-        owner.clock.advance_ms(1_000);
-        hover_leave(&mut router, owner.clock.now_ns());
-        owner.clock.advance_ms(30);
-        touch_now(&mut owner, &mut router, &[(0, Down, above)]);
-        owner.clock.advance_ms(30);
-        touch_now(&mut owner, &mut router, &[(0, Move, [above[0], above[1] - 40.0])]);
-        owner.clock.advance_ms(1_300);
-        touch_now(&mut owner, &mut router, &[(0, Move, [above[0], above[1] - 90.0])]);
-        owner.clock.advance_ms(30);
-        touch_now(&mut owner, &mut router, &[(0, Up, [above[0], above[1] - 90.0])]);
-        let after_recent = query(TargetQuery::Drawer).expect("drawer must remain open after recent drag past grace expiry");
-        assert!(drawer_open(&owner) && (after_recent.height - sheet.height).abs() < 1.0,
+        h.owner.clock.advance_ms(1_000);
+        h.send_pen_hover_leave([350.0, 100.0]);
+        h.owner.clock.advance_ms(30);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(0, Down, above)], t, true);
+        h.owner.clock.advance_ms(30);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(0, Move, [above[0], above[1] - 40.0])], t, true);
+        h.owner.clock.advance_ms(1_300);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(0, Move, [above[0], above[1] - 90.0])], t, true);
+        h.owner.clock.advance_ms(30);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(0, Up, [above[0], above[1] - 90.0])], t, true);
+        let after_recent = h.query(TargetQuery::Drawer).expect("drawer must remain open after recent drag past grace expiry");
+        assert!(h.drawer_open() && (after_recent.height - sheet.height).abs() < 1.0,
             "recent Direct Down 12 pt outside sheet must neither grab nor dismiss across grace expiry: {sheet:?} -> {after_recent:?}");
 
-        owner.clock.advance_ms(2_000);
-        let cam0 = owner.session().camera().clone();
-        hover_leave(&mut router, owner.clock.now_ns());
-        owner.clock.advance_ms(30);
-        touch_now(&mut owner, &mut router, &[(1, Down, above)]);
-        owner.clock.advance_ms(30);
-        touch_now(&mut owner, &mut router, &[(2, Down, [220.0, 220.0])]);
-        owner.clock.advance_ms(30);
-        touch_now(&mut owner, &mut router, &[(1, Move, [above[0] - 40.0, above[1] - 40.0]), (2, Move, [280.0, 140.0])]);
-        owner.clock.advance_ms(30);
-        touch_now(&mut owner, &mut router, &[(1, Up, [above[0] - 40.0, above[1] - 40.0]), (2, Up, [280.0, 140.0])]);
-        let after_pair = query(TargetQuery::Drawer).expect("drawer must remain open during recent two-finger navigation");
-        assert!(drawer_open(&owner) && (after_pair.height - sheet.height).abs() < 1.0,
+        h.owner.clock.advance_ms(2_000);
+        let cam0 = h.owner.session().camera().clone();
+        h.send_pen_hover_leave([350.0, 100.0]);
+        h.owner.clock.advance_ms(30);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(1, Down, above)], t, true);
+        h.owner.clock.advance_ms(30);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(2, Down, [220.0, 220.0])], t, true);
+        h.owner.clock.advance_ms(30);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(1, Move, [above[0] - 40.0, above[1] - 40.0]), (2, Move, [280.0, 140.0])], t, true);
+        h.owner.clock.advance_ms(30);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(1, Up, [above[0] - 40.0, above[1] - 40.0]), (2, Up, [280.0, 140.0])], t, true);
+        let after_pair = h.query(TargetQuery::Drawer).expect("drawer must remain open during recent two-finger navigation");
+        assert!(h.drawer_open() && (after_pair.height - sheet.height).abs() < 1.0,
             "recent second finger 12 pt outside sheet must neither grab nor dismiss: {sheet:?} -> {after_pair:?}");
-        assert!((owner.session().camera().zoom - cam0.zoom).abs() > 0.02,
-            "recent two-finger pinch outside sheet must still navigate camera: before={} after={}", cam0.zoom, owner.session().camera().zoom);
+        assert!((h.owner.session().camera().zoom - cam0.zoom).abs() > 0.02,
+            "recent two-finger pinch outside sheet must still navigate camera: before={} after={}", cam0.zoom, h.owner.session().camera().zoom);
 
-        owner.clock.advance_ms(2_000);
-        touch_now(&mut owner, &mut router, &[(3, Down, above)]);
-        owner.clock.advance_ms(16);
-        touch_now(&mut owner, &mut router, &[(3, Move, [above[0], above[1] - 40.0])]);
-        owner.clock.advance_ms(16);
-        hover_leave(&mut router, owner.clock.now_ns());
-        owner.clock.advance_ms(16);
-        touch_now(&mut owner, &mut router, &[(3, Move, [above[0], above[1] - 200.0])]);
-        owner.clock.advance_ms(16);
-        touch_now(&mut owner, &mut router, &[(3, Up, [above[0], above[1] - 200.0])]);
-        let grown = query(TargetQuery::Drawer).expect("Color stays open after admitted sheet drag across hover");
-        assert!(drawer_open(&owner) && grown.height > sheet.height + 40.0,
+        h.owner.clock.advance_ms(2_000);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(3, Down, above)], t, true);
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(3, Move, [above[0], above[1] - 40.0])], t, true);
+        h.owner.clock.advance_ms(16);
+        h.send_pen_hover_leave([350.0, 100.0]);
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(3, Move, [above[0], above[1] - 200.0])], t, true);
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        h.send_touch_at(&[(3, Up, [above[0], above[1] - 200.0])], t, true);
+        let grown = h.query(TargetQuery::Drawer).expect("Color stays open after admitted sheet drag across hover");
+        assert!(h.drawer_open() && grown.height > sheet.height + 40.0,
             "already-admitted sheet drag must survive later pen hover: {sheet:?} -> {grown:?}");
     }
 
@@ -9456,7 +9234,7 @@ mod tests {
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
         let touch = crate::owner_state::CanvasTouch { id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
-            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, gestures_only: false, cancel_reason: layer_ui::TouchCancelReason::Rollback };
+            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, gestures_only: false, cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false };
         owner.send(OwnerMsg::Touch(vec![touch]));
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
@@ -11675,6 +11453,7 @@ mod tests {
                                 ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
                                 ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
                             },
+                            navigation_only: t.navigation_only,
                         }).collect()));
                     }
                     _ => {}
@@ -14920,6 +14699,7 @@ mod tests {
                     route: ContactRoute::Direct,
                     gestures_only: false,
                     cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                    navigation_only: false,
                 }]));
                 owner.turn();
             };
@@ -14990,6 +14770,7 @@ mod tests {
                 route: ContactRoute::Direct,
                 gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                navigation_only: false,
             }]));
             owner.turn();
         };
@@ -16205,5 +15986,1525 @@ mod tests {
         assert_eq!(during_b[0].texture, pub_wide.texture);
         assert_ne!(during_b[0].texture, pub_tall.texture);
         drop(gpu_worker.stop());
+    }
+
+    struct RecordingContentSink {
+        inner: crate::capy_app::CapyContentSink,
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl ctk_runtime::router::ContentEventSink for RecordingContentSink {
+        fn on_content_event(&self, event: ctk_runtime::router::RoutedContentEvent) {
+            use ctk::PointerPhase;
+            use ctk_runtime::router::RoutedContentEvent as E;
+            let mut log = self.events.lock().unwrap();
+            match &event {
+                E::Touch(items) => {
+                    for item in items {
+                        log.push(match item.phase {
+                            PointerPhase::Down => "touch_down",
+                            PointerPhase::Move => "touch_move",
+                            PointerPhase::Up => "touch_up",
+                            PointerPhase::Cancel => "touch_cancel",
+                            PointerPhase::Leave => "touch_leave",
+                        });
+                    }
+                }
+                E::Pointer { phase, .. } => {
+                    log.push(match phase {
+                        PointerPhase::Cancel => "pointer_cancel",
+                        _ => "pointer",
+                    });
+                }
+                E::Blur => log.push("blur"),
+                E::Contact { .. } => log.push("contact"),
+                _ => {}
+            }
+            drop(log);
+            self.inner.on_content_event(event);
+        }
+    }
+
+    struct PhoneRouterHarness {
+        owner: super::fixture::OwnerFixture,
+        shared: Arc<ctk_runtime::state::SharedState<layer_ui::UiSnapshot>>,
+        ui_tx: CapyUiSender,
+        comp_rx: mpsc::Receiver<CompMsg>,
+        _ui: Box<dyn ctk_runtime::platform::ShellJoin>,
+        router: ctk_runtime::router::InputRouter,
+        sink: Arc<dyn ctk_runtime::router::ContentEventSink>,
+        owner_events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        web_batch: bool,
+        size: [u32; 2],
+        pen_norm: content_input::ContactNormalizer,
+        pen_device: Arc<content_input::InputDevice>,
+        content_touches: usize,
+    }
+
+    impl PhoneRouterHarness {
+        fn new(web_batch: bool, size: [u32; 2]) -> Self {
+            use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
+            use ctk_runtime::router::{ContentEventSink, InputRouter};
+            use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
+            struct Quiet;
+            impl ctk_runtime::platform::LoopWaker for Quiet { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+            impl ctk_runtime::platform::AccessibilityPlatform for Quiet {
+                fn is_active(&self) -> bool { false }
+                fn set_focused(&mut self, _: bool) {}
+                fn set_root_bounds(&mut self, _: f64, _: f64) {}
+                fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
+            }
+            impl ctk_runtime::platform::ShellHandle for Quiet { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
+
+            let mut owner = if web_batch {
+                super::fixture::OwnerFixture::web_phone(size)
+            } else {
+                super::fixture::OwnerFixture::phone_device(size, Default::default())
+            };
+            for _ in 0..3 {
+                owner.turn();
+                owner.report_launch_presented();
+            }
+            owner.turn();
+            owner.dispatch(UiAction::SystemMotionChanged { reduced: true });
+            owner.turn();
+
+            let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
+            shared.shell.layout.store(Arc::new(ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical(size),
+                configured: true,
+                ..Default::default()
+            }));
+            let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+            let (comp_tx, comp_rx) = mpsc::channel();
+            let ui = ctk_runtime::ui::start_ui_loop(
+                ui_slot,
+                CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
+                Arc::clone(&shared),
+                ui_tx.clone(),
+                ui_rx,
+                CompSender::new(comp_tx, Arc::new(Quiet)),
+                Box::new(|_, _, _| Box::new(Quiet)),
+                Arc::new(CapyActionSink::new(owner.sender())),
+                Arc::new(Quiet),
+                Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+            ).unwrap();
+            ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+            let router = InputRouter::new(
+                shared.runtime_core(),
+                CompSender::new(mpsc::channel().0, Arc::new(Quiet)),
+                ShellUiSender::from_ui_tx(ui_tx.clone()),
+            );
+            let owner_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink: Arc<dyn ContentEventSink> = Arc::new(RecordingContentSink {
+                inner: CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info)),
+                events: Arc::clone(&owner_events),
+            });
+            let pen_device = Arc::new(content_input::InputDevice {
+                id: 99,
+                class: content_input::DeviceClass::Pen,
+                identity: content_input::DeviceIdentity {
+                    vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None,
+                },
+                axes: content_input::Axes::PRESSURE,
+                features: content_input::DeviceFeatures::HOVER,
+                buttons: 1,
+                tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+            });
+            let mut h = Self {
+                owner,
+                shared,
+                ui_tx,
+                comp_rx,
+                _ui: ui,
+                router,
+                sink,
+                owner_events,
+                web_batch,
+                size,
+                pen_norm: content_input::ContactNormalizer::new(),
+                pen_device,
+                content_touches: 0,
+            };
+            h.owner.settle(32);
+            h.settle();
+            h
+        }
+
+        fn take_owner_events(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.owner_events.lock().unwrap())
+        }
+
+        fn set_finger_drawing(&mut self, choice: u32) {
+            self.owner.dispatch(UiAction::Preferences {
+                action: layer_ui::PreferenceAction::Edit {
+                    id: layer_ui::PreferenceId::FingerDrawing,
+                    value: layer_ui::PreferenceValue::Choice(choice),
+                },
+            });
+            self.settle();
+        }
+
+        fn set_touch_policy(&mut self, slop: f32, hold_ms: u32) {
+            let policy = ctk::GesturePolicy { slop, hold_ms, ..ctk::GesturePolicy::logical(1.0) };
+            self.owner.app_mut().rt.session.set_touch_policy(layer_ui::TouchPolicy::from(policy)).unwrap();
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::GesturePolicy(policy), Delivery::Inline));
+            self.settle();
+        }
+
+        fn present_step(&mut self) -> Option<u64> {
+            self.owner.turn();
+            for message in self.owner.ui.try_iter() {
+                let _ = self.ui_tx.send(message);
+            }
+            let (tx, rx) = mpsc::channel();
+            self.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("ui sync");
+            while let Ok(message) = self.comp_rx.try_recv() {
+                if let CompMsg::Scene { frame, .. } = message {
+                    let seq = frame.scene_seq;
+                    self.shared.ui.present_frame(&frame);
+                    let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: seq });
+                    return Some(seq);
+                }
+            }
+            None
+        }
+
+        fn present_next(&mut self) -> u64 {
+            assert!(
+                self.owner.ui.try_recv().is_err(),
+                "stale owner UI message waiting before present_next",
+            );
+            let before = self.shared.ui.presented_scene_seq();
+            let seq = self.present_step().unwrap_or_else(|| panic!("expected ScenePresented after seq {before}"));
+            assert_eq!(seq, before + 1, "expected ScenePresented seq {}, got {seq}", before + 1);
+            seq
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..8 {
+                let mut forwarded = false;
+                self.owner.turn();
+                for message in self.owner.ui.try_iter() {
+                    let _ = self.ui_tx.send(message);
+                    forwarded = true;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(5)).expect("ui sync");
+                let mut presented = false;
+                while let Ok(message) = self.comp_rx.try_recv() {
+                    if let CompMsg::Scene { frame, .. } = message {
+                        self.shared.ui.present_frame(&frame);
+                        let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+                        presented = true;
+                    }
+                }
+                if !forwarded && !presented {
+                    return;
+                }
+            }
+            panic!("PhoneRouterHarness did not become idle within 8 turns");
+        }
+
+        fn open_panel(&mut self, panel: layer_ui::Panel) -> ctk_scene::Rect {
+            self.owner.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::Panel { panel } });
+            self.present_next();
+            assert!(self.drawer_open(), "panel {panel:?} must be open on its first presentation");
+            self.shared.ui.presented_hits().regions.edge_candidate().expect("panel edge").sheet_rect
+        }
+
+        fn open_brush_settings(&mut self) -> ctk_scene::Rect {
+            self.owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush });
+            self.present_next();
+            self.shared.ui.presented_hits().regions.edge_candidate().expect("Brush Settings edge").sheet_rect
+        }
+
+        fn dismiss_sheet(&mut self) {
+            self.owner.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { sheet: None } });
+            self.present_next();
+            assert!(!self.drawer_open(), "sheet must close on its first presentation");
+            assert!(self.shared.ui.presented_hits().regions.edge_candidate().is_none(), "edge candidate must clear on dismiss");
+        }
+
+        fn send_pen_hover_leave(&mut self, pt: [f32; 2]) {
+            use ctk_runtime::router::{ContactInput, RouterInput};
+            let at_ns = self.owner.clock.now_ns();
+            let sample = content_input::Sample { position: pt, pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2, time_ns: at_ns, phase: PenPhase::Hover, estimate: None };
+            let meta = content_input::BatchMeta::new(Arc::clone(&self.pen_device), 99, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, at_ns);
+            for batch in self.pen_norm.normalize_real(meta, &[sample]) {
+                let _ = self.route(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }));
+            }
+            let _ = self.route(RouterInput::ContactLeave { contact: 99, time_ns: at_ns + 10_000_000 });
+        }
+
+        fn query(&self, target: layer_ui_app::TargetQuery) -> Option<ctk_scene::Rect> {
+            let (tx, rx) = mpsc::channel();
+            self.ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::BeforeRender)).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("query")
+        }
+
+        fn route(&mut self, input: ctk_runtime::router::RouterInput) -> Vec<ctk_runtime::router::ContentTouch> {
+            use ctk_runtime::router::{RouterAction, dispatch_content_action};
+            let mut emitted = Vec::new();
+            let sink = &self.sink;
+            let counter = &mut self.content_touches;
+            self.router.handle(input, |action| {
+                if let RouterAction::ContentTouch(items) = &action {
+                    *counter += items.len();
+                    emitted.extend_from_slice(items);
+                }
+                dispatch_content_action(Some(sink), action);
+            });
+            emitted
+        }
+
+        fn send_touch_at(
+            &mut self,
+            contacts: &[(i32, ctk::PointerPhase, [f32; 2])],
+            at_ns: u64,
+            settle: bool,
+        ) -> Vec<ctk_runtime::router::ContentTouch> {
+            use ctk_runtime::router::{InputTimestamp, RouterInput, TouchInput};
+            let mut emitted = Vec::new();
+            if self.web_batch {
+                for &(slot, phase, p) in contacts {
+                    emitted.extend(self.route(RouterInput::TouchSample {
+                        scale: 1.0,
+                        contact: TouchInput { slot, phase, position_logical: Some(p), press_grant: None, time: InputTimestamp::same(at_ns) },
+                    }));
+                }
+                emitted.extend(self.route(RouterInput::TouchFrame));
+            } else {
+                let batch = contacts.iter().map(|&(slot, phase, p)| TouchInput {
+                    slot, phase, position_logical: Some(p), press_grant: None, time: InputTimestamp::same(at_ns),
+                }).collect();
+                emitted.extend(self.route(RouterInput::Touch { scale: 1.0, contacts: batch }));
+            }
+            if settle {
+                self.settle();
+            }
+            emitted
+        }
+
+        fn send_touch(&mut self, contacts: &[(i32, ctk::PointerPhase, [f32; 2])]) -> Vec<ctk_runtime::router::ContentTouch> {
+            self.owner.clock.advance_ms(16);
+            let at_ns = self.owner.clock.now_ns();
+            self.send_touch_at(contacts, at_ns, true)
+        }
+
+        fn send_pen(&mut self, phase: PenPhase, pt: [f32; 2], pressure: f32) -> Option<(PenPhase, [f32; 2])> {
+            use ctk_runtime::router::{ContactInput, RouterAction, RouterInput, dispatch_content_action};
+            self.owner.clock.advance_ms(8);
+            let at_ns = self.owner.clock.now_ns();
+            let sample = content_input::Sample { position: pt, pressure, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: at_ns, phase, estimate: None };
+            let meta = content_input::BatchMeta::new(Arc::clone(&self.pen_device), 99, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, at_ns);
+            let mut first = None;
+            let batches = self.pen_norm.normalize_real(meta, &[sample]);
+            let sink = &self.sink;
+            for batch in batches {
+                self.router.handle(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), |a| {
+                    if let RouterAction::ContentContact { batch, .. } = &a && first.is_none() {
+                        let s = batch.first();
+                        first = Some((s.phase, s.position));
+                    }
+                    dispatch_content_action(Some(sink), a);
+                });
+            }
+            self.settle();
+            first
+        }
+
+        fn drawer_open(&self) -> bool {
+            self.owner.session().state().customization.drawer.is_some()
+        }
+    }
+
+    #[test]
+    fn phone_and_web_outside_drawer_routing_d1_d2_d3_and_pen_contract() {
+        use layer_ui::{CommandId, Panel, StrokeLifecycle};
+
+        for (web_batch, mode_choice, landscape) in [
+            (false, 1u32, false),
+            (false, 0u32, false),
+            (true, 1u32, false),
+            (true, 0u32, true),
+        ] {
+            let label = format!("web={web_batch} mode={mode_choice} landscape={landscape}");
+            let size = if landscape { [844u32, 390] } else { [390u32, 844] };
+            let mut h = PhoneRouterHarness::new(web_batch, size);
+            h.set_finger_drawing(mode_choice);
+            assert!(h.owner.session().finger_drawing(), "{label}: finger drawing must be active");
+
+            let sheet = h.open_panel(Panel::Color);
+            let strip_pt = if landscape { [sheet.x - 12.0, sheet.y + sheet.height * 0.5] } else { [sheet.x + 40.0, sheet.y - 12.0] };
+            let closing_mid = if landscape { [strip_pt[0] + 60.0, strip_pt[1]] } else { [strip_pt[0], strip_pt[1] + 60.0] };
+            let closing_past_zero = if landscape { [size[0] as f32 - 2.0, strip_pt[1]] } else { [strip_pt[0], size[1] as f32 - 2.0] };
+            let rev_before = h.owner.runtime().query().document_revision;
+            let undo_before = h.owner.session().command(CommandId::Undo).enabled;
+
+            h.send_touch(&[(0, ctk::PointerPhase::Down, strip_pt)]);
+            assert!(h.drawer_open(), "{label}: outside strip Down leaves drawer open");
+            assert_eq!(h.owner.session().stroke_lifecycle(), StrokeLifecycle::Idle, "{label}: no stroke held on pending Down");
+            assert_eq!(h.owner.runtime().query().document_revision, rev_before, "{label}: document untouched on pending Down");
+
+            h.send_touch(&[(0, ctk::PointerPhase::Move, closing_mid)]);
+            h.send_touch(&[(0, ctk::PointerPhase::Move, closing_past_zero)]);
+            h.send_touch(&[(0, ctk::PointerPhase::Up, closing_past_zero)]);
+            h.settle();
+            assert!(!h.drawer_open(), "{label}: closing drag to release dismisses drawer");
+            assert_eq!(h.owner.session().stroke_lifecycle(), StrokeLifecycle::Idle, "{label}: no stroke after closing drag");
+            assert_eq!(h.owner.runtime().query().document_revision, rev_before, "{label}: closing drag leaves document untouched");
+            assert_eq!(h.owner.session().command(CommandId::Undo).enabled, undo_before, "{label}: undo unchanged");
+
+            let far_start = if landscape { [240.0, 200.0] } else { [195.0, 260.0] };
+            let far_end = [far_start[0] + 80.0, far_start[1] + 40.0];
+            h.send_touch(&[(1, ctk::PointerPhase::Down, far_start)]);
+            h.send_touch(&[(1, ctk::PointerPhase::Move, far_end)]);
+            h.send_touch(&[(1, ctk::PointerPhase::Up, far_end)]);
+            h.owner.settle(32);
+            h.settle();
+            assert!(h.owner.runtime().query().document_revision > rev_before, "{label}: fresh far-canvas stroke paints after drawer closes");
+
+            let _ = h.open_panel(Panel::Color);
+            let rev_d1 = h.owner.runtime().query().document_revision;
+            h.send_touch(&[(2, ctk::PointerPhase::Down, far_start)]);
+            assert!(h.drawer_open(), "{label}: far outside Down waits for chord window");
+            h.send_touch(&[(2, ctk::PointerPhase::Move, far_end)]);
+            h.send_touch(&[(2, ctk::PointerPhase::Up, far_end)]);
+            h.settle();
+            assert!(!h.drawer_open(), "{label}: far outside finger drag closes drawer");
+            assert_eq!(h.owner.runtime().query().document_revision, rev_d1, "{label}: far outside finger drag does not paint (D1)");
+
+            let _ = h.open_panel(Panel::Color);
+            let cam_before = h.owner.session().camera().clone();
+            let rev_d3 = h.owner.runtime().query().document_revision;
+            h.send_touch(&[(3, ctk::PointerPhase::Down, far_start)]);
+            h.send_touch(&[(4, ctk::PointerPhase::Down, [far_start[0] + 60.0, far_start[1]])]);
+            h.send_touch(&[
+                (3, ctk::PointerPhase::Move, [far_start[0] - 40.0, far_start[1]]),
+                (4, ctk::PointerPhase::Move, [far_start[0] + 120.0, far_start[1]]),
+            ]);
+            h.send_touch(&[
+                (3, ctk::PointerPhase::Up, [far_start[0] - 40.0, far_start[1]]),
+                (4, ctk::PointerPhase::Up, [far_start[0] + 120.0, far_start[1]]),
+            ]);
+            assert!(h.drawer_open(), "{label}: two-finger pinch keeps drawer open (D3)");
+            assert!((h.owner.session().camera().zoom - cam_before.zoom).abs() > 0.02, "{label}: two-finger pinch zooms canvas");
+            assert_eq!(h.owner.runtime().query().document_revision, rev_d3, "{label}: two-finger pinch never paints");
+
+            let cam_pan_before = h.owner.session().camera().clone();
+            h.send_touch(&[(5, ctk::PointerPhase::Down, far_start)]);
+            h.send_touch(&[(6, ctk::PointerPhase::Down, [far_start[0] + 50.0, far_start[1]])]);
+            h.send_touch(&[
+                (5, ctk::PointerPhase::Move, [far_start[0] + 45.0, far_start[1] + 20.0]),
+                (6, ctk::PointerPhase::Move, [far_start[0] + 95.0, far_start[1] + 20.0]),
+            ]);
+            h.send_touch(&[
+                (5, ctk::PointerPhase::Up, [far_start[0] + 45.0, far_start[1] + 20.0]),
+                (6, ctk::PointerPhase::Up, [far_start[0] + 95.0, far_start[1] + 20.0]),
+            ]);
+            assert!(h.drawer_open(), "{label}: two-finger pan keeps drawer open (D3)");
+            assert_ne!(h.owner.session().camera().translation, cam_pan_before.translation, "{label}: two-finger pan moves camera");
+            assert_eq!(h.owner.runtime().query().document_revision, rev_d3, "{label}: two-finger pan never paints");
+
+            h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+            h.settle();
+            let layers_before_undo = h.owner.session().state().layers.len();
+            h.send_touch(&[(7, ctk::PointerPhase::Down, far_start)]);
+            h.send_touch(&[(8, ctk::PointerPhase::Down, [far_start[0] + 50.0, far_start[1]])]);
+            h.send_touch(&[(7, ctk::PointerPhase::Up, far_start), (8, ctk::PointerPhase::Up, [far_start[0] + 50.0, far_start[1]])]);
+            assert!(h.drawer_open(), "{label}: two-finger tap Undo keeps drawer open (D3)");
+            assert_eq!(h.owner.session().state().layers.len(), layers_before_undo - 1, "{label}: two-finger tap Undo executes Undo");
+
+            h.owner.report_launch_presented();
+            h.settle();
+            h.owner.settle(32);
+            assert!(h.owner.runtime().query().paint_ready, "{label}: worker must be paint-ready before pen stroke");
+
+            let rev_pen = h.owner.runtime().query().document_revision;
+            let mut first_pen_sample = None;
+            let mut active_on_down = false;
+            for (phase, pt, pressure) in [(PenPhase::Down, far_start, 0.7), (PenPhase::Move, far_end, 0.7), (PenPhase::Up, far_end, 0.0)] {
+                let sample = h.send_pen(phase, pt, pressure);
+                if first_pen_sample.is_none() {
+                    first_pen_sample = sample;
+                }
+                if phase == PenPhase::Down {
+                    active_on_down = h.owner.session().stroke_lifecycle() != StrokeLifecycle::Idle
+                        || h.owner.session().engine().has_active_stroke();
+                }
+            }
+            h.owner.settle(32);
+            h.settle();
+            let q = h.owner.runtime().query();
+            assert!(!h.drawer_open(), "{label}: pen stroke outside drawer closes it");
+            assert_eq!(first_pen_sample, Some((PenPhase::Down, far_start)), "{label}: pen stroke routes from its first Down sample");
+            assert!(active_on_down, "{label}: pen Down immediately begins the stroke while closing drawer");
+            assert!(h.owner.session().state().settings.pen_seen, "{label}: pen stroke admitted");
+            assert!(q.document_revision > rev_pen, "{label}: pen stroke draws from its first sample");
+
+            h.set_finger_drawing(3);
+            h.settle();
+            assert!(!h.owner.session().finger_drawing(), "{label}: drawing Off active");
+            let _ = h.open_panel(Panel::Color);
+            let cam_off = h.owner.session().camera().clone();
+            let rev_off = h.owner.runtime().query().document_revision;
+            h.send_touch(&[(20, ctk::PointerPhase::Down, far_start)]);
+            h.send_touch(&[(21, ctk::PointerPhase::Down, [far_start[0] + 50.0, far_start[1]])]);
+            h.send_touch(&[
+                (20, ctk::PointerPhase::Move, [far_start[0] - 35.0, far_start[1]]),
+                (21, ctk::PointerPhase::Move, [far_start[0] + 105.0, far_start[1]]),
+            ]);
+            h.send_touch(&[
+                (20, ctk::PointerPhase::Up, [far_start[0] - 35.0, far_start[1]]),
+                (21, ctk::PointerPhase::Up, [far_start[0] + 105.0, far_start[1]]),
+            ]);
+            assert!(h.drawer_open(), "{label}: drawing Off pinch keeps drawer open (D3)");
+            assert!((h.owner.session().camera().zoom - cam_off.zoom).abs() > 0.02, "{label}: drawing Off pinch zooms");
+            assert_eq!(h.owner.runtime().query().document_revision, rev_off, "{label}: drawing Off pinch never paints");
+            let cam_pan_off = h.owner.session().camera().clone();
+            h.send_touch(&[(22, ctk::PointerPhase::Down, far_start)]);
+            h.send_touch(&[(23, ctk::PointerPhase::Down, [far_start[0] + 50.0, far_start[1]])]);
+            h.send_touch(&[
+                (22, ctk::PointerPhase::Move, [far_start[0] + 40.0, far_start[1] + 20.0]),
+                (23, ctk::PointerPhase::Move, [far_start[0] + 90.0, far_start[1] + 20.0]),
+            ]);
+            h.send_touch(&[
+                (22, ctk::PointerPhase::Up, [far_start[0] + 40.0, far_start[1] + 20.0]),
+                (23, ctk::PointerPhase::Up, [far_start[0] + 90.0, far_start[1] + 20.0]),
+            ]);
+            assert!(h.drawer_open(), "{label}: drawing Off two-finger pan keeps drawer open (D3)");
+            assert_ne!(h.owner.session().camera().translation, cam_pan_off.translation, "{label}: drawing Off two-finger pan moves camera");
+            h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+            h.settle();
+            let layers_off = h.owner.session().state().layers.len();
+            h.send_touch(&[(24, ctk::PointerPhase::Down, far_start)]);
+            h.send_touch(&[(25, ctk::PointerPhase::Down, [far_start[0] + 50.0, far_start[1]])]);
+            h.send_touch(&[(24, ctk::PointerPhase::Up, far_start), (25, ctk::PointerPhase::Up, [far_start[0] + 50.0, far_start[1]])]);
+            assert!(h.drawer_open(), "{label}: drawing Off two-finger tap Undo keeps drawer open (D3)");
+            assert_eq!(h.owner.session().state().layers.len(), layers_off - 1, "{label}: drawing Off two-finger tap Undo executes Undo");
+        }
+    }
+
+    #[test]
+    fn phone_layers_properties_scrolled_outside_press_closes_drawer_and_tile_tap_switches_in_one_tap() {
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
+
+        let mut h = PhoneRouterHarness::new(false, [411, 891]);
+        h.set_finger_drawing(1);
+        for _ in 0..6 {
+            h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+        }
+        h.settle();
+
+        let layers_open = h.open_panel(Panel::Layers);
+        let grip = [layers_open.x + layers_open.width * 0.5, layers_open.y + 8.0];
+        h.send_touch(&[(0, ctk::PointerPhase::Down, grip)]);
+        h.send_touch(&[(0, ctk::PointerPhase::Move, [grip[0], 180.0])]);
+        h.send_touch(&[(0, ctk::PointerPhase::Up, [grip[0], 180.0])]);
+        let layers_full = h.query(TargetQuery::Drawer).expect("expanded Layers drawer");
+        assert!(layers_full.y < layers_open.y - 40.0, "Layers expanded to full: {layers_open:?} -> {layers_full:?}");
+
+        let props_toggle = [layers_full.x + 100.0, layers_full.max_y() - 24.0];
+        h.send_touch(&[(1, ctk::PointerPhase::Down, props_toggle)]);
+        h.send_touch(&[(1, ctk::PointerPhase::Up, props_toggle)]);
+        h.settle();
+        assert_eq!(h.owner.session().state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true), "Layer properties page opened");
+        let props_rect = h.query(TargetQuery::Drawer).expect("Layer properties drawer");
+        assert!(props_rect.y > layers_full.y + 80.0, "Properties drawer shrank below full top: full={layers_full:?} props={props_rect:?}");
+
+        let exposed_y = (layers_full.y + props_rect.y) * 0.5;
+        let rev_before = h.owner.runtime().query().document_revision;
+        h.send_touch(&[(2, ctk::PointerPhase::Down, [205.0, exposed_y])]);
+        h.send_touch(&[(2, ctk::PointerPhase::Move, [205.0, exposed_y + 40.0])]);
+        h.send_touch(&[(2, ctk::PointerPhase::Up, [205.0, exposed_y + 40.0])]);
+        assert!(!h.drawer_open(), "outside press in canvas exposed above shrunk Properties drawer must close Layers drawer");
+        assert_eq!(h.owner.runtime().query().document_revision, rev_before, "outside press closing shrunk Properties drawer must not paint (D1)");
+
+        h.owner.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "levels".into() } });
+        h.settle();
+        let bw_open = h.open_panel(Panel::Layers);
+        let bw_toggle = [bw_open.x + 100.0, bw_open.max_y() - 24.0];
+        h.send_touch(&[(10, ctk::PointerPhase::Down, bw_toggle)]);
+        h.send_touch(&[(10, ctk::PointerPhase::Up, bw_toggle)]);
+        h.settle();
+        assert_eq!(h.owner.session().state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true));
+        let bw_props = h.query(TargetQuery::Drawer).expect("Levels Properties drawer");
+        assert!(
+            !h.shared.ui.presented_hits().scroll_offsets.is_empty(),
+            "Levels Properties exposes a scroll area (props={bw_props:?}, title={}, controls={})",
+            h.owner.session().state().layer_properties.title,
+            h.owner.session().state().layer_properties.controls.len(),
+        );
+        let scroll_x = bw_props.x + 12.0;
+        let scroll_y = bw_props.y + bw_props.height * 0.7;
+        h.send_touch(&[(11, ctk::PointerPhase::Down, [scroll_x, scroll_y])]);
+        h.send_touch(&[(11, ctk::PointerPhase::Move, [scroll_x, scroll_y - 120.0])]);
+        h.send_touch(&[(11, ctk::PointerPhase::Up, [scroll_x, scroll_y - 120.0])]);
+        h.settle();
+        assert!(
+            h.shared.ui.presented_hits().scroll_offsets.iter().any(|s| s.offset_y > 1.0),
+            "Properties page scrolled before outside press: {:?}",
+            h.shared.ui.presented_hits().scroll_offsets,
+        );
+        let bw_scrolled = h.query(TargetQuery::Drawer).expect("scrolled Properties drawer");
+        let rev_scrolled = h.owner.runtime().query().document_revision;
+        let outside_scrolled = [205.0, (bw_scrolled.y - 80.0).max(120.0)];
+        h.send_touch(&[(12, ctk::PointerPhase::Down, outside_scrolled)]);
+        h.send_touch(&[(12, ctk::PointerPhase::Move, [outside_scrolled[0], outside_scrolled[1] + 40.0])]);
+        h.send_touch(&[(12, ctk::PointerPhase::Up, [outside_scrolled[0], outside_scrolled[1] + 40.0])]);
+        assert!(!h.drawer_open(), "outside press above scrolled Properties drawer must close Layers drawer");
+        assert_eq!(h.owner.runtime().query().document_revision, rev_scrolled, "outside press closing scrolled Properties drawer must not paint (D1)");
+
+        let _ = h.open_panel(Panel::Layers);
+        let color_tile = h.owner.session().phone_layout().expect("phone layout")
+            .tiles.iter().enumerate()
+            .find_map(|(i, b)| {
+                h.owner.runtime().snapshot.phone_bar.as_deref()
+                    .and_then(|bar| bar.tiles.get(i))
+                    .filter(|t| matches!(t.kind, layer_ui::PhoneTileKind::Control(layer_ui::ToolbarControl::Color | layer_ui::ToolbarControl::Panel { panel: Panel::Color })))
+                    .map(|_| [b.x + b.width * 0.5, b.y + b.height * 0.5])
+            })
+            .expect("Color tile in phone grid");
+        h.send_touch(&[(3, ctk::PointerPhase::Down, color_tile)]);
+        h.send_touch(&[(3, ctk::PointerPhase::Up, color_tile)]);
+        assert!(
+            h.owner.session().state().customization.drawer.as_ref().is_some_and(|d| d.is_color()),
+            "tapping Color tile while Layers drawer is open must switch to Color in one tap",
+        );
+    }
+
+    #[test]
+    fn phone_fill_drawing_off_and_ui_captures_emit_zero_canvas_phases() {
+        use layer_ui::{CommandId, Panel, StrokeLifecycle};
+
+        let mut h = PhoneRouterHarness::new(false, [390, 844]);
+        h.set_finger_drawing(3);
+        h.owner.dispatch(UiAction::Invoke { command: CommandId::Fill });
+        h.settle();
+        assert!(!h.owner.session().finger_drawing());
+        assert!(matches!(h.owner.session().state().layer_tools.tool, layer_ui::LayerCanvasTool::Region { fill: true, .. }));
+
+        let sheet = h.open_panel(Panel::Color);
+        let rev0 = h.owner.runtime().query().document_revision;
+
+        let strip_pt = [sheet.x + 60.0, sheet.y - 12.0];
+        h.send_touch(&[(0, ctk::PointerPhase::Down, strip_pt)]);
+        assert_eq!(h.content_touches, 0, "pending edge Down with Fill + drawing Off emits zero canvas phases");
+        assert!(h.drawer_open());
+        assert_eq!(h.owner.session().stroke_lifecycle(), StrokeLifecycle::Idle);
+        assert_eq!(h.owner.runtime().query().document_revision, rev0);
+        h.send_touch(&[(0, ctk::PointerPhase::Up, strip_pt)]);
+        assert_eq!(h.content_touches, 0, "tap in strip dismisses with zero canvas phases and zero fill");
+        assert!(!h.drawer_open());
+        assert_eq!(h.owner.runtime().query().document_revision, rev0);
+
+        h.set_finger_drawing(1);
+        h.owner.dispatch(UiAction::Invoke { command: CommandId::Brush });
+        for _ in 0..8 {
+            h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+        }
+        h.settle();
+        let layers_sheet = h.open_panel(Panel::Layers);
+
+        let ui_probes = [
+            ([layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y + 8.0], [layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y - 40.0]),
+            ([layers_sheet.x + 20.0, layers_sheet.y + 1.0], [layers_sheet.x + 20.0, layers_sheet.y + 45.0]),
+            ([layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y + 90.0], [layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y + 40.0]),
+            ([layers_sheet.x + layers_sheet.width - 36.0, layers_sheet.y + 24.0], [layers_sheet.x + layers_sheet.width - 36.0, layers_sheet.y + 24.0]),
+        ];
+        for (i, (from, to)) in ui_probes.into_iter().enumerate() {
+            let slot = (10 + i) as i32;
+            h.send_touch(&[(slot, ctk::PointerPhase::Down, from)]);
+            if from != to {
+                h.send_touch(&[(slot, ctk::PointerPhase::Move, to)]);
+            }
+            h.send_touch(&[(slot, ctk::PointerPhase::Up, to)]);
+        }
+        assert_eq!(h.content_touches, 0, "grip, boundary +1, scroll, and control probes emit zero canvas phases");
+        assert_eq!(h.owner.session().engine().metrics().committed_strokes, 0);
+
+        let sheet_c = h.open_panel(Panel::Color);
+        let b_minus_1 = [sheet_c.x + 80.0, sheet_c.y - 1.0];
+        h.send_touch(&[(30, ctk::PointerPhase::Down, b_minus_1)]);
+        h.send_touch(&[(30, ctk::PointerPhase::Move, [b_minus_1[0], b_minus_1[1] + 50.0])]);
+        h.send_touch(&[(31, ctk::PointerPhase::Down, [sheet_c.x + 120.0, sheet_c.y + 90.0])]);
+        h.send_touch(&[(31, ctk::PointerPhase::Move, [sheet_c.x + 120.0, sheet_c.y + 30.0])]);
+        h.send_touch(&[(31, ctk::PointerPhase::Up, [sheet_c.x + 120.0, sheet_c.y + 30.0])]);
+        h.send_touch(&[(30, ctk::PointerPhase::Move, [b_minus_1[0], h.size[1] as f32 - 2.0])]);
+        h.send_touch(&[(30, ctk::PointerPhase::Up, [b_minus_1[0], h.size[1] as f32 - 2.0])]);
+        assert!(!h.drawer_open(), "original outside owner completes dismiss despite competing body drag");
+        assert_eq!(h.content_touches, 0, "boundary -1 drag and competing body drag emit zero canvas phases");
+        assert_eq!(h.owner.session().engine().metrics().committed_strokes, 0);
+
+        let sheet_far = h.open_panel(Panel::Color);
+        let rev_far = h.owner.runtime().query().document_revision;
+        let past_reach = [sheet_far.x + 80.0, sheet_far.y - 50.0];
+        h.send_touch(&[(40, ctk::PointerPhase::Down, past_reach)]);
+        h.send_touch(&[(40, ctk::PointerPhase::Move, [past_reach[0], past_reach[1] + 40.0])]);
+        h.send_touch(&[(40, ctk::PointerPhase::Up, [past_reach[0], past_reach[1] + 40.0])]);
+        assert!(!h.drawer_open(), "drag past 36pt reach dismisses drawer per D1");
+        assert_eq!(h.content_touches, 0, "drag past 36pt reach emits zero canvas phases per D1");
+        assert_eq!(h.owner.runtime().query().document_revision, rev_far);
+        assert_eq!(h.owner.session().engine().metrics().committed_strokes, 0);
+    }
+
+    #[test]
+    fn routing_r1_invalidated_pending_contact_discards_without_replay_or_undo() {
+        use layer_ui::Panel;
+
+        for web_batch in [true, false] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+
+            let sheet = h.open_brush_settings();
+            let strip = [sheet.x + 48.0, sheet.y - 12.0];
+            let rev0 = h.owner.runtime().query().document_revision;
+
+            h.send_touch(&[(0, ctk::PointerPhase::Down, strip)]);
+            h.dismiss_sheet();
+            h.send_touch(&[(0, ctk::PointerPhase::Move, [strip[0], strip[1] + 60.0])]);
+            h.send_touch(&[(0, ctk::PointerPhase::Up, [strip[0], strip[1] + 60.0])]);
+            assert_eq!(h.owner.runtime().query().document_revision, rev0, "web={web_batch}: dismissed standalone Brush Settings must not replay a stroke");
+            assert_eq!(h.content_touches, 0, "web={web_batch}: invalidated pending edge emits zero canvas touches");
+
+            h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+            h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
+            h.settle();
+            let layers_before = h.owner.session().state().layers.len();
+            assert!(layers_before >= 3);
+
+            for (case, in_strip) in [(0, true), (1, false)] {
+                let color_sheet = h.open_panel(Panel::Color);
+                let p1 = if in_strip { [48.0, color_sheet.y - 12.0] } else { [195.0, 220.0] };
+                let rev_case = h.owner.runtime().query().document_revision;
+                let s1 = 10 + case * 2;
+                let s2 = s1 + 1;
+
+                h.send_touch(&[(s1, ctk::PointerPhase::Down, p1)]);
+                let _ = h.open_panel(Panel::Layers);
+                h.send_touch(&[(s2, ctk::PointerPhase::Down, [250.0, 220.0])]);
+                h.send_touch(&[(s1, ctk::PointerPhase::Up, p1), (s2, ctk::PointerPhase::Up, [250.0, 220.0])]);
+                assert_eq!(h.owner.session().state().layers.len(), layers_before, "web={web_batch} in_strip={in_strip}: replaced sheet must not trigger Undo");
+                assert_eq!(h.owner.runtime().query().document_revision, rev_case, "web={web_batch} in_strip={in_strip}: replaced sheet must not paint");
+            }
+        }
+    }
+
+    #[test]
+    fn routing_r2_dismissal_preserves_visible_drawer_policy_before_redraw() {
+        use layer_ui::Panel;
+
+        for web_batch in [true, false] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+
+            let sheet = h.open_panel(Panel::Color);
+            let rev0 = h.owner.runtime().query().document_revision;
+            h.owner.clock.advance_ms(16);
+            let at_ns = h.owner.clock.now_ns();
+            h.send_touch_at(&[
+                (0, ctk::PointerPhase::Down, [195.0, 220.0]),
+                (0, ctk::PointerPhase::Up, [195.0, 220.0]),
+                (1, ctk::PointerPhase::Down, [48.0, sheet.y - 12.0]),
+            ], at_ns, false);
+            h.settle();
+            h.send_touch(&[(1, ctk::PointerPhase::Move, [48.0, sheet.y + 48.0])]);
+            h.send_touch(&[(1, ctk::PointerPhase::Up, [48.0, sheet.y + 48.0])]);
+            h.owner.settle(32);
+            assert_eq!(h.owner.runtime().query().document_revision, rev0, "web={web_batch}: strip press after tap in same frame must stay consumed");
+            assert_eq!(h.content_touches, 0, "web={web_batch}: strip press after tap in same frame must emit zero canvas touches");
+
+            let _ = h.open_panel(Panel::Color);
+            let rev1 = h.owner.runtime().query().document_revision;
+            h.owner.clock.advance_ms(16);
+            let t1 = h.owner.clock.now_ns();
+            h.send_touch_at(&[
+                (2, ctk::PointerPhase::Down, [195.0, 220.0]),
+                (2, ctk::PointerPhase::Up, [195.0, 220.0]),
+            ], t1, false);
+            h.owner.clock.advance_ms(16);
+            let t2 = h.owner.clock.now_ns();
+            h.send_touch_at(&[(3, ctk::PointerPhase::Down, [195.0, 220.0])], t2, false);
+            h.owner.clock.advance_ms(16);
+            let t3 = h.owner.clock.now_ns();
+            h.send_touch_at(&[(3, ctk::PointerPhase::Move, [255.0, 260.0])], t3, false);
+            h.owner.clock.advance_ms(16);
+            let t4 = h.owner.clock.now_ns();
+            h.send_touch_at(&[(3, ctk::PointerPhase::Up, [255.0, 260.0])], t4, true);
+            assert_eq!(h.owner.runtime().query().document_revision, rev1, "web={web_batch}: second far drag before redraw must not paint");
+        }
+    }
+
+    #[test]
+    fn routing_r3_buffered_touch_sample_retains_press_snapshot_through_batch() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput, TouchInput};
+        use layer_ui::Panel;
+
+        let mut h = PhoneRouterHarness::new(true, [390, 844]);
+        h.set_finger_drawing(1);
+        let sheet = h.open_panel(Panel::Color);
+        let strip = [48.0, sheet.y - 12.0];
+        let rev0 = h.owner.runtime().query().document_revision;
+
+        h.owner.clock.advance_ms(16);
+        let t0 = h.owner.clock.now_ns();
+        h.route(RouterInput::TouchSample {
+            scale: 1.0,
+            contact: TouchInput { slot: 0, phase: ctk::PointerPhase::Down, position_logical: Some(strip), press_grant: None, time: InputTimestamp::same(t0) },
+        });
+        h.dismiss_sheet();
+        assert!(!h.drawer_open());
+
+        h.route(RouterInput::TouchFrame);
+        h.settle();
+        h.send_touch(&[(0, ctk::PointerPhase::Move, [strip[0], strip[1] + 60.0])]);
+        h.send_touch(&[(0, ctk::PointerPhase::Up, [strip[0], strip[1] + 60.0])]);
+        h.owner.settle(32);
+        assert_eq!(h.owner.runtime().query().document_revision, rev0, "buffered Down must classify against its press snapshot and not paint");
+        assert_eq!(h.content_touches, 0, "buffered Down against Color strip must emit zero canvas touches");
+        assert_eq!(h.shared.ui.presentation().1, h.shared.ui.presented_scene_seq(), "buffered Down must not leak a presentation pin");
+    }
+
+    #[test]
+    fn routing_r4_window_focus_loss_cancels_pending_claimed_and_content_captures() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
+
+        for web_batch in [true, false] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+
+            let sheet = h.open_panel(Panel::Color);
+            let strip = [48.0, sheet.y - 12.0];
+            let rev0 = h.owner.runtime().query().document_revision;
+
+            h.send_touch(&[(0, ctk::PointerPhase::Down, strip)]);
+            h.owner.clock.advance_ms(16);
+            let blur_t = InputTimestamp::same(h.owner.clock.now_ns());
+            assert!(h.route(RouterInput::WindowFocus { focused: false, scale: 1.0, time: blur_t }).is_empty());
+            h.settle();
+            h.send_touch(&[(0, ctk::PointerPhase::Up, strip)]);
+            h.owner.settle(32);
+            assert!(h.drawer_open(), "web={web_batch}: stray Up after WindowFocus(false) on pending strip must leave Color open");
+            assert_eq!(h.owner.runtime().query().document_revision, rev0);
+
+            h.owner.clock.advance_ms(16);
+            h.route(RouterInput::WindowFocus { focused: true, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+            h.settle();
+            let sheet_before = h.query(TargetQuery::Drawer).expect("Color before claimed drag");
+            let strip2 = [48.0, sheet_before.y - 12.0];
+            h.send_touch(&[(1, ctk::PointerPhase::Down, strip2)]);
+            h.send_touch(&[(1, ctk::PointerPhase::Move, [strip2[0], strip2[1] + 40.0])]);
+            let dragged = h.query(TargetQuery::Drawer).expect("Color during claimed drag");
+            assert!(dragged.y > sheet_before.y + 10.0, "web={web_batch}: strip drag claimed Color");
+            h.owner.clock.advance_ms(16);
+            h.route(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+            h.settle();
+            h.send_touch(&[(1, ctk::PointerPhase::Move, [strip2[0], 842.0])]);
+            h.send_touch(&[(1, ctk::PointerPhase::Up, [strip2[0], 842.0])]);
+            h.settle();
+            assert!(h.drawer_open(), "web={web_batch}: WindowFocus(false) cancels claimed drag so stray Move/Up cannot dismiss Color");
+
+            h.owner.clock.advance_ms(16);
+            h.route(RouterInput::WindowFocus { focused: true, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+            h.present_next();
+            assert!(
+                h.drawer_open() && h.shared.ui.presented_hits().regions.edge_candidate().is_some(),
+                "web={web_batch}: focus-regain frame keeps Color open with its edge",
+            );
+            h.dismiss_sheet();
+            let down = h.send_touch(&[(2, ctk::PointerPhase::Down, [195.0, 260.0])]);
+            assert_eq!(down.len(), 1);
+            let _ = h.send_touch(&[(2, ctk::PointerPhase::Move, [255.0, 300.0])]);
+            assert!(h.owner.session().engine().has_active_stroke(), "web={web_batch}: active canvas stroke started before blur");
+            let _ = h.take_owner_events();
+            h.owner.clock.advance_ms(16);
+            let cancelled = h.route(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+            assert_eq!(cancelled.len(), 1, "web={web_batch}: WindowFocus(false) emits exactly one ContentTouch Cancel");
+            assert_eq!(cancelled[0].phase, ctk::PointerPhase::Cancel);
+            assert_eq!(cancelled[0].id, down[0].id);
+            assert_eq!(
+                h.take_owner_events(),
+                vec!["touch_cancel", "blur"],
+                "web={web_batch}: owner channel must receive Touch(Cancel) strictly before Blur",
+            );
+            h.owner.turn();
+            assert!(!h.owner.runtime().has_live_content_touch(), "web={web_batch}: live content touch ended before Blur");
+            assert!(!h.owner.session().engine().has_active_stroke(), "web={web_batch}: ContentTouch Cancel ends active stroke before UiInput::Blur runs");
+            h.settle();
+            h.owner.settle(32);
+            assert!(!h.owner.session().engine().has_active_stroke(), "web={web_batch}: UiInput::Blur after ContentTouch Cancel stays cleanly idempotent");
+            let rev_after_blur = h.owner.runtime().query().document_revision;
+            assert!(h.send_touch(&[(2, ctk::PointerPhase::Move, [280.0, 320.0])]).is_empty());
+            assert!(h.send_touch(&[(2, ctk::PointerPhase::Up, [280.0, 320.0])]).is_empty());
+            h.owner.settle(32);
+            assert_eq!(h.owner.runtime().query().document_revision, rev_after_blur, "web={web_batch}: stray Move/Up after blur must not modify document");
+        }
+    }
+
+    #[test]
+    fn routing_r6_pending_hold_resolves_at_hold_deadline_without_motion_or_up() {
+        use ctk_runtime::router::RouterInput;
+        use layer_ui::{DrawerPicker, EffectAction, Panel, PhoneAction};
+
+        for web_batch in [true, false] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+            h.set_touch_policy(8.0, 2_500);
+
+            let sheet = h.open_brush_settings();
+            let strip = [48.0, sheet.y - 12.0];
+
+            h.owner.clock.advance_ms(16);
+            let down_ns = h.owner.clock.now_ns();
+            assert!(h.send_touch_at(&[(0, ctk::PointerPhase::Down, strip)], down_ns, true).is_empty());
+            let deadline = h.router.next_deadline_ns().expect("Brush Settings pending hold deadline");
+            assert_eq!(deadline, down_ns + 2_500_000_000, "web={web_batch}: standalone Brush Settings must use resolved touch policy hold_ns");
+            let wait_ms = deadline.saturating_sub(h.owner.clock.now_ns()).div_ceil(1_000_000);
+            h.owner.clock.advance_ms(wait_ms);
+            let replayed = h.route(RouterInput::Tick { time_ns: h.owner.clock.now_ns() });
+            assert_eq!(replayed.len(), 1, "web={web_batch}: hold deadline replays Down without Move or Up");
+            assert_eq!(replayed[0].phase, ctk::PointerPhase::Down);
+            assert_eq!(replayed[0].time.event_ns, down_ns);
+            h.settle();
+            assert!(h.owner.session().color_picker_overlay().is_some(), "web={web_batch}: eyedropper loupe must open at hold deadline above Brush Settings");
+            h.send_touch(&[(0, ctk::PointerPhase::Up, strip)]);
+            h.dismiss_sheet();
+
+            h.set_touch_policy(8.0, 400);
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+            h.present_next();
+            assert!(h.drawer_open());
+            assert!(h.shared.ui.presented_hits().regions.edge_candidate().is_some(), "web={web_batch}: Filters picker opening frame must publish edge");
+            h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } });
+            h.present_next();
+            assert!(h.owner.session().has_filter_trial() && h.drawer_open());
+            let fsheet = h.shared.ui.presented_hits().regions.edge_candidate().expect("Filters edge").sheet_rect;
+            let fstrip = [48.0, fsheet.y - 12.0];
+            h.owner.clock.advance_ms(16);
+            let fdown_ns = h.owner.clock.now_ns();
+            assert!(h.send_touch_at(&[(1, ctk::PointerPhase::Down, fstrip)], fdown_ns, true).is_empty());
+            let fdeadline = h.router.next_deadline_ns().expect("Filters trial pending hold deadline");
+            assert_eq!(fdeadline, fdown_ns + 400_000_000);
+            let fwait_ms = fdeadline.saturating_sub(h.owner.clock.now_ns()).div_ceil(1_000_000);
+            h.owner.clock.advance_ms(fwait_ms);
+            let freplayed = h.route(RouterInput::Tick { time_ns: h.owner.clock.now_ns() });
+            assert_eq!(freplayed.len(), 1, "web={web_batch}: Filters trial hold deadline replays Down without Move or Up");
+            assert_eq!(freplayed[0].phase, ctk::PointerPhase::Down);
+            assert_eq!(freplayed[0].time.event_ns, fdown_ns);
+            h.settle();
+            assert!(!h.drawer_open(), "web={web_batch}: Filters drawer dismisses at hold deadline");
+            assert!(h.owner.session().has_filter_trial(), "web={web_batch}: Filters trial stays active after hold pass-through");
+            let fmove = h.send_touch(&[(1, ctk::PointerPhase::Move, [fstrip[0], fstrip[1] - 20.0])]);
+            assert_eq!(fmove.len(), 1, "web={web_batch}: contact resolved at Filters hold deadline streams straight to content");
+            assert_eq!(fmove[0].phase, ctk::PointerPhase::Move);
+            h.send_touch(&[(1, ctk::PointerPhase::Up, [fstrip[0], fstrip[1] - 20.0])]);
+
+            let mut h_color = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h_color.set_finger_drawing(1);
+            let csheet = h_color.open_panel(Panel::Color);
+            let hold_ns = h_color.shared.ui.presented_hits().regions.edge_candidate().expect("Color edge").hold_ns;
+            h_color.owner.clock.advance_ms(16);
+            let cdown_ns = h_color.owner.clock.now_ns();
+            assert!(h_color.send_touch_at(&[(2, ctk::PointerPhase::Down, [48.0, csheet.y - 12.0])], cdown_ns, true).is_empty());
+            assert_eq!(h_color.router.next_deadline_ns(), Some(cdown_ns + hold_ns), "web={web_batch}: consuming Color drawer schedules layout-pin expiry at hold_ns");
+            let wait_ms = hold_ns.div_ceil(1_000_000);
+            h_color.owner.clock.advance_ms(wait_ms);
+            assert!(h_color.route(RouterInput::Tick { time_ns: h_color.owner.clock.now_ns() }).is_empty(), "web={web_batch}: consuming Color hold tick must not emit content phases");
+            assert_eq!(h_color.router.next_deadline_ns(), None);
+            assert!(h_color.drawer_open());
+            h_color.send_touch(&[(2, ctk::PointerPhase::Cancel, [48.0, csheet.y - 12.0])]);
+        }
+    }
+
+    #[test]
+    fn routing_r5_accepted_edge_drag_below_touch_slop_does_not_tap_toggle() {
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
+
+        for web_batch in [true, false] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+            h.set_touch_policy(20.0, ctk::DEFAULT_HOLD_MS);
+
+            let sheet = h.open_panel(Panel::Color);
+            let open_height = sheet.height;
+            let strip = [48.0, sheet.y - 12.0];
+
+            h.send_touch(&[(0, ctk::PointerPhase::Down, strip)]);
+            h.send_touch(&[(0, ctk::PointerPhase::Move, [strip[0], strip[1] + 15.0])]);
+            h.send_touch(&[(0, ctk::PointerPhase::Up, [strip[0], strip[1] + 15.0])]);
+            h.settle();
+            if let Some(after) = h.query(TargetQuery::Drawer) {
+                assert!(after.height <= open_height + 2.0, "web={web_batch}: accepted 15pt close below 20pt slop must not expand Color ({open_height} -> {})", after.height);
+            }
+        }
+    }
+
+    #[test]
+    fn routing_r7_pen_hover_while_pending_discards_pending_contact_without_replay_or_stroke() {
+        for web_batch in [true, false] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+            let sheet = h.open_brush_settings();
+            let strip = [48.0, sheet.y - 12.0];
+            let rev0 = h.owner.runtime().query().document_revision;
+
+            h.send_touch(&[(0, ctk::PointerPhase::Down, strip)]);
+            h.send_pen(PenPhase::Hover, [200.0, 200.0], 0.0);
+            let moved = h.send_touch(&[(0, ctk::PointerPhase::Move, [strip[0], strip[1] - 60.0])]);
+            let lifted = h.send_touch(&[(0, ctk::PointerPhase::Up, [strip[0], strip[1] - 60.0])]);
+            assert!(moved.is_empty() && lifted.is_empty(), "web={web_batch}: pen hover must discard pending edge contact with no replay or orphan terminal: moved={moved:?} lifted={lifted:?}");
+            assert_eq!(h.owner.runtime().query().document_revision, rev0, "web={web_batch}: pen hover while pending must block stroke");
+            assert_eq!(h.shared.ui.presentation().1, h.shared.ui.presented_scene_seq());
+        }
+    }
+
+    #[test]
+    fn routing_r8_pending_replay_preserves_stationary_sample_timestamps() {
+        let mut h = PhoneRouterHarness::new(true, [390, 844]);
+        h.set_finger_drawing(1);
+        let sheet = h.open_brush_settings();
+        let p0 = [48.0, sheet.y - 12.0];
+        let p1 = [48.0, sheet.y - 15.0];
+        let ms = 1_000_000u64;
+        let base = h.owner.clock.now_ns();
+
+        assert!(h.send_touch_at(&[(0, ctk::PointerPhase::Down, p0)], base + 201 * ms, false).is_empty());
+        assert!(h.send_touch_at(&[(0, ctk::PointerPhase::Move, p0)], base + 205 * ms, false).is_empty());
+        assert!(h.send_touch_at(&[(0, ctk::PointerPhase::Move, p1)], base + 210 * ms, false).is_empty());
+        assert!(h.send_touch_at(&[(0, ctk::PointerPhase::Move, p1)], base + 215 * ms, false).is_empty());
+        let replayed = h.send_touch_at(&[(0, ctk::PointerPhase::Up, p1)], base + 220 * ms, true);
+        let stamps: Vec<(ctk::PointerPhase, u64)> = replayed.iter().map(|c| (c.phase, (c.time.event_ns - base) / ms)).collect();
+        assert_eq!(
+            stamps,
+            vec![
+                (ctk::PointerPhase::Down, 201),
+                (ctk::PointerPhase::Move, 205),
+                (ctk::PointerPhase::Move, 210),
+                (ctk::PointerPhase::Move, 215),
+                (ctk::PointerPhase::Up, 220),
+            ],
+        );
+    }
+
+    #[test]
+    fn r3_item1_owner_android_delayed_down_across_color_close_never_paints_and_releases_pin() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput, TouchInput};
+        use ctk_runtime::state::PinnedPresentation;
+        use layer_ui::Panel;
+
+        let mut h = PhoneRouterHarness::new(false, [390, 844]);
+        h.set_finger_drawing(1);
+        let sheet = h.open_panel(Panel::Color);
+        let pinned_seq = h.shared.ui.presented_scene_seq();
+        let pin = PinnedPresentation::pin(&h.shared.runtime_core());
+        let rev0 = h.owner.runtime().query().document_revision;
+
+        h.dismiss_sheet();
+        let closed_seq = h.shared.ui.presented_scene_seq();
+        assert!(closed_seq > pinned_seq);
+        assert_eq!(h.shared.ui.presentation().1, pinned_seq);
+
+        h.owner.clock.advance_ms(16);
+        let t0 = InputTimestamp::same(h.owner.clock.now_ns());
+        let frame = RouterInput::touch_frame_with(
+            1.0,
+            vec![TouchInput { slot: 0, phase: ctk::PointerPhase::Down, position_logical: Some([48.0, sheet.y - 12.0]), press_grant: None, time: t0 }],
+            Some(pin),
+        ).unwrap();
+        assert!(h.route(frame).is_empty());
+        h.settle();
+        assert!(h.send_touch(&[(0, ctk::PointerPhase::Move, [48.0, sheet.y + 48.0])]).is_empty());
+        assert!(h.send_touch(&[(0, ctk::PointerPhase::Up, [48.0, sheet.y + 48.0])]).is_empty());
+        h.owner.settle(32);
+
+        assert_eq!(h.content_touches, 0);
+        assert_eq!(h.owner.runtime().query().document_revision, rev0);
+        assert_eq!(h.owner.session().engine().metrics().committed_strokes, 0);
+        assert_eq!(h.shared.ui.presentation().1, h.shared.ui.presented_scene_seq());
+    }
+
+    #[test]
+    fn r3_item2_owner_single_rollback_and_no_blur_with_live_content_touch() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        use ctk_runtime::router::{ContactRoute, InputTimestamp, RouterInput};
+
+        for blur_first in [false, true] {
+            let mut owner = super::fixture::OwnerFixture::phone_device([390, 844], Default::default());
+            for _ in 0..3 {
+                owner.turn();
+                owner.report_launch_presented();
+            }
+            owner.turn();
+            owner.dispatch(UiAction::Preferences {
+                action: layer_ui::PreferenceAction::Edit {
+                    id: layer_ui::PreferenceId::FingerDrawing,
+                    value: layer_ui::PreferenceValue::Choice(1),
+                },
+            });
+            owner.turn();
+            let send_touch = |owner: &mut super::fixture::OwnerFixture, phase: ContactPhase, pos: [f32; 2]| {
+                owner.clock.advance_ms(16);
+                let t = InputTimestamp::same(owner.clock.now_ns());
+                owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                    route: ContactRoute::Direct,
+                    id: 7,
+                    phase,
+                    position_physical: pos,
+                    time: t,
+                    gestures_only: false,
+                    cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                    navigation_only: false,
+                }]));
+                owner.turn();
+            };
+
+            send_touch(&mut owner, ContactPhase::Down, [195.0, 260.0]);
+            send_touch(&mut owner, ContactPhase::Move, [255.0, 300.0]);
+            let _ = owner.deliver();
+            owner.turn();
+            assert!(owner.runtime().has_live_content_touch());
+            assert!(owner.session().engine().has_active_stroke());
+
+            if blur_first {
+                owner.app_mut().rt.apply_input(layer_ui::UiInput::Blur);
+                assert!(owner.runtime().has_live_content_touch(), "raw UiInput::Blur alone must not clear live content touch");
+                assert!(owner.session().engine().has_active_stroke(), "raw UiInput::Blur alone must not cancel live finger stroke");
+                send_touch(&mut owner, ContactPhase::Cancel, [255.0, 300.0]);
+            } else {
+                send_touch(&mut owner, ContactPhase::Cancel, [255.0, 300.0]);
+                assert!(!owner.runtime().has_live_content_touch());
+                owner.send(OwnerMsg::Blur);
+                owner.turn();
+            }
+            owner.settle(32);
+            assert!(!owner.runtime().has_live_content_touch());
+            assert!(!owner.session().engine().has_active_stroke());
+            assert_eq!(owner.session().engine().metrics().committed_strokes, 0);
+        }
+
+        for web_batch in [true, false] {
+            for via_lifecycle in [false, true] {
+                let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+                h.set_finger_drawing(1);
+                assert_eq!(h.send_touch(&[(0, ctk::PointerPhase::Down, [195.0, 260.0])]).len(), 1);
+                let _ = h.send_touch(&[(0, ctk::PointerPhase::Move, [255.0, 300.0])]);
+                assert!(h.owner.runtime().has_live_content_touch());
+                let _ = h.take_owner_events();
+                h.owner.clock.advance_ms(16);
+                let t = InputTimestamp::same(h.owner.clock.now_ns());
+                let input = if via_lifecycle {
+                    RouterInput::Lifecycle { state: Lifecycle::Inactive, scale: 1.0, time: t }
+                } else {
+                    RouterInput::WindowFocus { focused: false, scale: 1.0, time: t }
+                };
+                let _ = h.route(input);
+                assert_eq!(
+                    h.take_owner_events(),
+                    vec!["touch_cancel", "blur"],
+                    "web={web_batch} lifecycle={via_lifecycle}: Cancel must precede Blur on owner channel",
+                );
+                h.settle();
+                assert!(!h.owner.runtime().has_live_content_touch());
+                assert!(!h.owner.session().engine().has_active_stroke());
+                assert_eq!(h.owner.session().engine().metrics().committed_strokes, 0);
+            }
+        }
+
+        let gallery_dir = std::env::temp_dir().join(format!("capy-owner-r3-gallery-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&gallery_dir).unwrap();
+        let mut gallery_owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], Some(layer_host::StorageRoots::within(&gallery_dir)));
+        for _ in 0..3 {
+            gallery_owner.turn();
+            gallery_owner.report_launch_presented();
+        }
+        gallery_owner.settle(32);
+        if gallery_owner.runtime().gallery.state.screen != layer_ui::ScreenMode::Canvas {
+            gallery_owner.dispatch(UiAction::Gallery { action: layer_ui::GalleryAction::CreateQuick { preset: None } });
+            for _ in 0..64 {
+                gallery_owner.turn();
+                if gallery_owner.runtime().gallery.state.screen == layer_ui::ScreenMode::Canvas {
+                    break;
+                }
+            }
+            gallery_owner.settle(32);
+        }
+        gallery_owner.dispatch(UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::FingerDrawing,
+                value: layer_ui::PreferenceValue::Choice(1),
+            },
+        });
+        gallery_owner.turn();
+        assert_eq!(gallery_owner.runtime().gallery.state.screen, layer_ui::ScreenMode::Canvas);
+        for (phase, pos) in [(ContactPhase::Down, [400.0, 300.0]), (ContactPhase::Move, [460.0, 340.0])] {
+            gallery_owner.clock.advance_ms(16);
+            gallery_owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                route: ContactRoute::Direct,
+                id: 9,
+                phase,
+                position_physical: pos,
+                time: InputTimestamp::same(gallery_owner.clock.now_ns()),
+                gestures_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                navigation_only: false,
+            }]));
+            gallery_owner.turn();
+        }
+        let _ = gallery_owner.deliver();
+        gallery_owner.turn();
+        assert!(gallery_owner.runtime().has_live_content_touch());
+        assert!(gallery_owner.session().engine().has_active_stroke());
+        gallery_owner.dispatch(UiAction::Gallery { action: layer_ui::GalleryAction::OpenScreen });
+        gallery_owner.turn();
+        let _ = gallery_owner.deliver();
+        gallery_owner.turn();
+        assert_eq!(gallery_owner.runtime().gallery.state.screen, layer_ui::ScreenMode::Gallery);
+        assert!(!gallery_owner.runtime().has_live_content_touch(), "open_gallery_screen must abandon live content touch before Blur");
+        assert!(!gallery_owner.session().engine().has_active_stroke());
+        assert_eq!(gallery_owner.session().engine().metrics().committed_strokes, 0);
+        drop(gallery_owner);
+        let _ = std::fs::remove_dir_all(&gallery_dir);
+    }
+
+    #[test]
+    fn r3_item3_item4_owner_focus_loss_retires_buffered_terminal_and_suppresses_pen() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput, TouchInput};
+        use ctk_runtime::state::GesturePhase;
+        use layer_ui::Panel;
+
+        let mut h = PhoneRouterHarness::new(true, [390, 844]);
+        h.set_finger_drawing(1);
+        assert_eq!(h.send_touch(&[(0, ctk::PointerPhase::Down, [195.0, 260.0])]).len(), 1);
+        h.owner.clock.advance_ms(16);
+        let t_up = InputTimestamp::same(h.owner.clock.now_ns());
+        assert!(h.route(RouterInput::TouchSample {
+            scale: 1.0,
+            contact: TouchInput { slot: 0, phase: ctk::PointerPhase::Up, position_logical: Some([195.0, 260.0]), press_grant: None, time: t_up },
+        }).is_empty());
+        h.owner.clock.advance_ms(16);
+        let cancelled = h.route(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].phase, ctk::PointerPhase::Cancel);
+        h.owner.clock.advance_ms(16);
+        let _ = h.route(RouterInput::WindowFocus { focused: true, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+        assert!(h.route(RouterInput::TouchFrame).is_empty());
+        h.settle();
+        let cam0 = h.owner.session().camera().clone();
+        let _ = h.route(RouterInput::Pinch {
+            phase: GesturePhase::Begin,
+            origin_logical: Some([195.0, 260.0]),
+            delta_logical: [0.0, 0.0],
+            scale_factor: 1.0,
+            gesture_scale: Some(1.0),
+            rotation_radians: 0.0,
+        });
+        let _ = h.route(RouterInput::Pinch {
+            phase: GesturePhase::Update,
+            origin_logical: Some([195.0, 260.0]),
+            delta_logical: [0.0, 0.0],
+            scale_factor: 1.0,
+            gesture_scale: Some(1.5),
+            rotation_radians: 0.0,
+        });
+        let _ = h.route(RouterInput::Pinch {
+            phase: GesturePhase::End,
+            origin_logical: Some([195.0, 260.0]),
+            delta_logical: [0.0, 0.0],
+            scale_factor: 1.0,
+            gesture_scale: Some(1.5),
+            rotation_radians: 0.0,
+        });
+        h.settle();
+        assert!((h.owner.session().camera().zoom - cam0.zoom).abs() > 0.05, "Pinch must succeed after buffered Up retired on focus loss");
+
+        let sheet = h.open_panel(Panel::Color);
+        let rev0 = h.owner.runtime().query().document_revision;
+        assert!(h.send_pen(PenPhase::Down, [48.0, sheet.y + 40.0], 0.7).is_none());
+        h.owner.clock.advance_ms(16);
+        let _ = h.route(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+        h.settle();
+        assert!(h.send_pen(PenPhase::Move, [195.0, 260.0], 0.7).is_none());
+        assert!(h.send_pen(PenPhase::Up, [195.0, 260.0], 0.0).is_none());
+        assert_eq!(h.owner.runtime().query().document_revision, rev0);
+
+        h.owner.clock.advance_ms(16);
+        let _ = h.route(RouterInput::WindowFocus { focused: true, scale: 1.0, time: InputTimestamp::same(h.owner.clock.now_ns()) });
+        h.present_next();
+        assert!(
+            h.drawer_open() && h.shared.ui.presented_hits().regions.edge_candidate().is_some(),
+            "focus-regain frame keeps Color open with its edge",
+        );
+        h.dismiss_sheet();
+        h.owner.report_launch_presented();
+        h.owner.settle(32);
+        let rev1 = h.owner.runtime().query().document_revision;
+        assert!(h.send_pen(PenPhase::Down, [195.0, 260.0], 0.7).is_some());
+        let _ = h.send_pen(PenPhase::Move, [255.0, 300.0], 0.7);
+        let _ = h.send_pen(PenPhase::Up, [255.0, 300.0], 0.0);
+        h.owner.settle(32);
+        assert!(h.owner.runtime().query().document_revision > rev1);
+    }
+
+    #[test]
+    fn r3_item5_owner_vignette_diagonal_outside_handle_claims_edge_while_inside_hits_handle() {
+        use layer_ui::{DrawerPicker, EffectAction, PhoneAction, PointerButton};
+        use layer_ui_app::TargetQuery;
+
+        let vignette_center = |h: &PhoneRouterHarness| {
+            let mut segments = Vec::new();
+            h.owner.session().append_layer_overlay(&mut segments);
+            segments.into_iter().find_map(|s| {
+                (s.marker == 5.0).then_some([(s.from[0] + s.to[0]) * 0.5, (s.from[1] + s.to[1]) * 0.5])
+            }).expect("vignette handle overlay")
+        };
+        let setup_vignette = || {
+            let mut h = PhoneRouterHarness::new(false, [390, 844]);
+            h.set_finger_drawing(1);
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+            h.present_next();
+            assert!(h.drawer_open());
+            assert!(h.shared.ui.presented_hits().regions.edge_candidate().is_some(), "Filters picker opening frame must publish edge");
+            h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "vignette".into() } });
+            h.present_next();
+            assert!(h.owner.session().has_filter_trial() && h.drawer_open());
+            let hits = h.shared.ui.presented_hits();
+            let cand = hits.regions.edge_candidate().expect("vignette Filters edge");
+            assert!(cand.exclusions.is_some());
+            let sheet = cand.sheet_rect;
+            drop(hits);
+            let initial = vignette_center(&h);
+            let target = [initial[0], sheet.y - 24.0];
+            if (target[1] - initial[1]).abs() > 1.0 {
+                for (phase, pos) in [
+                    (ContactPhase::Down, initial),
+                    (ContactPhase::Move, target),
+                    (ContactPhase::Up, target),
+                ] {
+                    h.owner.clock.advance_ms(16);
+                    h.owner.send(OwnerMsg::Pointer {
+                        id: 1,
+                        phase,
+                        button: PointerButton::Primary,
+                        position_physical: pos,
+                        time_ns: h.owner.clock.now_ns(),
+                    });
+                    h.owner.turn();
+                }
+                h.settle();
+            }
+            let center = vignette_center(&h);
+            let sheet = h.query(TargetQuery::Drawer).expect("Filters drawer");
+            assert!((sheet.y - center[1] - 24.0).abs() < 4.0, "handle={center:?} sheet={sheet:?}");
+            (h, center)
+        };
+
+        let (mut h, center) = setup_vignette();
+        let diag = [center[0] + 10.0, center[1] + 10.0];
+        assert!(
+            h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(diag),
+            "14.1pt diagonal point outside 12pt radius must be admitted to edge strip: center={center:?} diag={diag:?}",
+        );
+        h.content_touches = 0;
+        h.send_touch(&[(0, ctk::PointerPhase::Down, diag)]);
+        h.send_touch(&[(0, ctk::PointerPhase::Move, [diag[0], diag[1] + 35.0])]);
+        h.send_touch(&[(0, ctk::PointerPhase::Up, [diag[0], diag[1] + 35.0])]);
+        assert_eq!(h.content_touches, 0, "14.1pt diagonal drag above Filters sheet must claim edge with zero content phases");
+
+        let (mut h2, center2) = setup_vignette();
+        let inside = [center2[0] + 10.0, center2[1]];
+        assert!(
+            !h2.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(inside),
+            "10pt point inside 12pt handle radius must be excluded from edge claim",
+        );
+        h2.content_touches = 0;
+        let emitted = h2.send_touch(&[(0, ctk::PointerPhase::Down, inside)]);
+        assert_eq!(emitted.len(), 1, "10pt point inside handle radius routes directly to canvas handle");
+        let _ = h2.send_touch(&[(0, ctk::PointerPhase::Move, [inside[0], inside[1] - 30.0])]);
+        let _ = h2.send_touch(&[(0, ctk::PointerPhase::Up, [inside[0], inside[1] - 30.0])]);
+        h2.settle();
+        assert!(!h2.drawer_open(), "outside finger drag on Filters handle closes drawer while keeping trial active");
+        assert!(h2.owner.session().has_filter_trial());
+        let moved_center = vignette_center(&h2);
+        assert!(moved_center[1] < center2[1] - 10.0, "canvas handle drag must move vignette handle: {center2:?} -> {moved_center:?}");
+    }
+
+    #[test]
+    fn r4_item1_owner_vector_caps_and_selection_bounds_match_canvas_pick_and_claim_35pt_drag() {
+        use layer_core::authored::vector::{Anchor, Cap, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+        use layer_core::{Point, Rect, Selection};
+        use layer_ui::{CommandId, Panel};
+        use layer_ui_app::TargetQuery;
+
+        let make_vector_doc = |cap: Cap| {
+            let mut doc = layer_ui::new_drawing(1024, 1024, &Localizer::shared(UiLanguage::English)).unwrap();
+            let geometry = PathGeometry::new(vec![Subpath::new(&[
+                Anchor::corner([100.0, 432.0]),
+                Anchor::corner([200.0, 432.0]),
+            ], false)]).unwrap();
+            let stroke = Stroke { cap, ..Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 20.0) };
+            let path = Record::Path(PathItem::new(
+                ItemId(1),
+                Arc::new(geometry),
+                Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])),
+            ));
+            let (layer, edit) = doc.create_vector_layer_edit("Vector", VectorObject::from_records(vec![path]), None, 0).unwrap();
+            doc.apply(edit).unwrap();
+            let mut working = doc.working.clone();
+            working.occurrence = Some(layer);
+            working.layer_selection = [layer].into();
+            working.vector_items = None;
+            doc.apply(layer_core::Edit::Working(working)).unwrap();
+            doc
+        };
+
+        let make_selection_doc = |inverted: bool| {
+            let mut doc = layer_ui::new_drawing(1024, 1024, &Localizer::shared(UiLanguage::English)).unwrap();
+            let base = Selection::polygon(
+                Rect { min: Point { x: 100.0, y: 400.0 }, max: Point { x: 200.0, y: 480.0 } }.corners().to_vec(),
+            ).unwrap();
+            let mut working = doc.working.clone();
+            working.selection = Some(Selection { inverted, ..base });
+            doc.apply(layer_core::Edit::Working(working)).unwrap();
+            doc
+        };
+
+        let setup_harness = |doc: layer_core::Document, non_dismissing: bool| {
+            let mut h = PhoneRouterHarness::new(false, [390, 844]);
+            h.set_finger_drawing(1);
+            {
+                let session = &mut h.owner.app_mut().rt.session;
+                let _ = session.discard_closed_document(doc).unwrap();
+            }
+            let expected_y = if non_dismissing {
+                let sheet = h.open_brush_settings();
+                h.owner.dispatch(UiAction::Invoke { command: CommandId::Move });
+                h.present_next();
+                assert_eq!(h.owner.session().state().layer_tools.tool, layer_ui::LayerCanvasTool::Move);
+                assert!(h.shared.ui.presented_hits().regions.edge_candidate().is_some());
+                assert!(h.shared.ui.presented_hits().regions.content_dismissal().is_none());
+                sheet.y
+            } else {
+                h.owner.dispatch(UiAction::Invoke { command: CommandId::Move });
+                h.settle();
+                let sheet = h.open_panel(Panel::Color);
+                assert!((sheet.y - 446.0).abs() < 1e-3, "Color sheet top expected 446, got {}", sheet.y);
+                446.0
+            };
+            let dy = expected_y - 446.0;
+            {
+                let session = &mut h.owner.app_mut().rt.session;
+                let cam = session.camera().clone();
+                let _ = session.multi_touch_gesture(cam.translation, [0.0, dy], 1.0 / cam.zoom, -cam.rotation).unwrap();
+            }
+            h.owner.dispatch(UiAction::Invoke { command: CommandId::Move });
+            h.settle();
+            assert_eq!(h.owner.session().state().layer_tools.tool, layer_ui::LayerCanvasTool::Move);
+            let cam = h.owner.session().camera().clone();
+            assert!((cam.zoom - 1.0).abs() < 1e-5, "unit zoom required: {cam:?}");
+            assert!(cam.translation[0].abs() < 1e-4 && (cam.translation[1] - dy).abs() < 1e-4, "expected translation [0, {dy}]: {cam:?}");
+            let cand = h.shared.ui.presented_hits().regions.edge_candidate().expect("presented edge candidate").clone();
+            assert!((cand.sheet_rect.y - expected_y).abs() < 1e-3, "sheet top expected {expected_y}, got {}", cand.sheet_rect.y);
+            assert!((cand.reach - 36.0).abs() < 1e-3, "reach expected 36, got {}", cand.reach);
+            (h, dy)
+        };
+
+        let cap_cases = [
+            ("square_cap_(218,417)", Cap::Square, [218.0, 417.0], false),
+            ("butt_cap_(217,432)", Cap::Butt, [217.0, 432.0], true),
+            ("round_cap_(217,432)", Cap::Round, [217.0, 432.0], false),
+        ];
+        for (label, cap, pt, expected_admit) in cap_cases {
+            let (h, _) = setup_harness(make_vector_doc(cap), false);
+            let admitted = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(pt);
+            assert_eq!(admitted, expected_admit, "{label}: PresentedEdgeCandidate::contains disagreed");
+        }
+
+        let sel_cases = [
+            ("ordinary_sel_(200,432)", false, [200.0, 432.0], true),
+            ("inverted_sel_(200,432)", true, [200.0, 432.0], false),
+            ("ordinary_sel_(199,432)", false, [199.0, 432.0], false),
+            ("inverted_sel_(199,432)", true, [199.0, 432.0], true),
+        ];
+        for (label, inverted, pt, expected_admit) in sel_cases {
+            let (h, _) = setup_harness(make_selection_doc(inverted), false);
+            let admitted = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(pt);
+            assert_eq!(admitted, expected_admit, "{label}: PresentedEdgeCandidate::contains disagreed");
+        }
+
+        for (label, doc, pt) in [
+            ("butt_cap_35pt_drag", make_vector_doc(Cap::Butt), [217.0, 432.0]),
+            ("ordinary_sel_35pt_drag", make_selection_doc(false), [200.0, 432.0]),
+        ] {
+            let (mut h, _) = setup_harness(doc, false);
+            h.content_touches = 0;
+            h.send_touch(&[(0, ctk::PointerPhase::Down, pt)]);
+            h.send_touch(&[(0, ctk::PointerPhase::Move, [pt[0], pt[1] + 35.0])]);
+            let moved_sheet = h.query(TargetQuery::Drawer).expect("sheet visible during 35pt drag");
+            assert!(moved_sheet.y > 446.0 + 10.0, "{label}: sheet grip must claim 35pt closing drag, got y={}", moved_sheet.y);
+            h.send_touch(&[(0, ctk::PointerPhase::Up, [pt[0], pt[1] + 35.0])]);
+            assert_eq!(h.content_touches, 0, "{label}: claimed edge drag must emit zero content phases");
+        }
+
+        for (label, doc, pt) in [
+            ("square_cap_canvas_hit", make_vector_doc(Cap::Square), [218.0, 417.0]),
+            ("inverted_sel_canvas_hit", make_selection_doc(true), [200.0, 432.0]),
+        ] {
+            let (mut h, dy) = setup_harness(doc, true);
+            let pt = [pt[0], pt[1] + dy];
+            let sheet_y0 = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().sheet_rect.y;
+            assert!(!h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(pt), "{label}: must be excluded");
+            h.content_touches = 0;
+            let emitted = h.send_touch(&[(0, ctk::PointerPhase::Down, pt)]);
+            assert_eq!(emitted.len(), 1, "{label}: canvas hit must route directly to canvas with no edge hold");
+            let sheet_y1 = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().sheet_rect.y;
+            assert!((sheet_y1 - sheet_y0).abs() < 1e-3, "{label}: canvas hit must not move sheet");
+            let _ = h.send_touch(&[(0, ctk::PointerPhase::Move, [pt[0], pt[1] + 35.0])]);
+            let sheet_y2 = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().sheet_rect.y;
+            assert!((sheet_y2 - sheet_y0).abs() < 1e-3, "{label}: dragging canvas hit must not claim sheet edge");
+            let _ = h.send_touch(&[(0, ctk::PointerPhase::Up, [pt[0], pt[1] + 35.0])]);
+        }
+    }
+
+    #[test]
+    fn r3_item6_owner_consuming_hold_releases_pin_and_still_dismisses_on_up() {
+        use ctk_runtime::router::RouterInput;
+        use layer_ui::{Panel, Theme};
+
+        let mut h = PhoneRouterHarness::new(false, [390, 844]);
+        h.set_finger_drawing(1);
+        let sheet = h.open_panel(Panel::Color);
+        let strip = [48.0, sheet.y - 12.0];
+        let s1 = h.shared.ui.presented_scene_seq();
+        let hold_ns = h.shared.ui.presented_hits().regions.edge_candidate().expect("Color edge").hold_ns;
+
+        h.owner.clock.advance_ms(16);
+        let down_ns = h.owner.clock.now_ns();
+        assert!(h.send_touch_at(&[(0, ctk::PointerPhase::Down, strip)], down_ns, true).is_empty());
+        h.owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) });
+        let s2 = h.present_next();
+        assert_eq!(s2, s1 + 1);
+        assert!(h.shared.ui.presentation().1 <= s1);
+
+        let wait_ms = hold_ns.max(ctk::CHORD_NS).div_ceil(1_000_000) + 100;
+        for _ in 0..20 {
+            h.owner.clock.advance_ms(wait_ms / 20);
+            let now = h.owner.clock.now_ns();
+            assert!(h.send_touch_at(&[(0, ctk::PointerPhase::Move, strip)], now, false).is_empty());
+        }
+        assert!(h.route(RouterInput::Tick { time_ns: h.owner.clock.now_ns() }).is_empty());
+        assert!(h.shared.ui.presentation().1 >= s2, "consuming hold must release layout pin once hold_ns expires");
+        assert_eq!(h.router.next_deadline_ns(), None);
+
+        assert!(h.send_touch(&[(0, ctk::PointerPhase::Up, strip)]).is_empty());
+        assert!(!h.drawer_open(), "eventual Up after hold/chord expiry must still dismiss Color");
+        assert_eq!(h.content_touches, 0);
     }
 }

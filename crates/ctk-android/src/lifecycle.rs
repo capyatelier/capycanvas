@@ -85,20 +85,6 @@ impl WindowFocusState {
         let next = lifecycle == Lifecycle::Active && self.window_focused;
         (std::mem::replace(&mut self.published, next) != next).then_some(next)
     }
-
-    fn send_if_changed(changed: Option<bool>, ui_tx: &ctk_runtime::state::ShellUiSender) {
-        if let Some(effective) = changed {
-            ui_tx.send(ctk_runtime::state::ShellUiMsg::WindowFocus(effective));
-        }
-    }
-
-    pub(crate) fn publish_focus(&mut self, focused: bool, lifecycle: Lifecycle, ui_tx: &ctk_runtime::state::ShellUiSender) {
-        Self::send_if_changed(self.set_focus(focused, lifecycle), ui_tx);
-    }
-
-    pub(crate) fn publish_lifecycle(&mut self, lifecycle: Lifecycle, ui_tx: &ctk_runtime::state::ShellUiSender) {
-        Self::send_if_changed(self.sync(lifecycle), ui_tx);
-    }
 }
 
 pub(crate) fn publishes_layout(changed: bool, attached: bool, physical: [u32; 2]) -> bool {
@@ -210,29 +196,15 @@ mod tests {
     fn window_focus_loss_without_activity_pause_publishes_unfocused_and_recovers() {
         use super::WindowFocusState;
         use ctk_runtime::lifecycle::Lifecycle::{Active, Hidden, Inactive};
-        use ctk_runtime::state::{ShellUiMsg, ShellUiSender};
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ui_tx = ShellUiSender::from_channel(tx);
         let mut focus = WindowFocusState::default();
-        let drain = || rx.try_iter().filter_map(|m| match m {
-            ShellUiMsg::WindowFocus(focused) => Some(focused),
-            _ => None,
-        }).collect::<Vec<_>>();
 
-        focus.publish_focus(false, Active, &ui_tx);
-        assert_eq!(drain(), [false],
+        assert_eq!(focus.set_focus(false, Active), Some(false),
             "losing window focus while resumed publishes WindowFocus(false) without waiting for onPause");
-        focus.publish_focus(false, Active, &ui_tx);
-        assert_eq!(drain(), []);
-        focus.publish_focus(true, Active, &ui_tx);
-        assert_eq!(drain(), [true]);
-        focus.publish_lifecycle(Inactive, &ui_tx);
-        assert_eq!(drain(), [false], "pausing also publishes WindowFocus(false)");
-        focus.publish_focus(true, Inactive, &ui_tx);
-        assert_eq!(drain(), [], "gaining focus while inactive stays unfocused");
-        focus.publish_lifecycle(Active, &ui_tx);
-        assert_eq!(drain(), [true]);
-        focus.publish_lifecycle(Hidden, &ui_tx);
-        assert_eq!(drain(), [false]);
+        assert_eq!(focus.set_focus(false, Active), None);
+        assert_eq!(focus.set_focus(true, Active), Some(true));
+        assert_eq!(focus.sync(Inactive), Some(false), "pausing also publishes WindowFocus(false)");
+        assert_eq!(focus.set_focus(true, Inactive), None, "gaining focus while inactive stays unfocused");
+        assert_eq!(focus.sync(Active), Some(true));
+        assert_eq!(focus.sync(Hidden), Some(false));
     }
 }

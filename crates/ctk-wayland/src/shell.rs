@@ -2037,6 +2037,7 @@ impl ShellState {
 
     fn end_dispatch_batch(&mut self, conn: &Connection) {
         self.end_touch_frame(conn);
+        self.route_input(RouterInput::Tick { time_ns: monotonic_ns() }, conn);
         let receipt_ms = (monotonic_ns() / 1_000_000) as u32;
         for tool in self.tablet.unframed_tools() {
             self.commit_pen_frame(&tool, receipt_ms, conn);
@@ -2606,7 +2607,9 @@ fn run_shell(
 
     let mut failure = None;
     while state.running && failure.is_none() {
-        let dispatched = event_loop.dispatch(None, &mut state);
+        let timeout = state.router.next_deadline_ns()
+            .map(|due| std::time::Duration::from_nanos(due.saturating_sub(monotonic_ns())));
+        let dispatched = event_loop.dispatch(timeout, &mut state);
         state.end_dispatch_batch(&conn);
         failure = match dispatched {
             Err(err) => Some(format!("dispatch: {err}")),
@@ -2864,10 +2867,10 @@ impl Dispatch<XdgToplevel, ()> for ShellState {
                 state.pending_tiled = flags.tiled;
                 state.pending_activated = flags.activated;
                 state.pending_resizing = flags.resizing;
-                if flags.activated != prev_activated {
-                    state.ui_tx.send(ShellUiMsg::WindowFocus(flags.activated));
-                }
                 let time = InputTimestamp::same(monotonic_ns());
+                if flags.activated != prev_activated {
+                    state.route_input(RouterInput::WindowFocus { focused: flags.activated, scale: state.scale as f32, time }, conn);
+                }
                 state.route_input(RouterInput::Lifecycle { state: flags.lifecycle(), scale: state.scale as f32, time }, conn);
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {

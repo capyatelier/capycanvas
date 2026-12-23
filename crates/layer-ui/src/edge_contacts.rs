@@ -12,23 +12,6 @@ struct ActiveEdge {
 pub(crate) struct EdgeContacts {
     pending: Option<PendingEdge>,
     active: Option<ActiveEdge>,
-    sheet: Option<SheetContact>,
-}
-
-#[derive(Clone, Copy)]
-struct SheetContact {
-    id: u64,
-    revision: u64,
-    down: ([f32; 2], u64),
-    pressed: [f32; 2],
-    grab: Option<contact_gestures::EdgeGrab<contact_gestures::Axis>>,
-    held: bool,
-}
-
-impl SheetContact {
-    fn sample(&self, phase: ContactPhase, position: [f32; 2], time_ns: u64) -> SheetEdgeSample {
-        SheetEdgeSample { id: self.id, phase, position, time_ns, revision: self.revision }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -62,11 +45,19 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn canvas_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
         viewport: [f32; 2], gesture_candidate: bool, gestures_only: bool, time_ns: u64,
         cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
+        self.canvas_touch_nav(id, phase, position, viewport, gesture_candidate, gestures_only, false, time_ns, cancel_reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn canvas_touch_nav(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
+        viewport: [f32; 2], gesture_candidate: bool, gestures_only: bool, navigation_only: bool, time_ns: u64,
+        cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
         if phase == ContactPhase::Down {
             if !self.touch.contacts.active() {
-                self.touch.gestures_only = gestures_only;
+                self.touch.gestures_only = gestures_only || navigation_only;
                 self.touch.down_pen_recent = gestures_only;
             } else {
+                self.touch.gestures_only |= navigation_only;
                 self.touch.down_pen_recent |= gestures_only;
             }
         }
@@ -100,77 +91,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn phone_sheet_edge_revision(&self) -> Option<u64> {
-        self.phone_sheet_edge().map(|(revision, _)| revision)
-    }
-
-    fn phone_sheet_edge(&self) -> Option<(u64, contact_gestures::Axis)> {
         use std::hash::{Hash, Hasher};
         let (kind, phone) = (self.state.active_phone_sheet()?, self.phone_layout()?);
         let policy = phone.sheet_policy(kind, None, false);
         if !policy.show_grip || policy.layout.full_page { return None; }
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (kind, self.state.phone.sheet_serial, policy.edge as u8, phone.viewport.map(f32::to_bits)).hash(&mut hash);
-        Some((hash.finish(), policy.edge.axis().into()))
-    }
-
-    pub fn sheet_edge_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
-        viewport: [f32; 2], revision: Option<u64>, time_ns: u64) -> Result<Option<InputReply>, String> {
-        use contact_gestures::{EdgeGrabProgress as P, EdgeReach};
-        let tracked = self.edge_contacts.sheet.filter(|sheet| sheet.id == id);
-        if tracked.is_none() && (phase != ContactPhase::Down || revision.is_none()) { return Ok(None); }
-        let scale = self.state.camera.viewport[0] as f32 / viewport[0].max(1.);
-        let point = position.map(|value| value / scale.max(f32::EPSILON));
-        let live = self.phone_sheet_edge().filter(|_| !self.finger_drawing());
-        let Some(mut contact) = tracked else {
-            let Some((live, axis)) = live.filter(|(live, _)| revision == Some(*live)) else { return Ok(None) };
-            if self.object_touch_hit(position) { return Ok(None); }
-            let mut edges = [None; 2];
-            edges[usize::from(axis == contact_gestures::Axis::Vertical)] = Some(EdgeReach { target: axis, line: point, distance: 0. });
-            self.edge_contacts.sheet = contact_gestures::EdgeGrab::new(point, edges, None)
-                .map(|grab| SheetContact { id, revision: live, down: (point, time_ns), pressed: position, grab: Some(grab), held: false });
-            let mut reply = self.canvas_touch(id, phase, position, viewport, false, false, time_ns, TouchCancelReason::Rollback)?;
-            reply.edge_pending = self.edge_contacts.sheet.is_some();
-            return Ok(Some(reply));
-        };
-        let mut reply = InputReply::default();
-        let same_sheet = self.phone_sheet_edge_revision() == Some(contact.revision);
-        let eligible = !contact.held && revision == Some(contact.revision) && live.is_some_and(|(live, _)| live == contact.revision);
-        let progress = match contact.grab.as_mut() {
-            None => {
-                reply.handled = true;
-                reply.sheet_edge[0] = Some(contact.sample(phase, point, time_ns));
-                self.edge_contacts.sheet = (!matches!(phase, ContactPhase::Up | ContactPhase::Cancel)).then_some(contact);
-                return Ok(Some(reply));
-            }
-            Some(grab) if phase == ContactPhase::Move && eligible => grab.track(point),
-            Some(_) => P::Abandoned,
-        };
-        self.edge_contacts.sheet = None;
-        match progress {
-            P::Pending => {
-                (reply.edge_pending, reply.edge_hold) = (true, true);
-                self.edge_contacts.sheet = Some(contact);
-            }
-            P::Claimed(_) => {
-                reply = self.canvas_touch(id, ContactPhase::Cancel, position, viewport, false, false, time_ns, TouchCancelReason::Rollback)?;
-                (reply.handled, reply.cancel_paint) = (true, true);
-                reply.sheet_edge = [Some(contact.sample(ContactPhase::Down, contact.down.0, contact.down.1)), Some(contact.sample(ContactPhase::Move, point, time_ns))];
-                contact.grab = None;
-                self.edge_contacts.sheet = Some(contact);
-            }
-            P::Abandoned if same_sheet && phase != ContactPhase::Cancel => reply.sheet_press = Some(contact.pressed),
-            P::Abandoned => return Ok(None),
-        }
-        Ok(Some(reply))
-    }
-
-    pub(crate) fn hold_sheet_edge_contact(&mut self, id: u64) {
-        if let Some(sheet) = self.edge_contacts.sheet.as_mut().filter(|sheet| sheet.id == id) { sheet.held = true; }
-    }
-
-    pub fn cancel_sheet_edge_contact(&mut self) -> Option<SheetEdgeSample> {
-        let contact = self.edge_contacts.sheet.take()?;
-        contact.grab.is_none().then(|| contact.sample(ContactPhase::Cancel, contact.down.0, contact.down.1))
+        Some(hash.finish())
     }
 
     pub(crate) fn edge_catching_up(&self) -> bool {

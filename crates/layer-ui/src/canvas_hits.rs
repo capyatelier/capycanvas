@@ -1,0 +1,152 @@
+use super::{operation::{inside_convex, nearest_handle}, transform_frame::{Frame, FrameHandle}, *};
+use layer_core::authored::{Affine64, vector::{PathItem, Record, VectorObject}};
+use layer_core::{Affine, Point, Rect};
+use std::{hash::{Hash, Hasher}, sync::Arc};
+
+#[derive(Debug)]
+pub(super) enum TransformHit {
+    All,
+    Active { basis: Affine, inverse: Affine, handles: Vec<Point>, corners: Option<[Point; 4]>, reach: f32 },
+    Selection { bounds: Rect, inverted: bool },
+}
+
+#[derive(Debug)]
+pub(super) struct VectorHit {
+    pub(super) object: VectorObject,
+    pub(super) offset: [f64; 2],
+    pub(super) reach: f64,
+    pub(super) frame: Option<(Frame, f64)>,
+    pub(super) point_handles: Vec<[f64; 2]>,
+    pub(super) edited_paths: Vec<PathItem>,
+}
+
+pub(super) fn vector_candidate_paths(v: &VectorHit, local: [f64; 2]) -> impl Iterator<Item = &PathItem> {
+    let query = [
+        (local[0] - v.reach).next_down(),
+        (local[1] - v.reach).next_down(),
+        (local[0] + v.reach).next_up(),
+        (local[1] + v.reach).next_up(),
+    ];
+    v.object
+        .chunks_reaching(query)
+        .flat_map(|chunk| chunk.records().iter().filter_map(Record::path))
+        .filter(|path| path.pickable())
+}
+
+pub(super) type ObjectHit = (Option<Frame>, f64, Vec<(Affine64, [f64; 2])>);
+
+pub(super) fn object_hit_contains((frame, reach, boxes): &ObjectHit, point: [f64; 2]) -> bool {
+    frame.is_some_and(|frame| frame.hit(point, *reach).is_some())
+        || boxes.iter().any(|&(inverse, extent)| {
+            let [x, y] = inverse.map(point);
+            (0. ..extent[0]).contains(&x) && (0. ..extent[1]).contains(&y)
+        })
+}
+
+#[derive(Debug)]
+enum HitMode {
+    Filter(Vec<[f32; 2]>),
+    Canvas { transform: Option<Box<TransformHit>>, clone_disc: Option<(Point, f32)>, objects: Option<Box<ObjectHit>>, vector: Option<Box<VectorHit>> },
+}
+
+#[derive(Debug)]
+pub(super) struct CanvasObjectHitSnapshot {
+    dpi: f32,
+    input: layer_engine::ViewTransform,
+    camera: Camera,
+    mode: HitMode,
+}
+
+impl CanvasObjectHitSnapshot {
+    pub(super) fn hit_surface(&self, surface: [f32; 2]) -> bool {
+        match &self.mode {
+            HitMode::Filter(handles) => {
+                let at = [surface[0] / self.dpi, surface[1] / self.dpi];
+                handles.iter().any(|&c| super::filter_handles::filter_handle_contains(c, at))
+            }
+            HitMode::Canvas { transform, clone_disc, objects, vector } => {
+                let p = self.input.map(Point { x: surface[0], y: surface[1] });
+                let hit_transform = transform.as_deref().is_some_and(|t| match t {
+                    TransformHit::All => true,
+                    TransformHit::Active { basis, inverse, handles, corners, reach } => {
+                        let local = inverse.map(p);
+                        nearest_handle(handles.iter().copied().map(|q| ((), q)), local, *reach, *basis).is_some()
+                            || corners.as_ref().is_some_and(|c| inside_convex(c, local))
+                    }
+                    TransformHit::Selection { bounds, inverted } => {
+                        *inverted != (bounds.min.x <= p.x && p.x < bounds.max.x && bounds.min.y <= p.y && p.y < bounds.max.y)
+                    }
+                });
+                if hit_transform || clone_disc.is_some_and(|(c, r)| super::clone_source::clone_disc_contains(c, r, p)) {
+                    return true;
+                }
+                if objects.is_none() && vector.is_none() { return false; }
+                let point = self.camera.surface_to_document64(surface.map(f64::from));
+                objects.as_deref().is_some_and(|o| object_hit_contains(o, point))
+                    || vector.as_deref().is_some_and(|v| {
+                        if v.frame.is_some_and(|(f, r)| matches!(f.hit(point, r), Some(FrameHandle::Scale(_) | FrameHandle::Rotate))) {
+                            return true;
+                        }
+                        let local = [point[0] - v.offset[0], point[1] - v.offset[1]];
+                        let near = |at: [f64; 2]| (at[0] - local[0]).hypot(at[1] - local[1]) <= v.reach;
+                        v.point_handles.iter().copied().any(near)
+                            || v.edited_paths.iter().any(|path| {
+                                path.geometry.subpaths().iter().any(|s| s.anchors().any(|a| near(a.point())))
+                                    || path.nearest_segment(local, v.reach * 0.1).is_some_and(|hit| hit.distance <= v.reach)
+                            })
+                            || vector_candidate_paths(v, local).any(|path| path.hit(local, v.reach))
+                    })
+            }
+        }
+    }
+}
+
+impl layer_render::PointHitTest for CanvasObjectHitSnapshot {
+    fn contains(&self, point: [f32; 2]) -> bool { self.hit_surface(point.map(|v| v * self.dpi)) }
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    fn canvas_object_hit_key(&self) -> u64 {
+        let (mut h, cam) = (std::collections::hash_map::DefaultHasher::new(), &self.state.camera);
+        (cam.viewport, cam.zoom.to_bits(), cam.rotation.to_bits(), cam.flipped,
+            cam.translation.map(f32::to_bits), self.logical_viewport.map(|v| v.map(f32::to_bits))).hash(&mut h);
+        if let Some(trial) = &self.filter_trial {
+            (1u8, trial.serial, trial.candidate.revision).hash(&mut h);
+            return h.finish();
+        }
+        let doc = self.engine.document();
+        (0u8, doc.owner, doc.revision, doc.working.generation, self.engine.checkpoint(),
+            std::mem::discriminant(&self.layer_interaction.tool), self.layer_interaction.tool.selection_tool().is_some(),
+            self.state.brush.tool, self.selection_masks.target(),
+            self.clone_disc().map(|p| [p.x.to_bits(), p.y.to_bits()])).hash(&mut h);
+        self.hash_operation_hits(&mut h);
+        self.hash_object_hits(&mut h);
+        if self.points_layer().is_some() { self.hash_vector_points_hits(&mut h); }
+        h.finish()
+    }
+
+    pub(super) fn canvas_object_hit_snapshot(&self) -> Option<Arc<CanvasObjectHitSnapshot>> {
+        let key = self.canvas_object_hit_key();
+        if let Some((cached_key, cached)) = &*self.canvas_object_hits.borrow() && *cached_key == key {
+            return cached.clone();
+        }
+        let mode = if self.filter_trial.is_some() {
+            let handles: Vec<_> = self.filter_handle_overlay().map_or_else(Vec::new, |o| o.handles.into_iter().map(|h| h.logical).collect());
+            (!handles.is_empty()).then_some(HitMode::Filter(handles))
+        } else {
+            let (transform, clone_disc) = (self.transform_hit_snapshot().map(Box::new), self.clone_disc().map(|c| (c, self.disc_reach())));
+            let (objects, vector) = (self.object_hit_snapshot().map(Box::new), self.vector_hit_snapshot().map(Box::new));
+            (transform.is_some() || clone_disc.is_some() || objects.is_some() || vector.is_some())
+                .then_some(HitMode::Canvas { transform, clone_disc, objects, vector })
+        };
+        let built = mode.map(|mode| Arc::new(CanvasObjectHitSnapshot {
+            dpi: self.surface_scale(), input: self.state.camera.input_transform(), camera: self.state.camera.clone(), mode,
+        }));
+        *self.canvas_object_hits.borrow_mut() = Some((key, built.clone()));
+        built
+    }
+
+    pub fn canvas_object_hits(&self) -> Option<layer_render::SharedHitTest> {
+        self.canvas_object_hit_snapshot().map(|hit| layer_render::SharedHitTest(hit))
+    }
+}

@@ -66,7 +66,10 @@ impl Default for PenInput {
     fn default()->Self {Self {contacts:vec![None;16].into_boxed_slice(),tilting:Default::default()}}
 }
 impl PenInput {
-    pub fn take_held(&mut self) -> Vec<PenEvent> {self.contacts.iter_mut().filter_map(Option::take).collect()}
+    pub fn take_held(&mut self) -> Vec<PenEvent> {self.take_held_if(|_| true)}
+    pub fn take_held_if(&mut self, mut pred: impl FnMut(&PenEvent) -> bool) -> Vec<PenEvent> {
+        self.contacts.iter_mut().filter_map(|slot| slot.filter(&mut pred).and_then(|_| slot.take())).collect()
+    }
     pub fn cancel(&mut self, id:u64, tool:ToolKind) -> Option<PenEvent> {
         let slot=self.contacts.iter().position(|previous|previous.is_some_and(|p|p.device_id==id && p.tool.pointer_class()==tool.pointer_class()))?;
         self.contacts[slot].take().map(|previous|PenEvent {phase:PenPhase::Cancel,..previous})

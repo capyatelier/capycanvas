@@ -26,7 +26,7 @@ use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotio
 use ctk_runtime::services::{DataKinds, DragSession, DropPhase, PlatformServices, SystemSettings};
 use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupLayers, ShellLink};
 use ctk_runtime::state::{
-    CompSender, DisplayRotation, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
+    CompSender, DisplayRotation, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiSender, SurfaceSize,
 };
 use ctk::{EdgeInsets, TiledEdges, WindowCapabilities, WindowInsets};
 use std::cell::{Cell, RefCell};
@@ -169,6 +169,8 @@ struct WebShell {
     _resize: Option<ResizeWatch>,
     leave_guard: Option<Listener>,
     back_history: crate::back_history::WebBackHistory,
+    commands_waker: Arc<dyn LoopWaker>,
+    router_deadline_ns: Option<u64>,
 }
 
 impl RuntimePlatform<WebEmbedded> for WebPlatform {
@@ -222,6 +224,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
         let services = Arc::new(crate::services::WebServices::new(crate::languages::browser_languages()));
         let safe_area = safe_area_probes(&document, &root);
         let resize = observe_resize(&root, safe_area.as_ref());
+        let commands = FrameLoopHost.register(SHELL_STAGE, "shell commands")?;
+        let waker = commands.waker.clone();
         SHELL.with(|shell| *shell.borrow_mut() = Some(WebShell {
             root: root.clone(),
             layers,
@@ -252,6 +256,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             _resize: resize,
             leave_guard: None,
             back_history: crate::back_history::WebBackHistory::from_existing_entry(has_back_marker()),
+            commands_waker: waker.clone(),
+            router_deadline_ns: None,
         }));
         with_shell(|shell| shell.sample_layout(None, true));
         let gate = frame_gate.clone();
@@ -265,14 +271,13 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             std::rc::Rc::new(|| {
                 with_shell(|shell| {
                     shell.input.link.sync_sink();
+                    shell.sync_router_deadline();
                     let effect = shell.back_history.sync_after_back();
                     shell.apply_history(effect);
                 });
             }),
         );
-        let commands = FrameLoopHost.register(SHELL_STAGE, "shell commands")?;
-        let waker = commands.waker.clone();
-        commands.start(Box::new(|| Some(Box::new(ShellCommands) as Box<dyn LoopBody>)))?;
+        commands.start(Box::new(|| Some(Box::new(ShellCommands { last_deadline: None }) as Box<dyn LoopBody>)))?;
         waker.wake();
         Ok((
             ShellReady {
@@ -411,10 +416,14 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         }
     });
     on(document, "keyup", |shell, event| { shell.key(event, false); });
-    on(&window, "focus", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(true)));
+    on(&window, "focus", |shell, _| {
+        shell.input.route(RouterInput::WindowFocus { focused: true, scale: shell.scale as f32, time: InputTimestamp::same(now_ns()) });
+    });
     on(&window, "blur", |shell, _| {
-        shell.cancel_active_pen(now_ns());
-        shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(false));
+        let now = now_ns();
+        shell.cancel_active_pen(now);
+        shell.input.route(RouterInput::WindowFocus { focused: false, scale: shell.scale as f32, time: InputTimestamp::same(now) });
+        shell.sync_router_deadline();
     });
     let pages: [(&web_sys::EventTarget, &'static str); 5] =
         [(document, "visibilitychange"), (document, "freeze"), (document, "resume"), (&window, "pagehide"), (&window, "pageshow")];
@@ -852,6 +861,15 @@ impl WebShell {
 
     fn flush_touches(&mut self) {
         self.input.touch_frame();
+        self.sync_router_deadline();
+    }
+
+    fn sync_router_deadline(&mut self) {
+        let next = self.input.router.next_deadline_ns();
+        if next != self.router_deadline_ns {
+            self.router_deadline_ns = next;
+            self.commands_waker.wake();
+        }
     }
 
     fn pen(&mut self, kind: &str, event: &web_sys::PointerEvent) {
@@ -1104,19 +1122,39 @@ impl PopupLayers for WebPopupLayers {
     }
 }
 
-struct ShellCommands;
+struct ShellCommands {
+    last_deadline: Option<u64>,
+}
 
 impl LoopBody for ShellCommands {
     fn handle(&mut self) -> Handled {
-        if with_shell(WebShell::drain_commands) == Some(false) {
-            return Handled::Idle;
+        let state = with_shell(|shell| {
+            shell.input.route(RouterInput::Tick { time_ns: now_ns() });
+            let stop = shell.drain_commands();
+            let deadline = shell.input.router.next_deadline_ns();
+            shell.router_deadline_ns = deadline;
+            (stop, deadline)
+        });
+        let Some((false, deadline)) = state else {
+            stop_shell();
+            return Handled::Stop;
+        };
+        if std::mem::replace(&mut self.last_deadline, deadline) != deadline {
+            Handled::Changed
+        } else {
+            Handled::Idle
         }
-        stop_shell();
-        Handled::Stop
     }
 
     fn render(&mut self) -> Option<u64> {
-        None
+        let deadline = with_shell(|shell| {
+            shell.input.route(RouterInput::Tick { time_ns: now_ns() });
+            let next = shell.input.router.next_deadline_ns();
+            shell.router_deadline_ns = next;
+            next
+        }).flatten();
+        self.last_deadline = deadline;
+        deadline
     }
 }
 

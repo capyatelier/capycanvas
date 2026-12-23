@@ -33,3 +33,17 @@ impl Default for OutputScale {
         Self::ONE
     }
 }
+
+pub trait PointHitTest: std::fmt::Debug + Send + Sync {
+    fn contains(&self, point: [f32; 2]) -> bool;
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedHitTest(pub std::sync::Arc<dyn PointHitTest>);
+impl SharedHitTest {
+    pub fn new(hit: impl PointHitTest + 'static) -> Self { Self(std::sync::Arc::new(hit)) }
+    pub fn contains(&self, point: [f32; 2]) -> bool { self.0.contains(point) }
+}
+impl PartialEq for SharedHitTest {
+    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) }
+}

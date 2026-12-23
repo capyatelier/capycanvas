@@ -580,7 +580,10 @@ impl<K> SheetTrack<K> {
         self.settle.snap(target);
     }
 
-    pub fn press(&mut self, payload: K, origin: f32, sign: f32, device_ns: u64, now_ns: u64) {
+    pub fn press(&mut self, payload: K, origin: f32, sign: f32, device_ns: u64, now_ns: u64) -> bool {
+        if self.is_held() {
+            return false;
+        }
         let initial = self.sample(now_ns);
         let cancel_target = self.swipe.as_ref().map_or_else(|| self.settle.target(), DirectSwipe::start);
         let swipe = DirectSwipe::press_with_cancel(payload, origin, sign, initial, cancel_target, device_ns, now_ns);
@@ -588,18 +591,23 @@ impl<K> SheetTrack<K> {
         self.swipe = Some(swipe);
         self.contact = None;
         self.moved = false;
+        true
     }
 
-    pub fn begin_grip(&mut self, payload: K, event: &PointerEvent, axis: usize, sign: f32) {
+    pub fn begin_grip(&mut self, payload: K, event: &PointerEvent, axis: usize, sign: f32) -> bool {
         let axis = axis.min(1);
-        self.press(payload, event.pos[axis], sign, event.device_ns, event.now_ns);
+        if !self.press(payload, event.pos[axis], sign, event.device_ns, event.now_ns) {
+            return false;
+        }
         self.contact = Some(event.source);
         self.press_pos = event.pos;
         self.axis = axis;
+        self.moved = matches!(event.gesture, Some(contact_gestures::Intent::Drag(_)));
+        true
     }
 
     pub fn grip_pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, reduced: bool) -> SheetTrackStep {
-        if self.contact.is_some_and(|contact| contact != event.source) {
+        if self.contact != Some(event.source) {
             return SheetTrackStep::Ignored;
         }
         let Some(swipe) = self.swipe.as_mut() else { return SheetTrackStep::Ignored };
@@ -1672,5 +1680,71 @@ mod tests {
         reverse_at_stop.rebase_after_commit(-stride, &spec, settled_ns, false);
         assert!(!reverse_at_stop.settling(settled_ns));
         assert_eq!(reverse_at_stop.sample(settled_ns), 0.0);
+    }
+
+    #[test]
+    fn sheet_track_rejects_competing_begins_and_validates_contact_source() {
+        let spec = SettleSpec::stops(
+            vec![0.0, 300.0, 600.0],
+            SpringParams::new(1.0, 1.0, 300.0),
+            800.0,
+        );
+        let a = PointerSource::Touch { id: 1 };
+        let b = PointerSource::Touch { id: 2 };
+        let ev = |source, phase, y, ms: u64| {
+            PointerEvent::from_source(source, phase, [100.0, y], [390.0, 844.0], ms * MS).with_device_ns(ms * MS)
+        };
+        let mut track = SheetTrack::new(300.0, 1);
+        track.begin_grip(1u8, &ev(a, PointerPhase::Down, 400.0, 10), 1, -1.0);
+        assert!(track.is_held());
+        assert_eq!(track.contact(), Some(a));
+
+        track.begin_grip(1u8, &ev(b, PointerPhase::Down, 500.0, 20), 1, -1.0);
+        assert_eq!(track.contact(), Some(a), "a competing begin_grip cannot take over an active drag");
+
+        assert_eq!(track.grip_pointer(&spec, &ev(b, PointerPhase::Move, 300.0, 30), true), SheetTrackStep::Ignored);
+        assert_eq!(track.grip_pointer(&spec, &ev(b, PointerPhase::Up, 300.0, 40), true), SheetTrackStep::Ignored);
+        assert!(track.is_held());
+
+        assert_eq!(track.grip_pointer(&spec, &ev(a, PointerPhase::Move, 350.0, 50), true), SheetTrackStep::Moved);
+        assert!(track.sample(50 * MS) > 330.0);
+        assert!(matches!(track.grip_pointer(&spec, &ev(a, PointerPhase::Up, 350.0, 60), true), SheetTrackStep::Released { .. }));
+        assert!(!track.is_held());
+
+        let mut bare = SheetTrack::new(300.0, 1);
+        bare.press(1u8, 400.0, -1.0, 10 * MS, 10 * MS);
+        assert_eq!(bare.grip_pointer(&spec, &ev(b, PointerPhase::Up, 400.0, 20), true), SheetTrackStep::Ignored);
+        assert!(bare.is_held());
+    }
+
+    #[test]
+    fn sheet_track_honors_router_accepted_drag_below_slop_without_tapping() {
+        let spec = SettleSpec::stops(
+            vec![0.0, 390.0, 658.0],
+            SpringParams::new(1.0, 1.0, 300.0),
+            800.0,
+        );
+        let source = PointerSource::Touch { id: 7 };
+        let ev = |phase, y, ms: u64, accepted: bool| {
+            let mut e = PointerEvent::from_source(source, phase, [48.0, y], [390.0, 844.0], ms * MS)
+                .with_device_ns(ms * MS)
+                .with_slop(20.0);
+            if accepted {
+                e.gesture = Some(contact_gestures::Intent::Drag(contact_gestures::Axis::Vertical));
+            }
+            e
+        };
+        let mut accepted = SheetTrack::new(390.0, 1);
+        assert!(accepted.begin_grip(1u8, &ev(PointerPhase::Down, 434.0, 10, true), 1, -1.0));
+        assert_eq!(accepted.grip_pointer(&spec, &ev(PointerPhase::Move, 449.0, 26, true), true), SheetTrackStep::Moved);
+        assert!(matches!(
+            accepted.grip_pointer(&spec, &ev(PointerPhase::Up, 449.0, 42, true), true),
+            SheetTrackStep::Released { .. }
+        ));
+
+        let mut direct = SheetTrack::new(390.0, 1);
+        assert!(direct.begin_grip(1u8, &ev(PointerPhase::Down, 446.0, 10, false), 1, -1.0));
+        assert_eq!(direct.grip_pointer(&spec, &ev(PointerPhase::Move, 461.0, 26, false), true), SheetTrackStep::Held);
+        assert_eq!(direct.grip_pointer(&spec, &ev(PointerPhase::Up, 461.0, 42, false), true), SheetTrackStep::Tapped);
     }
 }

@@ -72,6 +72,8 @@ mod session_edit_last_stroke;
 mod zen_peek;
 #[path = "edge_contacts.rs"]
 mod edge_contacts;
+#[path = "canvas_hits.rs"]
+mod canvas_hits;
 #[path = "tool_slots.rs"]
 mod tool_slots;
 pub use tool_slots::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerRow, DrawerPickerView};
@@ -435,6 +437,7 @@ pub struct UiSession<R: CanvasRenderer> {
     workspace_view_revision: Option<u64>,
     divider_drag: Option<ActiveDividerDrag>,
     edge_contacts: edge_contacts::EdgeContacts,
+    canvas_object_hits: std::cell::RefCell<Option<(u64, Option<std::sync::Arc<canvas_hits::CanvasObjectHitSnapshot>>)>>,
     floating_resize: Option<FloatingResize>,
     floating_auto_fit: Vec<(u32, Vec<Panel>)>,
     workspace_drag: Option<WorkspaceDrag>,
@@ -763,6 +766,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             workspace_view_revision: None,
             divider_drag: None,
             edge_contacts: Default::default(),
+            canvas_object_hits: std::cell::RefCell::new(None),
             floating_resize: None,
             floating_auto_fit: Vec::new(),
             workspace_drag: None,
@@ -1398,7 +1402,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(input, UiInput::Blur) {
             self.layer_interaction.touches = Default::default();
             self.forget_color_touches();
-            let _ = self.cancel_sheet_edge_contact();
             let cancelled = self.cancel_edge_contact()?;
             self.defer_publication(cancelled);
         }
@@ -1429,6 +1432,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().shader_input();
         let mut reply = InputReply::default();
         let silent_touch = self.touch.gestures_only && matches!(input, UiInput::Pointer { kind: PointerKind::Touch, .. });
+        if !silent_touch && let UiInput::Pointer { phase: ContactPhase::Down, kind, position, .. } = &input {
+            if self.state.customization.header_editing {
+                reply.handled = true;
+                return Ok(reply);
+            }
+            let scale = self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON));
+            let logical = position.map(|v| v / scale);
+            if self.end_zen_peek(logical) {
+                reply.change = reply.change.merged(self.changed(regions::LAYOUT, false));
+            }
+            if !self.interaction.facts.popup_open && self.dismiss_bubble_parts(logical) {
+                reply.change = reply.change.merged(self.changed(regions::BUBBLES, false));
+            }
+            let was_hidden = self.interaction.hidden;
+            if std::mem::take(&mut self.interaction.keep_chrome_until_contact) {
+                self.refresh_chrome();
+                if self.interaction.hidden && !was_hidden && *kind != PointerKind::Pen {
+                    reply.handled = true;
+                    return Ok(reply);
+                }
+            }
+        }
         if !silent_touch && self.finger_input(&input, &mut reply)? { return Ok(reply); }
         reply.change = reply.change.merged(self.release_held_picker(&input));
         let touch_end = match &input {
@@ -1470,7 +1495,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         settled: &mut bool,
         mut reply: InputReply,
     ) -> Result<InputReply, String> {
-        let mut contact = None;
         if self.workspace_transition && !matches!(input, UiInput::ReleaseKeys) {
             reply.handled = true;
             return Ok(reply);
@@ -1560,7 +1584,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             return Ok(reply);
         }
-        let mut released_chrome_pin = false;
         match input {
             UiInput::CursorLeave => {
                 let preview = self.state.color_picker.preview.is_some();
@@ -1574,15 +1597,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 viewport,
             } => {
                 valid_viewport(viewport)?;
-                if let ChromeEvent::Contact { position, .. } = event
+                if let ChromeEvent::Contact { position } = event
                     && !position.into_iter().all(f32::is_finite)
                 {
                     return Ok(InputReply::default());
                 }
-                let was_hidden = self.interaction.hidden;
                 self.interaction.facts = facts;
                 self.interaction.viewport = Some(viewport);
-                if let ChromeEvent::Contact { position, canvas } = event
+                if let ChromeEvent::Contact { position } = event
                     && (self.state.phone.menu || self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar))
                     && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
                     && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
@@ -1592,14 +1614,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.state.phone.sheet = None;
                     }
                     reply.change = self.changed(regions::LAYOUT | regions::CUSTOMIZATION, false);
-                    reply.handled |= canvas.is_some();
                 }
-                let dismissal_consumes = matches!(event, ChromeEvent::Contact { canvas: Some(PointerKind::Mouse), .. });
                 if matches!(event, ChromeEvent::Contact { .. }) {
-                    released_chrome_pin =
-                        std::mem::take(&mut self.interaction.keep_chrome_until_contact);
+                    self.interaction.keep_chrome_until_contact = false;
                 }
-                if let ChromeEvent::Contact { position, .. } = event
+                if let ChromeEvent::Contact { position } = event
                     && !facts.popup_open
                     && self.divider_drag.is_none()
                     && self.workspace_drag.is_none()
@@ -1675,21 +1694,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                         reply.change.regions |= change.regions;
                         reply.change.canvas_wake |= change.canvas_wake;
                         reply.change.presentation_wake |= change.presentation_wake;
-                        reply.handled |= dismissal_consumes;
                     }
                 }
-                if let ChromeEvent::Contact { position, .. } = event
+                if let ChromeEvent::Contact { position } = event
                     && self.end_zen_peek(position)
                 {
                     reply.change = reply.change.merged(self.changed(regions::LAYOUT, false));
                 }
-                if let ChromeEvent::Contact { position, .. } = event
+                if let ChromeEvent::Contact { position } = event
                     && !facts.popup_open
                     && self.dismiss_bubble_parts(position)
                 {
                     reply.change = reply.change.merged(self.changed(regions::BUBBLES, false));
                 }
-                if let ChromeEvent::Contact { position, .. } = event
+                if let ChromeEvent::Contact { position } = event
                     && let Some(drawer) = &self.state.customization.drawer
                     && drawer.dismissal == DrawerDismissal::OutsideContact
                     && !facts.popup_open
@@ -1735,14 +1753,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if !switches_header
                         && (facts.opens_popup || !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor)))
                     {
-                        let filters_with_trial = drawer.picker == Some(DrawerPicker::Filters) && self.filter_trial.is_some();
                         reply.change = reply.change.merged(self.dispatch(UiAction::Customize {
                             action: CustomizationAction::CloseExpanded,
                         })?);
-                        reply.handled |= dismissal_consumes && !filters_with_trial;
                     }
                 }
-                if let ChromeEvent::Contact { position, .. } = event
+                if let ChromeEvent::Contact { position } = event
                     && self.state.customization.expanded.is_some()
                     && !facts.popup_open
                     && !facts.expanded_panel.is_some_and(|e| {
@@ -1756,13 +1772,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                         action: CustomizationAction::CloseExpanded,
                     })?);
                     reply.handled = true;
-                }
-                reply.handled |= matches!(event, ChromeEvent::Contact { canvas: Some(_), .. }) && self.state.customization.header_editing;
-                if let ChromeEvent::Contact { canvas: Some(_), .. } = event {
-                    if !reply.handled {
-                        self.interaction.keep_chrome_until_contact = false;
-                    }
-                    contact = Some((was_hidden, facts.popup_open));
                 }
             }
             UiInput::Key {
@@ -2116,7 +2125,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiInput::ReleaseKeys => reply.change = self.release_keys()?,
             UiInput::Blur => {
-                for contact in self.pen_input.take_held() {
+                let finger_contact = self.finger.has_contact()
+                    || self.finger.raw.is_some()
+                    || self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch);
+                let held_non_touch = self.pen_input.take_held_if(|c| c.tool != layer_engine::ToolKind::Finger);
+                let cancelled_non_touch_pen = !held_non_touch.is_empty();
+                for contact in held_non_touch {
                     self.pen(PenEvent { phase: PenPhase::Cancel, ..contact });
                 }
                 if self.cancel_picker() {
@@ -2124,7 +2138,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.eyedropper.cancel();
                 let straight_line_cancelled = self.cancel_straight_line(false);
-                if !self.stroke_contact_active() && self.cancel_layer_contact()? {
+                if !finger_contact && !self.stroke_contact_active() && self.cancel_layer_contact()? {
                     reply.cancel_paint = true;
                     reply.change = self.changed(regions::DOCUMENT, true);
                 }
@@ -2133,12 +2147,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.change = reply.change.merged(self.changed(0, true));
                 }
                 self.cursor_input(None);
-                let change = self.cancel_navigation_contact()?;
-                reply.change = reply.change.merged(change);
-                reply.cancel_paint |= self.interaction.pointer.take().is_some_and(|p| p.paint)
-                    || self.input_pending
-                    || self.engine.has_active_stroke();
-                if self.cancel_filter_handle_drag() {
+                let non_touch_pointer = self.interaction.pointer.is_some_and(|p| p.kind != PointerKind::Touch);
+                if non_touch_pointer {
+                    let change = self.cancel_navigation_contact()?;
+                    reply.change = reply.change.merged(change);
+                }
+                let non_touch_paint = non_touch_pointer && self.interaction.pointer.take().is_some_and(|p| p.paint);
+                reply.cancel_paint |= non_touch_paint || (!finger_contact && (cancelled_non_touch_pen || self.pen_contact));
+                if !self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch) && self.cancel_filter_handle_drag() {
                     reply.change = reply.change.merged(self.changed(regions::SETTINGS_BAR, true));
                 }
                 reply.change = reply.change.merged(self.release_keys()?);
@@ -2170,7 +2186,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                         Err(GateError::Failed(_)) => {}
                     }
                 }
-                self.touch.clear();
             }
         }
         if secondary_release {
@@ -2185,12 +2200,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             reply.change = reply.change.merged(self.changed(0, false));
         }
         self.refresh_chrome();
-        if let Some((was_hidden, popup_open)) = contact {
-            reply.dismiss_popups = popup_open;
-            reply.handled |= popup_open
-                || (was_hidden && !self.interaction.hidden)
-                || (released_chrome_pin && self.interaction.hidden);
-        }
         reply.navigation_cursor = self.navigation_mode();
         reply.pan_cursor = reply.navigation_cursor == Some(NavigationMode::Pan);
         Ok(reply)
@@ -6098,7 +6107,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.open_filter_picker();
             changed |= DOCUMENT;
         }
-        if was_expanded && !self.state.customization.has_drawer() && was_zen {
+        if was_expanded && !self.state.customization.has_drawer() && was_zen && !self.stroke_contact_held() && self.interaction.pointer.is_none() {
             self.interaction.keep_chrome_until_contact = self.state.workspace.zen_mode;
         }
         if previous_mask_mode != self.state.settings.selection_painting {
@@ -8861,12 +8870,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// rather than navigating: a transform or crop handle, the source disc,
     /// an image, or a path, anchor or segment that Move or Edit Points takes.
     pub(super) fn object_touch_hit(&self, position: [f32; 2]) -> bool {
-        if self.filter_trial.is_some() {
-            return self.filter_handle_hit(position).is_some();
-        }
-        let point = self.pointer64(position);
-        self.transform_touch_hit(position) || self.clone_disc_hit(position) || self.object_touch_target(position)
-            || self.vector_move_touch_target(point) || self.vector_points_touch_target(point)
+        self.canvas_object_hit_snapshot()
+            .is_some_and(|hit| hit.hit_surface(position))
     }
     fn stroke_contact_held(&self) -> bool {
         self.painted_selections.has_contact() || (self.layer_interaction.tool==LayerCanvasTool::Paint
@@ -15669,7 +15674,7 @@ mod tests {
                     assert_eq!(s.header_view().model, normal);
                     let contacts = [[600., 450.], [600., 6.], [600., 898.],
                         [6., 450.], [1198., 450.], [24., 24.]].into_iter()
-                        .map(|position| ChromeEvent::Contact { position, canvas: Some(PointerKind::Mouse) });
+                        .map(|position| ChromeEvent::Contact { position });
                     for event in [ChromeEvent::Refresh, ChromeEvent::Motion].into_iter().chain(contacts) {
                         let reply = chrome(&mut s, event, ChromeFacts::default());
                         assert!(reply.chrome_hidden);
@@ -15703,8 +15708,7 @@ mod tests {
                     std::array::from_fn(|bit| mask & (1 << bit) != 0);
                 let facts = ChromeFacts { held, dragging, popup_open, ..Default::default() };
                 for input in [ChromeEvent::Refresh, ChromeEvent::Motion,
-                    ChromeEvent::Contact { position: [600., 450.], canvas: None },
-                    ChromeEvent::Contact { position: [600., 450.], canvas: Some(PointerKind::Mouse) }]
+                    ChromeEvent::Contact { position: [600., 450.] }]
                     .map(|event| UiInput::Chrome { event, facts, viewport: [1200., 900.] })
                     .into_iter().chain([UiInput::Blur, UiInput::CursorLeave]) {
                     s.mutate_session(|m| m.workspace.zen_mode = zen).unwrap();
@@ -15726,9 +15730,8 @@ mod tests {
                     let reply = s.input(input.clone()).unwrap();
                     assert_eq!(reply.chrome_hidden, hidden, "{platform:?}/{zen}/{show}/{mask}/{input:?}");
                     assert_eq!(reply.keep_zen_button, hidden && show);
-                    let canvas = matches!(input, UiInput::Chrome { event: ChromeEvent::Contact { canvas: Some(_), .. }, .. });
-                    assert_eq!(reply.dismiss_popups, !blocked && canvas && facts.popup_open);
-                    assert_eq!(reply.handled, blocked || (canvas && (popup_open || (until_contact && hidden))));
+                    assert!(!reply.dismiss_popups);
+                    assert_eq!(reply.handled, blocked);
                     assert_eq!(s.command(CommandId::ZenMode).selected, zen && !read_only);
                     let view = s.header_view();
                     assert_eq!(view.capy.enabled, s.command(CommandId::ZenMode).enabled);
@@ -17213,17 +17216,8 @@ mod tests {
             group: 5,
             panel: Panel::Brushes,
         });
-        // Closing chrome retains the existing one-contact guard: the next
-        // canvas press may hide it, but cannot also begin a stroke.
         let reply = s
-            .input(UiInput::Chrome {
-                event: ChromeEvent::Contact {
-                    position: [600., 500.],
-                    canvas: Some(PointerKind::Mouse),
-                },
-                facts: ChromeFacts::default(),
-                viewport,
-            })
+            .input(pointer_input(1, ContactPhase::Down, PointerKind::Mouse, PointerButton::Primary, [600., 500.], 1_000_000_000))
             .unwrap();
         assert!(reply.chrome_hidden && reply.handled);
         invoke(&mut s, CommandId::ZenMode);
@@ -18210,7 +18204,6 @@ mod tests {
         s.input(UiInput::Chrome {
             event: ChromeEvent::Contact {
                 position: [600., 500.],
-                canvas: Some(PointerKind::Mouse),
             },
             facts: ChromeFacts::default(),
             viewport,
@@ -18691,7 +18684,6 @@ mod tests {
                 .input(UiInput::Chrome {
                     event: ChromeEvent::Contact {
                         position: [current.anchor.x + 4., 164.],
-                        canvas: None,
                     },
                     facts: ChromeFacts {
                         content_drawer: Some(current.bounds),
@@ -18706,11 +18698,10 @@ mod tests {
             assert!(s.state.customization.drawer.is_none());
             assert_eq!(s.state.customization.column_drawers.len(), 1);
             s.dispatch(activate.clone()).unwrap();
-            let reply = s
+            let _ = s
                 .input(UiInput::Chrome {
                     event: ChromeEvent::Contact {
                         position: [600., 850.],
-                        canvas: Some(PointerKind::Mouse),
                     },
                     facts: ChromeFacts {
                         content_drawer: Some(placement(&s).bounds),
@@ -18719,7 +18710,6 @@ mod tests {
                     viewport,
                 })
                 .unwrap();
-            assert!(reply.handled);
             assert!(s.state.customization.drawer.is_none());
             assert_eq!(s.state.customization.column_drawers.len(), 1);
             s.dispatch(activate.clone()).unwrap();
@@ -20374,7 +20364,6 @@ mod tests {
             &mut app,
             ChromeEvent::Contact {
                 position: [400.0, 200.0],
-                canvas: None,
             },
             facts,
         );
@@ -20384,7 +20373,6 @@ mod tests {
             &mut app,
             ChromeEvent::Contact {
                 position: [800.0, 700.0],
-                canvas: Some(PointerKind::Mouse),
             },
             facts,
         );
@@ -20411,21 +20399,15 @@ mod tests {
             )
             .chrome_hidden
         );
-        let second = chrome(
-            &mut app,
-            ChromeEvent::Contact {
-                position: [600.0, 600.0],
-                canvas: Some(PointerKind::Mouse),
-            },
-            ChromeFacts::default(),
-        );
+        let second = app
+            .input(pointer_input(1, ContactPhase::Down, PointerKind::Mouse, PointerButton::Primary, [600.0, 600.0], 1_000_000_000))
+            .unwrap();
         assert!(second.handled && second.chrome_hidden && !second.paint);
         open(&mut app);
         let header = chrome(
             &mut app,
             ChromeEvent::Contact {
                 position: [80.0, 115.0],
-                canvas: None,
             },
             facts,
         );
@@ -20489,7 +20471,6 @@ mod tests {
                     expanded.bounds.x + expanded.preview.x + 10.0,
                     expanded.bounds.y + 10.0,
                 ],
-                canvas: None,
             };
             let facts = ChromeFacts {
                 expanded_panel: Some(expanded),
@@ -20632,7 +20613,6 @@ mod tests {
                         &mut s,
                         ChromeEvent::Contact {
                             position: [target.anchor.x + 4., target.anchor.y + 4.],
-                            canvas: None,
                         },
                         ChromeFacts {
                             content_drawer: Some(old.bounds),
@@ -20708,44 +20688,9 @@ mod tests {
                 s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }], menu: None }).unwrap();
                 s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
                 assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
-                let reply = chrome(&mut s, ChromeEvent::Contact { position: [700., 500.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
+                let reply = chrome(&mut s, ChromeEvent::Contact { position: [700., 500.] }, ChromeFacts::default());
                 assert!(s.state.customization.drawer.is_none());
-                assert!(reply.handled && !reply.paint, "the dismissing contact does not paint");
-            }
-        }
-    }
-
-    #[test]
-    fn outside_contacts_close_a_drawer_and_a_pen_or_finger_on_the_canvas_goes_on_to_draw() {
-        for zen in [false, true] {
-            for (position, canvas) in [
-                ([500., 15.], None),
-                ([1000., 850.], None),
-                ([1000., 850.], Some(PointerKind::Mouse)),
-                ([1000., 850.], Some(PointerKind::Pen)),
-                ([1000., 850.], Some(PointerKind::Touch)),
-            ] {
-                let case = format!("zen={zen} canvas={canvas:?}");
-                let mut s = session(Platform::Gtk);
-                edit_preference(&mut s, PreferenceId::FingerDrawing, PreferenceValue::Choice(1));
-                let brush = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
-                    .find(|t| t.control == ToolbarControl::Command { command: CommandId::Brush }).unwrap().id;
-                invoke(&mut s, CommandId::Brush);
-                if zen {
-                    invoke(&mut s, CommandId::ZenMode);
-                }
-                s.dispatch(UiAction::ActivateTile { panel: Panel::Toolbar, tile: brush }).unwrap();
-                assert!(s.state.customization.drawer.is_some(), "{case}");
-                let reply = chrome(&mut s, ChromeEvent::Contact { position, canvas }, ChromeFacts::default());
-                let draws = matches!(canvas, Some(PointerKind::Pen | PointerKind::Touch));
-                assert!(s.state.customization.drawer.is_none(), "{case}: the contact closes the drawer");
-                assert_eq!(reply.handled, canvas == Some(PointerKind::Mouse), "{case}: only a canvas click ends at the drawer");
-                assert!(!reply.paint, "{case}");
-                assert_eq!(reply.chrome_hidden, zen && draws, "{case}: only a contact that goes on to draw hides Zen chrome");
-                if let Some(kind) = canvas.filter(|_| draws) {
-                    let down = s.input(pointer_input(1, ContactPhase::Down, kind, PointerButton::Primary, position, 1_000_000_000)).unwrap();
-                    assert!(down.paint, "{case}: the contact that closed the drawer paints");
-                }
+                assert!(!reply.paint, "the dismissing contact does not paint");
             }
         }
     }
@@ -20799,7 +20744,6 @@ mod tests {
                 &mut s,
                 ChromeEvent::Contact {
                     position: point(placement.anchor),
-                    canvas: None
                 },
                 facts
             )
@@ -20824,7 +20768,6 @@ mod tests {
                 &mut s,
                 ChromeEvent::Contact {
                     position: point(other.anchor),
-                    canvas: None
                 },
                 facts
             )
@@ -20854,11 +20797,10 @@ mod tests {
             &mut s,
             ChromeEvent::Contact {
                 position: [900.0, 800.0],
-                canvas: Some(PointerKind::Mouse),
             },
             ChromeFacts::default(),
         );
-        assert!(reply.handled && !reply.paint);
+        assert!(!reply.paint);
         assert!(s.state.customization.drawer.is_none());
         // Explicit policy is for persistent column drawers: outside does not
         // dismiss, without a per-platform special case.
@@ -20868,7 +20810,6 @@ mod tests {
             &mut s,
             ChromeEvent::Contact {
                 position: [900.0, 800.0],
-                canvas: Some(PointerKind::Mouse),
             },
             ChromeFacts::default(),
         );
@@ -20880,7 +20821,6 @@ mod tests {
             &mut s,
             ChromeEvent::Contact {
                 position: [900.0, 800.0],
-                canvas: Some(PointerKind::Mouse),
             },
             ChromeFacts::default(),
         );

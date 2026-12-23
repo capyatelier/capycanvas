@@ -1735,18 +1735,18 @@ fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
     assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
 
     let popup_contact = s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [200.0, 400.0], canvas: Some(PointerKind::Mouse) },
+        event: ChromeEvent::Contact { position: [200.0, 400.0] },
         facts: ChromeFacts { popup_open: true, ..ChromeFacts::default() },
         viewport,
     }).unwrap();
-    assert!(popup_contact.handled && popup_contact.dismiss_popups && s.state.customization.drawer.is_some());
+    assert!(!popup_contact.handled && s.state.customization.drawer.is_some());
 
     let outside = s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [200.0, 400.0], canvas: Some(PointerKind::Mouse) },
+        event: ChromeEvent::Contact { position: [200.0, 400.0] },
         facts: ChromeFacts::default(),
         viewport,
     }).unwrap();
-    assert!(outside.handled);
+    assert!(!outside.handled);
     assert!(s.state.customization.drawer.is_none());
     assert!(s.state.brush_settings.is_none());
 
@@ -1758,15 +1758,13 @@ fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
         .iter().flatten().map(|i| i.label.as_str()).collect();
     assert!(!settings_menu_labels.iter().any(|l| l.eq_ignore_ascii_case("keep open")));
 
-    for pointer in [PointerKind::Mouse, PointerKind::Pen, PointerKind::Touch] {
-        let canvas_contact = s.input(UiInput::Chrome {
-            event: ChromeEvent::Contact { position: [200.0, 400.0], canvas: Some(pointer) },
-            facts: ChromeFacts::default(),
-            viewport,
-        }).unwrap();
-        assert!(!canvas_contact.handled, "{pointer:?}");
-        assert!(s.state.customization.drawer.is_some(), "{pointer:?}: the brush editor stays open");
-    }
+    let outside_explicit = s.input(UiInput::Chrome {
+        event: ChromeEvent::Contact { position: [200.0, 400.0] },
+        facts: ChromeFacts::default(),
+        viewport,
+    }).unwrap();
+    assert!(!outside_explicit.handled);
+    assert!(s.state.customization.drawer.is_some(), "the brush editor stays open");
 
     s.input(UiInput::Pointer {
         id: 1,

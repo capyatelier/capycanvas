@@ -1138,7 +1138,7 @@ fn filters_picker_clearance_outside_contact_and_phone_orientations() {
     try_filter(&mut s, "gaussian_blur");
 
     let before_rev = s.engine.document().revision;
-    let chrome_reply = chrome(&mut s, ChromeEvent::Contact { position: [640., 400.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
+    let chrome_reply = chrome(&mut s, ChromeEvent::Contact { position: [640., 400.] }, ChromeFacts::default());
     assert!(s.state.customization.drawer.is_none(), "outside contact closes only list");
     assert!(s.has_filter_trial(), "outside contact does not discard trial");
     assert!(!chrome_reply.handled, "filters drawer dismissal does not swallow canvas gestures");

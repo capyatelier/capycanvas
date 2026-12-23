@@ -943,3 +943,217 @@ fn claimed_back_handoff_across_grace_expiry_pinches_without_painting() {
     assert!((s.state.camera.zoom - cam0.zoom).abs() > 0.05,
         "handoff pinch across grace expiry must zoom camera: before={} after={}", cam0.zoom, s.state.camera.zoom);
 }
+
+#[test]
+fn fill_with_drawing_off_navigation_only_chord_starts_no_region_request() {
+    let ms = 1_000_000u64;
+    let vp = [390.0, 844.0];
+    let mut s = session(Platform::Android);
+    s.set_viewport(vp, [390, 844]).unwrap();
+    s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+    s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+    assert!(matches!(s.state().layer_tools.tool, LayerCanvasTool::Region { fill: true, .. }));
+    let cam0 = s.state.camera.clone();
+    let seq = [
+        (1u64, ContactPhase::Down, [120.0, 260.0], 10 * ms),
+        (2, ContactPhase::Down, [200.0, 260.0], 40 * ms),
+        (1, ContactPhase::Move, [80.0, 260.0], 60 * ms),
+        (2, ContactPhase::Move, [260.0, 260.0], 60 * ms),
+        (1, ContactPhase::Up, [80.0, 260.0], 80 * ms),
+        (2, ContactPhase::Up, [260.0, 260.0], 80 * ms),
+    ];
+    for (id, phase, pos, t) in seq {
+        let reply = s.canvas_touch_nav(id, phase, pos, vp, false, false, true, t, TouchCancelReason::Rollback).unwrap();
+        assert!(!reply.paint);
+    }
+    assert!(s.renderer_mut().region_requests.is_empty());
+    assert!((s.state.camera.zoom - cam0.zoom).abs() > 0.05);
+}
+
+#[test]
+fn r3_item5_exclusions_match_exact_hit_geometry_and_skip_without_phone_edge() {
+    use layer_core::authored::vector::{Anchor, Cap, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+    use std::sync::Arc;
+
+    let vp = [390.0, 844.0];
+    let mut s = session(Platform::Android);
+    s.set_viewport(vp, [390, 844]).unwrap();
+
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "vignette".into() } }).unwrap();
+    let center = s.filter_handle_overlay().expect("vignette handle").handles[0].logical;
+    let diag = [center[0] + 10.0, center[1] + 10.0];
+    let inside = [center[0] + 10.0, center[1]];
+    assert!(!s.object_touch_hit(diag));
+    assert!(s.object_touch_hit(inside));
+    let filter_hits = s.canvas_object_hits().expect("vignette hit snapshot");
+    assert!(!filter_hits.contains(diag), "14.1pt diagonal point outside 12pt handle radius must not hit");
+    assert!(filter_hits.contains(inside), "10pt point inside 12pt handle radius must hit");
+
+    let snap = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+    let published = snap.publish_session(&mut s, UiChange::default(), 0);
+    assert!(published.phone_sheet_edge_revision.is_none());
+    assert!(published.canvas_object_hits.is_none(), "snapshot must skip hits when no phone sheet edge is open");
+
+    let _ = s.discard_filter_trial();
+    s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+    s.state.camera.zoom = 1.0;
+    s.state.camera.rotation = 0.0;
+    s.state.camera.translation = [0.0, 0.0];
+    s.sync_camera();
+
+    s.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+    let vlayer = s.engine.document().working.occurrence.expect("vector layer");
+    for (label, cap, pt, expected_hit) in [
+        ("square_cap_(218,417)", Cap::Square, [218.0, 417.0], true),
+        ("butt_cap_(217,432)", Cap::Butt, [217.0, 432.0], false),
+        ("round_cap_(217,432)", Cap::Round, [217.0, 432.0], true),
+    ] {
+        let geometry = PathGeometry::new(vec![Subpath::new(&[
+            Anchor::corner([100.0, 432.0]),
+            Anchor::corner([200.0, 432.0]),
+        ], false)]).unwrap();
+        let stroke = Stroke { cap, ..Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 20.0) };
+        let path = Record::Path(PathItem::new(
+            ItemId(1),
+            Arc::new(geometry),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])),
+        ));
+        let edit = s.engine.document().vector_object_edit(vlayer, VectorObject::from_records(vec![path])).unwrap();
+        s.layer_edit(edit).unwrap();
+        let mut working = s.engine.document().working.clone();
+        working.vector_items = None;
+        s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+        let hits = s.canvas_object_hits().expect("vector hit snapshot");
+        assert_eq!(s.object_touch_hit(pt), expected_hit, "{label}: object_touch_hit");
+        assert_eq!(hits.contains(pt), expected_hit, "{label}: SharedHitTest::contains");
+    }
+
+    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    let sel = rectangle([100.0, 400.0, 200.0, 480.0]);
+    for (label, inverted, pt, expected_hit) in [
+        ("ordinary_sel_(200,432)", false, [200.0, 432.0], false),
+        ("inverted_sel_(200,432)", true, [200.0, 432.0], true),
+        ("ordinary_sel_(199,432)", false, [199.0, 432.0], true),
+        ("inverted_sel_(199,432)", true, [199.0, 432.0], false),
+    ] {
+        let mut working = s.engine.document().working.clone();
+        working.selection = Some(layer_core::Selection { inverted, ..sel.clone() });
+        s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+        let hits = s.canvas_object_hits().expect("selection hit snapshot");
+        assert_eq!(s.object_touch_hit(pt), expected_hit, "{label}: object_touch_hit");
+        assert_eq!(hits.contains(pt), expected_hit, "{label}: SharedHitTest::contains");
+    }
+
+    let mut working = s.engine.document().working.clone();
+    working.selection = Some(layer_core::Selection { inverted: true, ..sel.clone() });
+    s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+    let map = s.document_to_logical();
+    let hole_center = map(layer_core::Point { x: 150.0, y: 440.0 });
+    let outside_sel = map(layer_core::Point { x: 50.0, y: 100.0 });
+    assert!(!s.object_touch_hit(hole_center));
+    assert!(s.object_touch_hit(outside_sel));
+    let inv_hits = s.canvas_object_hits().expect("inverted selection hit snapshot");
+    assert!(!inv_hits.contains(hole_center), "center of inverted selection hole must not hit");
+    assert!(inv_hits.contains(outside_sel), "outside of inverted selection must hit");
+
+    let mut working = s.engine.document().working.clone();
+    working.selection = Some(sel);
+    s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+    s.state.camera.rotation = std::f32::consts::FRAC_PI_4;
+    let map = s.document_to_logical();
+    let corners = [[100.0, 400.0], [200.0, 400.0], [200.0, 480.0], [100.0, 480.0]].map(|[x, y]| map(layer_core::Point { x, y }));
+    let min_x = corners.iter().map(|c| c[0]).fold(f32::INFINITY, f32::min);
+    let min_y = corners.iter().map(|c| c[1]).fold(f32::INFINITY, f32::min);
+    let aabb_corner = [min_x + 2.0, min_y + 2.0];
+    assert!(!s.object_touch_hit(aabb_corner), "aabb corner outside rotated selection must miss object_touch_hit");
+    let rot_hits = s.canvas_object_hits().expect("rotated selection hit snapshot");
+    assert!(!rot_hits.contains(aabb_corner), "aabb corner outside rotated selection must not hit");
+
+    s.set_device_class(DeviceClass::Phone);
+    s.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }).unwrap();
+    let base_snap = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+    let open_snap = base_snap.publish_session(&mut s, UiChange::default(), 1);
+    assert!(open_snap.phone_sheet_edge_revision.is_some());
+    let first_hits = open_snap.canvas_object_hits.clone().expect("open phone sheet publishes hit snapshot");
+    let theme_change = s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    let reused_snap = open_snap.publish_session(&mut s, theme_change, 2);
+    let second_hits = reused_snap.canvas_object_hits.clone().expect("sheet still open");
+    assert_eq!(first_hits, second_hits, "unrelated UI change must reuse SharedHitTest Arc without rebuilding");
+    let close_change = s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+    let closed_snap = reused_snap.publish_session(&mut s, close_change, 3);
+    assert!(closed_snap.phone_sheet_edge_revision.is_none());
+    assert!(closed_snap.canvas_object_hits.is_none(), "closing phone sheet must clear canvas_object_hits to None");
+}
+
+#[test]
+fn r5_item4_vector_picking_bounds_candidates_by_chunks_reaching() {
+    use layer_core::authored::vector::{Anchor, Cap, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+    use std::sync::Arc;
+
+    let mut s = session(Platform::Android);
+    s.set_viewport([390.0, 844.0], [390, 844]).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+    s.state.camera.zoom = 1.0;
+    s.state.camera.rotation = 0.0;
+    s.state.camera.translation = [0.0, 0.0];
+    s.sync_camera();
+    s.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+    let vlayer = s.engine.document().working.occurrence.expect("vector layer");
+
+    let stroke = Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke {
+        cap: Cap::Butt,
+        ..Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 20.0)
+    })]));
+    let far_geom = Arc::new(PathGeometry::new(vec![Subpath::new(&[
+        Anchor::corner([100.0, 432.0]),
+        Anchor::corner([200.0, 432.0]),
+    ], false)]).unwrap());
+    let records: Vec<Record> = (1..=4096u64)
+        .map(|id| Record::Path(PathItem::new(ItemId(id), Arc::clone(&far_geom), Arc::clone(&stroke))))
+        .collect();
+    let obj = VectorObject::from_records(records);
+    assert_eq!(obj.chunks().len(), 64);
+
+    let edit = s.engine.document().vector_object_edit(vlayer, obj).unwrap();
+    s.layer_edit(edit).unwrap();
+    let mut working = s.engine.document().working.clone();
+    working.vector_items = None;
+    s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+
+    let vhit = s.vector_hit_snapshot().expect("vector hit snapshot");
+    let local_far = [350.0 - vhit.offset[0], 432.0 - vhit.offset[1]];
+    assert_eq!(super::canvas_hits::vector_candidate_paths(&vhit, local_far).count(), 0);
+    assert!(!s.canvas_object_hits().unwrap().contains([350.0, 432.0]));
+
+    let chunk_max_x = vhit.object.chunks()[0].summary().bounds.unwrap()[2];
+    let exact_edge = [chunk_max_x + vhit.reach, 432.0 - vhit.offset[1]];
+    assert_eq!(super::canvas_hits::vector_candidate_paths(&vhit, exact_edge).count(), 4096);
+
+    let near_geom = Arc::new(PathGeometry::new(vec![Subpath::new(&[
+        Anchor::corner([330.0, 432.0]),
+        Anchor::corner([340.0, 432.0]),
+    ], false)]).unwrap());
+    let mixed_records: Vec<Record> = (1..=4096u64)
+        .map(|id| {
+            let geom = if id > 4032 { Arc::clone(&near_geom) } else { Arc::clone(&far_geom) };
+            Record::Path(PathItem::new(ItemId(id), geom, Arc::clone(&stroke)))
+        })
+        .collect();
+    let mixed_obj = VectorObject::from_records(mixed_records);
+    assert_eq!(mixed_obj.chunks().len(), 64);
+
+    let edit = s.engine.document().vector_object_edit(vlayer, mixed_obj).unwrap();
+    s.layer_edit(edit).unwrap();
+    let vhit_mixed = s.vector_hit_snapshot().expect("mixed vector hit snapshot");
+    let local_near = [350.0 - vhit_mixed.offset[0], 432.0 - vhit_mixed.offset[1]];
+    let visited: Vec<u64> = super::canvas_hits::vector_candidate_paths(&vhit_mixed, local_near)
+        .map(|p| p.id.0)
+        .collect();
+    assert_eq!(visited.len(), 64);
+    assert!(visited.iter().all(|&id| id > 4032));
+    assert!(s.canvas_object_hits().unwrap().contains([350.0, 432.0]));
+
+    let local_butt_miss = [357.0 - vhit_mixed.offset[0], 432.0 - vhit_mixed.offset[1]];
+    assert_eq!(super::canvas_hits::vector_candidate_paths(&vhit_mixed, local_butt_miss).count(), 64);
+    assert!(!s.canvas_object_hits().unwrap().contains([357.0, 432.0]));
+}

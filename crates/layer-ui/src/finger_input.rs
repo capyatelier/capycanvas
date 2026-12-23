@@ -64,6 +64,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         contacts
     }
+    pub(super) fn abandon_touch_contacts(&mut self) -> Result<InputReply, String> {
+        let mut merged = InputReply::default();
+        for (id, position) in self.live_touch_contacts() {
+            let r = self.input(UiInput::Pointer { id, phase: ContactPhase::Cancel, kind: PointerKind::Touch, button: PointerButton::Primary, position, time_ns: 0 })?;
+            merged.change = merged.change.merged(r.change);
+            merged.cancel_paint |= r.cancel_paint;
+            merged.paint_cancelled |= r.paint_cancelled;
+        }
+        if self.finger.raw.is_some() || self.finger.has_contact() { self.withdraw_finger(&mut merged)?; }
+        if self.touch.contacts.active() { self.touch.clear(); }
+        Ok(merged)
+    }
     pub fn set_device_class(&mut self, device: DeviceClass) -> UiChange {
         self.finger.device = device;
         self.state.phone.device_class = device;
@@ -208,10 +220,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             UiInput::Blur => {
-                self.vector_taps.clear_all();
-                let _ = self.cancel_provisional_vector_anchor();
-                self.withdraw_finger(reply)?;
-                self.finger.rejected.clear();
+                if !self.finger.has_contact() {
+                    self.vector_taps.clear_all();
+                    let _ = self.cancel_provisional_vector_anchor();
+                }
                 self.finger.pen = None;
             }
             _ => (),

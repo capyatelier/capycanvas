@@ -88,7 +88,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && tool.selection_tool().is_none()
             && !matches!(tool, LayerCanvasTool::Crop | LayerCanvasTool::Ruler { .. })
     }
-    fn object_picking_enabled(&self) -> bool {
+    pub(super) fn object_picking_enabled(&self) -> bool {
         let tool = self.layer_interaction.tool;
         matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::Transform)
             && self.object_selection_enabled(tool)
@@ -146,11 +146,25 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn pointer64(&self, surface: [f32; 2]) -> [f64; 2] {
         self.state.camera.surface_to_document64(surface.map(f64::from))
     }
+    pub(super) fn hash_object_hits(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let bits = |f: Frame| (f.unit.0.map(f64::to_bits), f.pivot.map(f64::to_bits));
+        (self.objects.layer_move, self.objects.gesture.as_ref().map(|g| bits(g.frame.moved(g.delta))),
+            self.objects.frame.as_ref().map(|(_, r, f)| (*r, bits(*f)))).hash(h);
+    }
+
+    pub(super) fn object_hit_snapshot(&self) -> Option<super::canvas_hits::ObjectHit> {
+        if !self.object_picking_enabled() { return None; }
+        let (doc, frame) = (self.engine.document(), self.session_frame());
+        let mut handles: BTreeSet<_> = if frame.is_some() { self.selected_objects() } else { BTreeSet::new() };
+        handles.extend(doc.scene().order().iter().copied().filter(|&l| doc.layer_is_visible(l) && !doc.is_locked(l)).filter_map(|l| doc.scene().object_handle(l)));
+        let boxes: Vec<_> = handles.into_iter().filter_map(|h| Some((doc.object_document_affine(h)?.inverse()?, doc.scene().object(h)?.image.extent.map(f64::from)))).collect();
+        (frame.is_some() || !boxes.is_empty()).then_some((frame, f64::from(self.ruler_reach()), boxes))
+    }
+
+    #[cfg(test)]
     pub(super) fn object_touch_target(&self, position: [f32; 2]) -> bool {
-        self.object_picking_enabled() && {
-            let point = self.pointer64(position);
-            self.object_hit(point).is_some() || self.engine.document().pick_image_object(point).is_some()
-        }
+        self.object_hit_snapshot().is_some_and(|hit| super::canvas_hits::object_hit_contains(&hit, self.pointer64(position)))
     }
     pub(super) fn object_pen(&mut self, event: PenEvent) -> Result<bool, String> {
         if self.objects.gesture.as_ref().is_some_and(|gesture| gesture.nudge.is_some()) { self.finish_object_gesture(true)?; }

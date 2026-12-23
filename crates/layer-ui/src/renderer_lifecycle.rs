@@ -304,6 +304,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return Err("Wait for drawing capture before switching drawings".into());
         }
+        let abandoned = self.abandon_touch_contacts()?;
+        self.defer_publication(abandoned.change);
         let blurred = self.input(UiInput::Blur)?;
         self.defer_publication(blurred.change);
         self.end_color_contact();
@@ -544,7 +546,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// completed raster captures can supply recovery pixels.
     pub fn suspend_renderer(&mut self) -> Result<UiChange, String> {
         let interrupted_selection = self.painted_selections.busy();
-        let retired_regions = self.input(UiInput::Blur)?.change.regions;
+        let abandoned = self.abandon_touch_contacts()?;
+        let retired_regions = abandoned.change.regions | self.input(UiInput::Blur)?.change.regions;
         self.cancel_transform()?;
         self.engine.discard_unsubmitted_input();
         self.poll_file_boundary();

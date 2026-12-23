@@ -1436,11 +1436,12 @@ fn escape_leaves_selection_layers_and_masks_after_cancelling_a_gesture() {
 #[test]
 fn canvas_contacts_paint_nothing_and_draw_no_tool_cursor_while_the_title_bar_editor_is_open() {
     let mut s = session(Platform::Gtk);
-    let contact = |s: &mut UiSession<Recorder>, kind: PointerKind| s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [700., 500.], canvas: Some(kind) },
-        facts: ChromeFacts::default(),
-        viewport: [1400., 900.],
-    }).unwrap().handled;
+    let contact = |s: &mut UiSession<Recorder>, kind: PointerKind| {
+        let down = s.input(pointer_input(1, ContactPhase::Down, kind, PointerButton::Primary, [700., 500.], 1_000_000_000)).unwrap();
+        let active = s.interaction.pointer.is_some() || s.touch.is_active();
+        let _ = s.input(pointer_input(1, ContactPhase::Cancel, kind, PointerButton::Primary, [700., 500.], 1_001_000_000));
+        down.handled && !down.paint && !active
+    };
     let tool_cursor = |s: &mut UiSession<Recorder>| { s.cursor_input(Some(event(s, 1, PenPhase::Hover, 0.))); s.canvas_cursor().is_some() };
     for close in [HeaderAction::Edit { editing: false }, HeaderAction::Cancel] {
         assert!(!contact(&mut s, PointerKind::Pen), "the canvas takes the pen");

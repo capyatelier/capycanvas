@@ -1084,6 +1084,82 @@ where
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeClaim {
+    pub source: PointerSource,
+    pub axis: crate::GestureAxis,
+    pub revision: u64,
+    pub grip_binding: u64,
+    pub down_pos: [f32; 2],
+    pub down_ns: u64,
+    pub pos: [f32; 2],
+    pub input_ns: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_bound_pointer_begin<C, S, PK, PM>(
+    components: &mut Components<C>,
+    hits: &OwnedHits<C::Target, C::Key>,
+    state: &mut S,
+    scrolls: &[ScrollHitOffset],
+    claim: EdgeClaim,
+    viewport: [f32; 2],
+    now_ns: u64,
+    binding: ComponentHit<C>,
+    mut make_ctx: impl for<'a> FnMut(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
+) -> WindowOutcome<C::Msg>
+where
+    C: Component,
+    C::Target: Clone + PartialEq + Hash,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
+{
+    let mut out = WindowOutcome::default();
+    let lane = ContactLane::of(claim.source);
+    if !components.target_is_live(&binding.0.target) || components.has_lane_capture(lane) {
+        return out;
+    }
+    let make = |phase, pos, device_ns| {
+        let mut ev = PointerEvent::from_source(claim.source, phase, pos, viewport, now_ns)
+            .with_device_ns(device_ns)
+            .with_policy(components.gesture_policy())
+            .with_double_click(components.double_click_policy())
+            .with_display_density(components.display_density());
+        ev.gesture = Some(contact_gestures::Intent::Drag(claim.axis));
+        ev
+    };
+    let (down, moved) = (make(PointerPhase::Down, claim.down_pos, claim.down_ns), make(PointerPhase::Move, claim.pos, claim.input_ns));
+    let shell = state.as_mut();
+    let prev_cursor = shell.cursor_decision();
+    shell.focus_cursor_device(Some(claim.source));
+    let _ = shell.remember_pointer_position(&moved);
+    if shell.close_tooltip() {
+        out.popup_changed = true;
+        out.a11y_changed = true;
+    }
+    let before = components.interaction_snapshot();
+    let (mut upd, mut transition) = {
+        let mut ctx = make_ctx(state, scrolls);
+        components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), down, Some(binding.clone()))
+    };
+    if components.has_lane_capture(lane) {
+        let (step, next_tr) = {
+            let mut ctx = make_ctx(state, scrolls);
+            components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), moved, None)
+        };
+        upd.merge(step);
+        if transition == CaptureTransition::Unchanged && next_tr != CaptureTransition::Unchanged {
+            transition = next_tr;
+        }
+    }
+    let cursor = hits.declared_cursor(&binding.0.owner, &binding.0.target, claim.source);
+    let shell = state.as_mut();
+    shell.apply_capture_transition(transition, cursor, &mut out);
+    shell.invalidate_pointer_paint(components, &before, &mut out);
+    if shell.cursor_decision() != prev_cursor { out.cursor_changed = true; }
+    shell.apply_update(components, upd, &mut out);
+    out
+}
+
 pub fn dispatch_leave<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,

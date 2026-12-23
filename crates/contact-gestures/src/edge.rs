@@ -13,6 +13,22 @@ pub const fn inward_edge_reach(scrolls_along: bool) -> f32 {
     if scrolls_along { SCROLLING_EDGE_REACH } else { EDGE_REACH }
 }
 
+pub fn edge_claim(delta: [f32; 2], along: usize, closing_sign: Option<f32>, distance: f32) -> Option<bool> {
+    let along = along.min(1);
+    let main = delta[along];
+    let cross = delta[1 - along].abs();
+    let main_abs = main.abs();
+    if !main_abs.is_finite() || !cross.is_finite() || !distance.is_finite() {
+        return Some(false);
+    }
+    if main_abs < distance && cross < distance {
+        return None;
+    }
+    let aligned = main_abs >= distance && main_abs >= cross * 2.0;
+    let direction_ok = closing_sign.is_none_or(|sign| main * sign > 0.0);
+    Some(aligned && direction_ok)
+}
+
 pub trait EdgeAxes: Copy {
     fn axes(self) -> [bool; 2];
 }
@@ -85,14 +101,15 @@ impl<T: EdgeAxes> EdgeGrab<T> {
     }
 
     pub fn track(&mut self, point: [f32; 2]) -> EdgeGrabProgress<T> {
-        let travel = [0, 1].map(|i| (point[i] - self.origin[i]).abs());
+        let delta = [0, 1].map(|i| point[i] - self.origin[i]);
+        let travel = delta.map(f32::abs);
         let along = usize::from(travel[1] > travel[0]);
         if self.claimed.is_none() {
             self.claimed = match self.corner {
                 Some(corner) => (travel[0].hypot(travel[1]) >= EDGE_GRAB_DISTANCE).then_some(corner),
-                None => self.edges[along].filter(|_| travel[along] >= EDGE_GRAB_DISTANCE && travel[along] >= travel[1 - along] * 2.0),
+                None => self.edges[along].filter(|_| edge_claim(delta, along, None, EDGE_GRAB_DISTANCE) == Some(true)),
             };
-            self.heading = [0, 1].map(|i| (point[i] - self.origin[i]).signum());
+            self.heading = delta.map(f32::signum);
         }
         match self.claimed {
             Some(reach) => EdgeGrabProgress::Claimed(reach.target),
@@ -140,5 +157,23 @@ impl<T: EdgeAxes> EdgeMotion<T> {
         let elapsed_ms = std::time::Duration::from_nanos(now_ns.saturating_sub(start)).as_secs_f32() * 1000.;
         self.settled |= elapsed_ms >= EDGE_GRAB_CATCH_UP_MS;
         self.grab.position(self.point, elapsed_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_claim_checks_distance_two_to_one_ratio_direction_and_finiteness() {
+        assert_eq!(edge_claim([0.0, 11.9], 1, Some(1.0), EDGE_GRAB_DISTANCE), None);
+        assert_eq!(edge_claim([6.0, 12.0], 1, Some(1.0), EDGE_GRAB_DISTANCE), Some(true));
+        assert_eq!(edge_claim([6.1, 12.0], 1, Some(1.0), EDGE_GRAB_DISTANCE), Some(false));
+        assert_eq!(edge_claim([0.0, -12.0], 1, Some(1.0), EDGE_GRAB_DISTANCE), Some(false));
+        assert_eq!(edge_claim([0.0, -12.0], 1, None, EDGE_GRAB_DISTANCE), Some(true));
+        assert_eq!(edge_claim([-12.0, 5.0], 0, Some(-1.0), EDGE_GRAB_DISTANCE), Some(true));
+        assert_eq!(edge_claim([12.0, 0.0], 0, Some(-1.0), EDGE_GRAB_DISTANCE), Some(false));
+        assert_eq!(edge_claim([f32::NAN, 20.0], 1, None, EDGE_GRAB_DISTANCE), Some(false));
+        assert_eq!(edge_claim([0.0, 20.0], 1, None, f32::INFINITY), Some(false));
     }
 }

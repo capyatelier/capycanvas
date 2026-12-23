@@ -19,8 +19,8 @@ impl Looper {
         Ok(Self(looper))
     }
 
-    pub(crate) fn poll(&self) {
-        unsafe { ndk_sys::ALooper_pollOnce(-1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    pub(crate) fn poll(&self, timeout_ms: i32) {
+        unsafe { ndk_sys::ALooper_pollOnce(timeout_ms, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
     }
 }
 

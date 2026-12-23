@@ -748,23 +748,33 @@ impl UiOwned {
         self.route_presented_scene_at(pos, is_touch, |_| ()).ok()
     }
 
-    pub(crate) fn classify_presented_scene<T>(
+    fn pin_seq_locked(pins: &mut Vec<(u64, u32)>, seq: u64) {
+        if seq == 0 { return; }
+        if let Some((_, count)) = pins.iter_mut().find(|(s, _)| *s == seq) { *count = count.saturating_add(1); }
+        else { pins.push((seq, 1)); }
+    }
+
+    pub(crate) fn pin_presented_snapshot(&self) -> Arc<PresentedHitSnapshot> {
+        let mut pins = self.input_pins.lock().unwrap();
+        let snap = self.presented_hits.load_full();
+        Self::pin_seq_locked(&mut pins, snap.scene_seq);
+        snap
+    }
+
+    pub(crate) fn classify_presented_scene<T>(&self, classify: impl FnOnce(&Arc<PresentedHitSnapshot>) -> (T, bool)) -> T {
+        self.classify_presented_scene_in(None, classify)
+    }
+
+    pub(crate) fn classify_presented_scene_in<T>(
         &self,
+        snap: Option<&Arc<PresentedHitSnapshot>>,
         classify: impl FnOnce(&Arc<PresentedHitSnapshot>) -> (T, bool),
     ) -> T {
         let mut pins = self.input_pins.lock().unwrap();
-        let snap = self.presented_hits.load_full();
-        let (result, pin) = classify(&snap);
-        if pin {
-            let seq = snap.scene_seq;
-            if seq != 0 {
-                if let Some((_, count)) = pins.iter_mut().find(|(s, _)| *s == seq) {
-                    *count = count.saturating_add(1);
-                } else {
-                    pins.push((seq, 1));
-                }
-            }
-        }
+        let loaded;
+        let snap = match snap { Some(s) => s, None => { loaded = self.presented_hits.load_full(); &loaded } };
+        let (result, pin) = classify(snap);
+        if pin { Self::pin_seq_locked(&mut pins, snap.scene_seq); }
         result
     }
 
@@ -806,6 +816,41 @@ impl UiOwned {
 
     pub fn presented_scene_seq(&self) -> u64 {
         self.presented_hits.load().scene_seq
+    }
+}
+
+pub struct PinnedPresentation {
+    core: Arc<RuntimeCore>,
+    snapshot: Option<Arc<PresentedHitSnapshot>>,
+}
+
+impl PinnedPresentation {
+    pub fn pin(core: &Arc<RuntimeCore>) -> Self {
+        Self { core: Arc::clone(core), snapshot: Some(core.ui.pin_presented_snapshot()) }
+    }
+    pub(crate) fn from_pinned(core: &Arc<RuntimeCore>, snapshot: Arc<PresentedHitSnapshot>) -> Self {
+        Self { core: Arc::clone(core), snapshot: Some(snapshot) }
+    }
+    pub fn snapshot(&self) -> &Arc<PresentedHitSnapshot> { self.snapshot.as_ref().expect("active pinned presentation") }
+    pub(crate) fn into_snapshot_pinned(mut self) -> Arc<PresentedHitSnapshot> { self.snapshot.take().expect("active pinned presentation") }
+}
+
+impl std::fmt::Debug for PinnedPresentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedPresentation").field("scene_seq", &self.snapshot.as_ref().map(|s| s.scene_seq)).finish()
+    }
+}
+
+impl PartialEq for PinnedPresentation {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot.as_ref().zip(other.snapshot.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            || (self.snapshot.is_none() && other.snapshot.is_none())
+    }
+}
+
+impl Drop for PinnedPresentation {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() { self.core.ui.unpin_scene(snapshot.scene_seq, 1); }
     }
 }
 
@@ -1157,6 +1202,8 @@ pub enum ShellUiMsg {
         generation: u64,
     },
     TransientDismissed { generation: u64, input_ns: u64 },
+    ContentDismissed { generation: u64, input_ns: u64 },
+    EdgeClaimBegin { claim: ctk::EdgeClaim, presentation: Arc<PresentedHitSnapshot> },
     Key {
         key: ctk::KeyEvent,
         input_ns: u64,
@@ -1302,6 +1349,10 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
             }
             ShellUiMsg::TransientDismissed { generation, input_ns } =>
                 UiMsg::TransientDismissed { generation, input_ns },
+            ShellUiMsg::ContentDismissed { generation, input_ns } =>
+                UiMsg::ContentDismissed { generation, input_ns },
+            ShellUiMsg::EdgeClaimBegin { claim, presentation } =>
+                UiMsg::EdgeClaimBegin { claim, presentation },
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
             ShellUiMsg::Back { input_ns } => UiMsg::Back { input_ns },
             ShellUiMsg::BackGesture { phase, input_ns } => UiMsg::BackGesture { phase, input_ns },
@@ -1381,6 +1432,8 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         generation: u64,
     },
     TransientDismissed { generation: u64, input_ns: u64 },
+    ContentDismissed { generation: u64, input_ns: u64 },
+    EdgeClaimBegin { claim: ctk::EdgeClaim, presentation: Arc<PresentedHitSnapshot> },
     Key {
         key: ctk::KeyEvent,
         input_ns: u64,

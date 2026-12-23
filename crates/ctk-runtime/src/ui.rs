@@ -138,6 +138,8 @@ pub enum AppInput {
         generation: u64,
     },
     TransientDismissed { generation: u64, now_ns: u64 },
+    ContentDismissed { generation: u64, now_ns: u64 },
+    EdgeClaimBegin { claim: ctk::EdgeClaim, viewport: [f32; 2], presentation: Arc<crate::state::PresentedHitSnapshot>, now_ns: u64 },
     WindowFocus { focused: bool, now_ns: u64 },
     ContentFocus { now_ns: u64 },
     AccessibilityAction {
@@ -953,6 +955,19 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::TransientDismissed { generation, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::input(AppInput::TransientDismissed { generation, now_ns: now }, input_ns)
+            }
+            UiMsg::ContentDismissed { generation, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::ContentDismissed { generation, now_ns: now }, input_ns)
+            }
+            UiMsg::EdgeClaimBegin { claim, presentation } => {
+                let scene_seq = presentation.scene_seq;
+                self.latest_input_ns = self.latest_input_ns.max(claim.input_ns);
+                DispatchedMsg::pinned_input(
+                    AppInput::EdgeClaimBegin { claim, viewport: vp, presentation, now_ns: now },
+                    claim.input_ns,
+                    scene_seq,
+                )
             }
             UiMsg::Key { key, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
@@ -1892,6 +1907,8 @@ pub(crate) mod tests {
                     ("popup_dismissed", AppDirty { a11y: true, ..Default::default() }.into())
                 }
                 AppInput::TransientDismissed { .. } => ("transient_dismissed", InputOutcome::default()),
+                AppInput::ContentDismissed { .. } => ("content_dismissed", InputOutcome::default()),
+                AppInput::EdgeClaimBegin { .. } => ("edge_claim_begin", InputOutcome::default()),
                 AppInput::WindowFocus { .. } => ("window_focus", InputOutcome::default()),
                 AppInput::ContentFocus { .. } => ("content_focus", InputOutcome::default()),
                 AppInput::AccessibilityAction { .. } => (

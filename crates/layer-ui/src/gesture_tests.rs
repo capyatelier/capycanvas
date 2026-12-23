@@ -453,7 +453,11 @@ fn held_history_stops_for_motion_blur_and_custom_tap_actions() {
         s.frame(1_020_000_000, 1_020_000_000).unwrap();
         match case {
             0 => { finger(&mut s, 11, ContactPhase::Move, [450., 400.], 100); }
-            1 => { s.input(UiInput::Blur).unwrap(); }
+            1 => {
+                finger(&mut s, 10, ContactPhase::Cancel, [300., 400.], 100);
+                finger(&mut s, 11, ContactPhase::Cancel, [400., 400.], 100);
+                s.input(UiInput::Blur).unwrap();
+            }
             2 => { finger(&mut s, 11, ContactPhase::Cancel, [400., 400.], 100); }
             4 => { invoke(&mut s, CommandId::Eyedropper); }
             _ => (),
@@ -663,7 +667,10 @@ fn scrub_cancellation_and_ineligible_contacts_never_clear() {
         match case {
             0 => { finger(&mut s, 10, ContactPhase::Cancel, [360., 400.], 110); }
             1 => { finger(&mut s, 10, ContactPhase::Up, [360., 400.], 110); }
-            2 => { s.input(UiInput::Blur).unwrap(); }
+            2 => {
+                scrub_contacts(&mut s, ContactPhase::Cancel, [60., 0.], 110, 3);
+                s.input(UiInput::Blur).unwrap();
+            }
             3 => {
                 finger(&mut s, 10, ContactPhase::Up, [360., 400.], 110);
                 finger(&mut s, 10, ContactPhase::Down, [360., 400.], 120);
@@ -2622,4 +2629,72 @@ fn nonfinite_cancel_cancels_active_fill_gesture_without_blur() {
     assert_eq!(s.engine.document().artwork, art0);
     assert_eq!(s.engine.can_undo(), undo0);
     assert!(s.engine.document().working.selection.is_none());
+}
+
+#[test]
+fn r3_item2_isolated_blur_and_cancel_orders_keep_cancel_as_single_touch_rollback_owner() {
+    for blur_first in [false, true] {
+        let mut s = session(Platform::Android);
+        s.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::FingerDrawing,
+                value: PreferenceValue::Choice(1),
+            },
+        }).unwrap();
+        let send_finger = |s: &mut UiSession<Recorder>, phase: ContactPhase, pos: [f32; 2], ms: u64| {
+            let reply = s.input(pointer_input(1, phase, PointerKind::Touch, PointerButton::Primary, pos, ms * 1_000_000)).unwrap();
+            if reply.paint {
+                let pen_phase = match phase {
+                    ContactPhase::Down => PenPhase::Down,
+                    ContactPhase::Move => PenPhase::Move,
+                    ContactPhase::Up => PenPhase::Up,
+                    ContactPhase::Cancel => PenPhase::Cancel,
+                };
+                s.pen(PenEvent {
+                    device_id: 1,
+                    sequence: ms,
+                    timestamp_ns: ms * 1_000_000,
+                    view_revision: s.state.camera.revision,
+                    surface_position: Point { x: pos[0], y: pos[1] },
+                    pressure: if matches!(pen_phase, PenPhase::Down | PenPhase::Move) { 1.0 } else { 0.0 },
+                    tilt_radians: [0.0; 2],
+                    twist_radians: 0.0,
+                    distance: 0.0,
+                    phase: pen_phase,
+                    tool: layer_engine::ToolKind::Finger,
+                    flags: SampleFlags::PRIMARY,
+                });
+            }
+            reply
+        };
+
+        assert!(send_finger(&mut s, ContactPhase::Down, [195.0, 260.0], 10).paint);
+        assert!(send_finger(&mut s, ContactPhase::Move, [255.0, 300.0], 20).paint);
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.engine.has_active_stroke());
+
+        if blur_first {
+            let blur = s.input(UiInput::Blur).unwrap();
+            assert!(!blur.cancel_paint && !blur.paint_cancelled,
+                "Blur before Cancel must not withdraw a live finger stroke: cancel_paint={} paint_cancelled={}",
+                blur.cancel_paint, blur.paint_cancelled);
+            assert!(s.engine.has_active_stroke(), "live finger stroke must remain owned until ContactPhase::Cancel");
+            let cancel = send_finger(&mut s, ContactPhase::Cancel, [255.0, 300.0], 30);
+            assert!(cancel.cancel_paint && cancel.paint_cancelled,
+                "Cancel after Blur must own the single rollback: cancel_paint={} paint_cancelled={}",
+                cancel.cancel_paint, cancel.paint_cancelled);
+        } else {
+            let cancel = send_finger(&mut s, ContactPhase::Cancel, [255.0, 300.0], 30);
+            assert!(cancel.cancel_paint && cancel.paint_cancelled,
+                "Cancel before Blur must own the single rollback: cancel_paint={} paint_cancelled={}",
+                cancel.cancel_paint, cancel.paint_cancelled);
+            let blur = s.input(UiInput::Blur).unwrap();
+            assert!(!blur.cancel_paint && !blur.paint_cancelled,
+                "Blur after Cancel must not cancel again: cancel_paint={} paint_cancelled={}",
+                blur.cancel_paint, blur.paint_cancelled);
+        }
+        s.frame(30_000_000, 30_000_000).unwrap();
+        assert!(!s.engine.has_active_stroke());
+        assert_eq!(s.engine.metrics().committed_strokes, 0);
+    }
 }

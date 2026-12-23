@@ -15,7 +15,7 @@ fn malformed_chrome_contact_is_dropped_without_side_effects() {
         let mut s=session(platform);
         let before=serde_json::to_value(&s.state).unwrap();let checkpoint=s.engine.checkpoint();
         for position in [[f32::NAN,300.],[300.,f32::INFINITY]] {
-            let reply=s.input(UiInput::Chrome {event:ChromeEvent::Contact{position,canvas:Some(PointerKind::Mouse)},
+            let reply=s.input(UiInput::Chrome {event:ChromeEvent::Contact{position},
                 facts:ChromeFacts{popup_open:true,..Default::default()},viewport:[1200.,900.]}).unwrap();
             assert!(!reply.handled && !reply.dismiss_popups);
             assert_eq!(serde_json::to_value(&s.state).unwrap(),before);assert_eq!(s.engine.checkpoint(),checkpoint);
@@ -502,7 +502,10 @@ fn color_picker_hold_requires_a_live_unclaimed_single_touch() {
         match interruption {
             "up" => { picker_pointer(&mut s, 8, ContactPhase::Up, PointerKind::Touch, [250., 300.]); }
             "cancel" => { picker_pointer(&mut s, 8, ContactPhase::Cancel, PointerKind::Touch, [250., 300.]); }
-            "blur" => { s.input(UiInput::Blur).unwrap(); }
+            "blur" => {
+                picker_pointer(&mut s, 8, ContactPhase::Cancel, PointerKind::Touch, [250., 300.]);
+                s.input(UiInput::Blur).unwrap();
+            }
             "pen" => {
                 picker_pointer(&mut s, 50, ContactPhase::Down, PointerKind::Pen, [400., 400.]);
                 picker_pointer(&mut s, 50, ContactPhase::Up, PointerKind::Pen, [400., 400.]);
@@ -610,7 +613,6 @@ fn color_picker_size_and_style_are_settings_and_navigator_stays_navigation() {
         &mut s,
         ChromeEvent::Contact {
             position: [900., 20.],
-            canvas: None,
         },
         ChromeFacts::default(),
     );

@@ -1346,6 +1346,60 @@ impl PresentedMenu {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct PresentedEdgeCandidate {
+    pub revision: u64,
+    pub sheet_rect: Rect,
+    pub axis: u8,
+    pub closing_sign: f32,
+    pub reach: f32,
+    pub closing_only: bool,
+    pub grip_binding: u64,
+    pub touch_slop: f32,
+    pub hold_ns: u64,
+    pub exclusions: Option<display_geometry::SharedHitTest>,
+}
+
+impl PresentedEdgeCandidate {
+    pub fn strip_contains(&self, point: [f32; 2]) -> bool {
+        if self.sheet_rect.contains(point) { return false; }
+        let along = usize::from(self.axis != 0);
+        let [start, extent, cross, length] = if along == 0 {
+            [self.sheet_rect.x, self.sheet_rect.width, self.sheet_rect.y, self.sheet_rect.height]
+        } else {
+            [self.sheet_rect.y, self.sheet_rect.height, self.sheet_rect.x, self.sheet_rect.width]
+        };
+        if !(cross..=cross + length).contains(&point[1 - along]) { return false; }
+        let distance = if self.closing_sign > 0.0 { start - point[along] } else { point[along] - (start + extent) };
+        (0.0..=self.reach).contains(&distance)
+    }
+
+    pub fn excluded(&self, point: [f32; 2]) -> bool {
+        self.exclusions.as_ref().is_some_and(|e| e.contains(point))
+    }
+
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        self.strip_contains(point) && !self.excluded(point)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentedContentDismissal {
+    pub generation: u64,
+    pub outlines: Arc<[PopupOutline]>,
+    pub consume_mouse: bool,
+    pub consume_touch: bool,
+    pub consume_pen: bool,
+    pub pending_touch_chord: bool,
+    pub touch_slop: f32,
+}
+
+impl PresentedContentDismissal {
+    pub fn contains(&self, point: [f32; 2], curve: CornerCurve) -> bool {
+        self.outlines.iter().any(|outline| outline.contains(point, curve))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct HitTestRegions(
     pub Arc<[HitRegion]>,
     pub Option<NonmodalTransient>,
@@ -1355,6 +1409,8 @@ pub struct HitTestRegions(
     pub CornerCurve,
     pub Arc<[(ScrollId, Rect, [f32; 2])]>,
     pub bool,
+    pub Option<Box<PresentedEdgeCandidate>>,
+    pub Option<Box<PresentedContentDismissal>>,
 );
 
 impl Default for HitTestRegions {
@@ -1363,13 +1419,17 @@ impl Default for HitTestRegions {
 
 impl HitTestRegions {
     pub fn from_vec(regions: Vec<HitRegion>) -> Self {
-        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE, Arc::from([]), false)
+        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE, Arc::from([]), false, None, None)
     }
     pub fn with_corner_curve(mut self, curve: CornerCurve) -> Self { self.5 = curve; self }
     pub fn with_scroll_viewports(mut self, viewports: Vec<(ScrollId, Rect, [f32; 2])>) -> Self { self.6 = Arc::from(viewports); self }
     pub fn with_preferences_open(mut self, open: bool) -> Self { self.7 = open; self }
+    pub fn with_edge_candidate(mut self, candidate: Option<PresentedEdgeCandidate>) -> Self { self.8 = candidate.map(Box::new); self }
+    pub fn with_content_dismissal(mut self, dismissal: Option<PresentedContentDismissal>) -> Self { self.9 = dismissal.map(Box::new); self }
     pub fn corner_curve(&self) -> CornerCurve { self.5 }
     pub fn preferences_open(&self) -> bool { self.7 }
+    pub fn edge_candidate(&self) -> Option<&PresentedEdgeCandidate> { self.8.as_deref() }
+    pub fn content_dismissal(&self) -> Option<&PresentedContentDismissal> { self.9.as_deref() }
     pub fn popup_trigger_at(&self, point: [f32; 2]) -> bool { self.2.iter().any(|r| r.contains(point)) }
     pub fn pen_surface_at(&self, point: [f32; 2]) -> bool { self.3.iter().any(|r| r.contains(point)) }
     pub fn menu(&self) -> Option<&PresentedMenu> { self.4.as_ref() }

@@ -365,6 +365,7 @@ struct StartOptions {
     browser_lanes: Option<&'static [&'static str]>,
     unconfigured: bool,
     fail_workers: bool,
+    form_factor: Option<ctk_runtime::platform::FormFactor>,
 }
 
 impl OwnerFixture {
@@ -392,18 +393,32 @@ impl OwnerFixture {
         Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, Some(Arc::default()))
     }
 
-    pub(super) fn phone(initial_logical: [u32; 2]) -> Self {
-        Self::phone_launch(initial_logical, SystemSettings::default())
-    }
-
-    pub(super) fn phone_launch(initial_logical: [u32; 2], system: SystemSettings) -> Self {
+    pub(super) fn phone_device(initial_logical: [u32; 2], system: SystemSettings) -> Self {
         let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
         platform.system_settings().publish(system);
-        Self::start(initial_logical, None, platform, Some(layer_ui::Platform::Android), None)
+        Self::start_with(
+            initial_logical,
+            None,
+            platform,
+            Some(layer_ui::Platform::Android),
+            None,
+            StartOptions { form_factor: Some(ctk_runtime::platform::FormFactor::Phone), ..Default::default() },
+        )
     }
 
     pub(super) fn web(initial_logical: [u32; 2]) -> Self {
         Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Web), Some(Arc::default()))
+    }
+
+    pub(super) fn web_phone(initial_logical: [u32; 2]) -> Self {
+        Self::start_with(
+            initial_logical,
+            None,
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+            Some(layer_ui::Platform::Web),
+            Some(Arc::default()),
+            StartOptions { form_factor: Some(ctk_runtime::platform::FormFactor::Phone), ..Default::default() },
+        )
     }
 
     pub(super) fn web_without_workers(initial_logical: [u32; 2]) -> Self {
@@ -565,7 +580,7 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes, unconfigured, fail_workers } = options;
+        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes, unconfigured, fail_workers, form_factor } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
@@ -624,7 +639,7 @@ impl OwnerFixture {
             shell: Arc::new(DetachedShell(Arc::clone(&keys_handled))),
             initial_logical,
             initial_scale: 1.0,
-            form_factor: ctk_runtime::platform::FormFactor::Desktop,
+            form_factor: form_factor.unwrap_or(ctk_runtime::platform::FormFactor::Desktop),
             screen: None,
             memory_budget,
             non_canvas_focus: Arc::default(),

@@ -38,6 +38,8 @@ pub(super) struct SourceDrag {
     sets: bool,
 }
 
+pub(super) fn clone_disc_contains(c: Point, r: f32, p: Point) -> bool { (p.x - c.x).hypot(p.y - c.y) <= r }
+
 impl<R: CanvasRenderer> UiSession<R> {
     /// A retouching tool paints with the pen.
     pub(super) fn retouching(&self) -> bool {
@@ -70,17 +72,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         live.flatten().or(source.point)
     }
 
-    /// The disc's radius in document units.
-    fn disc_reach(&self) -> f32 {
-        let dpi = self.logical_viewport.map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]);
-        (DISC_RADIUS * dpi / self.state.camera.zoom).max(self.ruler_reach())
+    pub(super) fn disc_reach(&self) -> f32 {
+        (DISC_RADIUS * self.surface_scale() / self.state.camera.zoom).max(self.ruler_reach())
     }
 
-    /// Whether a contact at surface `position` lands on the source disc.
     pub(super) fn clone_disc_hit(&self, position: [f32; 2]) -> bool {
         self.clone_disc().is_some_and(|center| {
-            let p = self.surface_to_document(position);
-            (p.x - center.x).hypot(p.y - center.y) <= self.disc_reach()
+            clone_disc_contains(center, self.disc_reach(), self.surface_to_document(position))
         })
     }
 

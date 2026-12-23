@@ -79,18 +79,22 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn single_vector_layer(&self) -> Option<OccurrenceHandle> {
         self.editing_vector_layer().filter(|_| self.engine.document().layer_roots(self.selected_layers()).len() <= 1)
     }
-    fn vector_move_layer(&self) -> Option<OccurrenceHandle> {
+    pub(super) fn vector_move_layer(&self) -> Option<OccurrenceHandle> {
         self.single_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::Move)
     }
-    pub(super) fn vector_move_touch_target(&self, point: [f64; 2]) -> bool {
-        let Some(layer) = self.vector_move_layer().filter(|layer| !self.engine.document().is_locked(*layer)) else { return false };
-        let handle = self.vector_frame().and_then(|frame| frame.hit(point, f64::from(self.ruler_reach())));
-        if matches!(handle, Some(FrameHandle::Scale(_) | FrameHandle::Rotate)) { return true; }
-        let scene = self.engine.document().scene();
-        let Some(object) = scene.vector_layer(layer) else { return false };
-        let [ox, oy] = scene.occurrence_offset64(layer);
-        let slop = self.vector_pick_reach(layer_engine::ToolKind::Finger);
-        object.paths().any(|(_, path)| path.pickable() && path.hit([point[0] - ox, point[1] - oy], slop))
+    pub(super) fn vector_hit_snapshot(&self) -> Option<super::canvas_hits::VectorHit> {
+        let doc = self.engine.document();
+        let move_layer = self.vector_move_layer().filter(|layer| !doc.is_locked(*layer));
+        let points_layer = self.points_layer().filter(|layer| !doc.is_locked(*layer));
+        let layer = move_layer.or(points_layer)?;
+        let scene = doc.scene();
+        let object = scene.vector_layer(layer)?.clone();
+        let frame = move_layer.and_then(|_| self.vector_frame()).map(|f| (f, f64::from(self.ruler_reach())));
+        let (point_handles, edited_paths) = if points_layer.is_some() { self.vector_points_hit_data(&object) } else { (Vec::new(), Vec::new()) };
+        Some(super::canvas_hits::VectorHit {
+            object, offset: scene.occurrence_offset64(layer), reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
+            frame, point_handles, edited_paths,
+        })
     }
     pub(super) fn selected_vector_items(&self) -> Option<&VectorItemSelection> {
         let layer = self.single_vector_layer()?;

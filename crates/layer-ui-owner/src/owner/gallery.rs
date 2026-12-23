@@ -2275,7 +2275,7 @@ impl OwnerRuntime {
             self.publish_snapshot(discarded, SnapshotSource::Action);
         }
         self.abandon_content_touches();
-        self.apply_input(layer_ui::UiInput::Blur);
+        self.routed_blur();
         self.return_to_drawing_folder();
         self.gallery.state.rename = None;
         self.gallery.state.select_mode = false;
@@ -17678,18 +17678,62 @@ mod tests {
 
     #[test]
     fn resigning_active_ends_a_held_canvas_stroke_so_new_opens() {
+        use crate::capy_app::CapyContentSink;
         use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+        use ctk_runtime::router::{ContentEventSink, InputRouter, InputTimestamp, RouterInput, dispatch_content_action};
+        use ctk_runtime::state::{CompSender, SharedState, ShellUiSender};
+        struct Quiet;
+        impl ctk_runtime::platform::LoopWaker for Quiet { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (dir, roots) = temp_roots("held-stroke-lifecycle");
         let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
         assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed));
         create_named_drawing(&mut owner, "Held", None);
         assert!(settle_until(&mut owner, |owner| owner.frame_demand() == Demand::Wait));
-        for (phase, at) in [(ContactPhase::Down, [500.0, 400.0]), (ContactPhase::Move, [620.0, 440.0])] {
-            let time_ns = owner.clock.now_ns();
-            owner.send(OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: at, time_ns });
-            owner.turn();
-        }
+        let shared = Arc::new(SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
+        let (_ui_slot, ui_tx, _ui_rx) = crate::capy_app::test_ui_channel();
+        let mut router = InputRouter::new(
+            shared.runtime_core(),
+            CompSender::new(std::sync::mpsc::channel().0, Arc::new(Quiet)),
+            ShellUiSender::from_ui_tx(ui_tx),
+        );
+        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(
+            owner.sender(),
+            Arc::new(crate::capy_app::wayland_pen_device_info),
+        ));
+        let route = |router: &mut InputRouter, input: RouterInput| {
+            router.handle(input, |action| dispatch_content_action(Some(&sink), action));
+        };
+        let t0 = InputTimestamp::same(owner.clock.now_ns());
+        route(&mut router, RouterInput::PointerMove {
+            buttons: None,
+            position_logical: [500.0, 400.0],
+            scale: 1.0,
+            modifiers: ctk::KeyModifiers::default(),
+            time: t0,
+        });
+        route(&mut router, RouterInput::PointerButton {
+            button: ctk::MouseButton::Primary,
+            pressed: true,
+            scale: 1.0,
+            modifiers: ctk::KeyModifiers::default(),
+            press_grant: None,
+            time: t0,
+        });
+        owner.turn();
+        route(&mut router, RouterInput::PointerMove {
+            buttons: None,
+            position_logical: [620.0, 440.0],
+            scale: 1.0,
+            modifiers: ctk::KeyModifiers::default(),
+            time: InputTimestamp::same(owner.clock.now_ns()),
+        });
+        owner.turn();
         for state in [Lifecycle::Inactive, Lifecycle::Active] {
+            route(&mut router, RouterInput::Lifecycle {
+                state,
+                scale: 1.0,
+                time: InputTimestamp::same(owner.clock.now_ns()),
+            });
             owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(state)));
             owner.turn();
         }
@@ -18892,6 +18936,7 @@ mod tests {
                 route: ContactRoute::Direct,
                 gestures_only: false,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                navigation_only: false,
             }]));
             owner.turn();
         };
@@ -18920,6 +18965,85 @@ mod tests {
         touch(&mut owner, 73, ContactPhase::Cancel, [470.0, 430.0]);
         assert_eq!(owner.session().state().camera.view(), before_73.view(),
             "fresh-ID pan and Cancel after returning from Gallery must restore cleanly");
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_canvas_stationary_finger_on_parked_tab_retires_before_blur_for_later_pan_cancel() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        use layer_ui::{ContactPhase, FingerDrawing, PreferenceAction, PreferenceId, PreferenceValue};
+
+        let (dir, roots) = temp_roots("move-canvas-parked-tab");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("primary");
+        let fallback = dir.join("fallback");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Tab A", Some([512, 512]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        let tab_a = owner.runtime().drawing_tabs.selected();
+
+        create_named_drawing(&mut owner, "Tab B", Some([512, 512]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        let tab_b = owner.runtime().drawing_tabs.selected();
+        assert_ne!(tab_a, tab_b);
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+        owner.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::FingerDrawing,
+                value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|m| *m == FingerDrawing::MoveCanvas).unwrap() as u32),
+            },
+        });
+        owner.settle(32);
+
+        let touch = |owner: &mut OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2]| {
+            owner.clock.advance_ms(20);
+            let ns = owner.clock.now_ns();
+            owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                id,
+                phase,
+                position_physical: pos,
+                time: InputTimestamp::same(ns),
+                route: ContactRoute::Direct,
+                gestures_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                navigation_only: false,
+            }]));
+            owner.turn();
+        };
+
+        let cam0 = owner.session().state().camera.clone();
+        touch(&mut owner, 1, ContactPhase::Down, [400.0, 400.0]);
+        assert!(owner.session().has_live_content_touch());
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_b.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_b));
+        touch(&mut owner, 1, ContactPhase::Up, [400.0, 400.0]);
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+        assert!(!owner.session().has_live_content_touch());
+        assert_eq!(owner.session().state().camera.view(), cam0.view());
+
+        touch(&mut owner, 2, ContactPhase::Down, [400.0, 400.0]);
+        touch(&mut owner, 2, ContactPhase::Move, [470.0, 440.0]);
+        assert_ne!(owner.session().state().camera.view(), cam0.view());
+        touch(&mut owner, 2, ContactPhase::Cancel, [470.0, 440.0]);
+        assert_eq!(
+            owner.session().state().camera.view(),
+            cam0.view(),
+            "Move Canvas pan and Cancel after returning to tab parked with stationary finger 1 must restore original camera",
+        );
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

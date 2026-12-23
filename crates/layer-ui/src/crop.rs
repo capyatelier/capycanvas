@@ -134,7 +134,7 @@ impl CropFrame {
         let [w, h] = self.size;
         Affine([w, 0., 0., h, -w / 2., -h / 2.]).then(self.to_document())
     }
-    fn handles(self) -> impl Iterator<Item = ([f32; 2], Point)> {
+    pub(super) fn handles(self) -> impl Iterator<Item = ([f32; 2], Point)> {
         let (map, local) = (self.to_document(), self.local());
         HANDLES.into_iter().map(move |side| (side, map.map(local_handle(local, side))))
     }
@@ -170,9 +170,9 @@ enum CropDrag {
 }
 
 pub(super) struct CropSession {
-    frame: CropFrame,
+    pub(super) frame: CropFrame,
     portrait: bool,
-    straighten: bool,
+    pub(super) straighten: bool,
     drag: Option<CropDrag>,
     canvas: [u32; 2],
     previous: LayerCanvasTool,
@@ -565,14 +565,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.path.clear();
         self.layer_interaction.changed = true;
         true
-    }
-
-    /// Whether a finger at `position` lands on a crop handle. A finger inside
-    /// the frame pans and zooms, so the canvas stays navigable.
-    pub(super) fn crop_touch_hit(&self, position: [f32; 2]) -> bool {
-        let Some(session) = &self.operation.crop else { return false };
-        let p = self.state.camera.input_transform().map(Point { x: position[0], y: position[1] });
-        session.straighten || nearest_handle(session.frame.handles(), p, self.ruler_reach(), Affine::IDENTITY).is_some()
     }
 
     fn crop_overlay(&self) -> Option<CropOverlay> {

@@ -18,7 +18,7 @@ use ctk_runtime::platform::{
     SpawnedShell, ThreadLoopHost,
 };
 use ctk_runtime::router::{
-    ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput,
+    ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterInput,
 };
 use content_input::ContentBatch;
 use ctk_runtime::router::ContactInput;
@@ -27,7 +27,7 @@ use ctk_runtime::state::{
     ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use ctk_scene::{CursorIcon, Rect, Size};
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -204,6 +204,7 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         composed_keys: ComposedKeys::default(),
         presses: HashMap::new(),
         mouse_buttons_down: 0,
+        router_deadline_ns: None,
     };
     SHELL.with(|cell| *cell.borrow_mut() = Some(state));
     with_state(|state| state.publish_layout(uptime_ns()));
@@ -428,6 +429,7 @@ pub(crate) struct ShellState {
     composed_keys: ComposedKeys,
     presses: HashMap<u64, u64>,
     mouse_buttons_down: u8,
+    router_deadline_ns: Option<u64>,
 }
 
 impl ShellState {
@@ -491,9 +493,10 @@ impl ShellState {
         let previous = std::mem::replace(&mut self.lifecycle, lifecycle);
         if previous != lifecycle {
             let time = InputTimestamp::same(uptime_ns());
-            self.route(RouterInput::Lifecycle { state: lifecycle, scale: self.scale(), time });
+            let scale = self.scale();
+            self.route(RouterInput::Lifecycle { state: lifecycle, scale, time });
             if (previous == Lifecycle::Active) != (lifecycle == Lifecycle::Active) {
-                self.ui_tx.send(ShellUiMsg::WindowFocus(lifecycle == Lifecycle::Active));
+                self.route(RouterInput::WindowFocus { focused: lifecycle == Lifecycle::Active, scale, time });
             }
         }
     }
@@ -501,10 +504,6 @@ impl ShellState {
     fn bind_content_sink(&mut self, sink: Arc<dyn ContentEventSink>) {
         sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
         self.content_sink = Some(sink);
-    }
-
-    fn dispatch_router_action(&mut self, action: RouterAction) {
-        ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action);
     }
 
     pub(crate) fn ime(&self) -> &ImeComposer {
@@ -538,10 +537,22 @@ impl ShellState {
     }
 
     pub(crate) fn route(&mut self, input: RouterInput) {
-        let mut actions = Vec::new();
-        self.router.handle(input, |action| actions.push(action));
-        for action in actions {
-            self.dispatch_router_action(action);
+        let sink = self.content_sink.as_ref();
+        self.router.handle(input, |action| ctk_runtime::router::dispatch_content_action(sink, action));
+        let next = self.router.next_deadline_ns();
+        if next != self.router_deadline_ns {
+            self.router_deadline_ns = next;
+            if let Some(due) = next {
+                let delta = due.saturating_sub(uptime_ns()).min(i64::MAX as u64) as i64;
+                let _ = DispatchQueue::main().after(DispatchTime::NOW.time(delta), move || {
+                    with_state(|state| {
+                        if state.router_deadline_ns == Some(due) {
+                            state.router_deadline_ns = None;
+                            state.route(RouterInput::Tick { time_ns: uptime_ns() });
+                        }
+                    });
+                });
+            }
         }
     }
 
@@ -643,17 +654,14 @@ impl ShellState {
         }
         self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time });
         if pressed && button == ctk::MouseButton::Secondary {
-            let mut actions = Vec::new();
+            let sink = self.content_sink.as_ref();
             let handled = self.router.try_secondary_click(
                 ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
                 Some(position),
                 modifiers,
                 time_ns,
-                |action| actions.push(action),
+                |action| ctk_runtime::router::dispatch_content_action(sink, action),
             );
-            for action in actions {
-                self.dispatch_router_action(action);
-            }
             if handled {
                 return;
             }

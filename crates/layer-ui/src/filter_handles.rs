@@ -166,6 +166,8 @@ pub(super) fn append_gradient_axis_overlay(
     }
 }
 
+pub(super) fn filter_handle_contains(center: [f32; 2], at: [f32; 2]) -> bool { (at[0] - center[0]).hypot(at[1] - center[1]) <= super::rulers::HIT_DISTANCE }
+
 impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn filter_handle_dragging(&self) -> bool {
         self.filter_trial.as_ref().is_some_and(|trial| trial.handle_drag.is_some())
@@ -237,11 +239,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn filter_handle_hit(&self, position: [f32; 2]) -> Option<FilterHandle> {
         let overlay = self.filter_handle_overlay()?;
-        let dpi = self.logical_viewport.map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]);
+        let dpi = self.surface_scale();
         let at = [position[0] / dpi, position[1] / dpi];
-        overlay.handles.into_iter().find(|handle| {
-            (at[0] - handle.logical[0]).hypot(at[1] - handle.logical[1]) <= super::rulers::HIT_DISTANCE
-        })
+        overlay.handles.into_iter().find(|handle| filter_handle_contains(handle.logical, at))
     }
 
     pub(super) fn begin_filter_handle_contact(&mut self, id: u64, kind: PointerKind, position: [f32; 2]) -> bool {

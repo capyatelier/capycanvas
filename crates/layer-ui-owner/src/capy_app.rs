@@ -157,7 +157,6 @@ pub enum CapyUiEvent {
     GlassReady(bool),
     UploadsCancelled(Vec<TextureKey>),
     SnapScreenSwitch,
-    SheetEdge(layer_ui::SheetEdgeSample),
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
@@ -1032,6 +1031,7 @@ impl ContentEventSink for CapyContentSink {
                     time: contact.time,
                     gestures_only: contact.gestures_only,
                     cancel_reason: to_touch_cancel_reason(contact.cancel_reason),
+                    navigation_only: contact.navigation_only,
                 }).collect()));
             }
             RoutedContentEvent::Pinch {
@@ -1057,6 +1057,9 @@ impl ContentEventSink for CapyContentSink {
             RoutedContentEvent::PenSurfaceContact { batch } => {
                 let info = self.resolve_pen_info(batch.device());
                 self.owner.send(OwnerMsg::PenSurfaceContact { batch, info });
+            }
+            RoutedContentEvent::Blur => {
+                self.owner.send(OwnerMsg::Blur);
             }
             RoutedContentEvent::ContentGeometry { layout } => {
                 self.owner.send(OwnerMsg::CanvasGeometry { layout });
@@ -1397,6 +1400,15 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.dismiss_transient(Some(generation));
                 self.convert_outcome(out, now_ns)
             }
+            AppInput::ContentDismissed { generation, now_ns } => {
+                let out = self.host.dismiss_content(generation, now_ns);
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::EdgeClaimBegin { claim, viewport, presentation, now_ns } => {
+                let (scene_seq, captured) = input_geometry(Some(presentation.as_ref()));
+                let out = self.host.begin_edge_claim(claim, viewport, scene_seq, captured, now_ns);
+                self.convert_outcome(out, now_ns)
+            }
             AppInput::Drop { input: DropInput { phase, position_logical, kinds, payload, feedback, .. }, presentation, now_ns } => {
                 let drag = match phase {
                     _ if !kinds.contains(DataKinds::FILES) => FileDrag::Leave,
@@ -1430,7 +1442,6 @@ impl CtkApp for CapyCtkApp {
                 } else {
                     self.owner_keys.clear();
                     self.owner_repeat = None;
-                    outcome.push_action(CapyAction(OwnerMsg::Blur));
                 }
                 outcome
             }
@@ -1646,10 +1657,6 @@ impl CtkApp for CapyCtkApp {
                         rebuild: self.host.snap_screen_switch_for_input(),
                         ..Default::default()
                     },
-                    CapyUiEvent::SheetEdge(sample) => {
-                        let out = self.host.sheet_edge_contact(sample, now_ns);
-                        return NotifyOutcome::from(self.convert_outcome(out, now_ns));
-                    }
                     CapyUiEvent::QueryTarget(target, reply) => {
                         let _ = reply.send(self.host.target_rect(target));
                         AppDirty::default()

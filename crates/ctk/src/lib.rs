@@ -35,10 +35,11 @@ pub mod window_chrome;
 
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{
-    Axis as GestureAxis, DEFAULT_DOUBLE_TAP_NS, Intent as GestureIntent, MIN_DOUBLE_TAP_MS, MIN_DOUBLE_TAP_NS,
+    Axis as GestureAxis, CHORD_NS, DEFAULT_DOUBLE_TAP_NS, DEFAULT_HOLD_MS, DEFAULT_SLOP,
+    EDGE_GRAB_DISTANCE, Intent as GestureIntent, MIN_DOUBLE_TAP_MS, MIN_DOUBLE_TAP_NS,
     Phase as GesturePhase, Policy as GesturePolicy,
 };
-pub use contact_gestures::{EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, inward_edge_reach, outward_edge_reach};
+pub use contact_gestures::{EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, edge_claim, inward_edge_reach, outward_edge_reach};
 pub use async_results::{AsyncResult, AsyncResults};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeStep};
@@ -77,8 +78,8 @@ pub use hit::{
     ScrollBindings, in_scroll_hit_range, select_scrollable_index,
 };
 pub use host::{
-    EventOutcome, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
-    dispatch_accessibility_action, dispatch_component_input, dispatch_leave, dispatch_wheel,
+    EdgeClaim, EventOutcome, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
+    dispatch_accessibility_action, dispatch_bound_pointer_begin, dispatch_component_input, dispatch_leave, dispatch_wheel,
     dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, dispatch_timers_split, hover_popup_group, open_menu_popup,
     popup_pointer_click, popup_touch_action, step_popup_group,
 };

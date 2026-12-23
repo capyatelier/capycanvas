@@ -1531,7 +1531,7 @@ fn gradient_stop_color_edit_draws_on_first_canvas_drag_and_undoes_in_one_step() 
     let paint_before = s.engine.document().scene().paint_source(occ).unwrap().clone();
     assert!(!s.command(CommandId::Undo).enabled);
     let reply = s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [400.0, 400.0], canvas: Some(PointerKind::Mouse) },
+        event: ChromeEvent::Contact { position: [400.0, 400.0] },
         facts: ChromeFacts::default(),
         viewport,
     }).unwrap();
