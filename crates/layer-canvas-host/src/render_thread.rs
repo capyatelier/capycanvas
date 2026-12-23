@@ -10,7 +10,7 @@ use crate::{
 use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
 use layer_render::{
     BackendError, BrushSource, BrushSourceDelta, CanvasRenderer, CursorSegment, Dab, DabBatch, FrameDemand, FramePacket, HostImage,
-    ReadbackImage, TipOutline, ViewState,
+    InkFrame, ReadbackImage, TipOutline, ViewState,
 };
 use layer_render_wgpu::{Demand, DemandState, Head, Input, Outlook, Stamp, TargetRetention, ViewportPresenter, WgpuRasterizer, WorkerFacts};
 use ctk_loop::{ChannelSender, Handled, HostFrame, LoopBody, LoopHost, LoopStage, LoopWaker, RuntimeClock, ShellJoin};
@@ -74,6 +74,11 @@ struct NavigatorSurface {
 pub struct SurfaceProbeInfo {
     pub backend: String,
     pub adapter: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: String,
+    pub timestamp_queries: bool,
+    pub gpu_phases: bool,
     pub format: String,
     pub present_mode: String,
     pub buffer_extent: [u32; 2],
@@ -555,10 +560,14 @@ fn submit_ready_frame<R: CanvasRenderer>(
     packet: FramePacket<'_>,
     preview: Option<&layer_render::TransformPreview>,
     live_edit_frame: Option<layer_render::LiveEditFrame>,
+    ink: InkFrame,
     report: &FrameReport,
 ) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     let result = match renderer.submission_turn(packet, preview) {
-        layer_render::SubmissionTurn::Ready(ready) => renderer.submit_ready(ready, packet).map_err(|error| (None, error)),
+        layer_render::SubmissionTurn::Ready(ready) => {
+            renderer.set_ink(ink);
+            renderer.submit_ready(ready, packet).map_err(|error| (None, error))
+        }
         layer_render::SubmissionTurn::Held => return std::task::Poll::Pending,
         layer_render::SubmissionTurn::Refused(refusal, error) => Err((Some(refusal), error)),
     };
@@ -578,7 +587,7 @@ fn submit_ready_frame<R: CanvasRenderer>(
 fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, report: &FrameReport, candidates: &mut LiveCandidatePresentation)
     -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     loop {
-        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), frame.live_edit_frame, report) {
+        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), frame.live_edit_frame, frame.ink, report) {
             std::task::Poll::Ready(Ok(Some(refusal))) => match frame.refuse(report, refusal) {
                 std::task::Poll::Ready(true) => {},
                 std::task::Poll::Ready(false) => {
@@ -759,7 +768,9 @@ struct Frame {
     pending_rasters: PendingRasters,
     memory_refusals: u64,
     held: layer_render_wgpu::HeadHold,
-    #[cfg(any(test, feature = "test-support"))]
+    ink: InkFrame,
+    draw: u64,
+    #[cfg(any(test, feature = "bench"))]
     queued_ns: u64,
 }
 #[derive(Default)]
@@ -806,6 +817,13 @@ impl Frame {
         let withdrew = layer_render::withdraw_stroke(&mut self.batches, &mut dabs, stroke, drew);
         if withdrew {
             self.dabs = Arc::from(dabs);
+            let InkFrame { mark, canvas_update, final_stroke } = self.ink;
+            let painted = mark.is_some_and(|mark| mark.stroke != stroke);
+            self.ink = InkFrame {
+                mark: mark.filter(|_| painted),
+                canvas_update: canvas_update && painted,
+                final_stroke: final_stroke.filter(|settled| *settled != stroke),
+            };
         }
         withdrew
     }
@@ -822,6 +840,7 @@ impl Frame {
             self.dabs = Arc::from([]);
             self.restore_rasters.clear();
             self.live_edit_frame = None;
+            self.ink = InkFrame::default();
             return true;
         }
         let mut refusals = report.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1379,6 +1398,7 @@ struct WorkerSlots {
     presented: PresentedSlot,
     navigator: NavigatorSlot,
     report: Arc<FrameReport>,
+    probe: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
 }
 
 /// Two in-flight paint frames, including the frame being presented. GTK never
@@ -1391,7 +1411,7 @@ pub struct RenderWorker {
     navigator: NavigatorSlot,
     navigator_sent: Option<NavigatorTarget>,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
-    latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
+    ink: InkFrame,
     transition: Option<CanvasTransition>,
     retirement: Option<crate::retirement::Retirement>,
     overlays: Arc<Overlays>,
@@ -1421,6 +1441,7 @@ pub struct RenderWorker {
     pub view_color: crate::display_color::ViewColor,
     first_frame_sent: bool,
     sent: Option<FrameAim>,
+    draws: u64,
     submit_refused: AtomicBool,
     launch_requested: Option<LaunchRequest>,
     launch_presented: Vec<LaunchRequest>,
@@ -1522,19 +1543,20 @@ impl RenderWorker {
                 present_mode: "Mailbox".into(),
                 buffer_extent: extent,
                 maximum_frame_latency: 2,
-                swap_chain_addresses: Vec::new(),
+                ..SurfaceProbeInfo::default()
             });
         }
     }
     pub fn surface_probe_info(&self) -> Option<SurfaceProbeInfo> { self.probe_info.lock().ok()?.clone() }
     pub fn switch_extent(&self) -> Option<[u32; 2]> {
+        let drawable = |[w, h]: &[u32; 2]| *w > 0 && *h > 0;
         self.surface_probe_info()
             .map(|info| info.buffer_extent)
-            .or_else(|| self.transition.as_ref().map(|t| t.extent))
-            .filter(|[w, h]| *w > 0 && *h > 0)
+            .filter(drawable)
+            .or_else(|| self.transition.as_ref().map(|t| t.extent).filter(drawable))
     }
-    pub fn set_latency_trace(&self, trace: Option<Arc<crate::latency_trace::LatencyTrace>>) {
-        self.latency_trace.set(trace);
+    pub fn set_recorder(&self, recorder: Option<Arc<crate::frame_record::FrameRecorder>>) {
+        self.clock.set_recorder(recorder);
     }
     fn chrome_presentation(&self) -> ChromePresentation {
         ChromePresentation {revision:self.chrome,surround:self.surround,
@@ -1677,11 +1699,12 @@ impl RenderWorker {
         let worker_presented = renderer.presented.clone();
         let worker_navigator = renderer.navigator.clone();
         let worker_probe_info = renderer.probe_info.clone();
-        let worker_latency_trace = renderer.latency_trace.clone();
         if let Some(transition) = &transition { transition.listen(renderer.commands.clone()); }
         let preparation = Arc::new(PreparationSignal::new(waker.clone()));
         #[cfg(any(test, feature = "test-support"))]
-        let worker_stats = renderer.stats.clone();
+        let worker_stats = Some(renderer.stats.clone());
+        #[cfg(all(feature = "bench", not(any(test, feature = "test-support"))))]
+        let worker_stats = None;
         let exited = Arc::new(AtomicBool::new(false));
         let worker_exited = exited.clone();
         let task_waker = ctk_loop::task_waker(waker.clone());
@@ -1703,6 +1726,7 @@ impl RenderWorker {
                     presented: worker_presented,
                     navigator: worker_navigator,
                     report: worker_report.clone(),
+                    probe: worker_probe_info,
                 };
                 let opening = Worker::new(WorkerHost {
                     platform, parent, transition, chrome: chrome.clone(), runtime: worker_wait.clock.clone(),
@@ -1716,8 +1740,6 @@ impl RenderWorker {
                     }
                 }
                 let mut worker = opening?;
-                worker.probe_info = worker_probe_info;
-                worker.latency_trace = worker_latency_trace;
                 worker.bind_preparation(preparation);
                 worker.run(
                     (&worker_receiver, &chrome_requests, &worker_reply),
@@ -1725,7 +1747,7 @@ impl RenderWorker {
                     &count,
                     &worker_report,
                     &worker_wait,
-                    #[cfg(any(test, feature = "test-support"))]
+                    #[cfg(any(test, feature = "bench"))]
                     worker_stats,
                 ).await
             };
@@ -1784,7 +1806,7 @@ impl RenderWorker {
             navigator: Arc::default(),
             navigator_sent: None,
             probe_info: Arc::default(),
-            latency_trace: Arc::default(),
+            ink: InkFrame::default(),
             transition: None,
             retirement: None,
             overlays: Arc::default(),
@@ -1816,6 +1838,7 @@ impl RenderWorker {
             view_color: Default::default(),
             first_frame_sent: false,
             sent: None,
+            draws: 0,
             submit_refused: AtomicBool::new(false),
             launch_requested: None,
             launch_presented: Vec::new(),
@@ -1940,6 +1963,9 @@ impl RenderWorker {
     }
     pub fn aim(&self) -> FrameAim {
         self.aim
+    }
+    pub fn last_draw(&self) -> u64 {
+        self.draws
     }
     pub fn take_sent(&mut self) -> Option<FrameAim> {
         self.sent.take()
@@ -2280,6 +2306,9 @@ impl CanvasRenderer for RenderWorker {
     }
     fn set_shared_dabs(&mut self, dabs: Option<Arc<[Dab]>>) {
         self.shared_dabs = dabs;
+    }
+    fn set_ink(&mut self, ink: InkFrame) {
+        self.ink = ink;
     }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.report.take_live_edit_outcome()
@@ -2691,7 +2720,9 @@ impl CanvasRenderer for RenderWorker {
             chrome: self.chrome_presentation(),
             aim: self.aim,
             held: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
+            ink: std::mem::take(&mut self.ink),
+            draw: self.draws + 1,
+            #[cfg(any(test, feature = "bench"))]
             queued_ns: (self.platform.monotonic_ns)(),
         };
         self.in_flight.fetch_add(1, Ordering::Release);
@@ -2713,6 +2744,7 @@ impl CanvasRenderer for RenderWorker {
             view: packet.view, geometry, cursor: self.cursor.clone(), picker: self.picker,
         });
         let aim = frame.aim;
+        self.draws = frame.draw;
         if let Err(e) = self.send(Command::Frame(Box::new(frame), presentation)) {
             self.in_flight.fetch_sub(1, Ordering::Release);
             self.wake.canvas_frames_submitted(1);
@@ -2959,7 +2991,7 @@ struct Worker {
     elevated_idle_deadline_ns: Option<u64>,
     navigator: NavigatorSurface,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
-    latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
+    drawn: u64,
     picker: Option<layer_render::ColorPickerOverlay>,
     cursor: Vec<CursorSegment>,
     overviews: Vec<layer_render_wgpu::OverviewPlacement>,
@@ -3009,7 +3041,7 @@ impl Worker {
         count: &Arc<AtomicUsize>,
         report: &Arc<FrameReport>,
         wait: &WorkerWait,
-        #[cfg(any(test, feature = "test-support"))] worker_stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
+        #[cfg(any(test, feature = "bench"))] worker_stats: Option<Arc<std::sync::Mutex<crate::timing::Stats>>>,
     ) -> Result<(), String> {
         let reply = &Replies { sender: reply.clone(), wake: self.wake.clone(), status: self.presented_chrome.clone() };
         if reply.send(Reply::Initialized(
@@ -3021,7 +3053,7 @@ impl Worker {
             return Ok(());
         }
         self.report_display(reply)?;
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "bench"))]
         let mut timing = crate::timing::Timing::new(self.renderer.device(), worker_stats, self.platform);
         let mut telemetry_enabled = false;
         let mut startup_input = None;
@@ -3143,7 +3175,7 @@ impl Worker {
                 }
             }
             let admitted = admit_frame(None, &mut pending_frames,
-                |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
+                |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "bench"))] &mut timing))?;
             self.flush_brush_source_deltas(reply)?;
             if admitted != 0 {
                 last_canvas_frame = self.runtime.now_ns();
@@ -3546,14 +3578,14 @@ impl Worker {
                     if self.host_frame().is_some() {
                         self.pending_present = true;
                     } else {
-                        self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                        self.present(FrameAim::default(), #[cfg(any(test, feature = "bench"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
                         self.sync_presented_drawing(report);
                     }
                 }
                 Command::Frame(frame, _) => {
                     self.chrome_requests.considered(frame.input_order);
                     let admitted = admit_frame(Some(frame), &mut pending_frames,
-                        |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
+                        |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "bench"))] &mut timing))?;
                     self.flush_brush_source_deltas(reply)?;
                     if admitted != 0 {
                         last_canvas_frame = self.runtime.now_ns();
@@ -3676,7 +3708,7 @@ impl Worker {
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
-        WorkerSlots { presented, navigator, report }: WorkerSlots,
+        WorkerSlots { presented, navigator, report, probe }: WorkerSlots,
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
@@ -3819,7 +3851,7 @@ impl Worker {
         presenter.adopt_held(held);
         renderer.set_tab_switch_fading(presenter.tab_switch_fading());
         clock.set_present_timing(PresentTiming::for_surface(config.present_mode, platform.ink));
-        Ok(Self {
+        let worker = Self {
             clock,
             runtime,
             #[cfg(target_arch = "wasm32")]
@@ -3862,8 +3894,8 @@ impl Worker {
             wake,
             presented,
             navigator: NavigatorSurface { target: None, presenter: None, texture: None, slot: navigator, revision: 0 },
-            probe_info: Arc::default(),
-            latency_trace: Arc::default(),
+            probe_info: probe,
+            drawn: 0,
             picker: None,
             cursor: Vec::new(),
             overviews: Vec::new(),
@@ -3893,7 +3925,9 @@ impl Worker {
             report,
             live_candidates: LiveCandidatePresentation::default(),
             rendered_live_preview: None,
-        })
+        };
+        worker.record_probe([0, 0], Vec::new());
+        Ok(worker)
     }
     fn live_preview_invalidated(&self) -> bool {
         self.rendered_live_preview.is_some_and(|a| a.0 <= self.report.invalidated_live_attempt.load(Ordering::Acquire))
@@ -4137,7 +4171,7 @@ impl Worker {
         let chrome_present = chrome_unshown && (self.geometry_changed || chrome_alone);
         if canvas_present || chrome_present {
             self.deferred_chrome_deadline = None;
-            self.present(self.pending_aim, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+            self.present(self.pending_aim, #[cfg(any(test, feature = "bench"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
             if !self.pending_present { self.pending_aim = FrameAim::default(); }
         } else {
             self.deferred_chrome_deadline = (!self.hidden && self.child.attached() && chrome_unshown && !chrome_alone)
@@ -4184,7 +4218,14 @@ impl Worker {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
     }
+    fn record_settlement(&mut self) {
+        if let Some(stroke) = self.renderer.take_settled_final() {
+            let at = (self.drawn, (self.platform.monotonic_ns)());
+            self.clock.recorder().with(|recorder| recorder.settled(stroke, at));
+        }
+    }
     fn report_frame(&mut self, report: &FrameReport) -> Outlook {
+        self.record_settlement();
         let showing = self.renderer.showing_drawing();
         let navigator = self.renderer.showing_navigator();
         let drawing_changed = report.showing_drawing.swap(showing, Ordering::AcqRel) != showing;
@@ -4318,7 +4359,7 @@ impl Worker {
         frame: &mut Frame,
         startup: &layer_render_wgpu::StartupProgress,
         report: &FrameReport,
-        #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
+        #[cfg(any(test, feature = "bench"))] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
         let notices = self.preparation_notices();
         let withdrew = frame.withdraw_refused(report, self.live_candidates.failed);
@@ -4331,9 +4372,9 @@ impl Worker {
             if self.head(frame, startup, false) != Head::Drawable || frame.waits_for_raster() && !self.renderer.raster_ready() {
                 return Ok(false);
             }
-            #[cfg(any(test, feature = "test-support"))]
-            timing.begin(frame.queued_ns);
-            self.draw(frame, notices, report, #[cfg(any(test, feature = "test-support"))] timing)
+            #[cfg(any(test, feature = "bench"))]
+            timing.begin(frame.queued_ns, self.clock.recorder().with(|recorder| recorder.flags().detail).unwrap_or(false));
+            self.draw(frame, notices, report, #[cfg(any(test, feature = "bench"))] timing)
         };
         if !matches!(drawn, Ok(false)) && !frame.restore_rasters.is_empty() {
             let refused = layer_render::refuse_wet_restores(&mut self.renderer, &frame.restore_rasters);
@@ -4355,7 +4396,7 @@ impl Worker {
     fn publish_chrome(&mut self, #[cfg(any(test, feature = "test-support"))] queued_frames_at_admission: usize) -> Result<(), String> {
         self.apply_pending_chrome()?;
         if self.chrome.needs_publication() && self.renderer.has_presentable_frame() {
-            self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
+            self.present(FrameAim::default(), #[cfg(any(test, feature = "bench"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
         }
         Ok(())
     }
@@ -4520,7 +4561,7 @@ impl Worker {
         frame: &mut Frame,
         notices: u64,
         report: &FrameReport,
-        #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
+        #[cfg(any(test, feature = "bench"))] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
         if let Some(failure) = self.watch.failure() {
             return Err(failure);
@@ -4531,8 +4572,14 @@ impl Worker {
             self.apply_pending_chrome()?;
             self.apply_presentation()?;
         }
-        #[cfg(any(test, feature = "test-support"))]
-        timing.rendering(&self.renderer);
+        #[cfg(any(test, feature = "bench"))]
+        let bench = self.clock.recorder().with(|recorder| recorder.flags());
+        #[cfg(any(test, feature = "bench"))]
+        self.renderer.set_profile(bench.map(|flags| flags.profile));
+        #[cfg(any(test, feature = "bench"))]
+        self.clock.recorder().with(|recorder| recorder.work_before(|| self.renderer.work_counters()));
+        #[cfg(any(test, feature = "bench"))]
+        timing.rendering(&mut self.renderer, bench.is_some_and(|flags| flags.detail));
         self.renderer
             .resize_surface(frame.view.width_px, frame.view.height_px)
             .map_err(error)?;
@@ -4567,6 +4614,7 @@ impl Worker {
                 return Ok(true);
             },
         }
+        self.drawn = frame.draw;
         if let Some(attempt) = frame.live_preview_attempt() {
             if frame.commit_rasters { self.rendered_live_preview = Some(attempt); }
             if attempt.0 <= report.invalidated_live_attempt.load(Ordering::Acquire) {
@@ -4585,7 +4633,7 @@ impl Worker {
         if self.renderer.has_pending_submission() { frame.pending_rasters.0.clear(); }
         #[cfg(any(test, feature = "test-support"))]
         timing.photo_frame(frame.scene.view());
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "bench"))]
         timing.mark(0);
         if !frame.present {return Ok(true);}
         if ink_draw {
@@ -4603,7 +4651,7 @@ impl Worker {
             } else {
                 self.present(
                     frame.aim,
-                    #[cfg(any(test, feature = "test-support"))]
+                    #[cfg(any(test, feature = "bench"))]
                     Some(timing),
                     #[cfg(any(test, feature = "test-support"))]
                     None,
@@ -4810,18 +4858,7 @@ impl Worker {
                 Vec::new()
             }
         };
-        let adapter_info = self.renderer.adapter().get_info();
-        if let Ok(mut slot) = self.probe_info.lock() {
-            *slot = Some(SurfaceProbeInfo {
-                backend: format!("{:?}", adapter_info.backend),
-                adapter: adapter_info.name,
-                format: format!("{:?}", self.config.format),
-                present_mode: format!("{:?}", self.config.present_mode),
-                buffer_extent: [self.config.width, self.config.height],
-                maximum_frame_latency: self.config.desired_maximum_frame_latency,
-                swap_chain_addresses,
-            });
-        }
+        self.record_probe([self.config.width, self.config.height], swap_chain_addresses);
         self.clock
             .set_present_timing(PresentTiming::for_surface(self.config.present_mode, self.platform.ink));
         self.surface_configured = true;
@@ -4829,10 +4866,30 @@ impl Worker {
         self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
     }
 
+    fn record_probe(&self, buffer_extent: [u32; 2], swap_chain_addresses: Vec<String>) {
+        let adapter_info = self.renderer.adapter().get_info();
+        if let Ok(mut slot) = self.probe_info.lock() {
+            *slot = Some(SurfaceProbeInfo {
+                backend: format!("{:?}", adapter_info.backend),
+                vendor: adapter_info.vendor,
+                device: adapter_info.device,
+                driver: format!("{} {}", adapter_info.driver, adapter_info.driver_info).trim().to_owned(),
+                timestamp_queries: self.renderer.device().features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+                gpu_phases: self.renderer.times_gpu_phases(),
+                adapter: adapter_info.name,
+                format: format!("{:?}", self.config.format),
+                present_mode: format!("{:?}", self.config.present_mode),
+                buffer_extent,
+                maximum_frame_latency: self.config.desired_maximum_frame_latency,
+                swap_chain_addresses,
+            });
+        }
+    }
+
     fn present(
         &mut self,
         aim: FrameAim,
-        #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
+        #[cfg(any(test, feature = "bench"))] timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
         if let Some(transition) = &self.transition {
@@ -4875,7 +4932,7 @@ impl Worker {
                 ComposedPresent::Canvas(view) => {
                     let (has_still, _, has_elevated) = frame_chrome_flags(&frame);
                     if self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated) {
-                        self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                        self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                     }
                 }
                 ComposedPresent::Wait => self.pending_present = false,
@@ -4893,7 +4950,7 @@ impl Worker {
         if !self.chrome.can_present() { return Ok(()); }
         if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(());}
         let Some(view) = self.last_view.filter(|_| self.canvas_handoff_ready()) else { return Ok(()); };
-        self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         Ok(())
     }
 
@@ -4960,22 +5017,22 @@ impl Worker {
         view: ViewState,
         composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
         aim: FrameAim,
-        #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
+        #[cfg(any(test, feature = "bench"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
         let present_mode = self.presentation.mode(self.presented_view, view, self.canvas_shown());
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "bench"))]
         let acquired = match timing.as_deref_mut() {
             Some(timing) => timing.acquire(|| self.acquire_target(view, present_mode))?,
             None => self.acquire_target(view, present_mode)?,
         };
-        #[cfg(not(any(test, feature = "test-support")))]
+        #[cfg(not(any(test, feature = "bench")))]
         let acquired = self.acquire_target(view, present_mode)?;
         let Some(surface) = acquired else {
             self.pending_present = true;
             return Ok(false);
         };
-        self.publish_inner(surface, composed, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        self.publish_inner(surface, composed, aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         Ok(true)
     }
 
@@ -5043,7 +5100,7 @@ impl Worker {
         target: AcquiredCanvasTarget,
         composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
         aim: FrameAim,
-        #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
+        #[cfg(any(test, feature = "bench"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
@@ -5076,9 +5133,9 @@ impl Worker {
                 (!self.overviews.is_empty()).then(|| self.renderer.canvas_preview_revision()),
             );
         }
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(timing) = &timing {
-            timing.encoded(&mut encoder);
+        #[cfg(any(test, feature = "bench"))]
+        if let Some(timing) = &mut timing {
+            timing.encoded(&mut self.renderer, &mut encoder);
         }
         let commands = encoder.finish();
         if self.chrome.first == FirstChrome::Granted {
@@ -5086,7 +5143,7 @@ impl Worker {
             self.child.initial_commit();
         }
         let _ = self.child.geometry(self.geometry.expect("rendered geometry"));
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "bench"))]
         if let Some(timing) = &timing {
             timing.mark(1);
         }
@@ -5094,8 +5151,12 @@ impl Worker {
             self.presenter.commit_present(false);
             return Ok(());
         }
+        self.record_settlement();
+        let submit_ns = (self.platform.monotonic_ns)();
+        let ticket = self.clock.recorder().with(|recorder| recorder.begin((self.drawn, submit_ns), self.renderer.take_composed_ink())).flatten();
+        let present_id = ticket.map_or(0, |ticket| ticket.id);
         self.renderer.submit_commands([commands]);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "bench"))]
         if let Some(timing) = &timing {
             timing.mark(2);
         }
@@ -5107,13 +5168,13 @@ impl Worker {
             self.child.launch_frame(completion);
         }
         let ink = self.presented_view.is_none_or(|presented| presented == camera);
-        let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), ..FrameFeedback::new(aim) };
+        let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), present_id, ..FrameFeedback::new(aim) };
         let readiness = (aim.period_ns != 0).then(|| feedback.clone());
         #[cfg(any(test, feature = "test-support"))]
         self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), composed.as_ref().map_or(self.chrome.requested, |(_, f)| f.revision), queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]
         self.child.feedback(0, feedback);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "bench"))]
         if let Some(timing) = &timing {
             timing.mark(3);
         }
@@ -5124,6 +5185,12 @@ impl Worker {
         if let Some(frame) = readiness.clone() {
             let (clock, now_ns) = (self.clock.clone(), self.platform.monotonic_ns);
             self.renderer.on_gpu_done(move || clock.frame_ready(&frame, now_ns()));
+        } else {
+            #[cfg(any(test, feature = "bench"))]
+            if present_id != 0 {
+                let (clock, now_ns) = (self.clock.clone(), self.platform.monotonic_ns);
+                self.renderer.on_gpu_done(move || clock.gpu_done(present_id, now_ns()));
+            }
         }
         let presented = match target {
             AcquiredCanvasTarget::Surface(surface_texture) => {
@@ -5195,7 +5262,19 @@ impl Worker {
             layer_render_wgpu::performance_trace::counter(c"Capy live edit presented empty", count);
         }
         let presented_ns = (self.platform.monotonic_ns)();
-        self.latency_trace.record_present(presented_ns);
+        if let Some(ticket) = ticket {
+            self.clock.recorder().with(|recorder| recorder.handed(ticket.id, presented, presented_ns));
+            #[cfg(any(test, feature = "bench"))]
+            if ticket.detail {
+                let (counters, submission) = (self.renderer.work_counters(), self.renderer.submitted_updates());
+                let phases: Vec<_> = self.renderer.take_profiled_phases().into_iter()
+                    .map(|(submission, phase, elapsed_ns)| crate::frame_record::PhaseSample { submission, phase, elapsed_ns }).collect();
+                self.clock.recorder().with(|recorder| {
+                    recorder.work(ticket.id, counters, submission);
+                    recorder.phases(&phases);
+                });
+            }
+        }
         self.clock.submitted(presented_ns);
         if let Some(state) = composed.as_ref().and_then(|(_, frame)| frame.chrome.as_ref()) {
             if self.chrome.first == FirstChrome::Granted {
@@ -5210,9 +5289,9 @@ impl Worker {
             if self.chrome.first == FirstChrome::Visible { self.presented_chrome.publish(revision); }
             if self.chrome.first == FirstChrome::Submitted { notify_chrome_ready(&self.wake, &self.presented_chrome); }
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "bench"))]
         if let Some(timing) = timing {
-            timing.end(&self.renderer);
+            timing.end(&mut self.renderer, ticket.map(|ticket| (self.clock.clone(), ticket.id)));
         }
         self.pending_present = !presented || (self.launch_frame.waiting() && self.last_view.is_some());
         if presented {
@@ -5515,7 +5594,9 @@ mod live_edit_presentation_tests {
             pending_rasters: PendingRasters::default(),
             memory_refusals: 0,
             held: layer_render_wgpu::HeadHold::default(),
-            #[cfg(any(test, feature = "test-support"))]
+            ink: InkFrame::default(),
+            draw: 0,
+            #[cfg(any(test, feature = "bench"))]
             queued_ns: 0,
         };
         let report = super::FrameReport::default();

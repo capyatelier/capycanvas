@@ -7,6 +7,7 @@ description = "Portable input, brush, document orchestration, and render submiss
 license.workspace = true
 
 [features]
+bench = []
 prediction-bench = []
 
 [dependencies]

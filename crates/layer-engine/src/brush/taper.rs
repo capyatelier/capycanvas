@@ -967,6 +967,10 @@ impl HeldStroke {
         self.released
     }
 
+    pub(crate) fn released_points(&self) -> usize {
+        self.released.checked_sub(1).map_or(0, |last| self.cuts[last] as usize)
+    }
+
     pub(crate) fn stage(&mut self, generator: &mut DabGenerator, dabs: impl IntoIterator<Item = Dab>, end: u32) {
         let first = self.records.len();
         self.open.records += generator.records.len();

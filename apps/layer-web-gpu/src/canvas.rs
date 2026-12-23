@@ -32,7 +32,7 @@ pub fn platform() -> CanvasPlatform {
         },
         swap_chain_addresses: |_| Vec::new(),
         monotonic_ns: ctk_web::now_ns,
-        thread_cpu_ms: || 0.,
+        thread_cpu_ms: None,
         frames_in_flight: 2,
         release_after_gpu: false,
         ink: InkPresentation::Retained,

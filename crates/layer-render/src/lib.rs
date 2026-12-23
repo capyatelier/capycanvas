@@ -1443,6 +1443,47 @@ impl StampDisplay {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InkMark {
+    pub stroke: StrokeId,
+    pub through_ns: u64,
+}
+
+impl InkMark {
+    pub fn advanced(previous: Option<Self>, next: Option<Self>) -> Option<Self> {
+        match (previous, next) {
+            (Some(previous), Some(next)) if previous.stroke == next.stroke => {
+                Some(Self { through_ns: previous.through_ns.max(next.through_ns), ..previous })
+            }
+            (previous, next) => next.or(previous),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InkFrame {
+    pub mark: Option<InkMark>,
+    pub canvas_update: bool,
+    pub final_stroke: Option<StrokeId>,
+}
+
+impl InkFrame {
+    pub fn composed(self, next: Self) -> Self {
+        let mark = InkMark::advanced(self.mark, next.mark);
+        let final_stroke = self.final_stroke.max(next.final_stroke);
+        if mark.map(|mark| mark.stroke) != self.mark.map(|mark| mark.stroke) {
+            return Self { mark, final_stroke, ..next };
+        }
+        Self { mark, canvas_update: self.canvas_update || next.canvas_update, final_stroke }
+    }
+
+    pub fn take_presented(&mut self) -> Self {
+        let presented = *self;
+        *self = Self { mark: self.mark, ..Self::default() };
+        presented
+    }
+}
+
 /// Borrowed for one synchronous renderer call. A deferred renderer must copy
 /// the small records it needs after return; canvas pixels remain GPU-owned.
 #[derive(Clone, Copy, Debug)]
@@ -2166,6 +2207,7 @@ pub trait CanvasRenderer {
     fn set_live_edit_frame(&mut self, _frame: Option<LiveEditFrame>) {}
     fn set_scene_preview_active(&mut self, _active: bool) {}
     fn set_shared_dabs(&mut self, _dabs: Option<std::sync::Arc<[Dab]>>) {}
+    fn set_ink(&mut self, _ink: InkFrame) {}
     fn take_live_edit_outcome(&mut self) -> Option<LiveEditOutcome> { None }
     fn has_live_edit_outcomes(&self) -> bool { false }
     fn expedite_pending_merge(&mut self) {}
@@ -2393,6 +2435,17 @@ impl std::error::Error for BackendError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_composed_present_keeps_a_stroke_s_final_under_the_next_stroke_s_mark() {
+        let mark = |stroke, through_ns| Some(InkMark { stroke: StrokeId(stroke), through_ns });
+        let last = InkFrame { mark: mark(1, 40), canvas_update: true, final_stroke: Some(StrokeId(1)) };
+        let next = InkFrame { mark: mark(2, 60), canvas_update: true, final_stroke: None };
+        assert_eq!(last.composed(next), InkFrame { mark: mark(2, 60), canvas_update: true, final_stroke: Some(StrokeId(1)) });
+        let mut presented = last.composed(next);
+        presented.take_presented();
+        assert_eq!(presented, InkFrame { mark: mark(2, 60), ..Default::default() }, "a present hands its final on once");
+    }
 
     #[test]
     fn a_turned_second_tip_hit_reaches_its_image_corners() {

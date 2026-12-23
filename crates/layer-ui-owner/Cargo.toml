@@ -6,7 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-test-support = ["layer-canvas-host/test-support"]
+bench = ["layer-canvas-host/bench", "layer-engine/bench"]
+test-support = ["bench", "layer-canvas-host/test-support"]
 
 [dependencies]
 layer-core = { path = "../layer-core" }
@@ -37,6 +38,7 @@ pollster = "0.4"
 layer-workspace = { path = "../layer-workspace", features = ["native"] }
 
 [dev-dependencies]
+layer-engine = { path = "../layer-engine", features = ["bench"] }
 ctk-headless = { path = "../ctk-headless" }
 ctk-runtime = { path = "../ctk-runtime", features = ["test-support"] }
 layer-core = { path = "../layer-core", features = ["test-support"] }

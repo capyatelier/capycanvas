@@ -616,6 +616,12 @@ impl DabGenerator {
         if let InputPipeline::Ordered(o) = &mut self.input { Arc::make_mut(o).set_destep_until(cut); }
     }
     pub(crate) fn is_ordered(&self) -> bool { self.path.ctx.is_some() }
+    pub(crate) fn holds_contacts(&self) -> bool {
+        !self.pending_contacts.is_empty()
+    }
+    pub(crate) fn staged_from_micros(&self) -> Option<u32> {
+        self.path.taper.as_ref()?.poses.front().map(|pending| pending.pose.point.elapsed_micros)
+    }
     pub(crate) fn pen_up_settlement_micros(&self, brush: &BrushSnapshot, awaiting_sensor: bool) -> u32 {
         match self.input {
             InputPipeline::Causal(_) => smoothing::pen_up_settlement_micros(&brush.stabilization, awaiting_sensor),

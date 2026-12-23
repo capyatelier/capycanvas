@@ -132,7 +132,8 @@ impl GpuApp {
         let owner_slot = platform.loop_host().register(MODEL_STAGE, "ctk-owner")?;
         let canvas_platform = services.canvas_platform();
         let ui_clock = Arc::new(FrameClockAdapter(Arc::new(FrameClock::default())));
-        let thread_cpu_ms = Arc::new(canvas_platform.thread_cpu_ms);
+        let thread_cpu_ms = canvas_platform.thread_cpu_ms;
+        let thread_cpu_ms = Arc::new(move || thread_cpu_ms.map_or(0., |thread_cpu_ms| thread_cpu_ms()));
         let config = ShellLaunchConfig {
             app_id: app_id.to_owned(),
             title: "Capy Canvas".into(),

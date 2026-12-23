@@ -1,6 +1,6 @@
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 
-pub fn platform(qpc_now_ns: fn() -> u64, thread_cpu_ms: fn() -> f64) -> CanvasPlatform {
+pub fn platform(qpc_now_ns: fn() -> u64) -> CanvasPlatform {
     CanvasPlatform {
         instance_descriptor,
         hdr_color_space: (
@@ -11,7 +11,7 @@ pub fn platform(qpc_now_ns: fn() -> u64, thread_cpu_ms: fn() -> f64) -> CanvasPl
         configure_surface,
         swap_chain_addresses: dx12_swap_chain_addresses,
         monotonic_ns: qpc_now_ns,
-        thread_cpu_ms,
+        thread_cpu_ms: None,
         frames_in_flight: 1,
         release_after_gpu: true,
         ink: InkPresentation::Retained,

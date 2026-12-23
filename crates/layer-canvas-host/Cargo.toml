@@ -6,7 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-test-support = ["layer-render-wgpu/test-support"]
+bench = ["layer-render-wgpu/bench"]
+test-support = ["bench", "layer-render-wgpu/test-support"]
 
 [dependencies]
 ctk-loop = { path = "../ctk-loop" }
@@ -25,4 +26,4 @@ pollster = "0.4"
 [dev-dependencies]
 layer-core = { path = "../layer-core", features = ["test-support"] }
 layer-engine = { path = "../layer-engine" }
-layer-render-wgpu = { path = "../layer-render-wgpu", features = ["test-support"] }
+layer-render-wgpu = { path = "../layer-render-wgpu", features = ["test-support", "bench"] }

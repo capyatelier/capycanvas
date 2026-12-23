@@ -7,6 +7,7 @@
 mod brush;
 mod canvas;
 mod feedback;
+mod ink_ledger;
 mod input;
 mod live_edit;
 mod selection_stroke;
@@ -23,6 +24,8 @@ pub mod prediction_bench;
 pub mod recording;
 
 pub use brush::{DabGenerator, can_taper, ordered_filter, supports_timed_emission, supports_tip_variation};
+#[cfg(feature = "bench")]
+pub use canvas::CommitRecord;
 pub use canvas::{written_paint, CanvasEngine, EngineError, EngineMetrics, LiquifyMember, LiquifyTarget, ScenePreview, StrokeRefusal, WetCapture, WetCaptureError};
 pub use feedback::{FeedbackConfigError, InstantFeedbackConfig};
 pub use input::{

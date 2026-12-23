@@ -10,7 +10,7 @@ mod host {
     use layer_windows_common::photo_reader;
     use crate::storage;
     use ctk_win32::{
-        OpenFileHandler, SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, claim_or_forward, thread_cpu_ms,
+        OpenFileHandler, SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, claim_or_forward,
     };
     use layer_ui::Platform;
     use layer_ui_owner::{
@@ -76,7 +76,7 @@ mod host {
         }
 
         fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
-            layer_windows_common::canvas::platform(ctk_win32::qpc_now_ns, thread_cpu_ms)
+            layer_windows_common::canvas::platform(ctk_win32::qpc_now_ns)
         }
 
         fn workspace_store(&self) -> Option<layer_ui_owner::HostStore> {
@@ -104,7 +104,7 @@ mod host {
             }
         }
 
-        fn on_latency_trace(&self, trace: &layer_canvas_host::latency_trace::LatencyTrace) {
+        fn on_latency_trace(&self, trace: &layer_canvas_host::frame_record::FrameRecorder) {
             let window_id = self.window_id.load(Ordering::Acquire);
             let prefix = storage::latency_trace_prefix(std::process::id(), window_id);
             if let Ok(cwd) = std::env::current_dir()

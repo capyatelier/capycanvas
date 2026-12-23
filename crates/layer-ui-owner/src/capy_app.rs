@@ -291,7 +291,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     fn on_launch_probe(&self, _probe: LaunchProbeInfo) {}
     fn remember_theme(&self, _theme: layer_ui::Theme) {}
-    fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
+    fn on_latency_trace(&self, _trace: &layer_canvas_host::frame_record::FrameRecorder) {}
     fn photo_decoder(&self) -> layer_host::photo_reader::Decoder { layer_host::photo_reader::local }
     fn photo_layers_decoder(&self) -> layer_host::photo_reader::LayeredDecoder { layer_host::photo_reader::local_layers }
     fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder { layer_host::photo_reader::local_preview }

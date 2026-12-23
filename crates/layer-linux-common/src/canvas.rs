@@ -19,7 +19,7 @@ pub fn platform() -> CanvasPlatform {
         },
         swap_chain_addresses: |_| Vec::new(),
         monotonic_ns: crate::clock::monotonic_ns,
-        thread_cpu_ms: crate::clock::thread_cpu_ms,
+        thread_cpu_ms: Some(crate::clock::thread_cpu_ms),
         frames_in_flight: 2,
         release_after_gpu: false,
         ink: InkPresentation::Retained,

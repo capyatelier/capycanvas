@@ -1302,6 +1302,29 @@ fn a_surface_validation_failure_names_the_device_error_behind_it() {
 }
 
 #[test]
+fn trimming_a_refused_stroke_keeps_the_ink_of_the_stroke_that_survives() {
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let target = document.working.target.unwrap();
+    let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
+    let dabs = [layer_render::Dab::second_tip(layer_core::Point { x: 4., y: 4. }, [2.; 2], [1., 0.], 0, 0.); 2];
+    let batch = |stroke: u64, first_dab: u32| DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(stroke), target, kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: first_dab == 0, stroke_end: first_dab == 0, held_preview: false, first_dab, dab_count: 1, first_stroke_dab: 0, style: style.clone(), damage: Default::default() };
+    let survivor = layer_render::InkMark { stroke: layer_core::StrokeId(8), through_ns: 40 };
+    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
+    worker.set_ink(InkFrame { mark: Some(survivor), canvas_update: true, final_stroke: Some(layer_core::StrokeId(7)) });
+    worker.submit(FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &dabs, dab_batches: &[batch(7, 0), batch(8, 1)], restore_rasters: &[], stamp_publication: None, reset_layers: false, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut carrier = queued_frame(&commands);
+    assert_eq!(carrier.refuse(&worker.report, layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0, hits: 0 }), std::task::Poll::Ready(true));
+    assert_eq!(carrier.ink, InkFrame { mark: Some(survivor), canvas_update: true, final_stroke: None });
+}
+
+#[test]
 fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet() {
     use layer_core::authored::{Occurrence, OccurrenceContent, PaintSource, PortableId};
     let (mut worker, commands, _chrome, _reply) = channels(Default::default());
@@ -2931,7 +2954,7 @@ fn astra8_a_head_held_on_its_compile_is_not_retried_by_unrelated_wakes_and_enter
     let mut pending = VecDeque::from([queued_frame(&commands)]);
     let startup = layer_render_wgpu::StartupProgress::COMPLETE;
     let report = FrameReport::default();
-    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Arc::default(), CanvasPlatform::test());
+    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Some(Arc::default()), CanvasPlatform::test());
     let paused = worker.renderer.hold_compiles();
     let mut wake = |worker: &mut Worker, pending: &mut VecDeque<Box<Frame>>| {
         admit_frame(None, pending, |frame| worker.draw_ready_frame(frame, &startup, &report, &mut timing)).unwrap()
@@ -2960,6 +2983,73 @@ fn astra8_a_head_held_on_its_compile_is_not_retried_by_unrelated_wakes_and_enter
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(pending.is_empty(), "the head enters once its pipelines compile");
+}
+
+#[test]
+fn only_a_detail_present_times_its_render_cpu_and_its_drawn_gpu_work() {
+    use crate::frame_record::{BenchFlags, FrameRecorder, ShownSource};
+    let mut harness = QuietWorker::start([64, 64], false);
+    let recorder = Arc::new(FrameRecorder::idle());
+    harness.worker.clock.set_recorder(Some(recorder.clone()));
+    let drawn = |harness: &QuietWorker| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !harness.worker.frames_drawn() {
+            assert!(std::time::Instant::now() < deadline, "the worker draws its frames");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let mut rows = Vec::new();
+    for (detail, x) in [(false, 1.), (true, 2.)] {
+        drawn(&harness);
+        recorder.arm(1, 1, 4, BenchFlags { detail, profile: false });
+        harness.view.document_to_surface[4] = x;
+        harness.submit_doc(&[], false);
+        let draw = harness.worker.last_draw().to_string();
+        drawn(&harness);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !recorder.complete(ShownSource::GpuDone) {
+            assert!(std::time::Instant::now() < deadline, "the present's GPU work completes");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let drain = recorder.drain(ShownSource::GpuDone);
+        let header = crate::frame_record::BENCH_FRAMES_HEADER.trim_end().split(',').collect::<Vec<_>>();
+        let at = |name: &str| header.iter().position(|column| *column == name).unwrap();
+        let row = drain.frames_csv.lines().map(|row| row.split(',').collect::<Vec<_>>()).find(|row| row[at("frame")] == draw).expect("the drawn frame is presented");
+        rows.push((row[at("render_cpu_ms")].is_empty(), row[at("gpu_ms")].parse::<f64>().is_ok()));
+    }
+    let timestamps = harness.worker.surface_probe_info().expect("the worker records its adapter as it opens").timestamp_queries;
+    harness.stop();
+    assert_eq!(rows, [(true, false), (false, timestamps)], "a minimal present samples no render CPU and times no GPU work");
+}
+
+#[test]
+fn a_present_records_its_submission_before_its_gpu_completion_and_its_display() {
+    use crate::frame_record::{BenchFlags, FrameRecorder};
+    let mut harness = QuietWorker::start([64, 64], false);
+    let recorder = Arc::new(FrameRecorder::idle());
+    harness.worker.clock.set_recorder(Some(recorder.clone()));
+    recorder.arm(1, 1, 4, BenchFlags::default());
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    harness.present_ms.store(2, Ordering::Release);
+    harness.view.document_to_surface[4] = 1.;
+    harness.submit_doc(&[], false);
+    harness.presented_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let shown = FrameFeedback { present_id: 1, ..FrameFeedback::new(Default::default()) };
+    harness.worker.clock.presented((harness.worker.platform.monotonic_ns)(), 16_666_667, &shown);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !recorder.complete(crate::frame_record::ShownSource::GpuDone) {
+        assert!(std::time::Instant::now() < deadline, "the present's GPU completion arrives");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let drain = recorder.drain(crate::frame_record::ShownSource::GpuDone);
+    harness.stop();
+    let column = |name: &str| {
+        let at = crate::frame_record::BENCH_FRAMES_HEADER.trim_end().split(',').position(|column| column == name).unwrap();
+        drain.frames_csv.lines().map(|row| row.split(',').nth(at).unwrap().parse::<u64>().unwrap()).collect::<Vec<_>>()
+    };
+    let (submit, done, shown) = (column("submit_ns"), column("gpu_done_ns"), column("shown_ns"));
+    assert_eq!(column("present_id"), [1], "{}", drain.frames_csv);
+    assert!(done[0] >= submit[0] && shown[0] >= submit[0], "the GPU finished at {} and the display showed it at {} before its submission at {}", done[0], shown[0], submit[0]);
 }
 
 struct SetClock(Arc<std::sync::atomic::AtomicU64>);
@@ -4586,6 +4676,40 @@ impl BrowserScene {
 }
 
 #[test]
+fn a_deferred_browser_present_records_the_newest_drawn_ink_once() {
+    let mut s = BrowserScene::new();
+    s.serial(true);
+    let mut w = s.spawn(None, None);
+    s.prepare_doc(&mut w, true);
+    s.settle(&mut w);
+    let recorder = Arc::new(crate::frame_record::FrameRecorder::idle());
+    w.worker.set_recorder(Some(recorder.clone()));
+    recorder.arm(7, 2, 16, crate::frame_record::BenchFlags::default());
+    let ink = |ms: u64| InkFrame { mark: Some(layer_render::InkMark { stroke: layer_core::StrokeId(1), through_ns: ms * 1_000_000 }), canvas_update: true, final_stroke: None };
+
+    s.serial(true);
+    for (ms, at) in [(1, [0., 0.]), (2, [32., 64.])] {
+        w.worker.set_ink(ink(ms));
+        s.dab(&mut w, 1, at, [0., 1., 0., 1.]);
+    }
+    while w.body.render() == ctk_loop::RUN_AGAIN {}
+    assert_eq!(s.presents(), 1);
+    w.worker.set_ink(ink(3));
+    s.dab(&mut w, 1, [0., 0.], [1., 0., 0., 1.]);
+    assert_eq!((w.body.render(), s.presents()), (Some(s.now + 1), 0), "the drawn frame waits for the next browser frame");
+    w.worker.set_ink(InkFrame::default());
+    s.shift(&mut w);
+    assert_eq!(s.render_next(&mut w, true).1, 1);
+
+    let drain = recorder.drain(crate::frame_record::ShownSource::GpuDone);
+    let rows: Vec<Vec<String>> = drain.frames_csv.lines().map(|row| row.split(',').map(str::to_owned).collect()).collect();
+    assert_eq!(rows.iter().map(|row| (&*row[0], &*row[1], &*row[4], &*row[5], &*row[6])).collect::<Vec<_>>(),
+        [("7", "2", "presented", "1", "2000000"), ("7", "2", "presented", "1", "3000000")],
+        "one row per present, each with the newest ink its image draws: {}", drain.frames_csv);
+    w.stop();
+}
+
+#[test]
 fn browser_worker_coalesces_frames_flushes_at_boundaries_and_carries_serial_across_switch() {
     let mut s = BrowserScene::new();
     let dominant = |px: [u8; 4], ch: usize| (0..3).all(|i| i == ch || px[ch] > px[i].saturating_add(100));
@@ -4938,7 +5062,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
 
     owner.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     let startup = layer_render_wgpu::StartupProgress::COMPLETE;
-    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Arc::default(), CanvasPlatform::test());
+    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Some(Arc::default()), CanvasPlatform::test());
     let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
     brush.tip = layer_core::BrushTip::AnalyticEllipse;
     brush.grain = None;
@@ -6001,7 +6125,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
         Arc::new(NoopWake),
         Arc::new(FrameClock::default()),
         Arc::new(ChromeStatus::new(0)),
-        WorkerSlots { presented: Arc::default(), navigator: Arc::default(), report: report.clone() },
+        WorkerSlots { presented: Arc::default(), navigator: Arc::default(), report: report.clone(), probe: Arc::default() },
         color,
         &localization,
     ))

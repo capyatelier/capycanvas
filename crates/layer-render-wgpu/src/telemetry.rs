@@ -3,7 +3,9 @@ use crate::frame_timing::{GpuFrameSample, GpuFrameTimer};
 use layer_render::{RendererTelemetry, TimingSamples};
 use std::sync::Mutex;
 
-const PHASE_NAMES: [&std::ffi::CStr; 19] = [
+pub const GPU_PHASES: usize = 19;
+
+const PHASE_NAMES: [&std::ffi::CStr; GPU_PHASES] = [
     c"Capy GPU paint ns", c"Capy GPU prediction ns", c"Capy GPU composition ns",
     c"Capy GPU heal candidates ns", c"Capy GPU heal seed ns", c"Capy GPU heal apply ns",
     c"Capy GPU heal pyramid ns", c"Capy GPU heal relaxation ns",
@@ -12,6 +14,11 @@ const PHASE_NAMES: [&std::ffi::CStr; 19] = [
     c"Capy GPU native capture ns", c"Capy GPU native encoding ns",
     c"Capy GPU Liquify map ns", c"Capy GPU Liquify originals ns", c"Capy GPU Liquify reconstruct ns",
 ];
+
+pub fn gpu_phase_name(phase: usize) -> String {
+    let name = PHASE_NAMES[phase].to_str().unwrap_or_default();
+    name.trim_start_matches("Capy GPU ").trim_end_matches(" ns").to_lowercase().replace(' ', "_")
+}
 
 struct Ticket { id: u64, frame: u64, settled: bool }
 
@@ -24,6 +31,8 @@ struct GpuSamples {
     samples: TimingSamples,
     phases: Vec<GpuFrameTimer>,
     elapsed: Vec<(u64, Option<u64>)>,
+    #[cfg(any(test, feature = "bench"))]
+    profiled: Option<Vec<(u64, usize, u64)>>,
 }
 impl GpuSamples {
     fn timers(&mut self) -> impl Iterator<Item = &mut GpuFrameTimer> {
@@ -53,6 +62,10 @@ impl GpuSamples {
                 if sample.status == 1 {
                     crate::performance_trace::counter(c"Capy GPU phase observation", sample.frame);
                     crate::performance_trace::counter(PHASE_NAMES[index], sample.elapsed_ns);
+                    #[cfg(any(test, feature = "bench"))]
+                    if let Some(profiled) = &mut self.profiled {
+                        profiled.push((sample.frame, index, sample.elapsed_ns));
+                    }
                 }
             }
         }
@@ -65,17 +78,46 @@ pub(super) struct Telemetry {
     pub cpu: TimingSamples,
     gpu: Mutex<GpuSamples>,
     pub supported: bool,
+    pub phase_timestamps: bool,
+    #[cfg(any(test, feature = "bench"))]
+    profile: Option<bool>,
 }
 impl Telemetry {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let supported = device.features().contains(wgpu::Features::TIMESTAMP_QUERY) && queue.get_timestamp_period() > 0.;
         Self {
             enabled: false,
             timed: false,
             cpu: TimingSamples::default(),
             gpu: Mutex::default(),
-            supported: device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
-                && queue.get_timestamp_period() > 0.,
+            supported,
+            phase_timestamps: supported && device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            #[cfg(any(test, feature = "bench"))]
+            profile: None,
         }
+    }
+    fn traced(&self) -> bool {
+        #[cfg(any(test, feature = "bench"))]
+        if let Some(profile) = self.profile {
+            return profile;
+        }
+        crate::performance_trace::enabled()
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn set_profile(&mut self, profile: Option<bool>) {
+        self.profile = profile;
+        let gpu = self.gpu.get_mut().unwrap();
+        if profile != Some(true) {
+            gpu.profiled = None;
+        } else if gpu.profiled.is_none() {
+            gpu.profiled = Some(Vec::new());
+        }
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn take_profiled_phases(&mut self) -> Vec<(u64, usize, u64)> {
+        let gpu = self.gpu.get_mut().unwrap();
+        gpu.collect();
+        gpu.profiled.as_mut().map(std::mem::take).unwrap_or_default()
     }
     // Mark the drawing itself without separate start/end queue submissions.
     pub fn begin(
@@ -85,7 +127,7 @@ impl Telemetry {
         encoder: &mut wgpu::CommandEncoder,
         frame: u64,
     ) -> Option<u64> {
-        let timing = (self.enabled || self.timed || crate::performance_trace::enabled()) && self.supported;
+        let timing = (self.enabled || self.timed || self.traced()) && self.supported;
         let gpu = self.gpu.get_mut().unwrap();
         for timer in gpu.timers() {
             timer.resolve_completed(encoder);
@@ -129,7 +171,7 @@ impl Telemetry {
         queue: &wgpu::Queue,
         encoder: &mut crate::submission::CommandEncoder,
     ) -> bool {
-        if !self.supported || !crate::performance_trace::enabled() {
+        if !self.phase_timestamps || !self.traced() {
             return false;
         }
         let gpu = self.gpu.get_mut().unwrap();
@@ -229,10 +271,14 @@ mod tests {
     }
 
     fn timed_telemetry() -> (crate::PipelineDevice, wgpu::Queue, Telemetry) {
+        telemetry_with(wgpu::Features::TIMESTAMP_QUERY)
+    }
+
+    fn telemetry_with(features: wgpu::Features) -> (crate::PipelineDevice, wgpu::Queue, Telemetry) {
         let instance = crate::WgpuRasterizer::headless_instance();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("Hardware adapter required");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::TIMESTAMP_QUERY,
+            required_features: adapter.features() & features,
             ..Default::default()
         })).unwrap();
         let device = crate::PipelineDevice::from(device);
@@ -268,6 +314,44 @@ mod tests {
             }
         }
         delivered
+    }
+
+    #[test]
+    fn a_profile_keeps_phase_samples_under_their_submission_and_no_profile_times_no_phase() {
+        let (device, queue, mut telemetry) = telemetry_with(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        if !telemetry.phase_timestamps {
+            return;
+        }
+        telemetry.enabled = false;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 4096, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let frame = |telemetry: &mut Telemetry, submission: u64| {
+            let mut encoder = crate::submission::CommandEncoder::new(&device, &Default::default());
+            telemetry.begin(&device, &queue, encoder.diagnostics(), submission);
+            let timed = telemetry.phase_begin(0, &device, &queue, &mut encoder);
+            encoder.diagnostics().clear_buffer(&buffer, 0, None);
+            telemetry.phase_end(0, &mut encoder);
+            telemetry.end(encoder.diagnostics());
+            encoder.submit(&queue);
+            telemetry.submitted(&queue);
+            timed
+        };
+        telemetry.set_profile(Some(false));
+        assert!(!frame(&mut telemetry, 1), "a sweep without a profile times no phase, whatever tracing says");
+        assert!(telemetry.gpu.get_mut().unwrap().phases.is_empty());
+        assert!(telemetry.take_profiled_phases().is_empty());
+        telemetry.set_profile(Some(true));
+        let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+        let (mut timed, mut kept) = (Vec::new(), Vec::new());
+        for submission in 2.. {
+            assert!(std::time::Instant::now() < deadline, "a profiled phase comes back: timed {timed:?}");
+            if frame(&mut telemetry, submission) { timed.push(submission); }
+            crate::test_support::complete_device(&device);
+            kept.extend(telemetry.take_profiled_phases());
+            if !kept.is_empty() { break; }
+        }
+        assert!(kept.iter().all(|&(submission, phase, _)| phase == 0 && timed.contains(&submission)), "{kept:?} of {timed:?}");
+        telemetry.set_profile(Some(false));
+        assert!(telemetry.take_profiled_phases().is_empty(), "turning the profile off drops what it kept");
     }
 
     #[test]
@@ -347,6 +431,15 @@ mod tests {
             assert_eq!(stats.pending, 0);
             assert_eq!(timer.take_into(&mut [GpuFrameSample::default(); 1]), 0);
         }
+    }
+
+    #[test]
+    fn a_device_that_times_only_whole_passes_profiles_no_phase() {
+        let (device, queue, mut telemetry) = timed_telemetry();
+        telemetry.set_profile(Some(true));
+        let mut encoder = crate::submission::CommandEncoder::new(&device, &Default::default());
+        assert!(!telemetry.phase_begin(0, &device, &queue, &mut encoder));
+        assert!(telemetry.gpu.get_mut().unwrap().phases.is_empty(), "profiling allocates no phase query sets");
     }
 
     #[test]

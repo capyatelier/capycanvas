@@ -4341,9 +4341,75 @@ fn backlogged_512_pixel_wash() -> (WgpuRasterizer, Document, RasterRevision) {
     let root = RasterRevision::pending();
     paint_mut(&mut layer).raster = root.clone();
     let frame = FramePacket { dabs: &contacts, dab_batches: &[batch], ..packet(layer.scene(), extent) };
+    r.set_ink(layer_render::InkFrame { mark: BACKLOGGED_INK, canvas_update: true, final_stroke: Some(StrokeId(1)) });
     submit_ready(&mut r, frame).unwrap();
     assert!(r.wash_work.is_some() && !r.can_capture_raster() && root.try_data().is_none());
     (r, layer, root)
+}
+
+const BACKLOGGED_INK: Option<layer_render::InkMark> = Some(layer_render::InkMark { stroke: StrokeId(1), through_ns: 9_000_000 });
+
+#[test]
+fn a_backlogged_wash_marks_its_ink_on_the_settlement_that_draws_it() {
+    let (mut r, layer, _) = backlogged_512_pixel_wash();
+    let view = packet(layer.scene(), layer.composition().size).view;
+    let deadline = Instant::now() + DEADLINE;
+    while r.has_pending_submission() {
+        assert_eq!(r.take_composed_ink(), Default::default(), "the wash is not drawn while it drains");
+        assert!(Instant::now() < deadline, "wash did not publish");
+        crate::test_support::complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    assert_eq!(r.take_composed_ink(), layer_render::InkFrame { mark: BACKLOGGED_INK, canvas_update: true, final_stroke: Some(StrokeId(1)) });
+}
+
+fn ink_at(through_ns: u64, canvas_update: bool, final_stroke: Option<StrokeId>) -> layer_render::InkFrame {
+    layer_render::InkFrame { mark: Some(layer_render::InkMark { stroke: StrokeId(1), through_ns }), canvas_update, final_stroke }
+}
+
+fn shown_stroke() -> (WgpuRasterizer, Document) {
+    let mut r = pinned_renderer(Default::default()).unwrap();
+    let layer = paint_document(EXTENT, "shown stroke");
+    let contact = blue([128., 128.], 24.);
+    r.set_ink(ink_at(100, true, None));
+    crate::test_support::submit_settled(&mut r, FramePacket { dabs: &[contact], dab_batches: &[stroke_of(&layer, dry(), 1, &contact)], ..packet(layer.scene(), EXTENT) });
+    assert_eq!(r.take_composed_ink(), ink_at(100, true, None));
+    (r, layer)
+}
+
+#[test]
+fn a_frame_that_composites_nothing_claims_no_ink() {
+    let (mut r, layer) = shown_stroke();
+    let contact = blue([200., 128.], 24.);
+    let end = DabBatch { dab_count: 0, stroke_start: false, damage: layer_core::Rect::EMPTY, ..stroke_of(&layer, dry(), 1, &contact) };
+    r.set_ink(ink_at(200, true, None));
+    submit_ready(&mut r, FramePacket { dab_batches: &[end], composite_all: false, ..packet(layer.scene(), EXTENT) }).unwrap();
+    assert_eq!(r.take_composed_ink(), ink_at(100, false, None), "the shown image still ends at the earlier paint");
+    r.set_ink(ink_at(300, false, None));
+    let stroke = DabBatch { stroke_start: false, ..stroke_of(&layer, dry(), 1, &contact) };
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[stroke], composite_all: false, ..packet(layer.scene(), EXTENT) }).unwrap();
+    assert_eq!(r.take_composed_ink(), ink_at(300, true, None), "the waiting paint publishes with the image that shows it");
+}
+
+#[test]
+fn a_settlement_after_the_paint_is_shown_keeps_the_shown_image() {
+    let (mut r, layer) = shown_stroke();
+    r.set_ink(ink_at(100, false, Some(StrokeId(1))));
+    idle(&mut r, &layer);
+    assert_eq!(r.take_composed_ink(), ink_at(100, false, None), "an unchanged image carries no new paint");
+    assert_eq!(r.take_settled_final(), Some(StrokeId(1)));
+}
+
+#[test]
+fn a_held_step_publishes_its_paint_on_the_composite_that_shows_it() {
+    let (mut r, layer) = shown_stroke();
+    let contact = blue([200., 128.], 24.);
+    r.set_ink(ink_at(200, true, None));
+    held_mark(&mut r, &layer, EXTENT, contact, DabBatch { stroke_start: false, ..stroke_of(&layer, dry(), 1, &contact) }, false);
+    assert_eq!(r.take_composed_ink(), ink_at(100, false, None), "a step that is not composited shows nothing yet");
+    r.set_ink(ink_at(200, false, Some(StrokeId(1))));
+    held_mark(&mut r, &layer, EXTENT, contact, DabBatch { stroke_start: false, ..stroke_of(&layer, dry(), 1, &contact) }, true);
+    assert_eq!(r.take_composed_ink(), ink_at(200, true, Some(StrokeId(1))));
 }
 
 #[test]

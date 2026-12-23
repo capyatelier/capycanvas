@@ -28,7 +28,7 @@ pub fn platform() -> CanvasPlatform {
         },
         swap_chain_addresses: |_| Vec::new(),
         monotonic_ns: ctk_apple::uptime_ns,
-        thread_cpu_ms: ctk_apple::thread_cpu_ms,
+        thread_cpu_ms: Some(ctk_apple::thread_cpu_ms),
         frames_in_flight: 2,
         release_after_gpu: false,
         ink: if cfg!(target_os = "ios") { InkPresentation::RetainedOnArrival } else { InkPresentation::Retained },

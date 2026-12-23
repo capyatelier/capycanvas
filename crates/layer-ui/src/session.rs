@@ -2819,6 +2819,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn set_display_period(&mut self, period_ns: Option<u64>) {
         self.engine.set_display_period(period_ns);
     }
+    pub fn observe_ink(&mut self, observed: bool) {
+        self.engine.observe_ink(observed);
+    }
+    pub fn take_unpainted_ink(&mut self) -> Option<(u64, layer_render::InkMark)> {
+        self.engine.take_unpainted_ink()
+    }
     /// Surface lifecycle/presentation only; UI document edits use dispatch.
     pub fn renderer_mut(&mut self) -> &mut R {
         self.engine.backend_mut()

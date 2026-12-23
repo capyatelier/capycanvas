@@ -285,6 +285,32 @@ fn a_settling_heal_waits_on_its_wakes_instead_of_frames() {
 }
 
 #[test]
+fn a_heal_marks_its_last_samples_on_the_settlement_that_draws_them() {
+    let (mut input, mut engine) = healer(photo(|x, y| grey(texture_and_gradient(x, y))), DefaultBrushPreset::HealingBrush, 64., false);
+    source_at(&mut engine, 150., 256.);
+    engine.observe_ink(true);
+    for i in 0..7 {
+        let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+        draw(&mut engine, &mut input, pen(i + 1, phase, [580. + i as f32 * 40., 256.], SampleFlags::PRIMARY));
+    }
+    let live = engine.backend_mut().take_composed_ink().mark;
+    assert!(live.is_some_and(|ink| ink.through_ns < 64_000_000), "{live:?}");
+    input.push(pen(8, PenPhase::Move, [860., 256.], SampleFlags::PRIMARY)).unwrap();
+    draw(&mut engine, &mut input, pen(9, PenPhase::Up, [880., 256.], SampleFlags::PRIMARY));
+    assert!(engine.backend().has_pending_submission());
+    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+    while engine.backend().has_pending_submission() {
+        let settling = engine.backend_mut().take_composed_ink();
+        assert!(settling.mark == live && settling.final_stroke.is_none(), "the stroke end stays hidden until its heal settles: {settling:?}");
+        assert!(std::time::Instant::now() < deadline, "the heal settles");
+        engine.render_frame().unwrap();
+    }
+    let settled = engine.backend_mut().take_composed_ink();
+    assert_eq!(settled.mark.map(|ink| (ink.stroke, ink.through_ns)), live.map(|ink| (ink.stroke, 64_000_000)));
+    assert_eq!(settled.final_stroke, live.map(|ink| ink.stroke), "the settlement carries the stroke's final paint");
+}
+
+#[test]
 fn a_settlement_is_timed_from_its_own_turn() {
     let (mut input, mut engine) = healer(photo(|x, y| grey(texture_and_gradient(x, y))), DefaultBrushPreset::HealingBrush, 64., false);
     source_at(&mut engine, 150., 256.);

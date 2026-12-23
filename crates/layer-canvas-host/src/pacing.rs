@@ -81,6 +81,7 @@ impl FrameReady {
 #[derive(Clone, Debug, Default)]
 pub struct FrameFeedback {
     pub id: u64,
+    pub present_id: u64,
     pub target_ns: u64,
     pub paced: Option<PaceTarget>,
     pub presentation: u64,
@@ -89,7 +90,7 @@ pub struct FrameFeedback {
 
 impl FrameFeedback {
     pub fn new(aim: FrameAim) -> Self {
-        Self { id: aim.id, target_ns: aim.target_ns, paced: aim.paced, presentation: 0, ready: (aim.period_ns != 0).then(Arc::default) }
+        Self { id: aim.id, present_id: 0, target_ns: aim.target_ns, paced: aim.paced, presentation: 0, ready: (aim.period_ns != 0).then(Arc::default) }
     }
     pub fn ready_ns(&self) -> u64 {
         self.ready.as_ref().map_or(0, |ready| ready.ns())

@@ -29,7 +29,7 @@ pub fn platform() -> CanvasPlatform {
         },
         swap_chain_addresses: |_| Vec::new(),
         monotonic_ns,
-        thread_cpu_ms,
+        thread_cpu_ms: Some(thread_cpu_ms),
         frames_in_flight: 2,
         release_after_gpu: false,
         ink: InkPresentation::FrontBuffer,

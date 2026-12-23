@@ -56,8 +56,29 @@ pub struct FrameClock {
     next_presentation: AtomicU64,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     worker_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    recorder: crate::frame_record::RecorderSlot,
+    #[cfg(any(test, feature = "bench"))]
+    shown_source: AtomicU8,
 }
 impl FrameClock {
+    pub fn set_recorder(&self, recorder: Option<Arc<crate::frame_record::FrameRecorder>>) {
+        self.recorder.set(recorder);
+    }
+    pub fn recorder(&self) -> &crate::frame_record::RecorderSlot {
+        &self.recorder
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn shown_source(&self) -> crate::frame_record::ShownSource {
+        crate::frame_record::ShownSource::from_code(self.shown_source.load(Ordering::Relaxed))
+    }
+    #[cfg(any(test, feature = "bench"))]
+    fn record_shown(&self, frame: &FrameFeedback, time: u64, source: crate::frame_record::ShownSource) {
+        self.shown_source.store(source as u8, Ordering::Relaxed);
+        let shown = source.shown();
+        if frame.present_id != 0 {
+            self.recorder.with(|recorder| recorder.shown(frame.present_id, time, shown));
+        }
+    }
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *self.wake.lock().unwrap() = Some(wake);
     }
@@ -194,6 +215,8 @@ impl FrameClock {
         self.submitted_frames.observe(now_ns);
     }
     pub fn frame_ready(&self, frame: &FrameFeedback, ready_ns: u64) {
+        #[cfg(any(test, feature = "bench"))]
+        self.gpu_done(frame.present_id, ready_ns);
         if let Some(ready_ns) = frame.ready.as_ref().and_then(|ready| ready.ready(ready_ns)) {
             self.settled(frame, ready_ns);
         }
@@ -201,6 +224,12 @@ impl FrameClock {
     pub fn frame_handed(&self, frame: &FrameFeedback, presented: bool) {
         if let Some(ready_ns) = frame.ready.as_ref().and_then(|ready| ready.handed(presented)) {
             self.settled(frame, ready_ns);
+        }
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn gpu_done(&self, present_id: u64, done_ns: u64) {
+        if present_id != 0 {
+            self.recorder.with(|recorder| recorder.done(present_id, done_ns));
         }
     }
     fn settled(&self, frame: &FrameFeedback, ready_ns: u64) {
@@ -246,10 +275,18 @@ impl FrameClock {
         }
     }
     pub fn presented(&self, time: u64, refresh: u64, frame: &FrameFeedback) {
+        #[cfg(any(test, feature = "bench"))]
+        self.record_shown(frame, time, crate::frame_record::ShownSource::Wayland);
         self.presented_frames.observe(time);
         self.learn(time, refresh, frame, false);
     }
     pub fn reported(&self, presented_ns: u64, observed_ns: u64, refresh: u64, frame: &FrameFeedback) {
+        #[cfg(any(test, feature = "bench"))]
+        if presented_ns > 0 {
+            self.record_shown(frame, presented_ns, crate::frame_record::ShownSource::Presented);
+        } else if frame.present_id != 0 {
+            self.recorder.with(|recorder| recorder.discarded(frame.present_id));
+        }
         if presented_ns > 0 {
             self.presented_frames.observe(presented_ns);
             self.learn(presented_ns, refresh, frame, true);
@@ -259,6 +296,8 @@ impl FrameClock {
         }
     }
     pub fn inferred_presentation(&self, time: u64, refresh: u64, frame: &FrameFeedback) {
+        #[cfg(any(test, feature = "bench"))]
+        self.record_shown(frame, time, crate::frame_record::ShownSource::DxgiInferred);
         self.learn(time, refresh, frame, false);
     }
     fn learn(&self, time: u64, refresh: u64, frame: &FrameFeedback, queued: bool) {
@@ -274,6 +313,9 @@ impl FrameClock {
         self.resolved(frame);
     }
     pub fn discarded(&self, frame: &FrameFeedback) {
+        if frame.present_id != 0 {
+            self.recorder.with(|recorder| recorder.discarded(frame.present_id));
+        }
         if let Some(target) = frame.paced {
             self.pacer.lock().unwrap().discarded(target, frame.ready_ns());
         }

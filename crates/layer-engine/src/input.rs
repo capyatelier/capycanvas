@@ -341,6 +341,7 @@ pub(crate) fn extend_prediction(predicted: &mut Vec<StrokePoint>, point: StrokeP
 #[derive(Debug, Default)]
 pub struct StrokeBuilder {
     real: Vec<StrokePoint>,
+    sample_ns: Option<Vec<u64>>,
     predicted: Vec<StrokePoint>,
     start_ns: Option<u64>,
     last_event: Option<PenEvent>,
@@ -351,6 +352,7 @@ impl StrokeBuilder {
     pub fn with_capacity(samples: usize) -> Self {
         Self {
             real: Vec::with_capacity(samples),
+            sample_ns: None,
             predicted: Vec::with_capacity(PREDICTED_POINTS),
             start_ns: None,
             last_event: None,
@@ -364,6 +366,7 @@ impl StrokeBuilder {
 
     pub(crate) fn begin_calibrated(&mut self, event: PenEvent, transform: ViewTransform, curve: PressureCurve, tilt: TiltCurve) {
         self.real.clear();
+        if let Some(sample_ns) = &mut self.sample_ns { sample_ns.clear(); }
         self.predicted.clear();
         self.start_ns = Some(event.timestamp_ns);
         self.tilt = tilt;
@@ -390,11 +393,34 @@ impl StrokeBuilder {
             self.predicted.clear();
             self.last_event = Some(event);
             self.real.push(point);
+            if let Some(sample_ns) = &mut self.sample_ns {
+                let latest_ns = sample_ns.last().copied().unwrap_or(0);
+                sample_ns.push(if matches!(event.phase, PenPhase::Down | PenPhase::Move) { latest_ns.max(event.timestamp_ns) } else { latest_ns });
+            }
         }
     }
 
     pub fn real_points(&self) -> &[StrokePoint] {
         &self.real
+    }
+
+    pub(crate) fn record_sample_times(&mut self, recorded: bool) {
+        if recorded != self.sample_ns.is_some() {
+            self.sample_ns = recorded.then(|| {
+                let mut sample_ns = Vec::with_capacity(self.real.capacity());
+                sample_ns.resize(self.real.len(), 0);
+                sample_ns
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn records_sample_times(&self) -> bool {
+        self.sample_ns.is_some()
+    }
+
+    pub(crate) fn sample_ns_through(&self, index: usize) -> Option<u64> {
+        self.sample_ns.as_ref()?.get(index).copied().filter(|&ns| ns != 0)
     }
 
     pub(crate) fn last_event(&self) -> Option<PenEvent> { self.last_event }
@@ -411,6 +437,7 @@ impl StrokeBuilder {
     pub(crate) fn truncate_real(&mut self, len: usize) {
         if len >= self.real.len() { return; }
         self.real.truncate(len);
+        if let Some(sample_ns) = &mut self.sample_ns { sample_ns.truncate(len); }
         self.predicted.clear();
         self.last_event = None;
     }
@@ -439,11 +466,13 @@ impl StrokeBuilder {
         self.predicted.clear();
         let points = Arc::from(self.real.as_slice());
         self.real.clear();
+        if let Some(sample_ns) = &mut self.sample_ns { sample_ns.clear(); }
         Some(points)
     }
 
     pub fn cancel(&mut self) {
         self.real.clear();
+        if let Some(sample_ns) = &mut self.sample_ns { sample_ns.clear(); }
         self.predicted.clear();
         self.start_ns = None;
         self.last_event = None;

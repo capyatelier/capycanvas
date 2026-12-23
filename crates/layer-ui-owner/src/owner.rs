@@ -33,7 +33,7 @@ use ctk_runtime::model::{
 use ctk_runtime::platform::{CONTENT_STAGE, HostFrame, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, DisplayRotation, ShellCmd, SurfaceSize};
 use layer_canvas_host::frame_clock::FrameClock;
-use layer_canvas_host::latency_trace::LatencyTrace;
+use layer_canvas_host::frame_record::FrameRecorder;
 use layer_canvas_host::pacing::{
     next_refresh, same_refresh, FrameAim, Lead, Scheduled,
 };
@@ -774,8 +774,7 @@ struct OwnerRuntime {
     awaiting_document_frame: Option<u64>,
     non_canvas_focus: Arc<AtomicBool>,
     drawing_tabs: DrawingTabStore<RenderWorker>,
-    latency_trace: Option<Arc<LatencyTrace>>,
-    pending_pen_sequences: Vec<u64>,
+    recorder: Option<Arc<FrameRecorder>>,
     pen_sequence: u64,
     painting_pen: Option<u64>,
     recovery: Option<recovery::OwnerRecovery>,
@@ -1279,7 +1278,7 @@ struct WorkerSpawnEnv<'a> {
     wake: &'a Arc<dyn WakeHost>,
     chrome: &'a Arc<ctk_render::ComposedChrome>,
     localization: &'a Arc<Localizer>,
-    latency_trace: &'a Option<Arc<LatencyTrace>>,
+    recorder: &'a Option<Arc<FrameRecorder>>,
     comp_tx: &'a CompSender,
     host_textures: &'a Arc<SharedHostTextures>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1296,6 +1295,7 @@ impl WorkerSpawnEnv<'_> {
         if let Some(pool) = self.surface_lease.downcast_ref::<fixture::DetachedWorkerPool>() {
             let renderer = pool.spawn(color, self.wake.clone(), transition);
             renderer.clock.set_dedicated_owner(true);
+            renderer.set_recorder(self.recorder.clone());
             self.host_textures.set_navigator(renderer.navigator_handle());
             let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
             self.all_stats.lock().unwrap().push(renderer.stats.clone());
@@ -1314,7 +1314,7 @@ impl WorkerSpawnEnv<'_> {
             Some(Arc::new(ComposedUi::new(Arc::clone(self.chrome)))),
         )?;
         renderer.clock.set_dedicated_owner(true);
-        renderer.set_latency_trace(self.latency_trace.clone());
+        renderer.set_recorder(self.recorder.clone());
         self.host_textures.set_navigator(renderer.navigator_handle());
         let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
         #[cfg(any(test, feature = "test-support"))]
@@ -2080,7 +2080,7 @@ impl OwnerRuntime {
             wake: &self.wake,
             chrome: &self.shared.composed_chrome,
             localization: &self.localization,
-            latency_trace: &self.latency_trace,
+            recorder: &self.recorder,
             comp_tx: &self.comp_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
@@ -2766,6 +2766,8 @@ impl OwnerRuntime {
     }
 
     fn render_frame(&mut self, now_ns: u64, scheduled: Option<Scheduled>) -> Result<FrameOutcome, String> {
+        #[cfg(any(test, feature = "bench"))]
+        let started = web_time::Instant::now();
         if !self.configured_geometry || self.is_canvas_idle() {
             return Ok(FrameOutcome::Skipped);
         }
@@ -2821,18 +2823,15 @@ impl OwnerRuntime {
             }
             None => self.session.renderer_mut().aim_frame(now_ns, scheduled, stroke),
         };
-        if let Some(trace) = self.latency_trace.as_ref()
-            && !self.pending_pen_sequences.is_empty()
-        {
-            trace.record_consumed(&self.pending_pen_sequences);
-            self.pending_pen_sequences.clear();
-        }
         if self.cursor_dirty {
             self.update_cursor();
         }
         let refresh = self.session.engine().backend().clock.refresh();
         self.session.set_display_period(refresh);
+        self.session.observe_ink(self.recorder.as_ref().is_some_and(|recorder| recorder.observing()));
         let mut changed = self.session.frame(now_ns, presentation_ns)?;
+        #[cfg(any(test, feature = "bench"))]
+        self.record_frame(started, now_ns);
         if let Some(position) = changed.cancel_finger.and_then(|id| self.touch_points.remove(&id)) {
             self.emit_pointer_pen(ContactPhase::Cancel, position, now_ns, ToolKind::Finger);
         }
@@ -3002,7 +3001,7 @@ impl OwnerRuntime {
             wake: &self.wake,
             chrome: &self.shared.composed_chrome,
             localization: &self.localization,
-            latency_trace: &self.latency_trace,
+            recorder: &self.recorder,
             comp_tx: &self.comp_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
@@ -3140,7 +3139,7 @@ impl OwnerRuntime {
             wake: &self.wake,
             chrome: &self.shared.composed_chrome,
             localization: &self.localization,
-            latency_trace: &self.latency_trace,
+            recorder: &self.recorder,
             comp_tx: &self.comp_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
@@ -3191,7 +3190,7 @@ impl OwnerRuntime {
             wake: &self.wake,
             chrome: &self.shared.composed_chrome,
             localization: &self.localization,
-            latency_trace: &self.latency_trace,
+            recorder: &self.recorder,
             comp_tx: &self.comp_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
@@ -3404,6 +3403,20 @@ impl OwnerRuntime {
         }
     }
 
+    #[cfg(any(test, feature = "bench"))]
+    fn record_frame(&mut self, started: web_time::Instant, now_ns: u64) {
+        let owner_ms = started.elapsed().as_secs_f64() * 1e3;
+        let unpainted = self.session.take_unpainted_ink();
+        let engine = self.session.engine();
+        if let Some(recorder) = &self.recorder {
+            let draw = engine.backend().last_draw();
+            recorder.frame_cpu(draw, owner_ms, engine.metrics().frame_ms);
+            if let Some((from_ns, tail)) = unpainted {
+                recorder.unpainted(from_ns, tail, (draw, now_ns));
+            }
+        }
+    }
+
     fn reply_query(&mut self, reply: mpsc::Sender<OwnerQuery>) {
         self.flush_batch_snapshot();
         let _ = self.session.renderer_mut().ready();
@@ -3517,12 +3530,12 @@ impl OwnerRuntime {
         (renderer, startup_doc, localization, saved_settings): (RenderWorker, layer_core::Document, Arc<Localizer>, Option<String>),
     ) -> Result<Box<Self>, String> {
         let platform = init.services.platform();
-        let latency_trace = init
-            .services
-            .wants_launch_probe()
-            .then(|| Arc::new(LatencyTrace::new()));
+        let recorder = init.services.wants_launch_probe().then(FrameRecorder::latency_trace);
+        #[cfg(any(test, feature = "bench"))]
+        let recorder = recorder.or_else(|| Some(FrameRecorder::idle()));
+        let recorder = recorder.map(Arc::new);
         renderer.clock.set_dedicated_owner(true);
-        renderer.set_latency_trace(latency_trace.clone());
+        renderer.set_recorder(recorder.clone());
         let host_textures = Arc::new(SharedHostTextures::new(renderer.navigator_handle()));
         let _ = comp_tx.send(CompMsg::SetHostTextures(host_textures.clone()));
         #[cfg(any(test, feature = "test-support"))]
@@ -3690,8 +3703,7 @@ impl OwnerRuntime {
             pending_system_status: None,
             pending_window_control_order: None,
             drawing_tabs,
-            latency_trace,
-            pending_pen_sequences: Vec::new(),
+            recorder,
             pen_sequence: 0,
             painting_pen: None,
             recovery: None,
@@ -3816,7 +3828,7 @@ impl OwnerLoopState {
                 .map(|reply| self.rt.apply_pointer_reply(&reply, event.timestamp_ns))
                 .unwrap_or(false);
             if paint {
-                if let Some(trace) = self.rt.latency_trace.as_ref()
+                if let Some(trace) = self.rt.recorder.as_ref()
                     && event.tool == ToolKind::Pen
                 {
                     let phase_code = match event.phase {
@@ -3827,7 +3839,6 @@ impl OwnerLoopState {
                     };
                     if let Some(code) = phase_code {
                         trace.record_input(event.sequence, event.timestamp_ns, self.rt.now_ns(), code);
-                        self.rt.pending_pen_sequences.push(event.sequence);
                     }
                 }
                 self.rt.painting_pen = matches!(event.phase, PenPhase::Down | PenPhase::Move).then_some(event.device_id);
@@ -4806,7 +4817,7 @@ impl ModelApp for OwnerLoopState {
         if !(self.rt.gallery.lanes_drained() && self.rt.requests.lanes_drained()) {
             return ControlFlow::Continue(None);
         }
-        if let Some(trace) = self.rt.latency_trace.as_ref() {
+        if let Some(trace) = self.rt.recorder.as_ref().filter(|_| self.rt.services.wants_launch_probe()) {
             self.rt.services.on_latency_trace(trace);
         }
         ControlFlow::Break(())

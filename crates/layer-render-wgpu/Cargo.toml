@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 software-adapter-tests = ["layer-core/software-adapter-tests"]
 test-support = []
+bench = []
 bake = ["dep:webpkit"]
 
 [dependencies]

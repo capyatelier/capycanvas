@@ -87,6 +87,7 @@ mod deferred;
 mod compile;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
 pub use compile::CompileFrameWake;
+pub use telemetry::{GPU_PHASES, gpu_phase_name};
 #[cfg(target_arch = "wasm32")]
 pub use compile::CompileFrameDriver;
 #[cfg(any(test, feature = "test-support"))]
@@ -383,6 +384,17 @@ struct DisplayRetirement {
     _charge:residency::Charge,
     #[cfg(not(target_arch="wasm32"))]
     _scratch:(Vec<PageSurface>,Vec<scene::Image>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkCounters {
+    pub dabs: u64,
+    pub passes: u64,
+    pub composited_pixels: u64,
+    pub tile_misses: u64,
+    pub paint_pages: u64,
+    pub preview_pages: u64,
+    pub resident_pages: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1249,6 +1261,14 @@ pub struct WgpuRasterizer {
     preview_coverage_pages: Vec<StrokeCoveragePage>,
     live_stroke: Option<StrokeId>,
     drawn: layer_render::DrawnInk,
+    frame_ink: layer_render::InkFrame,
+    composed_ink: layer_render::InkFrame,
+    settling_final: Option<layer_core::StrokeId>,
+    settled_final: Option<layer_core::StrokeId>,
+    #[cfg(any(test, feature = "bench"))]
+    frame_stamp: Option<(wgpu::QuerySet, u32)>,
+    #[cfg(any(test, feature = "bench"))]
+    frame_stamped: bool,
     refusals: std::collections::VecDeque<layer_render::Refusal>,
     wet: watercolor::Wet,
     wet_plan: watercolor::Plan,
@@ -1703,6 +1723,14 @@ impl WgpuRasterizer {
             preview_coverage_pages: Vec::with_capacity(8),
             live_stroke: None,
             drawn: Default::default(),
+            frame_ink: Default::default(),
+            composed_ink: Default::default(),
+            settling_final: None,
+            settled_final: None,
+            #[cfg(any(test, feature = "bench"))]
+            frame_stamp: None,
+            #[cfg(any(test, feature = "bench"))]
+            frame_stamped: false,
             refusals: Default::default(),
             wet: watercolor::Wet::new(wet_pitch),
             wet_plan: Default::default(),
@@ -1805,6 +1833,58 @@ impl WgpuRasterizer {
     }
     pub fn on_gpu_done(&self,callback:impl FnOnce()+Send+'static) { self.device.on_queue_done(&self.queue,callback); }
     pub fn destroy_device(&self) { self.device.destroy();self.device.request_poll(); }
+
+    pub fn take_composed_ink(&mut self) -> layer_render::InkFrame {
+        self.composed_ink.take_presented()
+    }
+    pub fn take_settled_final(&mut self) -> Option<layer_core::StrokeId> {
+        self.settled_final.take()
+    }
+    fn compose_ink(&mut self, changed: bool) {
+        let held = self.frame_ink.final_stroke.take().max(self.settling_final.take());
+        if changed {
+            self.composed_ink = self.composed_ink.composed(std::mem::take(&mut self.frame_ink));
+        }
+        if self.settling.is_some() || self.wash_work.is_some() || self.frame_ink.canvas_update {
+            self.settling_final = held;
+        } else if changed {
+            self.composed_ink.final_stroke = held.max(self.composed_ink.final_stroke);
+        } else {
+            self.settled_final = held.max(self.settled_final);
+        }
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn set_profile(&mut self, profile: Option<bool>) {
+        self.telemetry.set_profile(profile);
+    }
+    pub fn times_gpu_phases(&self) -> bool {
+        self.telemetry.phase_timestamps
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn take_profiled_phases(&mut self) -> Vec<(u64, usize, u64)> {
+        self.telemetry.take_profiled_phases()
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn stamp_next_frame(&mut self, stamp: Option<(wgpu::QuerySet, u32)>) {
+        (self.frame_stamp, self.frame_stamped) = (stamp, false);
+    }
+    #[cfg(any(test, feature = "bench"))]
+    pub fn take_frame_stamped(&mut self) -> bool {
+        self.frame_stamp = None;
+        std::mem::take(&mut self.frame_stamped)
+    }
+    pub fn work_counters(&self) -> WorkCounters {
+        let m = &self.metrics;
+        WorkCounters {
+            dabs: m.dabs,
+            passes: m.command_passes,
+            composited_pixels: m.composited_pixels,
+            tile_misses: self.source_cache_work()[1],
+            paint_pages: m.paint_pages,
+            preview_pages: m.preview_pages,
+            resident_pages: m.paint_pages + m.preview_pages + m.coverage_pages + m.material_pages,
+        }
+    }
 
     pub fn metrics(&self) -> GpuRasterMetrics {
         let mut metrics = self.metrics.clone();
@@ -4054,6 +4134,9 @@ impl CanvasRenderer for WgpuRasterizer {
         if previous.wash_work.is_some() {return;}
         self.scale_display=previous.scale_display.take();
         self.artwork_frame=previous.artwork_frame.clone();
+        self.composed_ink=previous.composed_ink;
+        self.settling_final=previous.settling_final;
+        self.settled_final=previous.settled_final;
         self.document_extent=previous.document_extent;
         self.artwork_revision=previous.artwork_revision;
         self.composite_revision=previous.composite_revision;
@@ -4201,6 +4284,9 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn set_scene_preview_active(&mut self, active: bool) {
         self.scene_preview_active = active;
+    }
+    fn set_ink(&mut self, ink: layer_render::InkFrame) {
+        self.frame_ink = self.frame_ink.composed(ink);
     }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.live_edit_outcomes.pop_front()
@@ -4619,6 +4705,7 @@ impl WgpuRasterizer {
         }
         self.release_unused_retouch();
         self.refresh_storage_metrics();
+        self.compose_ink(false);
         Ok(())
     }
 
@@ -4894,6 +4981,7 @@ impl WgpuRasterizer {
         self.brush_inputs=None;
         if let Some(scene)=&mut self.scene {scene.release_operation_scratch();}
         if let Err(error)=result {
+            self.frame_ink = Default::default();
             self.clear_preview_stamps();
             return Err(error);
         }
@@ -5025,7 +5113,10 @@ impl WgpuRasterizer {
             && !self.scale_display.as_ref().is_some_and(scene::scale::Cache::approximating)
             && self.document_damage.is_empty()
             && self.empty_artwork_frame(packet, self.transform_preview.as_ref()))
-        { return self.prepare_selection_previews(packet); }
+        {
+            self.compose_ink(false);
+            return self.prepare_selection_previews(packet);
+        }
         self.update_paper_lighting(packet.scene)?;
         let display_request = scene::scale::request(self, packet)?;
         let mut trace_phase = performance_trace::Span::new(c"capy.prepare");
@@ -5211,6 +5302,11 @@ impl WgpuRasterizer {
         self.wash_budget.settle(self.wet.period_ns());
         self.wash_budget.limit_wash(&mut encoder);
         self.source_tiles.get_mut().flush_retired(&mut encoder);
+        #[cfg(any(test, feature = "bench"))]
+        if let Some((query, index)) = self.frame_stamp.take() {
+            encoder.diagnostics().write_timestamp(&query, index);
+            self.frame_stamped = true;
+        }
         let timed = self.telemetry.begin(&self.device, &self.queue, encoder.diagnostics(), self.metrics.submissions + 1);
         let moving_images_changed = self.prepare_moving_images(packet, &mut encoder, &mut work)?;
         if self.transform_preview.is_none() && self.has_transform_commit() {self.transforms.as_mut().unwrap().discard_preview();}
@@ -6245,6 +6341,7 @@ impl WgpuRasterizer {
         self.frame_pace.submitted(&encoder, submitting, paint_cells, paint_is_live);
         let submission = self.submit_observed(encoder, begun, timed)?;
         self.submitted(painting);
+        let changed = publications.iter().any(|damage| !damage.is_empty());
         for damage in publications.into_iter().filter(|damage| !damage.is_empty()) { self.publish(damage); }
         #[cfg(test)]
         { self.test.frame_work = work.counts(); }
@@ -6270,6 +6367,7 @@ impl WgpuRasterizer {
         test_support::observe_submitted_artwork(FramePacket {dab_batches:original_batches,..packet}, artwork_revision_before, self.artwork_revision);
         self.submitted_context = Some(context);
         self.artwork_frame = Some(frame);
+        self.compose_ink(changed);
         self.stamp.clear_display_dirty();
         self.transform_damage.clear();
         self.document_damage.clear();
