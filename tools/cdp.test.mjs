@@ -5,7 +5,8 @@ import {once} from 'node:events';
 import {mkdtemp, readdir, readFile, realpath, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {connectBrowser, launchChrome, prepareWorkers} from './cdp.mjs';
+import {runInNewContext} from 'node:vm';
+import {chromeGpuStatus, connectBrowser, launchChrome, prepareWorkers} from './cdp.mjs';
 
 test('worker observers precede module execution and close rejects event waiters', async t => {
   const server = createServer((request, response) => {
@@ -92,4 +93,17 @@ test('a browser connection opens pages in an isolated context', async () => {
     await chrome.close();
     await rm(profile, {recursive: true, force: true});
   }
+});
+
+test('GPU feature status reads the exact WebGPU line through shadow roots', async () => {
+  const calls = [];
+  const shadowRoot = {querySelectorAll: () => [{innerText: 'Canvas: Hardware accelerated\nWebGPU: Hardware accelerated\nWebGL: Hardware accelerated'}]};
+  const document = {querySelectorAll: () => [{shadowRoot}]};
+  const cdp = {
+    once: async method => calls.push(method),
+    call: async (method, params) => calls.push([method, params]),
+    evaluate: async expression => runInNewContext(expression, {document, performance, setTimeout}),
+  };
+  assert.equal(await chromeGpuStatus(cdp), 'WebGPU: Hardware accelerated');
+  assert.deepEqual(calls, ['Page.loadEventFired', ['Page.navigate', {url: 'chrome://gpu'}]]);
 });

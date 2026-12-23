@@ -32,15 +32,20 @@ export function chromeEnvironment({session = process.env, directory, name}) {
   return environment;
 }
 
+export function privateDisplayCommand(directory, name, session, timeout) {
+  const command = [join(tools, 'private-display.sh'), directory, ...mutterCommand(name)];
+  if (session.CAPY_GPU_LOCKED && session.CAPY_GPU_LOCKED === session.CAPY_BENCH_GPU) return command;
+  return [join(tools, 'gpu-pick'), 'run', 'test', '--timeout', String(timeout / 1000), '--', ...command];
+}
+
 export async function startPrivateDisplay(directory, {session = process.env, timeout = 300000} = {}) {
   const name = `capy-web-${randomBytes(4).toString('hex')}`;
   const environment = chromeEnvironment({session, directory, name});
   await mkdir(environment.XDG_RUNTIME_DIR, {recursive: true, mode: 0o700});
   await mkdir(environment.HOME, {recursive: true});
   const log = openSync(join(directory, 'mutter.log'), 'w');
-  const compositor = spawn(join(tools, 'gpu-pick'), ['run', 'test', '--timeout', String(timeout / 1000), '--',
-    join(tools, 'private-display.sh'), directory, ...mutterCommand(name)],
-    {env: environment, stdio: ['ignore', log, log], detached: true});
+  const [program, ...args] = privateDisplayCommand(directory, name, session, timeout);
+  const compositor = spawn(program, args, {env: environment, stdio: ['ignore', log, log], detached: true});
   closeSync(log);
   const exited = once(compositor, 'exit');
   const close = async () => {

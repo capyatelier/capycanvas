@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare builds of the ctk Android app on one reserved tablet by what SurfaceFlinger displays during a pen stroke, a two-finger pan, a toolbar hover and a menu open and close.
+"""Compare Android input and UI journeys on a reserved tablet using SurfaceFlinger presentation timing.
 
 Each version is built with apps/layer-android under its own application ID and installed beside the others, with its storage in a private folder. An unmeasured warm-up
 launch of each build opens a default Sketch drawing there, creating it with New drawing when the app opens elsewhere, and keeps a copy of that storage. Passes run in

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromeEnvironment, hideOtherGpus, mutterCommand} from './private-display.mjs';
+import {chromeEnvironment, hideOtherGpus, mutterCommand, privateDisplayCommand} from './private-display.mjs';
 
 const session = {
   HOME: '/home/painter', DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/user/1000', XAUTHORITY: '/run/user/1000/xauth',
@@ -40,4 +40,14 @@ test('the private compositor is headless Mutter on a unique Wayland socket witho
 test('Chrome sees only the GPU the private compositor runs on', () => {
   const nodes = ['null', 'nvidia0', 'nvidia1', 'nvidia2', 'nvidiactl', 'nvidia-uvm', 'dri'];
   assert.deepEqual(hideOtherGpus(nodes, '1'), ['--ro-bind', '/dev/null', '/dev/nvidia0', '--ro-bind', '/dev/null', '/dev/nvidia2']);
+});
+
+test('a private display inherits the GPU already locked by its launcher', () => {
+  const command = privateDisplayCommand('/scratch/run', 'capy-web-1',
+    {CAPY_GPU_LOCKED: 'f1:00.0', CAPY_BENCH_GPU: 'f1:00.0'}, 300000);
+  assert.ok(command[0].endsWith('/private-display.sh'));
+  assert.deepEqual(command.slice(1), ['/scratch/run', ...mutterCommand('capy-web-1')]);
+  const unpinned = privateDisplayCommand('/scratch/run', 'capy-web-1', {}, 300000);
+  assert.ok(unpinned[0].endsWith('/gpu-pick'));
+  assert.deepEqual(unpinned.slice(1, 6), ['run', 'test', '--timeout', '300', '--']);
 });

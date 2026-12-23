@@ -429,16 +429,17 @@ canvases, counted after the launch cover has gone and the page has gone quiet. T
 `tools/performance/workspace-motion.sh` with `LAYER_MOTION_MIN_HZ` at 95% of the
 tier rate.
 
-**Brushes (Windows).** Build `cargo build --locked --release -p layer-render-wgpu
---example brush_frames`, list adapters with `brush_frames.exe --adapters`, then
-run `brush_frames.exe OUT.csv dx12 240 3 [preset-ids]`. It draws a 1000 px brush
-on a 9504 × 6336 canvas and reports completed generations, not displayed frames.
-Build the native Release app first and prepend its folder to `$env:PATH` before
-running the example:
-`$env:PATH=(Resolve-Path artifacts/windows/Release).Path+';'+$env:PATH`.
-This uses the app's pinned DXC compiler instead of falling back to system FXC.
-The example drains pen-up and host-backed raster publication before reading a
-completed stroke or changing history, outside the per-frame timing intervals.
+**Brushes.** Build the app with `--features bench` (Android from `apps/layer-android`:
+`./gradlew :gpu:assembleDebug -PcapyAbi=arm64-v8a -PcapyBench -PcapyRustProfile=release`,
+a debuggable `art.capycanvas.bench` signed with the debug key) and start it with
+a plan: `--bench-plan PLAN --bench-out DIR` on Linux and Windows, the
+`capy_bench_plan` extra on Android (a plan under the app's `files/bench`,
+results in `files/bench/results`, both moved with `adb shell run-as`),
+`CAPY_BENCH_PLAN` on Apple, or `window.capyBench(planText)` on the web page.
+`tools/performance/brush_bench.py` writes the plans and launches them. Debug Rust
+builds refuse to run, and the build receipt names the Cargo profile. Screen and
+deep plans record minimal measurements; use detail and phase profiling for
+follow-ups on missed rows.
 
 Panel surface coverage and shadows are cached until their geometry, scale,
 surface extent or rotation changes. Live backdrop, tint and HDR composition
@@ -446,71 +447,11 @@ still run for each submitted frame. Include visible panels in before/after
 captures when changing this path, and run the panel-surface and backdrop pixel
 tests, including discarded submissions and rotated surfaces.
 
-For an in-process warmed brush series, add `-BrushPreset Pencil -Seconds 6
--SkipPresentMon` (or explicitly select `G-Pen`). Command search selects the shared
-preset, then the native selected state, committed size and ready canvas must agree.
-One one-second priming contact and three measured contacts run in the same process,
-with Undo restoring the clean drawing between contacts. UI tracing stays disabled.
-Brush series maximize the window before opening the drawing so high-DPI panels
-leave room for the pen path; record the actual viewport and review the composed
-canvas before accepting a measurement.
-Before each brush contact, the harness checks every distinct producer coordinate
-against the current owned canvas and native controls that overlap it. These
-checks and their evidence writes finish before input timing begins.
-The report retains all raw inputs and measured Down/Move/Up tails, excludes priming
-from measured latency, and never joins frame intervals across contacts. Omitting
-`-BrushPreset` keeps the original single-contact G-Pen workload.
-
-For a fresh-process paper-preparation comparison, add
-`-ColdPaperPreflight <json> -Seconds 6 -SkipPresentMon` and omit `-BrushPreset`.
-The preflight must identify a saved drawing with relief, an empty editable paint
-layer, the settled G-Pen size, the exact build and source inputs, and separate
-stroke and off-stroke reference samples. The runner checks the owned canvas,
-viewport, DPI and loaded compiler before one asynchronous native pen contact.
-It records paper-job begin/end observations, input consumption and off-stroke
-lighting against the same QPC clock. Accept a pair only when real pending paper
-work overlaps consumed contact input and the expected lighting appears. A warm
-job, missing observation or absent overlap is unmeasured. Use comparable Release
-builds differing only in the paper admission change, keep other compilers and
-GPU work idle, and retain raw observations and cleanup results. This comparison
-does not establish presented FPS or a reference-tier target.
-
-The opt-in native latency trace also writes `-presentations.csv`, including idle
-canvas presentations. It buffers at most 65,536 records and writes only after
-input and rendering stop. Keep idle diagnostic intervals separate from moving
-frames in `-frames.csv`; submission counts alone do not establish displayed FPS.
-The status file reports overflow for either series.
-
-**Canvas navigation (Windows).** Use the same capture and report with
-`-NavigationMode hand`, `zoom` or `rotate_view` and `-SkipPresentMon`, in a fresh
-private result directory for each mode. Navigation uses a maximized owned window;
-the actual viewport is recorded separately from the ordinary pen comparison.
-The selected tool runs a one-second
-priming contact, then three six-second pen circles, with Reset view before each
-contact. The existing driver records actual injection counts and QPC times; it
-does not catch up after a delayed sample. Keep `CAPY_TRACE_UI` absent. Only the
-bounded in-memory latency trace runs during motion; UI Automation observations
-and raw captures run before and after each contact. The same canvas-ownership
-check described for Object motion below excludes overlaid native controls.
-
-The capture requires the native selected tool, clean document title and disabled
-Undo/Redo to remain unchanged, and preserves the source file hash. This is
-accessible-state evidence, not an exact camera translation, work-area or history
-checkpoint comparison. Review the raw captures. The report rejects missing input,
-consumption, frames, timestamp correspondence or trace overflow. It retains
-navigation inputs without a new present by phase, including contact setup, and
-excludes priming, duplicate endpoints and net-zero input frames from its inferred
-motion set. Zoom uses horizontal displacement; Hand and Rotate use endpoint
-displacement. Exact camera motion and Rotate angle are unavailable without UI
-tracing.
-
-Reported rates and p99 intervals count distinct submitted present IDs in those
-frames, retaining intervening gaps within each contact and never joining separate
-contacts. They are renderer/submission measurements, not actual presented FPS;
-true presented FPS and target qualification remain unset. In Immediate mode,
-DXGI observation bounds retain the same limits as the ordinary pen report. A local
-project or injected input does not qualify reference-tier hardware, a physical
-pen, a trackpad or the required photographic reference workload.
+**Windows.** `bench_windows.py run` compares builds on a Windows PC using
+the pen circle, wheel pan, toolbar hover, menu and resize journeys. The
+runner starts the app in private storage, captures the owned window and
+records PresentMon frames. Its pen data includes input-to-present timing
+when the native latency trace is available.
 
 **Desktop GPUs.**
 

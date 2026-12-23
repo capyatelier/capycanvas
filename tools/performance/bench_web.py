@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare builds of the ctk Web app by the swapchain frames of its canvases during a pen circle, a two-finger pan and a toolbar hover.
+"""Compare Web input and UI journeys using swapchain acquisition timing.
 
 Each version is built once with apps/layer-web-gpu/build.sh. bench-web.mjs serves it and drives one pass: on Linux in a fresh Chrome in the private display of tools/cdp.mjs,
 on a reserved Android tablet in a tab it opens in the tablet's own Chrome over adb-forwarded DevTools, on its own origin. Motion starts when the launch cover is gone and

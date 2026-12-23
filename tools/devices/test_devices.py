@@ -193,6 +193,8 @@ class DevicesTest(unittest.TestCase):
         self.assertNotIn("NONFUSED0001", output)
         self.assertNotIn("NULL0001", output)
         self.assertNotIn("PHONE0001", output)
+        phones = self.devices("alpha", "--platform", "apple", "--include-phones", "list").stdout
+        self.assertRegex(phones, r"iphone\s+iPhone\s+no tier\s+PHONE0001\s+free")
         self.assertNotIn("UNPAIRED0001", output)
         self.assertNotIn("SIM0001", output)
         refused = self.devices("alpha", "--platform", "apple", "run", "IPAD0002", "--", "true")
@@ -203,10 +205,10 @@ class DevicesTest(unittest.TestCase):
         refused = self.devices("beta", "--platform", "apple", "run", "IPAD0002", "--", "true")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("reserved by alpha", refused.stderr)
-        probe = "import os; print(os.environ['CAPY_APPLE_DEVICE_ID'], os.environ['CAPY_APPLE_BUNDLE_ID'])"
+        probe = "import os; print(os.environ['CAPY_APPLE_DEVICE_ID'], os.environ['CAPY_APPLE_DEVICE_MODEL'], os.environ['CAPY_APPLE_BUNDLE_ID'])"
         result = self.devices("alpha", "--platform", "apple", "run", "IPAD0002", "--", sys.executable, "-c", probe)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "IPAD0002 art.capycanvas.alpha")
+        self.assertEqual(result.stdout.strip(), "IPAD0002 iPad13,16 art.capycanvas.alpha")
         failed = self.devices("alpha", "--platform", "apple", "run", "IPAD0002", "--", "sh", "-c", "exit 65", "test")
         self.assertEqual(failed.returncode, 65)
         self.assertIn("Automation Mode prompt", failed.stderr)

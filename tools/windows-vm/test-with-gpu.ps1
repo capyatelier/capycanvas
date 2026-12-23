@@ -67,7 +67,7 @@ try {
             $ownedRuntime += $destination
         }
     }
-    $adapters = @(& cargo run --locked --target $build.target @cargoProfileArgs -p layer-render-wgpu --example brush_frames -- --adapters)
+    $adapters = @(& cargo run --locked --target $build.target @cargoProfileArgs -p layer-render-wgpu --example gpu_adapters)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate renderer adapters' }
     $adapters | Set-Content (Join-Path $Output 'adapters.txt')
     $hardware = @($adapters | Where-Object { $_ -match 'device_type: (DiscreteGpu|IntegratedGpu)' -and $_ -match 'backend: Dx12' })

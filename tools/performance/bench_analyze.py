@@ -11,8 +11,6 @@ import statistics
 from datetime import date
 from pathlib import Path
 
-from android_brush_metrics import quantile
-
 TRIM_NS = 100_000_000
 PRESENTED_WITHIN_NS = 2_000_000_000
 LOW_MEMORY_KIB = 1 << 20
@@ -24,6 +22,11 @@ TIERS = {"tcl": ("low", 60.0), "movinkpad11": ("mid", 90.0), "xppen": ("mid", 90
 MEMORY = (("os_available_min_kib", "os_available_kib", min), ("app_rss_max_kib", "app_rss_kib", max),
           ("gpu_max_kib", "gpu_kib", max))
 UNITS = {"fps": "fps", "s": "1/s", "ms": "ms", "kib": "KiB", "bytes": "bytes", "diff": "levels", "frames": "frames", "pct": "%"}
+
+
+def quantile(values, q):
+    values = sorted(values)
+    return values[max(0, math.ceil(len(values) * q) - 1)] if values else None
 
 
 def statistic(kind, samples):

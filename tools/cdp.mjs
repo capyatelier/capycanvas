@@ -182,6 +182,31 @@ export async function connectBrowser(endpoint, options) {
   return connectSocket(webSocketDebuggerUrl, options);
 }
 
+export async function chromeGpuStatus(cdp) {
+  const loaded = cdp.once('Page.loadEventFired', 30000);
+  await cdp.call('Page.navigate', {url: 'chrome://gpu'});
+  await loaded;
+  const waitForStatus = () => new Promise((resolve, reject) => {
+    const deadline = performance.now() + 15000;
+    function feature(root) {
+      for (const element of root.querySelectorAll('*')) {
+        const text = element.innerText?.split('\n').map(line => line.trim()).find(line => /^WebGPU\s*:/.test(line));
+        if (text) return text;
+        const nested = element.shadowRoot && feature(element.shadowRoot);
+        if (nested) return nested;
+      }
+    }
+    function wait() {
+      const status = feature(document);
+      if (status) resolve(status);
+      else if (performance.now() > deadline) reject(Error('WebGPU feature status unavailable'));
+      else setTimeout(wait, 100);
+    }
+    wait();
+  });
+  return cdp.evaluate(`(${waitForStatus.toString()})()`);
+}
+
 export async function launchChrome(args, {executable = process.env.CHROME || 'google-chrome', profile: kept, ...options} = {}) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'capy-chrome-'));
   const profile = kept ?? join(directory, 'profile');

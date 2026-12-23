@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Windows motion bench on a Windows PC over ssh and write the shared bench run layout.
+"""Compare Windows input and UI journeys over ssh and write the shared bench run layout.
 
 Each pass starts one build with a fresh profile on a private desktop of the PC's logged-in account, injects pen
 strokes, a wheel pan, a toolbar hover sweep and File menu opens into the app's own window, resizes it, and records

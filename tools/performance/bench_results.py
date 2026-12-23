@@ -5,8 +5,7 @@ import csv
 import random
 from pathlib import Path
 
-from android_brush_metrics import quantile
-from bench_analyze import analyze_run, outcome, statistic
+from bench_analyze import analyze_run, outcome, quantile, statistic
 
 HEADER = ("date", "run_id", "device", "tier", "host", "step", "version", "commit", "build", "metric", "unit",
           "evidence", "n", "median", "ci_low", "ci_high", "noise", "target", "status", "flag")

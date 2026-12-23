@@ -42,7 +42,10 @@ class Device:
         self.serial = serial
         self.model = model
         self.platform = platform
-        self.name, self.tier = ("ipad", None) if platform == "apple" else TABLETS.get(model, (model.lower() or serial, None))
+        if platform == "apple":
+            self.name, self.tier = ("iphone" if model.startswith("iPhone") else "ipad"), None
+        else:
+            self.name, self.tier = TABLETS.get(model, (model.lower() or serial, None))
 
     @property
     def lock_path(self):
@@ -72,7 +75,7 @@ def adb():
     sys.exit("adb not found; set ADB or ANDROID_HOME (see docs/development/android.md).")
 
 
-def attached(platform="android"):
+def attached(platform="android", include_phones=False):
     if platform == "apple":
         with tempfile.TemporaryDirectory(prefix="capy-apple-devices-") as directory:
             output = Path(directory) / "devices.json"
@@ -80,16 +83,17 @@ def attached(platform="android"):
                            check=True, capture_output=True, text=True)
             listing = json.loads(output.read_text())
         devices = []
+        types = ("iPad", "iPhone") if include_phones else ("iPad",)
         for record in listing["result"]["devices"]:
             hardware = record.get("hardwareProperties", {})
             connection = record.get("connectionProperties", {})
-            if (hardware.get("deviceType") != "iPad" or not (hardware.get("reality") == "physical"
+            if (hardware.get("deviceType") not in types or not (hardware.get("reality") == "physical"
                     or ("reality" not in hardware and hardware.get("isProductionFused") is True))
                     or connection.get("pairingState") != "paired"):
                 continue
             serial = hardware.get("udid")
             if serial:
-                devices.append(Device(serial, hardware.get("productType", "iPad"), platform))
+                devices.append(Device(serial, hardware.get("productType", hardware["deviceType"]), platform))
         return devices
     listing = subprocess.run([adb(), "devices", "-l"], check=True, capture_output=True, text=True).stdout
     devices = []
@@ -146,7 +150,7 @@ def describe(record):
 
 
 def list_devices(args):
-    devices = attached(args.platform)
+    devices = attached(args.platform, args.include_phones)
     if not devices:
         print("No tablets attached.")
     for device in devices:
@@ -165,7 +169,7 @@ def claimable(device, owner):
 
 
 def reserve(args):
-    devices = attached(args.platform)
+    devices = attached(args.platform, args.include_phones)
     if args.device:
         device = find(devices, args.device)
         record = device.reservation()
@@ -182,7 +186,7 @@ def reserve(args):
 
 
 def release(args):
-    devices = attached(args.platform)
+    devices = attached(args.platform, args.include_phones)
     for path in STATE.glob("capy-*.reservation.json"):
         serial = path.name.removeprefix("capy-").removesuffix(".reservation.json")
         if args.device == serial and all(device.serial != serial for device in devices):
@@ -204,7 +208,7 @@ def run(args):
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("Give a command after --.")
-    device = find(attached(args.platform), args.device)
+    device = find(attached(args.platform, args.include_phones), args.device)
     if args.read_recordings:
         if device.platform != "android":
             sys.exit("Reading shared recordings requires an Android tablet.")
@@ -230,7 +234,8 @@ def run(args):
     environment = dict(os.environ, CAPY_APPLICATION_ID=application_id(args.owner),
                        CAPY_WEB_PORT=str(web_port), CAPY_CDP_PORT=str(cdp_port))
     if device.platform == "apple":
-        environment.update(CAPY_APPLE_DEVICE_ID=device.serial, CAPY_APPLE_BUNDLE_ID=application_id(args.owner))
+        environment.update(CAPY_APPLE_DEVICE_ID=device.serial, CAPY_APPLE_DEVICE_MODEL=device.model,
+                           CAPY_APPLE_BUNDLE_ID=application_id(args.owner))
     else:
         environment.update(ANDROID_SERIAL=device.serial, CAPY_ANDROID_SERIAL=device.serial)
     with open(device.lock_path, "a+") as lock:
@@ -260,6 +265,7 @@ def main():
                         help="reservation owner (default: $CAPY_DEVICE_OWNER or the worktree directory name)")
     parser.add_argument("--platform", choices=("android", "apple"), default="android",
                         help="device discovery service (default: android)")
+    parser.add_argument("--include-phones", action="store_true", help="include paired physical iPhones in Apple device discovery")
     commands = parser.add_subparsers(required=True, metavar="command")
 
     def command(name, handler, summary):
