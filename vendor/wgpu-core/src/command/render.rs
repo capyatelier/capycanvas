@@ -2822,7 +2822,7 @@ pub(super) fn encode_render_pass(
         debug_assert!(indirect_draw_validation_batcher.is_empty());
         encoder.open_cb_has_in_place_pass = true;
         CommandEncoder::insert_barriers_from_scope(
-            encoder.raw.as_mut(),
+            encoder.raw.acquired(),
             tracker,
             &scope,
             parent_state.snatch_guard,

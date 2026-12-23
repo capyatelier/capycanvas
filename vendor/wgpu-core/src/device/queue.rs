@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
     iter,
-    mem::{self, ManuallyDrop},
+    mem,
     num::NonZeroU64,
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
@@ -472,7 +472,10 @@ impl PendingWrites {
 
             let encoder = EncoderInFlight {
                 inner: crate::command::InnerCommandEncoder {
-                    raw: ManuallyDrop::new(mem::replace(&mut self.command_encoder, new_encoder)),
+                    raw: crate::command::NativeEncoder(Some(mem::replace(
+                        &mut self.command_encoder,
+                        new_encoder,
+                    ))),
                     list: vec![cmd_buf],
                     device: device.clone(),
                     is_open: false,
@@ -1398,7 +1401,7 @@ impl Queue {
                             .and_then(|data| mem::take(&mut data.trace_commands));
 
                         let mut baked = match cmd_buf_data {
-                            Ok(cmd_buf_data) => {
+                            Ok(mut cmd_buf_data) => {
                                 let res = validate_command_buffer(
                                     command_buffer,
                                     self,
@@ -1474,7 +1477,7 @@ impl Queue {
                         //Note: stateless trackers are not merged:
                         // device already knows these resources exist.
                         CommandEncoder::insert_barriers_from_device_tracker(
-                            baked.encoder.raw.as_mut(),
+                            baked.encoder.raw.acquired(),
                             &mut trackers,
                             &baked.trackers,
                             &submission.snatch_guard,
@@ -1502,7 +1505,7 @@ impl Queue {
                                 )
                                 .collect::<Vec<_>>();
                             unsafe {
-                                baked.encoder.raw.transition_textures(&texture_barriers);
+                                baked.encoder.raw.acquired().transition_textures(&texture_barriers);
                             };
                             if let Err(e) = baked.encoder.close() {
                                 break 'error Err(e.into());

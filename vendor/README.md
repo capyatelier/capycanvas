@@ -487,6 +487,22 @@ consecutive write-only storage passes still emit barriers. Remove this patch
 when upstream `wgpu-core` elides empty pre-pass command buffers. Checked by
 `non_metal_empty_pre_pass_ordering_and_closed_fallback` in the command above.
 
+`wgpu-deferred-command-encoders.patch` checks a command encoder's native encoder
+out of the device's allocator when `finish` encodes its commands, or when raw
+access first opens it, instead of when the encoder is created. Encoders recorded
+ahead and submitted one at a time then reuse the native encoders, and their
+Vulkan command pools, that completed submissions return, however many wait
+unfinished. Creation still refuses a lost device; checkout checks the device
+again and reports a dropped queue as a lost device. Dropping an encoder that
+neither finished nor opened raw access returns nothing; one that did returns its
+native encoder once. A checked-out encoder still travels with its command
+buffers through completion and reset, and empty encoders still submit. The
+queue's pending-write encoder is checked out as before. Remove this patch when
+upstream `wgpu-core` defers native encoder creation. Checked by
+`retained_unfinished_encoders_check_out_no_native_encoder_until_they_are_finished`
+in the command above, which counts checkouts for 256 and 2,048 retained
+encoders on the noop device.
+
 The Vulkan HAL adds `SharedDemandRefresh`, advertised only by Android surfaces
 with shared-image color-attachment support and present fences. It acquires one
 image once, retains `SHARED_PRESENT_KHR` layout, retires a bounded pool of present

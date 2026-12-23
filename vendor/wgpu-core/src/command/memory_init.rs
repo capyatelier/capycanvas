@@ -227,7 +227,7 @@ impl BakedCommands {
             let raw_buf = buffer.try_raw(snatch_guard)?;
 
             unsafe {
-                self.encoder.raw.transition_buffers(
+                self.encoder.raw.acquired().transition_buffers(
                     transition
                         .map(|pending| pending.into_hal(&buffer, snatch_guard))
                         .as_slice(),
@@ -251,7 +251,7 @@ impl BakedCommands {
                 );
 
                 unsafe {
-                    self.encoder.raw.clear_buffer(raw_buf, range.clone());
+                    self.encoder.raw.acquired().clear_buffer(raw_buf, range.clone());
                 }
             }
         }
@@ -304,7 +304,7 @@ impl BakedCommands {
                 let clear_result = clear_texture(
                     &texture_use.texture,
                     range,
-                    self.encoder.raw.as_mut(),
+                    self.encoder.raw.acquired(),
                     &mut device_tracker.textures,
                     &device.alignments,
                     device.zero_buffer.as_ref(),

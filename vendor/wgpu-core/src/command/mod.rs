@@ -30,7 +30,7 @@ mod transition_resources;
 
 use alloc::{borrow::ToOwned as _, boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::convert::Infallible;
-use core::mem::{self, ManuallyDrop};
+use core::mem;
 use core::{ops, panic};
 
 #[cfg(feature = "serde")]
@@ -595,7 +595,7 @@ pub(crate) struct InnerCommandEncoder {
     ///
     /// [`CommandEncoder`]: hal::Api::CommandEncoder
     /// [`CommandAllocator`]: crate::command::CommandAllocator
-    pub(crate) raw: ManuallyDrop<Box<dyn hal::DynCommandEncoder>>,
+    pub(crate) raw: NativeEncoder,
 
     /// All the raw command buffers for our owning [`CommandBuffer`], in
     /// submission order.
@@ -632,6 +632,34 @@ pub(crate) struct InnerCommandEncoder {
     pub(crate) api: EncodingApi,
 
     pub(crate) label: String,
+}
+
+pub(crate) struct NativeEncoder(pub(crate) Option<Box<dyn hal::DynCommandEncoder>>);
+
+impl NativeEncoder {
+    pub(crate) fn acquire(
+        &mut self,
+        device: &Device,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+        let raw = match self.0.take() {
+            Some(raw) => raw,
+            None => {
+                device.check_is_valid()?;
+                let queue = device.get_queue().ok_or(DeviceError::Lost)?;
+                device
+                    .command_allocator
+                    .acquire_encoder(device.raw(), queue.raw())
+                    .map_err(|e| device.handle_hal_error(e))?
+            }
+        };
+        Ok(self.0.insert(raw).as_mut())
+    }
+
+    pub(crate) fn acquired(&mut self) -> &mut dyn hal::DynCommandEncoder {
+        self.0
+            .as_deref_mut()
+            .expect("an open command encoder holds its native encoder")
+    }
 }
 
 impl InnerCommandEncoder {
@@ -712,8 +740,8 @@ impl InnerCommandEncoder {
         self.open_cb_allows_in_place = true;
         self.open_cb_has_in_place_pass = false;
 
-        let cmd_buf =
-            unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
+        let cmd_buf = unsafe { self.raw.acquired().end_encoding() }
+            .map_err(|e| self.device.handle_hal_error(e))?;
         self.list.insert(index, cmd_buf);
 
         Ok(())
@@ -735,8 +763,8 @@ impl InnerCommandEncoder {
         self.open_cb_allows_in_place = true;
         self.open_cb_has_in_place_pass = false;
 
-        let cmd_buf =
-            unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
+        let cmd_buf = unsafe { self.raw.acquired().end_encoding() }
+            .map_err(|e| self.device.handle_hal_error(e))?;
         self.list.push(cmd_buf);
 
         Ok(())
@@ -757,8 +785,8 @@ impl InnerCommandEncoder {
             self.is_open = false;
             self.open_cb_allows_in_place = true;
             self.open_cb_has_in_place_pass = false;
-            let cmd_buf =
-                unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
+            let cmd_buf = unsafe { self.raw.acquired().end_encoding() }
+                .map_err(|e| self.device.handle_hal_error(e))?;
             self.list.push(cmd_buf);
         }
 
@@ -773,12 +801,12 @@ impl InnerCommandEncoder {
     fn open_if_closed(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
         if !self.is_open {
             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
-            unsafe { self.raw.begin_encoding(hal_label) }
+            unsafe { self.raw.acquire(&self.device)?.begin_encoding(hal_label) }
                 .map_err(|e| self.device.handle_hal_error(e))?;
             self.is_open = true;
         }
 
-        Ok(self.raw.as_mut())
+        Ok(self.raw.acquired())
     }
 
     /// Begin recording a new command buffer, if we haven't already.
@@ -787,12 +815,12 @@ impl InnerCommandEncoder {
     pub(crate) fn open(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
         if !self.is_open {
             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
-            unsafe { self.raw.begin_encoding(hal_label) }
+            unsafe { self.raw.acquire(&self.device)?.begin_encoding(hal_label) }
                 .map_err(|e| self.device.handle_hal_error(e))?;
             self.is_open = true;
         }
 
-        Ok(self.raw.as_mut())
+        Ok(self.raw.acquired())
     }
 
     /// Begin recording a new command buffer for a render or compute pass, with
@@ -810,24 +838,25 @@ impl InnerCommandEncoder {
         assert!(!self.is_open);
 
         let hal_label = hal_label(label, self.device.instance_flags);
-        unsafe { self.raw.begin_encoding(hal_label) }
+        unsafe { self.raw.acquire(&self.device)?.begin_encoding(hal_label) }
             .map_err(|e| self.device.handle_hal_error(e))?;
         self.is_open = true;
 
-        Ok(self.raw.as_mut())
+        Ok(self.raw.acquired())
     }
 }
 
 impl Drop for InnerCommandEncoder {
     fn drop(&mut self) {
+        let Some(mut raw) = self.raw.0.take() else {
+            return;
+        };
         if self.is_open {
-            unsafe { self.raw.discard_encoding() };
+            unsafe { raw.discard_encoding() };
         }
         unsafe {
-            self.raw.reset_all(mem::take(&mut self.list));
+            raw.reset_all(mem::take(&mut self.list));
         }
-        // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
-        let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
         self.device.command_allocator.release_encoder(raw);
     }
 }
@@ -919,11 +948,7 @@ impl Drop for CommandBuffer {
 }
 
 impl CommandEncoder {
-    pub(crate) fn new(
-        encoder: Box<dyn hal::DynCommandEncoder>,
-        device: &Arc<Device>,
-        label: &Label,
-    ) -> Self {
+    pub(crate) fn new(device: &Arc<Device>, label: &Label) -> Self {
         CommandEncoder {
             device: device.clone(),
             label: label.to_string(),
@@ -931,7 +956,7 @@ impl CommandEncoder {
                 rank::COMMAND_BUFFER_DATA,
                 CommandEncoderStatus::Recording(CommandBufferMutable {
                     encoder: InnerCommandEncoder {
-                        raw: ManuallyDrop::new(encoder),
+                        raw: NativeEncoder(None),
                         list: Vec::new(),
                         device: device.clone(),
                         is_open: false,
@@ -1168,6 +1193,7 @@ impl CommandEncoder {
         cmd_buf_data: &mut CommandBufferMutable,
     ) -> Result<(), CommandEncoderError> {
         device.check_is_valid()?;
+        cmd_buf_data.encoder.raw.acquire(device)?;
         let snatch_guard = device.snatchable_lock.read();
         let mut debug_scope_depth = 0;
 

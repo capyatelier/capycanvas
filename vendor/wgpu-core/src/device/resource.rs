@@ -2589,18 +2589,7 @@ impl Device {
     ) -> Result<Arc<command::CommandEncoder>, DeviceError> {
         self.check_is_valid()?;
 
-        let queue = self.get_queue().unwrap();
-
-        let encoder = self
-            .command_allocator
-            .acquire_encoder(self.raw(), queue.raw())
-            .map_err(|e| self.handle_hal_error(e))?;
-
-        let cmd_enc = command::CommandEncoder::new(encoder, self, label);
-
-        let cmd_enc = Arc::new(cmd_enc);
-
-        Ok(cmd_enc)
+        Ok(Arc::new(command::CommandEncoder::new(self, label)))
     }
 
     /// Generate information about late-validated buffer bindings for pipelines.

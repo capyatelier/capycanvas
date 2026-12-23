@@ -979,7 +979,7 @@ pub(super) fn encode_compute_pass(
         debug_assert!(pending_discard_init_fixups.is_empty());
         parent_state.raw_encoder.open_cb_has_in_place_pass = true;
         CommandEncoder::insert_barriers_from_tracker(
-            parent_state.raw_encoder.raw.as_mut(),
+            parent_state.raw_encoder.raw.acquired(),
             parent_state.tracker,
             &intermediate_trackers,
             parent_state.snatch_guard,

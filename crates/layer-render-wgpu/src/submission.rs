@@ -102,7 +102,10 @@ impl WashMark {
     }
 }
 
-struct Chunk { commands: wgpu::CommandEncoder, wash: Option<std::sync::Arc<WashMark>>, drains: bool }
+#[derive(Clone, Copy)]
+enum Drain { Cap, Counted([u32; 3]) }
+
+struct Chunk { commands: wgpu::CommandEncoder, wash: Option<std::sync::Arc<WashMark>>, drains: Option<Drain> }
 
 pub(crate) struct CommandEncoder {
     submission: Option<PendingSubmission>,
@@ -117,6 +120,8 @@ pub(crate) struct CommandEncoder {
     wash_groups: u32,
     wash_pages: u32,
     wash_visits: u32,
+    wash_dispatches: u32,
+    counted: bool,
     pub(crate) wash_dabs: u32,
     wash_chunks: usize,
     previous_wash: [u32; 3],
@@ -155,6 +160,8 @@ impl CommandEncoder {
             wash_groups: 0,
             wash_pages: 0,
             wash_visits: 0,
+            wash_dispatches: 0,
+            counted: false,
             wash_dabs: 0,
             wash_chunks: 0,
             previous_wash: [0; 3],
@@ -183,7 +190,7 @@ impl CommandEncoder {
         self.reserve_passes(1);
     }
     fn end_wash(&mut self) {
-        if self.wash_mark.is_some() { self.split(false); }
+        if self.wash_mark.is_some() { self.split(None); }
     }
     fn stamp_on_done(&self, encoder: &wgpu::CommandEncoder, clock: WashClock) -> std::sync::Arc<std::sync::OnceLock<u64>> {
         #[cfg(test)] crate::test_support::PassCounts {completion_callbacks:1,..Default::default()}.record();
@@ -200,7 +207,7 @@ impl CommandEncoder {
     fn open_wash(&mut self) {
         let Some(clock) = self.wash_clock.clone() else { return };
         if self.wash_mark.is_some() { return; }
-        if self.current.get().is_some() || self.earlier.is_empty() { self.split(false); }
+        if self.current.get().is_some() || self.earlier.is_empty() { self.split(None); }
         let ahead = self.stamp_on_done(&self.earlier.back().unwrap().commands, clock.clone());
         self.wash_mark = Some(std::sync::Arc::new(WashMark { clock, submitted: Default::default(), ahead, done: Default::default() }));
     }
@@ -217,7 +224,7 @@ impl CommandEncoder {
         self.resource_work |= count != 0;
         self.compute = None;
         if self.passes + count > Self::PASSES_PER_SUBMISSION {
-            self.rotate();
+            self.rotate(false);
         }
         self.passes += count;
         self.total_passes += count as u64;
@@ -225,20 +232,24 @@ impl CommandEncoder {
     pub(crate) const WASH_GROUPS: u32 = 512 * 1024;
     pub(crate) const WASH_VISITS: u32 = 4 * 1024 * 1024;
     pub(crate) const WASH_PAGES: u32 = 256;
+    pub(crate) const WASH_DISPATCHES: u32 = 1024;
 
-    fn split(&mut self, drains: bool) {
+    fn split(&mut self, drains: Option<Drain>) {
         self.compute = None;
         self.current();
         self.earlier.push_back(Chunk { commands: self.current.take().unwrap(), wash: self.wash_mark.take(), drains });
         self.passes = 0;
     }
 
-    fn rotate(&mut self) {
-        self.split(true);
-        if self.wash_groups != 0 { self.previous_wash = [self.wash_groups, self.wash_visits, self.wash_pages]; }
+    fn rotate(&mut self, counted: bool) {
+        let load = [self.wash_groups, self.wash_visits, self.wash_pages];
+        self.split(Some(if counted { Drain::Counted(load) } else { Drain::Cap }));
+        if self.wash_groups != 0 { self.previous_wash = load; }
+        self.counted = counted;
         self.wash_groups = 0;
         self.wash_pages = 0;
         self.wash_visits = 0;
+        self.wash_dispatches = 0;
     }
 
     pub(crate) fn watercolor_pass(&mut self, dimensions: [u32; 3], bake: bool, visits_per_group: u32) -> &mut wgpu::ComputePass<'static> {
@@ -246,10 +257,11 @@ impl CommandEncoder {
         let visits = groups * visits_per_group.max(1);
         assert!(groups <= Self::WASH_GROUPS && visits <= Self::WASH_VISITS);
         let [group_limit, visit_limit] = self.wash_limit;
+        let counted = self.wash_dispatches == Self::WASH_DISPATCHES;
         if self.wash_groups != 0 && (self.wash_groups + groups > group_limit || self.wash_visits + visits > visit_limit)
             || self.wash_groups + groups > Self::WASH_GROUPS || self.wash_visits + visits > Self::WASH_VISITS
-            || bake && self.wash_pages == Self::WASH_PAGES {
-            self.rotate();
+            || bake && self.wash_pages == Self::WASH_PAGES || counted {
+            self.rotate(counted);
         }
         if self.wash_mark.is_none() || self.compute.is_none() {
             self.open_wash();
@@ -266,6 +278,7 @@ impl CommandEncoder {
         self.wash_groups += groups;
         self.wash_visits += visits;
         self.wash_pages += u32::from(bake);
+        self.wash_dispatches += 1;
         #[cfg(test)]
         wash_observer::dispatch(self.current(), groups, visits, bake);
         self.compute.as_mut().unwrap()
@@ -276,7 +289,10 @@ impl CommandEncoder {
         self.earlier.iter().filter_map(|chunk| chunk.wash.clone()).chain(self.wash_mark.clone()).collect()
     }
     pub(crate) fn wash_limit(&self) -> [u32; 2] { self.wash_limit }
-    pub(crate) fn wash_load(&self) -> [u32; 2] { self.ordinary_wash().map_or(self.wash_limit, |[groups, visits, _]| [groups, visits]) }
+    pub(crate) fn wash_load(&self) -> [u32; 2] {
+        let counted = self.counted.then_some([self.wash_groups, self.wash_visits, self.wash_pages]);
+        self.ordinary_wash().or(counted).map_or(self.wash_limit, |[groups, visits, _]| [groups, visits])
+    }
 
     pub(crate) fn ordinary_wash(&self) -> Option<[u32; 3]> {
         (self.wash_chunks == 1).then_some(if self.wash_groups == 0 { self.previous_wash }
@@ -285,13 +301,14 @@ impl CommandEncoder {
     pub fn needs_wash_drain(&self) -> bool { self.wash_chunks > 1 }
 
     pub fn take_prefix(&mut self, device: &crate::PipelineDevice) -> Option<Self> {
-        let end = self.earlier.iter().position(|chunk| chunk.drains)?;
+        let (end, drain) = self.earlier.iter().enumerate().find_map(|(end, chunk)| Some((end, chunk.drains?)))?;
         let mut prefix = Self::new(device, &wgpu::CommandEncoderDescriptor::default());
         prefix.earlier = self.earlier.drain(..end).collect();
         let last = self.earlier.pop_front().unwrap();
         prefix.prologue = self.prologue.take();
         prefix.current = last.commands.into();
         (prefix.wash_mark, prefix.wash_limit) = (last.wash, self.wash_limit);
+        if let Drain::Counted(load) = drain { (prefix.previous_wash, prefix.wash_chunks) = (load, usize::from(load[0] != 0)); }
         prefix.resource_work = true;
         Some(prefix)
     }
@@ -704,6 +721,114 @@ mod tests {
     }
 
     #[test]
+    fn every_drain_prefix_holds_at_most_its_dispatch_count_in_call_order_and_a_counted_part_is_charged_its_own_work() {
+        use super::wash_observer;
+        let r = renderer();
+        let [from, to] = [0, 1].map(|_| r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 16, usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        }));
+        let drained = |limit: [u32; 2], grids: &[u32], interrupted: bool| -> Vec<([u64; 4], [u32; 2])> {
+            wash_observer::start();
+            let mut e = encoder(&r);
+            e.limit_wash(limit, wash_clock().1);
+            for (call, &groups) in grids.iter().enumerate() {
+                if interrupted && call % 3 == 1 { e.copy_buffer_to_buffer(&from, 0, &to, 0, 16); }
+                if interrupted && call % 5 == 2 { e.compute_pass(); }
+                e.watercolor_pass([groups, 1, 1], false, 1);
+            }
+            let mut parts = Vec::new();
+            let mut calls = 0;
+            let mut submit = |part: CommandEncoder, last: bool| {
+                let load = part.wash_load();
+                part.submit(&r.queue);
+                let mut work = [0; 4];
+                for chunk in wash_observer::submitted() {
+                    assert_eq!(chunk[4], calls, "a drain submitted a dispatch out of call order");
+                    calls += chunk[3];
+                    work = std::array::from_fn(|i| work[i] + chunk[i]);
+                }
+                let full = u64::from(CommandEncoder::WASH_DISPATCHES);
+                let counted = !last && work[3] == full || parts.last().is_some_and(|(before, _): &([u64; 4], [u32; 2])| before[3] == full);
+                assert_eq!(load, if counted { [work[0] as u32, work[1] as u32] } else { limit }, "a part cut by the dispatch count, or after one, is charged its own work and any other the cap");
+                parts.push((work, load));
+            };
+            while let Some(prefix) = e.take_prefix(&r.device) { submit(prefix, false); }
+            submit(e, true);
+            assert!(wash_observer::finish().is_empty());
+            crate::test_support::complete(&r);
+            assert_eq!(calls, grids.len() as u64, "every dispatch was submitted once");
+            for (work, _) in &parts {
+                assert!(work[3] <= u64::from(CommandEncoder::WASH_DISPATCHES), "a drain prefix held {} dispatches", work[3]);
+                assert!(work[3] == 1 || work[0] <= u64::from(limit[0]) && work[1] <= u64::from(limit[1]), "a drain prefix exceeded its cap: {work:?}");
+            }
+            parts
+        };
+        let full = [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS];
+        let least = full.map(|most| most / 1024);
+        let single = vec![1; 8 * CommandEncoder::WASH_DISPATCHES as usize];
+        let span = |n: u32| { let z = 64 * n; [1, z, z, 1, z, 1, z, z, 1, z, 1, z, z, z, z, n, 1, z] };
+        let spans: Vec<u32> = (0..2 * CommandEncoder::WASH_DISPATCHES / 18).flat_map(|_| span(4)).collect();
+        for interrupted in [false, true] {
+            assert_eq!(drained(full, &single, interrupted).len(), 8, "one-group dispatches at the full cap, interrupted: {interrupted}");
+        }
+        assert_eq!(drained(full, &spans, false).len(), spans.len().div_ceil(CommandEncoder::WASH_DISPATCHES as usize));
+        let floor = drained(least, &spans, false).len() as u64;
+        let groups = spans.iter().map(|&groups| u64::from(groups)).sum::<u64>();
+        assert!(floor >= groups.div_ceil(u64::from(least[0])), "the group cap at the floor rotates within each span: {floor} parts");
+    }
+
+    #[test]
+    fn a_one_dispatch_tail_cut_off_by_the_dispatch_count_leaves_the_full_budget_after_a_two_period_charge() {
+        let r = renderer();
+        let period = 16_666_667;
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock: WashClock = Arc::new(move || reads.fetch_add(2 * period, Ordering::AcqRel));
+        let mut budget = crate::watercolor::WashBudget::new(clock);
+        let mut e = encoder(&r);
+        budget.limit_wash(&mut e);
+        for _ in 0..=CommandEncoder::WASH_DISPATCHES { e.watercolor_pass([1, 1, 1], false, 1); }
+        let prefix = e.take_prefix(&r.device).unwrap();
+        assert!(e.take_prefix(&r.device).is_none());
+        budget.time(&prefix);
+        prefix.submit(&r.queue);
+        crate::test_support::complete(&r);
+        let marks = e.wash_marks();
+        budget.time(&e);
+        e.submit(&r.queue);
+        crate::test_support::complete(&r);
+        assert_eq!(marks.iter().map(|mark| mark.charged()).collect::<Vec<_>>(), [Some(2 * period)]);
+        budget.settle(period);
+        assert_eq!(budget.limit(), [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS], "one dispatch over two periods says nothing about the cap");
+    }
+
+    #[test]
+    fn a_frame_drained_by_the_group_limit_whose_tail_finishes_fast_grows_the_cap() {
+        let r = renderer();
+        let period = 16_666_667;
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock: WashClock = Arc::new(move || reads.fetch_add(period / 16, Ordering::AcqRel));
+        let mut budget = crate::watercolor::WashBudget::new(clock);
+        budget.observe(2 * period, 1., period);
+        let half = budget.limit();
+        let mut e = encoder(&r);
+        budget.limit_wash(&mut e);
+        e.watercolor_pass([half[0], 1, 1], false, 1);
+        e.watercolor_pass([1, 1, 1], false, 1);
+        let prefix = e.take_prefix(&r.device).unwrap();
+        assert!(e.take_prefix(&r.device).is_none());
+        prefix.submit(&r.queue);
+        crate::test_support::complete(&r);
+        let marks = e.wash_marks();
+        budget.time(&e);
+        e.submit(&r.queue);
+        crate::test_support::complete(&r);
+        assert_eq!(marks.iter().map(|mark| mark.charged()).collect::<Vec<_>>(), [Some(period / 16)]);
+        budget.settle(period);
+        assert_eq!([half, budget.limit()], [[CommandEncoder::WASH_GROUPS / 2, CommandEncoder::WASH_VISITS / 2], [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS]],
+            "a capped part that finished in a sixteenth of a period grows the cap");
+    }
+
+    #[test]
     fn a_wash_is_submitted_on_its_own_between_the_frame_work_before_and_after_it() {
         let r = renderer();
         let mut e = encoder(&r);
@@ -945,8 +1070,9 @@ pub(crate) mod wash_observer {
 
     #[derive(Default)]
     struct Issued {
-        encoding: HashMap<u64, [u64; 3]>,
-        submitted: Vec<[u64; 3]>,
+        encoding: HashMap<u64, [u64; 5]>,
+        submitted: Vec<[u64; 5]>,
+        calls: u64,
     }
 
     thread_local! { static ISSUED: RefCell<Option<Issued>> = const { RefCell::new(None) }; }
@@ -956,17 +1082,20 @@ pub(crate) mod wash_observer {
         hash.finish()
     }
     pub fn start() { ISSUED.replace(Some(Issued::default())); }
-    pub fn finish() -> Vec<[u64; 3]> {
+    pub fn submitted() -> Vec<[u64; 5]> { ISSUED.with_borrow_mut(|issued| std::mem::take(&mut issued.as_mut().unwrap().submitted)) }
+    pub fn finish() -> Vec<[u64; 5]> {
         let issued = ISSUED.take().unwrap();
         assert!(issued.encoding.is_empty());
         issued.submitted
     }
     pub(super) fn dispatch(encoder: &wgpu::CommandEncoder, groups: u32, visits: u32, bake: bool) {
         ISSUED.with_borrow_mut(|issued| if let Some(issued) = issued {
-            let work = issued.encoding.entry(id(encoder)).or_default();
+            let work = issued.encoding.entry(id(encoder)).or_insert([0, 0, 0, 0, issued.calls]);
             work[0] += u64::from(groups);
             work[1] += u64::from(visits);
             work[2] += u64::from(bake);
+            work[3] += 1;
+            issued.calls += 1;
         });
     }
     pub(super) fn submit(encoder: &wgpu::CommandEncoder) {

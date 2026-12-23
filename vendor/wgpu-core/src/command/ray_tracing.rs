@@ -541,7 +541,7 @@ impl CommandBufferMutable {
         Ok(())
     }
 
-    pub(crate) fn set_acceleration_structure_dependencies(&self, snatch_guard: &SnatchGuard) {
+    pub(crate) fn set_acceleration_structure_dependencies(&mut self, snatch_guard: &SnatchGuard) {
         profiling::scope!("CommandEncoder::[submission]::set_acceleration_structure_dependencies");
         let tlas_dependencies_locks: Vec<_> = self
             .as_actions
@@ -581,6 +581,7 @@ impl CommandBufferMutable {
             unsafe {
                 self.encoder
                     .raw
+                    .acquired()
                     .set_acceleration_structure_dependencies(&self.encoder.list, &dependencies);
             }
         }

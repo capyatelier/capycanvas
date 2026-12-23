@@ -14,13 +14,28 @@ use crate::lock::{rank, Mutex};
 /// [cb]: hal::Api::CommandBuffer
 pub(crate) struct CommandAllocator {
     free_encoders: Mutex<Vec<Box<dyn hal::DynCommandEncoder>>>,
+    #[cfg(test)]
+    acquired: core::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    released: core::sync::atomic::AtomicUsize,
 }
 
 impl CommandAllocator {
     pub(crate) fn new() -> Self {
         Self {
             free_encoders: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Vec::new()),
+            #[cfg(test)]
+            acquired: Default::default(),
+            #[cfg(test)]
+            released: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquisitions_and_leases(&self) -> [usize; 2] {
+        use core::sync::atomic::Ordering::Acquire;
+        let acquired = self.acquired.load(Acquire);
+        [acquired, acquired - self.released.load(Acquire)]
     }
 
     /// Return a fresh [`wgpu_hal::CommandEncoder`] in the "closed" state.
@@ -34,6 +49,8 @@ impl CommandAllocator {
         device: &dyn hal::DynDevice,
         queue: &dyn hal::DynQueue,
     ) -> Result<Box<dyn hal::DynCommandEncoder>, hal::DeviceError> {
+        #[cfg(test)]
+        self.acquired.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let mut free_encoders = self.free_encoders.lock();
         match free_encoders.pop() {
             Some(encoder) => Ok(encoder),
@@ -46,6 +63,8 @@ impl CommandAllocator {
 
     /// Add `encoder` back to the free pool.
     pub(crate) fn release_encoder(&self, encoder: Box<dyn hal::DynCommandEncoder>) {
+        #[cfg(test)]
+        self.released.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let mut free_encoders = self.free_encoders.lock();
         free_encoders.push(encoder);
     }

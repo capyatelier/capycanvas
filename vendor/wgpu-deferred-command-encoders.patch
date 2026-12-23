@@ -1,0 +1,490 @@
+diff --git a/wgpu-core/src/command/allocator.rs b/wgpu-core/src/command/allocator.rs
+index 21b81c978c..6d54c8b0fc 100644
+--- a/wgpu-core/src/command/allocator.rs
++++ b/wgpu-core/src/command/allocator.rs
+@@ -14,15 +14,30 @@ use crate::lock::{rank, Mutex};
+ /// [cb]: hal::Api::CommandBuffer
+ pub(crate) struct CommandAllocator {
+     free_encoders: Mutex<Vec<Box<dyn hal::DynCommandEncoder>>>,
++    #[cfg(test)]
++    acquired: core::sync::atomic::AtomicUsize,
++    #[cfg(test)]
++    released: core::sync::atomic::AtomicUsize,
+ }
+ 
+ impl CommandAllocator {
+     pub(crate) fn new() -> Self {
+         Self {
+             free_encoders: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Vec::new()),
++            #[cfg(test)]
++            acquired: Default::default(),
++            #[cfg(test)]
++            released: Default::default(),
+         }
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn acquisitions_and_leases(&self) -> [usize; 2] {
++        use core::sync::atomic::Ordering::Acquire;
++        let acquired = self.acquired.load(Acquire);
++        [acquired, acquired - self.released.load(Acquire)]
++    }
++
+     /// Return a fresh [`wgpu_hal::CommandEncoder`] in the "closed" state.
+     ///
+     /// If we have free encoders in the pool, take one of those. Otherwise,
+@@ -34,6 +49,8 @@ impl CommandAllocator {
+         device: &dyn hal::DynDevice,
+         queue: &dyn hal::DynQueue,
+     ) -> Result<Box<dyn hal::DynCommandEncoder>, hal::DeviceError> {
++        #[cfg(test)]
++        self.acquired.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+         let mut free_encoders = self.free_encoders.lock();
+         match free_encoders.pop() {
+             Some(encoder) => Ok(encoder),
+@@ -46,6 +63,8 @@ impl CommandAllocator {
+ 
+     /// Add `encoder` back to the free pool.
+     pub(crate) fn release_encoder(&self, encoder: Box<dyn hal::DynCommandEncoder>) {
++        #[cfg(test)]
++        self.released.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+         let mut free_encoders = self.free_encoders.lock();
+         free_encoders.push(encoder);
+     }
+diff --git a/wgpu-core/src/command/compute.rs b/wgpu-core/src/command/compute.rs
+index 49869490e5..7ffa164fa6 100644
+--- a/wgpu-core/src/command/compute.rs
++++ b/wgpu-core/src/command/compute.rs
+@@ -979,7 +979,7 @@ pub(super) fn encode_compute_pass(
+         debug_assert!(pending_discard_init_fixups.is_empty());
+         parent_state.raw_encoder.open_cb_has_in_place_pass = true;
+         CommandEncoder::insert_barriers_from_tracker(
+-            parent_state.raw_encoder.raw.as_mut(),
++            parent_state.raw_encoder.raw.acquired(),
+             parent_state.tracker,
+             &intermediate_trackers,
+             parent_state.snatch_guard,
+diff --git a/wgpu-core/src/command/memory_init.rs b/wgpu-core/src/command/memory_init.rs
+index e1a0c84f11..44b6f5f829 100644
+--- a/wgpu-core/src/command/memory_init.rs
++++ b/wgpu-core/src/command/memory_init.rs
+@@ -227,7 +227,7 @@ impl BakedCommands {
+             let raw_buf = buffer.try_raw(snatch_guard)?;
+ 
+             unsafe {
+-                self.encoder.raw.transition_buffers(
++                self.encoder.raw.acquired().transition_buffers(
+                     transition
+                         .map(|pending| pending.into_hal(&buffer, snatch_guard))
+                         .as_slice(),
+@@ -251,7 +251,7 @@ impl BakedCommands {
+                 );
+ 
+                 unsafe {
+-                    self.encoder.raw.clear_buffer(raw_buf, range.clone());
++                    self.encoder.raw.acquired().clear_buffer(raw_buf, range.clone());
+                 }
+             }
+         }
+@@ -304,7 +304,7 @@ impl BakedCommands {
+                 let clear_result = clear_texture(
+                     &texture_use.texture,
+                     range,
+-                    self.encoder.raw.as_mut(),
++                    self.encoder.raw.acquired(),
+                     &mut device_tracker.textures,
+                     &device.alignments,
+                     device.zero_buffer.as_ref(),
+diff --git a/wgpu-core/src/command/mod.rs b/wgpu-core/src/command/mod.rs
+index 1f7fa45b4c..b3c0b13876 100644
+--- a/wgpu-core/src/command/mod.rs
++++ b/wgpu-core/src/command/mod.rs
+@@ -30,7 +30,7 @@ mod transition_resources;
+ 
+ use alloc::{borrow::ToOwned as _, boxed::Box, string::String, sync::Arc, vec::Vec};
+ use core::convert::Infallible;
+-use core::mem::{self, ManuallyDrop};
++use core::mem;
+ use core::{ops, panic};
+ 
+ #[cfg(feature = "serde")]
+@@ -595,7 +595,7 @@ pub(crate) struct InnerCommandEncoder {
+     ///
+     /// [`CommandEncoder`]: hal::Api::CommandEncoder
+     /// [`CommandAllocator`]: crate::command::CommandAllocator
+-    pub(crate) raw: ManuallyDrop<Box<dyn hal::DynCommandEncoder>>,
++    pub(crate) raw: NativeEncoder,
+ 
+     /// All the raw command buffers for our owning [`CommandBuffer`], in
+     /// submission order.
+@@ -634,6 +634,34 @@ pub(crate) struct InnerCommandEncoder {
+     pub(crate) label: String,
+ }
+ 
++pub(crate) struct NativeEncoder(pub(crate) Option<Box<dyn hal::DynCommandEncoder>>);
++
++impl NativeEncoder {
++    pub(crate) fn acquire(
++        &mut self,
++        device: &Device,
++    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
++        let raw = match self.0.take() {
++            Some(raw) => raw,
++            None => {
++                device.check_is_valid()?;
++                let queue = device.get_queue().ok_or(DeviceError::Lost)?;
++                device
++                    .command_allocator
++                    .acquire_encoder(device.raw(), queue.raw())
++                    .map_err(|e| device.handle_hal_error(e))?
++            }
++        };
++        Ok(self.0.insert(raw).as_mut())
++    }
++
++    pub(crate) fn acquired(&mut self) -> &mut dyn hal::DynCommandEncoder {
++        self.0
++            .as_deref_mut()
++            .expect("an open command encoder holds its native encoder")
++    }
++}
++
+ impl InnerCommandEncoder {
+     /// Finish the current command buffer and insert it just before
+     /// the last element in [`self.list`][l].
+@@ -712,8 +740,8 @@ impl InnerCommandEncoder {
+         self.open_cb_allows_in_place = true;
+         self.open_cb_has_in_place_pass = false;
+ 
+-        let cmd_buf =
+-            unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
++        let cmd_buf = unsafe { self.raw.acquired().end_encoding() }
++            .map_err(|e| self.device.handle_hal_error(e))?;
+         self.list.insert(index, cmd_buf);
+ 
+         Ok(())
+@@ -735,8 +763,8 @@ impl InnerCommandEncoder {
+         self.open_cb_allows_in_place = true;
+         self.open_cb_has_in_place_pass = false;
+ 
+-        let cmd_buf =
+-            unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
++        let cmd_buf = unsafe { self.raw.acquired().end_encoding() }
++            .map_err(|e| self.device.handle_hal_error(e))?;
+         self.list.push(cmd_buf);
+ 
+         Ok(())
+@@ -757,8 +785,8 @@ impl InnerCommandEncoder {
+             self.is_open = false;
+             self.open_cb_allows_in_place = true;
+             self.open_cb_has_in_place_pass = false;
+-            let cmd_buf =
+-                unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
++            let cmd_buf = unsafe { self.raw.acquired().end_encoding() }
++                .map_err(|e| self.device.handle_hal_error(e))?;
+             self.list.push(cmd_buf);
+         }
+ 
+@@ -773,12 +801,12 @@ impl InnerCommandEncoder {
+     fn open_if_closed(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+         if !self.is_open {
+             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
+-            unsafe { self.raw.begin_encoding(hal_label) }
++            unsafe { self.raw.acquire(&self.device)?.begin_encoding(hal_label) }
+                 .map_err(|e| self.device.handle_hal_error(e))?;
+             self.is_open = true;
+         }
+ 
+-        Ok(self.raw.as_mut())
++        Ok(self.raw.acquired())
+     }
+ 
+     /// Begin recording a new command buffer, if we haven't already.
+@@ -787,12 +815,12 @@ impl InnerCommandEncoder {
+     pub(crate) fn open(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+         if !self.is_open {
+             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
+-            unsafe { self.raw.begin_encoding(hal_label) }
++            unsafe { self.raw.acquire(&self.device)?.begin_encoding(hal_label) }
+                 .map_err(|e| self.device.handle_hal_error(e))?;
+             self.is_open = true;
+         }
+ 
+-        Ok(self.raw.as_mut())
++        Ok(self.raw.acquired())
+     }
+ 
+     /// Begin recording a new command buffer for a render or compute pass, with
+@@ -810,24 +838,25 @@ impl InnerCommandEncoder {
+         assert!(!self.is_open);
+ 
+         let hal_label = hal_label(label, self.device.instance_flags);
+-        unsafe { self.raw.begin_encoding(hal_label) }
++        unsafe { self.raw.acquire(&self.device)?.begin_encoding(hal_label) }
+             .map_err(|e| self.device.handle_hal_error(e))?;
+         self.is_open = true;
+ 
+-        Ok(self.raw.as_mut())
++        Ok(self.raw.acquired())
+     }
+ }
+ 
+ impl Drop for InnerCommandEncoder {
+     fn drop(&mut self) {
++        let Some(mut raw) = self.raw.0.take() else {
++            return;
++        };
+         if self.is_open {
+-            unsafe { self.raw.discard_encoding() };
++            unsafe { raw.discard_encoding() };
+         }
+         unsafe {
+-            self.raw.reset_all(mem::take(&mut self.list));
++            raw.reset_all(mem::take(&mut self.list));
+         }
+-        // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
+-        let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
+         self.device.command_allocator.release_encoder(raw);
+     }
+ }
+@@ -919,11 +948,7 @@ impl Drop for CommandBuffer {
+ }
+ 
+ impl CommandEncoder {
+-    pub(crate) fn new(
+-        encoder: Box<dyn hal::DynCommandEncoder>,
+-        device: &Arc<Device>,
+-        label: &Label,
+-    ) -> Self {
++    pub(crate) fn new(device: &Arc<Device>, label: &Label) -> Self {
+         CommandEncoder {
+             device: device.clone(),
+             label: label.to_string(),
+@@ -931,7 +956,7 @@ impl CommandEncoder {
+                 rank::COMMAND_BUFFER_DATA,
+                 CommandEncoderStatus::Recording(CommandBufferMutable {
+                     encoder: InnerCommandEncoder {
+-                        raw: ManuallyDrop::new(encoder),
++                        raw: NativeEncoder(None),
+                         list: Vec::new(),
+                         device: device.clone(),
+                         is_open: false,
+@@ -1168,6 +1193,7 @@ impl CommandEncoder {
+         cmd_buf_data: &mut CommandBufferMutable,
+     ) -> Result<(), CommandEncoderError> {
+         device.check_is_valid()?;
++        cmd_buf_data.encoder.raw.acquire(device)?;
+         let snatch_guard = device.snatchable_lock.read();
+         let mut debug_scope_depth = 0;
+ 
+diff --git a/wgpu-core/src/command/plain_pass_tests.rs b/wgpu-core/src/command/plain_pass_tests.rs
+index f325d58534..f3d7ceaf47 100644
+--- a/wgpu-core/src/command/plain_pass_tests.rs
++++ b/wgpu-core/src/command/plain_pass_tests.rs
+@@ -251,10 +251,11 @@ fn rpass(label: &str, view: Arc<TextureView>, store_op: StoreOp, commands: Vec<A
+ }
+ 
+ fn encode_recorded(d: &Arc<Device>, relay: &Arc<Relay>, label: &str, commands: Vec<ArcCommand>) -> CommandBufferMutable {
+-    let enc = Arc::new(CommandEncoder::new(Box::new(RecordingEncoder { relay: relay.clone(), label: None, events: vec![], wait: None }), d, &Some(Cow::Borrowed(label))));
++    let enc = Arc::new(CommandEncoder::new(d, &Some(Cow::Borrowed(label))));
+     {
+         let mut status = enc.data.lock();
+         let CommandEncoderStatus::Recording(data) = &mut *status else { panic!() };
++        data.encoder.raw = super::NativeEncoder(Some(Box::new(RecordingEncoder { relay: relay.clone(), label: None, events: vec![], wait: None })));
+         data.commands = commands;
+     }
+     let (cb, err) = enc.finish(&wgt::CommandBufferDescriptor { label: Some(Cow::Borrowed(label)) });
+@@ -583,3 +584,83 @@ fn metal_hardware_plain_passes_coalesce_into_one_native_cb_before_submit() {
+         ArcCommand::CopyBufferToBuffer { src: s, src_offset: 0, dst: d, dst_offset: 0, size: Some(64) },
+     ]) >= 3);
+ }
++
++#[test]
++fn retained_unfinished_encoders_check_out_no_native_encoder_until_they_are_finished() {
++    let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
++    let cp = empty_compute_pipe(&dev);
++    let retire = |index| { dev.poll(wgt::PollType::Wait { submission_index: Some(index), timeout: None }).unwrap(); };
++    retire(q.submit(&[]).unwrap());
++    let leases = || dev.command_allocator.acquisitions_and_leases();
++    let recorded = |count: usize| -> Vec<Arc<CommandEncoder>> {
++        (0..count).map(|_| {
++            let enc = dev.create_command_encoder(&None).unwrap();
++            {
++                let mut status = enc.data.lock();
++                let CommandEncoderStatus::Recording(data) = &mut *status else { panic!() };
++                data.commands.push(cpass("c", vec![ArcComputeCommand::SetPipeline(cp.clone()), ArcComputeCommand::DispatchWorkgroups([1, 1, 1])]));
++            }
++            enc
++        }).collect()
++    };
++    let [_, idle] = leases();
++    let stream = |count: usize| -> usize {
++        let [before, _] = leases();
++        let encoders = recorded(count);
++        assert_eq!(leases(), [before, idle], "{count} recording encoders checked out native encoders");
++        let mut highest = 0;
++        for (finished, enc) in encoders.into_iter().enumerate() {
++            let (cb, err) = enc.finish(&wgt::CommandBufferDescriptor { label: None });
++            assert!(err.is_none(), "{err:?}");
++            assert_eq!(leases()[0], before + finished + 1, "finishing checks out exactly one native encoder");
++            highest = highest.max(leases()[1]);
++            retire(q.submit(&[cb]).unwrap());
++            assert_eq!(leases()[1], idle, "a retired submission returns its native encoder");
++        }
++        highest
++    };
++    assert_eq!([stream(256), stream(2048)], [idle + 1; 2], "the number of retained encoders raised the high-water mark");
++
++    let before = leases();
++    drop(recorded(64));
++    assert_eq!(leases(), before, "dropping unfinished encoders checked out or returned native encoders");
++
++    let done = Arc::new(AtomicBool::new(false));
++    let (cb, err) = dev.create_command_encoder(&None).unwrap().finish(&wgt::CommandBufferDescriptor { label: None });
++    assert!(err.is_none(), "{err:?}");
++    let index = q.submit(&[cb]).unwrap();
++    let flag = done.clone();
++    q.on_submitted_work_done(Box::new(move || flag.store(true, Ordering::Release)));
++    retire(index);
++    assert!(done.load(Ordering::Acquire), "an empty encoder's submission did not complete its callback");
++    assert_eq!(leases(), [before[0] + 1, idle]);
++
++    let raw = dev.create_command_encoder(&None).unwrap();
++    assert_eq!(leases()[0], before[0] + 1);
++    assert!(raw.data.lock().record_as_hal_mut(|data| data.unwrap().encoder.open().is_ok()));
++    assert_eq!(leases(), [before[0] + 2, idle + 1], "raw access checks out its native encoder when it opens");
++    let (cb, err) = raw.finish(&wgt::CommandBufferDescriptor { label: None });
++    assert!(err.is_none(), "{err:?}");
++    assert_eq!(leases()[0], before[0] + 2, "finishing a raw encoder checked out a second native encoder");
++    retire(q.submit(&[cb]).unwrap());
++    assert_eq!(leases()[1], idle);
++    let opened = dev.create_command_encoder(&None).unwrap();
++    assert!(opened.data.lock().record_as_hal_mut(|data| data.unwrap().encoder.open().is_ok()));
++    drop(opened);
++    assert_eq!(leases(), [before[0] + 3, idle], "dropping a raw-opened encoder did not return its native encoder once");
++
++    let [acquired, _] = leases();
++    let pending = recorded(8);
++    let _ = dev.handle_hal_error(hal::DeviceError::Lost);
++    for enc in pending {
++        assert!(enc.finish(&wgt::CommandBufferDescriptor { label: None }).1.is_some(), "a lost device finished an encoder");
++    }
++    assert_eq!(leases(), [acquired, idle], "a lost device checked out native encoders");
++
++    let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
++    let orphan = dev.create_command_encoder(&None).unwrap();
++    drop(q);
++    let [acquired, _] = dev.command_allocator.acquisitions_and_leases();
++    assert!(orphan.finish(&wgt::CommandBufferDescriptor { label: None }).1.is_some(), "an encoder finished after its queue was dropped");
++    assert_eq!(dev.command_allocator.acquisitions_and_leases()[0], acquired, "an encoder without a queue checked out a native encoder");
++}
+diff --git a/wgpu-core/src/command/ray_tracing.rs b/wgpu-core/src/command/ray_tracing.rs
+index 71c8bd59ff..c913cdb977 100644
+--- a/wgpu-core/src/command/ray_tracing.rs
++++ b/wgpu-core/src/command/ray_tracing.rs
+@@ -541,7 +541,7 @@ impl CommandBufferMutable {
+         Ok(())
+     }
+ 
+-    pub(crate) fn set_acceleration_structure_dependencies(&self, snatch_guard: &SnatchGuard) {
++    pub(crate) fn set_acceleration_structure_dependencies(&mut self, snatch_guard: &SnatchGuard) {
+         profiling::scope!("CommandEncoder::[submission]::set_acceleration_structure_dependencies");
+         let tlas_dependencies_locks: Vec<_> = self
+             .as_actions
+@@ -581,6 +581,7 @@ impl CommandBufferMutable {
+             unsafe {
+                 self.encoder
+                     .raw
++                    .acquired()
+                     .set_acceleration_structure_dependencies(&self.encoder.list, &dependencies);
+             }
+         }
+diff --git a/wgpu-core/src/command/render.rs b/wgpu-core/src/command/render.rs
+index a5ab851ac1..eba2d0a1b7 100644
+--- a/wgpu-core/src/command/render.rs
++++ b/wgpu-core/src/command/render.rs
+@@ -2822,7 +2822,7 @@ pub(super) fn encode_render_pass(
+         debug_assert!(indirect_draw_validation_batcher.is_empty());
+         encoder.open_cb_has_in_place_pass = true;
+         CommandEncoder::insert_barriers_from_scope(
+-            encoder.raw.as_mut(),
++            encoder.raw.acquired(),
+             tracker,
+             &scope,
+             parent_state.snatch_guard,
+diff --git a/wgpu-core/src/device/queue.rs b/wgpu-core/src/device/queue.rs
+index 930e3d28bf..ad118da340 100644
+--- a/wgpu-core/src/device/queue.rs
++++ b/wgpu-core/src/device/queue.rs
+@@ -1,7 +1,7 @@
+ use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
+ use core::{
+     iter,
+-    mem::{self, ManuallyDrop},
++    mem,
+     num::NonZeroU64,
+     ptr::NonNull,
+     sync::atomic::{AtomicBool, Ordering},
+@@ -472,7 +472,10 @@ impl PendingWrites {
+ 
+             let encoder = EncoderInFlight {
+                 inner: crate::command::InnerCommandEncoder {
+-                    raw: ManuallyDrop::new(mem::replace(&mut self.command_encoder, new_encoder)),
++                    raw: crate::command::NativeEncoder(Some(mem::replace(
++                        &mut self.command_encoder,
++                        new_encoder,
++                    ))),
+                     list: vec![cmd_buf],
+                     device: device.clone(),
+                     is_open: false,
+@@ -1398,7 +1401,7 @@ impl Queue {
+                             .and_then(|data| mem::take(&mut data.trace_commands));
+ 
+                         let mut baked = match cmd_buf_data {
+-                            Ok(cmd_buf_data) => {
++                            Ok(mut cmd_buf_data) => {
+                                 let res = validate_command_buffer(
+                                     command_buffer,
+                                     self,
+@@ -1474,7 +1477,7 @@ impl Queue {
+                         //Note: stateless trackers are not merged:
+                         // device already knows these resources exist.
+                         CommandEncoder::insert_barriers_from_device_tracker(
+-                            baked.encoder.raw.as_mut(),
++                            baked.encoder.raw.acquired(),
+                             &mut trackers,
+                             &baked.trackers,
+                             &submission.snatch_guard,
+@@ -1502,7 +1505,7 @@ impl Queue {
+                                 )
+                                 .collect::<Vec<_>>();
+                             unsafe {
+-                                baked.encoder.raw.transition_textures(&texture_barriers);
++                                baked.encoder.raw.acquired().transition_textures(&texture_barriers);
+                             };
+                             if let Err(e) = baked.encoder.close() {
+                                 break 'error Err(e.into());
+diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
+index 391e965bc0..9c04f63af9 100644
+--- a/wgpu-core/src/device/resource.rs
++++ b/wgpu-core/src/device/resource.rs
+@@ -2589,18 +2589,7 @@ impl Device {
+     ) -> Result<Arc<command::CommandEncoder>, DeviceError> {
+         self.check_is_valid()?;
+ 
+-        let queue = self.get_queue().unwrap();
+-
+-        let encoder = self
+-            .command_allocator
+-            .acquire_encoder(self.raw(), queue.raw())
+-            .map_err(|e| self.handle_hal_error(e))?;
+-
+-        let cmd_enc = command::CommandEncoder::new(encoder, self, label);
+-
+-        let cmd_enc = Arc::new(cmd_enc);
+-
+-        Ok(cmd_enc)
++        Ok(Arc::new(command::CommandEncoder::new(self, label)))
+     }
+ 
+     /// Generate information about late-validated buffer bindings for pipelines.

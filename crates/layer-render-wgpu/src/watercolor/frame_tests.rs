@@ -4431,13 +4431,117 @@ fn a_backlogged_512_pixel_wash_paces_issued_work_and_publishes_its_last_page() {
     crate::test_support::complete(&r);
     let work = wash_observer::finish();
     assert!(work.len() > 1 && work.iter().map(|chunk| chunk[1]).sum::<u64>() > u64::from(CommandEncoder::WASH_VISITS), "{work:?}");
-    for [groups, visits, pages] in work {
+    for [groups, visits, pages, dispatches, _] in work {
         assert!(groups <= u64::from(CommandEncoder::WASH_GROUPS) && visits <= u64::from(CommandEncoder::WASH_VISITS)
-            && pages <= u64::from(CommandEncoder::WASH_PAGES), "{groups} groups, {visits} visits, {pages} pages");
+            && pages <= u64::from(CommandEncoder::WASH_PAGES) && dispatches <= u64::from(CommandEncoder::WASH_DISPATCHES),
+            "{groups} groups, {visits} visits, {pages} pages, {dispatches} dispatches");
     }
     assert_eq!(r.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 900, closed: true }));
     assert!(root.try_data().unwrap().unwrap().tiles.keys().any(|key| key.coordinate == [6, 1]));
     assert!(live_pixels(&r, target, [6, 1]).iter().any(|pixel| pixel[3] > 0.02));
+}
+
+fn stock_ink_wash_hatch(floor: bool) -> (WgpuRasterizer, Document, RasterRevision, Vec<layer_render::Dab>, DabBatch) {
+    let mut r = pinned_renderer(Default::default()).unwrap();
+    for _ in 0..if floor { 11 } else { 0 } { r.wash_budget.observe(u64::MAX / 4, 1., STEP_PERIOD.as_nanos() as u64); }
+    let extent = [1024, 1024];
+    let mut layer = paint_document(extent, "stock ink wash hatch");
+    let brush = layer_core::default_brush(DefaultBrushPreset::InkWash);
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let step = brush.spacing * brush.diameter / std::f32::consts::SQRT_2;
+    let contacts: Vec<_> = (0..240).map(|i| {
+        let ramp = 1. - (i as f32 / 119.5 - 1.).abs();
+        let mut dab = blue([200. + step * i as f32, 160. + step * i as f32], brush.diameter / 2.);
+        dab.motion = if i == 0 { [0.; 2] } else { [step; 2] };
+        dab.contact = [0.3 + 0.5 * ramp, 0.4, i as f32 * brush.spacing, 0.];
+        dab
+    }).collect();
+    let batch = DabBatch {
+        dab_count: contacts.len() as u32,
+        damage: contacts.iter().fold(layer_core::Rect::EMPTY, |rect, dab| rect.union(dab.bounds())),
+        stroke_end: true,
+        ..stroke_of(&layer, style, 1, &contacts[0])
+    };
+    let root = RasterRevision::pending();
+    paint_mut(&mut layer).raster = root.clone();
+    (r, layer, root, contacts, batch)
+}
+
+#[test]
+fn a_stock_ink_wash_drains_bounded_prefixes_one_completion_at_a_time_and_paints_what_the_floor_budget_paints() {
+    use crate::submission::{wash_observer, CommandEncoder};
+    let bounded = |part: &[[u64; 5]]| {
+        let dispatches = part.iter().map(|chunk| chunk[3]).sum::<u64>();
+        assert!(dispatches <= u64::from(CommandEncoder::WASH_DISPATCHES), "a wash part held {dispatches} dispatches");
+    };
+    let drained = |floor: bool| {
+        let (mut r, layer, root, contacts, batch) = stock_ink_wash_hatch(floor);
+        let target = target(&layer);
+        let frame = packet(layer.scene(), layer.composition().size);
+        wash_observer::start();
+        submit_ready(&mut r, FramePacket { dabs: &contacts, dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+        r.end_wash(target, root.identity());
+        let mut parts = vec![wash_observer::submitted()];
+        assert!(!parts[0].is_empty() && r.wash_work.is_some(), "the first frame submitted no wash part or staged nothing after it");
+        bounded(&parts[0]);
+        let ready = std::mem::replace(&mut r.background_ready, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        crate::test_support::complete(&r);
+        assert!(ready.load(std::sync::atomic::Ordering::Acquire), "the first part's completion did not open its drain gate");
+        for _ in 0..4 { r.poll_pending(frame.view).unwrap(); }
+        assert!(wash_observer::submitted().is_empty() && root.try_data().is_none(), "a closed drain gate submitted or captured wash work");
+        r.background_ready = ready.clone();
+        r.poll_pending(frame.view).unwrap();
+        parts.push(wash_observer::submitted());
+        let first_calls = parts[0].iter().map(|chunk| chunk[3]).sum::<u64>();
+        assert!(parts[1].first().is_some_and(|chunk| chunk[4] == first_calls) && !Arc::ptr_eq(&r.background_ready, &ready),
+            "an open drain gate did not submit exactly the next part behind a gate of its own");
+        let deadline = Instant::now() + DEADLINE;
+        while r.has_pending_submission() {
+            assert!(Instant::now() < deadline, "wash did not publish");
+            crate::test_support::complete(&r);
+            r.poll_pending(frame.view).unwrap();
+            parts.push(wash_observer::submitted());
+        }
+        crate::test_support::complete(&r);
+        parts.push(wash_observer::finish());
+        parts.retain(|part| !part.is_empty());
+        let mut calls = 0;
+        for part in &parts {
+            bounded(part);
+            for chunk in part {
+                assert_eq!(chunk[4], calls, "a wash part was submitted out of order");
+                calls += chunk[3];
+            }
+        }
+        assert_eq!(r.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: contacts.len() as u64, closed: true }));
+        let captured: Vec<_> = root.try_data().unwrap().unwrap().tiles.keys().copied().collect();
+        let pixels: Vec<_> = captured.iter().map(|key| live_pixels(&r, target, key.coordinate)).collect();
+        assert!(pixels.iter().flatten().any(|pixel| pixel[3] > 0.02), "the wash painted nothing");
+        (parts.len(), calls, captured, pixels)
+    };
+    let (full_parts, full_calls, full_captured, full_pixels) = drained(false);
+    let (floor_parts, floor_calls, floor_captured, floor_pixels) = drained(true);
+    assert!(full_parts > 1 && floor_parts > full_parts, "parts at the full budget {full_parts}, at the floor {floor_parts}");
+    assert_eq!(full_calls, floor_calls, "the floor budget changed the recorded wash");
+    assert_eq!(full_captured, floor_captured);
+    assert!(full_pixels == floor_pixels, "the floor budget painted different pixels");
+}
+
+#[test]
+fn a_retired_queue_between_stock_ink_wash_prefixes_stops_its_capture_and_submits_nothing_more() {
+    use crate::submission::wash_observer;
+    let (mut r, layer, root, contacts, batch) = stock_ink_wash_hatch(false);
+    let frame = packet(layer.scene(), layer.composition().size);
+    wash_observer::start();
+    submit_ready(&mut r, FramePacket { dabs: &contacts, dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+    assert!(r.wash_work.is_some() && !wash_observer::submitted().is_empty(), "the stock ink wash did not drain in parts");
+    crate::test_support::complete(&r);
+    r.device.poll_binding().retire_lost(|| {});
+    assert!(r.poll_pending(frame.view).is_err());
+    assert!(r.wash_work.is_none() && r.settling.is_none() && r.device_lost);
+    assert!(wash_observer::submitted().is_empty(), "a retired queue finished another wash part");
+    assert!(matches!(root.failures().as_slice(), [layer_core::raster::RasterFailure::Stopped(_)]));
+    assert!(r.wet.watermark(target(&layer)).is_none(), "a retired queue accepted part of the wash");
 }
 
 #[test]

@@ -251,10 +251,11 @@ fn rpass(label: &str, view: Arc<TextureView>, store_op: StoreOp, commands: Vec<A
 }
 
 fn encode_recorded(d: &Arc<Device>, relay: &Arc<Relay>, label: &str, commands: Vec<ArcCommand>) -> CommandBufferMutable {
-    let enc = Arc::new(CommandEncoder::new(Box::new(RecordingEncoder { relay: relay.clone(), label: None, events: vec![], wait: None }), d, &Some(Cow::Borrowed(label))));
+    let enc = Arc::new(CommandEncoder::new(d, &Some(Cow::Borrowed(label))));
     {
         let mut status = enc.data.lock();
         let CommandEncoderStatus::Recording(data) = &mut *status else { panic!() };
+        data.encoder.raw = super::NativeEncoder(Some(Box::new(RecordingEncoder { relay: relay.clone(), label: None, events: vec![], wait: None })));
         data.commands = commands;
     }
     let (cb, err) = enc.finish(&wgt::CommandBufferDescriptor { label: Some(Cow::Borrowed(label)) });
@@ -582,4 +583,84 @@ fn metal_hardware_plain_passes_coalesce_into_one_native_cb_before_submit() {
         cpass("b", vec![ArcComputeCommand::SetPipeline(cp), ArcComputeCommand::DispatchWorkgroups([1, 1, 1])]),
         ArcCommand::CopyBufferToBuffer { src: s, src_offset: 0, dst: d, dst_offset: 0, size: Some(64) },
     ]) >= 3);
+}
+
+#[test]
+fn retained_unfinished_encoders_check_out_no_native_encoder_until_they_are_finished() {
+    let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
+    let cp = empty_compute_pipe(&dev);
+    let retire = |index| { dev.poll(wgt::PollType::Wait { submission_index: Some(index), timeout: None }).unwrap(); };
+    retire(q.submit(&[]).unwrap());
+    let leases = || dev.command_allocator.acquisitions_and_leases();
+    let recorded = |count: usize| -> Vec<Arc<CommandEncoder>> {
+        (0..count).map(|_| {
+            let enc = dev.create_command_encoder(&None).unwrap();
+            {
+                let mut status = enc.data.lock();
+                let CommandEncoderStatus::Recording(data) = &mut *status else { panic!() };
+                data.commands.push(cpass("c", vec![ArcComputeCommand::SetPipeline(cp.clone()), ArcComputeCommand::DispatchWorkgroups([1, 1, 1])]));
+            }
+            enc
+        }).collect()
+    };
+    let [_, idle] = leases();
+    let stream = |count: usize| -> usize {
+        let [before, _] = leases();
+        let encoders = recorded(count);
+        assert_eq!(leases(), [before, idle], "{count} recording encoders checked out native encoders");
+        let mut highest = 0;
+        for (finished, enc) in encoders.into_iter().enumerate() {
+            let (cb, err) = enc.finish(&wgt::CommandBufferDescriptor { label: None });
+            assert!(err.is_none(), "{err:?}");
+            assert_eq!(leases()[0], before + finished + 1, "finishing checks out exactly one native encoder");
+            highest = highest.max(leases()[1]);
+            retire(q.submit(&[cb]).unwrap());
+            assert_eq!(leases()[1], idle, "a retired submission returns its native encoder");
+        }
+        highest
+    };
+    assert_eq!([stream(256), stream(2048)], [idle + 1; 2], "the number of retained encoders raised the high-water mark");
+
+    let before = leases();
+    drop(recorded(64));
+    assert_eq!(leases(), before, "dropping unfinished encoders checked out or returned native encoders");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let (cb, err) = dev.create_command_encoder(&None).unwrap().finish(&wgt::CommandBufferDescriptor { label: None });
+    assert!(err.is_none(), "{err:?}");
+    let index = q.submit(&[cb]).unwrap();
+    let flag = done.clone();
+    q.on_submitted_work_done(Box::new(move || flag.store(true, Ordering::Release)));
+    retire(index);
+    assert!(done.load(Ordering::Acquire), "an empty encoder's submission did not complete its callback");
+    assert_eq!(leases(), [before[0] + 1, idle]);
+
+    let raw = dev.create_command_encoder(&None).unwrap();
+    assert_eq!(leases()[0], before[0] + 1);
+    assert!(raw.data.lock().record_as_hal_mut(|data| data.unwrap().encoder.open().is_ok()));
+    assert_eq!(leases(), [before[0] + 2, idle + 1], "raw access checks out its native encoder when it opens");
+    let (cb, err) = raw.finish(&wgt::CommandBufferDescriptor { label: None });
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(leases()[0], before[0] + 2, "finishing a raw encoder checked out a second native encoder");
+    retire(q.submit(&[cb]).unwrap());
+    assert_eq!(leases()[1], idle);
+    let opened = dev.create_command_encoder(&None).unwrap();
+    assert!(opened.data.lock().record_as_hal_mut(|data| data.unwrap().encoder.open().is_ok()));
+    drop(opened);
+    assert_eq!(leases(), [before[0] + 3, idle], "dropping a raw-opened encoder did not return its native encoder once");
+
+    let [acquired, _] = leases();
+    let pending = recorded(8);
+    let _ = dev.handle_hal_error(hal::DeviceError::Lost);
+    for enc in pending {
+        assert!(enc.finish(&wgt::CommandBufferDescriptor { label: None }).1.is_some(), "a lost device finished an encoder");
+    }
+    assert_eq!(leases(), [acquired, idle], "a lost device checked out native encoders");
+
+    let (dev, q, _) = test_device(wgt::Backend::Vulkan, wgt::Features::empty());
+    let orphan = dev.create_command_encoder(&None).unwrap();
+    drop(q);
+    let [acquired, _] = dev.command_allocator.acquisitions_and_leases();
+    assert!(orphan.finish(&wgt::CommandBufferDescriptor { label: None }).1.is_some(), "an encoder finished after its queue was dropped");
+    assert_eq!(dev.command_allocator.acquisitions_and_leases()[0], acquired, "an encoder without a queue checked out a native encoder");
 }
