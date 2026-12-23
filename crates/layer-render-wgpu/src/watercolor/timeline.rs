@@ -16,7 +16,7 @@ pub(crate) struct Timeline {
     growth: u64,
     anchor: Option<(u64, u64)>,
     pace: u32,
-    frames_since_tick: u32,
+    last_tick_ns: Option<u64>,
 }
 
 impl Timeline {
@@ -26,12 +26,12 @@ impl Timeline {
     pub(crate) fn start(&mut self, contact_ns: u64) {
         if self.anchor.is_none() {
             self.anchor = Some((contact_ns, 0));
-            self.frames_since_tick = u32::MAX;
+            self.last_tick_ns = None;
         }
     }
     pub(crate) fn stop(&mut self) {
         self.anchor = None;
-        self.frames_since_tick = 0;
+        self.last_tick_ns = None;
     }
     #[cfg(test)]
     fn boundary(&self, ahead: u64) -> Option<u64> {
@@ -47,19 +47,23 @@ impl Timeline {
     }
     #[cfg(test)]
     pub(crate) fn due(&mut self, present_ns: u64) -> u64 {
-        self.due_paced(present_ns, 0, MAX_STEPS_PER_FRAME, 1)
+        self.due_paced(present_ns, 0, MAX_STEPS_PER_FRAME, 1, SECOND_NS / REFERENCE_RATE)
     }
-    pub(crate) fn due_paced(&mut self, present_ns: u64, strain: u8, max_steps: u64, interval: u64) -> u64 {
+    pub(crate) fn due_paced(&mut self, present_ns: u64, strain: u8, max_steps: u64, interval: u64, period_ns: u64) -> u64 {
         let Some((base, count)) = self.anchor else { return 0 };
-        let interval = interval.max(1) as u32;
-        let next_gap = self.frames_since_tick.saturating_add(1);
+        let interval = interval.max(1);
+        let period_ns = period_ns.max(1);
         let interval_steps = (present_ns.saturating_sub(base) * REFERENCE_RATE / SECOND_NS).saturating_sub(count);
-        if next_gap < interval {
-            self.frames_since_tick = next_gap;
-            return 0;
+        if interval > 1
+            && let Some(last_ns) = self.last_tick_ns
+        {
+            let last_slot = last_ns.saturating_sub(base) / period_ns;
+            let now_slot = present_ns.saturating_sub(base) / period_ns;
+            if now_slot.saturating_sub(last_slot) < interval {
+                return 0;
+            }
         }
         if interval_steps == 0 {
-            self.frames_since_tick = next_gap;
             return 0;
         }
         let run = if interval > 1 {
@@ -80,7 +84,9 @@ impl Timeline {
         };
         let dropped = interval_steps - run;
         self.anchor = Some((base, count + dropped));
-        self.frames_since_tick = if run > 0 { 0 } else { next_gap };
+        if run > 0 {
+            self.last_tick_ns = Some(present_ns);
+        }
         run
     }
     pub(crate) fn advance(&mut self) {

@@ -810,7 +810,13 @@ fn fixed_60hz_clock_produces_identical_fields_across_display_rates_and_switches(
         for &(hz, frames) in schedule {
             for frame in 1..=frames {
                 let now_ns = seg_start_ns + frame * 1_000_000_000 / u64::from(hz);
-                let due = timeline.due_paced(now_ns + 4_000_000, strain, super::timeline::MAX_STEPS_PER_FRAME, 1);
+                let due = timeline.due_paced(
+                    now_ns + 4_000_000,
+                    strain,
+                    super::timeline::MAX_STEPS_PER_FRAME,
+                    1,
+                    1_000_000_000 / u64::from(hz),
+                );
                 for _ in 0..due {
                     let tick = timeline.tick(0);
                     h.run(|encoder| h.step(encoder, &mut layer, tick, Look::default()));

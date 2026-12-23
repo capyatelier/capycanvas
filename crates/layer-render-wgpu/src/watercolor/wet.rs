@@ -1315,11 +1315,13 @@ impl Wet {
         }
         let max_steps = self.max_steps();
         let interval = self.tick_interval();
+        let period = self.period_ns();
         let due = self.state.timeline.due_paced(
             now.saturating_duration_since(self.origin).as_nanos() as u64 + LOOKAHEAD_NS,
             self.strain,
             max_steps,
             interval,
+            period,
         );
         self.frame_due = Some(due);
         due
@@ -1506,7 +1508,8 @@ impl Wet {
     pub(crate) fn due_for(&mut self, present_ns: u64) -> u64 {
         let limit = self.max_steps();
         let interval = self.tick_interval();
-        self.state.timeline.due_paced(present_ns, self.strain, limit, interval)
+        let period = self.period_ns();
+        self.state.timeline.due_paced(present_ns, self.strain, limit, interval, period)
     }
     #[cfg(test)]
     pub(crate) fn timed(&mut self, cpu_ns: u64, gpu: Gpu) {

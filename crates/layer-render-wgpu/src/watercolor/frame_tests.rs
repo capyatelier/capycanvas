@@ -2636,6 +2636,166 @@ fn budgeted_scheduler_holds_frame_budget_and_floors_at_twenty_ticks_per_second()
     assert_eq!(ticks120, 40, "120 Hz display at k=3 must advance exactly 40 ticks/s without dropping extra frames");
 }
 
+#[test]
+fn paced_interval_counts_elapsed_display_slots_across_drains_jitter_rate_changes_and_abandons() {
+    let ms = 1_000_000u64;
+    let make_90hz_k3 = || {
+        let mut wet = super::Wet::default();
+        wet.set_display_rate(90);
+        wet.timeline_mut().start(0);
+        for _ in 0..16 {
+            wet.stepped(21 * ms);
+            wet.timed_with_steps(2 * ms, Gpu::Elapsed(24 * ms), 1);
+        }
+        assert_eq!((wet.tick_interval(), wet.strain()), (3, 2));
+        wet
+    };
+
+    let mut drain = make_90hz_k3();
+    let mut got = Vec::new();
+    for &t in &[32 * ms, 72 * ms, 112 * ms, 152 * ms] {
+        let due = drain.due_for(t);
+        got.push(due);
+        for _ in 0..due { drain.timeline_mut().advance(); }
+    }
+    assert_eq!(got, vec![1, 1, 1, 1], "draining 90 Hz k=3 turns 40 ms apart must run every turn");
+    assert_eq!(drain.due_for(152 * ms), 0, "same-time reentry must not emit a second tick");
+    assert_eq!(drain.due_for(140 * ms), 0, "non-monotonic earlier reentry must return zero");
+
+    let mut early_late = make_90hz_k3();
+    assert_eq!(early_late.due_for(10 * ms), 0, "call before first paper step must wait");
+    assert_eq!(early_late.due_for(32 * ms), 1, "first due call after start must run immediately");
+    early_late.timeline_mut().advance();
+    assert_eq!(early_late.due_for(44 * ms), 0, "one 90 Hz slot after tick must wait");
+    assert_eq!(early_late.due_for(55 * ms), 0, "two 90 Hz slots after tick must wait");
+    assert_eq!(early_late.due_for(56 * ms), 1, "third 90 Hz slot after tick must run");
+    early_late.timeline_mut().advance();
+    assert_eq!(early_late.due_for(140 * ms), 1, "late call runs one tick and drops surplus paper");
+    early_late.timeline_mut().advance();
+    assert_eq!(early_late.due_for(140 * ms), 0, "surplus paper debt must not trigger reentry");
+
+    let mut from_k1 = super::Wet::default();
+    from_k1.set_display_rate(90);
+    from_k1.timeline_mut().start(0);
+    for _ in 0..8 {
+        from_k1.stepped(2 * ms);
+        from_k1.timed_with_steps(2 * ms, Gpu::Elapsed(4 * ms), 1);
+    }
+    assert_eq!(from_k1.tick_interval(), 1);
+    assert_eq!(from_k1.due_for(20 * ms), 1);
+    from_k1.timeline_mut().advance();
+    for _ in 0..16 {
+        from_k1.stepped(21 * ms);
+        from_k1.timed_with_steps(2 * ms, Gpu::Elapsed(24 * ms), 1);
+    }
+    assert_eq!(from_k1.tick_interval(), 3);
+    assert_eq!(from_k1.due_for(40 * ms), 0, "k=1 run must seed last running time for later k>1");
+    assert_eq!(from_k1.due_for(45 * ms), 1, "three slots after k=1 run must admit k=3 tick");
+
+    let mut k1_skip = super::Wet::default();
+    k1_skip.set_display_rate(90);
+    k1_skip.timeline_mut().start(0);
+    for _ in 0..16 {
+        k1_skip.stepped(ms);
+        k1_skip.timed_with_steps(20 * ms, Gpu::Elapsed(2 * ms), 1);
+    }
+    assert_eq!((k1_skip.tick_interval(), k1_skip.strain()), (1, 2));
+    assert_eq!(k1_skip.due_for(20 * ms), 1);
+    k1_skip.timeline_mut().advance();
+    assert_eq!(k1_skip.due_for(40 * ms), 0, "strained k=1 skip must not overwrite last running time");
+    for _ in 0..16 {
+        k1_skip.stepped(21 * ms);
+        k1_skip.timed_with_steps(2 * ms, Gpu::Elapsed(24 * ms), 1);
+    }
+    assert_eq!(k1_skip.tick_interval(), 3);
+    assert_eq!(k1_skip.due_for(56 * ms), 1, "slots must measure from 20 ms run, not 40 ms skip");
+
+    let mut jittered = make_90hz_k3();
+    let period90 = 1_000_000_000u64 / 90;
+    let offsets: [i64; 6] = [-3_000_000, 3_000_000, -2_000_000, 2_000_000, -1_000_000, 1_000_000];
+    let mut jitter_ticks = 0u64;
+    for i in 1..=90u64 {
+        let present = (i * period90 + 4 * ms).saturating_add_signed(offsets[(i as usize) % offsets.len()]);
+        let due = jittered.due_for(present);
+        jitter_ticks += due;
+        for _ in 0..due { jittered.timeline_mut().advance(); }
+    }
+    assert_eq!(jitter_ticks, 30, "90 Hz k=3 with +-3 ms jitter must still hold 30 ticks/s");
+
+    let mut switched = make_90hz_k3();
+    assert_eq!(switched.due_for(32 * ms), 1);
+    switched.timeline_mut().advance();
+    switched.set_display_rate(120);
+    assert_eq!(switched.tick_interval(), 4);
+    assert_eq!(switched.due_for(58 * ms), 0, "120 Hz slot delta 3 < k=4 must wait");
+    assert_eq!(switched.due_for(59 * ms), 1, "120 Hz slot delta 4 == k=4 must run");
+    switched.timeline_mut().advance();
+    switched.set_display_rate(60);
+    assert_eq!(switched.tick_interval(), 2);
+    assert_eq!(switched.due_for(83 * ms), 0, "60 Hz slot delta 1 < k=2 must wait");
+    assert_eq!(switched.due_for(84 * ms), 1, "60 Hz slot delta 2 == k=2 must run");
+
+    let mut rollback = make_90hz_k3();
+    assert_eq!(rollback.due_for(32 * ms), 1);
+    rollback.timeline_mut().advance();
+    let saved_tl = *rollback.timeline_mut();
+    rollback.begin();
+    assert_eq!(rollback.due_for(72 * ms), 1);
+    rollback.timeline_mut().advance();
+    rollback.abandon();
+    assert_eq!(*rollback.timeline_mut(), saved_tl, "abandon must restore last running decision time");
+    assert_eq!(rollback.due_for(72 * ms), 1, "retry after abandon must still admit the tick");
+    rollback.timeline_mut().advance();
+
+    rollback.timeline_mut().stop();
+    assert_eq!(rollback.due_for(120 * ms), 0, "stopped timeline must emit zero");
+    rollback.timeline_mut().start(200 * ms);
+    assert_eq!(rollback.due_for(220 * ms), 1, "first due tick after restart must run immediately");
+    rollback.timeline_mut().advance();
+    assert_eq!(rollback.due_for(242 * ms), 0, "slots after restart must measure from new origin");
+    assert_eq!(rollback.due_for(254 * ms), 1, "third slot from new origin must run");
+
+    let extent = [256, 256];
+    let layer = paint_document(extent, "matched interval wet state");
+    let t = target(&layer);
+    let d0 = blue([128., 128.], 28.);
+    let b0 = stroke_of(&layer, wash(), 1, &d0);
+
+    let mut r_ref = pinned_renderer(Default::default()).unwrap();
+    r_ref.wet.set_display_rate(60);
+    submit_ready(&mut r_ref, FramePacket { dabs: &[d0], dab_batches: std::slice::from_ref(&b0), ..packet(layer.scene(), extent) }).unwrap();
+    drain_gpu(&mut r_ref, layer.scene(), extent);
+    let ref_base_steps = r_ref.wet.target(t).unwrap().layer.steps();
+
+    let mut r_paced = pinned_renderer(Default::default()).unwrap();
+    r_paced.wet.set_display_rate(90);
+    submit_ready(&mut r_paced, FramePacket { dabs: &[d0], dab_batches: &[b0], ..packet(layer.scene(), extent) }).unwrap();
+    drain_gpu(&mut r_paced, layer.scene(), extent);
+    let paced_base_steps = r_paced.wet.target(t).unwrap().layer.steps();
+    assert_eq!(ref_base_steps, paced_base_steps);
+
+    let t0 = web_time::Instant::now() + Duration::from_secs(1);
+    r_ref.wet.reanchor(t0);
+    for step in 1..=4u64 {
+        submit_wet_at(&mut r_ref, packet(layer.scene(), extent), t0 + Duration::from_millis(step * 17 - 4));
+    }
+
+    r_paced.wet.reanchor(t0);
+    for _ in 0..16 {
+        r_paced.wet.stepped_tiles(21 * ms, true, 1);
+        r_paced.wet.timed_with_steps(2 * ms, Gpu::Elapsed(24 * ms), 1);
+    }
+    assert_eq!((r_paced.wet.tick_interval(), r_paced.wet.strain()), (3, 2));
+    for &elapsed_ms in &[28u64, 68, 108, 148] {
+        submit_wet_at(&mut r_paced, packet(layer.scene(), extent), t0 + Duration::from_millis(elapsed_ms));
+    }
+
+    assert_eq!(r_ref.wet.target(t).unwrap().layer.steps(), ref_base_steps + 4);
+    assert_eq!(r_paced.wet.target(t).unwrap().layer.steps(), paced_base_steps + 4, "paced 90 Hz k=3 must advance all four ticks");
+    assert_eq!(r_ref.wet.timeline_mut().paper(), r_paced.wet.timeline_mut().paper());
+    assert!(history_fields(&r_ref, t) == history_fields(&r_paced, t), "wet state must stay bit-identical at matched input and paper ticks");
+}
+
 fn submit_wet_at(r: &mut WgpuRasterizer, frame: FramePacket<'_>, now: web_time::Instant) {
     r.wet_plan = r.plan_wet(frame, false);
     assert!(r.wet_plan.failure.is_none());
