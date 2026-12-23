@@ -44,6 +44,11 @@ fn asleep(wait:Option<&crate::frame_demand::UnitWait>,r:&WgpuRasterizer)->crate:
     match wait.map(|wait|wait.observe(r)) {Some(Turn::Sleep(input))=>Blocked(input),Some(Turn::Dormant)=>Blocked(Input::Residency),_=>Runnable}
 }
 
+fn needs_frame(r:&WgpuRasterizer,demand:Option<crate::frame_demand::Outstanding>)->bool {
+    use crate::frame_demand::Outstanding::{Blocked,Runnable};
+    match demand {Some(Runnable)=>true,Some(Blocked(input))=>!r.wakes(input),None=>false}
+}
+
 #[derive(Default)]
 pub(super) struct Exact {pub(super) blocks:Vec<(pages::Key,Option<crate::frame_demand::UnitWait>)>,pub(super) refusals:Vec<(PixelRect,crate::residency::Blocked,Allowance)>,
     pub(super) pivot:sources::Prepared}
@@ -58,21 +63,33 @@ impl Cache {
     pub fn approximating(&self) -> bool { !self.output_complete() || !self.preparing.is_empty() || self.overview.as_ref().is_some_and(|overview| overview.approximating()) }
 
 
-    pub fn has_pending_work(&self, r: &WgpuRasterizer) -> bool {
-        use crate::frame_demand::Outstanding::{Blocked,Runnable};
-        match self.outstanding(r) {Some(Runnable)=>true,Some(Blocked(input))=>!r.wakes(input),None=>false}
+    pub fn has_pending_work(&self, r: &WgpuRasterizer) -> bool {needs_frame(r,self.outstanding(r))}
+    pub(crate) fn owes_frame(&self, r: &WgpuRasterizer, packet: FramePacket<'_>) -> bool {
+        if packet.dab_batches.is_empty() {return self.has_pending_work(r);}
+        needs_frame(r,self.with_overview(r,self.stroke_demand(r),|overview,r|
+            if overview.owes_derivation(self) {Some(crate::frame_demand::Outstanding::Runnable)}else {overview.stroke_demand(r)}))
     }
     pub(crate) fn outstanding(&self, r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
-        use crate::frame_demand::Outstanding::Runnable;
-        let own=self.display_demand(r).or_else(||self.pivot_demand(r));
-        let overview=self.overview.as_ref().filter(|overview|!overview.held(r)).and_then(|overview|overview.display_demand(r));
-        if own==Some(Runnable) || overview==Some(Runnable) {Some(Runnable)}else {own.or(overview)}
+        self.with_overview(r,self.display_demand(r).or_else(||self.pivot_demand(r)),Self::display_demand)
+    }
+    fn with_overview(&self,r:&WgpuRasterizer,own:Option<crate::frame_demand::Outstanding>,
+        demand:impl Fn(&Self,&WgpuRasterizer)->Option<crate::frame_demand::Outstanding>,
+    )->Option<crate::frame_demand::Outstanding> {
+        crate::frame_demand::Outstanding::either(own,self.overview.as_ref().filter(|overview|!overview.held(r)).and_then(|overview|demand(overview,r)))
     }
     fn display_demand(&self, r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
+        if self.contact {Some(crate::frame_demand::Outstanding::Runnable)}else {self.picture_demand(r,refining(r),||self.cells_demand(r,refining(r)))}
+    }
+    fn stroke_demand(&self, r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
+        if self.contact_owes_frame() {return Some(crate::frame_demand::Outstanding::Runnable);}
+        let exact=self.presented==pages::Accuracy::Exact;
+        self.picture_demand(r,exact,||if self.gesture.is_some() {self.stale_demand(r)}else {self.cells_demand(r,exact)})
+    }
+    fn picture_demand(&self, r: &WgpuRasterizer, exact: bool, cells: impl FnOnce() -> Option<crate::frame_demand::Outstanding>) -> Option<crate::frame_demand::Outstanding> {
         use crate::frame_demand::Outstanding::{self,Runnable};
-        if self.contact || self.retired.is_some() {return Some(Runnable);}
+        if self.retired.is_some() {return Some(Runnable);}
         let prepared=self.preparing.iter().map(|wait|wait.demand(r)).fold(None,Outstanding::either);
-        Outstanding::either(self.cells_demand(r,refining(r)).or_else(||self.pixels.committed_root().is_none().then(||self.residual_demand(r,refining(r))).flatten())
+        Outstanding::either(cells().or_else(||self.pixels.committed_root().is_none().then(||self.residual_demand(r,exact)).flatten())
             .or_else(||self.reduction_demand(r)),prepared)
     }
     fn reduction_demand(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {

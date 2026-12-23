@@ -305,10 +305,10 @@ fn unstarted_object_windows_no_frame_wants_are_cancelled_and_request_no_frame() 
     let extent=[512,256];
     let (mut r,doc,_requests)=unfinished_windows(extent);
     let reserved=r.scene_tiers.objects.used();
-    assert!(r.frame_work(),"the windows the last frame wanted request frames");
+    assert_eq!(r.frame_demand(),layer_render::FrameDemand::Work,"the windows the last frame wanted request frames");
     for _ in 0..4 {frame_demanding(&mut r,packet(doc.scene(),extent),&[],false);}
     assert!(r.scene_tiers.objects.used()<reserved,"cancelled windows release their reservations");
-    assert!(!r.frame_work(),"windows no frame wants request no frame");
+    assert_ne!(r.frame_demand(),layer_render::FrameDemand::Work,"windows no frame wants request no frame");
 }
 
 #[test]

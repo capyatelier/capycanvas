@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     layer_tests::{dab, preset_style, page_bytes},
-    test_support::{packet, dab_batch, submit_ready},
+    test_support::{packet, dab_batch, submit_ready, submit_settled},
 };
 use layer_core::{Document, DefaultBrushPreset, DocumentNames, Point, PortableId, Rect};
 
@@ -215,11 +215,14 @@ fn unchanged_dry_preview_keeps_pages_and_encodes_no_gpu_work() {
             body.bounds(),
         );
         persistent.stroke_end = false;
+        submit_settled(&mut r, packet(doc.scene(), [1024, 256]));
         submit_ready(
             &mut r,
             FramePacket {
                 dabs: &[body],
                 dab_batches: &[persistent.clone()],
+                reset_layers: false,
+                composite_all: false,
                 ..packet(doc.scene(), [1024, 256])
             },
         )
@@ -244,7 +247,7 @@ fn unchanged_dry_preview_keeps_pages_and_encodes_no_gpu_work() {
             .unwrap()
         };
         submit(&mut r, &[cap], &[preview.clone()], 0.);
-        assert!(r.preview_valid);
+        assert!(r.preview_producer.is_some());
         let pages = |r: &WgpuRasterizer| {
             r.preview_pages_for(target)
                 .iter()
@@ -905,4 +908,67 @@ fn moving_dry_lift_now_matches_canonical_paint_outside_the_settled_contact_and_c
             assert!(owned_paint > 0, "the settled end owns visible paint");
         }
     }
+}
+
+fn offscreen_preview(doc: &Document) -> (WgpuRasterizer, Dab, DabBatch) {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let body = contact(128., 3.);
+    let mut persistent = dab_batch(doc.working.target.unwrap(), preset_style(DefaultBrushPreset::Pencil), body.bounds());
+    persistent.stroke_end = false;
+    submit_settled(&mut r, packet(doc.scene(), [1024, 256]));
+    submit_ready(&mut r, repeated(doc, &[body], std::slice::from_ref(&persistent))).unwrap();
+    let ahead = contact(896., 3.);
+    let preview = DabBatch { kind: DabBatchKind::Preview, stroke_start: false, damage: ahead.bounds(), ..persistent };
+    submit_ready(&mut r, repeated(doc, &[ahead], std::slice::from_ref(&preview))).unwrap();
+    let count = r.metrics.command_passes;
+    submit_ready(&mut r, repeated(doc, &[ahead], std::slice::from_ref(&preview))).unwrap();
+    assert_eq!(r.metrics.command_passes, count, "a repeated preview outside the canvas is reused");
+    (r, ahead, preview)
+}
+
+fn repeated<'a>(doc: &'a Document, dabs: &'a [Dab], dab_batches: &'a [DabBatch]) -> FramePacket<'a> {
+    FramePacket { dabs, dab_batches, reset_layers: false, composite_all: false, ..packet(doc.scene(), [1024, 256]) }
+}
+
+fn shown(r: &WgpuRasterizer, target: SourceTarget) -> Vec<([u32; 2], Vec<u8>)> {
+    r.preview_pages_for(target).iter().map(|page| {
+        let expected = r.preview_expected(target, layer_core::raster::RasterPlane::Color, page.coordinate, scene::PreviewStage::Final).unwrap();
+        (page.coordinate, page_bytes(r, &page.active().read(expected, None).expect("the preview page holds the declared preview").value().texture))
+    }).collect()
+}
+
+fn offset_document() -> Document {
+    let mut doc = document();
+    let owner = doc.scene().source_owner(doc.working.target.unwrap()).unwrap();
+    doc.artwork.occurrences.get_mut(owner).unwrap().offset = [512, 0];
+    doc
+}
+
+#[test]
+fn a_preview_whose_frame_was_dropped_is_drawn_again_before_an_earlier_one_repeats() {
+    let doc = offset_document();
+    let target = doc.working.target.unwrap();
+    let (mut r, ahead, preview) = offscreen_preview(&doc);
+    let before = shown(&r, target);
+    let mut changed = ahead;
+    changed.contact[0] = 0.8;
+    r.test.discard_frame = true;
+    submit_ready(&mut r, repeated(&doc, &[changed], std::slice::from_ref(&preview))).unwrap();
+    assert!(!r.test.discard_frame, "the changed preview's encoder is dropped");
+    submit_ready(&mut r, repeated(&doc, &[ahead], std::slice::from_ref(&preview))).unwrap();
+    assert_eq!(shown(&r, target), before);
+}
+
+#[test]
+fn a_repeated_preview_under_another_inspected_mask_is_another_frame() {
+    let doc = document();
+    let ahead = contact(64., 3.);
+    let preview = DabBatch {
+        kind: DabBatchKind::Preview,
+        ..dab_batch(doc.working.target.unwrap(), preset_style(DefaultBrushPreset::Pencil), ahead.bounds())
+    };
+    let frame = repeated(&doc, std::slice::from_ref(&ahead), std::slice::from_ref(&preview));
+    let cached = artwork::Frame::new(frame, Default::default());
+    assert!(cached.same_preview(frame));
+    assert!(!cached.same_preview(FramePacket { inspect_mask: doc.scene().source_owner(preview.target), ..frame }));
 }

@@ -232,6 +232,13 @@ measured on low and mid tiers:
   `e10a585b2d`, a five-layer pencil stroke's commit frame took 34.7 → 31.0 ms of
   renderer time and its last ink finished 88.2 → 82.0 ms after lift. Overview
   pairs no longer outlive a settled view.
+- Repeated previews (2026-12-22, `138cefd4b4` → `738a1f45c4`, TCL and MovinkPad
+  11): Pencil 36 px resting 5 s submits 600 → 10 and 600 → 9 canvas frames, GPU
+  406 → 15 and 311 → 13 ms. Pen and pan fps hold. Slow Pencil 36/1024 px and
+  Mechanical Pencil read 6–12% fewer fresh/s and TCL Pencil 1024 px p99 40.9 →
+  120.9 ms, because the slow gesture's creep to a stop no longer redraws an
+  unchanged preview; over its first 5.2 s all three hold within 1.2%. Shared
+  misses: pan on both, G-Pen and Pencil 1024 px, Oil Paint 110 px.
 
 The tier tables identify the exact frozen builds and measurement conditions.
 Exact GPU bounds queries on the top-tier 61 MP canvas take 95–135 ms for a

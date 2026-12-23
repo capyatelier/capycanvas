@@ -114,6 +114,7 @@ impl Frame {
         !self.previews.is_empty()
             && self.previews.len() == packet.dab_batches.len()
             && self.view == packet.view
+            && self.inspect_mask == packet.inspect_mask
             && self.scope == packet.scene.scope().cloned().unwrap_or_default()
             && self.same_preview_inputs(packet)
             && packet.dab_batches.iter().all(|batch|

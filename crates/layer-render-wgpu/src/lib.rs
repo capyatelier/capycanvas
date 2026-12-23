@@ -1257,7 +1257,7 @@ pub struct WgpuRasterizer {
     analysis_backing_waiter: Option<effect_analysis::BackingWaiter>,
     tiled_sources: std::collections::BTreeMap<SourceTarget, layer_core::authored::PaintBase>,
     preview_layers: std::collections::BTreeMap<SourceTarget, PreviewLayer>,
-    preview_valid: bool,
+    preview_producer: Option<submission::Submission>,
     preview_coverage_pages: Vec<StrokeCoveragePage>,
     live_stroke: Option<StrokeId>,
     drawn: layer_render::DrawnInk,
@@ -1719,7 +1719,7 @@ impl WgpuRasterizer {
             raster_tiers,
             blend_space: layer_core::BlendSpace::Linear,
             preview_layers: std::collections::BTreeMap::new(),
-            preview_valid: false,
+            preview_producer: None,
             preview_coverage_pages: Vec::with_capacity(8),
             live_stroke: None,
             drawn: Default::default(),
@@ -3120,6 +3120,11 @@ impl WgpuRasterizer {
     fn reorders_dabs(&self,batch:&DabBatch)->bool {
         batch.dab_count!=0 && !batch.style.is_stamp() && (pointwise(&batch.style)||stable_blender(&batch.style))
     }
+    fn prepare_preview_cells(&mut self,old:&changed_cells::Preview<'_>,new:&changed_cells::Preview<'_>) {
+        let mut cells=self.changed_cells.take().unwrap();
+        cells.prepare_preview(self,old,new);
+        self.changed_cells=Some(cells);
+    }
     fn prepare_uploads(
         &mut self,
         packet: FramePacket<'_>,
@@ -3319,7 +3324,9 @@ impl WgpuRasterizer {
     }
 
     fn prepare_preview_declaration(&mut self,packet:FramePacket<'_>,quality:scene::PreviewQuality,plans:&[Vec<BrushTile>],from_persistent:bool,
-        stamps:Option<Arc<scene::PreviewStamps>>,consumer:&submission::Submission)->Result<bool,GpuRasterError> {
+        stamps:Option<(Arc<scene::PreviewStamps>,bool)>,consumer:&submission::Submission)->Result<bool,GpuRasterError> {
+        let comparable=stamps.as_ref().is_none_or(|(_,same_commands)|*same_commands);
+        let stamps=stamps.map(|(stamps,_)|stamps);
         let mut inputs=IdMap::default();
         for batch in packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && batch.style.execution.retouches()) {
             if let Some(input)=self.retouch_preview_input(batch.target,batch.stroke_id)? {inputs.insert(batch.target,input);}
@@ -3327,13 +3334,13 @@ impl WgpuRasterizer {
         for batch in packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && batch.style.execution==BrushExecution::Liquify) {
             if let Some(input)=self.liquify.as_ref().and_then(|liquify|liquify.captured_input(batch.target,batch.stroke_id,consumer)) {inputs.insert(batch.target,input);}
         }
-        let declarations=scene::PreviewDeclaration::capture_with_plans_all(self,packet,quality,inputs,self.fill_preview.clone(),plans,stamps.clone())?;
+        let declarations=scene::PreviewDeclaration::capture_with_plans_all(self,packet,quality,inputs,self.fill_preview.clone(),plans,stamps)?;
         let held_count=self.preview_layers.values().filter(|layer|layer.declaration.is_some()).count();
-        if stamps.is_none() && !declarations.is_empty() && held_count==declarations.len() {
+        if comparable && !declarations.is_empty() && held_count==declarations.len() {
             let mut all_match=true;
             for (&target,candidate) in &declarations {
                 let Some(held)=self.preview_declaration(target) else {all_match=false;break;};
-                if held.in_contact() || !held.matches_metadata(candidate)?
+                if !held.matches_metadata(candidate)?
                     || !held.matches_history(|plane,coordinate,pass|self.preview_seed_versions(held,plane,coordinate,pass,from_persistent)
                         .map(|(versions,_)|scene::PreviewDeclaration::captured_version(pass,&versions)))
                     || !held.reservoir_seed_matches(self.preview_reservoir_seed(held)) || !held.complete() {
@@ -4945,7 +4952,7 @@ impl WgpuRasterizer {
             && self.document_damage.is_empty()
     }
     fn clear_preview_stamps(&mut self) {
-        self.preview_valid = false;
+        self.preview_producer = None;
         for layer in self.preview_layers.values() {
             for page in &layer.pages {page.primary.set_preview(None);if let Some(secondary)=&page.secondary {secondary.set_preview(None);}}
         }
@@ -5240,7 +5247,7 @@ impl WgpuRasterizer {
         let same_artwork = !self.stamp.has_preview()
             && !stamp_display_dirty
             && self.artwork_frame.as_ref().is_some_and(|frame| frame.same_artwork(packet));
-        let same_preview = self.preview_valid
+        let same_preview = self.preview_producer.as_ref().is_some_and(submission::Submission::submitted)
             && !stamp_display_dirty
             && packet.commit_rasters
             && !packet.reset_layers
@@ -5499,61 +5506,31 @@ impl WgpuRasterizer {
             && !blending_changed
             && !moving_images_changed
             && !analysis_dirty
-            && settled_commit.is_none()
             && fill_preview.is_none()
             && self.transform_preview.is_none()
-            && !self.scale_display.as_ref().is_some_and(|cache|cache.has_pending_work(self))
-            && packet.restore_rasters.is_empty()
             && self.transform_damage.is_empty()
             && self.document_damage.is_empty()
             && self.preview_layers.values().any(|layer| !layer.pages.is_empty())
             && old_preview_ids == new_preview_ids
             && old_preview_level == preview_level
             && old_preview_contribution == preview_contribution;
-        let reuse_frame = reuse_preview
-            && unchanged
-            && !packet.composite_all
-            && self.raster_ready()
-            && !self.wet.writing()
-            && !self.frame_work();
-        if !reuse_frame {
-            let mut changed_cells = self.changed_cells.take().unwrap();
-            changed_cells.prepare(
-                self,
-                FramePacket {
-                    dab_batches: original_batches,
-                    ..packet
-                },
-                &batch_tiles,
-                unchanged && !display_rebuilt,
-                &mut encoder,
-            );
-            if settled_commit.is_some() || stamp_display_dirty {
-                changed_cells.force_all();
-            }
-            if let Some(scene) = &mut self.scene {
-                scene.retire_changed_cells(&changed_cells.take_retired());
-            }
-            self.changed_cells = Some(changed_cells);
-        }
+        let old_preview = changed_cells::Preview { level: old_preview_level, contribution: old_preview_contribution, layers: &old_preview_footprints };
+        let new_preview = changed_cells::Preview { level: preview_level, contribution: preview_contribution, layers: &new_preview_footprints };
+        let mut changed_cells = self.changed_cells.take().unwrap();
+        changed_cells.prepare(self, FramePacket { dab_batches: original_batches, ..packet }, &batch_tiles, unchanged && !display_rebuilt, &mut encoder);
+        if settled_commit.is_some() || stamp_display_dirty { changed_cells.force_all(); }
+        if let Some(scene) = &mut self.scene { scene.retire_changed_cells(&changed_cells.take_retired()); }
+        self.changed_cells = Some(changed_cells);
         if !reuse_preview {
             dirty = dirty.union(preview_dirty);
             if fill_preview.is_none() || fill_changed {
                 dirty = dirty.union(old_preview_damage);
             }
         }
-        self.preview_valid = false;
+        let preview_producer = self.preview_producer.take();
         if packet.commit_rasters {
             self.preview_contribution=preview_contribution;
-            let mut preview_cells=self.changed_cells.take().unwrap();
-            if !reuse_preview && (fill_preview.is_none() || fill_changed) {
-                preview_cells.prepare_preview(
-                    self,
-                    changed_cells::Preview { level: old_preview_level, contribution: old_preview_contribution, layers: &old_preview_footprints },
-                    changed_cells::Preview { level: preview_level, contribution: preview_contribution, layers: &new_preview_footprints },
-                );
-            }
-            self.changed_cells=Some(preview_cells);
+            if !reuse_preview && (fill_preview.is_none() || fill_changed) {self.prepare_preview_cells(&old_preview,&new_preview);}
             if self.preview_level != preview_level {
                 for layer in self.preview_layers.values_mut() { layer.pages.clear(); }
                 self.preview_level = preview_level;
@@ -5581,27 +5558,9 @@ impl WgpuRasterizer {
             Some(self.prepare_brush_inputs(&new_preview_ids,stamps.clone())?)
         }else {None};
 
-        if !reuse_frame {
-            self.prepare_uploads(
-                FramePacket {
-                    dab_batches: original_batches,
-                    ..packet
-                },
-                &mut batch_tiles,
-                &mut encoder,
-            )?;
-        }
+        self.prepare_uploads(FramePacket { dab_batches: original_batches, ..packet }, &mut batch_tiles, &mut encoder)?;
         self.reconcile_mask_previews();
-        if !reuse_frame {
-            self.layer_masks.prepare(
-            &self.device,
-            &mut encoder,
-            (packet.scene, original_batches,fill_preview.as_ref()),
-            packet.document_extent,
-            false,
-            &mut self.selection_clip,
-            )?;
-        }
+        self.layer_masks.prepare(&self.device, &mut encoder, (packet.scene, original_batches, fill_preview.as_ref()), packet.document_extent, false, &mut self.selection_clip)?;
         for batch in original_batches
             .iter()
             .filter(|b| layer_masks::MaskRenderer::is_mask(packet.scene, b.target))
@@ -5991,8 +5950,12 @@ impl WgpuRasterizer {
         let preview_packet=FramePacket {dab_batches:original_batches,..packet};
         let preview_plans=self.preview_material_plans(preview_packet,&batch_tiles,new_preview_from_persistent)?;
         let declaration_matches=self.prepare_preview_declaration(preview_packet,scene::PreviewQuality {level:preview_level,contribution:preview_contribution,
-            requires_base:new_preview_requires_base || original_batches.iter().any(|batch|preview_batch(batch) && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps,&encoder.submission())?;
-        reuse_preview&=declaration_matches;
+            requires_base:new_preview_requires_base || original_batches.iter().any(|batch|preview_batch(batch) && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps.map(|stamps|(stamps,reuse_preview)),&encoder.submission())?;
+        if reuse_preview && !declaration_matches {
+            reuse_preview = false;
+            dirty = dirty.union(preview_dirty).union(old_preview_damage);
+            self.prepare_preview_cells(&old_preview,&new_preview);
+        }
         if live_preview_preflight.is_none() {
             let allow_speculative = self.frame_pace.allow_stamp_preview();
             for batch in &stamp_previews {
@@ -6152,8 +6115,9 @@ impl WgpuRasterizer {
         trace_phase.next(c"capy.composition");
         self.telemetry.phase_end(1, &mut encoder);
         self.telemetry.phase_begin(2, &self.device, &self.queue, &mut encoder);
-        self.preview_valid = !new_preview_ids.is_empty()
+        let preview_retained = !new_preview_ids.is_empty()
             && fill_preview.is_none()
+            && self.preview_layers.values().all(|layer| layer.declaration.as_ref().is_none_or(|declaration| declaration.complete()))
             && packet
                 .dab_batches
                 .iter()
@@ -6247,7 +6211,7 @@ impl WgpuRasterizer {
         // Newly populated display pages change visible pixels too, even when
         // the document itself did not change (for example after navigation).
         if !dirty.is_empty() || animated || display_rebuilt || !unchanged || self.objects_outstanding()
-            || self.scale_display.as_ref().is_some_and(|cache|cache.has_pending_work(self)) {
+            || self.scale_display.as_ref().is_some_and(|cache|cache.owes_frame(self,packet)) {
             let mut scene = self.scene.take().map(Ok).unwrap_or_else(|| scene::Scene::new(self))?;
             // A moved target's damage is stored in image coordinates. Round to
             // scene tiles after applying the target's document translation.
@@ -6368,6 +6332,7 @@ impl WgpuRasterizer {
         self.submitted_context = Some(context);
         self.artwork_frame = Some(frame);
         self.compose_ink(changed);
+        self.preview_producer = if reuse_preview {preview_producer}else {Some(publication)}.filter(|_| preview_retained);
         self.stamp.clear_display_dirty();
         self.transform_damage.clear();
         self.document_damage.clear();

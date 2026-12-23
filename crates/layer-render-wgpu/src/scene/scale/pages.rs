@@ -1722,6 +1722,7 @@ impl Cell {
     fn keyed(&self,area:PixelRect)->Option<&Recorded> {self.shown.as_ref()?.recorded.as_ref().filter(|recorded|recorded.written.intersect(area)==area)}
     fn due(&self,exact:bool)->bool {!self.derived && (self.queued || exact && self.shown.as_ref().is_none_or(|shown|!shown.exact))}
     fn pending(&self)->bool {self.due(true)}
+    fn outdated(&self)->bool {self.queued && !self.derived && (!self.current || self.shown.as_ref().is_none_or(|shown|shown.recorded.is_none()))}
     fn parked_by(&self,class:Class)->bool {class!=Class::Refinement || self.current && self.shown.as_ref().is_some_and(|shown|!shown.exact)}
     fn refusal_applies(&self,refusal:&crate::residency::Blocked)->bool {self.parked_by(refusal.class())}
     fn applied_refusal(&self)->Option<&crate::residency::Blocked> {self.refusal.as_ref().filter(|refusal|self.refusal_applies(refusal))}
@@ -2252,12 +2253,14 @@ impl Cache {
     pub(super) fn output_complete(&self)->bool {
         self.cells().is_some_and(|(_,cells,_)|cells.cells.iter().all(|cell|cell.derived || !cell.queued && cell.current && cell.shown.as_ref().is_some_and(|shown|shown.exact)))
     }
-    pub(super) fn cells_demand(&self,r:&WgpuRasterizer,refining:bool)->Option<crate::frame_demand::Outstanding> {
+    pub(super) fn cells_demand(&self,r:&WgpuRasterizer,refining:bool)->Option<crate::frame_demand::Outstanding> {self.demand_where(r,|cell|cell.due(refining))}
+    pub(super) fn stale_demand(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {self.demand_where(r,Cell::outdated)}
+    fn demand_where(&self,r:&WgpuRasterizer,owed:impl Fn(&Cell)->bool)->Option<crate::frame_demand::Outstanding> {
         use crate::frame_demand::Outstanding::{Blocked,Runnable};
         let (_store,cells,_)=self.cells()?;
         let held=self.refusals_hold(r);
         let mut blocked=None;
-        for cell in cells.cells.iter().filter(|cell|cell.due(refining) && !(held && cell.parked(r)) && !cell.sleeping()) {
+        for cell in cells.cells.iter().filter(|cell|owed(cell) && !(held && cell.parked(r)) && !cell.sleeping()) {
             match cell.waiting(r,held) {
                 None=>return Some(Runnable),
                 Some(input)=>blocked=blocked.or(Some(Blocked(input))),
@@ -2405,7 +2408,7 @@ impl Cache {
     }
     pub(super) fn stale_cells(&self)->Vec<PixelRect> {
         let Some((_store,cells,_))=self.cells() else {return Vec::new();};
-        cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level)).filter(|(cell,_)|cell.queued && !cell.derived && (!cell.current || cell.shown.as_ref().is_none_or(|shown|shown.recorded.is_none())))
+        cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level)).filter(|(cell,_)|cell.outdated())
             .map(|(_,coordinate)|bounds(coordinate,self.plan.level,self.plan.extent)).collect()
     }
     pub(super) fn cell_reads(&self,target:SourceTarget,regions:&[PixelRect])->crate::IdMap<[u32;2],Arc<[PixelRect]>> {
@@ -3610,6 +3613,40 @@ pub(super) mod query_tests {
         let mut fresh=paged(document);blue_page(&mut fresh,document,page);
         crate::test_support::submit_settled(&mut fresh,half_view(document));
         shown_at(&fresh,overview_cell(&fresh).0.pixels.root().unwrap(),page)
+    }
+
+    #[test]
+    fn a_repeated_preview_brings_the_overview_up_to_date_after_the_view_fills_its_last_hole() {
+        let document=super::super::tests::document_at([4096,2048]);let frame=half_view(&document);
+        let previewed=[2,2];
+        let pencil=|x:f32,kind,contact:f32| {
+            let mut dab=crate::tests::test_dab([x,640.],[1.,0.,0.,1.],1.);
+            dab.radii=[64.;2];dab.previous=[64.,64.,1.,0.];dab.contact=[contact,0.,0.,0.];dab.previous_contact=[contact,0.,0.,0.];
+            let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil);
+            let batch=layer_render::DabBatch {kind,stroke_start:kind==layer_render::DabBatchKind::Persistent,stroke_end:false,
+                ..crate::test_support::dab_batch(document.working.target.unwrap(),style,dab.bounds())};
+            (dab,batch)
+        };
+        let submit=|r:&mut WgpuRasterizer,(dab,batch):&(layer_render::Dab,layer_render::DabBatch)| {
+            crate::test_support::submit_ready(r,FramePacket {dabs:std::slice::from_ref(dab),dab_batches:std::slice::from_ref(batch),..frame}).unwrap();
+            crate::test_support::complete(r);
+        };
+        let preview=|contact|pencil(640.,layer_render::DabBatchKind::Preview,contact);
+        let shown=|evicts:bool| {
+            let mut r=paged(&document);
+            submit(&mut r,&pencil(560.,layer_render::DabBatchKind::Persistent,0.7));
+            submit(&mut r,&preview(0.5));
+            assert!(r.scale_display.as_ref().unwrap().contact_id().is_some());
+            if evicts {r.scale_display.as_ref().unwrap().evict_window(PixelRect::new(2048,0,2560,512));}
+            submit(&mut r,&preview(0.9));
+            let overview=|r:&WgpuRasterizer|shown_at(r,overview_cell(r).0.pixels.root().unwrap(),previewed);
+            let behind=overview(&r);
+            for _ in 0..if evicts {1}else {4} {submit(&mut r,&preview(0.9));}
+            (behind,overview(&r))
+        };
+        let (_,expected)=shown(false);let (behind,repeated)=shown(true);
+        assert!(crate::test_support::max_error(&[behind],&[expected])>1e-3,"the view fills its hole after the overview reads it: {behind:?} against {expected:?}");
+        assert!(crate::test_support::max_error(&[repeated],&[expected])<1e-3,"the repeated preview reaches the overview: {repeated:?} against {expected:?}");
     }
 
     #[test]

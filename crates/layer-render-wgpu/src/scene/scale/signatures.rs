@@ -981,12 +981,20 @@ impl PreviewDeclaration {
         let mut distinct=versions.to_vec();distinct.sort_unstable_by_key(ContentVersion::identity);distinct.dedup_by_key(|version|version.identity());
         ContentVersion::derive(recipe(&pass),&distinct)
     }
+    fn same_base(&self,candidate:&Self)->bool {
+        [source_plane(self.target),RasterPlane::WatercolorWetness].into_iter().take(if self.target.is_coverage() {1}else {2})
+            .all(|plane|self.versions.root(plane).matches(&candidate.versions.root(plane))==Some(true))
+    }
     pub fn matches_metadata(&self,candidate:&Self)->Result<bool,GpuRasterError> {
         if self.target!=candidate.target || self.quality!=candidate.quality || self.inputs.len()!=candidate.inputs.len()
-            || !self.commands.iter().map(|command|(command.index,&command.outputs))
-                .eq(candidate.commands.iter().map(|command|(command.index,&command.outputs))) {return Ok(false);}
+            || !self.commands.iter().map(|command|&command.outputs).eq(candidate.commands.iter().map(|command|&command.outputs)) {return Ok(false);}
         if !self.selection.as_ref().zip(candidate.selection.as_ref()).is_some_and(|(held,current)|held.same_selection(current)) {return Ok(false);}
         for (target,held) in &self.inputs {if candidate.inputs.get(target).is_none_or(|input|held.version.matches(&input.version)!=Some(true)) {return Ok(false);}}
+        match (&self.stamps,&candidate.stamps) {
+            (Some((held,_)),Some((wanted,_)))=>return Ok(Arc::ptr_eq(held,wanted) && self.same_base(candidate)),
+            (None,None) if self.commands.iter().map(|command|command.index).eq(candidate.commands.iter().map(|command|command.index))=>{},
+            _=>return Ok(false),
+        }
         match (self.program_version(),candidate.program_version()) {
             (Ok(held),Ok(wanted))=>Ok(held.matches(&wanted)==Some(true)),
             (Err(GpuRasterError::NotReady),_)|(_,Err(GpuRasterError::NotReady))=>Ok(false),
@@ -1004,7 +1012,6 @@ impl PreviewDeclaration {
         self.fill.is_none().then(||self.commands.iter().flat_map(|command|command.outputs.iter().copied()))
     }
     pub(crate) fn level(&self)->u32 {self.quality.level}
-    pub fn in_contact(&self)->bool {self.stamps.is_some()}
     pub fn finishes(&self,ticket:&PreviewVersion,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->bool {
         if target!=self.target || !Arc::ptr_eq(&ticket.declaration.accepted,&self.accepted) || !ticket.complete || ticket.plane!=plane || ticket.coordinate!=coordinate
             || ticket.pass!=PreviewPass::Color {return false;}

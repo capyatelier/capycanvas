@@ -131,7 +131,7 @@ impl ChangedCells {
         if packet.dab_batches.iter().any(|b|!matches!(b.target,SourceTarget::Paint(_)))
             || r.transform_damage.iter().any(|(id,_)|!matches!(id,SourceTarget::Paint(_))) {self.force_all();}
     }
-    pub fn prepare_preview(&mut self,r:&WgpuRasterizer,old:Preview<'_>,new:Preview<'_>) {
+    pub fn prepare_preview(&mut self,r:&WgpuRasterizer,old:&Preview<'_>,new:&Preview<'_>) {
         let same_sole = old.sole_id().is_some() && old.sole_id() == new.sole_id();
         for (&id, layer) in &r.preview_layers {
             for page in &layer.pages {
@@ -145,7 +145,7 @@ impl ChangedCells {
                 if let Some(secondary)=&page.secondary {secondary.set_preview(None);}
             }
         }
-        for state in [&old,&new] {
+        for state in [old,new] {
             for (&id, tiles) in state.layers {
                 for &coordinate in tiles {
                     if !r.preview_layers.get(&id).is_some_and(|layer| layer.pages.iter().any(|p|p.coordinate==coordinate && p.primary.preview()==Some((id,coordinate)))) {

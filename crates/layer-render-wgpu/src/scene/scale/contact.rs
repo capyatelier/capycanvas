@@ -247,6 +247,7 @@ impl Cache {
     }
     #[cfg(test)]
     pub(super) fn contact_proves(&self,witness:Option<&Witness>)->bool {self.gesture.as_ref().is_some_and(|contact|contact.proves(witness).is_ok())}
+    pub(super) fn contact_owes_frame(&self)->bool {self.gesture.as_ref().is_some_and(|contact|contact.exit.get().is_some() || !contact.owed.is_empty() || !contact.refill.is_empty())}
     pub(super) fn holds_advanced_frame(&self)->bool {self.gesture.as_ref().is_some_and(|contact|contact.exit.get().is_none() && contact.diverged)}
     pub(super) fn stroke_scope(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,touched:&[PixelRect],from:Option<[f32;2]>)->Vec<PixelRect> {
         let (level,extent,bounds)=(self.plan.level,self.plan.extent,self.plan.bounds);let span=display_mips::cell_span(level);

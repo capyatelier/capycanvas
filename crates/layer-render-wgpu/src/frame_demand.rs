@@ -447,7 +447,6 @@ impl WgpuRasterizer {
         });
         terms
     }
-    pub(crate) fn frame_work(&self) -> bool { self.terms_outlook(true, self.stamp()).host() }
     pub fn stamp(&self) -> Stamp { Stamp::at(self.now_ns()) }
     pub fn completion_edge(&self) -> bool {
         let Some(wake) = self.preparation_wake.as_ref().filter(|_| self.gpu_results_pending()) else { return false; };

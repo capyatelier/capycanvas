@@ -1752,13 +1752,15 @@ impl Cache {
         finer:&Cache,changed:PixelRect,
     )->Result<PixelRect,GpuRasterError> {
         self.unabsorbed.add(changed);
-        let region=self.cells.lock().unwrap().derivations(self.plan,changed).intersect(finer.plan.bounds);
+        let region=self.derivation(finer,changed);
         let Some(input)=finer.reduction_input(region) else {return Ok(PixelRect::EMPTY);};
         let Some(written)=self.reduce_from(scene,r,encoder,commands,input,region)? else {return Ok(PixelRect::EMPTY);};
         self.cells.lock().unwrap().reduced(self.plan,region,changed,encoder.submission(),finer.pixels.committed_root().and_then(pages::CommittedImage::authored));
         self.pixels.derived(written,encoder.submission());
         Ok(region)
     }
+    fn derivation(&self,finer:&Cache,changed:PixelRect)->PixelRect {self.cells.lock().unwrap().derivations(self.plan,changed).intersect(finer.plan.bounds)}
+    fn owes_derivation(&self,finer:&Cache)->bool {finer.pixels.committed_root().is_some() && !self.derivation(finer,finer.underived.region()).is_empty()}
     fn owes_absorption(&self)->bool {!self.unabsorbed.region().is_empty()}
     fn absorb(&mut self,scene:&Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords,
         finer:&Cache,
