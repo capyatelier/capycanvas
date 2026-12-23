@@ -1662,6 +1662,7 @@ pub(crate) mod tests {
 
     pub(crate) fn test_ui_channel<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static>() -> (LoopSlot, UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
         use crate::platform::LoopHost;
+        ctk::style::text_measure::shared_resident_fonts().wait_until_ready();
         let slot = crate::platform::ThreadLoopHost::default().register(crate::platform::UI_STAGE, "ctk-ui").unwrap();
         let (tx, rx) = ctk_loop::channel(slot.waker.clone());
         (slot, tx, rx)
