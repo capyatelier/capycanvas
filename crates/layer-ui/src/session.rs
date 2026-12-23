@@ -6117,6 +6117,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if event.tool == layer_engine::ToolKind::Finger
             && matches!(event.phase, PenPhase::Down | PenPhase::Move) && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && self.finger_drawing()
             && self.interaction.pointer.is_some_and(|pointer| pointer.paint && self.finger.owns(pointer.id))
         {
             self.cursor.place(Some(event));

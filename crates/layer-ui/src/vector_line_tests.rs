@@ -4692,3 +4692,97 @@ fn mouse_vector_stale_seed_does_not_suppress_scale_handle_and_inclusive_reach_ma
     assert_ne!(kind_after, kind_before, "mouse clicks at +/-3 pt (exact 6 pt inclusive reach) must switch anchor kind");
     assert!(matches!(kind_after, AnchorKind::CORNER | AnchorKind::SMOOTH));
 }
+
+#[test]
+fn finger_off_mode_vector_edits_commit_on_up_and_restore_on_cancel() {
+    use layer_core::authored::vector::ItemId;
+    use layer_engine::ToolKind;
+
+    let ms = 1_000_000u64;
+    for (mode, pen_seen) in [(FingerDrawing::Off, false), (FingerDrawing::Auto, true)] {
+        let (mut s, layer) = scaled_vector_session(2, 1.0);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = mode;
+        s.state.settings.pen_seen = pen_seen;
+        assert_eq!(s.finger_mode(), FingerDrawing::Off);
+        put_paths(&mut s, layer, vec![
+            straight(1, &[[100., 300.], [300., 300.], [300., 500.]], false),
+            straight(2, &[[500., 300.], [700., 300.]], false),
+        ]);
+        s.select_vector_items(layer, [ItemId(1)].into()).unwrap();
+        invoke(&mut s, CommandId::EditPoints);
+
+        let anchor0 = s.engine.document().scene().vector_layer(layer).unwrap()
+            .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0).point();
+        let kind_of = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap()
+            .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0).kind;
+        let base = surface_at(&s, anchor0);
+        let kind_before = kind_of(&s);
+        let undo_before = s.engine.undo_len();
+        let checkpoint_before = s.engine.checkpoint();
+
+        assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 150 * ms]));
+        assert!(s.vector_point_anchor_kinds().is_some());
+        let down2 = s.input(test_support::pointer_input(2, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [base.x, base.y], 230 * ms)).unwrap();
+        assert!(down2.paint, "{mode:?}: Off-mode EditPoints double-tap Down must admit on anchor");
+        send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, base, 20, 230 * ms);
+        assert_ne!(kind_of(&s), kind_before, "{mode:?}: Down2 must show immediate anchor kind switch feedback");
+        assert_eq!(s.engine.undo_len(), undo_before, "{mode:?}: Off-mode anchor switch must stay provisional before Up");
+        assert!(!s.command(CommandId::ReversePath).enabled && !s.command(CommandId::Undo).enabled);
+        let cancel = s.input(test_support::pointer_input(2, ContactPhase::Cancel, PointerKind::Touch, PointerButton::Primary, [base.x, base.y], 260 * ms)).unwrap();
+        assert!(cancel.cancel_paint && cancel.paint_cancelled);
+        assert_eq!(kind_of(&s), kind_before, "{mode:?}: Cancel must restore anchor kind");
+        assert_eq!(s.engine.undo_len(), undo_before, "{mode:?}: Cancel must leave zero history entries");
+        assert_eq!(s.engine.checkpoint(), checkpoint_before);
+
+        assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 30, [400 * ms, 440 * ms]));
+        assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 40, [520 * ms, 560 * ms]));
+        assert_ne!(kind_of(&s), kind_before, "{mode:?}: real Up must commit anchor kind switch");
+        assert_eq!(s.engine.undo_len(), undo_before + 1, "{mode:?}: real Up must record one undo step");
+
+        let on_path2 = surface_at(&s, [600., 300.]);
+        let pts_before = s.vector_point_anchor_kinds();
+        assert!(pts_before.is_some());
+        let down_p2 = s.input(test_support::pointer_input(5, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [on_path2.x, on_path2.y], 900 * ms)).unwrap();
+        assert!(down_p2.paint);
+        send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, on_path2, 50, 900 * ms);
+        assert_eq!(s.selected_vector_items().map(|sel| (*sel.items).clone()), Some([ItemId(2)].into()));
+        let cancel_p2 = s.input(test_support::pointer_input(5, ContactPhase::Cancel, PointerKind::Touch, PointerButton::Primary, [on_path2.x, on_path2.y], 930 * ms)).unwrap();
+        assert!(cancel_p2.cancel_paint && cancel_p2.paint_cancelled);
+        assert_eq!(s.selected_vector_items().map(|sel| (*sel.items).clone()), Some([ItemId(1)].into()),
+            "{mode:?}: EditPoints Cancel must restore selected vector items");
+        assert_eq!(s.vector_point_anchor_kinds(), pts_before, "{mode:?}: EditPoints Cancel must restore selected points");
+
+        invoke(&mut s, CommandId::Move);
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+        let down_sel = s.input(test_support::pointer_input(6, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [on_path2.x, on_path2.y], 1300 * ms)).unwrap();
+        assert!(down_sel.paint);
+        send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, on_path2, 60, 1300 * ms);
+        assert_eq!(s.selected_vector_items().map(|sel| (*sel.items).clone()), Some([ItemId(2)].into()),
+            "{mode:?}: Move Down must show selection feedback");
+        let cancel_sel = s.input(test_support::pointer_input(6, ContactPhase::Cancel, PointerKind::Touch, PointerButton::Primary, [on_path2.x, on_path2.y], 1330 * ms)).unwrap();
+        assert!(cancel_sel.cancel_paint && cancel_sel.paint_cancelled);
+        assert_eq!(s.selected_vector_items().map(|sel| (*sel.items).clone()), Some([ItemId(1)].into()),
+            "{mode:?}: Move Cancel must restore previous selection");
+
+        let on_path1 = surface_at(&s, [150., 300.]);
+        assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [on_path1; 2], 70, [1700 * ms, 1740 * ms]));
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+        let down_edit = s.input(test_support::pointer_input(8, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [on_path1.x, on_path1.y], 1820 * ms)).unwrap();
+        assert!(down_edit.paint);
+        send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, on_path1, 80, 1820 * ms);
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints, "{mode:?}: Move double-tap Down must show EditPoints feedback");
+        let cancel_edit = s.input(test_support::pointer_input(8, ContactPhase::Cancel, PointerKind::Touch, PointerButton::Primary, [on_path1.x, on_path1.y], 1850 * ms)).unwrap();
+        assert!(cancel_edit.cancel_paint && cancel_edit.paint_cancelled);
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "{mode:?}: Move double-tap Cancel must restore Move tool");
+
+        assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [on_path1; 2], 90, [2200 * ms, 2240 * ms]));
+        assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [on_path1; 2], 100, [2320 * ms, 2360 * ms]));
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints, "{mode:?}: Move double-tap real Up must enter EditPoints");
+
+        invoke(&mut s, CommandId::AddLayer);
+        invoke(&mut s, CommandId::Pen);
+        let freehand = s.input(test_support::pointer_input(11, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [400., 400.], 2800 * ms)).unwrap();
+        assert!(!freehand.paint, "{mode:?}: Off mode must never enable freehand finger painting");
+    }
+}

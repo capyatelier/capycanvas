@@ -14778,4 +14778,185 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn finger_off_mode_vector_anchor_and_move_cancel_restores_through_owner() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        use layer_ui::{
+            CommandId, FigurePaint, FigureShape, FingerDrawing, LayerAction, LayerCanvasTool,
+            PreferenceAction, PreferenceId, PreferenceValue, UiAction,
+        };
+
+        let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, Default::default());
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(64);
+
+        let mut seq = 0u64;
+        let mut dispatch = |owner: &mut super::fixture::OwnerFixture, action: UiAction| {
+            seq += 1;
+            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns(), palm_guarded: false });
+            owner.turn();
+        };
+        let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2]| {
+            owner.clock.advance_ms(60);
+            let ns = owner.clock.now_ns();
+            owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                id,
+                phase,
+                position_physical: pos,
+                time: InputTimestamp { event_ns: ns, receipt_ns: ns },
+                route: ContactRoute::Direct,
+                gestures_only: false,
+            }]));
+            owner.turn();
+        };
+        let pen_device = Arc::new(content_input::InputDevice {
+            id: 7,
+            class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity {
+                vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None,
+            },
+            axes: content_input::Axes::PRESSURE,
+            features: content_input::DeviceFeatures::HOVER,
+            buttons: 1,
+            tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        });
+        let pen_info = crate::capy_app::headless_pen_device_info(&pen_device);
+        let mut norm = content_input::ContactNormalizer::new();
+        let mut pen_tap = |owner: &mut super::fixture::OwnerFixture, pos: [f32; 2]| {
+            for (phase, pressure) in [(PenPhase::Down, 0.5), (PenPhase::Up, 0.0)] {
+                owner.clock.advance_ms(20);
+                let t = owner.clock.now_ns();
+                let sample = content_input::Sample { position: pos, pressure, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
+                let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
+                for batch in norm.normalize_real(meta, &[sample]) {
+                    owner.send(OwnerMsg::Contact { batch, info: pen_info.clone() });
+                }
+                owner.turn();
+            }
+        };
+
+        dispatch(&mut owner, UiAction::Invoke { command: CommandId::NewVectorLayer });
+        dispatch(&mut owner, UiAction::Layer {
+            action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } },
+        });
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.settle(64);
+
+        let a0 = [400.0, 300.0];
+        let a1 = [560.0, 300.0];
+        let a2 = [560.0, 460.0];
+        for pos in [a0, a1, a2, a0] {
+            pen_tap(&mut owner, pos);
+        }
+        let b0 = [700.0, 300.0];
+        let b1 = [860.0, 300.0];
+        let b2 = [860.0, 460.0];
+        for pos in [b0, b1, b2, b0] {
+            pen_tap(&mut owner, pos);
+        }
+        assert!(owner.session().state().settings.pen_seen);
+        dispatch(&mut owner, UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::FingerDrawing,
+                value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|m| *m == FingerDrawing::Off).unwrap() as u32),
+            },
+        });
+        owner.settle(32);
+        let layer = owner.session().engine().document().working.occurrence.expect("vector layer active");
+        let path_id = owner.session().engine().document().working.vector_items.as_ref().expect("path selected").items.iter().copied().next().unwrap();
+        let anchor_kind = |owner: &super::fixture::OwnerFixture| {
+            owner.session().engine().document().scene().vector_layer(layer).unwrap()
+                .paths().find(|(_, p)| p.id == path_id).unwrap().1.geometry.subpaths()[0].anchor(0).kind
+        };
+
+        let doc_to_surface = |owner: &super::fixture::OwnerFixture, doc_pt: [f64; 2]| -> [f32; 2] {
+            let p = layer_core::Affine(owner.session().state().camera.document_to_surface())
+                .map(Point { x: doc_pt[0] as f32, y: doc_pt[1] as f32 });
+            [p.x, p.y]
+        };
+
+        dispatch(&mut owner, UiAction::Invoke { command: CommandId::EditPoints });
+        let anchor0_doc = owner.session().engine().document().scene().vector_layer(layer).unwrap()
+            .paths().find(|(_, p)| p.id == path_id).unwrap().1.geometry.subpaths()[0].anchor(0).point();
+        let b0_s = doc_to_surface(&owner, anchor0_doc);
+        let kind_before = anchor_kind(&owner);
+        let undo_before = owner.session().engine().undo_len();
+        let checkpoint_before = owner.session().engine().checkpoint();
+
+        touch(&mut owner, 1, ContactPhase::Down, b0_s);
+        touch(&mut owner, 1, ContactPhase::Up, b0_s);
+        touch(&mut owner, 2, ContactPhase::Down, b0_s);
+        assert_ne!(anchor_kind(&owner), kind_before, "Off-mode EditPoints Down2 must show anchor kind switch feedback");
+        assert_eq!(owner.session().engine().undo_len(), undo_before, "Off-mode EditPoints Down2 must not write history before Up");
+        touch(&mut owner, 2, ContactPhase::Cancel, b0_s);
+        assert_eq!(anchor_kind(&owner), kind_before, "Cancelling Off-mode EditPoints Down2 through owner must restore anchor kind");
+        assert_eq!(owner.session().engine().undo_len(), undo_before);
+        assert_eq!(owner.session().engine().checkpoint(), checkpoint_before);
+
+        owner.clock.advance_ms(600);
+        touch(&mut owner, 3, ContactPhase::Down, b0_s);
+        touch(&mut owner, 3, ContactPhase::Up, b0_s);
+        touch(&mut owner, 4, ContactPhase::Down, b0_s);
+        touch(&mut owner, 4, ContactPhase::Up, b0_s);
+        assert_ne!(anchor_kind(&owner), kind_before, "real Up must commit Off-mode EditPoints anchor switch");
+        assert_eq!(owner.session().engine().undo_len(), undo_before + 1);
+
+        dispatch(&mut owner, UiAction::Invoke { command: CommandId::Move });
+        let (a_mid_doc, b_mid_doc) = {
+            let obj = owner.session().engine().document().scene().vector_layer(layer).unwrap();
+            let mid = |p: &layer_core::authored::vector::PathItem| {
+                let p1 = p.geometry.subpaths()[0].anchor(1).point();
+                let p2 = p.geometry.subpaths()[0].anchor(2).point();
+                [p1[0] * 0.75 + p2[0] * 0.25, p1[1] * 0.75 + p2[1] * 0.25]
+            };
+            let other = obj.paths().find(|(_, p)| p.id != path_id).unwrap().1;
+            let cur = obj.paths().find(|(_, p)| p.id == path_id).unwrap().1;
+            (mid(other), mid(cur))
+        };
+        let a_mid = doc_to_surface(&owner, a_mid_doc);
+        let b_mid = doc_to_surface(&owner, b_mid_doc);
+        let selected_before = owner.session().engine().document().working.vector_items.clone();
+        touch(&mut owner, 5, ContactPhase::Down, a_mid);
+        assert_ne!(owner.session().engine().document().working.vector_items, selected_before,
+            "Off-mode Move Down on other path must show selection feedback");
+        touch(&mut owner, 5, ContactPhase::Cancel, a_mid);
+        assert_eq!(owner.session().engine().document().working.vector_items, selected_before,
+            "Off-mode Move Cancel through owner must restore previous selection");
+
+        owner.clock.advance_ms(600);
+        touch(&mut owner, 6, ContactPhase::Down, b_mid);
+        touch(&mut owner, 6, ContactPhase::Up, b_mid);
+        touch(&mut owner, 7, ContactPhase::Down, b_mid);
+        assert_eq!(owner.session().state().layer_tools.tool, LayerCanvasTool::EditPoints,
+            "Off-mode Move double-tap Down must show EditPoints feedback");
+        touch(&mut owner, 7, ContactPhase::Cancel, b_mid);
+        assert_eq!(owner.session().state().layer_tools.tool, LayerCanvasTool::Move,
+            "Off-mode Move double-tap Cancel through owner must restore Move tool");
+
+        owner.clock.advance_ms(600);
+        touch(&mut owner, 8, ContactPhase::Down, b_mid);
+        touch(&mut owner, 8, ContactPhase::Up, b_mid);
+        touch(&mut owner, 9, ContactPhase::Down, b_mid);
+        touch(&mut owner, 9, ContactPhase::Up, b_mid);
+        assert_eq!(owner.session().state().layer_tools.tool, LayerCanvasTool::EditPoints,
+            "Off-mode Move double-tap real Up must enter EditPoints");
+
+        dispatch(&mut owner, UiAction::Invoke { command: CommandId::AddLayer });
+        dispatch(&mut owner, UiAction::Invoke { command: CommandId::Pen });
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.settle(32);
+        let paint_cp = owner.session().engine().checkpoint();
+        let strokes_before = owner.session().engine().metrics().committed_strokes;
+        touch(&mut owner, 10, ContactPhase::Down, [500.0, 400.0]);
+        touch(&mut owner, 10, ContactPhase::Move, [620.0, 400.0]);
+        touch(&mut owner, 10, ContactPhase::Up, [620.0, 400.0]);
+        owner.settle(32);
+        assert_eq!(owner.session().engine().metrics().committed_strokes, strokes_before);
+        assert_eq!(owner.session().engine().checkpoint(), paint_cp);
+    }
 }
