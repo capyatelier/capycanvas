@@ -1413,7 +1413,6 @@ pub fn paint_phone_grid_content<T, O>(
 pub struct PhoneGridPreviewSpec<'a> {
     pub bounds: Rect,
     pub preview: &'a PhoneGridInsertPreview,
-    pub capy_icon: &'static str,
     pub color_pair: Option<ColorPair>,
     pub max_cols: usize,
     pub landscape: bool,
@@ -1594,22 +1593,15 @@ pub fn paint_phone_grid_preview<T, O>(
     let insert_end = spec.preview.insert_index.saturating_add(spec.preview.inserted_count);
 
     ctx.with_clip(layout.grid_rect, radii, |ctx| {
-        for (index, (&kind, &rect)) in spec.preview.tiles.iter().zip(&layout.tile_rects).enumerate() {
+        for (index, (tile, &rect)) in spec.preview.tiles.iter().zip(&layout.tile_rects).enumerate() {
             if rect.is_empty() {
                 continue;
             }
             let inserted = index >= spec.preview.insert_index && index < insert_end;
-            let (glyph, has_variants, size) = match kind {
-                PhoneTileKind::Capy => (ControlGlyph::static_symbol(spec.capy_icon), false, capy_icon_size),
-                PhoneTileKind::Menu => (ControlGlyph::static_symbol("menu"), false, icon_size),
-                PhoneTileKind::Control(ToolbarControl::Color) => (
-                    spec.color_pair.map_or_else(|| ControlGlyph::static_symbol(ToolbarControl::Color.icon()), ControlGlyph::Colors),
-                    false,
-                    icon_size,
-                ),
-                PhoneTileKind::Control(control) => (ControlGlyph::static_symbol(control.icon()), control.has_variants(), icon_size),
-            };
-            paint_grid_tile(ctx, theme, None, rect, glyph, size, Interaction::default().with(Interaction::SELECTED, inserted), false, has_variants, false, false);
+            let size = if tile.kind == PhoneTileKind::Capy { capy_icon_size } else { icon_size };
+            let has_variants = tile.tile.as_ref().is_some_and(|v| v.has_variants);
+            let state = Interaction::default().with(Interaction::SELECTED, inserted).with(Interaction::DISABLED, !tile.enabled);
+            paint_grid_tile(ctx, theme, None, rect, tile_view_glyph(tile, spec.color_pair), size, state, false, has_variants, false, false);
             if inserted {
                 ctx.declare(rect).radii(phone_grid_radii(rect, theme)).border(Border::new(c.accent, m.border.emphasis)).finish();
             }
@@ -2078,7 +2070,7 @@ mod tests {
         let preview = PhoneGridInsertPreview {
             cols: 4,
             rows: 2,
-            tiles: vec![
+            tiles: [
                 PhoneTileKind::Capy,
                 PhoneTileKind::Menu,
                 PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }),
@@ -2087,7 +2079,7 @@ mod tests {
                 PhoneTileKind::Control(ToolbarControl::Color),
                 PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Crop }),
                 PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }),
-            ],
+            ].into_iter().map(|kind| PhoneTileView { id: 0, kind, icon: Some("menu"), label: String::new(), selected: false, enabled: true, sheet_open: false, tile: None }).collect(),
             insert_index: 6,
             inserted_count: 1,
         };
@@ -2098,7 +2090,6 @@ mod tests {
                 &PhoneGridPreviewSpec {
                     bounds: Rect::new(16.0, 20.0, 340.0, 120.0),
                     preview: &preview,
-                    capy_icon: "layer-capy-symbolic",
                     color_pair: None,
                     max_cols: 7,
                     landscape: false,

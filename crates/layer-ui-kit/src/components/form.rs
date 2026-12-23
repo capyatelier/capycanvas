@@ -4071,9 +4071,16 @@ mod tests {
             cols: 7,
             rows: 1,
             tiles: vec![
-                layer_ui::PhoneTileKind::Control(layer_ui::ToolbarControl::Command {
-                    command: layer_ui::CommandId::DrawingBrush,
-                });
+                layer_ui::PhoneTileView {
+                    id: 0,
+                    kind: layer_ui::PhoneTileKind::Control(layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::DrawingBrush }),
+                    label: String::new(),
+                    icon: None,
+                    selected: false,
+                    sheet_open: false,
+                    enabled: true,
+                    tile: None,
+                };
                 7
             ],
             insert_index: 6,

@@ -1211,7 +1211,7 @@ fn build_phone_popup(
                 if let Some(prev_r) = prev_rect {
                     let color_pair = frame.snapshot.map(|s| layer_ui_kit::components::controls::ColorPair::new(&s.brush.colors, s.display_headroom, s.sdr_rendition));
                     let _ = layer_ui_kit::components::phone_sheet::paint_phone_grid_preview(out, theme, &layer_ui_kit::components::phone_sheet::PhoneGridPreviewSpec {
-                        bounds: prev_r, preview, capy_icon: "layer-capy-logo-symbolic", color_pair, max_cols, landscape: phone.landscape, swapped: phone.swapped,
+                        bounds: prev_r, preview, color_pair, max_cols, landscape: phone.landscape, swapped: phone.swapped,
                     });
                 }
                 if !body_r.is_empty() {

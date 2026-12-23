@@ -1792,11 +1792,11 @@ pub struct ToolPicker {
     pub selected: Vec<ToolbarControl>,
     pub error: Option<CustomizationError>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PhoneGridInsertPreview {
     pub cols: usize,
     pub rows: usize,
-    pub tiles: Vec<crate::PhoneTileKind>,
+    pub tiles: Vec<crate::PhoneTileView>,
     pub insert_index: usize,
     pub inserted_count: usize,
 }
@@ -2145,37 +2145,6 @@ impl ToolPicker {
                     .then_some(choice)
             })
             .collect();
-        let phone_preview = match &self.destination {
-            ToolDestination::Phone { before, preset } => {
-                let grid = layout.effective_phone_grid(*preset);
-                let insert_index = before
-                    .and_then(|id| grid.tiles.iter().position(|t| t.id == id))
-                    .unwrap_or(grid.tiles.len());
-                let room = crate::PhoneLayout::MAX_TILES.saturating_sub(grid.tiles.len());
-                let inserted: Vec<crate::PhoneTileKind> = self
-                    .selected
-                    .iter()
-                    .copied()
-                    .take(room)
-                    .map(crate::phone::picker_control_to_phone_tile)
-                    .collect();
-                let inserted_count = inserted.len();
-                let mut tiles: Vec<crate::PhoneTileKind> =
-                    Vec::with_capacity(grid.tiles.len() + inserted_count);
-                tiles.extend(grid.tiles[..insert_index].iter().map(|t| t.kind));
-                tiles.extend(inserted);
-                tiles.extend(grid.tiles[insert_index..].iter().map(|t| t.kind));
-                let (cols, rows) = crate::phone_grid_shape(tiles.len(), 7);
-                Some(PhoneGridInsertPreview {
-                    cols,
-                    rows,
-                    tiles,
-                    insert_index,
-                    inserted_count,
-                })
-            }
-            _ => None,
-        };
         ToolPickerView {
             id: self.id,
             dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Action)),
@@ -2209,8 +2178,26 @@ impl ToolPicker {
                 _ if !self.selected.is_empty() => self.validate(layout, localization).err(),
                 _ => None,
             }),
-            phone_preview,
+            phone_preview: None,
         }
+    }
+
+    pub(crate) fn phone_preview(&self, state: &UiState) -> Option<PhoneGridInsertPreview> {
+        let ToolDestination::Phone { before, preset } = self.destination else { return None };
+        let grid = state.workspace.layout.effective_phone_grid(preset);
+        let insert_index = before
+            .and_then(|id| grid.tiles.iter().position(|t| t.id == id))
+            .unwrap_or(grid.tiles.len());
+        let room = crate::PhoneLayout::MAX_TILES.saturating_sub(grid.tiles.len());
+        let inserted: Vec<_> = self.selected.iter().copied().take(room)
+            .map(|control| crate::PhoneGridTile::new(0, crate::phone::picker_control_to_phone_tile(control)))
+            .collect();
+        let inserted_count = inserted.len();
+        let mut tiles = grid.tiles.clone();
+        tiles.splice(insert_index..insert_index, inserted);
+        let tiles = state.phone_tiles_for_grid(&crate::PhoneGridLayout { tiles, tool_settings_bar: false });
+        let (cols, rows) = crate::phone_grid_shape(tiles.len(), 7);
+        Some(PhoneGridInsertPreview { cols, rows, tiles, insert_index, inserted_count })
     }
 }
 

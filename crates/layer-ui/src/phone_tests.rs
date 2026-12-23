@@ -1076,8 +1076,11 @@ fn phone_tool_picker_preview_and_snapshot_pager_cache() {
     assert_eq!((after_pick.cols, after_pick.rows), (4, 2));
     assert_eq!(after_pick.insert_index, 5);
     assert_eq!(after_pick.inserted_count, 2);
-    assert_eq!(after_pick.tiles[5], crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Select }));
-    assert_eq!(after_pick.tiles[6], crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Crop }));
+    assert_eq!(after_pick.tiles[5].kind, crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Select }));
+    assert_eq!(after_pick.tiles[6].kind, crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Crop }));
+    let grid: Vec<_> = s.state.phone_bar().unwrap().tiles.iter().map(|t| (t.kind, t.icon)).collect();
+    let preview: Vec<_> = after_pick.tiles.iter().map(|t| (t.kind, t.icon)).collect();
+    assert_eq!([&preview[..5], &preview[7..]].concat(), grid);
 }
 
 #[test]

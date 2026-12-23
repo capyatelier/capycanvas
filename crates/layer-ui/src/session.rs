@@ -1116,7 +1116,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 key.header_entries = Some(self.state.workspace.layout.header.zones.each_ref().map(|zone| zone.iter().map(|entry| entry.id).collect()));
             }
             if matches!(picker.destination, customization::ToolDestination::Phone { .. }) { key.phone_grid = Some(self.state.workspace.layout.phone_grid.clone()); }
-            copy.picker = Some((picker.clone(), key, std::sync::Arc::new(picker.view_localized(&self.state.workspace.layout, self.state.platform, self.localization()))));
+            let view = ToolPickerView { phone_preview: picker.phone_preview(&self.state), ..picker.view_localized(&self.state.workspace.layout, self.state.platform, self.localization()) };
+            copy.picker = Some((picker.clone(), key, std::sync::Arc::new(view)));
         }
         Some(copy.picker.as_ref().unwrap().2.as_ref().clone())
     }

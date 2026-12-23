@@ -11874,3 +11874,26 @@ fn brush_editor_section_pills_scrolled_into_view_are_drawn() {
         assert!(in_view.iter().all(|(_, drawn)| *drawn), "{viewport:?}: every pill in the strip is drawn: {in_view:?}");
     }
 }
+
+#[test]
+fn insert_tools_preview_draws_every_grid_tile_with_the_grid_glyph() {
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        let icons = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::Icon { icon, rect, .. } => Some((icon.as_str().to_owned(), rect.width)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let grid = icons(&h.frame());
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+        let mut added = icons(&h.frame());
+        for icon in &grid {
+            let index = added.iter().position(|i| i == icon).expect("grid icon still drawn under the picker");
+            added.remove(index);
+        }
+        for tile in h.snap.phone_bar.as_deref().unwrap().tiles.iter().filter(|t| t.kind != PhoneTileKind::Control(ToolbarControl::Color)) {
+            let icon = tile.icon.unwrap();
+            let size = grid.iter().find(|(name, _)| name == icon).unwrap().1;
+            assert!(added.contains(&(icon.to_owned(), size)), "{viewport:?} preview draws {icon} at {size} like the grid: {added:?}");
+        }
+    }
+}
