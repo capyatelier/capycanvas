@@ -1837,6 +1837,7 @@ fn coasting_nested_scroll_owns_down_immediately_for_inner_outer_and_both() {
             scroll_id: b.scroll_id,
             viewport_rect: b.viewport_rect,
             delta_y: 0.0,
+            offset_y: None,
             axis: b.axis,
             coasting: comp.is_scroll_coasting(key),
         })
@@ -1978,6 +1979,7 @@ fn coasting_scroll_first_move_produces_same_drag_state_as_slop_won_drag() {
             scroll_id: ctx.outer_v.scroll_id,
             viewport_rect: ctx.outer_v.viewport_rect,
             delta_y: 0.0,
+            offset_y: None,
             axis: ctx.outer_v.axis,
             coasting: comp.is_scroll_coasting(ScrollAreaKey(10)),
         }];
@@ -2035,12 +2037,12 @@ fn coasting_scroll_first_move_produces_same_drag_state_as_slop_won_drag() {
             "{dev_name}: contact state must match slop-won drag");
         assert_eq!(caught.get(&0).unwrap().outer_v.offset_y(), slop_won.get(&0).unwrap().outer_v.offset_y(),
             "{dev_name}: scroll offset must match slop-won drag");
-        assert!(caught.get(&0).unwrap().outer_v.active_drag_state().is_some(),
-            "{dev_name}: caught coasting scroll must enter ScrollDragState on first Move");
+        assert!(caught.get(&0).unwrap().outer_v.active_chain_state().is_some(),
+            "{dev_name}: caught coasting scroll must enter ScrollChain on first Move");
         assert_eq!(
-            caught.get(&0).unwrap().outer_v.active_drag_state(),
-            slop_won.get(&0).unwrap().outer_v.active_drag_state(),
-            "{dev_name}: ScrollDragState after first Move on coasting scroll must equal slop-won drag",
+            caught.get(&0).unwrap().outer_v.active_chain_state(),
+            slop_won.get(&0).unwrap().outer_v.active_chain_state(),
+            "{dev_name}: ScrollChain state after first Move on coasting scroll must equal slop-won drag",
         );
 
         let up_c = send(&mut caught, &mut ctx, &hits, &mut caught_comp, src, Up, [pos[0], pos[1] - 12.0], down_t + 32 * ms);
@@ -2050,5 +2052,986 @@ fn coasting_scroll_first_move_produces_same_drag_state_as_slop_won_drag() {
             up_s.effects_iter().collect::<Vec<_>>(),
             "{dev_name}: release effects must match slop-won drag",
         );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ChainTarget {
+    Body,
+    Viewport,
+    Button,
+    Slider,
+    DirectSurface,
+    TextField,
+    Undeclared,
+    PullOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChainEvent {
+    ButtonTap,
+    SliderMove,
+    DirectDown,
+    TextDown,
+    UndeclaredDown,
+    PullOutDrag,
+    SheetDismiss,
+}
+
+#[derive(Clone)]
+struct ChainCtx {
+    decl: crate::ScrollParentDecl,
+    spec: crate::SettleSpec,
+    viewport: ScrollBinding,
+    open_extent: f32,
+    built_extent: f32,
+}
+
+struct ChainSheetAdapter<'a> {
+    track: &'a mut crate::SheetTrack<u8>,
+    spec: &'a crate::SettleSpec,
+    open_extent: f32,
+    built_extent: f32,
+    revision: u64,
+    active_rev: &'a mut Option<u64>,
+}
+
+impl crate::ScrollParent<ChainEvent> for ChainSheetAdapter<'_> {
+    fn is_full(&self, now_ns: u64) -> bool { self.track.is_full(self.spec, now_ns) }
+    fn unbuilt_extent_growth(&self, now_ns: u64) -> f32 {
+        (self.track.sample(now_ns).max(self.open_extent) - self.built_extent.max(self.open_extent)).max(0.0)
+    }
+    fn begin_chain(&mut self, _lane: crate::ContactLane, source: PointerSource, device_ns: u64, now_ns: u64) -> bool {
+        if !self.track.begin_chain(1, source, device_ns, now_ns) {
+            return false;
+        }
+        *self.active_rev = Some(self.revision);
+        true
+    }
+    fn pre_scroll(&mut self, source: PointerSource, delta: f32, device_ns: u64, now_ns: u64) -> crate::ScrollParentStep<ChainEvent> {
+        crate::ScrollParentStep::from_used(self.track.pre_scroll(self.spec, source, delta, device_ns, now_ns, false))
+    }
+    fn post_scroll(&mut self, source: PointerSource, delta: f32, allow_overshoot: bool, device_ns: u64, now_ns: u64) -> crate::ScrollParentStep<ChainEvent> {
+        crate::ScrollParentStep::from_used(self.track.post_scroll(self.spec, source, delta, allow_overshoot, device_ns, now_ns, false))
+    }
+    fn release(&mut self, source: PointerSource, handoff: crate::ReleaseHandoff, now_ns: u64) -> Update<ChainEvent> {
+        let step = self.track.release_chain(self.spec, source, handoff, now_ns, false);
+        if step == crate::SheetTrackStep::Ignored {
+            return Update::ignored();
+        }
+        *self.active_rev = None;
+        match step {
+            crate::SheetTrackStep::Released { stop: 0, .. } => Update::intent(ChainEvent::SheetDismiss).with_rebuild(),
+            _ => Update::consumed().with_rebuild(),
+        }
+    }
+    fn finish_at_full(&mut self, source: PointerSource, _now_ns: u64) -> Update<ChainEvent> {
+        if !self.track.finish_chain_at_full(self.spec, source) {
+            return Update::ignored();
+        }
+        *self.active_rev = None;
+        Update::consumed().with_rebuild()
+    }
+    fn cancel(&mut self, source: PointerSource, now_ns: u64) -> Update<ChainEvent> {
+        if *self.active_rev == Some(self.revision) && self.track.cancel_owned(self.spec, source, now_ns, false) {
+            *self.active_rev = None;
+        }
+        Update::consumed().with_rebuild()
+    }
+}
+
+struct ChainComponent {
+    track: crate::SheetTrack<u8>,
+    active_rev: Option<u64>,
+    scroll: ScrollView,
+}
+
+impl ChainComponent {
+    fn new(initial: f32, stop: usize) -> Self {
+        Self {
+            track: crate::SheetTrack::new(initial, stop),
+            active_rev: None,
+            scroll: ScrollView::new(ScrollAreaKey(101)),
+        }
+    }
+}
+
+impl Component for ChainComponent {
+    type Key = u8;
+    type BuildCtx<'a> = ();
+    type EventCtx<'a> = ChainCtx;
+    type Target = ChainTarget;
+    type Msg = ChainEvent;
+
+    fn key(&self) -> u8 { 0 }
+
+    fn scroll_area(ctx: &Self::EventCtx<'_>, target: &Self::Target) -> Option<ScrollBinding> {
+        (*target == ChainTarget::Viewport).then_some(ctx.viewport)
+    }
+
+    fn scroll_parent(ctx: &Self::EventCtx<'_>, target: &Self::Target) -> Option<crate::ScrollParentDecl> {
+        (*target == ChainTarget::Body).then_some(ctx.decl)
+    }
+
+    fn admits_scroll_parent(
+        ctx: &Self::EventCtx<'_>,
+        _parent: &RoutedHit<Self::Target, Self::Key>,
+        leaf: &RoutedHit<Self::Target, Self::Key>,
+        _leaf_rect: Rect,
+        leaf_offers: crate::LeafOffers,
+        event: &PointerEvent,
+        decl: crate::ScrollParentDecl,
+    ) -> bool {
+        if leaf.target == ChainTarget::Body { return true; }
+        if !crate::allows_drag_scroll(event.source) { return false; }
+        if leaf_offers.tap.is_some_and(|t| t.role == crate::TapRole::Text) { return false; }
+        match leaf_offers.gestures {
+            Some(o) => !o.is_direct() && (o.prefers_scroll() || !o.admits_axis_drag(decl.axis)),
+            None => Self::scroll_area(ctx, &leaf.target).is_some(),
+        }
+    }
+
+    fn with_scroll_parent<R>(
+        &mut self,
+        ctx: &mut Self::EventCtx<'_>,
+        target: &Self::Target,
+        f: impl FnOnce(&mut dyn crate::ScrollParent<Self::Msg>) -> R,
+    ) -> Option<R> {
+        if *target != ChainTarget::Body { return None; }
+        let mut adapter = ChainSheetAdapter {
+            track: &mut self.track,
+            spec: &ctx.spec,
+            open_extent: ctx.open_extent,
+            built_extent: ctx.built_extent,
+            revision: ctx.decl.revision,
+            active_rev: &mut self.active_rev,
+        };
+        Some(f(&mut adapter))
+    }
+
+    fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, target: &Self::Target) -> Option<&'a mut ScrollView> {
+        (*target == ChainTarget::Viewport).then_some(&mut self.scroll)
+    }
+
+    fn gesture_offers(ctx: &Self::EventCtx<'_>, target: &Self::Target, _ev: &PointerEvent, _rect: Rect) -> crate::LeafOffers {
+        match target {
+            ChainTarget::Body | ChainTarget::Viewport => GestureOffers::NONE.into(),
+            ChainTarget::Button => GestureOffers::TAP_YIELDING_DRAGS.into(),
+            ChainTarget::Slider => (GestureOffers::TAP | GestureOffers::drag(match ctx.decl.axis {
+                contact_gestures::Axis::Horizontal => crate::DragClaim::Horizontal,
+                contact_gestures::Axis::Vertical => crate::DragClaim::Vertical,
+            })).into(),
+            ChainTarget::DirectSurface => GestureOffers::direct_surface().into(),
+            ChainTarget::TextField => crate::LeafOffers { gestures: Some(GestureOffers::TAP_YIELDING_DRAGS), tap: Some(crate::TapBinding::TEXT) },
+            ChainTarget::Undeclared => crate::LeafOffers::NONE,
+            ChainTarget::PullOut => (GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::ExitOrHold)).into(),
+        }
+    }
+
+    fn build(&mut self, _ctx: &mut BuildInputs<'_, '_, Self>, _out: &mut PaintCtx<'_, Self::Target, Self::Key>) {}
+
+    fn handle(
+        &mut self,
+        _ctx: &mut Self::EventCtx<'_>,
+        hit: Option<&RoutedHit<Self::Target, Self::Key>>,
+        _hit_rect: Rect,
+        input: ComponentInput<'_, Self::Target, Self::Key>,
+    ) -> Update<Self::Msg> {
+        let Some(target) = hit.map(|h| h.target) else { return Update::ignored() };
+        let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+        match target {
+            ChainTarget::Button => button_pointer_update(ev, || Update::intent(ChainEvent::ButtonTap)),
+            ChainTarget::Slider => match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::intent(ChainEvent::SliderMove),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            },
+            ChainTarget::DirectSurface => match ev.phase {
+                PointerPhase::Down => Update::intent(ChainEvent::DirectDown).with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            },
+            ChainTarget::TextField => match ev.phase {
+                PointerPhase::Down => Update::intent(ChainEvent::TextDown).with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            },
+            ChainTarget::Undeclared => match ev.phase {
+                PointerPhase::Down => Update::intent(ChainEvent::UndeclaredDown).with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            },
+            ChainTarget::PullOut => match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::intent(ChainEvent::PullOutDrag),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            },
+            ChainTarget::Body | ChainTarget::Viewport => Update::consumed(),
+        }
+    }
+}
+
+fn build_chain_hits(ctx: &ChainCtx) -> OwnedHits<ChainTarget, u8> {
+    use crate::hit::{HitEntry, ScrollViewportMark as M};
+    let vp_mark = if ctx.viewport.max_scroll_y > 0.0 { M::Overflowing } else { M::Fitting };
+    let sid = Some(ctx.viewport.scroll_id);
+    let mk = |parent, rect, scroll_id, scroll_viewport, target| HitEntry {
+        parent, rect, radii: ctk_scene::Radii::ZERO, mask: None, window_part: None,
+        pointer_filter: ctk_scene::HitPointerFilter::All, exclusive_touch: false,
+        shape: ctk_scene::ShapeKind::Squircle, cursor: ctk_scene::CursorIcon::Default.into(),
+        opaque: true, scroll_id, scroll_viewport, targeting: crate::hit::HitTargeting::Any, target,
+    };
+    let entries = vec![
+        mk(None, Rect::new(0.0, 0.0, 400.0, 400.0), None, M::None, ChainTarget::Body),
+        mk(Some(0), ctx.viewport.viewport_rect, sid, vp_mark, ChainTarget::Viewport),
+        mk(Some(1), Rect::new(20.0, 20.0, 80.0, 40.0), sid, M::None, ChainTarget::Button),
+        mk(Some(1), Rect::new(110.0, 20.0, 80.0, 40.0), sid, M::None, ChainTarget::Slider),
+        mk(Some(1), Rect::new(200.0, 20.0, 80.0, 40.0), sid, M::None, ChainTarget::DirectSurface),
+        mk(Some(1), Rect::new(20.0, 80.0, 80.0, 40.0), sid, M::None, ChainTarget::TextField),
+        mk(Some(1), Rect::new(110.0, 80.0, 80.0, 40.0), sid, M::None, ChainTarget::Undeclared),
+        mk(Some(1), Rect::new(200.0, 80.0, 80.0, 40.0), sid, M::None, ChainTarget::PullOut),
+    ];
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    hits
+}
+
+fn make_chain_ctx(axis: contact_gestures::Axis, sign: f32, stops: Vec<f32>, max_scroll_y: f32) -> ChainCtx {
+    let mut tree = ctk_scene::ScrollTree::default();
+    let vp_rect = Rect::new(10.0, 10.0, 300.0, 300.0);
+    let content = match axis {
+        contact_gestures::Axis::Vertical => ctk_scene::Size::new(vp_rect.width, vp_rect.height + max_scroll_y),
+        contact_gestures::Axis::Horizontal => ctk_scene::Size::new(vp_rect.width + max_scroll_y, vp_rect.height),
+    };
+    let scroll_id = tree.push(ctk_scene::ScrollNode {
+        offset: ctk_scene::SyncedScrollOffset::new([0.0, 0.0]),
+        content_size: content,
+        viewport_size: ctk_scene::Size::new(vp_rect.width, vp_rect.height),
+        transform: ctk_scene::TransformId::ROOT,
+    });
+    let open_extent = stops.get(1).copied().unwrap_or(200.0);
+    ChainCtx {
+        decl: crate::ScrollParentDecl { axis, sign, revision: 1 },
+        spec: crate::SettleSpec::stops(stops, crate::settle::CAROUSEL_SPRING, 800.0).overshooting_above(32.0),
+        viewport: ScrollBinding {
+            built_offset_y: 0.0, scroll_id, transform_id: ctk_scene::TransformId::ROOT,
+            viewport_rect: vp_rect, max_scroll_y, axis,
+        },
+        open_extent,
+        built_extent: open_extent,
+    }
+}
+
+#[test]
+fn scroll_chain_covers_both_axes_mirrored_signs_60_30_split_reversals_and_single_capture() {
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 400.0];
+    let step_pos = |axis: Axis, origin: [f32; 2], signed_delta: f32, sign: f32| -> [f32; 2] {
+        let along = signed_delta * sign;
+        match axis {
+            Axis::Vertical => [origin[0], origin[1] + along],
+            Axis::Horizontal => [origin[0] + along, origin[1]],
+        }
+    };
+    let send = |c: &mut Components<ChainComponent>, ctx: &mut ChainCtx, hits: &OwnedHits<ChainTarget, u8>, src: PointerSource, phase: PointerPhase, pos: [f32; 2], t: u64| {
+        let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
+        let cur = matches!(phase, Down | Move | Up)
+            .then(|| hits.hit_test_owned_for(pos, src).map(|(_, o, target, r)| (RoutedHit { owner: o, target: *target }, r)))
+            .flatten();
+        c.route_mounted_pointer(ctx, hits, &[], ev, cur)
+    };
+
+    for (axis, sign) in [
+        (Axis::Vertical, -1.0),
+        (Axis::Vertical, 1.0),
+        (Axis::Horizontal, -1.0),
+        (Axis::Horizontal, 1.0),
+    ] {
+        let mut ctx = make_chain_ctx(axis, sign, vec![0.0, 200.0, 242.0], 200.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comp = ChainComponent::new(200.0, 1);
+        if sign > 0.0 {
+            comp.scroll.sync_offset(158.0, Some(200.0));
+        }
+        c.push(comp);
+        let src = PointerSource::Touch { id: 1 };
+        let origin = [60.0, 40.0];
+        let mut transitions = Vec::new();
+        let mut intents = Vec::new();
+        let record = |transitions: &mut Vec<crate::CaptureTransition>, intents: &mut Vec<ChainEvent>, (upd, tr): (Update<ChainEvent>, crate::CaptureTransition)| {
+            if tr != crate::CaptureTransition::Unchanged { transitions.push(tr); }
+            for op in upd.ops { if let UpdateOp::Intent(ev) = op { intents.push(ev); } }
+        };
+
+        record(&mut transitions, &mut intents, send(&mut c, &mut ctx, &hits, src, Down, origin, ms(0)));
+        assert!(transitions.is_empty(), "{axis:?}/{sign}: no capture on Down");
+
+        let p1 = step_pos(axis, origin, 60.0, sign);
+        record(&mut transitions, &mut intents, send(&mut c, &mut ctx, &hits, src, Move, p1, ms(16)));
+        assert_eq!(transitions.len(), 1, "{axis:?}/{sign}: exactly one capture Started");
+        assert!(matches!(transitions[0], crate::CaptureTransition::Started(..)));
+        let comp = c.get(&0).unwrap();
+        assert!((comp.track.sample(ms(16)) - 242.0).abs() < 1e-3, "{axis:?}/{sign}: 42 pt left reaches full 242, got {}", comp.track.sample(ms(16)));
+        let want_scroll_1 = if sign < 0.0 { 18.0 } else { 140.0 };
+        assert!((comp.scroll.offset_y() - want_scroll_1).abs() < 1e-3, "{axis:?}/{sign}: 18 pt leftover scrolls list: got {} want {want_scroll_1}", comp.scroll.offset_y());
+
+        let p2 = step_pos(axis, p1, -30.0, sign);
+        record(&mut transitions, &mut intents, send(&mut c, &mut ctx, &hits, src, Move, p2, ms(32)));
+        let comp = c.get(&0).unwrap();
+        let return_edge = if sign < 0.0 { 0.0 } else { 158.0 };
+        assert!((comp.scroll.offset_y() - return_edge).abs() < 1e-3, "{axis:?}/{sign}: 30 pt reversal returns list to {return_edge}: got {}", comp.scroll.offset_y());
+        assert!((comp.track.sample(ms(32)) - 230.0).abs() < 1e-3, "{axis:?}/{sign}: leftover 12 pt shrinks drawer to 230: got {}", comp.track.sample(ms(32)));
+
+        let p3 = step_pos(axis, p2, 22.0, sign);
+        record(&mut transitions, &mut intents, send(&mut c, &mut ctx, &hits, src, Move, p3, ms(48)));
+        let comp = c.get(&0).unwrap();
+        assert!((comp.track.sample(ms(48)) - 242.0).abs() < 1e-3, "{axis:?}/{sign}: second reversal returns to full");
+        let want_scroll_3 = if sign < 0.0 { 10.0 } else { 148.0 };
+        assert!((comp.scroll.offset_y() - want_scroll_3).abs() < 1e-3, "{axis:?}/{sign}: second reversal scrolls 10: got {} want {want_scroll_3}", comp.scroll.offset_y());
+
+        record(&mut transitions, &mut intents, send(&mut c, &mut ctx, &hits, src, Up, p3, ms(64)));
+        assert_eq!(transitions.len(), 2, "{axis:?}/{sign}: one capture, one release: {transitions:?}");
+        assert!(matches!(transitions[1], crate::CaptureTransition::Released(..)));
+        assert!(intents.is_empty(), "{axis:?}/{sign}: no click emitted: {intents:?}");
+        assert!(!c.has_capture());
+    }
+}
+
+#[test]
+fn scroll_chain_protects_controls_handles_fit_sole_stop_mouse_stale_and_batched_flings() {
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 400.0];
+    let send = |c: &mut Components<ChainComponent>, ctx: &mut ChainCtx, hits: &OwnedHits<ChainTarget, u8>, src: PointerSource, phase: PointerPhase, pos: [f32; 2], t: u64| {
+        let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
+        let cur = matches!(phase, Down | Move | Up)
+            .then(|| hits.hit_test_owned_for(pos, src).map(|(_, o, target, r)| (RoutedHit { owner: o, target: *target }, r)))
+            .flatten();
+        c.route_mounted_pointer(ctx, hits, &[], ev, cur)
+    };
+
+    for (label, pos, src, expected) in [
+        ("slider", [150.0, 40.0], PointerSource::Touch { id: 2 }, Some(ChainEvent::SliderMove)),
+        ("direct surface", [240.0, 40.0], PointerSource::Touch { id: 2 }, Some(ChainEvent::DirectDown)),
+        ("text field mouse", [60.0, 100.0], PointerSource::Mouse { button: crate::MouseButton::Primary }, Some(ChainEvent::TextDown)),
+        ("text field touch", [60.0, 100.0], PointerSource::Touch { id: 2 }, None),
+        ("undeclared", [150.0, 100.0], PointerSource::Touch { id: 2 }, None),
+    ] {
+        let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 200.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let mut intents = Vec::new();
+        for (phase, p, t) in [(Down, pos, ms(0)), (Move, [pos[0], pos[1] - 60.0], ms(16)), (Up, [pos[0], pos[1] - 60.0], ms(32))] {
+            let (upd, _) = send(&mut c, &mut ctx, &hits, src, phase, p, t);
+            for op in upd.ops { if let UpdateOp::Intent(ev) = op { intents.push(ev); } }
+        }
+        if let Some(expected) = expected {
+            assert!(intents.contains(&expected), "{label}: protected control kept drag: {intents:?}");
+        }
+        assert!((c.get(&0).unwrap().track.sample(ms(32)) - 200.0).abs() < 1e-3, "{label}: sheet stayed at 200");
+    }
+
+    for (label, pos, expected) in [
+        ("text field touch fitting", [60.0, 100.0], ChainEvent::TextDown),
+        ("undeclared touch fitting", [150.0, 100.0], ChainEvent::UndeclaredDown),
+    ] {
+        let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 0.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let src = PointerSource::Touch { id: 2 };
+        let mut intents = Vec::new();
+        for (phase, p, t) in [(Down, pos, ms(0)), (Move, [pos[0], pos[1] - 60.0], ms(16)), (Up, [pos[0], pos[1] - 60.0], ms(32))] {
+            let (upd, _) = send(&mut c, &mut ctx, &hits, src, phase, p, t);
+            for op in upd.ops { if let UpdateOp::Intent(ev) = op { intents.push(ev); } }
+        }
+        assert!(intents.contains(&expected), "{label}: protected control kept press: {intents:?}");
+        assert!((c.get(&0).unwrap().track.sample(ms(32)) - 200.0).abs() < 1e-3, "{label}: sheet stayed at 200");
+    }
+
+    {
+        let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 0.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let src = PointerSource::Touch { id: 3 };
+        let pull = [240.0, 100.0];
+        let _ = send(&mut c, &mut ctx, &hits, src, Down, pull, ms(0));
+        let (upd, _) = send(&mut c, &mut ctx, &hits, src, Move, [pull[0], pull[1] - 40.0], ms(16));
+        assert!(!upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(ChainEvent::PullOutDrag))), "PREFER_SCROLL yields before hold even when content fits");
+        assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3, "fitting sheet grows via PREFER_SCROLL yield");
+        let _ = send(&mut c, &mut ctx, &hits, src, Up, [pull[0], pull[1] - 40.0], ms(32));
+    }
+
+    {
+        let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0], 0.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let src = PointerSource::Touch { id: 4 };
+        let btn = [60.0, 40.0];
+        let _ = send(&mut c, &mut ctx, &hits, src, Down, btn, ms(0));
+        let _ = send(&mut c, &mut ctx, &hits, src, Move, [btn[0], btn[1] - 30.0], ms(16));
+        assert!(c.get(&0).unwrap().track.sample(ms(16)) > 200.0, "sole open stop resists upward overdrag when content fits");
+        let _ = send(&mut c, &mut ctx, &hits, src, Move, [btn[0], btn[1] + 50.0], ms(32));
+        assert!((c.get(&0).unwrap().track.sample(ms(32)) - 150.0).abs() < 1e-3, "sole open stop counts as full and shrinks downward");
+        let _ = send(&mut c, &mut ctx, &hits, src, Cancel, [btn[0], btn[1] + 50.0], ms(48));
+        assert_eq!(c.get(&0).unwrap().track.target(), 200.0, "cancel restores pre-grab stop");
+    }
+
+    {
+        let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 200.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let mouse = PointerSource::Mouse { button: crate::MouseButton::Primary };
+        let blank = [350.0, 350.0];
+        let _ = send(&mut c, &mut ctx, &hits, mouse, Down, blank, ms(0));
+        let _ = send(&mut c, &mut ctx, &hits, mouse, Move, [blank[0], blank[1] - 50.0], ms(16));
+        assert!((c.get(&0).unwrap().track.sample(ms(16)) - 250.0).abs() < 1e-3, "mouse on blank body resizes drawer");
+        let _ = send(&mut c, &mut ctx, &hits, mouse, Up, [blank[0], blank[1] - 50.0], ms(32));
+
+        let in_list = [60.0, 40.0];
+        let _ = send(&mut c, &mut ctx, &hits, mouse, Down, in_list, ms(100));
+        let _ = send(&mut c, &mut ctx, &hits, mouse, Move, [in_list[0], in_list[1] - 60.0], ms(116));
+        let _ = send(&mut c, &mut ctx, &hits, mouse, Up, [in_list[0], in_list[1] - 60.0], ms(132));
+        assert_eq!(c.get(&0).unwrap().scroll.offset_y(), 0.0, "mouse never pans list");
+    }
+
+    {
+        let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 200.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let src = PointerSource::Touch { id: 5 };
+        let btn = [60.0, 40.0];
+        let _ = send(&mut c, &mut ctx, &hits, src, Down, btn, ms(0));
+        let _ = send(&mut c, &mut ctx, &hits, src, Move, [btn[0], btn[1] - 40.0], ms(16));
+        assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3);
+        ctx.decl.revision = 2;
+        let (_, tr) = send(&mut c, &mut ctx, &hits, src, Move, [btn[0], btn[1] - 80.0], ms(32));
+        assert!(matches!(tr, crate::CaptureTransition::Cancelled(..)), "stale revision cancels chain once");
+        assert!(!c.has_capture());
+    }
+
+    {
+        let run_fling = |batched: bool| -> (f32, f32) {
+            let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 240.0], 400.0);
+            let hits = build_chain_hits(&ctx);
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            c.push(ChainComponent::new(200.0, 1));
+            let src = PointerSource::Touch { id: 6 };
+            let btn = [60.0, 200.0];
+            let _ = send(&mut c, &mut ctx, &hits, src, Down, btn, ms(0));
+            let _ = send(&mut c, &mut ctx, &hits, src, Move, [btn[0], 170.0], ms(16));
+            let _ = send(&mut c, &mut ctx, &hits, src, Move, [btn[0], 140.0], ms(32));
+            if !batched {
+                let _ = send(&mut c, &mut ctx, &hits, src, Move, [btn[0], 110.0], ms(48));
+            }
+            let (upd, _) = send(&mut c, &mut ctx, &hits, src, Up, [btn[0], 110.0], ms(48));
+            upd.ops.iter().find_map(|op| match op {
+                UpdateOp::Effect(crate::Effect::StartFling(anim)) => Some((anim.velocity_y, anim.settle.target())),
+                _ => None,
+            }).expect("full-list fling starts")
+        };
+        let (v_unbatched, t_unbatched) = run_fling(false);
+        let (v_batched, t_batched) = run_fling(true);
+        assert!((v_unbatched - v_batched).abs() < 1e-3 && (t_unbatched - t_batched).abs() < 1e-3,
+            "batched vs unbatched fling endpoints must match: ({v_unbatched}, {t_unbatched}) vs ({v_batched}, {t_batched})");
+    }
+}
+
+#[test]
+fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 400.0];
+    let theme = DefaultTheme::dark();
+    let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let make_shell = || -> WindowShell<u8, u8, ChainTarget, u8> {
+        WindowShell::new(250, 251, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE)
+    };
+
+    {
+        let ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 200.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let mut shell = make_shell();
+        let pen = PointerSource::Pen { tool_id: 1 };
+        let palm = PointerSource::Touch { id: 9 };
+        let btn = [60.0, 40.0];
+        let send = |c: &mut Components<ChainComponent>, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, src, phase, pos, t| {
+            let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
+            dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone())
+        };
+
+        let _ = send(&mut c, &mut shell, pen, Down, btn, ms(0));
+        let _ = send(&mut c, &mut shell, pen, Move, [btn[0], btn[1] - 40.0], ms(16));
+        assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3, "pen drives ScrollChain");
+        assert!(c.has_capture());
+
+        let palm_down = send(&mut c, &mut shell, palm, Down, [200.0, 200.0], ms(20));
+        assert!(palm_down.suppressed, "PenAware suppresses palm touch while pen ScrollChain is active");
+        let _ = send(&mut c, &mut shell, pen, Move, [btn[0], btn[1] - 60.0], ms(32));
+        assert!((c.get(&0).unwrap().track.sample(ms(32)) - 260.0).abs() < 1e-3, "pen ScrollChain continues after palm");
+        let _ = send(&mut c, &mut shell, pen, Up, [btn[0], btn[1] - 60.0], ms(48));
+        assert!(!c.has_capture());
+    }
+
+    {
+        let ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 200.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let mut shell = make_shell();
+        let touch = PointerSource::Touch { id: 10 };
+        let pen = PointerSource::Pen { tool_id: 2 };
+        let btn = [60.0, 40.0];
+        let send = |c: &mut Components<ChainComponent>, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, src, phase, pos, t| {
+            let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
+            dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone())
+        };
+
+        let _ = send(&mut c, &mut shell, touch, Down, btn, ms(0));
+        let _ = send(&mut c, &mut shell, touch, Move, [btn[0], btn[1] - 40.0], ms(16));
+        assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3);
+        let _ = shell.dispatch_hover::<ChainComponent, ChainEvent>(
+            &mut c, &hits, false, Some([150.0, 40.0]), Some(pen), KeyModifiers::default(), &[], 0, ms(24), &tip_style, |_| None,
+        );
+        let _ = send(&mut c, &mut shell, touch, Move, [btn[0], btn[1] - 60.0], ms(32));
+        assert!((c.get(&0).unwrap().track.sample(ms(32)) - 260.0).abs() < 1e-3, "hover does not disrupt active touch ScrollChain");
+        let _ = send(&mut c, &mut shell, pen, Down, [240.0, 40.0], ms(40));
+        assert_eq!(c.get(&0).unwrap().track.target(), 200.0, "pen Down cancels active touch ScrollChain cleanly");
+        let _ = send(&mut c, &mut shell, pen, Up, [240.0, 40.0], ms(56));
+        assert!(!c.has_capture());
+    }
+
+    {
+        let ctx = make_chain_ctx(Axis::Horizontal, 1.0, vec![0.0, 200.0, 320.0], 200.0);
+        let hits = build_chain_hits(&ctx);
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let mut shell = make_shell();
+        let mut edge_back = crate::EdgeBackTrack::default();
+        let touch = PointerSource::Touch { id: 11 };
+        let route = |c: &mut Components<ChainComponent>, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, edge_back: &mut crate::EdgeBackTrack, phase, pos, t| {
+            let ev = PointerEvent::from_source(touch, phase, pos, viewport, t).with_device_ns(t).with_policy(c.gesture_policy());
+            let step = edge_back.pointer(&ev, true, false, 0.0);
+            match step {
+                crate::EdgeBackStep::Claimed => {
+                    let mut win = WindowOutcome { consumed: true, ..Default::default() };
+                    crate::cancel_active_capture(c, shell, t, &mut win, |_| ctx.clone());
+                }
+                crate::EdgeBackStep::Tracking | crate::EdgeBackStep::Ignored => {
+                    let _ = dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+                }
+                crate::EdgeBackStep::Dragging | crate::EdgeBackStep::Cancelled | crate::EdgeBackStep::Committed => {}
+            }
+            step
+        };
+
+        assert_eq!(route(&mut c, &mut shell, &mut edge_back, Down, [8.0, 40.0], ms(0)), crate::EdgeBackStep::Tracking);
+        assert!(c.has_mounted_contact(), "pending ScrollParent armed before edge back claims");
+        assert_eq!(route(&mut c, &mut shell, &mut edge_back, Move, [36.0, 40.0], ms(16)), crate::EdgeBackStep::Claimed);
+        assert!(!c.has_capture() && !c.has_mounted_contact(), "EdgeBackTrack Claimed cancels ScrollParent contact");
+        assert_eq!(route(&mut c, &mut shell, &mut edge_back, Move, [96.0, 40.0], ms(32)), crate::EdgeBackStep::Dragging);
+        assert_eq!(route(&mut c, &mut shell, &mut edge_back, Up, [96.0, 40.0], ms(48)), crate::EdgeBackStep::Committed);
+        assert!((c.get(&0).unwrap().track.sample(ms(48)) - 200.0).abs() < 1e-3, "sheet untouched when EdgeBackTrack wins");
+        assert_eq!(c.get(&0).unwrap().scroll.offset_y(), 0.0, "scroll untouched when EdgeBackTrack wins");
+
+        let ev_down = PointerEvent::from_source(touch, Down, [40.0, 40.0], viewport, ms(100)).with_device_ns(ms(100));
+        let ev_move = PointerEvent::from_source(touch, Move, [80.0, 40.0], viewport, ms(116)).with_device_ns(ms(116));
+        let _ = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+        let _ = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev_move, |_, _, _, _, _| false, |_, _| ctx.clone());
+        assert!((c.get(&0).unwrap().track.sample(ms(116)) - 240.0).abs() < 1e-3);
+        let mut win = WindowOutcome::default();
+        crate::cancel_active_capture(&mut c, &mut shell, ms(124), &mut win, |_| ctx.clone());
+        assert_eq!(c.get(&0).unwrap().track.target(), 200.0, "cancel_active_capture cancels active ScrollChain back to pre-grab stop");
+        assert!(!c.has_capture());
+    }
+}
+
+#[test]
+fn sheet_track_enforces_single_owning_source_across_grip_and_scroll_chain() {
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 400.0];
+    let ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 200.0);
+    let hits = build_chain_hits(&ctx);
+    let src_a = PointerSource::Touch { id: 1 };
+    let src_b = PointerSource::Touch { id: 2 };
+
+    {
+        let mut track = crate::SheetTrack::<u8>::new(200.0, 1);
+        let a_down = PointerEvent::from_source(src_a, Down, [60.0, 200.0], viewport, ms(0)).with_device_ns(ms(0));
+        assert!(track.begin_grip(1, &a_down, 1, -1.0), "A claims grip");
+        assert!(track.is_owned_by(src_a));
+        assert!(!track.begin_chain(1, src_b, ms(8), ms(8)), "B chain rejected while A holds grip");
+        assert!(!track.begin_grip(1, &PointerEvent::from_source(src_b, Down, [60.0, 200.0], viewport, ms(8)).with_device_ns(ms(8)), 1, -1.0));
+        assert_eq!(track.pre_scroll(&ctx.spec, src_b, 40.0, ms(16), ms(16), false), 0.0, "non-owner pre_scroll ignored");
+        assert_eq!(track.post_scroll(&ctx.spec, src_b, -40.0, true, ms(16), ms(16), false), 0.0, "non-owner post_scroll ignored");
+        assert_eq!(track.release_chain(&ctx.spec, src_b, crate::ReleaseHandoff { from: [0.0; 2], velocity: [0.0; 2], start_ns: ms(16) }, ms(16), false), crate::SheetTrackStep::Ignored);
+        assert!(!track.finish_chain_at_full(&ctx.spec, src_b));
+        assert!(!track.cancel_owned(&ctx.spec, src_b, ms(16), false));
+        assert_eq!(track.grip_pointer(&ctx.spec, &PointerEvent::from_source(src_b, Up, [60.0, 200.0], viewport, ms(16)).with_device_ns(ms(16)), false), crate::SheetTrackStep::Ignored);
+        assert!(track.is_owned_by(src_a), "A remains owner after all B attempts");
+
+        let a_move = PointerEvent::from_source(src_a, Move, [60.0, 140.0], viewport, ms(24)).with_device_ns(ms(24));
+        assert_eq!(track.grip_pointer(&ctx.spec, &a_move, false), crate::SheetTrackStep::Moved);
+        assert!((track.sample(ms(24)) - 260.0).abs() < 1e-3);
+        let a_up = PointerEvent::from_source(src_a, Up, [60.0, 140.0], viewport, ms(40)).with_device_ns(ms(40));
+        assert!(matches!(track.grip_pointer(&ctx.spec, &a_up, false), crate::SheetTrackStep::Released { .. }));
+        assert!(!track.is_held());
+    }
+
+    {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(200.0, 1));
+        let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(250, 251, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let btn = [60.0, 40.0];
+        let _ = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &[],
+            PointerEvent::from_source(src_b, Down, btn, viewport, ms(0)).with_device_ns(ms(0)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        let _ = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &[],
+            PointerEvent::from_source(src_b, Move, [btn[0], btn[1] - 40.0], viewport, ms(16)).with_device_ns(ms(16)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3);
+        assert!(c.get(&0).unwrap().track.is_owned_by(src_b));
+        let mut a_track = c.get(&0).unwrap().track;
+        assert!(!a_track.begin_grip(1, &PointerEvent::from_source(src_a, Down, [60.0, 200.0], viewport, ms(20)).with_device_ns(ms(20)), 1, -1.0));
+        assert_eq!(a_track.grip_pointer(&ctx.spec, &PointerEvent::from_source(src_a, Up, [60.0, 200.0], viewport, ms(24)).with_device_ns(ms(24)), false), crate::SheetTrackStep::Ignored);
+        assert!(a_track.is_owned_by(src_b), "A grip Up cannot cancel B chain as a tap");
+        let _ = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &[],
+            PointerEvent::from_source(src_b, Up, [btn[0], btn[1] - 40.0], viewport, ms(32)).with_device_ns(ms(32)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        assert!(!c.get(&0).unwrap().track.is_held());
+    }
+}
+
+#[test]
+fn scroll_chain_samples_live_opening_extent_when_drag_wins() {
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 844.0];
+    let ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 390.0, 700.0], 200.0);
+    let hits = build_chain_hits(&ctx);
+    let mut comp = ChainComponent::new(0.0, 0);
+    let spring = crate::SpringParams::new(0.9, 1.0, 360.0);
+    comp.track.animate_to(1, 390.0, spring, ms(0), false);
+    let t_down = (1..400u64).find(|&t| comp.track.sample(ms(t)) >= 190.0).expect("reaches 190");
+    let t_win = (t_down..400u64).find(|&t| comp.track.sample(ms(t)) >= 355.0).expect("reaches 355");
+    let live_at_win = comp.track.sample(ms(t_win));
+
+    let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    c.push(comp);
+    let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(252, 253, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let touch = PointerSource::Touch { id: 1 };
+    let start = [60.0, 120.0];
+    let _ = dispatch_pointer_event(
+        &mut c, &hits, &mut shell, &[],
+        PointerEvent::from_source(touch, Down, start, viewport, ms(t_down)).with_device_ns(ms(t_down)),
+        |_, _, _, _, _| false, |_, _| ctx.clone(),
+    );
+    let _ = dispatch_pointer_event(
+        &mut c, &hits, &mut shell, &[],
+        PointerEvent::from_source(touch, Move, [start[0], start[1] - 20.0], viewport, ms(t_win)).with_device_ns(ms(t_win)),
+        |_, _, _, _, _| false, |_, _| ctx.clone(),
+    );
+    let after = c.get(&0).unwrap().track.sample(ms(t_win));
+    assert!(
+        (after - (live_at_win + 20.0)).abs() < 2.0,
+        "drag winning at live height {live_at_win} pulling up 20 pt must reach ~{}, not rewind to {after}",
+        live_at_win + 20.0,
+    );
+}
+
+#[test]
+fn scroll_chain_clears_viewport_active_drag_when_parent_absorbs_whole_pull() {
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 844.0];
+    let ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 200.0, 320.0], 200.0);
+    let hits = build_chain_hits(&ctx);
+    let touch = PointerSource::Touch { id: 1 };
+    let start = [60.0, 120.0];
+
+    for (case, initial_ext, initial_stop, dy) in [
+        ("pull down 40 pt on full at offset zero", 320.0, 2, 40.0),
+        ("pull up 20 pt absorbed by drawer", 200.0, 1, -20.0),
+    ] {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(initial_ext, initial_stop));
+        let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(254, 255, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let _ = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &[],
+            PointerEvent::from_source(touch, Down, start, viewport, ms(0)).with_device_ns(ms(0)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        let _ = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &[],
+            PointerEvent::from_source(touch, Move, [start[0], start[1] + dy], viewport, ms(16)).with_device_ns(ms(16)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        let _ = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &[],
+            PointerEvent::from_source(touch, Up, [start[0], start[1] + dy], viewport, ms(32)).with_device_ns(ms(32)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        assert!(
+            !c.get(&0).unwrap().scroll.has_active_drag(),
+            "{case}: released list must not remain active after lift",
+        );
+    }
+}
+
+#[test]
+fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
+    use crate::{CompositorMotionState, Effect, ScrollHitOffset};
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 844.0];
+    let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 390.0, 700.0], 600.0);
+    ctx.built_extent = 700.0;
+    let hits = build_chain_hits(&ctx);
+    let start = [60.0, 140.0];
+
+    for (dev_name, src) in [("finger", PointerSource::Touch { id: 1 }), ("pen", PointerSource::Pen { tool_id: 7 })] {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(700.0, 2));
+        let mut comp = CompositorMotionState::new();
+        let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(201, 202, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+
+        let send = |c: &mut Components<ChainComponent>, comp: &mut CompositorMotionState, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, phase: PointerPhase, pos: [f32; 2], t: u64| {
+            let scrolls = [ScrollHitOffset {
+                scroll_id: ctx.viewport.scroll_id,
+                viewport_rect: ctx.viewport.viewport_rect,
+                delta_y: 0.0,
+                offset_y: None,
+                axis: ctx.viewport.axis,
+                coasting: comp.is_scroll_coasting(ScrollAreaKey(101)),
+            }];
+            let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
+            let out = dispatch_pointer_event(c, &hits, shell, &scrolls, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+            let effects: Vec<_> = out.effects_iter().cloned().collect();
+            comp.apply_effects(&effects);
+            out
+        };
+
+        let _ = send(&mut c, &mut comp, &mut shell, Down, start, ms(0));
+        let _ = send(&mut c, &mut comp, &mut shell, Move, [start[0], start[1] - 20.0], ms(16));
+        let _ = send(&mut c, &mut comp, &mut shell, Move, [start[0], start[1] - 40.0], ms(32));
+        let up = send(&mut c, &mut comp, &mut shell, Up, [start[0], start[1] - 50.0], ms(40));
+        assert!(up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))), "{dev_name}: must start fling");
+        assert!(comp.is_scroll_coasting(ScrollAreaKey(101)), "{dev_name}: list must be coasting");
+
+        let down = send(&mut c, &mut comp, &mut shell, Down, start, ms(48));
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(101))), "{dev_name}: Down must cancel fling");
+        assert!(down.intents_vec().is_empty(), "{dev_name}: Down must suppress child tap");
+        assert!((c.get(&0).unwrap().track.sample(ms(48)) - 700.0).abs() < 0.01, "{dev_name}: Down must not move sheet");
+        assert!(!c.get(&0).unwrap().scroll.has_active_drag(), "{dev_name}: drag begins on first Move");
+
+        let caught_offset = c.get(&0).unwrap().scroll.offset_y();
+        assert!(caught_offset > 10.0, "{dev_name}: list must be scrolled before catch: {caught_offset}");
+        let _ = send(&mut c, &mut comp, &mut shell, Move, [start[0], start[1] + caught_offset], ms(64));
+        assert!(c.get(&0).unwrap().scroll.offset_y().abs() < 0.5, "{dev_name}: pull by offset returns list to 0");
+        assert!((c.get(&0).unwrap().track.sample(ms(64)) - 700.0).abs() < 0.5, "{dev_name}: sheet stays full while list returns to 0");
+
+        let _ = send(&mut c, &mut comp, &mut shell, Move, [start[0], start[1] + caught_offset + 60.0], ms(80));
+        assert!(
+            c.get(&0).unwrap().scroll.offset_y() >= -0.01,
+            "{dev_name}: list must lock at 0 instead of rubber-banding negative: {}",
+            c.get(&0).unwrap().scroll.offset_y(),
+        );
+        let sheet_ext = c.get(&0).unwrap().track.sample(ms(80));
+        assert!(
+            (sheet_ext - 640.0).abs() < 1.5,
+            "{dev_name}: pulling 60 pt past top after catching fling must retract sheet to ~640, got {sheet_ext}",
+        );
+        let _ = send(&mut c, &mut comp, &mut shell, Up, [start[0], start[1] + caught_offset + 60.0], ms(96));
+
+        let mut still_c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        still_c.push(ChainComponent::new(700.0, 2));
+        let mut still_comp = CompositorMotionState::new();
+        let mut still_shell = WindowShell::<u8, u8, ChainTarget, u8>::new(203, 204, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let _ = send(&mut still_c, &mut still_comp, &mut still_shell, Down, start, ms(0));
+        let _ = send(&mut still_c, &mut still_comp, &mut still_shell, Move, [start[0], start[1] - 40.0], ms(16));
+        let _ = send(&mut still_c, &mut still_comp, &mut still_shell, Up, [start[0], start[1] - 60.0], ms(24));
+        assert!(still_comp.is_scroll_coasting(ScrollAreaKey(101)));
+        let _ = send(&mut still_c, &mut still_comp, &mut still_shell, Down, start, ms(32));
+        let still_up = send(&mut still_c, &mut still_comp, &mut still_shell, Up, start, ms(48));
+        assert!(still_up.intents_vec().is_empty(), "{dev_name}: still lift after catch emits no tap");
+        assert!(!still_up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))), "{dev_name}: still lift emits no fling");
+        assert!((still_c.get(&0).unwrap().track.sample(ms(48)) - 700.0).abs() < 0.01, "{dev_name}: still lift does not move sheet");
+    }
+
+    let mut ov_c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    ov_c.push(ChainComponent::new(700.0, 2));
+    let mut ov_shell = WindowShell::<u8, u8, ChainTarget, u8>::new(205, 206, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let _ = ov_c.get_mut(&0).unwrap().scroll.sync_offset(-28.0, Some(ctx.viewport.max_scroll_y));
+    let presented_overshoot = -14.0f32;
+    let ov_scrolls = [ScrollHitOffset {
+        scroll_id: ctx.viewport.scroll_id,
+        viewport_rect: ctx.viewport.viewport_rect,
+        delta_y: 0.0,
+        offset_y: Some(presented_overshoot),
+        axis: ctx.viewport.axis,
+        coasting: true,
+    }];
+    let mouse_down = PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10));
+    let mouse_out = dispatch_pointer_event(&mut ov_c, &hits, &mut ov_shell, &ov_scrolls, mouse_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+    assert!(mouse_out.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented_overshoot)), "mouse catch freezes presented overshoot");
+    let settle_from = mouse_out.effects_iter().find_map(|e| match e {
+        Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some(f.settle.sample(ms(10))),
+        _ => None,
+    }).expect("mouse catch in overshoot settles from presented overshoot");
+    assert!((settle_from - presented_overshoot).abs() < 0.01, "expected settle from {presented_overshoot}, got {settle_from}");
+
+    let mut touch_c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    touch_c.push(ChainComponent::new(700.0, 2));
+    let mut touch_shell = WindowShell::<u8, u8, ChainTarget, u8>::new(207, 208, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let _ = touch_c.get_mut(&0).unwrap().scroll.sync_offset(80.0, Some(ctx.viewport.max_scroll_y));
+    let touch_scrolls = [ScrollHitOffset {
+        scroll_id: ctx.viewport.scroll_id,
+        viewport_rect: ctx.viewport.viewport_rect,
+        delta_y: 0.0,
+        offset_y: Some(50.0),
+        axis: ctx.viewport.axis,
+        coasting: true,
+    }];
+    let touch_src = PointerSource::Touch { id: 9 };
+    let t_down = PointerEvent::from_source(touch_src, Down, start, viewport, ms(10)).with_device_ns(ms(10));
+    let t_out = dispatch_pointer_event(&mut touch_c, &hits, &mut touch_shell, &touch_scrolls, t_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+    assert!(t_out.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), 50.0)), "touch catch freezes presented 50.0");
+    let _ = touch_c.get_mut(&0).unwrap().scroll.sync_offset(95.0, Some(ctx.viewport.max_scroll_y));
+    let t_move = PointerEvent::from_source(touch_src, Move, [start[0], start[1] + 50.0], viewport, ms(26)).with_device_ns(ms(26));
+    let _ = dispatch_pointer_event(&mut touch_c, &hits, &mut touch_shell, &touch_scrolls, t_move, |_, _, _, _, _| false, |_, _| ctx.clone());
+    assert!(touch_c.get(&0).unwrap().scroll.offset_y().abs() < 0.5, "chain starts from caught presented 50.0 even after unseen sync 95.0");
+}
+
+#[test]
+fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
+    use crate::{Effect, ScrollHitOffset};
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 844.0];
+    let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 390.0, 700.0], 600.0);
+    ctx.built_extent = 700.0;
+    let max = ctx.viewport.max_scroll_y;
+    let presented = max + 28.0;
+    let unseen_before = max + 44.0;
+    let unseen_after = max + 12.0;
+    let hits = build_chain_hits(&ctx);
+    let start = [60.0, 140.0];
+    let scrolls = [ScrollHitOffset {
+        scroll_id: ctx.viewport.scroll_id,
+        viewport_rect: ctx.viewport.viewport_rect,
+        delta_y: 0.0,
+        offset_y: Some(presented),
+        axis: ctx.viewport.axis,
+        coasting: true,
+    }];
+
+    {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(700.0, 2));
+        let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(211, 212, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
+        let src = PointerSource::Touch { id: 21 };
+        let down = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &scrolls,
+            PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(101))));
+        assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
+        let sv = &c.get(&0).unwrap().scroll;
+        assert!((sv.offset_y() - max).abs() < 1e-4, "clamped offset must equal max {max}, got {}", sv.offset_y());
+        assert!((sv.overshoot() - (presented - max)).abs() < 1e-4, "overshoot must equal presented - max ({}), got {}", presented - max, sv.overshoot());
+
+        let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_after, Some(max));
+        let up = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &scrolls,
+            PointerEvent::from_source(src, Up, start, viewport, ms(26)).with_device_ns(ms(26)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        let (from, target) = up.effects_iter().find_map(|e| match e {
+            Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some((f.settle.sample(ms(26)), f.settle.target())),
+            _ => None,
+        }).expect("touch lift after bounce catch must settle back to max");
+        assert!((from - presented).abs() < 0.01, "touch settle must start at presented {presented}, got {from}");
+        assert!((target - max).abs() < 0.01, "touch settle target must be max {max}, got {target}");
+    }
+
+    {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(700.0, 2));
+        let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(213, 214, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
+        let src = PointerSource::Touch { id: 22 };
+        let down = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &scrolls,
+            PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
+        assert!((c.get(&0).unwrap().scroll.overshoot() - (presented - max)).abs() < 1e-4);
+
+        let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_after, Some(max));
+        let mv = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &scrolls,
+            PointerEvent::from_source(src, Move, [start[0], start[1] + 20.0], viewport, ms(26)).with_device_ns(ms(26)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        let edge = crate::settle::Zone::Resist { max_travel: ctx.viewport.length().max(1.0), stiffness: crate::settle::RUBBER_BAND };
+        let spec = crate::component::scroll_settle_spec(max, edge);
+        let expected_after_pull = spec.present(spec.raw(presented) - 20.0);
+        let shown_after_pull = mv.effects_iter().filter_map(|e| match e {
+            Effect::ScrollTo(k, y) if *k == ScrollAreaKey(101) => Some(*y),
+            _ => None,
+        }).last().expect("touch chain move must emit ScrollTo");
+        assert!(
+            (shown_after_pull - expected_after_pull).abs() < 0.1,
+            "touch chain must pull from presented {presented} (expected {expected_after_pull}), got {shown_after_pull}",
+        );
+    }
+
+    {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ChainComponent::new(700.0, 2));
+        let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(215, 216, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
+        let down = dispatch_pointer_event(
+            &mut c, &hits, &mut shell, &scrolls,
+            PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10)),
+            |_, _, _, _, _| false, |_, _| ctx.clone(),
+        );
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(101))));
+        assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
+        let (from, target) = down.effects_iter().find_map(|e| match e {
+            Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some((f.settle.sample(ms(10)), f.settle.target())),
+            _ => None,
+        }).expect("mouse catch in bounce past end must settle back to max");
+        assert!((from - presented).abs() < 0.01, "mouse settle must start at presented {presented}, got {from}");
+        assert!((target - max).abs() < 0.01, "mouse settle target must be max {max}, got {target}");
     }
 }

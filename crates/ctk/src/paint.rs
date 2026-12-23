@@ -212,6 +212,7 @@ impl MountedFocus {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct MountedButton {
     pub hit: crate::LocalHit,
     pub node: NodeId,
@@ -227,42 +228,43 @@ impl MountedButton {
     pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect,
         parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
     {
-        if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, Some(self.node)); }
+        self.bind_owned(ctx, owner, owner, Some(self.node), rect, parent, make_node)
+    }
+
+    pub fn bind_with_focus_owner<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, focus_owner: O, rect: Rect,
+        parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
+    {
+        self.bind_owned(ctx, owner, focus_owner, None, rect, parent, make_node)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_owned<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, focus_owner: O, focus_node: Option<NodeId>,
+        rect: Rect, parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
+    {
+        if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, focus_node); }
         ctx.with_hit_owner(owner, |ctx| {
             if ctx.scroll.is_some() { ctx.hit(rect, self.hit); } else { ctx.hit_unconditional(rect, self.hit); }
         });
-        self.finish_bind(ctx, owner, rect, parent, make_node)
+        self.finish_bind(ctx, owner, focus_owner, focus_node, rect, parent, make_node)
     }
 
-    pub fn bind_split<O: Copy + Eq + Hash>(
-        self,
-        ctx: &mut PaintCtx<'_, crate::LocalHit, O>,
-        owner: O,
-        touch_rect: Rect,
-        non_touch_rect: Rect,
-        parent: ButtonParent<'_>,
-        make_node: impl FnOnce() -> Node,
-    ) -> Interaction {
+    pub fn bind_split<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, touch_rect: Rect, non_touch_rect: Rect,
+        parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
+    {
         if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, Some(self.node)); }
         ctx.with_hit_owner(owner, |ctx| {
             if !touch_rect.is_empty() { ctx.hit_touch_only(touch_rect, self.hit); }
             if !non_touch_rect.is_empty() { ctx.hit_non_touch(non_touch_rect, self.hit); }
         });
-        self.finish_bind(ctx, owner, touch_rect, parent, make_node)
+        self.finish_bind(ctx, owner, owner, Some(self.node), touch_rect, parent, make_node)
     }
 
-    fn finish_bind<O: Copy + Eq + Hash>(
-        self,
-        ctx: &mut PaintCtx<'_, crate::LocalHit, O>,
-        owner: O,
-        rect: Rect,
-        parent: ButtonParent<'_>,
-        make_node: impl FnOnce() -> Node,
-    ) -> Interaction {
-        if self.enabled {
-            MountedFocus::Button.register(ctx, owner, self.hit, self.node);
-        }
-        let state = ctx.interaction_for_owned(&owner, &self.hit, Some(self.node));
+    #[allow(clippy::too_many_arguments)]
+    fn finish_bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, focus_owner: O,
+        interaction_node: Option<NodeId>, rect: Rect, parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
+    {
+        if self.enabled { MountedFocus::Button.register(ctx, focus_owner, self.hit, self.node); }
+        let state = ctx.interaction_for_owned(&owner, &self.hit, interaction_node);
         if !ctx.declares_a11y() { return state; }
         let parent = match parent {
             ButtonParent::Node(parent) => Some(parent),
@@ -400,6 +402,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         state
     }
 
+    pub fn visible_focus_node(&mut self) -> Option<NodeId> {
+        self.out.visible_focus_node()
+    }
+
     pub fn set_transition_key(&mut self, key: u64, state: Interaction) {
         self.last_control_key = Some(ControlSlot::new(key, interactive_transition_bits(state)));
     }
@@ -478,19 +484,19 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn declare_translation(&mut self, decl: crate::DeclaredTranslation) {
-        self.out.declared_translations.push(decl);
+        self.out.declared_translations.push((self.clip, decl));
     }
 
     pub fn declare_settle_translation(&mut self, decl: crate::DeclaredSettleTranslation) {
-        self.out.declared_settle_translations.push(decl);
+        self.out.declared_settle_translations.push((self.clip, decl));
     }
 
     pub fn declare_live_translation(&mut self, decl: crate::DeclaredLiveTranslation) {
-        self.out.declared_live_translations.push(decl);
+        self.out.declared_live_translations.push((self.clip, decl));
     }
 
     pub fn declare_opacity(&mut self, decl: crate::DeclaredOpacity) {
-        self.out.declared_opacities.push(decl);
+        self.out.declared_opacities.push((self.clip, decl));
     }
 
     pub fn animate_translation(
@@ -715,10 +721,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.sync_list(list, entries)
     }
 
-    pub(crate) fn page_stack(&mut self, stack: u64, page: u64, direction: std::cmp::Ordering, animate: bool) -> crate::style::motion::PageMemory {
+    pub(crate) fn page_stack(&mut self, sync: crate::style::motion::PageStackSync) -> crate::style::motion::PageMemory {
         let Some(transitions) = self.transitions else { return Default::default() };
         self.out.mark_used_interaction();
-        transitions.sync_page_stack(stack, page, direction, self.now_ns, animate)
+        transitions.sync_page_stack(crate::style::motion::PageStackSync { now_ns: self.now_ns, ..sync })
     }
 
     pub(crate) fn record_page(&mut self, stack: u64, page: u64, start: usize, pane: Rect) {
@@ -798,6 +804,44 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         res
     }
 
+    pub fn with_translated_space<K: Eq + Hash, R>(
+        &mut self,
+        pool: &StableTransformPool<K>,
+        key: K,
+        origin: [f32; 2],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let tx = self.alloc_transform(pool, key, origin, [1.0, 1.0]);
+        let (hit_start, a11y_start) = (self.out.hits.len(), self.out.a11y_len());
+        let (hit_tr_start, a11y_tr_start) = (self.out.hit_transforms.len(), self.out.a11y_transforms.len());
+        let (decl_tr, decl_settle, decl_live) = (
+            self.out.declared_translations.len(),
+            self.out.declared_settle_translations.len(),
+            self.out.declared_live_translations.len(),
+        );
+        let result = self.with_transform(tx, f);
+        if origin != [0.0, 0.0] {
+            self.out.hits.transform_range(hit_start..self.out.hits.len(), origin, 1.0);
+            self.out.transform_a11y_range(a11y_start..self.out.a11y_len(), origin, 1.0);
+            for band in &mut self.out.hit_transforms[hit_tr_start..] {
+                band.clip = band.clip.translate(origin[0], origin[1]);
+            }
+            for band in &mut self.out.a11y_transforms[a11y_tr_start..] {
+                band.clip = band.clip.translate(origin[0], origin[1]);
+            }
+            for (_, decl) in &mut self.out.declared_translations[decl_tr..] {
+                decl.damage = decl.damage.translate(origin[0], origin[1]);
+            }
+            for (_, decl) in &mut self.out.declared_settle_translations[decl_settle..] {
+                decl.damage = decl.damage.translate(origin[0], origin[1]);
+            }
+            for (_, decl) in &mut self.out.declared_live_translations[decl_live..] {
+                decl.damage = decl.damage.translate(origin[0], origin[1]);
+            }
+        }
+        result
+    }
+
     pub fn with_clip<R>(&mut self, rect: Rect, radii: Radii, f: impl FnOnce(&mut Self) -> R) -> R {
         self.with_shaped_clip(rect, radii, ShapeKind::Squircle, f)
     }
@@ -805,6 +849,20 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn with_shaped_clip<R>(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, f: impl FnOnce(&mut Self) -> R) -> R {
         let clip_id = self.push_shaped_clip(self.clip, rect, radii, shape, self.transform);
         self.with_clip_id(Some(clip_id), f)
+    }
+
+    pub fn with_live_clip<R>(&mut self, key: u64, rect: Rect, radii: Radii, f: impl FnOnce(&mut Self) -> R) -> R {
+        let clip_id = self.push_shaped_clip(self.clip, rect, radii, ShapeKind::Squircle, self.transform);
+        let (hit_start, a11y_start) = (self.out.hits.len(), self.out.a11y_len());
+        let res = self.with_clip_id(Some(clip_id), f);
+        let (hit_band, a11y_band) = self.out.record_transform_bands(
+            hit_start..self.out.hits.len(),
+            a11y_start..self.out.a11y_len(),
+            TransformId::ROOT,
+            rect,
+        );
+        self.out.record_live_clip(crate::retained::DeclaredLiveClip { key, clip: clip_id, hit_band, a11y_band });
+        res
     }
 
     pub fn with_clip_id<R>(&mut self, clip: Option<ClipId>, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -1165,11 +1223,19 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.end_hit_children(container.previous);
     }
 
-    pub fn with_hit_parent<R>(&mut self, parent: Option<ctk_scene::NodeId>, paint: impl FnOnce(&mut Self) -> R) -> R {
+    pub fn swap_hit_parent(&mut self, parent: Option<ctk_scene::NodeId>) -> Option<usize> {
         let index = parent.and_then(|node| self.out.hits.index_of(node));
-        let previous = std::mem::replace(&mut self.out.hits.active_parent, index);
-        let result = paint(self);
+        std::mem::replace(&mut self.out.hits.active_parent, index)
+    }
+
+    pub fn restore_hit_parent(&mut self, previous: Option<usize>) {
         self.out.hits.active_parent = previous;
+    }
+
+    pub fn with_hit_parent<R>(&mut self, parent: Option<ctk_scene::NodeId>, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = self.swap_hit_parent(parent);
+        let result = paint(self);
+        self.restore_hit_parent(previous);
         result
     }
 

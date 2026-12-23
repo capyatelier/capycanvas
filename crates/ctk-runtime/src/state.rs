@@ -11,7 +11,7 @@ use ctk::{
     KeyModifiers, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
     ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, WindowConventions, WindowInsets, select_scrollable_index,
 };
-use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId};
+use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId, TransformId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -599,12 +599,13 @@ pub struct PresentedHitSnapshot {
     pub viewport: Option<ctk_scene::Size>,
     pub scroll_offsets: Arc<[ctk::PresentedScroll]>,
     pub scroll_hits: Arc<[(ScrollId, ctk_scene::Rect, [f32; 2])]>,
+    pub transform_offsets: Arc<[(TransformId, [f32; 2])]>,
     pub(crate) platform: Option<Arc<crate::ui::FramePlatform>>,
 }
 
 impl PresentedHitSnapshot {
     pub fn opaque_hit_at(&self, pos: [f32; 2], is_touch: bool) -> Option<&ctk_scene::HitRegion> {
-        self.regions.opaque_hit_scrolled(pos, is_touch, &self.scroll_hits)
+        self.regions.opaque_hit_sampled(pos, is_touch, &self.scroll_hits, &self.transform_offsets)
     }
 }
 
@@ -682,17 +683,23 @@ impl UiOwned {
     }
 
     pub fn present_frame(&self, frame: &Frame) {
-        self.present_frame_sampled(frame, &frame.scene.scrolls);
+        self.present_frame_sampled(frame, &frame.scene.scrolls, &frame.scene.transforms);
     }
 
-    pub(crate) fn present_frame_sampled(&self, frame: &Frame, scrolls: &ctk_scene::ScrollTree) -> bool {
-        self.present_frame_with_motion(frame, scrolls, |_| false)
+    pub(crate) fn present_frame_sampled(
+        &self,
+        frame: &Frame,
+        scrolls: &ctk_scene::ScrollTree,
+        transforms: &ctk_scene::TransformTree,
+    ) -> bool {
+        self.present_frame_with_motion(frame, scrolls, transforms, |_| false)
     }
 
     pub(crate) fn present_frame_with_motion(
         &self,
         frame: &Frame,
         scrolls: &ctk_scene::ScrollTree,
+        transforms: &ctk_scene::TransformTree,
         coasting: impl Fn(ScrollAreaKey) -> bool,
     ) -> bool {
         let sampled = || frame.direct_scroll_targets.iter().map(|target| ctk::PresentedScroll {
@@ -704,10 +711,12 @@ impl UiOwned {
             let live = scrolls.get(id).map_or(built, |node| node.offset.current());
             (id, vp, [built[0] - live[0], built[1] - live[1]])
         };
+        let transform_offsets = frame.scene.hit_regions.sample_transforms(transforms);
         let unchanged = |prev: &PresentedHitSnapshot| prev.scene_seq > frame.scene_seq
             || (prev.scene_seq == frame.scene_seq
                 && sampled().eq(prev.scroll_offsets.iter().copied())
-                && frame.scene.hit_regions.6.iter().map(scroll_hit).eq(prev.scroll_hits.iter().copied()));
+                && frame.scene.hit_regions.6.iter().map(scroll_hit).eq(prev.scroll_hits.iter().copied())
+                && prev.transform_offsets == transform_offsets);
         if unchanged(&self.presented_hits.load()) { return false; }
         let pins = self.input_pins.lock().unwrap();
         let prev = self.presented_hits.load_full();
@@ -718,6 +727,7 @@ impl UiOwned {
             let mut next = (*prev).clone();
             next.scroll_offsets = offsets;
             next.scroll_hits = scroll_hits;
+            next.transform_offsets = transform_offsets;
             self.presented_hits.store(Arc::new(next));
             return true;
         }
@@ -733,6 +743,7 @@ impl UiOwned {
             viewport: Some(frame.scene.display_list.viewport),
             scroll_offsets: offsets,
             scroll_hits,
+            transform_offsets,
             platform: Some(Arc::clone(&frame.platform)),
         }));
         drop(pins);

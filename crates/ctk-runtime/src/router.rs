@@ -6629,7 +6629,7 @@ mod tests {
         let mut scrolled_tree = frame.scene.scrolls.clone();
         let mut transforms = frame.scene.transforms.clone();
         scrolled_tree.scroll_by(scroll_id, [0.0, 100.0], &mut transforms);
-        assert!(f.shared.ui.present_frame_sampled(&frame, &scrolled_tree));
+        assert!(f.shared.ui.present_frame_sampled(&frame, &scrolled_tree, &transforms));
         let _ = f.send(RouterInput::Touch {
             scale: 1.0,
             contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Down, position_logical: Some([100.0, 140.0]), press_grant: None, time: InputTimestamp::same(40 * ms) }],

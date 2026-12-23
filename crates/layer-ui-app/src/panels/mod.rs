@@ -485,8 +485,7 @@ pub fn dispatch_standard_panel_event(
                 && let Some(u) = handle_slider_group_pointer(sg, event, part, hit_rect, ctx)
             { return u; }
             match scroll {
-                Some(sv) => handle_scrollbar_pointer(sv, event, part)
-                    .unwrap_or_else(|| handle_scroll_view_pointer(sv, event, part, ctx)),
+                Some(sv) => handle_scrollbar_pointer(sv, event, part).unwrap_or_else(Update::ignored),
                 None => Update::ignored(),
             }
         }
@@ -1574,16 +1573,6 @@ pub fn slider_msg_with_gesture(id: &SliderId, phase: ContactPhase, value: f32, g
         }),
     }
 }
-pub fn handle_scroll_view_pointer(
-    scroll: &mut ScrollView, event: &PointerEvent, part: Option<&PanelPart>, ctx: &PanelEventCtx<'_>,
-) -> Update<AppIntent> {
-    let area = match part {
-        Some(PanelPart::ScrollArea { key, .. }) => ctx.scroll_bindings.get(key).map(|b| (b.scroll_id, b.transform_id, b.max_scroll_y)),
-        _ => None,
-    };
-    scroll.handle_pointer(event, area)
-}
-
 pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAction {
     let g = resolve_header_geometry(snapshot, viewport_width);
     let model = &snapshot.layout.workspace.layout.header;

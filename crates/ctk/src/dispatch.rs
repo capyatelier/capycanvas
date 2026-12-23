@@ -1042,6 +1042,46 @@ impl<K> InputDispatcher<K> {
         cleared
     }
 
+    fn install_capture(
+        &mut self,
+        lane: ContactLane,
+        owner: K,
+        event: &PointerEvent,
+        deferred_touch_press: bool,
+        cursor: CaptureCursorPolicy,
+    ) -> CaptureTransition {
+        self.captures[lane.index()] = Some(ActiveCapture {
+            owner,
+            source: event.source,
+            current: event.pos,
+            viewport: event.viewport,
+            modifiers: event.modifiers,
+            deferred_touch_press,
+            exclusive_touch: false,
+        });
+        CaptureTransition::Started(event.source, cursor)
+    }
+
+    pub(crate) fn start_capture(&mut self, lane: ContactLane, owner: K, event: &PointerEvent) -> CaptureTransition {
+        self.install_capture(lane, owner, event, event.source.is_touch(), CaptureCursorPolicy::PressedTarget)
+    }
+
+    pub(crate) fn update_capture(&mut self, lane: ContactLane, event: &PointerEvent) {
+        if let Some(cap) = self.captures[lane.index()].as_mut() {
+            cap.current = event.pos;
+            cap.viewport = event.viewport;
+            cap.modifiers = event.modifiers;
+        }
+    }
+
+    pub(crate) fn release_capture(&mut self, lane: ContactLane, cancelled: bool) -> CaptureTransition {
+        match self.captures[lane.index()].take() {
+            Some(cap) if cancelled => CaptureTransition::Cancelled(cap.source),
+            Some(cap) => CaptureTransition::Released(cap.source),
+            None => CaptureTransition::Unchanged,
+        }
+    }
+
     pub(crate) fn cancel_lane_with<I>(
         &mut self,
         lane: ContactLane,
@@ -1113,7 +1153,7 @@ impl<K> InputDispatcher<K> {
         mut route_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
     where K: Clone {
-        let slot = &mut self.captures[ContactLane::of(event.source).index()];
+        let lane = ContactLane::of(event.source);
         match event.phase {
             PointerPhase::Down => {
                 if matches!(
@@ -1123,12 +1163,12 @@ impl<K> InputDispatcher<K> {
                 ) {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
-                if event.source.is_touch() && slot.is_some() {
+                if event.source.is_touch() && self.captures[lane.index()].is_some() {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
                 let mut combined = Update::ignored();
                 let mut cancelled_stale = None;
-                if let Some(stale) = slot.take() {
+                if let Some(stale) = self.captures[lane.index()].take() {
                     let cancel_ev = stale.cancel_event(event.now_ns);
                     cancelled_stale = Some(stale.source);
                     combined.merge(route_fn(stale.owner, &cancel_ev));
@@ -1140,17 +1180,18 @@ impl<K> InputDispatcher<K> {
                 };
                 let resp = route_fn(owner.clone(), event);
                 let transition = if resp.requests_capture() {
-                    *slot = Some(ActiveCapture {
-                        owner, source: event.source, current: event.pos, viewport: event.viewport,
-                        modifiers: event.modifiers,
-                        deferred_touch_press: event.source.is_touch() && resp.capture == CaptureAction::Scroll,
-                        exclusive_touch: false,
-                    });
-                    CaptureTransition::Started(event.source, match resp.capture {
+                    let cursor = match resp.capture {
                         CaptureAction::FollowPointerCursor => CaptureCursorPolicy::UnderPointer,
                         CaptureAction::FixedCursor(icon) => CaptureCursorPolicy::Fixed(icon),
                         _ => CaptureCursorPolicy::PressedTarget,
-                    })
+                    };
+                    self.install_capture(
+                        lane,
+                        owner,
+                        event,
+                        event.source.is_touch() && resp.capture == CaptureAction::Scroll,
+                        cursor,
+                    )
                 } else {
                     cancelled_stale
                         .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled)
@@ -1159,40 +1200,35 @@ impl<K> InputDispatcher<K> {
                 (combined, transition)
             }
             PointerPhase::Move => {
-                let Some(cap) = slot.as_mut() else {
+                let Some(owner) = self.captures[lane.index()]
+                    .as_ref()
+                    .filter(|cap| cap.source.matches_continuation(event.source))
+                    .map(|cap| cap.owner.clone())
+                else {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 };
-                if !cap.source.matches_continuation(event.source) {
-                    return (Update::ignored(), CaptureTransition::Unchanged);
-                }
-                cap.current = event.pos;
-                cap.viewport = event.viewport;
-                cap.modifiers = event.modifiers;
-                let owner = cap.owner.clone();
+                self.update_capture(lane, event);
                 let resp = route_fn(owner, event);
                 if resp.capture == CaptureAction::Release {
-                    let src = slot.take().unwrap().source;
-                    return (resp, CaptureTransition::Released(src));
+                    let tr = self.release_capture(lane, false);
+                    return (resp, tr);
                 }
                 (resp, CaptureTransition::Unchanged)
             }
             PointerPhase::Up | PointerPhase::Cancel => {
-                let Some(cap) = slot.as_ref() else {
+                let Some(owner) = self.captures[lane.index()]
+                    .as_ref()
+                    .filter(|cap| cap.source.matches_continuation(event.source))
+                    .map(|cap| cap.owner.clone())
+                else {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 };
-                if !cap.source.matches_continuation(event.source) {
-                    return (Update::ignored(), CaptureTransition::Unchanged);
-                }
-                let cap = slot.take().unwrap();
-                let resp = route_fn(cap.owner, event);
-                let transition = if event.phase == PointerPhase::Up {
-                    CaptureTransition::Released(cap.source)
-                } else {
-                    CaptureTransition::Cancelled(cap.source)
-                };
-                (resp, transition)
+                let tr = self.release_capture(lane, event.phase != PointerPhase::Up);
+                let resp = route_fn(owner, event);
+                (resp, tr)
             }
             PointerPhase::Leave => {
+                let slot = &mut self.captures[lane.index()];
                 if slot
                     .as_ref()
                     .is_none_or(|cap| !cap.source.matches_continuation(event.source))

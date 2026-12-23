@@ -2,8 +2,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree, Rect, RetainedLayer,
-    SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
+    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree,
+    HitTestRegions, Radii, Rect, RetainedLayer, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree,
+    Size, TransformClipBand, TransformId, TransformTree,
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
@@ -95,14 +96,50 @@ pub struct ScrollA11yBounds {
     pub scale: f32,
 }
 impl ScrollA11yBounds {
-    fn translated(mut self, dx: f32, dy: f32) -> Self {
-        self.rect = self.rect.translate(dx, dy); self.clip = self.clip.translate(dx, dy); self
-    }
-    pub fn apply(&self, node: &mut accesskit::Node, offset_y: f32) {
+    pub fn rect_at(&self, offset_y: f32) -> Rect {
         let [dx, dy] = self.axis.vector(-offset_y * self.scale);
-        let rect = self.rect.translate(dx, dy).intersect(self.clip);
-        if rect.is_empty() { node.clear_bounds(); }
-        else { node.set_bounds(crate::a11y::ak_rect(rect)); }
+        self.rect.translate(dx, dy).intersect(self.clip)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformA11yBounds {
+    pub base_bounds: Option<Rect>,
+    pub scroll: Option<ScrollA11yBounds>,
+    pub bands: Vec<(TransformId, Rect)>,
+    pub translation: [f32; 2],
+}
+
+impl TransformA11yBounds {
+    pub fn apply(
+        &self,
+        node: &mut accesskit::Node,
+        mut scroll_offset: impl FnMut(TransformId) -> Option<f32>,
+        mut transform_offset: impl FnMut(TransformId) -> Option<[f32; 2]>,
+    ) {
+        let mut rect = if let Some(scroll) = self.scroll {
+            scroll.rect_at(scroll_offset(scroll.transform).unwrap_or(scroll.offset_y))
+        } else {
+            let Some(base) = self.base_bounds else { return };
+            base
+        };
+        for &(tx, clip) in &self.bands {
+            if rect.is_empty() {
+                break;
+            }
+            let off = if tx == TransformId::ROOT {
+                [0.0, 0.0]
+            } else {
+                transform_offset(tx).unwrap_or([0.0, 0.0])
+            };
+            rect = rect.translate(off[0], off[1]).intersect(clip);
+        }
+        if rect.is_empty() {
+            node.clear_bounds();
+        } else {
+            let rect = rect.translate(self.translation[0], self.translation[1]);
+            node.set_bounds(crate::a11y::ak_rect(rect));
+        }
     }
 }
 
@@ -253,6 +290,14 @@ impl<K> RetiredSurface<K> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeclaredLiveClip {
+    pub key: u64,
+    pub clip: ClipId,
+    pub hit_band: Option<usize>,
+    pub a11y_band: Option<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetainedSubtree<T, O> {
     pub revision: u64,
@@ -265,24 +310,28 @@ pub struct RetainedSubtree<T, O> {
     scrolls: Vec<ScrollNode>,
     transforms: Vec<SubtreeTransform>,
     declared_scales: Vec<DeclaredScale>,
-    declared_translations: Vec<DeclaredTranslation>,
-    declared_settle_translations: Vec<DeclaredSettleTranslation>,
-    declared_live_translations: Vec<DeclaredLiveTranslation>,
-    declared_opacities: Vec<DeclaredOpacity>,
+    declared_translations: Vec<(Option<ClipId>, DeclaredTranslation)>,
+    declared_settle_translations: Vec<(Option<ClipId>, DeclaredSettleTranslation)>,
+    declared_live_translations: Vec<(Option<ClipId>, DeclaredLiveTranslation)>,
+    declared_live_clips: Vec<DeclaredLiveClip>,
+    declared_opacities: Vec<(Option<ClipId>, DeclaredOpacity)>,
     pub(crate) hits: Vec<HitEntry<T>>,
     hit_owners: Vec<O>,
+    hit_transforms: Vec<TransformClipBand>,
     pub(crate) overlays: Vec<PaintOverlay>,
     pub(crate) transient: Option<ctk_scene::NonmodalTransient>,
     pub(crate) popup_triggers: Vec<crate::PopupTrigger>,
     pub(crate) pen_surfaces: Vec<Rect>,
     distinct_hit_owners: Vec<O>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
+    pub(crate) a11y_transforms: Vec<TransformClipBand>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
     modal: Option<ModalFocus>,
     interactive_targets: Vec<u64>,
     declares_a11y: bool,
     used_interaction: bool,
+    used_focus: bool,
     pub base_rect: Rect,
     pub content_damage_base: Vec<Rect>,
     pub elevated: bool,
@@ -297,12 +346,13 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             declared_translations: Vec::new(),
             declared_settle_translations: Vec::new(),
             declared_live_translations: Vec::new(),
+            declared_live_clips: Vec::new(),
             declared_opacities: Vec::new(),
-            hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), distinct_hit_owners: Vec::new(),
-            a11y_nodes: Vec::new(), a11y_focus: None,
+            hits: Vec::new(), hit_owners: Vec::new(), hit_transforms: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), distinct_hit_owners: Vec::new(),
+            a11y_nodes: Vec::new(), a11y_transforms: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
-            declares_a11y: false, used_interaction: false,
+            declares_a11y: false, used_interaction: false, used_focus: false,
             base_rect: Rect::ZERO, content_damage_base: Vec::new(), elevated: false,
         }
     }
@@ -316,6 +366,7 @@ pub(crate) struct SubtreeCache<K, T, O> {
     pub(crate) last_translation: [f32; 2],
     pub(crate) rest_translation: [f32; 2],
     pub(crate) last_live_scalars: Vec<(u64, u32)>,
+    pub(crate) last_live_clips: Vec<(u64, Rect, Radii, [f32; 2])>,
     pub(crate) subtree: RetainedSubtree<T, O>,
 }
 
@@ -324,6 +375,7 @@ impl<K, T, O> Default for SubtreeCache<K, T, O> {
         Self {
             key: None, last_visible: false, live: false, last_translation: [0.0, 0.0], rest_translation: [0.0, 0.0],
             last_live_scalars: Vec::new(),
+            last_live_clips: Vec::new(),
             subtree: RetainedSubtree::default(),
         }
     }
@@ -337,6 +389,7 @@ pub struct SubtreeBuilder<T, O> {
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
     hit_owners: Vec<Option<O>>,
+    pub(crate) hit_transforms: Vec<TransformClipBand>,
     pub(crate) overlays: Vec<PaintOverlay>,
     pub(crate) transient: Option<ctk_scene::NonmodalTransient>,
     pub(crate) popup_triggers: Vec<crate::PopupTrigger>,
@@ -344,11 +397,13 @@ pub struct SubtreeBuilder<T, O> {
     pub interaction: InteractionSnapshot<O, T>,
     pub transforms: Vec<SubtreeTransform>,
     pub(crate) declared_scales: Vec<DeclaredScale>,
-    pub(crate) declared_translations: Vec<DeclaredTranslation>,
-    pub(crate) declared_settle_translations: Vec<DeclaredSettleTranslation>,
-    pub(crate) declared_live_translations: Vec<DeclaredLiveTranslation>,
-    pub(crate) declared_opacities: Vec<DeclaredOpacity>,
+    pub(crate) declared_translations: Vec<(Option<ClipId>, DeclaredTranslation)>,
+    pub(crate) declared_settle_translations: Vec<(Option<ClipId>, DeclaredSettleTranslation)>,
+    pub(crate) declared_live_translations: Vec<(Option<ClipId>, DeclaredLiveTranslation)>,
+    pub(crate) declared_live_clips: Vec<DeclaredLiveClip>,
+    pub(crate) declared_opacities: Vec<(Option<ClipId>, DeclaredOpacity)>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
+    pub(crate) a11y_transforms: Vec<TransformClipBand>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
     modal: Option<ModalFocus>,
@@ -356,6 +411,7 @@ pub struct SubtreeBuilder<T, O> {
     interaction_read_targets: Vec<u64>,
     declares_a11y: bool,
     used_interaction: bool,
+    used_focus: bool,
     pub content_damage_base: Vec<Rect>,
     root_transform: Option<TransformId>,
     pub base_rect: Rect,
@@ -370,17 +426,18 @@ impl<T, O> SubtreeBuilder<T, O> {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(curve),
-            hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
+            hit_owners: Vec::new(), hit_transforms: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
             declared_scales: Vec::new(),
             declared_translations: Vec::new(),
             declared_settle_translations: Vec::new(),
             declared_live_translations: Vec::new(),
+            declared_live_clips: Vec::new(),
             declared_opacities: Vec::new(),
-            a11y_nodes: Vec::new(), a11y_focus: None,
+            a11y_nodes: Vec::new(), a11y_transforms: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
             interaction_read_targets: Vec::new(),
-            declares_a11y, used_interaction: false, content_damage_base: Vec::new(),
+            declares_a11y, used_interaction: false, used_focus: false, content_damage_base: Vec::new(),
             root_transform: None, base_rect: Rect::ZERO, elevated: false,
         }
     }
@@ -397,6 +454,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         T: PartialEq + std::hash::Hash,
     {
         self.used_interaction = true;
+        self.used_focus |= node.is_some();
         let tok = crate::hash_key((0u8, target));
         if !self.interactive_targets.contains(&tok) {
             self.interactive_targets.push(tok);
@@ -416,6 +474,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         T: PartialEq + std::hash::Hash,
     {
         self.used_interaction = true;
+        self.used_focus |= node.is_some();
         let tok = crate::hash_key((1u8, owner, target));
         if !self.interactive_targets.contains(&tok) {
             self.interactive_targets.push(tok);
@@ -429,7 +488,14 @@ impl<T, O> SubtreeBuilder<T, O> {
 
     pub fn interaction_for_node(&mut self, node: accesskit::NodeId) -> crate::Interaction {
         self.used_interaction = true;
+        self.used_focus = true;
         self.interaction.for_node(node)
+    }
+
+    pub fn visible_focus_node(&mut self) -> Option<accesskit::NodeId> {
+        self.used_interaction = true;
+        self.used_focus = true;
+        self.interaction.focus_visible.then_some(self.interaction.focused_node).flatten()
     }
 
     pub fn mark_used_interaction(&mut self) {
@@ -462,11 +528,7 @@ impl<T, O> SubtreeBuilder<T, O> {
     pub(crate) fn push_a11y_owned_scrolled(&mut self, parent: Option<accesskit::NodeId>, id: accesskit::NodeId,
         node: impl FnOnce() -> accesskit::Node, owner: O, scroll: ScrollA11yBounds,
     ) {
-        self.push_declared_a11y(parent, id, || {
-            let mut node = node();
-            scroll.apply(&mut node, scroll.offset_y);
-            node
-        }, Some(owner), Some(scroll));
+        self.push_declared_a11y(parent, id, node, Some(owner), Some(scroll));
     }
 
     pub(crate) fn a11y_len(&self) -> usize {
@@ -477,17 +539,27 @@ impl<T, O> SubtreeBuilder<T, O> {
         let Some(slice) = self.a11y_nodes.get_mut(range) else { return };
         let (tx, ty, s) = (f64::from(translation[0]), f64::from(translation[1]), f64::from(scale));
         for entry in slice {
-            if let Some(b) = entry.node.bounds() {
-                entry.node.set_bounds(accesskit::Rect::new(
-                    b.x0 * s + tx, b.y0 * s + ty, b.x1 * s + tx, b.y1 * s + ty,
-                ));
-            }
             if let Some(scroll) = &mut entry.scroll {
                 scroll.rect = scroll.rect.scale(scale).translate(translation[0], translation[1]);
                 scroll.clip = scroll.clip.scale(scale).translate(translation[0], translation[1]);
                 scroll.scale *= scale;
+            } else if let Some(b) = entry.node.bounds() {
+                entry.node.set_bounds(accesskit::Rect::new(
+                    b.x0 * s + tx, b.y0 * s + ty, b.x1 * s + tx, b.y1 * s + ty,
+                ));
             }
         }
+    }
+
+    pub(crate) fn record_transform_bands(
+        &mut self, hits: std::ops::Range<usize>, a11y: std::ops::Range<usize>, transform: TransformId, clip: Rect,
+    ) -> (Option<usize>, Option<usize>) {
+        (push_transform_band(&mut self.hit_transforms, hits, transform, clip),
+         push_transform_band(&mut self.a11y_transforms, a11y, transform, clip))
+    }
+
+    pub(crate) fn record_live_clip(&mut self, clip: DeclaredLiveClip) {
+        self.declared_live_clips.push(clip);
     }
 
     pub fn request_a11y_focus(&mut self, priority: FocusPriority, id: accesskit::NodeId) {
@@ -622,13 +694,14 @@ impl<T, O> SubtreeBuilder<T, O> {
             declared_translations: self.declared_translations,
             declared_settle_translations: self.declared_settle_translations,
             declared_live_translations: self.declared_live_translations,
+            declared_live_clips: self.declared_live_clips,
             declared_opacities: self.declared_opacities,
             hits: self.hits.drain_entries(),
-            hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
-            a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
+            hit_owners, hit_transforms: self.hit_transforms, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
+            a11y_nodes: self.a11y_nodes, a11y_transforms: self.a11y_transforms, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries, modal: self.modal,
             interactive_targets: self.interactive_targets,
-            declares_a11y: self.declares_a11y, used_interaction: self.used_interaction,
+            declares_a11y: self.declares_a11y, used_interaction: self.used_interaction, used_focus: self.used_focus,
             base_rect, content_damage_base: self.content_damage_base, elevated,
         }
     }
@@ -641,6 +714,7 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub scrolls: &'a mut ScrollTree,
     pub list: &'a mut DisplayList,
     pub hits: &'a mut OwnedHits<T, O>,
+    pub(crate) hit_transforms: &'a mut Vec<TransformClipBand>,
     pub damage: &'a mut Vec<Rect>,
     pub declared_scales: &'a mut Vec<DeclaredScale>,
     pub declared_translations: &'a mut Vec<DeclaredTranslation>,
@@ -655,6 +729,7 @@ pub struct SceneAssembly<T, O> {
     pub scrolls: ScrollTree,
     pub list: DisplayList,
     pub hits: OwnedHits<T, O>,
+    pub(crate) hit_transforms: Vec<TransformClipBand>,
     pub damage: Vec<Rect>,
     pub declared_scales: Vec<DeclaredScale>,
     pub declared_translations: Vec<DeclaredTranslation>,
@@ -671,7 +746,7 @@ impl<T, O> SceneAssembly<T, O> {
             .with_corner_radius(outer_corner_radius);
         Self {
             transforms, clips: ClipTree::new(), effects: EffectTree::new(),
-            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(curve), damage: Vec::new(),
+            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(curve), hit_transforms: Vec::new(), damage: Vec::new(),
             declared_scales: Vec::new(),
             declared_translations: Vec::new(),
             declared_settle_translations: Vec::new(),
@@ -682,12 +757,23 @@ impl<T, O> SceneAssembly<T, O> {
     pub fn splice_target(&mut self) -> SubtreeSpliceTarget<'_, T, O> {
         SubtreeSpliceTarget {
             transforms: &mut self.transforms, clips: &mut self.clips, effects: &mut self.effects, scrolls: &mut self.scrolls,
-            list: &mut self.list, hits: &mut self.hits, damage: &mut self.damage,
+            list: &mut self.list, hits: &mut self.hits, hit_transforms: &mut self.hit_transforms, damage: &mut self.damage,
             declared_scales: &mut self.declared_scales,
             declared_translations: &mut self.declared_translations,
             declared_settle_translations: &mut self.declared_settle_translations,
             declared_opacities: &mut self.declared_opacities,
         }
+    }
+
+    pub fn scroll_bindings(
+        &self,
+        key: impl FnMut(&T) -> Option<crate::ScrollAreaKey>,
+    ) -> crate::hit::ScrollBindings<crate::hit::RoutedHit<T, O>>
+    where
+        T: Clone,
+        O: Clone,
+    {
+        self.hits.scroll_bindings_with_bands(&self.scrolls, &self.hit_transforms, key)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -736,12 +822,12 @@ impl<T, O> SceneAssembly<T, O> {
         }
         self.transforms.resolve();
         self.effects.resolve();
-        let hit_regions = self.hits.to_hit_test_regions();
         let (full_redraw, mut dirty_rects) = damage.finish_frame(surface_hash, viewport, force_full);
         if !full_redraw { dirty_rects.append(&mut self.damage); }
         let mut scene = SceneTransaction {
             display_list: Arc::new(self.list), transforms: self.transforms, clips: self.clips,
-            effects: self.effects, scrolls: self.scrolls, hit_regions, dirty_rects, full_redraw,
+            effects: self.effects, scrolls: self.scrolls, hit_regions: HitTestRegions::default(),
+            dirty_rects, full_redraw,
         };
         if motion.is_active() {
             let step = motion.clone().apply_and_step(now_ns, &mut scene);
@@ -749,6 +835,8 @@ impl<T, O> SceneAssembly<T, O> {
                 scene.dirty_rects.extend(step.dirty_rects);
             }
         }
+        self.hits.set_transform_bands(self.hit_transforms, &scene.transforms);
+        scene.hit_regions = self.hits.to_hit_test_regions();
         (scene, self.hits)
     }
 }
@@ -779,6 +867,7 @@ impl<T, O> RetainedSubtree<T, O> {
     pub(crate) fn declares_a11y(&self) -> bool { self.declares_a11y }
     pub(crate) fn distinct_hit_owners(&self) -> &[O] { &self.distinct_hit_owners }
     pub(crate) fn used_interaction(&self) -> bool { self.used_interaction }
+    pub(crate) fn used_focus(&self) -> bool { self.used_focus }
 
     pub(crate) fn target_uses_interaction(&self, cache_key: &O, owner: &O, target: &T) -> bool
     where
@@ -811,18 +900,68 @@ impl<T, O> RetainedSubtree<T, O> {
         }
     }
 
-    pub fn emit_declared_a11y(&self, translation: [f32; 2], tree: &mut TreeBuilder<O>, scroll_bounds: &mut HashMap<accesskit::NodeId, ScrollA11yBounds>)
-    where
+    fn static_transform(&self, id: TransformId) -> Option<[f32; 2]> {
+        self.transforms.iter().rev().find(|st| st.id == id).map(|st| st.translation)
+    }
+
+    fn live_clip_for_band(&self, pred: impl Fn(&DeclaredLiveClip) -> bool, live_clips: &[(u64, Rect, Radii, [f32; 2])]) -> Option<Rect> {
+        let decl = self.declared_live_clips.iter().find(|decl| pred(decl))?;
+        live_clips.iter().find_map(|&(k, rect, _, _)| (k == decl.key).then_some(rect))
+    }
+
+    fn clip_damage_rect(&self, damage: Rect, decl_clip: Option<ClipId>, live_translation: [f32; 2], live_clips: &[(u64, Rect, Radii, [f32; 2])]) -> Rect {
+        if damage.is_empty() { return damage; }
+        let mut shifted = damage.translate(live_translation[0], live_translation[1]);
+        if live_clips.is_empty() || self.declared_live_clips.is_empty() { return shifted; }
+        let (mut cur, mut depth) = (decl_clip, 0usize);
+        while let Some(id) = cur {
+            if depth >= self.clips.len() { break; }
+            depth += 1;
+            if let Some(rect) = self.live_clip_for_band(|decl| decl.clip == id, live_clips) {
+                shifted = shifted.intersect(rect.translate(live_translation[0], live_translation[1]));
+            }
+            cur = self.clips.get(id.index()).and_then(|node| node.parent);
+        }
+        shifted
+    }
+
+    pub fn emit_declared_a11y(
+        &self,
+        translation: [f32; 2],
+        mut transform_offset: impl FnMut(TransformId) -> Option<[f32; 2]>,
+        live_clips: &[(u64, Rect, Radii, [f32; 2])],
+        tree: &mut TreeBuilder<O>,
+        bounds: &mut HashMap<accesskit::NodeId, TransformA11yBounds>,
+    ) where
         O: Clone,
     {
         let moved = translation[0].abs() > 1e-4 || translation[1].abs() > 1e-4;
         let (dx, dy) = (f64::from(translation[0]), f64::from(translation[1]));
-        for entry in &self.a11y_nodes {
+        for (index, entry) in self.a11y_nodes.iter().enumerate() {
             let mut node = entry.node.clone();
-            if moved && let Some(b) = node.bounds() {
+            let mut node_bands = Vec::new();
+            for (band_idx, band) in self.a11y_transforms.iter().enumerate() {
+                if !band.contains(index) {
+                    continue;
+                }
+                let clip = self.live_clip_for_band(|d| d.a11y_band == Some(band_idx), live_clips).unwrap_or(band.clip);
+                node_bands.push((band.transform, clip));
+            }
+            if entry.scroll.is_some() || !node_bands.is_empty() {
+                let base_bounds = entry.scroll.is_none().then(|| node.bounds()).flatten().map(|b| {
+                    Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+                });
+                let tb = TransformA11yBounds {
+                    base_bounds,
+                    scroll: entry.scroll,
+                    bands: node_bands,
+                    translation,
+                };
+                tb.apply(&mut node, |_| None, |tx| transform_offset(tx).or_else(|| self.static_transform(tx)));
+                bounds.insert(entry.id, tb);
+            } else if moved && let Some(b) = node.bounds() {
                 node.set_bounds(accesskit::Rect::new(b.x0 + dx, b.y0 + dy, b.x1 + dx, b.y1 + dy));
             }
-            if let Some(scroll) = entry.scroll { scroll_bounds.insert(entry.id, scroll.translated(translation[0], translation[1])); }
             match (&entry.owner, entry.parent) {
                 (Some(owner), parent) => tree.defer(owner.clone(), parent, entry.id, node),
                 (None, Some(parent)) => { tree.push_child(parent, entry.id, node); }
@@ -834,8 +973,51 @@ impl<T, O> RetainedSubtree<T, O> {
         }
     }
 
+    pub(crate) fn update_live_clips(
+        &self,
+        live_translation: [f32; 2],
+        last_clips: &mut Vec<(u64, Rect, Radii, [f32; 2])>,
+        mut read_clip: impl FnMut(u64) -> Option<(Rect, Radii)>,
+        damage: &mut Vec<Rect>,
+    ) {
+        if self.declared_live_clips.is_empty() {
+            last_clips.clear();
+            return;
+        }
+        let mut next = Vec::with_capacity(self.declared_live_clips.len());
+        for decl in &self.declared_live_clips {
+            let Some((rect, radii)) = read_clip(decl.key) else { continue };
+            let next_world = rect.translate(live_translation[0], live_translation[1]);
+            if let Some(&(_, prev_rect, prev_radii, prev_tx)) = last_clips.iter().find(|&&(k, _, _, _)| k == decl.key) {
+                let prev_world = prev_rect.translate(prev_tx[0], prev_tx[1]);
+                if prev_rect != rect || prev_radii != radii || prev_world != next_world {
+                    if !prev_world.is_empty() { damage.push(prev_world); }
+                    if !next_world.is_empty() { damage.push(next_world); }
+                }
+            } else if !next_world.is_empty() {
+                damage.push(next_world);
+            }
+            next.push((decl.key, rect, radii, live_translation));
+        }
+        *last_clips = next;
+    }
+
     pub(crate) fn splice_into(
-        &self, live_translation: [f32; 2], moving: bool, takes_input: bool, target: &mut SubtreeSpliceTarget<'_, T, O>,
+        &self, live_translation: [f32; 2], moving: bool, takes_input: bool,
+        target: &mut SubtreeSpliceTarget<'_, T, O>,
+        fallback_owner: impl FnMut(&T) -> O,
+    ) -> SpliceOffsets
+    where
+        T: Clone,
+        O: Clone,
+    {
+        self.splice_into_with_clips(live_translation, moving, takes_input, &[], target, fallback_owner)
+    }
+
+    pub(crate) fn splice_into_with_clips(
+        &self, live_translation: [f32; 2], moving: bool, takes_input: bool,
+        live_clips: &[(u64, Rect, Radii, [f32; 2])],
+        target: &mut SubtreeSpliceTarget<'_, T, O>,
         fallback_owner: impl FnMut(&T) -> O,
     ) -> SpliceOffsets
     where
@@ -849,42 +1031,45 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         if let Some(root) = self.root_transform { target.transforms.set_moving(root, moving); }
         target.declared_scales.extend_from_slice(&self.declared_scales);
-        let shift_damage = |damage: Rect| {
-            if damage.is_empty() { damage } else { damage.translate(live_translation[0], live_translation[1]) }
-        };
-        target.declared_translations.extend(self.declared_translations.iter().map(|decl| DeclaredTranslation {
-            damage: shift_damage(decl.damage),
-            ..*decl
+        target.declared_translations.extend(self.declared_translations.iter().map(|&(clip, decl)| DeclaredTranslation {
+            damage: self.clip_damage_rect(decl.damage, clip, live_translation, live_clips),
+            ..decl
         }));
-        target.declared_settle_translations.extend(self.declared_settle_translations.iter().map(|decl| {
+        target.declared_settle_translations.extend(self.declared_settle_translations.iter().map(|&(clip, decl)| {
             DeclaredSettleTranslation {
-                damage: shift_damage(decl.damage),
-                ..*decl
+                damage: self.clip_damage_rect(decl.damage, clip, live_translation, live_clips),
+                ..decl
             }
         }));
         let clip = target.clips.splice(&self.clips);
+        for decl in &self.declared_live_clips {
+            if let Some(&(_, rect, radii, _)) = live_clips.iter().find(|&&(k, _, _, _)| k == decl.key) {
+                target.clips.set_bounds(clip.rebase(decl.clip), rect, radii);
+            }
+        }
         let effect = target.effects.splice(&self.effects);
-        target.declared_opacities.extend(self.declared_opacities.iter().map(|decl| DeclaredOpacity {
+        target.declared_opacities.extend(self.declared_opacities.iter().map(|&(decl_clip, decl)| DeclaredOpacity {
             effect: effect.rebase(decl.effect),
-            damage: shift_damage(decl.damage),
-            ..*decl
+            damage: self.clip_damage_rect(decl.damage, decl_clip, live_translation, live_clips),
+            ..decl
         }));
         let scroll = target.scrolls.splice(&self.scrolls);
         let offsets = SpliceOffsets { clip, effect, scroll, hit_base: target.hits.len() };
         let mut start = PaintPosition::default();
         let mut fallback_owner = fallback_owner;
         for range in &self.overlays {
-            self.splice_paint(start..range.start, offsets, live_translation, takes_input, target, &mut fallback_owner);
+            self.splice_paint(start..range.start, offsets, live_translation, takes_input, live_clips, target, &mut fallback_owner);
             start = range.end;
         }
         let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len() };
-        self.splice_paint(start..end, offsets, live_translation, takes_input, target, &mut fallback_owner);
+        self.splice_paint(start..end, offsets, live_translation, takes_input, live_clips, target, &mut fallback_owner);
         offsets
     }
 
     pub(crate) fn apply_live_translations(
         &self,
         live_translation: [f32; 2],
+        live_clips: &[(u64, Rect, Radii, [f32; 2])],
         last_scalars: &mut Vec<(u64, u32)>,
         mut read_scalar: impl FnMut(u64) -> Option<f32>,
         target: &mut SubtreeSpliceTarget<'_, T, O>,
@@ -895,7 +1080,7 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         let mut next_scalars: Vec<(u64, u32)> = Vec::new();
         let mut damaged: Vec<Rect> = Vec::new();
-        for decl in &self.declared_live_translations {
+        for &(decl_clip, decl) in &self.declared_live_translations {
             let Some(value) = read_scalar(decl.key) else { continue };
             let bits = value.to_bits();
             let prev = last_scalars.iter().find_map(|&(k, v)| (k == decl.key).then_some(v));
@@ -908,8 +1093,8 @@ impl<T, O> RetainedSubtree<T, O> {
             );
             target.transforms.set_moving(decl.transform, true);
             if prev != Some(bits) && !decl.damage.is_empty() {
-                let shifted = decl.damage.translate(live_translation[0], live_translation[1]);
-                if !damaged.contains(&shifted) {
+                let shifted = self.clip_damage_rect(decl.damage, decl_clip, live_translation, live_clips);
+                if !shifted.is_empty() && !damaged.contains(&shifted) {
                     damaged.push(shifted);
                 }
             }
@@ -929,7 +1114,7 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         let normalize = |tree: &Self| {
             let mut copy = tree.clone();
-            for decl in &copy.declared_live_translations {
+            for &(_, decl) in &copy.declared_live_translations {
                 if let Some(st) = copy.transforms.iter_mut().find(|st| st.id == decl.transform) {
                     st.translation = decl.base;
                 }
@@ -940,14 +1125,17 @@ impl<T, O> RetainedSubtree<T, O> {
     }
 
     pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
+        live_clips: &[(u64, Rect, Radii, [f32; 2])],
         target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
     ) where T: Clone, O: Clone {
         for range in &self.overlays {
-            self.splice_paint(range.start..range.end, offsets, translation, takes_input, target, &mut fallback_owner);
+            self.splice_paint(range.start..range.end, offsets, translation, takes_input, live_clips, target, &mut fallback_owner);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn splice_paint(&self, items: std::ops::Range<PaintPosition>, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
+        live_clips: &[(u64, Rect, Radii, [f32; 2])],
         target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
     ) where T: Clone, O: Clone {
         let (first, base) = (items.start.commands, target.list.commands.len());
@@ -979,7 +1167,27 @@ impl<T, O> RetainedSubtree<T, O> {
             offsets.hit_base + parent - skipped
         };
         target.hits.splice_entries(&self.hits[hits.clone()], &self.hit_owners[hits.clone()], parent_index, translation, offsets.scroll, fallback_owner);
+        for (band_idx, band) in self.hit_transforms.iter().enumerate() {
+            let lo = band.start.max(hits.start);
+            let hi = band.end.min(hits.end);
+            if lo < hi {
+                let clip = self.live_clip_for_band(|d| d.hit_band == Some(band_idx), live_clips).unwrap_or(band.clip);
+                target.hit_transforms.push(TransformClipBand {
+                    start: run + (lo - hits.start),
+                    end: run + (hi - hits.start),
+                    transform: band.transform,
+                    clip: clip.translate(translation[0], translation[1]),
+                });
+            }
+        }
     }
+}
+
+fn push_transform_band(bands: &mut Vec<TransformClipBand>, range: std::ops::Range<usize>, transform: TransformId, clip: Rect) -> Option<usize> {
+    if range.is_empty() { return None; }
+    let idx = bands.len();
+    bands.push(TransformClipBand { start: range.start, end: range.end, transform, clip });
+    Some(idx)
 }
 
 fn targets_match_interaction<O: PartialEq + std::hash::Hash, T: std::hash::Hash>(

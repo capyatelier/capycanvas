@@ -123,7 +123,7 @@ fn in_window_menu_attaches_a11y_once_restores_opener_focus_and_preserves_pen_hov
     app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
     let _ = app.build_scene(vp, 1., 1);
     app.on_scene_submitted(1);
-    app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 2 });
+    app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 2 });
 
     let tree0 = app.build_frame_a11y(app.native_popup_a11y().as_ref());
     let file_opener = tree0.nodes.iter()
@@ -141,7 +141,7 @@ fn in_window_menu_attaches_a11y_once_restores_opener_focus_and_preserves_pen_hov
     assert!(open.dirty.rebuild);
     let built = app.build_scene(vp, 1., 11);
     app.on_scene_submitted(2);
-    app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), pointer: None, now_ns: 12 });
+    app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 12 });
 
     let open_tree = app.build_frame_a11y(app.native_popup_a11y().as_ref());
     let mut seen = std::collections::HashSet::new();
@@ -215,7 +215,7 @@ fn in_window_menu_attaches_a11y_once_restores_opener_focus_and_preserves_pen_hov
     app.handle_input(AppInput::MenuDismissed { generation: dismissed[0] });
     let closed = app.build_scene(vp, 1., after_grace + 20);
     app.on_scene_submitted(3);
-    app.notify(AppEvent::ScenePresented { scene_seq: 3, retain_from: 3, scroll_offsets: Arc::from([]), pointer: None, now_ns: after_grace + 21 });
+    app.notify(AppEvent::ScenePresented { scene_seq: 3, retain_from: 3, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: after_grace + 21 });
     let closed_tree = app.build_frame_a11y(app.native_popup_a11y().as_ref());
     assert!(!closed_tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Menu));
     assert_eq!(closed_tree.focus, file_opener, "closing the menu restores opener focus");
@@ -279,7 +279,7 @@ fn router_is_sole_palm_authority_for_live_canvas_hover_and_pen_pose() {
     app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
     let built = app.build_scene(vp, 1., 1);
     app.on_scene_submitted(1);
-    app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 2 });
+    app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 2 });
     let shared = Arc::new(RuntimeCore::default());
     shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
         size: ctk_runtime::state::SurfaceSize::Logical([1440, 900]),
@@ -325,7 +325,7 @@ fn router_is_sole_palm_authority_for_live_canvas_hover_and_pen_pose() {
     app2.notify(AppEvent::Snapshot { snapshot: Arc::new(snap2), now_ns: 0 });
     let built2 = app2.build_scene(vp, 1., 1);
     app2.on_scene_submitted(1);
-    app2.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 2 });
+    app2.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 2 });
     let shared2 = Arc::new(RuntimeCore::default());
     shared2.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
         size: ctk_runtime::state::SurfaceSize::Logical([1440, 900]),
@@ -405,7 +405,7 @@ fn real_router_palm_blockers_cover_straddling_gestures_resolved_actions_preferen
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: t });
         let built = app.build_scene(vp, 1., t);
         app.on_scene_submitted(*seq);
-        app.notify(AppEvent::ScenePresented { scene_seq: *seq, retain_from: *seq, scroll_offsets: Arc::from([]), pointer: None, now_ns: t + 1 });
+        app.notify(AppEvent::ScenePresented { scene_seq: *seq, retain_from: *seq, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: t + 1 });
         shared.ui.publish_presented_hits(*seq, built.scene.hit_regions);
         shared.ui.set_palm(app.palm_config());
     };
@@ -413,7 +413,7 @@ fn real_router_palm_blockers_cover_straddling_gestures_resolved_actions_preferen
         *seq += 1;
         let built = app.build_scene(vp, 1., t);
         app.on_scene_submitted(*seq);
-        app.notify(AppEvent::ScenePresented { scene_seq: *seq, retain_from: *seq, scroll_offsets: Arc::from([]), pointer: None, now_ns: t + 1 });
+        app.notify(AppEvent::ScenePresented { scene_seq: *seq, retain_from: *seq, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: t + 1 });
         shared.ui.publish_presented_hits(*seq, built.scene.hit_regions);
         shared.ui.set_palm(app.palm_config());
     };
@@ -744,7 +744,7 @@ fn presented_scene_controls_preferences_access_immediately_after_present_scroll_
     };
 
     submit_and_present(&mut app, &snap, 10 * ms);
-    app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 12 * ms });
+    app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 12 * ms });
 
     let tree1 = app.build_frame_a11y(None);
     let menu_b = tree1.nodes.iter().find_map(|(_, n)| (n.role() == accesskit::Role::Button && n.label().is_some_and(|l| l.eq_ignore_ascii_case("Main menu") || l == "Menu")).then(|| n.bounds()).flatten()).expect("phone Menu tile");
@@ -756,7 +756,7 @@ fn presented_scene_controls_preferences_access_immediately_after_present_scroll_
     assert!(!open_acts.is_empty() && snap.layout.phone.menu, "phone Menu tile must open phone menu: {open_acts:?}");
 
     submit_and_present(&mut app, &snap, 60 * ms);
-    app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), pointer: None, now_ns: 61 * ms });
+    app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 61 * ms });
     let strip_idx = snap.phone_menu.as_deref().expect("open phone menu").strip.iter()
         .position(|item| item.action.as_ref().is_some_and(layer_ui::UiAction::opens_preferences))
         .expect("Settings strip entry");
@@ -1256,6 +1256,7 @@ fn menu_open_and_close_damage_stays_within_menu_bounds_without_full_redraw() {
                 scene_seq: *scene_seq,
                 retain_from: *scene_seq,
                 scroll_offsets: Arc::from([]),
+                transform_offsets: Arc::from([]),
                 pointer: None,
                 now_ns,
             });

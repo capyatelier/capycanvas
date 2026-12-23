@@ -1169,7 +1169,7 @@ mod tests {
     }
 
     fn scroll_edge_end(start: f32, drag: &[(f32, u64)], frame_ns: u64, reduced: bool, end: crate::PointerPhase) -> (Vec<f32>, Vec<f32>, u64, f32) {
-        use crate::{PointerEvent, PointerPhase, component::ScrollView, dispatch::Effect};
+        use crate::{PointerEvent, PointerPhase, dispatch::Effect};
         let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 400.0), 1.0);
         let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
         let sid = scene.scrolls.push(ctk_scene::ScrollNode {
@@ -1177,17 +1177,21 @@ mod tests {
             viewport_size: ctk_scene::Size::new(200.0, 400.0), transform: tx,
         });
         let (max, ms) = (1000.0, 1_000_000u64);
-        let mut scroll = ScrollView::new(ScrollAreaKey(9));
-        scroll.sync_offset(start, Some(max));
+        let binding = crate::ScrollBinding {
+            built_offset_y: start, scroll_id: sid, transform_id: tx,
+            viewport_rect: Rect::new(0.0, 0.0, 200.0, 400.0), max_scroll_y: max,
+            axis: contact_gestures::Axis::Vertical,
+        };
+        let mut harness = crate::tests::ScrollChainHarness::new(ScrollAreaKey(9), binding, start);
         let touch = |phase, y: f32, at: u64| PointerEvent::from_source(crate::PointerSource::Touch { id: 1 }, phase, [100.0, y], [200.0, 400.0], at).with_device_ns(at);
         let mut shown = Vec::new();
-        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, drag[0].0, drag[0].1 * ms), Some((sid, tx, max)));
+        let _ = harness.route(touch(PointerPhase::Down, drag[0].0, drag[0].1 * ms));
         for &(y, at) in &drag[1..] {
-            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, y, at * ms), Some((sid, tx, max)));
-            shown.push(scroll.offset_y());
+            let _ = harness.route(touch(PointerPhase::Move, y, at * ms));
+            shown.push(harness.scroll().offset_y());
         }
         let release = drag.last().unwrap().1 * ms;
-        let up = scroll.handle_pointer::<()>(&touch(end, drag.last().unwrap().0, release), Some((sid, tx, max)));
+        let (up, _) = harness.route(touch(end, drag.last().unwrap().0, release));
         let fling = up.effects_iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).expect("the release settles on the compositor");
         let mut comp = CompositorMotionState::new();
         comp.set_reduced_motion(reduced);
@@ -1229,17 +1233,21 @@ mod tests {
         let (shown, path, _, target) = scroll_edge_end(0.0, &drag, 8_333_333, false, crate::PointerPhase::Cancel);
         assert!(*shown.last().unwrap() < -20.0 && target == 0.0 && *path.last().unwrap() == 0.0, "{shown:?} {path:?}");
         assert!(path.iter().all(|y| *y <= 0.25 && *y >= *shown.last().unwrap()), "the cancel springs back from where the overdrag was: {path:?}");
-        let mut scroll = crate::component::ScrollView::new(ScrollAreaKey(9));
         let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 400.0), 1.0);
         let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
         let sid = scene.scrolls.push(ctk_scene::ScrollNode { offset: ctk_scene::SyncedScrollOffset::default(),
             content_size: ctk_scene::Size::new(200.0, 1400.0), viewport_size: ctk_scene::Size::new(200.0, 400.0), transform: tx });
-        scroll.sync_offset(500.0, Some(1000.0));
+        let binding = crate::ScrollBinding {
+            built_offset_y: 500.0, scroll_id: sid, transform_id: tx,
+            viewport_rect: Rect::new(0.0, 0.0, 200.0, 400.0), max_scroll_y: 1000.0,
+            axis: contact_gestures::Axis::Vertical,
+        };
+        let mut harness = crate::tests::ScrollChainHarness::new(ScrollAreaKey(9), binding, 500.0);
         let touch = |phase, y: f32, at: u64| crate::PointerEvent::from_source(crate::PointerSource::Touch { id: 1 }, phase, [100.0, y], [200.0, 400.0], at);
-        let _ = scroll.handle_pointer::<()>(&touch(crate::PointerPhase::Down, 300.0, 0), Some((sid, tx, 1000.0)));
-        let _ = scroll.handle_pointer::<()>(&touch(crate::PointerPhase::Move, 200.0, 8_000_000), Some((sid, tx, 1000.0)));
-        let cancel = scroll.cancel_drag::<()>();
-        assert!(cancel.effects_vec().is_empty() && scroll.offset_y() == 600.0, "{:?}", cancel.effects_vec());
+        let _ = harness.route(touch(crate::PointerPhase::Down, 300.0, 0));
+        let _ = harness.route(touch(crate::PointerPhase::Move, 200.0, 8_000_000));
+        let (cancel, _) = harness.cancel_now(16_000_000);
+        assert!(cancel.effects_vec().is_empty() && harness.scroll().offset_y() == 600.0, "{:?}", cancel.effects_vec());
     }
 
     #[test]
@@ -1623,19 +1631,30 @@ mod tests {
         let mouse = crate::PointerSource::Mouse { button: crate::MouseButton::Primary };
         for interrupt in 0..4 {
             let mut rig = TouchpadRig::at(200.0);
-            rig.stream(crate::ScrollGesture::Held, &[6.0, 12.0, 14.0, 14.0, 15.0], 0, 8);
-            let lift = rig.send(crate::ScrollGesture::Lift, 0.0, 40);
+            let mut harness = crate::tests::ScrollChainHarness::new(ScrollAreaKey(9), rig.binding, 200.0);
+            for (i, &delta) in [6.0, 12.0, 14.0, 14.0, 15.0].iter().enumerate() {
+                let at = (i as u64 * 8) * MS;
+                let _ = harness.wheel(&crate::ScrollInput::new([100.0, 200.0], [0.0, delta], at).with_gesture(crate::ScrollGesture::Held, at));
+            }
+            let lift = harness.wheel(&crate::ScrollInput::new([100.0, 200.0], [0.0, 0.0], 40 * MS).with_gesture(crate::ScrollGesture::Lift, 40 * MS)).unwrap().effects_vec();
             let fling = lift.iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).expect("the lift glides");
             let mut comp = CompositorMotionState::new();
             comp.start_scroll_fling(fling);
             comp.apply_and_step(60 * MS, &mut rig.scene);
-            let area = Some((rig.binding.scroll_id, rig.binding.transform_id, 1000.0));
             let pointer = |source| crate::PointerEvent::from_source(source, crate::PointerPhase::Down, [100.0, 200.0], [200.0, 400.0], 70 * MS);
+            let scrolls = [crate::ScrollHitOffset {
+                scroll_id: rig.binding.scroll_id,
+                viewport_rect: rig.binding.viewport_rect,
+                delta_y: 0.0,
+                offset_y: None,
+                axis: rig.binding.axis,
+                coasting: comp.is_scroll_coasting(ScrollAreaKey(9)),
+            }];
             let effects = match interrupt {
-                0 => rig.scroll.handle_pointer::<()>(&pointer(touch), area).effects_vec(),
-                1 => rig.scroll.handle_pointer::<()>(&pointer(mouse), area).effects_vec(),
-                2 => rig.send(crate::ScrollGesture::Detent, 120.0, 70),
-                _ => rig.send(crate::ScrollGesture::Held, 2.0, 70),
+                0 => harness.route_with_scrolls(pointer(touch), &scrolls).0.effects_vec(),
+                1 => harness.route_with_scrolls(pointer(mouse), &scrolls).0.effects_vec(),
+                2 => harness.wheel(&crate::ScrollInput::new([100.0, 200.0], [0.0, 120.0], 70 * MS).with_gesture(crate::ScrollGesture::Detent, 70 * MS)).unwrap().effects_vec(),
+                _ => harness.wheel(&crate::ScrollInput::new([100.0, 200.0], [0.0, 2.0], 70 * MS).with_gesture(crate::ScrollGesture::Held, 70 * MS)).unwrap().effects_vec(),
             };
             comp.apply_effects(&effects);
             assert!(!comp.is_active(), "interrupt {interrupt} stops the glide: {effects:?}");

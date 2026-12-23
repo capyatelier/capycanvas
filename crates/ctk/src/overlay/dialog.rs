@@ -262,11 +262,30 @@ pub struct PageStack<'a, K> {
     pub key: fn(u64) -> K,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageSlideClock {
+    #[default]
+    Compositor,
+    Linked(Option<u64>),
+}
+
+impl PageSlideClock {
+    pub fn linked_progress(self, transition: crate::Transition, now_ns: u64, reduced: bool) -> Option<f32> {
+        let Self::Linked(Some(started_ns)) = self else { return None };
+        Some(transition.effective(reduced).progress(now_ns.saturating_sub(started_ns)).unwrap_or(1.0))
+    }
+
+    pub fn linked_active(self, transition: crate::Transition, now_ns: u64, reduced: bool) -> bool {
+        let Self::Linked(Some(started_ns)) = self else { return false };
+        transition.effective(reduced).progress(now_ns.saturating_sub(started_ns)).is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SlideCompositor {
     Transition { curve: crate::Transition, started_ns: u64 },
     Settle(crate::DragSettle),
-    Live,
+    Live(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -275,6 +294,10 @@ enum PageMotion {
     Cover(f32),
     Uncover(f32),
     Slide {
+        progress: f32,
+        compositor: Option<SlideCompositor>,
+    },
+    SwipeSlide {
         direction: std::cmp::Ordering,
         progress: f32,
         from_below: bool,
@@ -285,10 +308,12 @@ enum PageMotion {
 pub struct PageScope {
     saved: (TransformId, Option<ctk_scene::ClipId>, bool),
     start: usize,
+    hit_start: usize,
+    a11y_start: usize,
     motion: PageMotion,
     layer: Option<TransformId>,
     clip: Option<ctk_scene::ClipId>,
-    leaving: Option<std::sync::Arc<crate::paint::PaintedRegion>>,
+    leaving: Option<(u64, std::sync::Arc<crate::paint::PaintedRegion>)>,
     pane: Rect,
 }
 
@@ -296,9 +321,25 @@ impl PageScope {
     pub fn still(&self) -> bool { self.motion != PageMotion::Rest }
 }
 
+impl PageStack<'_, ()> {
+    pub fn page_key(stack: u64, page: u64) -> u64 { crate::hash_key((stack, "page", page)) }
+    pub fn linked_key(stack: u64) -> u64 { crate::hash_key((stack, "linked")) }
+}
+
 impl<K: Eq + Hash> PageStack<'_, K> {
     pub fn paint<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, motion: &crate::MotionTokens, pane: Rect, f: impl FnOnce(&mut PaintCtx<'_, T, O>, bool) -> R) -> R {
-        let scope = self.begin(ctx, motion, pane);
+        self.paint_with_clock(ctx, motion, pane, PageSlideClock::Compositor, f)
+    }
+
+    pub fn paint_with_clock<T, O, R>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        motion: &crate::MotionTokens,
+        pane: Rect,
+        clock: PageSlideClock,
+        f: impl FnOnce(&mut PaintCtx<'_, T, O>, bool) -> R,
+    ) -> R {
+        let scope = self.begin_with_clock(ctx, motion, pane, clock);
         let result = f(ctx, scope.still());
         self.end(ctx, scope);
         result
@@ -321,14 +362,14 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         (if sign > 0.0 { lead } else { trail }).max(self.extent(pane))
     }
 
-    fn layer<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, role: &str, offset: f32) -> TransformId {
-        let key = (self.key)(crate::hash_key((self.stack, role)));
+    fn page_layer<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, page_key: u64, offset: f32) -> TransformId {
+        let key = (self.key)(PageStack::page_key(self.stack, page_key));
         ctx.alloc_transform(self.pool, key, self.along(offset), [1.0; 2])
     }
 
-    fn replay_on<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, region: &crate::paint::PaintedRegion, role: &'static str, at: TransformId) {
+    fn replay_page<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, region: &crate::paint::PaintedRegion, page_key: u64, at: TransformId) {
         let (stack, key) = (self.stack, self.key);
-        ctx.replay(region, at, self.pool, |id| key(crate::hash_key((stack, role, id))));
+        ctx.replay(region, at, self.pool, |id| key(crate::hash_key((stack, "page", page_key, id))));
     }
 
     fn dim<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, pane: Rect, alpha: f32) {
@@ -349,15 +390,16 @@ impl<K: Eq + Hash> PageStack<'_, K> {
     fn declare_slide<T, O>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
-        target: (&'static str, TransformId),
+        target: (u64, TransformId),
         compositor: SlideCompositor,
         pane: Rect,
         ends: ([f32; 2], [f32; 2]),
     ) {
+        let motion_key = PageStack::page_key(self.stack, target.0);
         match compositor {
             SlideCompositor::Transition { curve, started_ns } => {
                 ctx.declare_translation(crate::DeclaredTranslation {
-                    key: crate::hash_key((self.stack, target.0)),
+                    key: motion_key,
                     transform: target.1,
                     from: ends.0,
                     to: ends.1,
@@ -368,7 +410,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             }
             SlideCompositor::Settle(settle) => {
                 ctx.declare_settle_translation(crate::DeclaredSettleTranslation {
-                    key: crate::hash_key((self.stack, target.0)),
+                    key: motion_key,
                     transform: target.1,
                     base: ends.0,
                     scale: ends.1,
@@ -377,9 +419,9 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                     settle,
                 });
             }
-            SlideCompositor::Live => {
+            SlideCompositor::Live(key) => {
                 ctx.declare_live_translation(crate::DeclaredLiveTranslation {
-                    key: self.stack,
+                    key,
                     transform: target.1,
                     base: ends.0,
                     scale: ends.1,
@@ -390,10 +432,25 @@ impl<K: Eq + Hash> PageStack<'_, K> {
     }
 
     pub fn begin<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, motion: &crate::MotionTokens, pane: Rect) -> PageScope {
+        self.begin_with_clock(ctx, motion, pane, PageSlideClock::Compositor)
+    }
+
+    pub fn begin_with_clock<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, motion: &crate::MotionTokens, pane: Rect, clock: PageSlideClock) -> PageScope {
         let animate = matches!(self.swipe, PageSwipe::Rest | PageSwipe::RestRtl);
-        let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction, animate);
-        let transition = self.look.transition();
-        let extent = self.extent(pane);
+        let (transition, extent) = (self.look.transition(), self.extent(pane));
+        let slide_curve = matches!(transition, StackTransition::Slide { .. })
+            .then(|| transition.progress(motion).effective(ctx.reduced_motion()));
+        let (use_compositor, linked_started_ns) = match clock {
+            PageSlideClock::Compositor => (true, None),
+            PageSlideClock::Linked(started_ns) => (false, started_ns),
+        };
+        let swipe = self.swipe.active().map(|(settle, back, left)| crate::PageSwipeHandoff {
+            settle, from_page: (!left).then_some(self.page.key), committed: back == Some(true),
+        });
+        let memory = ctx.page_stack(crate::style::motion::PageStackSync {
+            stack: self.stack, page: self.page.key, direction: self.page.direction,
+            now_ns: 0, animate, reduced: ctx.reduced_motion(), slide_curve, started_ns: linked_started_ns, extent, swipe,
+        });
         let dir = if self.swipe.is_rtl() && !transition.vertical() { -1.0 } else { 1.0 };
         let page_motion = match (transition, self.swipe.active()) {
             (StackTransition::Slide { .. }, None) if matches!(self.swipe, PageSwipe::Carried) => PageMotion::Rest,
@@ -413,17 +470,13 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                 let started_ns = memory.started_ns;
                 let progress = started_ns.and_then(|start| curve.progress(ctx.now_ns().saturating_sub(start)));
                 match (progress, memory.direction) {
-                    (Some(progress), Some(std::cmp::Ordering::Equal)) => PageMotion::Slide {
-                        direction: self.page.key.cmp(&memory.previous),
+                    (Some(progress), Some(_)) => PageMotion::Slide {
                         progress,
-                        from_below: false,
-                        compositor: started_ns.map(|started_ns| SlideCompositor::Transition { curve, started_ns }),
-                    },
-                    (Some(progress), Some(direction)) => PageMotion::Slide {
-                        direction,
-                        progress,
-                        from_below: direction == std::cmp::Ordering::Greater,
-                        compositor: started_ns.map(|started_ns| SlideCompositor::Transition { curve, started_ns }),
+                        compositor: if use_compositor {
+                            started_ns.map(|started_ns| SlideCompositor::Transition { curve, started_ns })
+                        } else {
+                            Some(SlideCompositor::Live(PageStack::linked_key(self.stack)))
+                        },
                     },
                     _ => PageMotion::Rest,
                 }
@@ -445,27 +498,29 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                 let settling = !held && settle.settling(now_ns);
                 let offset = if held { settle.sample(now_ns) } else if settling { settle.sample(now_ns).clamp(0.0, extent) } else { settle.target() };
                 let covered = 1.0 - offset / extent;
-                let compositor = if held {
-                    Some(SlideCompositor::Live)
+                let compositor = if !use_compositor {
+                    (held || settling).then_some(SlideCompositor::Live(self.stack))
+                } else if held {
+                    Some(SlideCompositor::Live(self.stack))
                 } else if settling {
                     Some(SlideCompositor::Settle(settle))
                 } else {
                     None
                 };
                 match (back, left) {
-                    (Some(true), true) if offset < extent => PageMotion::Slide {
+                    (Some(true), true) if offset < extent => PageMotion::SwipeSlide {
                         direction: std::cmp::Ordering::Less,
                         progress: offset / extent,
                         from_below: false,
                         compositor,
                     },
-                    (None, _) | (Some(true), false) => PageMotion::Slide {
+                    (None, _) | (Some(true), false) => PageMotion::SwipeSlide {
                         direction: std::cmp::Ordering::Greater,
                         progress: covered,
                         from_below: true,
                         compositor,
                     },
-                    (Some(false), _) if offset != 0.0 => PageMotion::Slide {
+                    (Some(false), _) if offset != 0.0 => PageMotion::SwipeSlide {
                         direction: std::cmp::Ordering::Greater,
                         progress: covered,
                         from_below: true,
@@ -484,54 +539,74 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             PageMotion::Rest => None,
             PageMotion::Cover(progress) => {
                 ctx.with_clip_id(clip, |ctx| {
-                    if let Some(region) = &below {
-                        let at = self.layer(ctx, "below", 0.0);
-                        self.replay_on(ctx, region, "below", at);
+                    if let Some((below_key, region)) = &below {
+                        let at = self.page_layer(ctx, *below_key, 0.0);
+                        self.replay_page(ctx, region, *below_key, at);
                     }
                     self.dim(ctx, pane, progress);
                 });
                 Some(dir * extent * (1.0 - progress))
             }
             PageMotion::Uncover(_) => Some(0.0),
-            PageMotion::Slide { direction, progress, from_below, compositor } => {
-                let sign = if direction == std::cmp::Ordering::Greater { dir } else { -dir };
-                let old = if from_below { below.as_ref() } else { memory.leaving.as_ref() };
-                let travel = match (old, compositor) {
-                    (Some(region), Some(SlideCompositor::Transition { .. })) => self.travel(region.pane, pane, sign),
-                    _ => extent,
-                };
+            PageMotion::Slide { progress, compositor } => {
+                let travel = memory.outgoing.iter().fold(extent, |acc, s| {
+                    let sign = if s.end < s.start { dir } else { -dir };
+                    acc.max(self.travel(s.region.pane, pane, sign))
+                });
+                let live_clock = matches!(compositor, Some(SlideCompositor::Live(_)));
                 ctx.with_clip_id(clip, |ctx| {
-                    if let Some(region) = old {
-                        let at = self.layer(ctx, "below", -sign * travel * progress);
+                    for s in &memory.outgoing {
+                        let old_from = dir * travel * s.start;
+                        let old_to = dir * travel * s.end;
+                        let old_cur = old_from + (old_to - old_from) * progress;
+                        let at = self.page_layer(ctx, s.key, old_cur);
                         if let Some(comp) = compositor {
-                            let ends = match comp {
-                                SlideCompositor::Transition { .. } => ([0.0, 0.0], self.along(-sign * travel)),
-                                SlideCompositor::Settle(_) | SlideCompositor::Live => (
-                                    if from_below { self.along(-dir * extent) } else { [0.0, 0.0] },
-                                    self.along(dir),
-                                ),
-                            };
-                            self.declare_slide(ctx, ("below", at), comp, pane, ends);
+                            let end = if live_clock { old_to - old_from } else { old_to };
+                            self.declare_slide(ctx, (s.key, at), comp, pane, (self.along(old_from), self.along(end)));
                         }
-                        self.replay_on(ctx, region, "below", at);
+                        self.replay_page(ctx, &s.region, s.key, at);
                     }
                 });
-                live_motion = compositor.map(|comp| (comp, sign * travel, from_below));
-                Some(sign * travel * (1.0 - progress))
+                let live_from = dir * travel * memory.live_start;
+                let live_cur = live_from * (1.0 - progress);
+                live_motion = compositor.map(|comp| {
+                    let end = if live_clock { self.along(-live_from) } else { [0.0, 0.0] };
+                    (comp, (self.along(live_from), end))
+                });
+                Some(live_cur)
+            }
+            PageMotion::SwipeSlide { direction, progress, from_below, compositor } => {
+                let sign = if direction == std::cmp::Ordering::Greater { dir } else { -dir };
+                let old = if from_below { below.as_ref() } else { memory.leaving.as_ref() };
+                let old_cur = -sign * extent * progress;
+                let old_ends = (
+                    if from_below { self.along(-dir * extent) } else { [0.0, 0.0] },
+                    self.along(dir),
+                );
+                let live_cur = sign * extent * (1.0 - progress);
+                let live_ends = (
+                    if from_below { [0.0, 0.0] } else { self.along(-dir * extent) },
+                    self.along(dir),
+                );
+                ctx.with_clip_id(clip, |ctx| {
+                    if let Some((old_key, region)) = old {
+                        let at = self.page_layer(ctx, *old_key, old_cur);
+                        if let Some(comp) = compositor {
+                            self.declare_slide(ctx, (*old_key, at), comp, pane, old_ends);
+                        }
+                        self.replay_page(ctx, region, *old_key, at);
+                    }
+                });
+                live_motion = compositor.map(|comp| (comp, live_ends));
+                Some(live_cur)
             }
         };
         let start = ctx.command_count();
+        let (hit_start, a11y_start) = (ctx.out.hits.len(), ctx.out.a11y_len());
         let layer = live.map(|offset| {
-            let layer = self.layer(ctx, "layer", offset);
-            if let Some((comp, lead, from_below)) = live_motion {
-                let ends = match comp {
-                    SlideCompositor::Transition { .. } => (self.along(lead), [0.0, 0.0]),
-                    SlideCompositor::Settle(_) | SlideCompositor::Live => (
-                        if from_below { [0.0, 0.0] } else { self.along(-dir * extent) },
-                        self.along(dir),
-                    ),
-                };
-                self.declare_slide(ctx, ("layer", layer), comp, pane, ends);
+            let layer = self.page_layer(ctx, self.page.key, offset);
+            if let Some((comp, ends)) = live_motion {
+                self.declare_slide(ctx, (self.page.key, layer), comp, pane, ends);
             }
             (ctx.transform, ctx.clip) = (layer, clip);
             ctx.set_entering(true);
@@ -541,7 +616,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             layer
         });
         PageScope {
-            saved, start, motion: page_motion, layer, clip,
+            saved, start, hit_start, a11y_start, motion: page_motion, layer, clip,
             leaving: memory.leaving.filter(|_| matches!(page_motion, PageMotion::Uncover(_))),
             pane,
         }
@@ -550,25 +625,28 @@ impl<K: Eq + Hash> PageStack<'_, K> {
     pub fn end<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, scope: PageScope) {
         (ctx.transform, ctx.clip) = (scope.saved.0, scope.saved.1);
         ctx.set_entering(scope.saved.2);
+        if scope.motion != PageMotion::Rest && let Some(layer) = scope.layer {
+            ctx.out.record_transform_bands(scope.hit_start..ctx.out.hits.len(), scope.a11y_start..ctx.out.a11y_len(), layer, scope.pane);
+        }
         match scope.motion {
             PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start, scope.pane); },
-            PageMotion::Slide { compositor: Some(_), .. } => {
+            PageMotion::Slide { .. } | PageMotion::SwipeSlide { .. } => {
                 if !ctx.in_motion() && let Some(layer) = scope.layer {
                     ctx.record_page_on(self.stack, self.page.key, scope.start, layer, scope.pane);
                 }
             }
-            PageMotion::Uncover(progress) => if let Some(leaving) = &scope.leaving {
+            PageMotion::Uncover(progress) => if let Some((leaving_key, leaving)) = &scope.leaving {
                 let dir = if self.swipe.is_rtl() && !self.look.transition().vertical() { -1.0 } else { 1.0 };
                 ctx.with_clip_id(scope.clip, |ctx| {
                     self.dim(ctx, scope.pane, 1.0 - progress);
-                    let at = self.layer(ctx, "leaving", dir * self.extent(scope.pane) * progress);
+                    let at = self.page_layer(ctx, *leaving_key, dir * self.extent(scope.pane) * progress);
                     if let Some(cover) = self.look.cover() {
                         ctx.with_transform(at, |ctx| self.paint_cover(ctx, scope.pane, cover));
                     }
-                    self.replay_on(ctx, leaving, "leaving", at);
+                    self.replay_page(ctx, leaving, *leaving_key, at);
                 });
             },
-            PageMotion::Cover(_) | PageMotion::Slide { compositor: None, .. } => {}
+            PageMotion::Cover(_) => {}
         }
     }
 }
@@ -1531,8 +1609,9 @@ mod tests {
             let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
             let stack = PageStack { stack: 1, page: DialogPage { key, direction, transform: TransformId::ROOT }, swipe: PageSwipe::Rest, look: transition.with_cover(cover), pool: &pool, key: |k| k };
             stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(Rect::new(10.0 * key as f32, 10.0, 50.0, 20.0)).fill(dim).finish());
-            let offset = |role: &str| out.transforms.iter().find(|t| t.id == pool.id_for(crate::hash_key((1u64, role)))).map(|t| t.translation);
-            (offset("layer"), offset("below"), offset("leaving"))
+            let offset = |page_key: u64| out.transforms.iter().find(|t| t.id == pool.id_for(crate::hash_key((1u64, "page", page_key)))).map(|t| t.translation);
+            let other = if key == 1 { 2 } else { 1 };
+            (offset(key), offset(other), (key == 1).then(|| offset(2)).flatten())
         };
         let over = RefCell::new(ControlTransitions::<u8>::new());
         frame(&over, StackTransition::Over, 1, std::cmp::Ordering::Equal, 0);
@@ -1652,8 +1731,8 @@ mod tests {
             };
             stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(pane).fill(Color::WHITE).finish());
             transitions.borrow_mut().set_current_owner(None);
-            let offset = |role: &str| builder.transforms.iter().find(|t| t.id == pool.id_for(crate::hash_key((7u64, role)))).map(|t| t.translation);
-            (offset("layer"), offset("leaving"))
+            let offset = |page_key: u64| builder.transforms.iter().find(|t| t.id == pool.id_for(crate::hash_key((7u64, "page", page_key)))).map(|t| t.translation);
+            (offset(page), offset(if page == 1 { 2 } else { 1 }))
         };
 
         let _ = build_stack(1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
@@ -1838,8 +1917,8 @@ mod tests {
             };
             let _ = run(1, std::cmp::Ordering::Equal, 0);
             let cover_out = run(2, std::cmp::Ordering::Greater, 1000 * MS);
-            let layer_tx = pool.id_for(crate::hash_key((3u64, "layer")));
-            let below_tx = pool.id_for(crate::hash_key((3u64, "below")));
+            let layer_tx = pool.id_for(crate::hash_key((3u64, "page", 2u64)));
+            let below_tx = pool.id_for(crate::hash_key((3u64, "page", 1u64)));
             let mut last_below = None;
             let mut shadow_idx = None;
             let mut backdrop_idx = None;
@@ -1867,7 +1946,7 @@ mod tests {
 
             let _ = run(2, std::cmp::Ordering::Greater, 2000 * MS);
             let uncover_out = run(1, std::cmp::Ordering::Less, 3000 * MS);
-            let leaving_tx = pool.id_for(crate::hash_key((3u64, "leaving")));
+            let leaving_tx = pool.id_for(crate::hash_key((3u64, "page", 2u64)));
             let mut u_shadow = None;
             let mut u_backdrop = None;
             let mut u_fg = None;
@@ -1903,7 +1982,7 @@ mod tests {
         };
         let _ = run_slide(1, std::cmp::Ordering::Equal, 0);
         let slide_out = run_slide(2, std::cmp::Ordering::Greater, 1050 * MS);
-        let below_tx = pool.id_for(crate::hash_key((9u64, "below")));
+        let below_tx = pool.id_for(crate::hash_key((9u64, "page", 1u64)));
         let below_cmds: Vec<_> = slide_out.list.commands.iter().filter(|c| c.transform() == below_tx).collect();
         assert!(!below_cmds.is_empty() && below_cmds.iter().all(|c| c.clip().is_some()), "Slide outgoing page must be clipped to pane");
     }
@@ -2016,16 +2095,17 @@ mod tests {
             };
             stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(pane).fill(page_color(page)).finish());
             transitions.borrow_mut().set_current_owner(None);
-            let tx_id = |role: &str| pool.id_for(crate::hash_key((11u64, role)));
-            let offset = |role: &str| builder.transforms.iter().find(|t| t.id == tx_id(role)).map(|t| t.translation[0]);
-            let color_on = |role: &str| {
-                let id = tx_id(role);
+            let tx_id = |page_key: u64| pool.id_for(crate::hash_key((11u64, "page", page_key)));
+            let offset = |page_key: u64| builder.transforms.iter().find(|t| t.id == tx_id(page_key)).map(|t| t.translation[0]);
+            let color_on = |page_key: u64| {
+                let id = tx_id(page_key);
                 builder.list.commands.iter().find_map(|cmd| match cmd {
                     DrawCmd::QuadSdf { fill, .. } if cmd.transform() == id => Some(*fill),
                     _ => None,
                 })
             };
-            (offset("layer"), offset("below"), color_on("below"))
+            let other = if page == 1 { 2 } else { 1 };
+            (offset(page), offset(other), color_on(other))
         };
 
         let _ = build_stack(1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
@@ -2132,9 +2212,10 @@ mod tests {
             };
             stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(pane).fill(page_color(page)).finish());
             transitions.borrow_mut().set_current_owner(None);
-            let tx_id = |role: &str| pool.id_for(crate::hash_key((stack_id, role)));
-            let offset = |role: &str| builder.transforms.iter().find(|t| t.id == tx_id(role)).map(|t| t.translation[0]);
-            (offset("layer"), offset("below"))
+            let tx_id = |page_key: u64| pool.id_for(crate::hash_key((stack_id, "page", page_key)));
+            let offset = |page_key: u64| builder.transforms.iter().find(|t| t.id == tx_id(page_key)).map(|t| t.translation[0]);
+            let other = if page == 1 { 2 } else { 1 };
+            (offset(page), offset(other))
         };
 
         let _ = build_stack(21, 1, std::cmp::Ordering::Equal, PageSwipe::Rest.with_rtl(true), 0);
@@ -2276,14 +2357,34 @@ mod tests {
         assert!(!state.results().has_scroll_gesture(), "lifting the fingers later cannot settle back to where they scrolled");
         assert_eq!(state.results().offset_y(), 0.0);
 
-        let area = Some((binding.scroll_id, binding.transform_id, binding.max_scroll_y));
-        let _ = state.results_mut().handle_pointer::<()>(&crate::PointerEvent::touch(1, crate::PointerPhase::Down, [10.0, 60.0], [300.0, 200.0], 2_000_000), area);
-        let _ = state.results_mut().handle_pointer::<()>(&crate::PointerEvent::touch(1, crate::PointerPhase::Move, [10.0, 20.0], [300.0, 200.0], 9_000_000), None);
+        struct SearchComp;
+        impl crate::Component for SearchComp {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = (&'a mut SearchDialogState, crate::ScrollBinding);
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+            fn scroll_area(ctx: &Self::EventCtx<'_>, target: &u8) -> Option<crate::ScrollBinding> { (*target == 1).then_some(ctx.1) }
+            fn scroll_view<'a, 'b>(&'a mut self, ctx: &'a mut Self::EventCtx<'b>, target: &u8) -> Option<&'a mut crate::ScrollView> {
+                (*target == 1).then_some(ctx.0.results_mut())
+            }
+        }
+        let mut components = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        components.push(SearchComp);
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push_scroll_viewport(binding.viewport_rect, binding.scroll_id, 0, 1);
+        let hit = || Some((crate::RoutedHit { owner: 0, target: 1 }, binding.viewport_rect));
+        let _ = components.route_mounted_pointer(&mut (&mut state, binding), &hits, &[], crate::PointerEvent::touch(1, crate::PointerPhase::Down, [10.0, 60.0], [300.0, 200.0], 2_000_000), hit());
+        let _ = components.route_mounted_pointer(&mut (&mut state, binding), &hits, &[], crate::PointerEvent::touch(1, crate::PointerPhase::Move, [10.0, 20.0], [300.0, 200.0], 9_000_000), hit());
         assert!(state.results().has_active_drag());
         state.reveal_selection();
         let update = state.sync_reveal::<()>();
         assert!(!state.results().has_active_drag(), "a finger holding the list lets go of it, so lifting cannot hide the selection again");
         assert_eq!(update.effects_vec(), vec![crate::Effect::CancelFling(ScrollAreaKey(3))], "a change while the results are hidden still stops their fling");
+        let (up, _) = components.route_mounted_pointer(&mut (&mut state, binding), &hits, &[], crate::PointerEvent::touch(1, crate::PointerPhase::Up, [10.0, 20.0], [300.0, 200.0], 12_000_000), hit());
+        assert!(!up.effects_iter().any(|e| matches!(e, crate::Effect::StartFling(_))), "lifting after reveal does not fling the list");
 
         let _ = state.results_mut().handle_scroll::<()>(&crate::ScrollInput::new([10.0, 10.0], [0.0, 30.0], 10_000_000).with_gesture(crate::ScrollGesture::Stream, 10_000_000), binding);
         assert!(state.results_mut().scroll_release_due().is_some());
@@ -2458,5 +2559,349 @@ mod tests {
                 assert_eq!(clip.rect, layout.body, "result text run {text} is clipped to the results above the detail footer");
             }
         }
+    }
+
+    #[test]
+    fn page_stack_slide_retargets_mid_flight_tap_interrupts_without_jumping() {
+        use std::cell::RefCell;
+        use ctk_scene::Color;
+        use crate::PaintCtx;
+        use crate::style::{ControlTransitions, MotionTokens};
+
+        const MS: u64 = 1_000_000;
+        let motion = MotionTokens::DEFAULT;
+        let pane = Rect::new(0.0, 0.0, 400.0, 600.0);
+        let pool = StableTransformPool::<u64>::new();
+        let look = StackLook::Slide { vertical: false, radii: Radii::ZERO };
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let build_stack = |page: u64, dir: std::cmp::Ordering, now_ns: u64| {
+            transitions.borrow_mut().step(now_ns, |_| {});
+            transitions.borrow_mut().set_current_owner(Some(1));
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new(
+                [400.0, 600.0],
+                1.0,
+                false,
+                crate::InteractionSnapshot::empty(),
+                ctk_scene::CornerCurve::SQUIRCLE,
+            );
+            let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
+            let stack = PageStack {
+                stack: 29,
+                page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                swipe: PageSwipe::Rest,
+                look,
+                pool: &pool,
+                key: |k| k,
+            };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| {
+                ctx.declare(pane).fill(Color::rgba(page as f32 * 0.2, 0.4, 0.8, 1.0)).finish()
+            });
+            transitions.borrow_mut().set_current_owner(None);
+            let tx_id = |page_key: u64| pool.id_for(crate::hash_key((29u64, "page", page_key)));
+            let offset = |page_key: u64| builder.transforms.iter().find(|t| t.id == tx_id(page_key)).map(|t| t.translation[0]);
+            (offset(1), offset(2), offset(3))
+        };
+
+        let _ = build_stack(1, std::cmp::Ordering::Equal, 0);
+        let _ = build_stack(2, std::cmp::Ordering::Greater, 10 * MS);
+        let (mid_a, mid_b, _) = build_stack(2, std::cmp::Ordering::Greater, 90 * MS);
+        let (mid_b, mid_a) = (mid_b.expect("incoming B mid-slide"), mid_a.expect("outgoing A mid-slide"));
+        assert!(mid_b > 10.0 && mid_b < 390.0 && mid_a < -10.0 && mid_a > -390.0);
+
+        let (rev_a0, rev_b0, _) = build_stack(1, std::cmp::Ordering::Less, 90 * MS);
+        let (rev_a0, rev_b0) = (rev_a0.expect("returning A at interrupt"), rev_b0.expect("outgoing B at interrupt"));
+        assert!((rev_b0 - mid_b).abs() < 0.5, "outgoing B must not jump on reversal: {mid_b} -> {rev_b0}");
+        assert!((rev_a0 - mid_a).abs() < 0.5, "returning A must not jump on reversal: {mid_a} -> {rev_a0}");
+        assert!(((rev_b0 - rev_a0) - 400.0).abs() < 0.5);
+
+        let (rev_a1, rev_b1, _) = build_stack(1, std::cmp::Ordering::Less, 170 * MS);
+        let (rev_a1, rev_b1) = (rev_a1.expect("returning A mid-reversal"), rev_b1.expect("outgoing B mid-reversal"));
+        assert!(rev_a1 > rev_a0 && rev_a1 < 0.0 && rev_b1 > rev_b0 && rev_b1 < 400.0);
+        assert!(((rev_b1 - rev_a1) - 400.0).abs() < 0.5);
+
+        let (done_a, done_b, _) = build_stack(1, std::cmp::Ordering::Less, 400 * MS);
+        assert_eq!((done_a, done_b), (None, None));
+
+        let _ = build_stack(2, std::cmp::Ordering::Greater, 500 * MS);
+        let (_, chain_b, _) = build_stack(2, std::cmp::Ordering::Greater, 580 * MS);
+        let chain_b = chain_b.expect("incoming B before chain");
+        let (_, chain_b0, chain_c0) = build_stack(3, std::cmp::Ordering::Greater, 580 * MS);
+        let (chain_c0, chain_b0) = (chain_c0.expect("incoming C"), chain_b0.expect("outgoing B on chain"));
+        assert!((chain_b0 - chain_b).abs() < 0.5, "outgoing B must not jump on forward chain: {chain_b} -> {chain_b0}");
+        assert!(((chain_c0 - chain_b0) - 400.0).abs() < 0.5, "C enters edge-to-edge behind B: {chain_b0} vs {chain_c0}");
+    }
+
+    #[test]
+    fn page_stack_slide_transforms_and_clips_hits_and_a11y_bounds() {
+        use std::cell::RefCell;
+        use ctk_scene::Color;
+        use crate::PaintCtx;
+        use crate::style::{ControlTransitions, MotionTokens};
+
+        const MS: u64 = 1_000_000;
+        let motion = MotionTokens::DEFAULT;
+        let pane = Rect::new(0.0, 0.0, 395.0, 400.0);
+        let back_rect = Rect::new(0.0, 0.0, 395.0, 44.0);
+        let pool = StableTransformPool::<u64>::new();
+        let look = StackLook::Slide { vertical: false, radii: Radii::ZERO };
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let assemble_and_sample = |subtree: &crate::RetainedSubtree<u8, u8>, at_ns: u64| {
+            let mut assembly = crate::SceneAssembly::<u8, u8>::new(
+                pool.build_tree(),
+                [395.0, 400.0],
+                1.0,
+                0.0,
+                ctk_scene::CornerCurve::SQUIRCLE,
+            );
+            subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 1);
+            let mut motion = crate::CompositorMotionState::new();
+            let (scene, hits) = assembly.finalize(
+                [395.0, 400.0],
+                1,
+                true,
+                at_ns,
+                &mut crate::PodDamageTracker::default(),
+                &mut motion,
+            );
+            let mut tree = crate::TreeBuilder::new(accesskit::NodeId(1), accesskit::NodeId(1));
+            let mut bounds = std::collections::HashMap::new();
+            subtree.emit_declared_a11y(
+                [0.0, 0.0],
+                |tx| scene.transforms.get(tx).map(|n| n.translation),
+                &[],
+                &mut tree,
+                &mut bounds,
+            );
+            let update = tree.finish(accesskit::Node::new(accesskit::Role::Window)).update;
+            (scene, motion, hits, update, bounds)
+        };
+        let build = |page: u64, dir: std::cmp::Ordering, now_ns: u64| {
+            transitions.borrow_mut().step(now_ns, |_| {});
+            transitions.borrow_mut().set_current_owner(Some(1));
+            let mut builder = crate::SubtreeBuilder::<u8, u8>::new(
+                [395.0, 400.0],
+                1.0,
+                true,
+                crate::InteractionSnapshot::empty(),
+                ctk_scene::CornerCurve::SQUIRCLE,
+            );
+            let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
+            let stack = PageStack {
+                stack: 31,
+                page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                swipe: PageSwipe::Rest,
+                look,
+                pool: &pool,
+                key: |k| k,
+            };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| {
+                ctx.declare(pane).fill(Color::rgba(0.2, 0.4, 0.8, 1.0)).finish();
+                if page == 2 {
+                    ctx.hit(back_rect, 9);
+                    let mut node = accesskit::Node::new(accesskit::Role::MenuItem);
+                    node.set_bounds(accesskit::Rect::new(
+                        f64::from(back_rect.x),
+                        f64::from(back_rect.y),
+                        f64::from(back_rect.max_x()),
+                        f64::from(back_rect.max_y()),
+                    ));
+                    ctx.a11y(Some(accesskit::NodeId(1)), accesskit::NodeId(90), || node);
+                }
+            });
+            transitions.borrow_mut().set_current_owner(None);
+            let subtree = builder.finish(1, None, pane, false, |_| 1);
+            let initial = assemble_and_sample(&subtree, now_ns);
+            (subtree, initial)
+        };
+
+        let _ = build(1, std::cmp::Ordering::Equal, 0);
+        let (cached_subtree, (mut comp_scene, comp_motion, mut comp_hits, comp_update, comp_bounds)) =
+            build(2, std::cmp::Ordering::Greater, 10 * MS);
+        let mut live_motion = crate::CompositorMotionState::new();
+        live_motion.sync_from(&comp_motion);
+        let a11y_rect = |update: &accesskit::TreeUpdate| {
+            update.nodes.iter().find(|(id, _)| *id == accesskit::NodeId(90)).and_then(|(_, n)| n.bounds())
+        };
+        assert!(comp_hits.hit_test_owned([200.0, 22.0]).is_none(), "offscreen Back must not fire at slide start");
+        assert!(a11y_rect(&comp_update).is_none_or(|b| (b.x1 - b.x0) <= 0.5), "offscreen Back a11y bounds must be clipped empty");
+
+        let mut step_compositor = |at_ns: u64| {
+            let _ = live_motion.apply_and_step(at_ns, &mut comp_scene);
+            let offsets = comp_scene.hit_regions.sample_transforms(&comp_scene.transforms);
+            let _ = comp_hits.set_transform_offsets(&offsets);
+            let mut update = comp_update.clone();
+            for (id, node) in &mut update.nodes {
+                if let Some(tb) = comp_bounds.get(id) {
+                    tb.apply(node, |_| None, |tx| comp_hits.transform_offset(tx));
+                }
+            }
+            (comp_hits.clone(), comp_scene.hit_regions.opaque_hit_sampled([250.0, 22.0], false, &[], &offsets).is_some(), a11y_rect(&update))
+        };
+
+        let (comp_hits_mid, comp_opaque_mid, comp_a11y_mid) = step_compositor(90 * MS);
+        assert!(comp_opaque_mid, "compositor-only hit_regions must become opaque at mid-slide without reassembly");
+        let (_, _, cached_hits_mid, cached_upd_mid, _) = assemble_and_sample(&cached_subtree, 90 * MS);
+        let (_, _, fresh_hits_mid, fresh_upd_mid, _) = build(2, std::cmp::Ordering::Greater, 90 * MS).1;
+        for (hits_mid, a11y_mid) in [
+            (comp_hits_mid, comp_a11y_mid),
+            (cached_hits_mid, a11y_rect(&cached_upd_mid)),
+            (fresh_hits_mid, a11y_rect(&fresh_upd_mid)),
+        ] {
+            assert!(hits_mid.hit_test_owned([10.0, 22.0]).is_none(), "left margin before sliding Window must not hit Back");
+            assert_eq!(hits_mid.hit_test_owned([250.0, 22.0]).map(|(_, _, t, _)| *t), Some(9));
+            let b_mid = a11y_mid.expect("mid-slide Back a11y bounds");
+            assert!(b_mid.x0 > 20.0 && b_mid.x1 <= 395.5, "mid-slide a11y bounds follow slide and clip to pane: {b_mid:?}");
+        }
+
+        let (comp_hits_end, _, comp_a11y_end) = step_compositor(400 * MS);
+        let (_, _, cached_hits_end, cached_upd_end, _) = assemble_and_sample(&cached_subtree, 400 * MS);
+        let (_, _, fresh_hits_end, fresh_upd_end, _) = build(2, std::cmp::Ordering::Greater, 400 * MS).1;
+        for (hits_end, a11y_end) in [
+            (comp_hits_end, comp_a11y_end),
+            (cached_hits_end, a11y_rect(&cached_upd_end)),
+            (fresh_hits_end, a11y_rect(&fresh_upd_end)),
+        ] {
+            assert_eq!(hits_end.hit_test_owned([10.0, 22.0]).map(|(_, _, t, _)| *t), Some(9));
+            let b_end = a11y_end.expect("settled Back a11y bounds");
+            assert!((b_end.x0 - 0.0).abs() < 0.5 && (b_end.x1 - 395.0).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn page_stack_interrupted_committed_and_cancelled_swipes_seed_page_history() {
+        use std::cell::RefCell;
+        use ctk_scene::Color;
+        use crate::PaintCtx;
+        use crate::style::{ControlTransitions, MotionTokens};
+
+        const MS: u64 = 1_000_000;
+        let pane = Rect::new(0.0, 0.0, 395.0, 400.0);
+        let motion = MotionTokens::DEFAULT;
+        let look = StackLook::Slide { vertical: false, radii: Radii::ZERO };
+        let spec = crate::SettleSpec::stops(vec![0.0, pane.width], crate::SpringParams::new(0.9, 1.0, 360.0), 300.0);
+
+        let run_case = |transitions: &RefCell<ControlTransitions<u8>>, pool: &StableTransformPool<u64>, page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
+            transitions.borrow_mut().step(now_ns, |_| {});
+            transitions.borrow_mut().set_current_owner(Some(1));
+            let mut builder = crate::SubtreeBuilder::<u8, u8>::new([395.0, 400.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
+            let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(transitions, now_ns);
+            PageStack {
+                stack: 51,
+                page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                swipe,
+                look,
+                pool,
+                key: |k| k,
+            }.paint(&mut ctx, &motion, pane, |ctx, _| {
+                ctx.declare(pane).fill(Color::rgba(0.2, 0.4, 0.8, 1.0)).finish();
+            });
+            transitions.borrow_mut().set_current_owner(None);
+            let subtree = builder.finish(1, None, pane, false, |_| 1);
+            let mut assembly = crate::SceneAssembly::<u8, u8>::new(pool.build_tree(), [395.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 1);
+            let mut comp = crate::CompositorMotionState::new();
+            let (scene, _) = assembly.finalize([395.0, 400.0], 1, true, now_ns, &mut crate::PodDamageTracker::default(), &mut comp);
+            let page_x = |k: u64| scene.transforms.get(pool.id_for(crate::hash_key((51u64, "page", k)))).map(|n| n.translation[0]);
+            (page_x(1), page_x(2))
+        };
+
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let pool = StableTransformPool::<u64>::new();
+        let _ = run_case(&transitions, &pool, 1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 10 * MS);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 500 * MS);
+
+        let mut swipe = crate::PageSwipeTrack::new();
+        swipe.press(2u64, 40.0, 1.0, 600 * MS, 600 * MS);
+        for step in 1..=12u64 {
+            let t = (600 + step * 16) * MS;
+            let _ = swipe.drag(&spec, 40.0 + 20.0 * step as f32, t, t, false);
+        }
+        let up_t = 820 * MS;
+        let up = crate::PointerEvent::from_source(crate::PointerSource::Touch { id: 1 }, crate::PointerPhase::Up, [280.0, 200.0], [395.0, 400.0], up_t).with_device_ns(up_t);
+        let _ = swipe.pointer(&spec, &up, 280.0, false);
+        let t_mid = up_t + 32 * MS;
+        let (x1_before, x2_before) = run_case(&transitions, &pool, 1, std::cmp::Ordering::Less, swipe.page_swipe_with_rtl(&1, false), t_mid);
+        let (x1_before, x2_before) = (x1_before.expect("page 1 x"), x2_before.expect("page 2 x"));
+        assert!(x2_before > 240.0 && x2_before < 390.0 && x1_before < -5.0, "mid committed return: {x1_before} {x2_before}");
+        let (x1_after, x2_after) = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, t_mid);
+        assert!(
+            (x2_after.unwrap_or(999.0) - x2_before).abs() < 0.5 && (x1_after.unwrap_or(999.0) - x1_before).abs() < 0.5,
+            "reversing committed Back must continue from ({x1_before}, {x2_before}), got ({x1_after:?}, {x2_after:?})",
+        );
+        let t_second = t_mid + 38 * MS;
+        let (x1_second_pre, x2_second_pre) = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, t_second);
+        let (x1_second_post, x2_second_post) = run_case(&transitions, &pool, 1, std::cmp::Ordering::Less, PageSwipe::Rest, t_second);
+        assert!(
+            (x2_second_post.unwrap_or(999.0) - x2_second_pre.unwrap_or(-999.0)).abs() < 0.5
+                && (x1_second_post.unwrap_or(999.0) - x1_second_pre.unwrap_or(-999.0)).abs() < 0.5,
+            "second reversal must retire earlier swipe and stay continuous: ({x1_second_pre:?}, {x2_second_pre:?}) -> ({x1_second_post:?}, {x2_second_post:?})",
+        );
+
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let pool = StableTransformPool::<u64>::new();
+        let _ = run_case(&transitions, &pool, 1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 10 * MS);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 500 * MS);
+        let mut late_swipe = crate::PageSwipeTrack::new();
+        late_swipe.press(2u64, 40.0, 1.0, 600 * MS, 600 * MS);
+        let _ = late_swipe.drag(&spec, 80.0, 616 * MS, 616 * MS, false);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, late_swipe.page_swipe_with_rtl(&2, false), 616 * MS);
+        let _ = late_swipe.drag(&spec, 280.0, 680 * MS, 680 * MS, false);
+        let up_t = 700 * MS;
+        let up = crate::PointerEvent::from_source(crate::PointerSource::Touch { id: 1 }, crate::PointerPhase::Up, [280.0, 200.0], [395.0, 400.0], up_t).with_device_ns(up_t);
+        let _ = late_swipe.pointer(&spec, &up, 280.0, false);
+        transitions.borrow_mut().handoff_page_swipe(&1, 51, Some(crate::PageSwipeHandoff {
+            settle: late_swipe.settle(), from_page: Some(2), committed: true,
+        }));
+        let (lx1, _) = run_case(&transitions, &pool, 1, std::cmp::Ordering::Less, PageSwipe::Rest, up_t + 600 * MS);
+        assert!(lx1.unwrap_or(0.0).abs() < 0.5, "handoff without release build must settle page 1 at x=0, got {lx1:?}");
+
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let pool = StableTransformPool::<u64>::new();
+        let _ = run_case(&transitions, &pool, 1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 10 * MS);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 500 * MS);
+
+        let mut cancel_swipe = crate::PageSwipeTrack::new();
+        cancel_swipe.press(2u64, 40.0, 1.0, 600 * MS, 600 * MS);
+        for step in 1..=8u64 {
+            let t = (600 + step * 16) * MS;
+            let _ = cancel_swipe.drag(&spec, 40.0 + 137.0 * step as f32 / 8.0, t, t, false);
+        }
+        assert!(cancel_swipe.cancel(&spec, 744 * MS, false));
+        let t_c = 760 * MS;
+        let (cx1_before, cx2_before) = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, cancel_swipe.page_swipe_with_rtl(&2, false), t_c);
+        let (cx1_before, cx2_before) = (cx1_before.expect("page 1 x"), cx2_before.expect("page 2 x"));
+        assert!(cx2_before > 40.0 && cx2_before < 137.0, "mid cancel return: {cx1_before} {cx2_before}");
+        let (cx1_after, cx2_after) = run_case(&transitions, &pool, 1, std::cmp::Ordering::Less, PageSwipe::Rest, t_c);
+        assert!(
+            (cx2_after.unwrap_or(999.0) - cx2_before).abs() < 0.5 && (cx1_after.unwrap_or(999.0) - cx1_before).abs() < 0.5,
+            "tapping Back during cancelled swipe must continue from ({cx1_before}, {cx2_before}), got ({cx1_after:?}, {cx2_after:?})",
+        );
+
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let pool = StableTransformPool::<u64>::new();
+        let _ = run_case(&transitions, &pool, 1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 10 * MS);
+        let _ = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 500 * MS);
+
+        let mut delayed = crate::PageSwipeTrack::new();
+        delayed.press(2u64, 40.0, 1.0, 600 * MS, 600 * MS);
+        for step in 1..=12u64 {
+            let t = (600 + step * 16) * MS;
+            let _ = delayed.drag(&spec, 40.0 + 20.0 * step as f32, t, t, false);
+        }
+        let up_t = 820 * MS;
+        let up = crate::PointerEvent::from_source(crate::PointerSource::Touch { id: 1 }, crate::PointerPhase::Up, [280.0, 200.0], [395.0, 400.0], up_t).with_device_ns(up_t);
+        let _ = delayed.pointer(&spec, &up, 280.0, false);
+        let t_settled = up_t + 600 * MS;
+        let (dx1_before, dx2_before) = run_case(&transitions, &pool, 2, std::cmp::Ordering::Greater, delayed.page_swipe_with_rtl(&2, false), t_settled);
+        assert!(dx1_before.unwrap_or(999.0).abs() < 0.5 && (dx2_before.unwrap_or(0.0) - 395.0).abs() < 0.5, "settled before route: {dx1_before:?} {dx2_before:?}");
+        let (dx1_after, _) = run_case(&transitions, &pool, 1, std::cmp::Ordering::Less, PageSwipe::Rest, t_settled);
+        assert!(
+            dx1_after.unwrap_or(0.0).abs() < 0.5,
+            "delayed Back after settlement must stay at x=0, not restart at {dx1_after:?}",
+        );
     }
 }

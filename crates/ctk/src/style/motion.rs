@@ -227,19 +227,55 @@ pub(crate) trait TransitionResolver {
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
     fn remember_ring(&self, key: u64, ring: RingShape);
     fn sync_list(&self, list: u64, entries: &[(u64, f32)]) -> Option<Vec<(u64, f32)>>;
-    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering, now_ns: u64, animate: bool) -> PageMemory;
+    fn sync_page_stack(&self, sync: PageStackSync) -> PageMemory;
     fn reduced_motion(&self) -> bool;
     fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSwipeHandoff {
+    pub settle: crate::DragSettle,
+    pub from_page: Option<u64>,
+    pub committed: bool,
+}
+
+impl PageSwipeHandoff {
+    pub const fn from_below(self, current_page: u64) -> bool {
+        !(self.committed && !matches!(self.from_page, Some(page) if page == current_page))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PageStackSync {
+    pub stack: u64,
+    pub page: u64,
+    pub direction: std::cmp::Ordering,
+    pub now_ns: u64,
+    pub animate: bool,
+    pub reduced: bool,
+    pub slide_curve: Option<Transition>,
+    pub started_ns: Option<u64>,
+    pub extent: f32,
+    pub swipe: Option<PageSwipeHandoff>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SlidingPage {
+    pub key: u64,
+    pub region: Arc<crate::paint::PaintedRegion>,
+    pub start: f32,
+    pub end: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PageMemory {
-    pub below: Option<Arc<crate::paint::PaintedRegion>>,
-    pub leaving: Option<Arc<crate::paint::PaintedRegion>>,
+    pub below: Option<(u64, Arc<crate::paint::PaintedRegion>)>,
+    pub leaving: Option<(u64, Arc<crate::paint::PaintedRegion>)>,
     pub changed: bool,
     pub direction: Option<std::cmp::Ordering>,
-    pub previous: u64,
     pub started_ns: Option<u64>,
+    pub live_start: f32,
+    pub outgoing: Vec<SlidingPage>,
 }
 
 const PAGE_HISTORY: usize = 8;
@@ -249,43 +285,99 @@ struct PageHistory {
     page: u64,
     painted: Option<Arc<crate::paint::PaintedRegion>>,
     below: Vec<(u64, Arc<crate::paint::PaintedRegion>)>,
-    leaving: Option<Arc<crate::paint::PaintedRegion>>,
+    leaving: Option<(u64, Arc<crate::paint::PaintedRegion>)>,
     direction: Option<std::cmp::Ordering>,
-    previous: u64,
     started_ns: Option<u64>,
+    live_start: f32,
+    outgoing: Vec<SlidingPage>,
+    handoff: Option<PageSwipeHandoff>,
 }
 
 impl PageHistory {
-    fn show(&mut self, page: u64, direction: std::cmp::Ordering, now_ns: u64, animate: bool) -> PageMemory {
-        let changed = self.page != page;
-        if !animate {
-            self.started_ns = None;
-        }
+    fn clear_slide(&mut self) {
+        (self.started_ns, self.live_start) = (None, 0.0);
+        self.outgoing.clear();
+    }
+
+    fn show(&mut self, sync: PageStackSync) -> PageMemory {
+        let PageStackSync { page, direction, now_ns, animate, reduced, slide_curve, started_ns, extent, swipe, .. } = sync;
+        let (changed, sample_at) = (self.page != page, started_ns.unwrap_or(now_ns));
+        let prev_progress = self.started_ns
+            .and_then(|start| slide_curve.and_then(|curve| curve.progress(sample_at.saturating_sub(start))));
+        let prev_swipe = if animate {
+            if changed { self.handoff.take() } else { None }
+        } else {
+            self.handoff = swipe;
+            None
+        };
+        if !animate || (!changed && prev_progress.is_none()) { self.clear_slide(); }
         if changed {
-            (self.direction, self.previous) = (Some(direction), self.page);
-            self.started_ns = animate.then_some(now_ns);
+            let (mut active_outgoing, mut resumed_start) = (Vec::new(), None);
+            let mut collect = |key: u64, region: Arc<crate::paint::PaintedRegion>, pos: f32| {
+                if pos.abs() >= 1.0 - 1e-3 { return; }
+                if key == page { resumed_start = Some(pos); } else { active_outgoing.push((key, region, pos)); }
+            };
+            let cur_live = if let Some(sw) = prev_swipe.filter(|_| animate) {
+                let p = ((if reduced { sw.settle.reduced() } else { sw.settle }).sample(sample_at) / extent.max(1.0)).clamp(0.0, 1.0);
+                let (live_pos, comp) = if sw.from_below(self.page) {
+                    (p, self.below.last().cloned().map(|(k, r)| (k, r, -(1.0 - p))))
+                } else {
+                    (-(1.0 - p), self.leaving.clone().map(|(k, r)| (k, r, p)))
+                };
+                if let Some((k, r, pos)) = comp { collect(k, r, pos); }
+                live_pos
+            } else if animate {
+                for e in self.outgoing.drain(..) {
+                    collect(e.key, e.region, prev_progress.map_or(e.end, |p| e.start + (e.end - e.start) * p));
+                }
+                prev_progress.map_or(0.0, |p| self.live_start * (1.0 - p))
+            } else {
+                self.outgoing.clear();
+                0.0
+            };
+            let eff_dir = if direction == std::cmp::Ordering::Equal { page.cmp(&self.page) } else { direction };
+            let sign = if eff_dir == std::cmp::Ordering::Greater { 1.0 } else { -1.0 };
+            let old_page = self.page;
+            self.direction = Some(direction);
             let left = self.painted.take();
             self.leaving = None;
             match direction {
-                std::cmp::Ordering::Greater => {
-                    self.below.extend(left.map(|region| (self.page, region)));
+                std::cmp::Ordering::Greater => if let Some(region) = left.as_ref() {
+                    self.below.push((old_page, region.clone()));
                     if self.below.len() > PAGE_HISTORY { self.below.remove(0); }
                 }
                 std::cmp::Ordering::Less => {
-                    self.leaving = left;
+                    self.leaving = left.as_ref().map(|r| (old_page, r.clone()));
                     while self.below.pop().is_some_and(|(key, _)| key != page) {}
                 }
-                std::cmp::Ordering::Equal => self.leaving = left,
+                std::cmp::Ordering::Equal => { self.leaving = left.as_ref().map(|r| (old_page, r.clone())); }
+            }
+            if animate {
+                let new_live_start = resumed_start.unwrap_or(cur_live + sign);
+                let (shift, old_visible) = (-new_live_start, cur_live.abs() < 1.0 - 1e-3);
+                if new_live_start.abs() <= 1e-3 && active_outgoing.is_empty() && !old_visible {
+                    self.clear_slide();
+                } else {
+                    (self.started_ns, self.live_start) = (Some(sample_at), new_live_start);
+                    for (key, region, cur) in active_outgoing.drain(..) {
+                        let end = if (cur + shift).abs() < 1.0 - 1e-3 && cur.abs() > 1e-3 { cur.signum() } else { cur + shift };
+                        self.outgoing.push(SlidingPage { key, region, start: cur, end });
+                    }
+                    if let Some(region) = left && old_visible {
+                        self.outgoing.push(SlidingPage { key: old_page, region, start: cur_live, end: cur_live + shift });
+                    }
+                }
             }
             self.page = page;
         }
         PageMemory {
-            below: self.below.last().map(|(_, region)| region.clone()),
+            below: self.below.last().cloned(),
             leaving: self.leaving.clone(),
             changed,
             direction: self.direction,
-            previous: self.previous,
             started_ns: self.started_ns,
+            live_start: self.live_start,
+            outgoing: self.outgoing.clone(),
         }
     }
 }
@@ -359,6 +451,15 @@ impl<O: Clone> ControlTransitions<O> {
             || self.settles.values().any(crate::DragSettle::is_moving)
     }
     pub fn active_count(&self) -> usize { self.tweens.len() + self.values.len() + self.surfaces.len() }
+    pub fn handoff_page_swipe(&mut self, owner: &O, stack: u64, handoff: Option<PageSwipeHandoff>)
+    where
+        O: std::hash::Hash,
+    {
+        if let Some(history) = self.pages.get_mut(&crate::tree::hash_key((owner, stack))) {
+            history.handoff = handoff;
+        }
+    }
+
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
@@ -370,6 +471,9 @@ impl<O: Clone> ControlTransitions<O> {
             self.fingers.clear();
             self.surfaces.clear();
             self.presses.clear();
+            for history in self.pages.values_mut() {
+                history.clear_slide();
+            }
             self.active_owners.clear();
         }
     }
@@ -772,12 +876,15 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         this.sync_list_for(&owner, crate::tree::hash_key((&owner, list)), entries)
     }
 
-    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering, now_ns: u64, animate: bool) -> PageMemory {
+    fn sync_page_stack(&self, sync: PageStackSync) -> PageMemory {
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return PageMemory::default() };
-        let key = crate::tree::hash_key((&owner, stack));
+        let key = crate::tree::hash_key((&owner, sync.stack));
         this.key_owners.insert(key, owner);
-        this.pages.entry(key).or_insert_with(|| PageHistory { page, ..PageHistory::default() }).show(page, direction, now_ns, animate)
+        this.pages
+            .entry(key)
+            .or_insert_with(|| PageHistory { page: sync.page, ..PageHistory::default() })
+            .show(sync)
     }
 
     fn reduced_motion(&self) -> bool { self.borrow().reduced_motion }

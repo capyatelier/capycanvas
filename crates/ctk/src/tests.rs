@@ -9,11 +9,11 @@ use ctk_scene::{
 use crate::dispatch::{CaptureAction, Effect, InputDispatcher};
 use crate::hit::{HitEntry, HitShape};
 use crate::{
-    CompositorMotionState, MouseButton, OwnedHits, PointerEvent, PointerPhase, PointerSource,
-    RetainedSubtree, RoutedHit, ScrollAreaKey, ScrollController,
-    ScrollHitOffset, ScrollView, SliderController, SliderGroup, SliderHit, SubtreeBuilder,
-    SubtreeSpliceTarget, SubtreeTransform, TOOLTIP_DELAY_NS, Tokens, Update, rect_bits,
-    slider_thumb_offset,
+    BuildInputs, CaptureTransition, Component, Components, CompositorMotionState, MouseButton,
+    OwnedHits, PaintCtx, PointerEvent, PointerPhase, PointerSource, RetainedSubtree, RoutedHit,
+    ScrollAreaKey, ScrollHitOffset, ScrollView, SliderController, SliderGroup, SliderHit,
+    SubtreeBuilder, SubtreeSpliceTarget, SubtreeTransform, TOOLTIP_DELAY_NS, Tokens, Update,
+    rect_bits, slider_thumb_offset,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,10 +184,84 @@ fn update_merge_keeps_every_effect_in_emission_order() {
     assert_eq!(update.effects_vec(), vec![Effect::CancelFling(area), Effect::ScrollTo(area, 2.0)]);
 }
 
+struct ScrollChainComp {
+    scroll: ScrollView,
+}
+
+impl Component for ScrollChainComp {
+    type Key = u8;
+    type Target = u8;
+    type Msg = ();
+    type BuildCtx<'a> = ();
+    type EventCtx<'a> = crate::ScrollBinding;
+
+    fn key(&self) -> u8 { 0 }
+    fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+    fn scroll_area(ctx: &Self::EventCtx<'_>, target: &u8) -> Option<crate::ScrollBinding> {
+        (*target == 1).then_some(*ctx)
+    }
+    fn scroll_view<'a, 'b>(&'a mut self, _: &'a mut Self::EventCtx<'b>, target: &u8) -> Option<&'a mut ScrollView> {
+        (*target == 1).then_some(&mut self.scroll)
+    }
+}
+
+pub(crate) struct ScrollChainHarness {
+    components: Components<ScrollChainComp>,
+    hits: OwnedHits<u8, u8>,
+    binding: crate::ScrollBinding,
+}
+
+impl ScrollChainHarness {
+    pub(crate) fn new(key: ScrollAreaKey, binding: crate::ScrollBinding, start_offset: f32) -> Self {
+        Self::with_hit_rect(key, binding, binding.viewport_rect, start_offset)
+    }
+
+    pub(crate) fn with_hit_rect(key: ScrollAreaKey, binding: crate::ScrollBinding, hit_rect: Rect, start_offset: f32) -> Self {
+        let mut scroll = ScrollView::new(key);
+        scroll.on_binding(binding);
+        scroll.sync_offset(start_offset, Some(binding.max_scroll_y));
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        components.push(ScrollChainComp { scroll });
+        let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push_scroll_viewport(hit_rect, binding.scroll_id, 0, 1);
+        Self { components, hits, binding }
+    }
+
+    pub(crate) fn route(&mut self, ev: PointerEvent) -> (Update<()>, CaptureTransition) {
+        self.route_with_scrolls(ev, &[])
+    }
+
+    pub(crate) fn route_with_scrolls(&mut self, ev: PointerEvent, scrolls: &[ScrollHitOffset]) -> (Update<()>, CaptureTransition) {
+        let hit = matches!(ev.phase, PointerPhase::Down | PointerPhase::Move | PointerPhase::Up)
+            .then(|| {
+                self.hits
+                    .hit_test_owned_for(ev.pos, ev.source)
+                    .map(|(_, owner, target, rect)| (RoutedHit { owner, target: *target }, rect))
+            })
+            .flatten();
+        self.components.route_mounted_pointer(&mut self.binding, &self.hits, scrolls, ev, hit)
+    }
+
+    pub(crate) fn cancel_now(&mut self, now_ns: u64) -> (Update<()>, CaptureTransition) {
+        self.components.cancel_capture_now(&mut self.binding, now_ns)
+    }
+
+    pub(crate) fn wheel(&mut self, input: &crate::ScrollInput) -> Option<Update<()>> {
+        self.components.route_wheel(&mut self.binding, &self.hits, &[], input)
+    }
+
+    pub(crate) fn scroll(&self) -> &ScrollView {
+        &self.components.get(&0).unwrap().scroll
+    }
+
+    pub(crate) fn has_capture(&self) -> bool {
+        self.components.has_capture()
+    }
+}
+
 #[test]
 fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     let area = ScrollAreaKey(42);
-    let mut scroll = ScrollController::new(area);
     let mut transforms = TransformTree::new();
     let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let mut scrolls = ScrollTree::new();
@@ -197,28 +271,41 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
         viewport_size: Size::new(200.0, 200.0),
         transform: tx,
     });
+    let binding = crate::ScrollBinding {
+        built_offset_y: 0.0,
+        scroll_id: sid,
+        transform_id: tx,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        max_scroll_y: 400.0,
+        axis: contact_gestures::Axis::Vertical,
+    };
+    let mut harness = ScrollChainHarness::with_hit_rect(area, binding, Rect::new(0.0, 0.0, 200.0, 250.0), 0.0);
 
-    let down = scroll.begin_drag::<()>(sid, Some(tx), 400.0, &PointerEvent::touch(1, PointerPhase::Down, [50.0, 100.0], [200.0; 2], 1_000_000));
+    let (down, _) = harness.route(PointerEvent::touch(1, PointerPhase::Down, [50.0, 100.0], [200.0; 2], 1_000_000));
     assert!(down.consumed);
-    let small = scroll.move_drag::<()>(&PointerEvent::touch(1, PointerPhase::Move, [50.0, 98.0], [200.0; 2], 5_000_000));
+    assert!(down.effects_vec().is_empty());
+    let (small, _) = harness.route(PointerEvent::touch(1, PointerPhase::Move, [50.0, 98.0], [200.0; 2], 5_000_000));
     assert!(small.effects_vec().is_empty());
-    let up = scroll.end_drag::<()>(&PointerEvent::touch(1, PointerPhase::Up, [50.0, 98.0], [200.0; 2], 10_000_000));
+    let (up, _) = harness.route(PointerEvent::touch(1, PointerPhase::Up, [50.0, 98.0], [200.0; 2], 10_000_000));
     assert!(up.intents_vec().is_empty());
     assert!(!up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))));
 
-    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, &PointerEvent::touch(1, PointerPhase::Down, [50.0, 200.0], [200.0; 2], 20_000_000));
-    let mv = scroll.move_drag::<()>(&PointerEvent::touch(1, PointerPhase::Move, [50.0, 140.0], [200.0; 2], 36_000_000));
+    let _ = harness.route(PointerEvent::touch(1, PointerPhase::Down, [50.0, 200.0], [200.0; 2], 20_000_000));
+    let (mv, _) = harness.route(PointerEvent::touch(1, PointerPhase::Move, [50.0, 140.0], [200.0; 2], 36_000_000));
     assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0)]);
-    let up_fling = scroll.end_drag::<()>(&PointerEvent::touch(1, PointerPhase::Up, [50.0, 140.0], [200.0; 2], 40_000_000));
+    let (up_fling, _) = harness.route(PointerEvent::touch(1, PointerPhase::Up, [50.0, 140.0], [200.0; 2], 40_000_000));
     assert!(up_fling.intents_vec().is_empty());
     let Some(Effect::StartFling(fling)) = up_fling.effects_iter().last().cloned() else { panic!("scroll fling") };
     assert_eq!(fling.key, area);
     assert_eq!(fling.scroll_id, sid);
 
-    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, &PointerEvent::touch(1, PointerPhase::Down, [50.0, 200.0], [200.0; 2], 50_000_000));
-    let cancel = scroll.cancel_drag::<()>();
+    let _ = harness.route(PointerEvent::touch(1, PointerPhase::Down, [50.0, 200.0], [200.0; 2], 50_000_000));
+    let _ = harness.route(PointerEvent::touch(1, PointerPhase::Move, [50.0, 180.0], [200.0; 2], 58_000_000));
+    assert!(harness.scroll().has_active_drag());
+    let (cancel, _) = harness.cancel_now(60_000_000);
     assert!(cancel.effects_vec().is_empty());
-    assert!(!scroll.has_active_drag());
+    assert!(!harness.scroll().has_active_drag());
+    assert!(!harness.has_capture());
 }
 
 #[test]
@@ -233,16 +320,24 @@ fn touch_scroll_velocity_follows_device_times_when_moves_arrive_in_one_ui_tick()
         viewport_size: Size::new(200.0, 200.0),
         transform: tx,
     });
+    let binding = crate::ScrollBinding {
+        built_offset_y: 0.0,
+        scroll_id: sid,
+        transform_id: tx,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        max_scroll_y: 1800.0,
+        axis: contact_gestures::Axis::Vertical,
+    };
     let touch = |phase, y: f32, device_ms: u64, ui_ms: u64| PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [50.0, y], [200.0, 200.0], ui_ms * 1_000_000)
         .with_device_ns(device_ms * 1_000_000);
     let fling = |update: Update<()>| update.effects_iter().find_map(|effect| match effect { Effect::StartFling(fling) => Some(fling.velocity_y), _ => None });
     for (lift_ms, expected) in [(88, Some(500.0)), (200, None)] {
-        let mut scroll = ScrollController::new(area);
-        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, 300.0, 0, 0), Some((sid, tx, 1800.0)));
+        let mut harness = ScrollChainHarness::with_hit_rect(area, binding, Rect::new(0.0, 0.0, 200.0, 400.0), 0.0);
+        let _ = harness.route(touch(PointerPhase::Down, 300.0, 0, 0));
         for step in 1..=10u64 {
-            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 300.0 - 4.0 * step as f32, 8 * step, 50), Some((sid, tx, 1800.0)));
+            let _ = harness.route(touch(PointerPhase::Move, 300.0 - 4.0 * step as f32, 8 * step, 50));
         }
-        let up = fling(scroll.handle_pointer::<()>(&touch(PointerPhase::Up, 260.0, lift_ms, 50 + lift_ms), Some((sid, tx, 1800.0))));
+        let up = fling(harness.route(touch(PointerPhase::Up, 260.0, lift_ms, 50 + lift_ms)).0);
         match expected {
             Some(velocity) => assert!(up.is_some_and(|v| (v - velocity).abs() < 1.0), "a 500 px/s finger flings at its own speed, not its dispatch burst: {up:?}"),
             None => assert_eq!(up, None, "a finger that stopped before lifting does not fling"),
@@ -272,22 +367,30 @@ fn a_touch_scroll_that_slows_to_rest_before_the_lift_never_flings_backwards_and_
         viewport_size: Size::new(200.0, 200.0),
         transform: tx,
     });
+    let binding = crate::ScrollBinding {
+        built_offset_y: 0.0,
+        scroll_id: sid,
+        transform_id: tx,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        max_scroll_y: 19_800.0,
+        axis: contact_gestures::Axis::Vertical,
+    };
     let touch = |phase, y: f32, device_us: u64| PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [50.0, y], [200.0, 200.0], device_us * 1_000)
         .with_device_ns(device_us * 1_000);
     let fling_after = |path: &dyn Fn(f32) -> f32, duration: f32, frame_us: u64, still: u64| {
-        let mut scroll = ScrollController::new(area);
-        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, 1000.0, 1_000_000), Some((sid, tx, 19_800.0)));
+        let mut harness = ScrollChainHarness::with_hit_rect(area, binding, Rect::new(0.0, 0.0, 200.0, 1200.0), 0.0);
+        let _ = harness.route(touch(PointerPhase::Down, 1000.0, 1_000_000));
         let (mut t_us, mut moved) = (0u64, 0.0);
         while (t_us + frame_us) as f32 / 1000.0 <= duration + 0.01 {
             t_us += frame_us;
             moved = path(t_us as f32 / 1000.0);
-            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 1000.0 - moved, 1_000_000 + t_us), Some((sid, tx, 19_800.0)));
+            let _ = harness.route(touch(PointerPhase::Move, 1000.0 - moved, 1_000_000 + t_us));
         }
         for _ in 0..still {
             t_us += frame_us;
-            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 1000.0 - moved, 1_000_000 + t_us), Some((sid, tx, 19_800.0)));
+            let _ = harness.route(touch(PointerPhase::Move, 1000.0 - moved, 1_000_000 + t_us));
         }
-        let up = scroll.handle_pointer::<()>(&touch(PointerPhase::Up, 1000.0 - moved, 1_000_000 + t_us + 4_000), Some((sid, tx, 19_800.0)));
+        let (up, _) = harness.route(touch(PointerPhase::Up, 1000.0 - moved, 1_000_000 + t_us + 4_000));
         up.effects_iter().find_map(|effect| match effect { Effect::StartFling(fling) => Some(fling.velocity_y), _ => None })
     };
     for frame_us in [8_333u64, 16_667] {
@@ -318,13 +421,21 @@ fn a_touch_scroll_flick_faster_than_8000_pt_per_s_is_bounded_once_and_coasts_and
         viewport_size: Size::new(200.0, 200.0),
         transform: tx,
     });
+    let binding = crate::ScrollBinding {
+        built_offset_y: 0.0,
+        scroll_id: sid,
+        transform_id: tx,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        max_scroll_y: 40_000.0,
+        axis: contact_gestures::Axis::Vertical,
+    };
     let touch = |phase, y: f32, ms: u64| PointerEvent::touch(1, phase, [50.0, y], [200.0, 200.0], ms * 1_000_000);
-    let mut scroll = ScrollController::new(area);
-    let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, 1000.0, 0), Some((sid, tx, 40_000.0)));
+    let mut harness = ScrollChainHarness::with_hit_rect(area, binding, Rect::new(0.0, 0.0, 200.0, 1200.0), 0.0);
+    let _ = harness.route(touch(PointerPhase::Down, 1000.0, 0));
     for step in 1..=6u64 {
-        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 1000.0 - 100.0 * step as f32, 10 * step), Some((sid, tx, 40_000.0)));
+        let _ = harness.route(touch(PointerPhase::Move, 1000.0 - 100.0 * step as f32, 10 * step));
     }
-    let up = scroll.handle_pointer::<()>(&touch(PointerPhase::Up, 400.0, 66), Some((sid, tx, 40_000.0)));
+    let (up, _) = harness.route(touch(PointerPhase::Up, 400.0, 66));
     let fling = up.effects_iter().find_map(|effect| match effect { Effect::StartFling(fling) => Some(*fling), _ => None }).expect("a flick coasts");
     assert_eq!(fling.velocity_y, 8000.0, "a 10000 pt/s flick is bounded to 8000 pt/s");
     assert!((fling.settle.target() - 600.0 - 7186.363).abs() < 0.01, "and coasts 7186.36 pt: {}", fling.settle.target() - 600.0);
@@ -436,7 +547,6 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     assert_eq!(cancel.intents_vec(), vec![(1, PointerPhase::Cancel, 20.0)]);
     assert!(!group.has_active());
 
-    let mut scroll = ScrollView::new(ScrollAreaKey(9));
     let mut transforms = TransformTree::new();
     let mut scrolls = ScrollTree::new();
     let scroll_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
@@ -446,15 +556,33 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
         viewport_size: Size::new(200.0, 200.0),
         transform: scroll_tx,
     });
-    let mouse_bg = scroll.handle_pointer::<()>(&down_ev, Some((scroll_id, scroll_tx, 200.0)));
-    assert!(!mouse_bg.consumed && !scroll.has_active_drag());
+    let binding = crate::ScrollBinding {
+        built_offset_y: 0.0,
+        scroll_id,
+        transform_id: scroll_tx,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        max_scroll_y: 200.0,
+        axis: contact_gestures::Axis::Vertical,
+    };
+    let mut harness = ScrollChainHarness::new(ScrollAreaKey(9), binding, 0.0);
+    let (mouse_bg, _) = harness.route(down_ev);
+    assert!(!mouse_bg.consumed && !harness.has_capture() && !harness.scroll().has_active_drag());
+    assert!(mouse_bg.effects_vec().is_empty());
 
-    let pen_down = PointerEvent::pen(7, PointerPhase::Down, [120.0, 24.0], [400.0, 400.0], 1_000_000);
-    let tap_down = scroll.handle_pointer::<()>(&pen_down, Some((scroll_id, scroll_tx, 200.0)));
-    assert!(tap_down.requests_capture());
-    let tap_up = scroll.handle_pointer::<()>(&pen_down.with_phase(PointerPhase::Up), None);
-    assert_eq!(tap_up.capture, CaptureAction::Release);
+    let pen_down = |phase| PointerEvent::pen(7, phase, [120.0, 24.0], [400.0, 400.0], 1_000_000);
+    let (tap_down, _) = harness.route(pen_down(PointerPhase::Down));
+    assert!(tap_down.consumed && harness.has_capture());
+    let (tap_up, _) = harness.route(pen_down(PointerPhase::Up));
+    assert!(!harness.has_capture() && !harness.scroll().has_active_drag());
     assert!(tap_up.intents_vec().is_empty());
+
+    let _ = harness.route(PointerEvent::pen(7, PointerPhase::Down, [120.0, 120.0], [400.0, 400.0], 2_000_000));
+    let (pen_drag, tr) = harness.route(PointerEvent::pen(7, PointerPhase::Move, [120.0, 80.0], [400.0, 400.0], 10_000_000));
+    assert!(matches!(tr, CaptureTransition::Started(PointerSource::Pen { .. }, _)));
+    assert_eq!(pen_drag.effects_vec(), vec![Effect::ScrollTo(ScrollAreaKey(9), 40.0)]);
+    let (_, tr_up) = harness.route(PointerEvent::pen(7, PointerPhase::Up, [120.0, 80.0], [400.0, 400.0], 18_000_000));
+    assert!(matches!(tr_up, CaptureTransition::Released(PointerSource::Pen { .. })));
+    assert!(!harness.has_capture() && !harness.scroll().has_active_drag());
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -554,7 +682,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     let scroll_offsets = [ScrollHitOffset {
         scroll_id: rebased_scroll,
         viewport_rect: Rect::new(200.0, 100.0, 100.0, 80.0),
-        delta_y: -30.0, axis: contact_gestures::Axis::Vertical, coasting: false,
+        delta_y: -30.0, offset_y: None, axis: contact_gestures::Axis::Vertical, coasting: false,
     }];
     let (_, row_owner, row_target, row_rect) = hits
         .hit_test_owned_scrolled([220.0, 125.0], &scroll_offsets)
@@ -712,6 +840,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
+        hit_transforms: &mut Vec::new(),
         declared_scales: &mut Vec::new(),
             declared_translations: &mut Vec::new(),
             declared_settle_translations: &mut Vec::new(),
@@ -758,7 +887,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let scroll_offsets = [ScrollHitOffset {
         scroll_id: rebased_scroll,
         viewport_rect: Rect::new(100.0, 50.0, 160.0, 120.0),
-        delta_y: -15.0, axis: contact_gestures::Axis::Vertical, coasting: false,
+        delta_y: -15.0, offset_y: None, axis: contact_gestures::Axis::Vertical, coasting: false,
     }];
     let (_, row_owner, row_target, row_rect) = hits
         .hit_test_owned_scrolled([130.0, 90.0], &scroll_offsets)
@@ -1131,6 +1260,7 @@ fn splice_toy_scene(
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
+        hit_transforms: &mut Vec::new(),
         declared_scales: &mut Vec::new(),
             declared_translations: &mut Vec::new(),
             declared_settle_translations: &mut Vec::new(),
@@ -1754,6 +1884,7 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
+            hit_transforms: &mut Vec::new(),
             declared_scales: &mut Vec::new(),
             declared_translations: &mut Vec::new(),
             declared_settle_translations: &mut Vec::new(),
@@ -1828,6 +1959,7 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
+            hit_transforms: &mut Vec::new(),
             declared_scales: &mut Vec::new(),
             declared_translations: &mut Vec::new(),
             declared_settle_translations: &mut Vec::new(),
@@ -1907,6 +2039,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
+        hit_transforms: &mut Vec::new(),
         declared_scales: &mut Vec::new(),
             declared_translations: &mut Vec::new(),
             declared_settle_translations: &mut Vec::new(),
@@ -4670,17 +4803,19 @@ fn a_horizontal_scroll_offsets_hits_sideways_and_scrolls_by_wheel_and_drag_along
     let binding = &crate::ScrollBinding { built_offset_y: axis.along(node.offset.current()), scroll_id: scope.scroll_id, transform_id: node.transform,
         viewport_rect: Rect::new(0.0, 0.0, 200.0, 40.0), max_scroll_y: axis.along(node.max_scroll()), axis };
     assert_eq!((binding.axis, binding.max_scroll_y, binding.built_offset_y, binding.length()), (Axis::Horizontal, 300.0, 60.0, 200.0));
-    let live = ScrollHitOffset { scroll_id: scope.scroll_id, viewport_rect: binding.viewport_rect, delta_y: 60.0 - 100.0, axis, coasting: false };
+    let live = ScrollHitOffset { scroll_id: scope.scroll_id, viewport_rect: binding.viewport_rect, delta_y: 60.0 - 100.0, offset_y: Some(100.0), axis, coasting: false };
     assert_eq!(live.shift(Rect::new(40.0, 5.0, 50.0, 30.0)), Rect::new(0.0, 5.0, 50.0, 30.0));
 
     assert_eq!(crate::wheel_delta(Axis::Horizontal, [0.0, 24.0]), 24.0, "a plain wheel scrolls a sideways strip as GTK does");
     assert_eq!(crate::wheel_delta(Axis::Horizontal, [-12.0, 24.0]), -12.0);
     assert_eq!(crate::wheel_delta(Axis::Vertical, [-12.0, 24.0]), 24.0);
-    let mut view = ScrollView::new(ScrollAreaKey(5));
-    view.on_binding(*binding);
-    assert_eq!(view.handle_wheel::<()>(crate::wheel_delta(binding.axis, [0.0, 30.0]), binding.max_scroll_y).effects_vec(), vec![Effect::CancelFling(ScrollAreaKey(5)), Effect::ScrollTo(ScrollAreaKey(5), 30.0)]);
-    let _ = view.handle_pointer::<()>(&PointerEvent::touch(1, PointerPhase::Down, [150.0, 20.0], [300.0, 200.0], 1_000_000), Some((binding.scroll_id, binding.transform_id, binding.max_scroll_y)));
-    let moved = view.handle_pointer::<()>(&PointerEvent::touch(1, PointerPhase::Move, [110.0, 26.0], [300.0, 200.0], 9_000_000), None);
+    let mut harness = ScrollChainHarness::new(ScrollAreaKey(5), *binding, 0.0);
+    assert_eq!(
+        harness.wheel(&crate::ScrollInput::new([100.0, 20.0], [0.0, 30.0], 0)).unwrap().effects_vec(),
+        vec![Effect::CancelFling(ScrollAreaKey(5)), Effect::ScrollTo(ScrollAreaKey(5), 30.0)],
+    );
+    let _ = harness.route(PointerEvent::touch(1, PointerPhase::Down, [150.0, 20.0], [300.0, 200.0], 1_000_000));
+    let (moved, _) = harness.route(PointerEvent::touch(1, PointerPhase::Move, [110.0, 26.0], [300.0, 200.0], 9_000_000));
     assert_eq!(moved.effects_vec(), vec![Effect::ScrollTo(ScrollAreaKey(5), 70.0)], "a finger moving left 40 px pans 40 px, ignoring the vertical wobble");
 }
 
@@ -4724,8 +4859,8 @@ fn horizontal_scroll_clips_and_projects_mounted_button_and_a11y_bounds() {
     };
     let subtree = out.finish(1, None, Rect::new(0.0, 0.0, 300.0, 200.0), false, |_| 1u8);
     let mut tree = crate::a11y::TreeBuilder::new(root, root);
-    let mut scroll_bounds = std::collections::HashMap::new();
-    subtree.emit_declared_a11y([0.0, 0.0], &mut tree, &mut scroll_bounds);
+    let mut bounds = std::collections::HashMap::new();
+    subtree.emit_declared_a11y([0.0, 0.0], |_| None, &[], &mut tree, &mut bounds);
     let root_node = crate::a11y::container_node(accesskit::Role::Group, "strip", "Strip", crate::a11y::ak_rect(viewport), Vec::new());
     let built = tree.finish(root_node);
     let bounds_of = |nodes: &[(accesskit::NodeId, accesskit::Node)], id| {
@@ -4738,8 +4873,8 @@ fn horizontal_scroll_clips_and_projects_mounted_button_and_a11y_bounds() {
 
     let mut projected = built.update.clone();
     for (id, node) in &mut projected.nodes {
-        if let Some(sb) = scroll_bounds.get(id) && sb.transform == scope.transform {
-            sb.apply(node, 100.0);
+        if let Some(tb) = bounds.get(id) {
+            tb.apply(node, |tx| (tx == scope.transform).then_some(100.0), |_| None);
         }
     }
     assert_eq!(bounds_of(&projected.nodes, partial_node), None);
@@ -4941,7 +5076,7 @@ fn capture_displaced_subtree_flags_root_transform_moving() {
         let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = SubtreeSpliceTarget {
             transforms: &mut transforms, clips: &mut clips, effects: &mut effects, damage: &mut Vec::new(),
-            scrolls: &mut scrolls, list: &mut list, hits: &mut hits, declared_scales: &mut Vec::new(),
+            scrolls: &mut scrolls, list: &mut list, hits: &mut hits, hit_transforms: &mut Vec::new(), declared_scales: &mut Vec::new(),
             declared_translations: &mut Vec::new(),
             declared_settle_translations: &mut Vec::new(),
             declared_opacities: &mut Vec::new(),
@@ -5689,8 +5824,8 @@ fn page_stack_slide_opacity_fade_and_cached_translation_run_with_zero_rebuilds_a
     assert_eq!(ui_motion.declared_translations().len(), 2);
     assert!(comp_motion.is_active());
 
-    let below_key = crate::hash_key((42u64, "below"));
-    let layer_key = crate::hash_key((42u64, "layer"));
+    let below_key = crate::hash_key((42u64, "page", 1u64));
+    let layer_key = crate::hash_key((42u64, "page", 2u64));
     let mut prev_layer_x = 366.0f32;
     let mut prev_below_x = 0.0f32;
     for step in 1..=12u64 {
@@ -5729,8 +5864,8 @@ fn page_stack_slide_opacity_fade_and_cached_translation_run_with_zero_rebuilds_a
     let back_mid = comp_motion.apply_and_step(2_080 * MS, &mut back_scene);
     assert!(back_mid.changed && back_mid.any_active);
     assert_eq!(back_mid.dirty_rects, vec![pane, pane]);
-    let back_lx = comp_motion.live_translation(layer_key).unwrap()[0];
-    let back_bx = comp_motion.live_translation(below_key).unwrap()[0];
+    let back_lx = comp_motion.live_translation(below_key).unwrap()[0];
+    let back_bx = comp_motion.live_translation(layer_key).unwrap()[0];
     assert!(back_lx < 0.0 && back_lx > -366.0 && back_bx > 0.0 && back_bx < 366.0);
     let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 2_080 * MS, false);
     assert_eq!(menu_builds.get(), 3);
@@ -5839,6 +5974,122 @@ fn page_stack_slide_settles_with_a_taller_or_wider_old_page_fully_out_of_a_small
             assert_eq!(on_screen(&shown, INKS[page as usize]).len(), 1, "vertical {vertical}: page {page} is in place");
         }
     }
+}
+
+#[test]
+fn page_stack_reversal_and_triple_navigation_keep_page_identity_after_compositor_sync() {
+    use crate::{
+        BuildInputs, Component, Components, CompositorMotionState, DialogPage, MotionTokens, PageStack,
+        PageSwipe, PaintCtx, PodDamageTracker, SceneAssembly, StableTransformPool, StackLook,
+    };
+    use ctk_scene::{Color, DrawCmd, Radii, Rect, TransformId, TransformTree};
+
+    const MS: u64 = 1_000_000;
+    const VIEWPORT: [f32; 2] = [411.0, 891.0];
+    const PANE: Rect = Rect::new(8.0, 40.0, 395.0, 400.0);
+    const INKS: [Color; 3] = [
+        Color([0.9, 0.1, 0.1, 1.0]),
+        Color([0.1, 0.2, 0.9, 1.0]),
+        Color([0.1, 0.8, 0.2, 1.0]),
+    ];
+
+    struct Pages { pool: StableTransformPool<u64> }
+
+    impl Component for Pages {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = (u64, std::cmp::Ordering);
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            let (page, direction) = *inputs.current_frame();
+            let stack = PageStack {
+                stack: 19,
+                page: DialogPage { key: page, direction, transform: TransformId::ROOT },
+                swipe: PageSwipe::Rest,
+                look: StackLook::Slide { vertical: false, radii: Radii::ZERO },
+                pool: &self.pool,
+                key: |k| k,
+            };
+            stack.paint(out, &MotionTokens::DEFAULT, PANE, |ctx, _| {
+                ctx.declare(PANE).fill(INKS[page as usize]).finish();
+            });
+        }
+    }
+
+    let page_x = |scene: &ctk_scene::SceneTransaction, idx: usize| -> Option<f32> {
+        let ink = INKS[idx];
+        scene.display_list.commands.iter().find_map(|cmd| {
+            let DrawCmd::QuadSdf { fill, .. } = cmd else { return None };
+            if fill.iter().zip(ink.0).any(|(a, b)| (a - b).abs() > 1e-3) { return None; }
+            Some(cmd.world_bounds(&scene.transforms).x - PANE.x)
+        })
+    };
+
+    let visible_width = |scene: &ctk_scene::SceneTransaction, idx: usize| -> f32 {
+        let ink = INKS[idx];
+        scene.display_list.commands.iter().find_map(|cmd| {
+            let DrawCmd::QuadSdf { fill, clip, .. } = cmd else { return None };
+            if fill.iter().zip(ink.0).any(|(a, b)| (a - b).abs() > 1e-3) { return None; }
+            let bounds = cmd.world_bounds(&scene.transforms);
+            let shown = clip.and_then(|id| scene.clips.resolved(id, &scene.transforms)).map_or(bounds, |(c, _)| c.intersect(bounds));
+            Some(shown.width)
+        }).unwrap_or(0.0)
+    };
+
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(Pages { pool: StableTransformPool::new() });
+    let mut damage = PodDamageTracker::new();
+    let mut motion = CompositorMotionState::new();
+    let mut compositor = CompositorMotionState::new();
+    let mut seq = 0u64;
+    let mut build = |comps: &mut Components<Pages>, compositor: &mut CompositorMotionState, frame: (u64, std::cmp::Ordering), now_ns: u64| {
+        seq += 1;
+        let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_selected(&frame, (VIEWPORT, 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+        let mut scene = assembly.finalize(VIEWPORT, seq, false, now_ns, &mut damage, &mut motion).0;
+        compositor.sync_from(&motion);
+        let _ = compositor.apply_and_step(now_ns, &mut scene);
+        scene
+    };
+
+    let _ = build(&mut comps, &mut compositor, (0, std::cmp::Ordering::Equal), 0);
+    let mut opening = build(&mut comps, &mut compositor, (1, std::cmp::Ordering::Greater), 10 * MS);
+    let _ = compositor.apply_and_step(90 * MS, &mut opening);
+    let win_before = page_x(&opening, 1).expect("Window visible at 80ms");
+    let main_before = page_x(&opening, 0).expect("Main visible at 80ms");
+    assert!(win_before > 10.0 && win_before < 385.0 && main_before < -10.0 && main_before > -385.0);
+
+    let mut reversed = build(&mut comps, &mut compositor, (0, std::cmp::Ordering::Less), 90 * MS);
+    let win_after = page_x(&reversed, 1).expect("Window stays present after Back sync");
+    let main_after = page_x(&reversed, 0).expect("Main stays present after Back sync");
+    assert!((win_after - win_before).abs() < 2.0, "Window must not jump on reversal after compositor sync: {win_before} -> {win_after}");
+    assert!((main_after - main_before).abs() < 2.0, "Main must not jump on reversal after compositor sync: {main_before} -> {main_after}");
+    let _ = compositor.apply_and_step(140 * MS, &mut reversed);
+    assert!(page_x(&reversed, 1).unwrap() > win_after && page_x(&reversed, 0).unwrap() > main_after);
+    let _ = compositor.apply_and_step(600 * MS, &mut reversed);
+    let _ = build(&mut comps, &mut compositor, (0, std::cmp::Ordering::Less), 600 * MS);
+
+    let mut edit = build(&mut comps, &mut compositor, (1, std::cmp::Ordering::Greater), 700 * MS);
+    let _ = compositor.apply_and_step(754 * MS, &mut edit);
+    let main_vis_before = visible_width(&edit, 0);
+    let edit_x_before = page_x(&edit, 1).expect("Edit at 54ms");
+    assert!(main_vis_before > 80.0, "Main still substantially visible at 54ms: {main_vis_before}");
+
+    let mut child = build(&mut comps, &mut compositor, (2, std::cmp::Ordering::Greater), 754 * MS);
+    let main_vis_after = visible_width(&child, 0);
+    let edit_x_after = page_x(&child, 1).expect("Edit stays present on triple nav");
+    let child_x_after = page_x(&child, 2).expect("Child enters on triple nav");
+    assert!((main_vis_after - main_vis_before).abs() < 2.0, "Main must not be discarded at 54ms: {main_vis_before} -> {main_vis_after}");
+    assert!((edit_x_after - edit_x_before).abs() < 2.0, "Edit must not shift by a drawer width: {edit_x_before} -> {edit_x_after}");
+    assert!(((child_x_after - edit_x_after) - PANE.width).abs() < 2.0, "Child joins edge-to-edge behind Edit: {edit_x_after} vs {child_x_after}");
+    let _ = compositor.apply_and_step(1400 * MS, &mut child);
+    assert_eq!(visible_width(&child, 0), 0.0);
+    assert_eq!(visible_width(&child, 1), 0.0);
+    assert!((page_x(&child, 2).unwrap() - 0.0).abs() < 0.5);
 }
 
 #[test]
@@ -5956,8 +6207,8 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
         let sign = if rtl { -1.0 } else { 1.0 };
         let start_x = if rtl { 340.0 } else { 40.0 };
         let t0 = base_t + 1_000 * MS;
-        let layer_key = crate::hash_key((77u64, "layer"));
-        let below_key = crate::hash_key((77u64, "below"));
+        let page2_key = crate::hash_key((77u64, "page", 2u64));
+        let page1_key = crate::hash_key((77u64, "page", 1u64));
         env.track.borrow_mut().press(2, start_x, sign, t0, t0);
         let mut builds_during_hold = None;
         for (step, delta) in [(1u64, 40.0_f32), (2u64, 190.0_f32)] {
@@ -5967,8 +6218,8 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
             assert_eq!(env.track.borrow_mut().pointer(&spec, &mv, x, false), SwipeStep::Moved);
             env.now_ns = now;
             let held = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, false);
-            let layer_tx = pool.id_for(layer_key);
-            let below_tx = pool.id_for(below_key);
+            let layer_tx = pool.id_for(page2_key);
+            let below_tx = pool.id_for(page1_key);
             let lx = held.transforms.get(layer_tx).unwrap().translation[0];
             let bx = held.transforms.get(below_tx).unwrap().translation[0];
             assert!((lx - sign * delta).abs() < 1e-2, "held layer at {delta}: {lx}");
@@ -5984,7 +6235,7 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
         env.now_ns = still_ns;
         let still = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, false);
         assert_eq!(builds.get(), builds_during_hold.unwrap());
-        assert!((still.transforms.get(pool.id_for(layer_key)).unwrap().translation[0] - sign * 190.0).abs() < 1e-2);
+        assert!((still.transforms.get(pool.id_for(page2_key)).unwrap().translation[0] - sign * 190.0).abs() < 1e-2);
         assert!(still.dirty_rects.is_empty());
 
         let release_ns = t0 + release_frames * 16 * MS;
@@ -6002,8 +6253,8 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
         let mut prev_layer = comp_motion.apply_and_step(release_ns, &mut scene);
         assert!(prev_layer.changed && prev_layer.any_active);
         assert_eq!(prev_layer.dirty_rects, vec![pane, pane]);
-        let mut last_lx = comp_motion.live_translation(layer_key).unwrap()[0];
-        let mut last_bx = comp_motion.live_translation(below_key).unwrap()[0];
+        let mut last_lx = comp_motion.live_translation(page1_key).unwrap()[0];
+        let mut last_bx = comp_motion.live_translation(page2_key).unwrap()[0];
         let mut settled = false;
         for frame in 1..=60u64 {
             let now = release_ns + frame * 16 * MS;
@@ -6012,8 +6263,8 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
             assert_eq!(builds.get(), builds_at_release);
             prev_layer = comp_motion.apply_and_step(now, &mut scene);
             assert_eq!(prev_layer.dirty_rects, vec![pane, pane]);
-            let lx = comp_motion.live_translation(layer_key).unwrap()[0];
-            let bx = comp_motion.live_translation(below_key).unwrap()[0];
+            let lx = comp_motion.live_translation(page1_key).unwrap()[0];
+            let bx = comp_motion.live_translation(page2_key).unwrap()[0];
             if rtl {
                 assert!(lx <= last_lx + 1e-3 && bx <= last_bx + 1e-3);
             } else {
@@ -6026,9 +6277,9 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
             }
         }
         assert!(settled);
-        assert_eq!(comp_motion.live_translation(layer_key), Some([0.0, 0.0]));
+        assert_eq!(comp_motion.live_translation(page1_key), Some([0.0, 0.0]));
         let want_below = if rtl { -pane.width } else { pane.width };
-        assert_eq!(comp_motion.live_translation(below_key), Some([want_below, 0.0]));
+        assert_eq!(comp_motion.live_translation(page2_key), Some([want_below, 0.0]));
     }
 }
 
@@ -7404,4 +7655,92 @@ fn held_press_past_policy_hold_ns_does_not_seed_double_tap() {
         let combined: Vec<u8> = d2.into_iter().chain(u2).collect();
         assert_eq!(combined, vec![2], "{label}: press lifted just under hold_ns must still double-tap");
     }
+}
+
+#[test]
+fn sibling_live_clips_do_not_erase_declared_motion_damage() {
+    use crate::motion::{DeclaredLiveTranslation, DeclaredTranslation};
+    use crate::paint::PaintCtx;
+    use crate::style::MotionTokens;
+    use crate::{AnimProp, Transition};
+    use ctk_scene::Radii;
+
+    let clip_a = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let clip_b = Rect::new(200.0, 0.0, 100.0, 100.0);
+    let inner_a = Rect::new(20.0, 20.0, 40.0, 40.0);
+    let mut builder = SubtreeBuilder::<u8, u8>::new(
+        [400.0, 200.0],
+        1.0,
+        false,
+        crate::InteractionSnapshot::empty(),
+        ctk_scene::CornerCurve::SQUIRCLE,
+    );
+    let pool = crate::StableTransformPool::<u64>::new();
+    let (tx_a, tx_live, tx_nested) = (pool.id_for(1), pool.id_for(2), pool.id_for(3));
+    {
+        let mut ctx = PaintCtx::from_builder(&mut builder);
+        ctx.with_live_clip(11, clip_a, Radii::ZERO, |ctx| {
+            ctx.declare_translation(DeclaredTranslation {
+                key: 1,
+                transform: tx_a,
+                from: [0.0, 0.0],
+                to: [20.0, 0.0],
+                damage: Rect::new(10.0, 10.0, 80.0, 80.0),
+                transition: Transition::new(AnimProp::Opacity, MotionTokens::DEFAULT.ease_out, MotionTokens::DEFAULT.emphasized),
+                started_ns: 0,
+            });
+            ctx.declare_live_translation(DeclaredLiveTranslation {
+                key: 2,
+                transform: tx_live,
+                base: [0.0, 0.0],
+                scale: [1.0, 0.0],
+                damage: Rect::new(10.0, 10.0, 80.0, 80.0),
+            });
+            ctx.with_live_clip(13, inner_a, Radii::ZERO, |ctx| {
+                ctx.declare_translation(DeclaredTranslation {
+                    key: 3,
+                    transform: tx_nested,
+                    from: [0.0, 0.0],
+                    to: [10.0, 0.0],
+                    damage: Rect::new(0.0, 0.0, 100.0, 100.0),
+                    transition: Transition::new(AnimProp::Opacity, MotionTokens::DEFAULT.ease_out, MotionTokens::DEFAULT.emphasized),
+                    started_ns: 0,
+                });
+            });
+        });
+        ctx.with_live_clip(12, clip_b, Radii::ZERO, |_ctx| {});
+    }
+    let subtree = builder.finish(1, None, Rect::new(0.0, 0.0, 400.0, 200.0), false, |_| 1);
+    let live_clips = vec![
+        (11, clip_a, Radii::ZERO, [0.0, 0.0]),
+        (12, clip_b, Radii::ZERO, [0.0, 0.0]),
+        (13, inner_a, Radii::ZERO, [0.0, 0.0]),
+    ];
+    let mut assembly = crate::SceneAssembly::<u8, u8>::new(
+        TransformTree::new(),
+        [400.0, 200.0],
+        1.0,
+        0.0,
+        ctk_scene::CornerCurve::SQUIRCLE,
+    );
+    let _ = subtree.splice_into_with_clips(
+        [0.0, 0.0],
+        false,
+        true,
+        &live_clips,
+        &mut assembly.splice_target(),
+        |_| 1,
+    );
+    let mut last_scalars = Vec::new();
+    subtree.apply_live_translations(
+        [0.0, 0.0],
+        &live_clips,
+        &mut last_scalars,
+        |k| (k == 2).then_some(15.0),
+        &mut assembly.splice_target(),
+    );
+
+    assert_eq!(assembly.declared_translations[0].damage, Rect::new(10.0, 10.0, 80.0, 80.0));
+    assert_eq!(assembly.declared_translations[1].damage, inner_a);
+    assert_eq!(assembly.damage, vec![Rect::new(10.0, 10.0, 80.0, 80.0)]);
 }

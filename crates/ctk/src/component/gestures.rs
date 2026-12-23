@@ -111,10 +111,12 @@ impl GestureOffers {
             _ => false,
         }
     }
-    fn from_declared<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, declared: crate::LeafOffers) -> Option<Self> {
+    fn from_declared<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, declared: crate::LeafOffers, include_scroll: bool) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
         let tooltip_hold = event.source.is_touch() && !hold && C::holds_for_tooltip(ctx, target);
-        let scroll = C::scroll_area(ctx, target).filter(|b| b.max_scroll_y > 0.0 && crate::allows_drag_scroll(event.source)).map(|b| Self::scroll(b.axis));
+        let scroll = include_scroll
+            .then(|| C::scroll_area(ctx, target).filter(|b| b.max_scroll_y > 0.0 && crate::allows_drag_scroll(event.source)).map(|b| Self::scroll(b.axis)))
+            .flatten();
         let declared_gestures = match (declared.gestures, declared.tap) {
             (Some(g), Some(_)) => Some(g | Self::TAP),
             (g, _) => g,
@@ -129,10 +131,21 @@ impl GestureOffers {
         offers.map(|offers| if hold { Self((offers.0 & !Self::NEEDS_COMPETITOR) | Self::HOLD_DRAG.0) } else { offers })
     }
     fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
-        Self::from_declared::<C>(ctx, target, event, C::gesture_offers(ctx, target, event, rect))
+        Self::from_declared::<C>(ctx, target, event, C::gesture_offers(ctx, target, event, rect), true)
+    }
+    fn offered_in_path<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect, include_scroll: bool) -> Option<Self> {
+        Self::from_declared::<C>(ctx, target, event, C::gesture_offers(ctx, target, event, rect), include_scroll)
     }
     fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG_BITS | Self::SCROLL_MASK | Self::MULTI_TAP.0) != 0 }
     fn direct(self) -> bool { self.0 & Self::PRESS != 0 }
+    pub const fn is_direct(self) -> bool { self.0 & Self::PRESS != 0 }
+    pub const fn prefers_scroll(self) -> bool { self.0 & Self::PREFER_SCROLL != 0 && self.0 & Self::DRAG_BITS != 0 }
+    pub const fn admits_axis_drag(self, axis: Axis) -> bool {
+        self.0 & match axis {
+            Axis::Horizontal => Self::HORIZONTAL_BIT,
+            Axis::Vertical => Self::VERTICAL_BIT,
+        } != 0
+    }
     pub const fn owns_drag(self) -> bool { self.0 & (Self::DRAG_BITS | Self::PRESS) != 0 }
     fn chords(self) -> bool { self.0 & Self::CHORDS != 0 }
     fn only_chords(self) -> Self { Self(self.0 & Self::CHORDS) }
@@ -185,6 +198,36 @@ impl<T, K> ContactGesture<'_, T, K> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DirectMode { None, Chord, Hold }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainMover { Parent, Viewport }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection { None, Standard, ParentChain, ViewportChain }
+
+type ChainViewport<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, ScrollAreaKey);
+type ChainParent<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, ScrollParentDecl);
+type ChainWinner<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, Axis);
+type CaughtViewport<'a, C> = (&'a RoutedHit<<C as Component>::Target, <C as Component>::Key>, ScrollAreaKey, Axis);
+type CoastingHit<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, Rect, ScrollBinding, ScrollAreaKey, bool, Option<f32>);
+
+struct PendingScrollParent<C: Component> {
+    parent: ComponentHit<C>,
+    parent_index: usize,
+    decl: ScrollParentDecl,
+    viewport: Option<ChainViewport<C>>,
+}
+
+pub(super) struct ScrollChain<C: Component> {
+    parent: Option<ChainParent<C>>,
+    axis: Axis,
+    sign: f32,
+    source: PointerSource,
+    viewport: Option<ChainViewport<C>>,
+    last_pos: [f32; 2],
+    velocity: crate::DragVelocity<1>,
+    last_mover: ChainMover,
+}
+
 type OfferedTarget<T, K> = ((RoutedHit<T, K>, Rect), GestureOffers);
 type OfferPath<C> = Vec<OfferedTarget<<C as Component>::Target, <C as Component>::Key>>;
 pub(super) struct MountedContacts<C: Component> {
@@ -196,6 +239,9 @@ pub(super) struct MountedContacts<C: Component> {
     winner: Option<(ComponentHit<C>, Intent)>,
     press: Option<(C::Key, C::Target)>,
     directional: Option<DirectionalClaim<C>>,
+    scroll_parent: Option<PendingScrollParent<C>>,
+    scroll_chain: Option<ScrollChain<C>>,
+    caught_offset: Option<f32>,
     hold_drag: bool,
     held: bool,
     suppressed: bool,
@@ -209,8 +255,9 @@ pub(super) struct MountedContacts<C: Component> {
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, left: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false, palm_guarded: false }
+            winner: None, press: None, directional: None, scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, held: false, suppressed: false, left: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false, palm_guarded: false }
     }
+    pub(super) fn take_scroll_chain(&mut self) -> Option<ScrollChain<C>> { self.scroll_chain.take() }
     pub(super) fn is_direct(&self) -> bool { self.direct != DirectMode::None }
     pub(super) fn pending_tap_contact(&self) -> Option<(C::Key, C::Target)> where C::Target: Clone {
         if self.is_direct() || self.suppressed || self.winner.is_some() || self.left
@@ -277,7 +324,7 @@ impl<C: Component> MountedContacts<C> {
         if self.down.is_some() && let Some(((hit, _), Intent::Drag(_))) = &self.winner && let Some(&i) = index.get(&hit.owner)
             && let Some(view) = entries[i].scroll_view(ctx, &hit.target)
         {
-            return view.settle_stopped_overshoot(now_ns);
+            return view.settle_stopped_overshoot(self.caught_offset, now_ns);
         }
         Update::ignored()
     }
@@ -300,7 +347,7 @@ impl<C: Component> MountedContacts<C> {
             let offers = if i == 0 && let Some(first) = leaf_offers {
                 first
             } else {
-                GestureOffers::offered::<C>(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE)
+                GestureOffers::offered_in_path::<C>(ctx, &hit.target, event, rect, vp.is_viewport()).unwrap_or(GestureOffers::NONE)
             };
             path.push(((hit.clone(), rect), offers));
             meta.push((sid, vp));
@@ -331,20 +378,38 @@ impl<C: Component> MountedContacts<C> {
             }
         }
     }
-    fn select(&mut self, intent: Intent) -> bool where C::Target: Clone + PartialEq {
-        let Some(first) = self.paths.first() else { return false };
+    fn select(&mut self, intent: Intent) -> Selection where C::Target: Clone + PartialEq {
+        let Some(first) = self.paths.first() else { return Selection::None };
         let fingers = self.paths.len();
+        if fingers == 1 && let Some(parent) = self.scroll_parent.as_ref().filter(|p| intent == Intent::Drag(p.decl.axis)) {
+            if let Some((hit, _)) = first[..=parent.parent_index].iter().find(|(_, offers)| {
+                offers.admits_local(intent, 1) && !(!self.exit_drag_ready && offers.yields_to_scroll(intent))
+            }) {
+                (self.hold_drag, self.winner, self.suppressed) = (false, Some((hit.clone(), intent)), false);
+                return Selection::Standard;
+            }
+            (self.hold_drag, self.winner, self.suppressed) = (false, Some((parent.parent.clone(), intent)), false);
+            return Selection::ParentChain;
+        }
         let has_scroll = fingers == 1 && first.iter().any(|(_, offers)| offers.admits_scroll(intent));
-        let found = first.iter().find(|((hit, _), offers)| {
+        let found = first.iter().find_map(|((hit, rect), offers)| {
             let local = offers.admits_local(intent, fingers) && !(has_scroll && !self.exit_drag_ready && offers.yields_to_scroll(intent));
             let scroll = fingers == 1 && offers.admits_scroll(intent);
-            (local || scroll) && self.paths[1..].iter()
-                .all(|path| path.iter().any(|((other, _), offers)| other == hit && offers.admits_local(intent, fingers)))
+            ((local || scroll) && self.paths[1..].iter()
+                .all(|path| path.iter().any(|((other, _), offers)| other == hit && offers.admits_local(intent, fingers))))
+                .then_some(((hit, *rect), *offers, local, scroll))
         });
-        self.hold_drag = intent == Intent::Hold && found.is_some_and(|(_, offers)| offers.0 & GestureOffers::DRAG_AFTER_HOLD != 0);
-        self.winner = found.map(|(hit, _)| (hit.clone(), intent));
-        self.suppressed = found.is_none();
-        found.is_some()
+        let Some(((hit, rect), offers, local, scroll)) = found else {
+            (self.hold_drag, self.winner, self.suppressed) = (false, None, true);
+            return Selection::None;
+        };
+        (self.winner, self.suppressed) = (Some(((hit.clone(), rect), intent)), false);
+        if !local && scroll && matches!(intent, Intent::Drag(_)) {
+            self.hold_drag = false;
+            return Selection::ViewportChain;
+        }
+        self.hold_drag = intent == Intent::Hold && offers.0 & GestureOffers::DRAG_AFTER_HOLD != 0;
+        Selection::Standard
     }
 }
 
@@ -471,7 +536,7 @@ impl<C: Component> Components<C> {
         };
         if leaf_exit && !has_declared_hold { arm_inert(self, g); return out; }
         let undecided = (g.hold_drag, g.suppressed);
-        if !g.select(Intent::Hold) { g.suppressed = true; self.settle_press(lane, g); return out; }
+        if g.select(Intent::Hold) == Selection::None { g.suppressed = true; self.settle_press(lane, g); return out; }
         let Some(((hit, stored_rect), _)) = g.winner.clone() else { return out };
         if !self.target_is_live(&hit.target) { self.suppress_dead_target(lane, g); return out; }
         let live_rect = hits_and_scrolls.and_then(|(h, s)| h.target_bounds(s, &hit.owner, &hit.target, stored_rect)).map_or(stored_rect, |(r, _)| r);
@@ -608,12 +673,45 @@ impl<C: Component> Components<C> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn discover_scroll_parent(
+        &mut self, ctx: &mut C::EventCtx<'_>, path: &OfferPath<C>,
+        meta: &[(Option<ctk_scene::ScrollId>, crate::hit::ScrollViewportMark)],
+        leaf: (&RoutedHit<C::Target, C::Key>, Rect, crate::LeafOffers),
+        event: &PointerEvent, drag_scroll_source: bool,
+        caught_viewport: Option<CaughtViewport<'_, C>>,
+    ) -> Option<PendingScrollParent<C>> where C::Target: Clone + PartialEq {
+        let min_idx = caught_viewport.and_then(|(vp_hit, _, _)| {
+            path.iter().zip(meta).position(|(((h, _), _), &(_, vp))| vp.is_viewport() && h == vp_hit)
+                .or_else(|| path.iter().position(|((h, _), _)| h == vp_hit))
+        }).map_or(0, |idx| idx + 1);
+        path.iter().enumerate().zip(meta).skip(min_idx).find_map(|((i, (hit, _)), &(_, vp))| {
+            if vp.is_viewport() { return None; }
+            let decl = C::scroll_parent(ctx, &hit.0.target)?;
+            if caught_viewport.is_some_and(|(_, _, axis)| decl.axis != axis)
+                || !C::admits_scroll_parent(ctx, &hit.0, leaf.0, leaf.1, leaf.2, event, decl)
+            { return None; }
+            let viewport = if let Some((vp_hit, vp_key, _)) = caught_viewport {
+                Some((vp_hit.clone(), vp_key))
+            } else if drag_scroll_source {
+                path[..=i].iter().zip(&meta[..=i]).find_map(|(((vhit, _), _), &(_, vvp))| {
+                    let b = vvp.is_viewport().then(|| C::scroll_area(ctx, &vhit.target))??;
+                    if b.axis != decl.axis || b.max_scroll_y <= 0.0 { return None; }
+                    let key = self.entries[*self.index.get(&vhit.owner)?].scroll_view(ctx, &vhit.target)?.key();
+                    Some((vhit.clone(), key))
+                })
+            } else { None };
+            Some(PendingScrollParent { parent: hit.clone(), parent_index: i, decl, viewport })
+        })
+    }
+
     pub(super) fn catch_coasting_scroll(
         &mut self,
         ctx: &mut C::EventCtx<'_>,
         hits: &OwnedHits<C::Target, C::Key>,
         scrolls: &[crate::ScrollHitOffset],
         pending_event: &mut Option<PointerEvent>,
+        passthrough_stop: &mut Update<C::Msg>,
     ) -> Option<(Update<C::Msg>, CaptureTransition)>
     where
         C::Target: Clone + PartialEq,
@@ -621,49 +719,273 @@ impl<C: Component> Components<C> {
         let event = pending_event.as_ref()?;
         let lane = ContactLane::of(event.source);
         if event.phase != PointerPhase::Down
-            || !crate::allows_drag_scroll(event.source)
             || self.gestures[lane.index()].is_some()
             || self.dispatcher.has_lane_capture(lane)
         {
             return None;
         }
-        let mut coasting = Vec::new();
-        for (hit, rect) in hits.hit_path_for(event.pos, scrolls, Some(event.source)) {
+        let drag_scroll = crate::allows_drag_scroll(event.source);
+        let mut coasting: Vec<CoastingHit<C>> = Vec::new();
+        let mut has_raw_parent = false;
+        for (_, hit, rect, _, vp) in hits.hit_path_entries_for(event.pos, scrolls, Some(event.source)) {
+            if !vp.is_viewport() && C::scroll_parent(ctx, &hit.target).is_some() {
+                has_raw_parent = true;
+            }
             if !self.target_is_live(&hit.target) { continue; }
             let Some(binding) = C::scroll_area(ctx, &hit.target).filter(|b| b.max_scroll_y > 0.0) else { continue };
-            if !scrolls.iter().any(|s| s.scroll_id == binding.scroll_id && s.coasting) { continue; }
+            let Some(hit_scroll) = scrolls.iter().find(|s| s.scroll_id == binding.scroll_id && s.coasting) else { continue };
             let Some(&idx) = self.index.get(&hit.owner) else { continue };
             let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target) else { continue };
             let key = view.key();
-            if let Some(existing) = coasting.iter_mut().find(|(_, _, _, k)| *k == key) {
-                *existing = (hit.clone(), rect, binding, key);
+            if let Some(existing) = coasting.iter_mut().find(|(_, _, _, k, _, _)| *k == key) {
+                if vp.is_viewport() || !existing.4 {
+                    *existing = (hit.clone(), rect, binding, key, vp.is_viewport(), hit_scroll.offset_y);
+                }
             } else {
-                coasting.push((hit.clone(), rect, binding, key));
+                coasting.push((hit.clone(), rect, binding, key, vp.is_viewport(), hit_scroll.offset_y));
             }
         }
         if coasting.is_empty() { return None; }
+        if !drag_scroll {
+            for (hit, _, binding, _, _, presented_y) in &coasting {
+                if let Some(&idx) = self.index.get(&hit.owner)
+                    && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target)
+                {
+                    view.on_binding(*binding);
+                    passthrough_stop.merge(view.stop_coasting_at(*presented_y, binding.max_scroll_y));
+                    if view.has_overshoot() {
+                        passthrough_stop.merge(view.settle_stopped_overshoot(*presented_y, event.now_ns));
+                    }
+                }
+            }
+            return None;
+        }
         let event = pending_event.take()?;
         let mut stopped = Update::consumed();
-        for (i, (hit, _, _, _)) in coasting.iter().enumerate() {
+        for (i, (hit, _, binding, _, _, presented_y)) in coasting.iter().enumerate() {
             if let Some(&idx) = self.index.get(&hit.owner)
                 && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target)
             {
-                stopped.merge(view.stop_coasting());
+                view.on_binding(*binding);
+                stopped.merge(view.stop_coasting_at(*presented_y, binding.max_scroll_y));
                 if i > 0 && view.has_overshoot() {
-                    stopped.merge(view.settle_stopped_overshoot(event.now_ns));
+                    stopped.merge(view.settle_stopped_overshoot(*presented_y, event.now_ns));
                 }
             }
         }
-        let (inner_hit, inner_rect, inner_binding, _) = coasting.remove(0);
+        let (inner_hit, inner_rect, inner_binding, inner_key, _, inner_offset) = coasting.remove(0);
+        let pending_parent = has_raw_parent.then(|| {
+            let (path, meta) = MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, &event, None);
+            let vp_offers = C::gesture_offers(ctx, &inner_hit.target, &event, inner_rect);
+            self.discover_scroll_parent(
+                ctx, &path, &meta, (&inner_hit, inner_rect, vp_offers), &event, true,
+                Some((&inner_hit, inner_key, inner_binding.axis)),
+            )
+        }).flatten();
         self.interaction.clicks.clear();
         self.interaction.drained_tap = None;
         self.captions[lane.index()] = None;
         let mut group = MountedContacts::new(event.source, self.gesture_policy);
         group.winner = Some(((inner_hit.clone(), inner_rect), Intent::Drag(inner_binding.axis)));
+        group.scroll_parent = pending_parent;
+        group.caught_offset = inner_offset;
         group.recognizer.contact(contact_id(event.source), Phase::Down, Some(event.pos), event.device_ns, group.policy, true);
         group.add(event, vec![((inner_hit, inner_rect), GestureOffers::scroll(inner_binding.axis))]);
         self.gestures[lane.index()] = Some(group);
         Some((stopped, CaptureTransition::Unchanged))
+    }
+
+    fn chain_viewport_view<'a, 'b>(
+        &'a mut self,
+        ctx: &'a mut C::EventCtx<'b>,
+        vp_hit: &RoutedHit<C::Target, C::Key>,
+        vp_key: ScrollAreaKey,
+    ) -> Option<&'a mut crate::ScrollView> {
+        let &idx = self.index.get(&vp_hit.owner)?;
+        self.entries[idx].scroll_view(ctx, &vp_hit.target).filter(|v| v.key() == vp_key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_scroll_chain(
+        &mut self,
+        lane: ContactLane,
+        pending: Option<PendingScrollParent<C>>,
+        winner: Option<ChainWinner<C>>,
+        caught_offset: Option<f32>,
+        down: &PointerEvent,
+        win_now_ns: u64,
+        ctx: &mut C::EventCtx<'_>,
+    ) -> Option<(ScrollChain<C>, Update<C::Msg>, CaptureTransition)> {
+        let (parent, axis, sign, owner, viewport, last_mover) = if let Some(p) = pending {
+            if !self.target_is_live(&p.parent.0.target)
+                || C::scroll_parent(ctx, &p.parent.0.target) != Some(p.decl)
+                || !self.index.get(&p.parent.0.owner).copied().and_then(|idx| {
+                    self.entries[idx].with_scroll_parent(ctx, &p.parent.0.target, |sp| {
+                        sp.begin_chain(lane, down.source, down.device_ns, win_now_ns)
+                    })
+                }).unwrap_or(false)
+            { return None; }
+            let owner = p.parent.0.owner.clone();
+            (Some((p.parent.0, p.decl)), p.decl.axis, p.decl.sign, owner, p.viewport, ChainMover::Parent)
+        } else {
+            let (vp_hit, axis) = winner?;
+            if !self.target_is_live(&vp_hit.target)
+                || C::scroll_area(ctx, &vp_hit.target).is_none_or(|b| b.axis != axis || b.max_scroll_y <= 0.0)
+            { return None; }
+            let &idx = self.index.get(&vp_hit.owner)?;
+            let Some(view) = self.entries[idx].scroll_view(ctx, &vp_hit.target) else {
+                debug_assert!(false, "winning scroll gesture has no ScrollView");
+                return None;
+            };
+            let (owner, key) = (vp_hit.owner.clone(), view.key());
+            (None, axis, -1.0, owner, Some((vp_hit, key)), ChainMover::Viewport)
+        };
+        let mut out = Update::consumed();
+        if let Some((ref vp_hit, vp_key)) = viewport
+            && let Some(binding) = C::scroll_area(ctx, &vp_hit.target).filter(|b| b.axis == axis)
+            && let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key)
+        {
+            out.merge(view.begin_chain_scroll(binding, caught_offset));
+        }
+        let transition = self.dispatcher.start_capture(lane, owner, down);
+        let chain = ScrollChain {
+            parent, axis, sign, source: down.source, viewport, last_pos: down.pos,
+            velocity: crate::DragVelocity::start([sign * axis.along(down.pos)], down.device_ns),
+            last_mover,
+        };
+        Some((chain, out, transition))
+    }
+
+    fn step_scroll_chain(
+        &mut self,
+        chain: &mut ScrollChain<C>,
+        ctx: &mut C::EventCtx<'_>,
+        pos: [f32; 2],
+        device_ns: u64,
+        now_ns: u64,
+    ) -> Update<C::Msg> {
+        let delta = [pos[0] - chain.last_pos[0], pos[1] - chain.last_pos[1]];
+        let d = chain.sign * chain.axis.along(delta);
+        chain.last_pos = pos;
+        chain.velocity.move_to([chain.sign * chain.axis.along(pos)], device_ns);
+        let mut out = Update::consumed();
+        if d.abs() <= 1e-4 { return out; }
+        let parent_ref = chain.parent.as_ref().and_then(|(hit, _)| Some((self.index.get(&hit.owner).copied()?, hit)));
+        let (pre_used, unbuilt_growth) = match parent_ref {
+            Some((idx, parent_hit)) => self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| {
+                let step = parent.pre_scroll(chain.source, d, device_ns, now_ns);
+                (step, parent.unbuilt_extent_growth(now_ns))
+            }).map_or((0.0, 0.0), |(step, growth)| {
+                out.merge(step.update);
+                (step.used, growth)
+            }),
+            None => (0.0, 0.0),
+        };
+        if pre_used.abs() > 1e-4 { chain.last_mover = ChainMover::Parent; }
+        let rem = d - pre_used;
+        let mut vp_used_d = 0.0;
+        let mut has_overflowing_vp = false;
+        let edges = match &chain.parent {
+            None => crate::ScrollEdgeMode::Both,
+            Some((_, decl)) if decl.sign > 0.0 => crate::ScrollEdgeMode::LockMax,
+            Some(_) => crate::ScrollEdgeMode::LockMin,
+        };
+        if let Some((ref vp_hit, vp_key)) = chain.viewport
+            && let Some(binding) = C::scroll_area(ctx, &vp_hit.target).filter(|b| b.axis == chain.axis)
+        {
+            let effective_max = (binding.max_scroll_y - unbuilt_growth).max(0.0);
+            has_overflowing_vp = effective_max > 0.5;
+            if rem.abs() > 1e-4 && has_overflowing_vp
+                && let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key)
+            {
+                view.on_binding(binding);
+                let scroll_delta = -chain.sign * rem;
+                let (used_scroll, vp_upd) = view.consume_delta(scroll_delta, effective_max, edges);
+                out.merge(vp_upd);
+                vp_used_d = -chain.sign * used_scroll;
+                if vp_used_d.abs() > 1e-4 {
+                    chain.last_mover = ChainMover::Viewport;
+                }
+            }
+        }
+        let rest = rem - vp_used_d;
+        if rest.abs() > 1e-4
+            && let Some((idx, parent_hit)) = parent_ref
+            && let Some(step) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| {
+                parent.post_scroll(chain.source, rest, !has_overflowing_vp, device_ns, now_ns)
+            })
+        {
+            out.merge(step.update);
+            if step.used.abs() > 1e-4 { chain.last_mover = ChainMover::Parent; }
+        }
+        out
+    }
+
+    fn release_scroll_chain(
+        &mut self,
+        chain: ScrollChain<C>,
+        ctx: &mut C::EventCtx<'_>,
+        device_ns: u64,
+        now_ns: u64,
+    ) -> Update<C::Msg> {
+        let handoff = chain.velocity.release(None, [0.0], device_ns, now_ns);
+        let parent_ref = chain.parent.as_ref().and_then(|(hit, _)| Some((self.index.get(&hit.owner).copied()?, hit)));
+        let (is_full, unbuilt_growth) = match parent_ref {
+            Some((idx, parent_hit)) => self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| {
+                (parent.is_full(now_ns), parent.unbuilt_extent_growth(now_ns))
+            }).unwrap_or((false, 0.0)),
+            None => (true, 0.0),
+        };
+        let live_vp = chain.viewport.as_ref().and_then(|(vp_hit, vp_key)| {
+            let binding = C::scroll_area(ctx, &vp_hit.target).filter(|b| b.axis == chain.axis)?;
+            let effective_max = (binding.max_scroll_y - unbuilt_growth).max(0.0);
+            Some((vp_hit, *vp_key, binding, effective_max))
+        });
+        let mut out = Update::consumed();
+        if is_full && chain.last_mover == ChainMover::Viewport
+            && let Some((vp_hit, vp_key, binding, effective_max)) = live_vp.filter(|(_, _, _, max)| *max > 0.5)
+        {
+            if let Some((idx, parent_hit)) = parent_ref
+                && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| parent.finish_at_full(chain.source, now_ns))
+            {
+                out.merge(upd);
+            }
+            if let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key) {
+                out.merge(view.release_chain_fling(binding, -chain.sign * handoff.velocity[0], effective_max, handoff.start_ns, now_ns));
+            }
+            return out;
+        }
+        if let Some((idx, parent_hit)) = parent_ref
+            && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| parent.release(chain.source, handoff, now_ns))
+        {
+            out.merge(upd);
+        }
+        if let Some((ref vp_hit, vp_key)) = chain.viewport {
+            if let Some((_, _, _, effective_max)) = live_vp {
+                if let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key) {
+                    out.merge(view.finish_chain_at_rest(effective_max));
+                }
+            } else if let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key) {
+                out.merge(view.cancel_chain_scroll(now_ns));
+            }
+        }
+        out
+    }
+
+    pub(super) fn cancel_scroll_chain(&mut self, chain: ScrollChain<C>, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> Update<C::Msg> {
+        let mut out = Update::ignored();
+        if let Some((ref parent_hit, _)) = chain.parent
+            && let Some(&idx) = self.index.get(&parent_hit.owner)
+            && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| parent.cancel(chain.source, now_ns))
+        {
+            out.merge(upd);
+        }
+        if let Some((ref vp_hit, vp_key)) = chain.viewport
+            && let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key)
+        {
+            out.merge(view.cancel_chain_scroll(now_ns));
+        }
+        out
     }
 
     pub(super) fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
@@ -671,7 +993,7 @@ impl<C: Component> Components<C> {
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
         let ordinary = current.as_ref().zip(leaf_offers)
-            .and_then(|((leaf, _), declared)| GestureOffers::from_declared::<C>(ctx, &leaf.target, &event, declared));
+            .and_then(|((leaf, _), declared)| GestureOffers::from_declared::<C>(ctx, &leaf.target, &event, declared, true));
         if let Some(handoff) = self.caption_handoff(ctx, hits, lane, &event, current.as_ref(), ordinary) { return handoff; }
         let phase = contact_phase(event.phase);
         if let Some(g) = self.gestures[lane.index()].as_ref().filter(|g| g.is_direct()) {
@@ -693,7 +1015,10 @@ impl<C: Component> Components<C> {
             };
             let drag_scroll_source = crate::allows_drag_scroll(event.source);
             let directional = C::directional_claim(ctx, leaf, *rect, &event);
-            let (mut path, meta) = if directional.is_some() || ordinary.is_some() || drag_scroll_source {
+            let raw_leaf_offers = leaf_offers.unwrap_or_default();
+            let has_raw_parent = hits.hit_path_entries_for(event.pos, scrolls, Some(event.source))
+                .any(|(_, hit, _, _, vp)| !vp.is_viewport() && C::scroll_parent(ctx, &hit.target).is_some());
+            let (mut path, meta) = if directional.is_some() || ordinary.is_some() || drag_scroll_source || has_raw_parent {
                 MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, &event, Some(ordinary.unwrap_or(GestureOffers::NONE)))
             } else {
                 (Vec::new(), Vec::new())
@@ -705,17 +1030,21 @@ impl<C: Component> Components<C> {
             if cfg!(debug_assertions) && drag_scroll_source {
                 assert_scroll_path_valid::<C>(ctx, hits, &path, &meta, has_scroll);
             }
-            if directional.is_none() && ordinary.is_none() && !has_scroll {
+            let pending_parent = has_raw_parent.then(|| {
+                self.discover_scroll_parent(ctx, &path, &meta, (leaf, *rect, raw_leaf_offers), &event, drag_scroll_source, None)
+            }).flatten();
+            if directional.is_none() && ordinary.is_none() && !has_scroll && pending_parent.is_none() {
                 return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
             }
             if ordinary.is_none() && let Some(first) = path.first_mut() {
-                first.1 = if !has_scroll && C::container_handle(ctx, &leaf.target).is_some() {
+                first.1 = if !has_scroll && pending_parent.is_none() && C::container_handle(ctx, &leaf.target).is_some() {
                     GestureOffers::TAP | GestureOffers::drag(DragClaim::Both)
                 } else {
                     GestureOffers::TAP
                 };
             }
             let has_competitor = directional.is_some()
+                || pending_parent.is_some()
                 || path.first().is_some_and(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::MULTI_TAP.0 | GestureOffers::HOLD.0) != 0)
                 || path.iter().skip(1).any(|(_, offers)| offers.competes_with_tap());
             if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) && !has_competitor {
@@ -724,7 +1053,9 @@ impl<C: Component> Components<C> {
             let mut group = MountedContacts::new(event.source, self.gesture_policy);
             group.mouse_hold = C::holds_from_mouse(ctx, &leaf.target);
             group.directional = directional;
-            let scrolls_any = drag_scroll_source && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::PREFER_SCROLL) != 0);
+            group.scroll_parent = pending_parent;
+            let scrolls_any = group.scroll_parent.is_some()
+                || (drag_scroll_source && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::PREFER_SCROLL) != 0));
             if path.first().is_some_and(|(_, offers)| (offers.0 & GestureOffers::NEEDS_COMPETITOR != 0 && offers.0 & GestureOffers::DRAG_BITS == 0) || (offers.0 & GestureOffers::TAP.0 != 0 && !scrolls_any)) {
                 group.press = Some((leaf.owner.clone(), leaf.target.clone()));
                 self.interaction.set_pressed_in(lane, group.press.clone());
@@ -757,6 +1088,44 @@ impl<C: Component> Components<C> {
             self.gestures[lane.index()] = Some(g);
             return (Update::ignored(), CaptureTransition::Unchanged);
         };
+        if let Some(mut chain) = g.scroll_chain.take() {
+            self.interaction.clicks.clear();
+            let still_valid = match &chain.parent {
+                Some((parent_hit, decl)) => {
+                    self.target_is_live(&parent_hit.target)
+                        && C::scroll_parent(ctx, &parent_hit.target) == Some(*decl)
+                }
+                None => chain.viewport.as_ref().is_some_and(|(vp_hit, vp_key)| {
+                    self.target_is_live(&vp_hit.target)
+                        && C::scroll_area(ctx, &vp_hit.target).is_some_and(|b| b.axis == chain.axis)
+                        && self.index.get(&vp_hit.owner).is_some_and(|&idx| {
+                            self.entries[idx].scroll_view(ctx, &vp_hit.target).is_some_and(|v| v.key() == *vp_key && v.has_chain_drag())
+                        })
+                }),
+            };
+            if !still_valid || phase == Phase::Cancel {
+                let mut upd = self.cancel_scroll_chain(chain, ctx, event.now_ns);
+                upd.consumed = true;
+                let tr = self.dispatcher.release_capture(lane, true);
+                self.settle_press(lane, &mut g);
+                return (upd, tr);
+            }
+            if phase == Phase::Move {
+                self.dispatcher.update_capture(lane, &event);
+                let upd = self.step_scroll_chain(&mut chain, ctx, event.pos, event.device_ns, event.now_ns);
+                g.scroll_chain = Some(chain);
+                self.gestures[lane.index()] = Some(g);
+                return (upd, CaptureTransition::Unchanged);
+            }
+            let mut upd = Update::consumed();
+            if event.pos != chain.last_pos {
+                upd.merge(self.step_scroll_chain(&mut chain, ctx, event.pos, event.device_ns, event.now_ns));
+            }
+            upd.merge(self.release_scroll_chain(chain, ctx, event.device_ns, event.now_ns));
+            let tr = self.dispatcher.release_capture(lane, false);
+            self.settle_press(lane, &mut g);
+            return (upd, tr);
+        }
         let live = g.winner.as_ref().is_none_or(|((hit, _), _)| self.target_is_live(&hit.target));
         let mut out = Update::consumed();
         let mut transition = CaptureTransition::Unchanged;
@@ -786,7 +1155,11 @@ impl<C: Component> Components<C> {
                 let delta = [event.pos[0] - origin[0], event.pos[1] - origin[1]];
                 let (slop, motion, pref) = (g.policy.slop, Axis::motion(origin, event.pos, g.policy.slop), Axis::of_delta(delta));
                 let other = if pref == Axis::Horizontal { Axis::Vertical } else { Axis::Horizontal };
-                let scroll_axis = [pref, other].into_iter().find(|&a| a.along(delta).abs() >= slop && g.paths[0].iter().any(|(_, o)| o.admits_scroll(Intent::Drag(a))));
+                let scroll_axis = [pref, other].into_iter().find(|&a| {
+                    a.along(delta).abs() >= slop
+                        && (g.paths[0].iter().any(|(_, o)| o.admits_scroll(Intent::Drag(a)))
+                            || g.scroll_parent.as_ref().is_some_and(|p| p.decl.axis == a))
+                });
                 let leaf_exit = g.paths[0].first().is_some_and(|(_, o)| o.is_exit_or_hold());
                 if phase == Phase::Move {
                     let mut pending_dir = false;
@@ -829,6 +1202,7 @@ impl<C: Component> Components<C> {
         let ended = !g.recognizer.active();
         let first = g.winner.is_none();
         if !g.suppressed {
+            let mut chain_start = None;
             if first {
                 if let Some((binding, axis)) = directional_accepted {
                     if self.target_is_live(&binding.0.target) {
@@ -837,10 +1211,47 @@ impl<C: Component> Components<C> {
                         g.suppressed = true;
                     }
                 } else if let Some(intent) = decision.or_else(|| g.recognizer.decided()) {
-                    g.select(intent);
+                    match g.select(intent) {
+                        Selection::ParentChain => chain_start = g.scroll_parent.take().map(|p| (Some(p), None)),
+                        Selection::ViewportChain => if let Some(((h, _), Intent::Drag(axis))) = &g.winner
+                            && C::scroll_area(ctx, &h.target).is_some()
+                        {
+                            chain_start = Some((None, Some((h.clone(), *axis))));
+                        }
+                        Selection::Standard | Selection::None => {}
+                    }
                 }
+            } else if g.scroll_chain.is_none()
+                && g.down.is_some()
+                && phase == Phase::Move
+                && let Some(((h, _), Intent::Drag(axis))) = &g.winner
+                && C::scroll_area(ctx, &h.target).is_some()
+            {
+                chain_start = match g.scroll_parent.take() {
+                    Some(pending) => Some((Some(pending), None)),
+                    None => Some((None, Some((h.clone(), *axis)))),
+                };
             }
-            if let Some(((hit, rect), intent)) = &g.winner {
+            if let Some((pending, winner)) = chain_start {
+                self.interaction.clicks.clear();
+                if let Some(down) = g.down.take()
+                    && let Some((mut chain, begin_upd, begin_tr)) = self.begin_scroll_chain(lane, pending, winner, g.caught_offset.take(), &down, event.now_ns, ctx)
+                {
+                    out.merge(begin_upd);
+                    transition = begin_tr;
+                    self.dispatcher.update_capture(lane, &event);
+                    out.merge(self.step_scroll_chain(&mut chain, ctx, event.pos, event.device_ns, event.now_ns));
+                    if ended {
+                        out.merge(self.release_scroll_chain(chain, ctx, event.device_ns, event.now_ns));
+                        transition = self.dispatcher.release_capture(lane, false);
+                    } else {
+                        g.scroll_chain = Some(chain);
+                    }
+                } else {
+                    g.suppressed = true;
+                    g.winner = None;
+                }
+            } else if let Some(((hit, rect), intent)) = &g.winner {
                 if g.paths.len() > 1 || *intent != Intent::Tap(1) {
                     self.interaction.clicks.clear();
                 }
@@ -854,7 +1265,7 @@ impl<C: Component> Components<C> {
                         if let Some(&idx) = self.index.get(&hit.owner)
                             && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target)
                         {
-                            out.merge(view.settle_stopped_overshoot(event.now_ns));
+                            out.merge(view.settle_stopped_overshoot(g.caught_offset.take(), event.now_ns));
                         }
                     } else {
                         event.gesture = Some(*intent);

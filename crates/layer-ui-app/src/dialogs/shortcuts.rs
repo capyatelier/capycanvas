@@ -497,6 +497,7 @@ mod tests {
         let category = m.click(D::ShortcutCategories, FormTarget::Option(1));
         assert!(matches!(&category[..], [UiAction::Preferences { action: PreferenceAction::ShortcutCategory { id: Some(_) } }]));
         m.sync(category);
+        m.settle();
         let edit = m.click(D::Shortcut(0, 0), FormTarget::Activate);
         let [UiAction::Preferences { action: PreferenceAction::EditShortcut { id } }] = &edit[..] else { panic!("{edit:?}") };
         let id = id.clone();
@@ -554,6 +555,7 @@ mod tests {
         let index = m.view().shortcut_page.categories.iter().position(|c| c.id == MODIFIER_SECTION).unwrap();
         let open = m.click(D::ShortcutCategories, FormTarget::Option(index));
         m.sync(open);
+        m.settle();
         let edit = m.click(D::ShortcutModifier(0), FormTarget::Activate);
         assert!(matches!(&edit[..], [UiAction::Preferences { action: PreferenceAction::EditModifierKey { .. } }]));
         m.sync(edit);
@@ -604,6 +606,7 @@ mod tests {
         let edit = m.click(D::Trigger(group as u16, index as u16), FormTarget::Activate);
         assert_eq!(edit, [preference(PreferenceAction::EditPenButton { trigger: trigger.clone() })]);
         m.sync(edit);
+        m.settle();
         let pick = m.click(D::PenActions, FormTarget::Option(0));
         assert!(matches!(&pick[..], [UiAction::Preferences { action: PreferenceAction::OpenPenButtonPicker { trigger: t, .. } }] if *t == trigger));
         m.sync(pick);
@@ -642,6 +645,7 @@ mod tests {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         let removals: Vec<_> = m.view().shortcut_page.modifiers.iter().map(|row| preference(PreferenceAction::RemoveModifierKey { key: row.key.clone() })).collect();
         m.sync(removals.into_iter().chain([modifier_category()]));
+        m.settle();
         assert!(m.view().shortcut_page.modifiers.is_empty());
         let add = m.click(D::AddModifier, FormTarget::Activate);
         assert_eq!(add, [preference(PreferenceAction::AddModifierKey)]);
@@ -974,6 +978,7 @@ mod tests {
     fn s8_back_while_recording_a_modifier_key_ends_the_recording() {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         m.sync([modifier_category()]);
+        m.settle();
         let add = m.click(D::AddModifier, FormTarget::Activate);
         m.sync(add);
         assert!(m.view().capture.is_some());
@@ -987,6 +992,7 @@ mod tests {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         let category = m.view().shortcut_page.categories.iter().find(|c| c.id != MODIFIER_SECTION).unwrap().id.clone();
         m.sync([preference(PreferenceAction::ShortcutCategory { id: Some(category) })]);
+        m.settle();
         let id = m.view().shortcuts.iter().find(|row| row.visible && !row.bindings.is_empty()).unwrap().id.clone();
         m.sync([PreferenceAction::EditShortcut { id: id.clone() }, PreferenceAction::RemoveShortcut { id: id.clone(), index: 0 },
             PreferenceAction::CloseShortcutEditor].map(preference));

@@ -1715,7 +1715,12 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.latest_scene_presented = true;
             self.tick_gate.clear_deferred();
             if let Some(frame) = render_frame
-                && self.shared.ui.present_frame_with_motion(frame, &active_scene.scrolls, |key| self.motion.is_scroll_coasting(key))
+                && self.shared.ui.present_frame_with_motion(
+                    frame,
+                    &active_scene.scrolls,
+                    &active_scene.transforms,
+                    |key| self.motion.is_scroll_coasting(key),
+                )
             {
                 self.last_presented_scene_seq = frame.scene_seq;
                 let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
@@ -1889,7 +1894,12 @@ impl<App: CtkApp> CompositorLoop<App> {
         self.has_presented_once = true;
         self.configure.presented(cfg);
         if let Some(frame) = render_frame
-            && self.shared.ui.present_frame_with_motion(frame, &active_scene.scrolls, |key| self.motion.is_scroll_coasting(key))
+            && self.shared.ui.present_frame_with_motion(
+                frame,
+                &active_scene.scrolls,
+                &active_scene.transforms,
+                |key| self.motion.is_scroll_coasting(key),
+            )
         {
             self.last_presented_scene_seq = frame.scene_seq;
             let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });

@@ -2159,6 +2159,213 @@ fn a_tap_selects_the_row_once_the_compositor_stops_a_fling_outside_scroll_view()
 }
 
 #[test]
+fn a_mouse_click_on_a_coasting_brushes_list_stops_fling_freezes_and_selects_presented_row_once() {
+    let mut list = PresentedList::brushes(false, 0.0);
+    let mut t = 1_000_000_000u64;
+    let steps = [-24.0, -48.0, -72.0, -96.0];
+    let _ = list.drag(&steps, &mut t);
+    t += 8_000_000;
+    list.contact(ContactPhase::Up, steps[3], t);
+    assert!(list.comp.is_active(), "brushes fling must be active after touch lift");
+    let mut presented_y = list.present(t);
+    for _ in 1..=10u64 {
+        t += 8_000_000;
+        presented_y = list.present(t);
+    }
+    assert!(list.comp.is_active(), "brushes fling must still be coasting before mouse Down");
+    assert!(presented_y > 100.0, "brushes list must have scrolled well past 0, got {presented_y}");
+
+    let row_action_at = |layout: &crate::host::LayoutTree, scroll_y: f32, pos: [f32; 2]| -> Option<UiAction> {
+        let binding = layout.scroll_bindings.get(&list.key)?;
+        let shift = scroll_y - binding.built_offset_y;
+        layout.hits.iter_entries().filter_map(|(rect, _, _, hit)| {
+            let shown = rect.translate(0.0, -shift);
+            if !shown.contains(pos) {
+                return None;
+            }
+            match layout.parts.panel(*hit) {
+                Some((Panel::Brushes, PanelPart::ToolChoice { action: action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }), .. })) => Some(action.clone()),
+                _ => None,
+            }
+        }).last()
+    };
+
+    let (click_pt, expected_action, action_at_zero) = {
+        let layout = list.host.latest_layout();
+        let binding = layout.scroll_bindings.get(&list.key).expect("brushes binding");
+        let shift = presented_y - binding.built_offset_y;
+        let vp = binding.viewport_rect;
+        layout.hits.iter_entries().find_map(|(rect, _, _, hit)| {
+            let Some((Panel::Brushes, PanelPart::ToolChoice { action: action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }), .. })) = layout.parts.panel(*hit) else {
+                return None;
+            };
+            let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5 - shift];
+            if !(pt[0] > vp.x + 4.0 && pt[0] < vp.x + vp.width - 4.0 && pt[1] > vp.y + 8.0 && pt[1] < vp.y + vp.height - 8.0) {
+                return None;
+            }
+            let at_zero = row_action_at(layout, 0.0, pt);
+            (at_zero.as_ref() != Some(&action)).then(|| (pt, action.clone(), at_zero))
+        }).expect("visible brush row at presented offset distinct from offset 0")
+    };
+    assert_ne!(action_at_zero.as_ref(), Some(&expected_action));
+
+    let apply_effects = |list: &mut PresentedList, ops: &[AppOutputOp]| {
+        let sid = list.scroll_id();
+        for op in ops {
+            match op {
+                AppOutputOp::Effect(Effect::ScrollTo(key, y)) if *key == list.key => list.comp.set_scroll_offset(sid, *y),
+                AppOutputOp::Effect(effect) => list.comp.apply_effects(std::slice::from_ref(effect)),
+                _ => {}
+            }
+        }
+    };
+    let selections_in = |ops: &[AppOutputOp]| -> Vec<UiAction> {
+        ops.iter().filter_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::Ui(action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }))) => Some(action.clone()),
+            _ => None,
+        }).collect()
+    };
+
+    t += 8_000_000;
+    let step = list.comp.apply_and_step(t, &mut list.built.scene);
+    let unseen_y = step.scroll_updates.iter().find_map(|&(key, y)| (key == list.key).then_some(y)).expect("unseen compositor scroll step");
+    assert!(unseen_y > presented_y + 1.0, "unacknowledged step must advance past presented {presented_y}, got {unseen_y}");
+    list.host.sync_scroll_offset(list.key, unseen_y);
+
+    t += 1_000_000;
+    let down = list.host.pointer_event(ContactPhase::Down, PointerButton::Primary, click_pt, PresentedList::VP, t);
+    assert!(
+        down.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(Effect::CancelFling(key)) if *key == list.key)),
+        "mouse Down on coasting brushes list must emit CancelFling: {:?}",
+        down.ops
+    );
+    let frozen_y = down.ops.iter().find_map(|op| match op {
+        AppOutputOp::Effect(Effect::ScrollTo(key, y)) if *key == list.key => Some(*y),
+        _ => None,
+    }).expect("mouse Down on coasting brushes list must emit ScrollTo");
+    assert!(
+        (frozen_y - presented_y).abs() < 0.01,
+        "mouse Down must freeze at presented {presented_y}, not unseen {unseen_y}: got {frozen_y}"
+    );
+    apply_effects(&mut list, &down.ops);
+    assert!(!list.comp.is_active(), "compositor fling must be stopped after mouse Down");
+    for _ in 0..6 {
+        t += 8_000_000;
+        let shown = list.present(t);
+        assert!(
+            (shown - presented_y).abs() < 0.01,
+            "scroll offset must stay frozen at presented {presented_y} while mouse Down is held, got {shown}"
+        );
+    }
+
+    t += 1_000_000;
+    let up = list.host.pointer_event(ContactPhase::Up, PointerButton::Primary, click_pt, PresentedList::VP, t);
+    apply_effects(&mut list, &up.ops);
+    let mut selected = selections_in(&down.ops);
+    selected.extend(selections_in(&up.ops));
+    assert_eq!(
+        selected,
+        vec![expected_action],
+        "mouse click on coasting brushes list must select the row at presented offset exactly once"
+    );
+}
+
+#[test]
+fn catching_coasting_bounce_past_max_with_unseen_step_preserves_overshoot_for_touch_and_mouse() {
+    fn setup_bounce_past_max() -> (PresentedList, f32, f32, f32, u64) {
+        let probe = PresentedList::brushes(false, 0.0);
+        let max = probe.host.latest_layout().scroll_bindings.get(&probe.key).expect("brushes binding").max_scroll_y;
+        assert!(max > 100.0, "brushes list must overflow, max={max}");
+        let mut list = PresentedList::brushes(false, (max - 20.0).max(0.0));
+        let mut t = 1_000_000_000u64;
+        let steps = [-35.0, -70.0, -105.0, -140.0];
+        let _ = list.drag(&steps, &mut t);
+        t += 8_000_000;
+        list.contact(ContactPhase::Up, steps[3], t);
+        assert!(list.comp.is_active(), "brushes fling must be active after touch lift");
+        let mut presented_y = list.present(t);
+        for _ in 0..40 {
+            if presented_y > max + 2.0 && list.comp.is_scroll_coasting(list.key) { break; }
+            t += 8_000_000;
+            presented_y = list.present(t);
+        }
+        assert!(presented_y > max + 2.0, "brushes fling must bounce past max {max}, got {presented_y}");
+        assert!(list.comp.is_scroll_coasting(list.key), "brushes fling must be coasting during bounce");
+        t += 8_000_000;
+        let step = list.comp.apply_and_step(t, &mut list.built.scene);
+        let unseen_y = step.scroll_updates.iter().find_map(|&(key, y)| (key == list.key).then_some(y)).expect("unseen bounce step");
+        assert!((unseen_y - presented_y).abs() > 0.5, "unacknowledged step must differ from presented {presented_y}, got {unseen_y}");
+        list.host.sync_scroll_offset(list.key, unseen_y);
+        (list, max, presented_y, unseen_y, t)
+    }
+
+    {
+        let (mut list, max, presented_y, unseen_y, mut t) = setup_bounce_past_max();
+        t += 1_000_000;
+        let down = list.contact_ops(ContactPhase::Down, 0.0, t);
+        assert!(down.iter().any(|op| matches!(op, AppOutputOp::Effect(Effect::CancelFling(k)) if *k == list.key)));
+        let frozen_y = down.iter().find_map(|op| match op {
+            AppOutputOp::Effect(Effect::ScrollTo(k, y)) if *k == list.key => Some(*y),
+            _ => None,
+        }).expect("touch Down must emit ScrollTo");
+        assert!((frozen_y - presented_y).abs() < 0.01, "touch Down must freeze at presented {presented_y}, not unseen {unseen_y}: got {frozen_y}");
+
+        t += 16_000_000;
+        let up = list.contact_ops(ContactPhase::Up, 0.0, t);
+        let (from, target) = up.iter().find_map(|op| match op {
+            AppOutputOp::Effect(Effect::StartFling(f)) if f.key == list.key => Some((f.settle.sample(t), f.settle.target())),
+            _ => None,
+        }).expect("touch lift in bounce must settle back to max");
+        assert!((from - presented_y).abs() < 0.01, "touch settle must start from presented {presented_y}, got {from}");
+        assert!((target - max).abs() < 0.01, "touch settle must target max {max}, got {target}");
+    }
+
+    {
+        let (mut list, max, presented_y, unseen_y, mut t) = setup_bounce_past_max();
+        t += 1_000_000;
+        let down = list.contact_ops(ContactPhase::Down, 0.0, t);
+        let frozen_y = down.iter().find_map(|op| match op {
+            AppOutputOp::Effect(Effect::ScrollTo(k, y)) if *k == list.key => Some(*y),
+            _ => None,
+        }).expect("touch Down must emit ScrollTo");
+        assert!((frozen_y - presented_y).abs() < 0.01, "touch Down must freeze at presented {presented_y}, not unseen {unseen_y}: got {frozen_y}");
+
+        t += 16_000_000;
+        let mv = list.contact_ops(ContactPhase::Move, 20.0, t);
+        let after_pull = mv.iter().filter_map(|op| match op {
+            AppOutputOp::Effect(Effect::ScrollTo(k, y)) if *k == list.key => Some(*y),
+            _ => None,
+        }).next_back().expect("touch chain Move must emit ScrollTo");
+        let binding = list.host.latest_layout().scroll_bindings.get(&list.key).expect("brushes binding");
+        let edge = ctk::settle::Zone::Resist { max_travel: binding.length().max(1.0), stiffness: ctk::settle::RUBBER_BAND };
+        let spec = ctk::component::scroll_settle_spec(max, edge);
+        let expected = spec.present(spec.raw(presented_y) - 20.0);
+        assert!(
+            (after_pull - expected).abs() < 0.2,
+            "touch chain must start from presented {presented_y} (expected {expected}), not unseen {unseen_y}: got {after_pull}",
+        );
+    }
+
+    {
+        let (mut list, max, presented_y, unseen_y, mut t) = setup_bounce_past_max();
+        t += 1_000_000;
+        let down = list.host.pointer_event(ContactPhase::Down, PointerButton::Primary, list.at, PresentedList::VP, t);
+        assert!(down.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(Effect::CancelFling(k)) if *k == list.key)));
+        let frozen_y = down.ops.iter().find_map(|op| match op {
+            AppOutputOp::Effect(Effect::ScrollTo(k, y)) if *k == list.key => Some(*y),
+            _ => None,
+        }).expect("mouse Down must emit ScrollTo");
+        assert!((frozen_y - presented_y).abs() < 0.01, "mouse Down must freeze at presented {presented_y}, not unseen {unseen_y}: got {frozen_y}");
+        let (from, target) = down.ops.iter().find_map(|op| match op {
+            AppOutputOp::Effect(Effect::StartFling(f)) if f.key == list.key => Some((f.settle.sample(t), f.settle.target())),
+            _ => None,
+        }).expect("mouse Down in bounce must settle back to max");
+        assert!((from - presented_y).abs() < 0.01, "mouse settle must start from presented {presented_y}, got {from}");
+        assert!((target - max).abs() < 0.01, "mouse settle must target max {max}, got {target}");
+    }
+}
+
+#[test]
 fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
     let mut session = test_session();
     let _ = session.dispatch(UiAction::Customize {
@@ -13122,37 +13329,40 @@ fn new_drawing_drawers_rise_over_the_page_and_sink_back_on_250_ms_ease_out_cubic
     host.update_snapshot(snap.clone(), 0);
     host.build_scene(viewport, 1.0, Some(true), 0);
     let stack = ctk::hash_key(("page-dialog", PAGE_DIALOG_NODE_ID.0));
-    let offset = |host: &mut WorkspaceHost, t: u64, role: &str| {
+    let offset = |host: &mut WorkspaceHost, t: u64, page_key: u64| {
         let built = host.build_scene(viewport, 1.0, Some(true), t);
-        built.scene.transforms.world_offset(host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role)))))
+        built.scene.transforms.world_offset(host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, "page", page_key)))))
     };
+    let active_key = |snap: &UiSnapshot| crate::dialogs::OpenDialog::of(snap).unwrap().page_key(false);
+    let root_key = active_key(&snap);
     let mut navigate = |host: &mut WorkspaceHost, action, t| {
         session.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
         publish_dialog(host, &mut session, crate::UiEventOutcome::default(), &mut snap, t);
+        active_key(&snap)
     };
     let opened = dialog_spring_ns(true);
-    assert_eq!(offset(&mut host, opened, "layer"), [0.0; 2], "the first page enters with its dialog");
-    navigate(&mut host, NewDrawingAction::Presets, opened);
-    let extent = offset(&mut host, opened, "layer")[1];
+    assert_eq!(offset(&mut host, opened, root_key), [0.0; 2], "the first page enters with its dialog");
+    let presets_key = navigate(&mut host, NewDrawingAction::Presets, opened);
+    let extent = offset(&mut host, opened, presets_key)[1];
     assert!(extent > 200.0, "the drawer starts a dialog height below: {extent}");
-    assert_eq!(offset(&mut host, opened, "below"), [0.0; 2], "over a page that stays still");
+    assert_eq!(offset(&mut host, opened, root_key), [0.0; 2], "over a page that stays still");
     for sampled in [30, 80, 150, 220] {
-        let at = offset(&mut host, opened + sampled * ms, "layer");
+        let at = offset(&mut host, opened + sampled * ms, presets_key);
         let expected = extent * (1.0 - curve.progress(sampled * ms).unwrap());
         assert!(at[0] == 0.0 && (at[1] - expected).abs() < extent * 0.03, "the drawer is {at:?} at {sampled} ms, not {expected}");
     }
-    assert_eq!(offset(&mut host, opened + 300 * ms, "layer"), [0.0; 2], "and rests after 250 ms");
+    assert_eq!(offset(&mut host, opened + 300 * ms, presets_key), [0.0; 2], "and rests after 250 ms");
     let closing = opened + 600 * ms;
     navigate(&mut host, NewDrawingAction::Back, closing);
-    assert_eq!(offset(&mut host, closing, "leaving"), [0.0; 2]);
+    assert_eq!(offset(&mut host, closing, presets_key), [0.0; 2]);
     for sampled in [30, 80, 150, 220] {
-        let at = offset(&mut host, closing + sampled * ms, "leaving");
+        let at = offset(&mut host, closing + sampled * ms, presets_key);
         let expected = extent * curve.progress(sampled * ms).unwrap();
         assert!(at[0] == 0.0 && (at[1] - expected).abs() < extent * 0.03, "the drawer is {at:?} at {sampled} ms, not {expected}");
     }
     host.set_reduced_motion(true);
     navigate(&mut host, NewDrawingAction::Presets, opened + 1200 * ms);
-    assert_eq!(offset(&mut host, opened + 1200 * ms, "layer"), [0.0; 2]);
+    assert_eq!(offset(&mut host, opened + 1200 * ms, presets_key), [0.0; 2]);
 }
 
 #[test]
@@ -13286,7 +13496,13 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         host.build_scene(viewport, 1.0, Some(dark), opened);
         let pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
         let stack = ctk::hash_key(("page-dialog", PAGE_DIALOG_NODE_ID.0));
-        let role_tx = |host: &WorkspaceHost, role: &str| host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role))));
+        let page_tx = |host: &WorkspaceHost, page_key: u64| {
+            host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, "page", page_key))))
+        };
+        let active_key = |snap: &UiSnapshot, single_pane: bool| {
+            crate::dialogs::OpenDialog::of(snap).unwrap().page_key(single_pane)
+        };
+        let nd_root_key = active_key(&snap, false);
 
         for (name, action) in [
             ("NewDrawing->Presets", NewDrawingAction::Presets),
@@ -13297,14 +13513,15 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
             let t0 = opened + 100 * ms;
             session.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
             publish(&mut host, &mut session, &mut snap, t0);
+            let sub_key = active_key(&snap, false);
             for dt in [0u64, 16, 48, 100, 180] {
                 let built = host.build_scene(viewport, 1.0, Some(dark), t0 + dt * ms);
                 check_frame(
                     &format!("{name} ({theme:?}) cover +{dt}ms"),
                     &built,
                     pane,
-                    role_tx(&host, "below"),
-                    role_tx(&host, "layer"),
+                    page_tx(&host, nd_root_key),
+                    page_tx(&host, sub_key),
                     true,
                 );
             }
@@ -13314,10 +13531,11 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
                 let t_save = t0 + 360 * ms;
                 session.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::SaveAs }).unwrap();
                 publish(&mut host, &mut session, &mut snap, t_save);
+                let save_key = active_key(&snap, false);
                 let built = host.build_scene(viewport, 1.0, Some(dark), t_save);
-                check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +0ms"), &built, pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+                check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +0ms"), &built, pane, page_tx(&host, sub_key), page_tx(&host, save_key), true);
                 let built_mid = host.build_scene(viewport, 1.0, Some(dark), t_save + 60 * ms);
-                check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +60ms"), &built_mid, pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+                check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +60ms"), &built_mid, pane, page_tx(&host, sub_key), page_tx(&host, save_key), true);
                 host.build_scene(viewport, 1.0, Some(dark), t_save + 350 * ms);
                 session.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Back }).unwrap();
                 publish(&mut host, &mut session, &mut snap, t_save + 400 * ms);
@@ -13334,8 +13552,8 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
                     &format!("{name} ({theme:?}) uncover +{dt}ms"),
                     &built,
                     pane,
-                    role_tx(&host, "layer"),
-                    role_tx(&host, "leaving"),
+                    page_tx(&host, nd_root_key),
+                    page_tx(&host, sub_key),
                     dt > 0,
                 );
             }
@@ -13376,13 +13594,15 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         host.update_snapshot(snap.clone(), 0);
         host.build_scene(viewport, 1.0, Some(dark), 0);
         host.build_scene(viewport, 1.0, Some(dark), opened);
+        let ce_root_key = active_key(&snap, false);
         let ce_id = session.color_editor_view().unwrap().id;
         session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { id: ce_id, action: ColorEditorAction::ToggleSwatches } }).unwrap();
         publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
+        let ce_swatches_key = active_key(&snap, false);
         let _ = host.build_scene(viewport, 1.0, Some(dark), opened + 50 * ms);
         let built = host.build_scene(viewport, 1.0, Some(dark), opened + 80 * ms);
         let ce_pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
-        check_frame(&format!("ColorEditor->Swatches ({theme:?})"), &built, ce_pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+        check_frame(&format!("ColorEditor->Swatches ({theme:?})"), &built, ce_pane, page_tx(&host, ce_root_key), page_tx(&host, ce_swatches_key), true);
 
         let mut session = test_session();
         session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
@@ -13398,11 +13618,13 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         host.build_scene(viewport, 1.0, Some(dark), 0);
         host.build_scene(viewport, 1.0, Some(dark), opened);
         let ex_pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
+        let ex_root_key = active_key(&snap, false);
         session.dispatch(UiAction::ExportDialog { id, action: ExportDialogAction::Navigate { page: ExportDialogPage::Size } }).unwrap();
         publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
+        let ex_size_key = active_key(&snap, false);
         let _ = host.build_scene(viewport, 1.0, Some(dark), opened + 50 * ms);
         let built = host.build_scene(viewport, 1.0, Some(dark), opened + 80 * ms);
-        check_frame(&format!("Export->Size ({theme:?})"), &built, ex_pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+        check_frame(&format!("Export->Size ({theme:?})"), &built, ex_pane, page_tx(&host, ex_root_key), page_tx(&host, ex_size_key), true);
 
         let narrow = [420.0, 800.0];
         let mut session = test_session();
@@ -13416,11 +13638,13 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         host.build_scene(narrow, 1.0, Some(dark), 0);
         host.build_scene(narrow, 1.0, Some(dark), opened);
         let pref_pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
+        let pref_list_key = active_key(&snap, true);
         session.dispatch(UiAction::Preferences { action: PreferenceAction::Page { page: SettingsPage::Appearance } }).unwrap();
         publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
+        let pref_page_key = active_key(&snap, true);
         let _ = host.build_scene(narrow, 1.0, Some(dark), opened + 50 * ms);
         let built = host.build_scene(narrow, 1.0, Some(dark), opened + 80 * ms);
-        check_frame(&format!("Preferences->Appearance ({theme:?})"), &built, pref_pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+        check_frame(&format!("Preferences->Appearance ({theme:?})"), &built, pref_pane, page_tx(&host, pref_list_key), page_tx(&host, pref_page_key), true);
     }
 }
 
@@ -13672,30 +13896,32 @@ fn brush_pages_slide_side_by_side_on_glass_in_the_floating_window_and_the_drawer
         }
         assert_eq!(snap.brush_settings.as_ref().unwrap().anchored, anchored);
         let surface = if anchored { host.target_rect(TargetQuery::Drawer).unwrap() } else { node_bounds(&host, FloatingPanelId::BrushSettings.node()) };
-        let check = |host: &mut WorkspaceHost, now: u64, label: &str| {
+        let check = |host: &mut WorkspaceHost, now: u64, entering_key: u64, leaving_key: u64, label: &str| {
             let scene = host.build_scene(viewport, 1.0, Some(dark), now).scene;
             assert_glass_window(&scene, surface, dark, label);
-            let page = |role: &str| {
-                let root = host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role))));
+            let page = |page_key: u64| {
+                let root = host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, "page", page_key))));
                 scene.transforms.get(root).map(|_| scene.transforms.world_offset(root)[0])
             };
-            page("layer").zip(page("below"))
+            page(entering_key).zip(page(leaving_key))
         };
         let brush = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes[0].id;
-        check(&mut host, now, "resting library");
+        check(&mut host, now, 0, 1, "resting library");
         for (action, page, sign) in [(BrushLibraryAction::OpenBrush { id: brush }, LibraryPage::Brush, 1.0), (BrushLibraryAction::BackToLibrary, LibraryPage::Library, -1.0)] {
             session.dispatch(UiAction::BrushLibrary { action }).unwrap();
             now += 16 * MS;
             snap = snap_from(&mut session, Some(&snap), now);
             host.update_snapshot(snap.clone(), now);
             assert_eq!(snap.brush_settings.as_ref().unwrap().page, page);
+            let entering_key = u64::from(page == LibraryPage::Brush);
+            let leaving_key = 1 - entering_key;
             for step in [0, 50, 100, 150] {
                 let label = format!("{theme:?} anchored={anchored} {page:?} +{step}ms");
-                let (entering, leaving) = check(&mut host, now + step * MS, &label).unwrap_or_else(|| panic!("{label}: both pages move"));
+                let (entering, leaving) = check(&mut host, now + step * MS, entering_key, leaving_key, &label).unwrap_or_else(|| panic!("{label}: both pages move"));
                 assert!((entering - leaving - sign * surface.width).abs() < 1.0, "{label}: pages sit side by side: {entering} {leaving}");
             }
             now += 600 * MS;
-            check(&mut host, now, "resting page");
+            check(&mut host, now, entering_key, leaving_key, "resting page");
         }
     }
 }
@@ -14205,6 +14431,7 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     let at = node_center(&mut host, dialog_node(D::ExportPage(0), T::Activate));
     let opened = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 350_000_000);
     assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::Size);
     let tree = host.build_accessibility_tree();
     let named = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("page-dialog")).and_then(|(_, node)| node.label());
@@ -14213,30 +14440,30 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     assert!(tree.nodes.iter().any(|(node, n)| *node == close && n.bounds().is_some()), "a subpage keeps GTK's close button");
 
     let at = node_center(&mut host, dialog_node(D::ExportFit, T::Activate));
-    let opened = host.pointer_click(at, [1200.0, 900.0], 3_000_000);
+    let opened = host.pointer_click(at, [1200.0, 900.0], 351_000_000);
     assert!(opened.popup_changed && host.active_menu_popup().is_some(), "Size is a combo row like GTK's");
     let fit_label = session.export_dialog().unwrap().view.copy.fit_bounds.to_string();
     let item = host.build_accessibility_tree().nodes.iter().find_map(|(id, node)|
         (node.role() == accesskit::Role::MenuItemRadio && node.label() == Some(fit_label.as_str())).then_some(*id)).expect("fit menu item");
-    let fit = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: item, data: None }, 3_500_000);
-    publish_dialog(&mut host, &mut session, fit, &mut snap, 4_000_000);
+    let fit = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: item, data: None }, 351_500_000);
+    publish_dialog(&mut host, &mut session, fit, &mut snap, 352_000_000);
     let width = dialog_node(D::ExportWidth, T::Field);
-    let _ = a11y_action(&mut host, accesskit::Action::SetValue, width, Some(accesskit::ActionData::Value("300".into())), 5_000_000);
-    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 6_000_000);
-    publish_dialog(&mut host, &mut session, entered, &mut snap, 7_000_000);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, width, Some(accesskit::ActionData::Value("300".into())), 353_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 354_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 355_000_000);
     assert!(matches!(session.export_dialog_recipe(id).unwrap().size, ExportSize::Fit { bounds: [300, _], .. }));
 
-    let back = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 8_000_000);
-    publish_dialog(&mut host, &mut session, back, &mut snap, 9_000_000);
+    let back = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 356_000_000);
+    publish_dialog(&mut host, &mut session, back, &mut snap, 357_000_000);
     assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::Root);
-    let cancel = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 10_000_000);
+    let cancel = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 358_000_000);
     assert!(cancel.ui_actions().any(|a| *a == UiAction::RespondExportDialog { id, export: false }));
 
     let export = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let at = node_center(&mut host, export);
-    let confirmed = host.pointer_click(at, [1200.0, 900.0], 11_000_000);
+    let confirmed = host.pointer_click(at, [1200.0, 900.0], 359_000_000);
     assert!(confirmed.ui_actions().any(|a| *a == UiAction::RespondExportDialog { id, export: true }));
-    publish_dialog(&mut host, &mut session, confirmed, &mut snap, 12_000_000);
+    publish_dialog(&mut host, &mut session, confirmed, &mut snap, 360_000_000);
     assert!(session.export_dialog_confirmed(id), "the owner picks up the confirmed recipe for its chooser");
     assert!(snap.export_dialog.is_none());
     assert!(host.build_accessibility_tree().nodes.iter().all(|(node, _)| *node != export));
@@ -20417,6 +20644,8 @@ fn brush_settings_sliders_forward_tool_setting_contact_phases_commit_only_on_rel
     host.update_snapshot(snap.clone(), now);
     now += 50_000_000;
     let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    now += 350_000_000;
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
 
     let slider_node = dialog_node(DialogItem::Brush(B::Setting("hardness")), T::Slider);
     let rect = node_bounds(&host, slider_node);
@@ -23607,11 +23836,45 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let active_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(active_brush))), T::Activate));
     for a in host.pointer_click(active_pt, viewport, now + 10_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 11);
-    host.update_snapshot(snap.clone(), now + 20_000_000);
-    now += 600_000_000;
-    let built_ed = host.build_scene(viewport, 1.0, Some(true), now);
+    let slide_start = now + 20_000_000;
+    host.update_snapshot(snap.clone(), slide_start);
+    let built_start = host.build_scene(viewport, 1.0, Some(true), slide_start);
     assert_eq!(snap.brush_settings.as_ref().unwrap().page, LibraryPage::Brush);
     let ed_drawer = host.target_rect(TargetQuery::Drawer).unwrap();
+    let find_type_row = |host: &WorkspaceHost| {
+        host.latest_layout().hits.iter().find_map(|(r, h)| {
+            host.latest_layout().parts.with_overlay(*h, |p| {
+                (*p == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
+                    item: DialogItem::Brush(B::Type),
+                    target: T::Row,
+                })).then_some(*r)
+            }).flatten()
+        })
+    };
+    assert!(
+        find_type_row(&host).is_none_or(|r| r.is_empty()),
+        "Type footer hit rect must be clipped empty at slide start before Brush page enters",
+    );
+    assert!(
+        host.build_accessibility_tree().nodes.into_iter()
+            .find(|(id, _)| *id == dialog_node(DialogItem::Brush(B::Type), T::Activate))
+            .and_then(|(_, n)| n.bounds())
+            .is_none_or(|b| (b.x1 - b.x0) <= 0.5),
+        "Type footer a11y bounds must be clipped empty at slide start",
+    );
+    assert!(
+        !built_start.scene.display_list.commands.iter().any(|c| match c {
+            DrawCmd::QuadSdf { rect, fill, transform, .. } if *fill == dark_theme.palette.sidebar_border.0 => {
+                let wr = world_rect_of_cmd(&built_start.scene, *rect, *transform);
+                ed_drawer.contains([wr.x + wr.width * 0.5, wr.y + wr.height * 0.5])
+            }
+            _ => false,
+        }),
+        "Editor drawer must have no vertical or header divider lines at slide start"
+    );
+
+    now = slide_start + 300_000_000;
+    let built_ed = host.build_scene(viewport, 1.0, Some(true), now);
     assert!(
         !built_ed.scene.display_list.commands.iter().any(|c| match c {
             DrawCmd::QuadSdf { rect, fill, transform, .. } if *fill == dark_theme.palette.sidebar_border.0 => {
@@ -23623,14 +23886,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
         "Editor drawer must have no vertical or header divider lines"
     );
 
-    let type_row_rect = host.latest_layout().hits.iter().find_map(|(r, h)| {
-        host.latest_layout().parts.with_overlay(*h, |p| {
-            (*p == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
-                item: DialogItem::Brush(B::Type),
-                target: T::Row,
-            })).then_some(*r)
-        }).flatten()
-    }).expect("Type footer label hit rect");
+    let type_row_rect = find_type_row(&host).expect("Type footer label hit rect");
     let type_edit_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Type), T::Activate));
     assert!(type_row_rect.y > ed_drawer.y + 120.0 && type_edit_rect.max_y() <= ed_drawer.max_y() + 1.0, "Type sits at bottom of sidebar");
     let kind_view = snap.brush_settings.as_ref().unwrap().brush_type.as_ref().unwrap();

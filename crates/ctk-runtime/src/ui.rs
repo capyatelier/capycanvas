@@ -15,7 +15,7 @@ use ctk::{
 };
 use ctk::style::text_measure::BundledFontFamily;
 use ctk_render::UiRenderer;
-use ctk_scene::{CursorIcon, SceneTransaction};
+use ctk_scene::{CursorIcon, SceneTransaction, TransformId};
 #[cfg(test)] use ctk_scene::Size;
 #[cfg(test)] use crate::state::{DisplayRotation, SurfaceConfigure, SurfaceSize};
 use std::collections::HashMap;
@@ -211,6 +211,7 @@ pub enum AppEvent<S = (), Q = ()> {
         scene_seq: u64,
         retain_from: u64,
         scroll_offsets: Arc<[ctk::PresentedScroll]>,
+        transform_offsets: Arc<[(TransformId, [f32; 2])]>,
         pointer: Option<crate::state::PointerHoverSample>,
         now_ns: u64,
     },
@@ -616,6 +617,7 @@ pub fn start_ui_loop<App: CtkApp>(
             scene_seq: 0,
             last_presented_scene_seq: 0,
             last_presented_scrolls: Arc::from([]),
+            last_presented_transforms: Arc::from([]),
             retained_from: 0,
             last_font_epoch: ctk::style::text_measure::font_epoch(),
             reconciler: PlatformReconciler::new(),
@@ -670,6 +672,7 @@ struct UiLoop<App: CtkApp> {
     scene_seq: u64,
     last_presented_scene_seq: u64,
     last_presented_scrolls: Arc<[ctk::PresentedScroll]>,
+    last_presented_transforms: Arc<[(TransformId, [f32; 2])]>,
     retained_from: u64,
     last_font_epoch: u64,
     reconciler: PlatformReconciler,
@@ -778,17 +781,30 @@ impl<App: CtkApp> UiLoop<App> {
         let scene_seq = snap.scene_seq;
         let viewport = snap.viewport;
         let scroll_changed = self.last_presented_scrolls != snap.scroll_offsets;
-        if scene_seq != 0 && (before_build || scene_seq != self.last_presented_scene_seq || retain_from != self.retained_from || scroll_changed) {
+        let transform_changed = self.last_presented_transforms != snap.transform_offsets;
+        if scene_seq != 0
+            && (before_build
+                || scene_seq != self.last_presented_scene_seq
+                || retain_from != self.retained_from
+                || scroll_changed
+                || transform_changed)
+        {
             let advanced = scene_seq != self.last_presented_scene_seq;
             self.last_presented_scrolls = snap.scroll_offsets.clone();
-            self.dirty.a11y |= (advanced || scroll_changed) && self.a11y.is_active();
+            self.last_presented_transforms = snap.transform_offsets.clone();
+            self.dirty.a11y |= (advanced || scroll_changed || transform_changed) && self.a11y.is_active();
             self.last_presented_scene_seq = scene_seq;
             self.retained_from = retain_from;
             if advanced && let Some(size) = viewport {
                 self.a11y.set_root_bounds(f64::from(size.width), f64::from(size.height));
             }
             let out = self.app.notify(AppEvent::ScenePresented {
-                scene_seq, retain_from, scroll_offsets: snap.scroll_offsets.clone(), pointer: self.shared.window_hover(), now_ns: self.shared.now_ns(),
+                scene_seq,
+                retain_from,
+                scroll_offsets: snap.scroll_offsets.clone(),
+                transform_offsets: snap.transform_offsets.clone(),
+                pointer: self.shared.window_hover(),
+                now_ns: self.shared.now_ns(),
             });
             self.apply_notify_outcome(out);
         }
@@ -2206,19 +2222,88 @@ pub(crate) mod tests {
         let mut motion = CompositorMotionState::new();
         motion.set_scroll_offset(first.direct_scroll_targets[0].scroll_id, 40.);
         motion.apply_and_step(100, &mut working);
-        assert!(shared.ui.present_frame_sampled(&first, &working.scrolls));
-        assert!(!shared.ui.present_frame_sampled(&first, &working.scrolls));
+        assert!(shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
+        assert!(!shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
-        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, |k| k == ScrollAreaKey(5)));
-        assert!(!shared.ui.present_frame_with_motion(&first, &working.scrolls, |k| k == ScrollAreaKey(5)));
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5)));
+        assert!(!shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |k| k == ScrollAreaKey(5)));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: true }]);
-        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, |_| false));
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, &working.transforms, |_| false));
         assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
         ui_tx.send(UiMsg::ScenePresented { scene_seq: first.scene_seq }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(count("scene_presented"), presentation_count + 1);
         assert_eq!(count("a11y_tree"), tree_count + 1);
         assert_eq!(shared.ui.presented_scene_seq(), first.scene_seq);
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn compositor_transform_sample_updates_hits_and_accessibility_without_new_scene() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let app = ToyApp::new();
+        let events = Arc::clone(&app.events);
+        let handle = start_ui_loop(
+            ui_slot,
+            app, shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let mut first = comp_rx.try_iter().find_map(|msg| match msg { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).unwrap();
+        let frame_mut = Arc::get_mut(&mut first).unwrap();
+        let tx = frame_mut.scene.transforms.push(Some(TransformId::ROOT), [395.0, 0.0], [1.0, 1.0]);
+        frame_mut.scene.transforms.resolve();
+        let mut regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        regions.push(ctk_scene::Rect::new(0.0, 0.0, 395.0, 44.0), true, None);
+        frame_mut.scene.hit_regions = regions.build().with_transform_bands(vec![(
+            ctk_scene::TransformClipBand {
+                start: 0,
+                end: 1,
+                transform: tx,
+                clip: ctk_scene::Rect::new(0.0, 0.0, 395.0, 400.0),
+            },
+            [395.0, 0.0],
+        )]);
+        shared.ui.present_frame(&first);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: first.scene_seq }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(shared.ui.presented_hits().opaque_hit_at([205.0, 22.0], false).is_none());
+        let count = |tag| events.lock().unwrap().iter().filter(|event| **event == tag).count();
+        let (presentation_count, tree_count) = (count("scene_presented"), count("a11y_tree"));
+
+        let mut working = first.scene.clone();
+        let mut motion = CompositorMotionState::new();
+        motion.push_declared_translation(ctk::DeclaredTranslation {
+            key: 77,
+            transform: tx,
+            from: [395.0, 0.0],
+            to: [0.0, 0.0],
+            damage: ctk_scene::Rect::new(0.0, 0.0, 395.0, 400.0),
+            transition: ctk::Transition::new(
+                ctk::AnimProp::Translation,
+                ctk::Curve::Smoothstep,
+                std::time::Duration::from_millis(200),
+            ),
+            started_ns: 0,
+        });
+        let mut live = CompositorMotionState::new();
+        live.sync_from(&motion);
+        let _ = live.apply_and_step(100_000_000, &mut working);
+        assert!(shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
+        assert!(!shared.ui.present_frame_sampled(&first, &working.scrolls, &working.transforms));
+        assert!(shared.ui.presented_hits().opaque_hit_at([205.0, 22.0], false).is_some());
+        assert!(shared.ui.presented_hits().opaque_hit_at([10.0, 22.0], false).is_none());
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: first.scene_seq }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(count("scene_presented"), presentation_count + 1);
+        assert_eq!(count("a11y_tree"), tree_count + 1);
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }

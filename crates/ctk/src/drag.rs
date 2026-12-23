@@ -448,6 +448,23 @@ impl<K> DirectSwipe<K> {
         Some(self.settle.drag_at(&mut self.finger, spec, (along - origin) * self.sign, device_ns, now_ns, reduced))
     }
 
+    pub(crate) fn set_raw(&mut self, spec: &SettleSpec, raw: f32, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
+        self.origin = SwipeOrigin::Seeded(0.0);
+        self.settle.drag_at(&mut self.finger, spec, raw, device_ns, now_ns, reduced)
+    }
+
+    pub(crate) fn settle_from_handoff(&mut self, spec: &SettleSpec, from: f32, velocity: f32, start_ns: u64, now_ns: u64, reduced: bool) -> f32 {
+        self.origin = SwipeOrigin::Released;
+        let start_ns = if spec.no_overshoot
+            && spec.target(from, velocity).is_some_and(|target| (target - from) * velocity <= 0.0)
+        {
+            now_ns
+        } else {
+            start_ns
+        };
+        self.settle.settle_from(spec, from, velocity, start_ns, reduced)
+    }
+
     pub fn release(&mut self, spec: &SettleSpec, along: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
         let origin = self.resolve_origin(spec)?;
         self.origin = SwipeOrigin::Released;
@@ -505,9 +522,77 @@ pub enum SheetTrackStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SheetMotionMode {
+    Reveal { base: f32 },
+    Resize,
+    Close { base: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SheetLink {
+    Transition {
+        from: f32,
+        to: f32,
+        curve: crate::anim::Transition,
+        started_ns: u64,
+    },
+    Progress {
+        from: f32,
+        to: f32,
+        from_stop: usize,
+        to_stop: usize,
+        progress: f32,
+        committed: bool,
+        anchor: Option<(f32, f32)>,
+    },
+}
+
+impl SheetLink {
+    fn sample(self, now_ns: u64) -> f32 {
+        match self {
+            Self::Transition { from, to, curve, started_ns } => {
+                match curve.progress(now_ns.saturating_sub(started_ns)) {
+                    Some(p) => from + (to - from) * p,
+                    None => to,
+                }
+            }
+            Self::Progress { from, to, progress, anchor, .. } => {
+                let p = progress.clamp(0.0, 1.0);
+                match anchor {
+                    Some((p0, h0)) if p0 > 1e-4 && p0 < 1.0 - 1e-4 => {
+                        if p <= p0 {
+                            from + (h0 - from) * (p / p0)
+                        } else {
+                            h0 + (to - h0) * ((p - p0) / (1.0 - p0))
+                        }
+                    }
+                    _ => from + (to - from) * p,
+                }
+            }
+        }
+    }
+
+    fn target(self) -> f32 {
+        match self {
+            Self::Transition { to, .. } => to,
+            Self::Progress { from, to, committed, .. } => if committed { to } else { from },
+        }
+    }
+
+    fn settling(self, now_ns: u64) -> bool {
+        match self {
+            Self::Transition { curve, started_ns, .. } => curve.progress(now_ns.saturating_sub(started_ns)).is_some(),
+            Self::Progress { .. } => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SheetTrack<K> {
     settle: DragSettle,
     swipe: Option<DirectSwipe<K>>,
+    link: Option<SheetLink>,
+    mode: SheetMotionMode,
     stop: usize,
     closed: f32,
     open: f32,
@@ -515,6 +600,7 @@ pub struct SheetTrack<K> {
     press_pos: [f32; 2],
     moved: bool,
     axis: usize,
+    chain_raw: Option<f32>,
 }
 
 impl<K> SheetTrack<K> {
@@ -522,6 +608,8 @@ impl<K> SheetTrack<K> {
         Self {
             settle: DragSettle::at(initial),
             swipe: None,
+            link: None,
+            mode: if stop == 0 { SheetMotionMode::Reveal { base: initial.max(1.0) } } else { SheetMotionMode::Resize },
             stop,
             closed: 0.0,
             open: initial.max(1.0),
@@ -529,37 +617,179 @@ impl<K> SheetTrack<K> {
             press_pos: [0.0; 2],
             moved: false,
             axis: 1,
+            chain_raw: None,
         }
     }
 
     pub fn is_held(&self) -> bool { self.swipe.as_ref().is_some_and(DirectSwipe::is_held) }
-    pub fn settling(&self, now_ns: u64) -> bool { self.settle().settling(now_ns) }
-    pub fn sample(&self, now_ns: u64) -> f32 { self.settle().sample(now_ns) }
-    pub fn target(&self) -> f32 { self.settle().target() }
+    pub fn is_linked(&self) -> bool { self.link.is_some() }
+    pub fn is_owned_by(&self, source: PointerSource) -> bool { self.is_held() && self.contact == Some(source) }
+    pub fn motion_mode(&self) -> SheetMotionMode { self.mode }
+    pub fn settling(&self, now_ns: u64) -> bool {
+        self.link.map_or_else(|| self.settle().settling(now_ns), |link| link.settling(now_ns))
+    }
+    pub fn sample(&self, now_ns: u64) -> f32 {
+        self.link.map_or_else(|| self.settle().sample(now_ns), |link| link.sample(now_ns))
+    }
+    pub fn target(&self) -> f32 {
+        self.link.map_or_else(|| self.settle().target(), SheetLink::target)
+    }
     pub fn stop(&self) -> usize { self.stop }
     pub fn settle(&self) -> DragSettle { self.swipe.as_ref().map_or(self.settle, DirectSwipe::settle) }
     pub fn contact(&self) -> Option<PointerSource> { self.contact }
     pub fn moved(&self) -> bool { self.moved }
 
+    pub fn slide_extent(&self, now_ns: u64) -> f32 {
+        match self.mode {
+            SheetMotionMode::Reveal { base } | SheetMotionMode::Close { base } => base.max(1.0),
+            SheetMotionMode::Resize => self.sample(now_ns).max(1.0),
+        }
+    }
+
     pub fn progress(&self, now_ns: u64) -> f32 {
+        if self.link.is_some() {
+            return 1.0;
+        }
         ((self.sample(now_ns) - self.closed) / (self.open - self.closed).max(1.0)).clamp(0.0, 1.0)
     }
 
     pub fn set_reference_stops(&mut self, closed: f32, open: f32) {
         self.closed = closed;
-        self.open = open;
+        self.open = open.max(1.0);
+    }
+
+    pub fn set_motion_mode(&mut self, mode: SheetMotionMode) {
+        self.mode = mode;
+    }
+
+    pub fn link_transition(
+        &mut self,
+        stop: usize,
+        target: f32,
+        curve: crate::anim::Transition,
+        started_ns: u64,
+        now_ns: u64,
+        reduced: bool,
+    ) {
+        let from = self.sample(now_ns);
+        self.swipe = None;
+        self.contact = None;
+        self.moved = false;
+        self.chain_raw = None;
+        self.stop = stop;
+        self.mode = SheetMotionMode::Resize;
+        let curve = curve.effective(reduced);
+        if curve.is_instant() {
+            self.link = None;
+            self.settle.snap(target);
+        } else {
+            self.settle.snap(target);
+            self.link = Some(SheetLink::Transition { from, to: target, curve, started_ns });
+        }
+    }
+
+    pub fn begin_progress_link_from(
+        &mut self,
+        from_stop: usize,
+        from: f32,
+        to_stop: usize,
+        to: f32,
+        progress: f32,
+        current_extent: f32,
+    ) {
+        let p0 = progress.clamp(0.0, 1.0);
+        let anchor = (p0 > 1e-4 && p0 < 1.0 - 1e-4).then_some((p0, current_extent));
+        self.swipe = None;
+        self.contact = None;
+        self.moved = false;
+        self.chain_raw = None;
+        self.stop = from_stop;
+        self.mode = SheetMotionMode::Resize;
+        let link = SheetLink::Progress { from, to, from_stop, to_stop, progress: p0, committed: false, anchor };
+        self.link = Some(link);
+        self.settle.snap(link.sample(0));
+    }
+
+    pub fn update_progress_link(&mut self, committed: bool, progress: f32) -> bool {
+        let Some(link) = self.link.as_mut() else {
+            return false;
+        };
+        let SheetLink::Progress { from_stop, to_stop, progress: cur, committed: link_committed, .. } = link else {
+            return false;
+        };
+        let (fs, ts) = (*from_stop, *to_stop);
+        *cur = progress.clamp(0.0, 1.0);
+        *link_committed = committed;
+        let sampled = link.sample(0);
+        self.stop = if committed { ts } else { fs };
+        self.settle.snap(sampled);
+        true
+    }
+
+    pub fn has_progress_link(&self) -> bool {
+        matches!(self.link, Some(SheetLink::Progress { .. }))
+    }
+
+    pub fn finish_progress_link(&mut self, committed: bool) -> bool {
+        let Some(SheetLink::Progress { from, to, from_stop, to_stop, .. }) = self.link.take() else {
+            return false;
+        };
+        let (stop, extent) = if committed { (to_stop, to) } else { (from_stop, from) };
+        self.stop = stop;
+        self.mode = SheetMotionMode::Resize;
+        self.settle.snap(extent);
+        true
+    }
+
+    pub fn apply_reduced_motion(&mut self, now_ns: u64) -> bool {
+        if self.is_held() {
+            return false;
+        }
+        if let Some(SheetLink::Transition { to, .. }) = self.link {
+            self.link = None;
+            self.settle.snap(to);
+            if self.stop > 0 {
+                self.mode = SheetMotionMode::Resize;
+            }
+            return true;
+        }
+        if self.settle().settling(now_ns) {
+            let target = self.settle().target();
+            self.swipe = None;
+            self.settle.snap(target);
+            if self.stop > 0 {
+                self.mode = SheetMotionMode::Resize;
+            }
+            return true;
+        }
+        false
     }
 
     pub fn animate_to(&mut self, stop: usize, target: f32, spring: SpringParams, now_ns: u64, reduced: bool) {
+        let from = self.sample(now_ns);
+        if let Some(link) = self.link.take() {
+            self.settle.snap(link.sample(now_ns));
+        }
         let swipe = self.swipe.take();
         if let Some(swipe) = &swipe {
             self.settle = swipe.settle();
         }
         self.contact = None;
         self.moved = false;
+        self.chain_raw = None;
         self.stop = stop;
+        if stop == 0 {
+            self.mode = SheetMotionMode::Close { base: from.max(1.0) };
+        } else if from <= 0.5 || (matches!(self.mode, SheetMotionMode::Reveal { .. }) && from < target) {
+            self.mode = SheetMotionMode::Reveal { base: target.max(1.0) };
+        } else {
+            self.mode = SheetMotionMode::Resize;
+        }
         if reduced {
             self.settle.snap(target);
+            if stop > 0 {
+                self.mode = SheetMotionMode::Resize;
+            }
         } else {
             self.settle.retarget(swipe.as_ref().map(|swipe| &swipe.finger), &free_spec(spring), target, now_ns, false);
         }
@@ -574,9 +804,16 @@ impl<K> SheetTrack<K> {
 
     pub fn snap_to(&mut self, stop: usize, target: f32) {
         self.swipe = None;
+        self.link = None;
         self.contact = None;
         self.moved = false;
+        self.chain_raw = None;
         self.stop = stop;
+        self.mode = if stop == 0 {
+            SheetMotionMode::Reveal { base: self.open.max(1.0) }
+        } else {
+            SheetMotionMode::Resize
+        };
         self.settle.snap(target);
     }
 
@@ -585,12 +822,101 @@ impl<K> SheetTrack<K> {
             return false;
         }
         let initial = self.sample(now_ns);
-        let cancel_target = self.swipe.as_ref().map_or_else(|| self.settle.target(), DirectSwipe::start);
+        if self.mode == SheetMotionMode::Resize {
+            self.mode = SheetMotionMode::Close { base: initial.min(self.open).max(1.0) };
+        }
+        let cancel_target = self.link.take().map_or_else(
+            || self.swipe.as_ref().map_or_else(|| self.settle.target(), DirectSwipe::start),
+            SheetLink::target,
+        );
         let swipe = DirectSwipe::press_with_cancel(payload, origin, sign, initial, cancel_target, device_ns, now_ns);
         self.settle = swipe.settle();
         self.swipe = Some(swipe);
         self.contact = None;
         self.moved = false;
+        self.chain_raw = None;
+        true
+    }
+
+    pub fn is_full(&self, spec: &SettleSpec, now_ns: u64) -> bool {
+        spec.reaches_full(self.sample(now_ns))
+    }
+
+    pub fn begin_chain(&mut self, payload: K, source: PointerSource, device_ns: u64, now_ns: u64) -> bool {
+        if !self.press(payload, 0.0, 1.0, device_ns, now_ns) {
+            return false;
+        }
+        self.contact = Some(source);
+        true
+    }
+
+    fn step_chain_raw(&mut self, spec: &SettleSpec, next_raw: f32, device_ns: u64, now_ns: u64, reduced: bool) {
+        let Some(swipe) = self.swipe.as_mut() else { return };
+        self.chain_raw = Some(next_raw);
+        swipe.set_raw(spec, next_raw, device_ns, now_ns, reduced);
+        self.settle = swipe.settle();
+    }
+
+    pub fn pre_scroll(&mut self, spec: &SettleSpec, source: PointerSource, delta: f32, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
+        if !self.is_owned_by(source) || delta == 0.0 { return 0.0; }
+        let [min_stop, max_stop] = spec.edges();
+        let cur_raw = self.chain_raw.unwrap_or_else(|| spec.raw(self.sample(now_ns)));
+        if cur_raw > max_stop + 1e-3 && delta < 0.0 {
+            let used = delta.max(max_stop - cur_raw);
+            self.step_chain_raw(spec, cur_raw + used, device_ns, now_ns, reduced);
+            return used;
+        }
+        if cur_raw >= max_stop - 0.5 {
+            return 0.0;
+        }
+        let used = if delta > 0.0 { delta.min((max_stop - cur_raw).max(0.0)) } else { delta };
+        let next_raw = if spec.below == crate::settle::Zone::Locked {
+            (cur_raw + used).max(min_stop)
+        } else {
+            cur_raw + used
+        };
+        self.step_chain_raw(spec, next_raw, device_ns, now_ns, reduced);
+        used
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_scroll(&mut self, spec: &SettleSpec, source: PointerSource, delta: f32, allow_overshoot: bool, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
+        if !self.is_owned_by(source) || delta == 0.0 { return 0.0; }
+        if delta > 0.0 && !allow_overshoot { return 0.0; }
+        let min_stop = spec.free[0];
+        let cur_raw = self.chain_raw.unwrap_or_else(|| spec.raw(self.sample(now_ns)));
+        let next_raw = if delta < 0.0 && spec.below == crate::settle::Zone::Locked {
+            (cur_raw + delta).max(min_stop)
+        } else {
+            cur_raw + delta
+        };
+        self.step_chain_raw(spec, next_raw, device_ns, now_ns, reduced);
+        delta
+    }
+
+    pub fn release_chain(&mut self, spec: &SettleSpec, source: PointerSource, handoff: ReleaseHandoff, now_ns: u64, reduced: bool) -> SheetTrackStep {
+        if !self.is_owned_by(source) { return SheetTrackStep::Ignored; }
+        self.contact = None;
+        self.moved = false;
+        self.chain_raw = None;
+        let Some(mut swipe) = self.swipe.take() else { return SheetTrackStep::Ignored };
+        let from = swipe.position(now_ns);
+        let target = swipe.settle_from_handoff(spec, from, handoff.velocity[0], handoff.start_ns, now_ns, reduced);
+        self.settle = swipe.settle();
+        let stop = spec.stop_index(target);
+        self.stop = stop;
+        SheetTrackStep::Released { target, stop }
+    }
+
+    pub fn finish_chain_at_full(&mut self, spec: &SettleSpec, source: PointerSource) -> bool {
+        if !self.is_owned_by(source) { return false; }
+        self.contact = None;
+        self.moved = false;
+        self.chain_raw = None;
+        self.swipe = None;
+        let max_ext = spec.edges()[1];
+        self.stop = spec.stop_index(max_ext);
+        self.settle.snap(max_ext);
         true
     }
 
@@ -659,9 +985,15 @@ impl<K> SheetTrack<K> {
         }
     }
 
+    pub fn cancel_owned(&mut self, spec: &SettleSpec, source: PointerSource, now_ns: u64, reduced: bool) -> bool {
+        if !self.is_owned_by(source) { return false; }
+        self.cancel_active(spec, now_ns, reduced)
+    }
+
     pub fn cancel_active(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> bool {
         self.contact = None;
         self.moved = false;
+        self.chain_raw = None;
         let Some(mut swipe) = self.swipe.take() else { return false };
         swipe.cancel(spec, now_ns, reduced);
         self.settle = swipe.settle();
@@ -690,13 +1022,28 @@ impl<K> SheetTrack<K> {
     }
 
     pub fn finish(&mut self, now_ns: u64) -> bool {
-        if let Some(swipe) = self.swipe.as_mut() {
+        if let Some(link) = self.link {
+            if matches!(link, SheetLink::Transition { .. }) && !link.settling(now_ns) {
+                self.link = None;
+                self.settle.snap(link.target());
+                if self.stop > 0 {
+                    self.mode = SheetMotionMode::Resize;
+                }
+                return true;
+            }
+            return false;
+        }
+        let done = if let Some(swipe) = self.swipe.as_mut() {
             let done = swipe.finish(now_ns);
             self.settle = swipe.settle();
             done
         } else {
             self.settle.finish(now_ns)
+        };
+        if done && self.stop > 0 {
+            self.mode = SheetMotionMode::Resize;
         }
+        done
     }
 }
 
@@ -783,6 +1130,7 @@ where
 pub struct PageSwipeTrack<K> {
     settle: DragSettle,
     swipe: Option<DirectSwipe<()>>,
+    contact: Option<PointerSource>,
     payload: Option<K>,
     committed: Option<bool>,
     generation: u64,
@@ -794,10 +1142,13 @@ impl<K> Default for PageSwipeTrack<K> {
 
 impl<K> PageSwipeTrack<K> {
     pub fn new() -> Self {
-        Self { settle: DragSettle::at(0.0), swipe: None, payload: None, committed: None, generation: 0 }
+        Self { settle: DragSettle::at(0.0), swipe: None, contact: None, payload: None, committed: None, generation: 0 }
     }
 
     pub fn is_held(&self) -> bool { self.swipe.as_ref().is_some_and(DirectSwipe::is_held) }
+    pub fn is_owned_by(&self, source: PointerSource) -> bool {
+        self.is_held() && self.contact.is_none_or(|owner| owner == source)
+    }
     pub fn settling(&self, now_ns: u64) -> bool { self.settle().settling(now_ns) }
     pub fn is_active(&self) -> bool { self.payload.is_some() || self.is_held() || self.settle.is_moving() }
     pub fn sample(&self, now_ns: u64) -> f32 { self.settle().sample(now_ns) }
@@ -819,9 +1170,16 @@ impl<K> PageSwipeTrack<K> {
         let swipe = DirectSwipe::press_with_cancel((), origin, sign, initial, 0.0, device_ns, now_ns);
         self.settle = swipe.settle();
         self.swipe = Some(swipe);
+        self.contact = None;
         self.payload = Some(payload);
         self.committed = None;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn press_owned(&mut self, payload: K, source: PointerSource, origin: f32, sign: f32, initial: f32, device_ns: u64, now_ns: u64) {
+        self.press_from(payload, origin, sign, initial, device_ns, now_ns);
+        self.contact = Some(source);
     }
 
     pub fn drag(&mut self, spec: &SettleSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
@@ -832,6 +1190,9 @@ impl<K> PageSwipeTrack<K> {
     }
 
     pub fn pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, along: f32, reduced: bool) -> SwipeStep {
+        if let Some(owner) = self.contact && owner != event.source {
+            return SwipeStep::Ignored;
+        }
         let Some(swipe) = self.swipe.as_mut() else { return SwipeStep::Ignored };
         let step = swipe.pointer(spec, event, along, reduced);
         self.settle = swipe.settle();
@@ -839,11 +1200,13 @@ impl<K> PageSwipeTrack<K> {
             SwipeStep::Released { target, .. } => {
                 self.committed = Some(target != 0.0);
                 self.swipe = None;
+                self.contact = None;
                 self.generation = self.generation.wrapping_add(1);
             }
             SwipeStep::Cancelled => {
                 self.committed = Some(false);
                 self.swipe = None;
+                self.contact = None;
                 self.generation = self.generation.wrapping_add(1);
             }
             SwipeStep::Ignored | SwipeStep::Held | SwipeStep::Moved => {}
@@ -853,6 +1216,7 @@ impl<K> PageSwipeTrack<K> {
 
     pub fn cancel(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> bool {
         let Some(mut swipe) = self.swipe.take() else { return false };
+        self.contact = None;
         swipe.cancel(spec, now_ns, reduced);
         self.settle = swipe.settle();
         self.committed = Some(false);
@@ -860,8 +1224,21 @@ impl<K> PageSwipeTrack<K> {
         true
     }
 
+    pub fn apply_reduced_motion(&mut self, now_ns: u64) -> bool {
+        if self.is_held() || !self.settling(now_ns) {
+            return false;
+        }
+        let target = self.settle().target();
+        self.swipe = None;
+        self.contact = None;
+        self.settle.snap(target);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
     pub fn retarget_home(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) {
         let was_held = self.is_held();
+        self.contact = None;
         if let Some(swipe) = self.swipe.take() {
             self.settle = swipe.settle();
         }
@@ -879,6 +1256,7 @@ impl<K> PageSwipeTrack<K> {
     }
 
     pub fn rebase_after_commit(&mut self, delta: f32, spec: &SettleSpec, now_ns: u64, reduced: bool) {
+        self.contact = None;
         if let Some(swipe) = self.swipe.take() {
             self.settle = swipe.settle();
         }
@@ -899,6 +1277,7 @@ impl<K> PageSwipeTrack<K> {
 
     pub fn snap_home(&mut self) {
         self.swipe = None;
+        self.contact = None;
         self.payload = None;
         self.committed = None;
         self.generation = self.generation.wrapping_add(1);
@@ -1361,6 +1740,30 @@ mod tests {
     }
 
     #[test]
+    fn sheet_track_grip_pickup_seats_from_its_own_motion_at_the_input_time() {
+        let touch = |phase, y: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [180.0, y], [390.0, 844.0], t).with_device_ns(t)
+        };
+        let spring = SpringParams::new(0.9, 1.0, 700.0);
+        let spec = SettleSpec::stops(vec![0.0, 320.0], spring, 300.0);
+        let mut track = SheetTrack::<u8>::new(0.0, 0);
+        track.set_reference_stops(0.0, 320.0);
+        track.animate_to(1, 320.0, spring, 0, false);
+        let revealing = track.motion_mode();
+        assert!(matches!(revealing, SheetMotionMode::Reveal { .. }), "opening from closed reveals: {revealing:?}");
+        let (at, extent) = (40 * MS, track.sample(40 * MS));
+        assert!(extent > 10.0 && extent < 310.0, "the reveal is mid-flight at +40 ms: {extent}");
+        assert!(track.begin_grip(1, &touch(PointerPhase::Down, 500.0, at), 1, -1.0));
+        assert_eq!((track.motion_mode(), track.sample(at)), (revealing, extent), "a pickup keeps the motion and extent sampled at its own time");
+        assert!(track.cancel_active(&spec, at, true));
+        track.snap_to(1, 320.0);
+        track.animate_to(1, 200.0, spring, 100 * MS, false);
+        let resized = track.sample(120 * MS);
+        assert!(track.begin_grip(1, &touch(PointerPhase::Down, 500.0, 120 * MS), 1, -1.0));
+        assert_eq!((track.motion_mode(), track.sample(120 * MS)), (SheetMotionMode::Close { base: resized }, resized));
+    }
+
+    #[test]
     fn page_swipe_track_springs_home_on_refusal_regrab_and_menu_page_swipe() {
         let spring = SpringParams::new(1.0, 1.0, 500.0);
         let pager_spec = SettleSpec::stops(vec![-390.0, 0.0, 390.0], spring, 300.0)
@@ -1746,5 +2149,59 @@ mod tests {
         assert!(direct.begin_grip(1u8, &ev(PointerPhase::Down, 446.0, 10, false), 1, -1.0));
         assert_eq!(direct.grip_pointer(&spec, &ev(PointerPhase::Move, 461.0, 26, false), true), SheetTrackStep::Held);
         assert_eq!(direct.grip_pointer(&spec, &ev(PointerPhase::Up, 461.0, 42, false), true), SheetTrackStep::Tapped);
+    }
+
+    #[test]
+    fn sheet_track_linked_transition_and_progress_own_extent_across_interrupts_and_reduced_motion() {
+        let curve = crate::anim::Transition::new(
+            crate::anim::AnimProp::Opacity,
+            crate::anim::Curve::EASE_OUT_CUBIC,
+            std::time::Duration::from_millis(200),
+        );
+        let spring = SpringParams::new(0.9, 1.0, 500.0);
+        let mut track = SheetTrack::<u8>::new(400.0, 1);
+        track.set_reference_stops(0.0, 400.0);
+
+        track.link_transition(1, 700.0, curve, 10 * MS, 10 * MS, false);
+        assert!(track.is_linked());
+        assert!(track.settling(10 * MS));
+        assert_eq!(track.sample(10 * MS), 400.0);
+        assert_eq!(track.target(), 700.0);
+        let mid_t = 90 * MS;
+        let expected_mid = 400.0 + 300.0 * curve.progress(mid_t - 10 * MS).unwrap();
+        assert!((track.sample(mid_t) - expected_mid).abs() < 1e-3);
+        assert_eq!(track.progress(mid_t), 1.0);
+
+        track.link_transition(1, 450.0, curve, mid_t, mid_t, false);
+        assert!((track.sample(mid_t) - expected_mid).abs() < 1e-3);
+        assert!(track.finish(mid_t + 250 * MS));
+        assert!(!track.is_linked());
+        assert_eq!(track.sample(mid_t + 250 * MS), 450.0);
+
+        track.link_transition(1, 700.0, curve, 500 * MS, 500 * MS, false);
+        let interrupt_t = 580 * MS;
+        let before_close = track.sample(interrupt_t);
+        track.animate_to(0, 0.0, spring, interrupt_t, false);
+        assert!(!track.is_linked());
+        assert!((track.sample(interrupt_t) - before_close).abs() < 1e-3);
+
+        track.snap_to(1, 700.0);
+        track.begin_progress_link_from(1, 700.0, 1, 400.0, 0.4, 580.2);
+        assert!(track.is_linked() && track.has_progress_link());
+        assert!(!track.settling(600 * MS));
+        assert!((track.sample(600 * MS) - 580.2).abs() < 1e-3);
+        assert_eq!(track.target(), 700.0);
+        track.press(1, 300.0, -1.0, 600 * MS, 600 * MS);
+        assert!(!track.is_linked());
+        assert!((track.sample(600 * MS) - 580.2).abs() < 1e-3);
+        let spec = SettleSpec::stops(vec![0.0, 400.0, 700.0], spring, 150.0);
+        assert!(track.cancel_active(&spec, 616 * MS, false));
+        assert_eq!(track.target(), 700.0);
+
+        track.snap_to(1, 400.0);
+        track.link_transition(1, 700.0, curve, 700 * MS, 700 * MS, true);
+        assert!(!track.is_linked());
+        assert!(!track.settling(700 * MS));
+        assert_eq!(track.sample(700 * MS), 700.0);
     }
 }

@@ -1,7 +1,8 @@
 use crate::motion::DirectScrollTarget;
 use ctk_scene::{
     CornerCurve, CursorIcon, HitMask, HitPointerFilter, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
-    ShapeKind,
+    ShapeKind, TransformClipBand, TransformId, TransformTree, apply_transform_bands,
+    unapply_transform_bands,
 };
 
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
@@ -57,6 +58,7 @@ pub struct ScrollHitOffset {
     pub scroll_id: ScrollId,
     pub viewport_rect: Rect,
     pub delta_y: f32,
+    pub offset_y: Option<f32>,
     pub axis: contact_gestures::Axis,
     pub coasting: bool,
 }
@@ -107,6 +109,7 @@ impl<T> ScrollBindings<T> {
             ScrollHitOffset {
                 scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, axis: b.axis,
                 delta_y: b.built_offset_y - offset.unwrap_or(b.built_offset_y),
+                offset_y: offset,
                 coasting,
             }
         }));
@@ -152,6 +155,9 @@ pub struct HitRegistry<T> {
     targeting: Vec<HitTargeting>,
     targets: Vec<T>,
     parents: Vec<Option<usize>>,
+    transform_bands: Vec<TransformClipBand>,
+    band_base_rects: Vec<(usize, Rect)>,
+    transform_offsets: Vec<(TransformId, [f32; 2])>,
     pub(crate) active_parent: Option<usize>,
     pub(crate) active_bounds: Option<(usize, Rect)>,
 }
@@ -174,6 +180,9 @@ impl<T> HitRegistry<T> {
             targeting: Vec::new(),
             targets: Vec::new(),
             parents: Vec::new(),
+            transform_bands: Vec::new(),
+            band_base_rects: Vec::new(),
+            transform_offsets: Vec::new(),
             active_parent: None,
             active_bounds: None,
         }
@@ -190,6 +199,9 @@ impl<T> HitRegistry<T> {
         self.targeting.clear();
         self.targets.clear();
         self.parents.clear();
+        self.transform_bands.clear();
+        self.band_base_rects.clear();
+        self.transform_offsets.clear();
         self.active_parent = None;
         self.active_bounds = None;
     }
@@ -206,6 +218,95 @@ impl<T> HitRegistry<T> {
 
     pub(crate) fn transform_range(&mut self, range: std::ops::Range<usize>, translation: [f32; 2], scale: f32) {
         self.regions.transform_range(range, translation, scale);
+    }
+
+    fn base_rect_at(&self, index: usize) -> Option<Rect> {
+        self.band_base_rects
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .ok()
+            .map(|pos| self.band_base_rects[pos].1)
+    }
+
+    fn band_offset(&self, id: TransformId) -> [f32; 2] {
+        self.transform_offset(id).unwrap_or([0.0, 0.0])
+    }
+
+    fn index_has_band(&self, index: usize) -> bool {
+        self.transform_bands.iter().any(|band| band.contains(index))
+    }
+
+    fn unapply_bands(&self, index: usize, point: [f32; 2]) -> Option<[f32; 2]> {
+        unapply_transform_bands(point, index, &self.transform_bands, |&b| b, |b| self.band_offset(b.transform))
+    }
+
+    fn project_banded_rects(&mut self) {
+        for &(index, base) in &self.band_base_rects {
+            let rect = apply_transform_bands(base, index, &self.transform_bands, |tx| self.band_offset(tx));
+            self.regions.set_rect_at(index, rect);
+        }
+    }
+
+    pub(crate) fn set_transform_bands(&mut self, bands: Vec<TransformClipBand>, transforms: &TransformTree) {
+        for &(index, base) in &self.band_base_rects {
+            self.regions.set_rect_at(index, base);
+        }
+        self.band_base_rects.clear();
+        self.transform_offsets.clear();
+        self.transform_bands = bands;
+        if self.transform_bands.is_empty() {
+            return;
+        }
+        let len = self.targets.len();
+        let mut covered = vec![false; len];
+        for band in &self.transform_bands {
+            let lo = band.start.min(len);
+            let hi = band.end.min(len);
+            for slot in &mut covered[lo..hi] {
+                *slot = true;
+            }
+            if band.transform != TransformId::ROOT
+                && !self.transform_offsets.iter().any(|&(tx, _)| tx == band.transform)
+            {
+                let off = transforms.get(band.transform).map_or([0.0, 0.0], |node| node.translation);
+                self.transform_offsets.push((band.transform, off));
+            }
+        }
+        for (index, is_covered) in covered.into_iter().enumerate() {
+            if is_covered && let Some(rect) = self.regions.rect_at(index) {
+                self.band_base_rects.push((index, rect));
+            }
+        }
+        self.project_banded_rects();
+    }
+
+    pub(crate) fn set_transform_offsets(&mut self, offsets: &[(TransformId, [f32; 2])]) -> bool {
+        if self.transform_bands.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for &(tx, off) in offsets {
+            if let Some((_, cur)) = self.transform_offsets.iter_mut().find(|(id, _)| *id == tx) {
+                if *cur != off {
+                    *cur = off;
+                    changed = true;
+                }
+            } else if self.transform_bands.iter().any(|band| band.transform == tx) {
+                self.transform_offsets.push((tx, off));
+                changed = true;
+            }
+        }
+        if changed {
+            self.project_banded_rects();
+        }
+        changed
+    }
+
+    pub(crate) fn transform_offset(&self, id: TransformId) -> Option<[f32; 2]> {
+        self.transform_offsets.iter().rev().find_map(|&(tx, off)| (tx == id).then_some(off))
+    }
+
+    pub(crate) fn transform_offsets(&self) -> &[(TransformId, [f32; 2])] {
+        &self.transform_offsets
     }
 
     pub(crate) fn mark_last(&mut self, targeting: HitTargeting) {
@@ -378,12 +479,23 @@ impl<T> HitRegistry<T> {
         point: [f32; 2],
         mut f: impl FnMut(NodeId, &'a Rect, crate::HoverCursors, &'a T) -> Option<R>,
     ) -> Option<R> {
+        let curve = self.corner_curve();
         self.regions
             .iter()
             .zip(self.cursors.iter())
             .zip(self.targets.iter().zip(&self.targeting))
+            .enumerate()
             .rev()
-            .find_map(|((r, &cursor), (t, targeting))| (targeting.targets(true) && r.contains(point, self.corner_curve())).then(|| f(r.id, &r.rect, cursor, t))?)
+            .find_map(|(index, ((r, &cursor), (t, targeting)))| {
+                if !targeting.targets(true) { return None; }
+                let hit = if !self.transform_bands.is_empty() && self.index_has_band(index) {
+                    self.unapply_bands(index, point)
+                        .is_some_and(|local| r.contains_at(self.base_rect_at(index).unwrap_or(r.rect), local, curve))
+                } else {
+                    r.contains(point, curve)
+                };
+                hit.then(|| f(r.id, &r.rect, cursor, t))?
+            })
     }
 
     fn hit_test_scrolled_with<'a, R>(
@@ -395,30 +507,54 @@ impl<T> HitRegistry<T> {
     ) -> Option<R> {
         let mouse = source.is_none_or(|source| matches!(source, crate::PointerSource::Mouse { .. }));
         let is_touch = source.is_some_and(crate::PointerSource::is_touch);
+        let curve = self.corner_curve();
+        let has_bands = !self.transform_bands.is_empty();
         self.regions
             .iter()
             .zip(self.cursors.iter())
             .zip(self.scroll_viewports.iter().zip(&self.targeting))
             .zip(self.targets.iter())
+            .enumerate()
             .rev()
-            .find_map(|(((r, &cursor), (&vp, &targeting)), t)| {
+            .find_map(|(index, (((r, &cursor), (&vp, &targeting)), t))| {
                 if !targeting.targets(mouse) || !r.pointer_filter.matches_touch(is_touch) { return None; }
+                let banded = has_bands && self.index_has_band(index);
+                let local = if banded { self.unapply_bands(index, point)? } else { point };
+                let base_rect = if banded { self.base_rect_at(index).unwrap_or(r.rect) } else { r.rect };
                 let offset = r.scroll_id.filter(|_| !vp.is_viewport()).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, Some(off)))
                     .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, None))));
-                let (rect, delta_y) = match offset.flatten() {
-                    Some((viewport, _)) if !viewport.contains(point) => return None,
-                    Some((_, Some(off))) => (off.shift(r.rect), off.delta_y),
-                    _ => (r.rect, 0.0),
+                let (local_rect, viewport_clip, delta_y) = match offset.flatten() {
+                    Some((viewport, _)) if !viewport.contains(local) => return None,
+                    Some((viewport, Some(off))) => (off.shift(base_rect), Some(viewport), off.delta_y),
+                    Some((viewport, None)) => (base_rect, Some(viewport), 0.0),
+                    None => (base_rect, None, 0.0),
                 };
-                r.contains_at(rect, point, self.corner_curve())
-                    .then(|| map(r.id, t, rect, cursor, delta_y))?
+                if !r.contains_at(local_rect, local, curve) { return None; }
+                let rect = if banded {
+                    let clipped = viewport_clip.map_or(local_rect, |vp_rect| local_rect.intersect(vp_rect));
+                    apply_transform_bands(clipped, index, &self.transform_bands, |tx| self.band_offset(tx))
+                } else {
+                    local_rect
+                };
+                map(r.id, t, rect, cursor, delta_y)
             })
     }
 
-    fn scroll_viewports(&self) -> impl Iterator<Item = (ScrollId, Rect, &T)> {
-        self.regions.iter().zip(&self.scroll_viewports).zip(&self.targets).filter_map(|((rect, &viewport), target)| {
-            viewport.is_viewport().then_some((rect.scroll_id?, rect.rect, target))
+    fn scroll_viewports_with_bands<'a>(&'a self, bands: &'a [TransformClipBand]) -> impl Iterator<Item = (ScrollId, Rect, &'a T)> + 'a {
+        self.regions.iter().zip(&self.scroll_viewports).zip(&self.targets).enumerate().filter_map(move |(index, ((rect, &viewport), target))| {
+            let scroll_id = viewport.is_viewport().then_some(rect.scroll_id?)?;
+            let mut vp = self.base_rect_at(index).unwrap_or(rect.rect);
+            for band in bands {
+                if band.transform == TransformId::ROOT && band.contains(index) {
+                    vp = vp.intersect(band.clip);
+                }
+            }
+            Some((scroll_id, vp, target))
         })
+    }
+
+    fn scroll_viewports(&self) -> impl Iterator<Item = (ScrollId, Rect, &T)> {
+        self.scroll_viewports_with_bands(&self.transform_bands)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
@@ -432,19 +568,37 @@ impl<T> HitRegistry<T> {
 
     fn to_hit_test_regions(&self) -> HitTestRegions {
         let viewports: Vec<_> = self.scroll_viewports().map(|(id, rect, _)| (id, rect, [0.0; 2])).collect();
-        let regions = self
+        let mut index_map = Vec::with_capacity(self.targets.len() + 1);
+        let mut regions = Vec::with_capacity(self.targets.len());
+        for (idx, (r, (&vp, &targeting))) in self
             .regions
             .iter()
             .zip(self.scroll_viewports.iter().zip(&self.targeting))
-            .filter_map(|(r, (&vp, &targeting))| {
-                if targeting == HitTargeting::Never { return None; }
-                let mut region = *r;
-                if targeting == HitTargeting::Mouse { region.pointer_filter = HitPointerFilter::NonTouch; }
-                if vp.is_viewport() { region.scroll_id = None; }
-                Some(region)
-            })
-            .collect();
-        HitTestRegions::from_vec(regions).with_corner_curve(self.corner_curve()).with_scroll_viewports(viewports)
+            .enumerate()
+        {
+            index_map.push(regions.len());
+            if targeting == HitTargeting::Never { continue; }
+            let mut region = *r;
+            if let Some(base) = self.base_rect_at(idx) {
+                region.rect = base;
+            }
+            if targeting == HitTargeting::Mouse { region.pointer_filter = HitPointerFilter::NonTouch; }
+            if vp.is_viewport() { region.scroll_id = None; }
+            regions.push(region);
+        }
+        index_map.push(regions.len());
+        let bands: Vec<_> = self.transform_bands.iter().filter_map(|band| {
+            let start = index_map[band.start.min(self.targets.len())];
+            let end = index_map[band.end.min(self.targets.len())];
+            (start < end).then(|| (
+                TransformClipBand { start, end, transform: band.transform, clip: band.clip },
+                self.band_offset(band.transform),
+            ))
+        }).collect();
+        HitTestRegions::from_vec(regions)
+            .with_corner_curve(self.corner_curve())
+            .with_scroll_viewports(viewports)
+            .with_transform_bands(bands)
     }
 }
 
@@ -461,9 +615,15 @@ pub struct OwnedHits<T, O> {
 
 impl<T, O> OwnedHits<T, O> {
     pub fn scroll_bindings(
-        &self, scrolls: &ctk_scene::ScrollTree, mut key: impl FnMut(&T) -> Option<ScrollAreaKey>,
+        &self, scrolls: &ctk_scene::ScrollTree, key: impl FnMut(&T) -> Option<ScrollAreaKey>,
     ) -> ScrollBindings<RoutedHit<T, O>> where T: Clone, O: Clone {
-        ScrollBindings(self.inner.scroll_viewports().filter_map(|(scroll_id, viewport_rect, hit)| {
+        self.scroll_bindings_with_bands(scrolls, &self.inner.transform_bands, key)
+    }
+
+    pub(crate) fn scroll_bindings_with_bands(
+        &self, scrolls: &ctk_scene::ScrollTree, bands: &[TransformClipBand], mut key: impl FnMut(&T) -> Option<ScrollAreaKey>,
+    ) -> ScrollBindings<RoutedHit<T, O>> where T: Clone, O: Clone {
+        ScrollBindings(self.inner.scroll_viewports_with_bands(bands).filter_map(|(scroll_id, viewport_rect, hit)| {
             let key = key(&hit.target)?;
             let node = scrolls.get(scroll_id)?;
             let axis = crate::motion::scroll_axis(node);
@@ -491,6 +651,22 @@ impl<T, O> OwnedHits<T, O> {
 
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+
+    pub(crate) fn set_transform_bands(&mut self, bands: Vec<TransformClipBand>, transforms: &TransformTree) {
+        self.inner.set_transform_bands(bands, transforms);
+    }
+
+    pub fn set_transform_offsets(&mut self, offsets: &[(TransformId, [f32; 2])]) -> bool {
+        self.inner.set_transform_offsets(offsets)
+    }
+
+    pub fn transform_offset(&self, id: TransformId) -> Option<[f32; 2]> {
+        self.inner.transform_offset(id)
+    }
+
+    pub fn transform_offsets(&self) -> &[(TransformId, [f32; 2])] {
+        self.inner.transform_offsets()
     }
 
     pub fn push(
@@ -781,11 +957,18 @@ impl<T, O> OwnedHits<T, O> {
         T: PartialEq,
     {
         let mut best: Option<(f32, Rect, Option<HitMask>)> = None;
-        for (region, (hit, targeting)) in self.inner.regions.iter().zip(self.inner.targets.iter().zip(&self.inner.targeting)) {
+        for (index, (region, (hit, targeting))) in self.inner.regions.iter().zip(self.inner.targets.iter().zip(&self.inner.targeting)).enumerate() {
             if !targeting.targets(true) || &hit.owner != owner || &hit.target != target { continue; }
-            let rect = match region.scroll_id.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
-                Some(offset) => offset.shift(region.rect).intersect(offset.viewport_rect),
-                None => region.rect,
+            let banded = !self.inner.transform_bands.is_empty() && self.inner.index_has_band(index);
+            let base = if banded { self.inner.base_rect_at(index).unwrap_or(region.rect) } else { region.rect };
+            let scrolled = match region.scroll_id.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
+                Some(offset) => offset.shift(base).intersect(offset.viewport_rect),
+                None => base,
+            };
+            let rect = if banded {
+                apply_transform_bands(scrolled, index, &self.inner.transform_bands, |tx| self.inner.band_offset(tx))
+            } else {
+                scrolled
             };
             if rect.is_empty() { continue; }
             if rect == prev { return Some((rect, region.mask)); }
@@ -796,11 +979,18 @@ impl<T, O> OwnedHits<T, O> {
     }
 
     pub fn visible_rect(&self, scrolls: &[ScrollHitOffset], pred: impl Fn(&T) -> bool) -> Option<Rect> {
-        self.iter_entries().find_map(|(rect, scroll, _, target)| {
-            if !pred(target) { return None; }
-            let rect = match scroll.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
-                Some(offset) => offset.shift(*rect).intersect(offset.viewport_rect),
-                None => *rect,
+        self.inner.regions.iter().zip(self.inner.targets.iter().zip(&self.inner.targeting)).enumerate().find_map(|(index, (region, (hit, targeting)))| {
+            if !targeting.targets(true) || !pred(&hit.target) { return None; }
+            let banded = !self.inner.transform_bands.is_empty() && self.inner.index_has_band(index);
+            let base = if banded { self.inner.base_rect_at(index).unwrap_or(region.rect) } else { region.rect };
+            let scrolled = match region.scroll_id.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
+                Some(offset) => offset.shift(base).intersect(offset.viewport_rect),
+                None => base,
+            };
+            let rect = if banded {
+                apply_transform_bands(scrolled, index, &self.inner.transform_bands, |tx| self.inner.band_offset(tx))
+            } else {
+                scrolled
             };
             (!rect.is_empty()).then_some(rect)
         })

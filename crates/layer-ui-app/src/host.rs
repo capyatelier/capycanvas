@@ -219,6 +219,8 @@ pub(crate) enum ContentDismissalKey {
     },
 }
 
+pub(crate) type TransformOffsets = Arc<[(ctk_scene::TransformId, [f32; 2])]>;
+
 #[derive(Clone)]
 pub(crate) struct LayoutTree {
     pub(crate) theme: Option<CapyTheme>,
@@ -240,6 +242,7 @@ pub(crate) struct LayoutTree {
     pub(crate) viewport: [f32; 2],
     pub(crate) usable_viewport: Rect,
     pub(crate) sampled_scroll_offsets: Option<Arc<[ctk::PresentedScroll]>>,
+    pub(crate) sampled_transform_offsets: Option<TransformOffsets>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
     pub(crate) sheet_edge: Option<crate::phone::SheetEdge>,
@@ -268,6 +271,7 @@ impl Default for LayoutTree {
             viewport: [0.0; 2],
             usable_viewport: Rect::default(),
             sampled_scroll_offsets: None,
+            sampled_transform_offsets: None,
             semantics: None,
             menu_a11y: None,
             sheet_edge: None,
@@ -1040,6 +1044,26 @@ impl WorkspaceHost {
         Arc::make_mut(layout).sampled_scroll_offsets = sampled;
         true
     }
+    pub fn ack_presented_transforms(
+        &mut self,
+        scene_seq: u64,
+        offsets: Arc<[(ctk_scene::TransformId, [f32; 2])]>,
+    ) -> bool {
+        if self.inputs.presented_seq() != scene_seq { return false; }
+        let Some(layout) = self.inputs.at_mut(scene_seq) else { return false; };
+        let sampled = (!offsets.is_empty()).then_some(offsets);
+        if layout.sampled_transform_offsets == sampled
+            && sampled.as_deref().is_none_or(|offs| layout.hits.transform_offsets() == offs)
+        {
+            return false;
+        }
+        let layout_mut = Arc::make_mut(layout);
+        if let Some(offs) = sampled.as_deref() {
+            Arc::make_mut(&mut layout_mut.hits).set_transform_offsets(offs);
+        }
+        layout_mut.sampled_transform_offsets = sampled;
+        true
+    }
     fn sync_popup_viewport(&mut self, vp: Rect) -> bool {
         let changed = self.state.popups.viewport() != vp;
         let visible = self.state.popups.root_menu().is_some() || self.state.popups.tooltip().is_some();
@@ -1229,9 +1253,13 @@ impl WorkspaceHost {
     pub fn set_external_pen_recent(&mut self, recent: bool) { self.external_pen_recent = recent; }
     pub fn preferences_open(&self) -> bool { self.state.snapshot.as_deref().is_some_and(crate::dialogs::OpenDialog::is_preferences_owned) }
     pub fn set_reduced_motion(&mut self, reduced: bool) {
+        let changed = self.state.reduced_motion_override != Some(reduced);
         self.state.reduced_motion_override = Some(reduced);
         self.state.shell.set_reduced_motion(reduced);
         self.components.set_reduced_motion(reduced);
+        if changed || reduced {
+            self.state.pending_full_redraw = true;
+        }
     }
     pub fn set_window_active(&mut self, active: bool) -> bool { std::mem::replace(&mut self.state.window_active, active) != active }
     pub fn has_active_transitions(&self) -> bool { self.state.is_animating(&self.components) }
@@ -2598,19 +2626,22 @@ impl WorkspaceHost {
         let win = self.dispatch_focused_input(&owner, ComponentInput::Ime(ime), now_ns);
         self.finish_outcome(win, now_ns)
     }
-    fn build_live_semantics(&self) -> ctk::component::SemanticLayout<ComponentKey> {
+    fn build_live_semantics(&self, transform_offset: impl Fn(ctk_scene::TransformId) -> Option<[f32; 2]> + Copy) -> ctk::component::SemanticLayout<ComponentKey> {
         let (tree, root) = a11y::new_tree_builder(&self.state);
-        let mut semantics = self.components.build_semantic_layout(&CapyCtx::a11y_read(&self.state), tree, root);
-        semantics.project_scroll_bounds_in_place(|transform| {
-            let (key, binding) = self.state.layout.scroll_bindings.iter().find(|(_, b)| b.transform_id == transform)?;
-            let live = self.state.live_scroll_offset(*key)?;
-            (live != binding.built_offset_y).then_some(live)
-        });
+        let mut semantics = self.components.build_semantic_layout_with(&CapyCtx::a11y_read(&self.state), tree, root, transform_offset);
+        semantics.project_scroll_bounds_in_place(
+            |transform| {
+                let (key, binding) = self.state.layout.scroll_bindings.iter().find(|(_, b)| b.transform_id == transform)?;
+                let live = self.state.live_scroll_offset(*key)?;
+                (live != binding.built_offset_y).then_some(live)
+            },
+            |tx| transform_offset(tx).or_else(|| self.components.last_transform_offset(tx)),
+        );
         semantics
     }
-    fn capture_layout_semantics(&mut self) {
+    fn capture_layout_semantics(&mut self, transforms: &ctk_scene::TransformTree) {
         if !self.components.accessibility_active() { return; }
-        let semantics = self.build_live_semantics();
+        let semantics = self.build_live_semantics(|tx| transforms.get(tx).map(|n| n.translation));
         let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
         let menu_a11y = a11y::popups::POPUP_A11Y_IDS
             .menu_tree(&self.state.popups, focus, a11y::popups::popup_item_author_id)
@@ -2626,18 +2657,24 @@ impl WorkspaceHost {
     pub fn build_frame_a11y(&self, popup: Option<&TreeUpdate>) -> TreeUpdate {
         let (mut update, menu_a11y) = if let Some(layout) = self.presented_layout() && let Some(semantics) = &layout.semantics {
             let mut update = semantics.update.clone();
-            if let Some(offsets) = &layout.sampled_scroll_offsets {
-                semantics.project_scroll_bounds(&mut update, |transform| {
-                    let key = layout.scroll_bindings.iter().find_map(|(key, binding)| (binding.transform_id == transform).then_some(key))?;
-                    offsets.iter().find_map(|s| (s.key == *key).then_some(s.offset_y))
-                });
+            if layout.sampled_scroll_offsets.is_some() || layout.sampled_transform_offsets.is_some() {
+                let scroll_offsets = layout.sampled_scroll_offsets.as_deref();
+                semantics.project_bounds(
+                    &mut update,
+                    |transform| {
+                        let offsets = scroll_offsets?;
+                        let key = layout.scroll_bindings.iter().find_map(|(key, binding)| (binding.transform_id == transform).then_some(key))?;
+                        offsets.iter().find_map(|s| (s.key == *key).then_some(s.offset_y))
+                    },
+                    |transform| layout.hits.transform_offset(transform),
+                );
             }
             if let Some(focus) = self.components.focused_node() && update.nodes.iter().any(|(id, _)| *id == focus) {
                 update.focus = focus;
             }
             (update, layout.menu_a11y.clone())
         } else {
-            let update = self.build_live_semantics().update;
+            let update = self.build_live_semantics(|tx| self.state.layout.hits.transform_offset(tx)).update;
             let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
             let menu = a11y::popups::POPUP_A11Y_IDS.menu_tree(&self.state.popups, focus, a11y::popups::popup_item_author_id).map(Arc::new);
             (update, menu)
@@ -2826,9 +2863,18 @@ impl WorkspaceHost {
         opened || changed
     }
     pub fn dispatch_pointer(&mut self, event: PointerEvent) -> UiEventOutcome {
-        self.dispatch_pointer_for_scene(event, 0, None)
+        self.dispatch_pointer_for_sample(event, 0, None, None)
     }
     pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
+        self.dispatch_pointer_for_sample(event, scene_seq, captured, None)
+    }
+    pub fn dispatch_pointer_for_sample(
+        &mut self,
+        event: PointerEvent,
+        scene_seq: u64,
+        captured: Option<&[ctk::PresentedScroll]>,
+        captured_transforms: Option<&[(ctk_scene::TransformId, [f32; 2])]>,
+    ) -> UiEventOutcome {
         let lane = ctk::ContactLane::of(event.source);
         let down = event.phase == PointerPhase::Down;
         let mut reversed_press = false;
@@ -2882,6 +2928,12 @@ impl WorkspaceHost {
         let Some(mut layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
             return snapped.unwrap_or_default();
         };
+        if geometry_seq != 0
+            && let Some(transforms) = captured_transforms.filter(|offs| !offs.is_empty())
+            && layout.hits.transform_offsets() != transforms
+        {
+            Arc::make_mut(&mut Arc::make_mut(&mut layout).hits).set_transform_offsets(transforms);
+        }
         if down
             && !use_current_layout
             && geometry_seq != 0
@@ -3236,7 +3288,7 @@ impl WorkspaceHost {
         }
         self.sync_canvas_cursor();
         sync_phone_timers(&mut self.components, &self.state);
-        self.capture_layout_semantics();
+        self.capture_layout_semantics(&built.scene.transforms);
         built.chrome = self.changed_session_facts();
         built
     }

@@ -30,7 +30,7 @@ use crate::a11y::{
 };
 use crate::panels::{
     AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx,
-    PanelModule, PanelPart, cancel_slider_group, handle_scroll_view_pointer,
+    PanelModule, PanelPart, cancel_slider_group,
     handle_scrollbar_pointer, handle_slider_group_pointer, bind_context_menu, handle_menu_pointer, PanelButtonOptions,
 };
 use crate::popup::active_document_id_str;
@@ -434,7 +434,7 @@ impl LayersPanel {
                     {
                         return Update::intent(layer_doc_msg(document, LayerAction::SelectRow { id: *id, extend: true, toggle: true }));
                     }
-                    handle_scroll_view_pointer(&mut self.scroll, event, part, ctx)
+                    Update::ignored()
                 }
                 Some(PanelPart::LayerRenameInput { .. }) => {
                     self.rename.place(Some(hit_r));
@@ -487,7 +487,7 @@ impl LayersPanel {
                     upd.rebuild = held;
                     upd
                 }
-                _ => handle_scroll_view_pointer(&mut self.scroll, event, part, ctx),
+                _ => Update::ignored(),
             },
             PointerPhase::Move => {
                 if let Some(sweep) = self.eye_sweep.as_mut() {
@@ -501,7 +501,7 @@ impl LayersPanel {
                     }
                     return resp;
                 }
-                let Some(drag) = self.row_drag.as_mut() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
+                let Some(drag) = self.row_drag.as_mut() else { return Update::ignored(); };
                 let mut resp = Update::consumed();
                 let origin = drag.drag.origin();
                 let dx = event.pos[0] - origin[0];
@@ -561,7 +561,7 @@ impl LayersPanel {
                     }
                     return resp;
                 }
-                let Some(drag) = self.row_drag.take() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
+                let Some(drag) = self.row_drag.take() else { return Update::ignored(); };
                 let mut resp = Update::consumed().with_release();
                 let key = (drag.document, drag.id);
                 if drag.motion != RowMotion::Swipe && self.swipe.open_key() == Some(&key) {

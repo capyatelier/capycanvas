@@ -16,7 +16,7 @@ pub use display::{
     FillStyle, GlassContrast, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitPointerFilter, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer, PresentedContentDismissal, PresentedEdgeCandidate, PresentedMenu, PresentedMenuPane,
     IconId, MAX_CUSTOM_PARAM_BYTES, RetainedLayer, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
     GlassStill, SceneTransaction, ShadowCutout, ShapeKind, StepDirection, StepMode, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
-    WHITE_TEXTURE, WindowPart, f32_key, rect_contains_shape,
+    TransformClipBand, WHITE_TEXTURE, WindowPart, apply_transform_bands, f32_key, rect_contains_shape, unapply_transform_bands,
 };
 pub use extract::SceneExtract;
 pub use geometry::{

@@ -1345,6 +1345,52 @@ impl PresentedMenu {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformClipBand {
+    pub start: usize,
+    pub end: usize,
+    pub transform: TransformId,
+    pub clip: Rect,
+}
+
+impl TransformClipBand {
+    pub const fn contains(self, index: usize) -> bool {
+        index >= self.start && index < self.end
+    }
+
+    pub fn apply(self, rect: Rect, offset: [f32; 2]) -> Rect {
+        rect.translate(offset[0], offset[1]).intersect(self.clip)
+    }
+}
+
+pub fn apply_transform_bands(
+    mut rect: Rect,
+    index: usize,
+    bands: &[TransformClipBand],
+    mut offset_of: impl FnMut(TransformId) -> [f32; 2],
+) -> Rect {
+    for band in bands {
+        if band.contains(index) {
+            rect = band.apply(rect, offset_of(band.transform));
+        }
+    }
+    rect
+}
+
+pub fn unapply_transform_bands<B>(
+    mut point: [f32; 2], index: usize, bands: &[B],
+    band_of: impl Fn(&B) -> TransformClipBand, mut offset_of: impl FnMut(&B) -> [f32; 2],
+) -> Option<[f32; 2]> {
+    for entry in bands.iter().rev() {
+        let band = band_of(entry);
+        if !band.contains(index) { continue; }
+        if !band.clip.contains(point) { return None; }
+        let off = offset_of(entry);
+        point = [point[0] - off[0], point[1] - off[1]];
+    }
+    Some(point)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentedEdgeCandidate {
     pub revision: u64,
@@ -1411,6 +1457,7 @@ pub struct HitTestRegions(
     pub bool,
     pub Option<Box<PresentedEdgeCandidate>>,
     pub Option<Box<PresentedContentDismissal>>,
+    pub Arc<[(TransformClipBand, [f32; 2])]>,
 );
 
 impl Default for HitTestRegions {
@@ -1419,13 +1466,14 @@ impl Default for HitTestRegions {
 
 impl HitTestRegions {
     pub fn from_vec(regions: Vec<HitRegion>) -> Self {
-        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE, Arc::from([]), false, None, None)
+        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE, Arc::from([]), false, None, None, Arc::from([]))
     }
     pub fn with_corner_curve(mut self, curve: CornerCurve) -> Self { self.5 = curve; self }
     pub fn with_scroll_viewports(mut self, viewports: Vec<(ScrollId, Rect, [f32; 2])>) -> Self { self.6 = Arc::from(viewports); self }
     pub fn with_preferences_open(mut self, open: bool) -> Self { self.7 = open; self }
     pub fn with_edge_candidate(mut self, candidate: Option<PresentedEdgeCandidate>) -> Self { self.8 = candidate.map(Box::new); self }
     pub fn with_content_dismissal(mut self, dismissal: Option<PresentedContentDismissal>) -> Self { self.9 = dismissal.map(Box::new); self }
+    pub fn with_transform_bands(mut self, bands: Vec<(TransformClipBand, [f32; 2])>) -> Self { self.10 = Arc::from(bands); self }
     pub fn corner_curve(&self) -> CornerCurve { self.5 }
     pub fn preferences_open(&self) -> bool { self.7 }
     pub fn edge_candidate(&self) -> Option<&PresentedEdgeCandidate> { self.8.as_deref() }
@@ -1433,25 +1481,63 @@ impl HitTestRegions {
     pub fn popup_trigger_at(&self, point: [f32; 2]) -> bool { self.2.iter().any(|r| r.contains(point)) }
     pub fn pen_surface_at(&self, point: [f32; 2]) -> bool { self.3.iter().any(|r| r.contains(point)) }
     pub fn menu(&self) -> Option<&PresentedMenu> { self.4.as_ref() }
-    fn region_contains(&self, r: &HitRegion, point: [f32; 2], scrolls: &[(ScrollId, Rect, [f32; 2])]) -> bool {
+    pub fn sample_transforms(&self, transforms: &TransformTree) -> Arc<[(TransformId, [f32; 2])]> {
+        if self.10.is_empty() {
+            return Arc::from([]);
+        }
+        let mut out: Vec<(TransformId, [f32; 2])> = Vec::with_capacity(self.10.len());
+        for (band, default_off) in self.10.iter() {
+            if band.transform == TransformId::ROOT || out.iter().any(|(id, _)| *id == band.transform) {
+                continue;
+            }
+            let off = transforms.get(band.transform).map_or(*default_off, |node| node.translation);
+            out.push((band.transform, off));
+        }
+        Arc::from(out)
+    }
+    fn region_contains(
+        &self,
+        index: usize,
+        r: &HitRegion,
+        point: [f32; 2],
+        scrolls: &[(ScrollId, Rect, [f32; 2])],
+        transforms: &[(TransformId, [f32; 2])],
+    ) -> bool {
+        let Some(local) = unapply_transform_bands(point, index, &self.10, |&(b, _)| b, |&(b, def)| {
+            transforms.iter().rev().find_map(|&(id, v)| (id == b.transform).then_some(v)).unwrap_or(def)
+        }) else { return false; };
         if let Some(sid) = r.scroll_id {
             if let Some((_, vp, delta)) = scrolls.iter().rev().find(|(id, _, _)| *id == sid) {
-                return vp.contains(point) && r.contains_at(r.rect.translate(delta[0], delta[1]), point, self.5);
+                return vp.contains(local) && r.contains_at(r.rect.translate(delta[0], delta[1]), local, self.5);
             }
             if let Some((_, vp, _)) = self.6.iter().rev().find(|(id, _, _)| *id == sid) {
-                return vp.contains(point) && r.contains(point, self.5);
+                return vp.contains(local) && r.contains(local, self.5);
             }
         }
-        r.contains(point, self.5)
+        r.contains(local, self.5)
     }
     pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| self.region_contains(r, point, &[]))
+        self.0.iter().enumerate().rev().find_map(|(i, r)| self.region_contains(i, r, point, &[], &[]).then_some(r))
     }
     pub fn hit_test_for(&self, point: [f32; 2], is_touch: bool) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| r.pointer_filter.matches_touch(is_touch) && self.region_contains(r, point, &[]))
+        self.0.iter().enumerate().rev().find_map(|(i, r)| {
+            (r.pointer_filter.matches_touch(is_touch) && self.region_contains(i, r, point, &[], &[])).then_some(r)
+        })
+    }
+    pub fn opaque_hit_sampled(
+        &self,
+        point: [f32; 2],
+        is_touch: bool,
+        scrolls: &[(ScrollId, Rect, [f32; 2])],
+        transforms: &[(TransformId, [f32; 2])],
+    ) -> Option<&HitRegion> {
+        self.0.iter().enumerate().rev().find_map(|(i, r)| {
+            (r.opaque && r.pointer_filter.matches_touch(is_touch) && self.region_contains(i, r, point, scrolls, transforms))
+                .then_some(r)
+        })
     }
     pub fn opaque_hit_scrolled(&self, point: [f32; 2], is_touch: bool, scrolls: &[(ScrollId, Rect, [f32; 2])]) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| r.opaque && r.pointer_filter.matches_touch(is_touch) && self.region_contains(r, point, scrolls))
+        self.opaque_hit_sampled(point, is_touch, scrolls, &[])
     }
     pub fn opaque_at(&self, point: [f32; 2]) -> bool {
         self.opaque_hit_scrolled(point, false, &[]).is_some()
@@ -1463,7 +1549,9 @@ impl HitTestRegions {
         self.opaque_hit_scrolled(point, true, &[]).is_some_and(|r| r.exclusive_touch)
     }
     pub fn window_part_at(&self, point: [f32; 2]) -> Option<WindowPart> {
-        self.0.iter().rev().find(|r| r.opaque && self.region_contains(r, point, &[])).and_then(|r| r.window_part)
+        self.0.iter().enumerate().rev()
+            .find_map(|(i, r)| (r.opaque && self.region_contains(i, r, point, &[], &[])).then_some(r))
+            .and_then(|r| r.window_part)
     }
     pub fn caption_band(&self) -> Option<f32> {
         self.0.iter()

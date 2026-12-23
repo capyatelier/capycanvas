@@ -1287,7 +1287,8 @@ impl CtkApp for CapyCtkApp {
                     .with_modifiers(modifiers)
                     .with_press_grant(press_grant);
                 let (scene_seq, captured) = input_geometry(presentation.as_deref());
-                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq, captured);
+                let captured_transforms = presentation.as_deref().map(|receipt| receipt.transform_offsets.as_ref());
+                let out = self.host.dispatch_pointer_for_sample(ev, scene_seq, captured, captured_transforms);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::PointerSecondary {
@@ -1550,9 +1551,10 @@ impl CtkApp for CapyCtkApp {
                     ..Default::default()
                 }
             }
-            AppEvent::ScenePresented { scene_seq, retain_from, scroll_offsets, pointer, now_ns } => {
+            AppEvent::ScenePresented { scene_seq, retain_from, scroll_offsets, transform_offsets, pointer, now_ns } => {
                 let popup_changed = self.host.ack_scene_presented_retaining(scene_seq, retain_from);
                 let scroll_changed = self.host.ack_presented_scrolls(scene_seq, scroll_offsets);
+                let transform_changed = self.host.ack_presented_transforms(scene_seq, transform_offsets);
                 let hover = self.host.presented_hover(
                     pointer.map(|sample| (sample.pos, sample.source, sample.modifiers)),
                     now_ns,
@@ -1560,7 +1562,7 @@ impl CtkApp for CapyCtkApp {
                 let popup_changed = popup_changed || hover.popup_changed;
                 let mut out = NotifyOutcome::from(self.convert_outcome(hover, now_ns));
                 out.dirty.rebuild |= popup_changed;
-                out.dirty.a11y |= popup_changed || scroll_changed;
+                out.dirty.a11y |= popup_changed || scroll_changed || transform_changed;
                 out
             }
             AppEvent::CompositorSettled { now_ns } => {
@@ -2775,6 +2777,7 @@ mod tests {
                     scene_seq: seq,
                     retain_from: seq,
                     scroll_offsets: Arc::from([]),
+                    transform_offsets: Arc::from([]),
                     pointer: None,
                     now_ns,
                 });
@@ -2962,7 +2965,7 @@ mod tests {
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
         let frame = app.build_scene(viewport, 1., 0);
         app.on_scene_submitted(1);
-        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 1 });
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 1 });
         let row = |app: &mut CapyCtkApp| app.build_a11y_tree().nodes.into_iter().find_map(|(_, node)| {
             (node.author_id() == Some("tool-subtool-1")).then(|| node.bounds()).flatten()
         }).expect("mounted second tool accessibility row");
@@ -2977,15 +2980,15 @@ mod tests {
         let future = app.build_scene(viewport, 1., 3);
         app.on_scene_submitted(2);
         assert_eq!(row(&mut app), before, "unpresented compositor offset and future scene do not move semantics");
-        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([ctk::PresentedScroll { key: target.key, offset_y: 40., coasting: false }]), pointer: None, now_ns: 3 });
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([ctk::PresentedScroll { key: target.key, offset_y: 40., coasting: false }]), transform_offsets: Arc::from([]), pointer: None, now_ns: 3 });
         let after = row(&mut app);
         assert_eq!(after.y0, before.y0 - 40., "actual direct-scroll offset must move the retained semantic row");
         let offsets = future.direct_scroll_targets.iter().map(|target| ctk::PresentedScroll { key: target.key, offset_y: future.scene.scrolls.get(target.scroll_id).unwrap().offset.current()[1], coasting: false }).collect::<Arc<[_]>>();
         assert_eq!(offsets.iter().find(|s| s.key == target.key).map(|s| s.offset_y), Some(40.), "replacement scene preserves the subthreshold offset of retained commands");
-        app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 1, scroll_offsets: offsets, pointer: None, now_ns: 4 });
+        app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 1, scroll_offsets: offsets, transform_offsets: Arc::from([]), pointer: None, now_ns: 4 });
         let second = row(&mut app);
         assert_eq!(second, after, "newly presented retained scene keeps actual scrolled geometry");
-        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([ctk::PresentedScroll { key: target.key, offset_y: 0., coasting: false }]), pointer: None, now_ns: 5 });
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([ctk::PresentedScroll { key: target.key, offset_y: 0., coasting: false }]), transform_offsets: Arc::from([]), pointer: None, now_ns: 5 });
         assert_eq!(row(&mut app), second, "stale prior scene receipt cannot overwrite the currently presented bounds");
     }
 
@@ -4945,6 +4948,7 @@ mod tests {
                 scene_seq: seq,
                 retain_from: seq,
                 scroll_offsets: Arc::from([]),
+                transform_offsets: Arc::from([]),
                 pointer: None,
                 now_ns: 1_000_000_000,
             });
@@ -4999,6 +5003,7 @@ mod tests {
                         scene_seq: ack,
                         retain_from: ack,
                         scroll_offsets: Arc::from([]),
+                        transform_offsets: Arc::from([]),
                         pointer: None,
                         now_ns,
                     });
@@ -5677,6 +5682,7 @@ mod tests {
                 scene_seq: *scene_seq,
                 retain_from: *scene_seq,
                 scroll_offsets: Arc::from([]),
+                transform_offsets: Arc::from([]),
                 pointer: None,
                 now_ns,
             });
@@ -6414,7 +6420,7 @@ mod tests {
         app.set_accessibility_active(true);
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1_000 });
         let _ = app.build_scene(vp, 1.0, 1_000);
-        let _ = app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 1_500 });
+        let _ = app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 1_500 });
 
         let size_node = app.build_a11y_tree().nodes.iter().find_map(|(id, node)| {
             (node.author_id() == Some("tool-setting-size")).then_some((*id, node.bounds()?))
@@ -6480,7 +6486,7 @@ mod tests {
         let hex = snap.color_editor.as_ref().unwrap().form.editor.hex.clone();
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 4_000 });
         let _ = app.build_scene(vp, 1.0, 4_000);
-        let _ = app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), pointer: None, now_ns: 4_050 });
+        let _ = app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), transform_offsets: Arc::from([]), pointer: None, now_ns: 4_050 });
         let hex_node = app.build_a11y_tree().nodes.iter().find_map(|(id, node)| {
             (node.role() == accesskit::Role::TextInput && node.value() == Some(hex.as_str())).then_some(*id)
         }).expect("ColorEditor hex input node");

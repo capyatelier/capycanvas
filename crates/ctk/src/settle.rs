@@ -65,7 +65,7 @@ impl<const N: usize> Default for DragVelocity<N> {
 }
 
 impl<const N: usize> DragVelocity<N> {
-    fn start(position: [f32; N], device_ns: u64) -> Self {
+    pub(crate) fn start(position: [f32; N], device_ns: u64) -> Self {
         let mut velocity = Self::default();
         velocity.move_to(position, device_ns);
         velocity
@@ -76,7 +76,7 @@ impl<const N: usize> DragVelocity<N> {
         (self.times[index], self.positions[index])
     }
 
-    fn move_to(&mut self, position: [f32; N], device_ns: u64) {
+    pub(crate) fn move_to(&mut self, position: [f32; N], device_ns: u64) {
         let last = (self.len > 0).then(|| self.newest(0).0);
         if last == Some(device_ns) {
             (self.next, self.len) = ((self.next + VELOCITY_SAMPLES - 1) % VELOCITY_SAMPLES, self.len - 1);
@@ -103,7 +103,7 @@ impl<const N: usize> DragVelocity<N> {
         })
     }
 
-    fn release(&self, next: Option<[f32; N]>, shown: [f32; N], device_ns: u64, now_ns: u64) -> ReleaseHandoff {
+    pub(crate) fn release(&self, next: Option<[f32; N]>, shown: [f32; N], device_ns: u64, now_ns: u64) -> ReleaseHandoff {
         let pad = |values: [f32; N]| [0, 1].map(|axis| values.get(axis).copied().unwrap_or(0.0));
         let velocity = self.velocity_at(device_ns);
         if let Some(pos) = next && pos.iter().zip(shown).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt() > RELEASE_MOVE_EPSILON {
@@ -214,7 +214,9 @@ impl SettleSpec {
             .map_or(0, |(index, _)| index)
     }
 
-    fn edges(&self) -> [f32; 2] { [self.free[0], self.free[1].max(self.free[0])] }
+    pub(crate) fn edges(&self) -> [f32; 2] { [self.free[0], self.free[1].max(self.free[0])] }
+
+    pub fn reaches_full(&self, extent: f32) -> bool { extent >= self.edges()[1] - 0.5 }
 
     pub fn present(&self, raw: f32) -> f32 {
         let [low, high] = self.edges();
