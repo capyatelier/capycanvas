@@ -118,6 +118,8 @@ impl DocumentLocation {
 #[derive(Clone, Debug, Serialize)]
 pub struct DocumentFileState {
     pub epoch: u64,
+    #[serde(skip)]
+    pub drawing: u64,
     pub revision: u64,
     pub location: Option<DocumentLocation>,
     #[serde(default)]
@@ -138,7 +140,8 @@ impl Default for DocumentFileState {
 }
 impl DocumentFileState {
     pub fn localized(localization: &Localizer) -> Self {
-        Self { epoch: 0, revision: 0, location: None, origin: DocumentOrigin::External, export_uri: None, unsaved_name: None, modified: false, recovered: false,
+        static NEXT_DRAWING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { epoch: 0, drawing: NEXT_DRAWING.fetch_add(1, std::sync::atomic::Ordering::Relaxed), revision: 0, location: None, origin: DocumentOrigin::External, export_uri: None, unsaved_name: None, modified: false, recovered: false,
             busy: false, close_ready: false, untitled: localization.text(MessageId::DOCUMENTS_UNTITLED) }
     }
     pub fn set_localization(&mut self, localization: &Localizer) {
@@ -506,7 +509,7 @@ pub(super) struct DocumentFiles {
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
         let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,saved_composite:_,psd_source_name:_,pending_import,pending_import_source,pending_import_mark_seen,import_report:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
-        let DocumentFileState {epoch:_,revision:_,location,origin,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
+        let DocumentFileState {epoch:_,drawing:_,revision:_,location,origin,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         let is_pending = matches!(origin, DocumentOrigin::GalleryPending);
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),

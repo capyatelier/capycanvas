@@ -104,11 +104,11 @@ pub fn brush_stamp_pool(pad: bool) -> TexturePoolSpec {
     TexturePoolSpec::Direct { texture_id: namespace.texture_base() }
 }
 
-pub fn layer_thumb_key(layer_id: u64, mask: bool, revision: u64) -> TextureKey {
+pub fn layer_thumb_key(drawing: u64, layer_id: u64, mask: bool, revision: u64) -> TextureKey {
     TextureKey {
         namespace: TextureNamespace::LayerThumb.id(),
         id: layer_id,
-        sub_id: u64::from(mask),
+        sub_id: drawing << 1 | u64::from(mask),
         revision,
     }
 }
@@ -1484,6 +1484,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::TextureReleased { texture_id } => {
                 self.host.release_gallery_thumb(texture_id);
+                self.host.release_layer_thumbnail(texture_id);
                 NotifyOutcome::default()
             }
             AppEvent::TextureReady { key, texture_id } => {
@@ -1506,8 +1507,9 @@ impl CtkApp for CapyCtkApp {
                         self.filter_preview_dirty |= self.host.set_filter_preview_texture(key.id, texture_id);
                     }
                     Some(TextureNamespace::LayerThumb) => self.host.set_layer_thumbnail(
+                        key.sub_id >> 1,
                         key.id,
-                        key.sub_id != 0,
+                        key.sub_id & 1 != 0,
                         key.revision,
                         texture_id,
                     ),
@@ -1731,8 +1733,11 @@ impl CtkApp for CapyCtkApp {
                 CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false })
             }))
             .collect();
-        if !built.panels.requested_thumbnails.is_empty() {
-            actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.panels.requested_thumbnails)));
+        if let Some(drawing) = self.host.snapshot().map(|snap| snap.document.document_file.drawing) {
+            let released = self.host.take_released_layer_thumbnails(drawing);
+            if !built.panels.requested_thumbnails.is_empty() || !released.is_empty() {
+                actions.push(CapyAction(OwnerMsg::RequestThumbnails { drawing, layers: built.panels.requested_thumbnails, released }));
+            }
         }
         let mut thumbs = built.panels.gallery_thumbs;
         if let Some(key) = self.host.gallery_transition_key() {
@@ -4532,7 +4537,7 @@ mod tests {
                 _ => Vec::new(),
             }, TextureNamespace::FilterPreview.texture_base() + 3),
             ("Layers", UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }, |msg| match msg {
-                OwnerMsg::RequestThumbnails(requests) => requests.into_iter().map(|(id, rev, mask)| layer_thumb_key(id, mask, rev)).collect(),
+                OwnerMsg::RequestThumbnails { drawing, layers, .. } => layers.into_iter().map(|(id, rev, mask)| layer_thumb_key(drawing, id, mask, rev)).collect(),
                 _ => Vec::new(),
             }, TextureNamespace::LayerThumb.texture_base() + 3),
         ];
@@ -4557,6 +4562,43 @@ mod tests {
             assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == texture)),
                 "{journey}: the preview delivered through notify paints on the next frame without input");
         }
+    }
+
+    #[test]
+    fn a_device_reopen_never_leaves_a_layer_row_showing_another_drawings_picture() {
+        let viewport = [1600.0, 1000.0];
+        let (_session, snap, _) = measured_presentation_session(viewport);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let requested = |built: BuiltAppScene<CapyAction>| built.actions.into_iter().find_map(|CapyAction(msg)| match msg {
+            OwnerMsg::RequestThumbnails { drawing, layers, .. } => Some((drawing, layers)),
+            _ => None,
+        });
+        let slot = TextureNamespace::LayerThumb.texture_base();
+        let paints = |built: &BuiltAppScene<CapyAction>| built.scene.display_list.commands.iter()
+            .any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == slot));
+        let activation = |epoch: u64, drawing: u64| {
+            let mut next = snap.clone();
+            let file = &mut Arc::make_mut(&mut next.document).document_file;
+            (file.epoch, file.drawing) = (epoch, drawing);
+            Arc::new(next)
+        };
+        let (epoch, a) = (snap.document.document_file.epoch, snap.document.document_file.drawing);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: activation(epoch, a), now_ns: 1 });
+        let (drawing, layers) = requested(app.build_scene(viewport, 1.0, 1)).expect("the Layers panel asks for its thumbnails");
+        let (layer, revision, mask) = layers[0];
+        assert_eq!(drawing, a);
+        let _ = app.notify(AppEvent::TextureReady { key: layer_thumb_key(a, layer, mask, revision), texture_id: slot });
+        assert!(paints(&app.build_scene(viewport, 1.0, 2)));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: activation(epoch + 1, a + 1), now_ns: 3 });
+        let _ = app.build_scene(viewport, 1.0, 3);
+        let _ = app.notify(AppEvent::TextureReleased { texture_id: slot });
+        let _ = app.notify(AppEvent::TextureReady { key: layer_thumb_key(a + 1, layer, mask, revision + 1), texture_id: slot });
+        assert!(paints(&app.build_scene(viewport, 1.0, 4)), "the new device gives the other drawing's row the first slot");
+        let _ = app.notify(AppEvent::Snapshot { snapshot: activation(epoch + 2, a), now_ns: 5 });
+        let built = app.build_scene(viewport, 1.0, 5);
+        assert!(!paints(&built), "back in the first drawing its row shows its placeholder, never the other drawing's picture");
+        assert!(requested(built).is_some_and(|(drawing, layers)| drawing == a && layers.contains(&(layer, revision, mask))), "and asks again for its own");
     }
 
     #[test]

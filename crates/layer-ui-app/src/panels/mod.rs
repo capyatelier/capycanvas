@@ -511,7 +511,7 @@ struct BrushSwatchImage { revision: u64, texture: u64, width: u32, height: u32 }
 
 #[derive(Default)]
 pub struct PanelSharedData {
-    pub layer_thumbnails: AsyncResults<(u64, bool), (u64, u64)>,
+    pub layer_thumbnails: AsyncResults<(u64, u64, bool), (u64, u64)>,
     brush_swatches: AsyncResults<u32, BrushSwatchImage>,
     brush_request_generations: HashMap<u32, u64>,
     pub toolbar_stamp: AsyncResult<(u64, u32, u32, f32, f32)>,
@@ -654,6 +654,7 @@ pub(crate) struct PanelRegistry {
     pending_rename_mount: Option<MountId>,
     palette_name_owner: Option<MountId>,
     pub(crate) shared: PanelSharedData,
+    released_layer_thumbnails: Vec<(u64, u64, u64, bool)>,
     bubble_scroll_anchor: Option<BubbleScrollAnchor>,
     mounted: u64,
 }
@@ -1132,8 +1133,21 @@ impl PanelRegistry {
     pub(crate) fn set_inline_rename_text_for(&mut self, mount: MountId, text: &str) {
         if self.rename_owner == Some(mount) { self.set_inline_rename_text(text); }
     }
-    pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) {
-        self.shared.layer_thumbnails.insert((id, mask), (rev, tex));
+    pub fn set_layer_thumbnail(&mut self, drawing: u64, id: u64, mask: bool, rev: u64, tex: u64) {
+        self.shared.layer_thumbnails.insert((drawing, id, mask), (rev, tex));
+    }
+    pub fn release_layer_thumbnail(&mut self, texture: u64) {
+        let released = &mut self.released_layer_thumbnails;
+        self.shared.layer_thumbnails.retain(|&(drawing, id, mask), &(rev, tex)| {
+            if tex == texture { released.push((drawing, id, rev, mask)); }
+            tex != texture
+        });
+    }
+    pub fn take_released_layer_thumbnails(&mut self, drawing: u64) -> Vec<(u64, u64, bool)> {
+        std::mem::take(&mut self.released_layer_thumbnails).into_iter()
+            .filter(|&(of, ..)| of == drawing)
+            .map(|(_, id, rev, mask)| (id, rev, mask))
+            .collect()
     }
     pub fn set_proof_texture_ready(&mut self) {
         self.shared.proof_texture.set(Some(()));

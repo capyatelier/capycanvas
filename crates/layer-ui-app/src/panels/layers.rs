@@ -749,7 +749,7 @@ impl PanelModule for LayersPanel {
 }
 
 struct LayersPaintState<'a> {
-    thumbnails: &'a ctk::AsyncResults<(u64, bool), (u64, u64)>,
+    thumbnails: &'a ctk::AsyncResults<(u64, u64, bool), (u64, u64)>,
     swipe: &'a SwipeReveal<(u64, u64)>,
     drag_row: Option<(u64, [f32; 2])>,
     drop_hint: Option<LayerDropHint>,
@@ -759,8 +759,8 @@ struct LayersPaintState<'a> {
     numbers: &'a NumericPanelControls,
 }
 
-fn resolve_thumbnail(ctx: &mut PanelContentContext<'_>, thumbs: &ctk::AsyncResults<(u64, bool), (u64, u64)>, id: u64, rev: u64, mask: bool) -> Option<u64> {
-    let hit = thumbs.get(&(id, mask)).copied();
+fn resolve_thumbnail(ctx: &mut PanelContentContext<'_>, thumbs: &ctk::AsyncResults<(u64, u64, bool), (u64, u64)>, id: u64, rev: u64, mask: bool) -> Option<u64> {
+    let hit = thumbs.get(&(ctx.snapshot.document.document_file.drawing, id, mask)).copied();
     if hit.is_none_or(|(r, _)| r != rev) { ctx.output.requested_thumbnails.push((id, rev, mask)); }
     hit.map(|(_, tex)| tex)
 }

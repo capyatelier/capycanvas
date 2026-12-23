@@ -173,7 +173,7 @@ pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
 fn layer_thumbnail(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_>, output: Option<&mut PanelRenderOutput>) -> Option<u64> {
     let layer = bubble.view.layer.filter(|_| bubble.view.card.is_none())?;
     let revision = snap.document.layers.iter().find(|current| current.id == layer)?.paint_revision;
-    let cached = ctx.state().panels.shared.layer_thumbnails.get(&(layer, false)).copied();
+    let cached = ctx.state().panels.shared.layer_thumbnails.get(&(snap.document.document_file.drawing, layer, false)).copied();
     if let Some(output) = output.filter(|_| cached.is_none_or(|(cached, _)| cached != revision)) { output.requested_thumbnails.push((layer, revision, false)); }
     cached.map(|(_, texture)| texture)
 }
@@ -494,7 +494,7 @@ mod tests {
         let built = host.build_scene(vp, 1., Some(true), 0);
         let revision = s0.document.layers.iter().find(|current| current.id == layer).unwrap().paint_revision;
         assert!(built.panels.requested_thumbnails.contains(&(layer, revision, false)), "the face asks for its layer thumbnail");
-        host.set_layer_thumbnail(layer, false, revision, 0x5151);
+        host.set_layer_thumbnail(s0.document.document_file.drawing, layer, false, revision, 0x5151);
         assert!(ctk::async_results::take_invalidation());
         let built = host.build_scene(vp, 1., Some(true), 2);
         let commands = &built.scene.display_list.commands;
@@ -594,7 +594,7 @@ mod tests {
         }).expect("mounted thumbnail row");
         let rev = s1.document.layers.iter().find(|l| l.id == row_id).unwrap().paint_revision;
         assert!(built.panels.requested_thumbnails.contains(&(row_id, rev, false)));
-        host.set_layer_thumbnail(row_id, false, rev, 0x1234);
+        host.set_layer_thumbnail(s1.document.document_file.drawing, row_id, false, rev, 0x1234);
         assert!(ctk::async_results::take_invalidation());
         let built = host.build_scene(vp, 1., Some(true), 2);
         assert!(built.scene.display_list.commands.iter().any(|c| {

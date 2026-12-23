@@ -27574,3 +27574,42 @@ fn scaled_layers_drawer_properties_opacity_slider_keeps_label_above_track() {
         );
     }
 }
+
+#[test]
+fn a_layer_row_never_paints_another_drawings_thumbnail_and_shows_its_own_at_once_on_return() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let first = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(first.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    let &(layer, revision, mask) = built.panels.requested_thumbnails.first().expect("the Layers panel asks for a thumbnail");
+    host.set_layer_thumbnail(first.document.document_file.drawing, layer, mask, revision, 0x1234);
+    let paints = |built: &crate::BuiltScene| built.scene.display_list.commands.iter()
+        .any(|cmd| matches!(cmd, DrawCmd::Image { texture_id: 0x1234, .. }));
+    assert!(paints(&host.build_scene(viewport, 1.0, Some(true), 1)));
+    let activation = |epoch: u64, drawing: u64| {
+        let mut next = (*first).clone();
+        let file = &mut Arc::make_mut(&mut next.document).document_file;
+        (file.epoch, file.drawing) = (epoch, drawing);
+        Arc::new(next)
+    };
+    let file = &first.document.document_file;
+    host.update_snapshot(activation(file.epoch + 1, file.drawing + 1), 2);
+    let built = host.build_scene(viewport, 1.0, Some(true), 2);
+    assert!(!paints(&built), "a drawing with the same layer and revision does not show the other drawing's picture");
+    assert!(built.panels.requested_thumbnails.contains(&(layer, revision, mask)), "it asks for its own");
+    host.update_snapshot(activation(file.epoch + 2, file.drawing), 3);
+    let built = host.build_scene(viewport, 1.0, Some(true), 3);
+    assert!(paints(&built), "returning to a drawing paints its rows from the first frame");
+    assert!(!built.panels.requested_thumbnails.contains(&(layer, revision, mask)), "and asks for nothing it already shows at the same revision");
+    host.update_snapshot(activation(file.epoch + 3, file.drawing + 1), 4);
+    host.release_layer_thumbnail(0x1234);
+    host.set_layer_thumbnail(file.drawing + 1, layer, mask, revision, 0x1234);
+    assert!(paints(&host.build_scene(viewport, 1.0, Some(true), 4)));
+    assert!(host.take_released_layer_thumbnails(file.drawing + 1).is_empty(), "a row of the drawing not shown is never reported against the shown drawing's upload records");
+    host.update_snapshot(activation(file.epoch + 4, file.drawing), 5);
+    let built = host.build_scene(viewport, 1.0, Some(true), 5);
+    assert!(!paints(&built), "a row whose slot the other drawing took shows its placeholder, never the other drawing's picture");
+    assert!(built.panels.requested_thumbnails.contains(&(layer, revision, mask)), "and asks again for its own");
+}

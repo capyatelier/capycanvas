@@ -319,7 +319,7 @@ impl ModelMsg for OwnerMsg {
                 ..
             } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch), false)),
             OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
-            OwnerMsg::RequestThumbnails(_) => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
+            OwnerMsg::RequestThumbnails { .. } => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
             OwnerMsg::RequestGalleryThumbs(_) => Coalesce::MergeUntilBarrier(CoalesceKey::GalleryThumbs),
             _ => Coalesce::Barrier,
         }
@@ -343,8 +343,10 @@ impl ModelMsg for OwnerMsg {
                 *seq = (*seq).max(next_seq);
                 *accepted_ns = (*accepted_ns).max(next_ns);
             }
-            (OwnerMsg::RequestThumbnails(requests), OwnerMsg::RequestThumbnails(more)) => {
-                requests.extend(more);
+            (OwnerMsg::RequestThumbnails { drawing, layers, released }, OwnerMsg::RequestThumbnails { drawing: later, layers: more, released: also }) => {
+                if *drawing != later { layers.clear(); released.clear(); *drawing = later; }
+                layers.extend(more);
+                released.extend(also);
             }
             (slot, later) => *slot = later,
         }
@@ -592,6 +594,14 @@ impl ThumbnailUploadQueue {
         }
     }
 
+    fn forget(&mut self, released: Vec<(u64, u64, bool)>) {
+        for (layer_id, revision, mask) in released {
+            if self.uploaded.get(&(layer_id, mask)) == Some(&revision) {
+                self.uploaded.remove(&(layer_id, mask));
+            }
+        }
+    }
+
     fn pop_next_deferred(&mut self) -> Option<(u64, bool, u64)> {
         while let Some(((layer_id, mask), revision)) = self.deferred.pop_first() {
             if self.uploaded.get(&(layer_id, mask)) == Some(&revision)
@@ -648,11 +658,11 @@ impl ThumbnailUploadQueue {
         }
     }
 
-    fn finish(&mut self, comp_tx: &CompSender, request: u64, pixels: Option<([u32; 2], Vec<u8>)>, stroke: bool) {
+    fn finish(&mut self, comp_tx: &CompSender, request: u64, pixels: Option<([u32; 2], Vec<u8>)>, drawing: u64, stroke: bool) {
         let Some(([width, height], rgba)) = pixels else { self.cancel_pending(request); return; };
         if let Some((layer, mask, revision)) = self.complete_pending(request) {
             self.send_or_defer_upload(comp_tx, CompMsg::UploadTexture {
-                key: layer_thumb_key(layer, mask, revision), pool: layer_thumb_pool(), width, height, rgba,
+                key: layer_thumb_key(drawing, layer, mask, revision), pool: layer_thumb_pool(), width, height, rgba,
             }, stroke);
         }
     }
@@ -2079,8 +2089,10 @@ impl OwnerRuntime {
         }
     }
 
-    fn request_thumbnails(&mut self, reqs: Vec<(u64, u64, bool)>) {
-        self.thumbnails.enqueue(reqs);
+    fn request_thumbnails(&mut self, drawing: u64, layers: Vec<(u64, u64, bool)>, released: Vec<(u64, u64, bool)>) {
+        if drawing != self.session.state().document_file.drawing { return; }
+        self.thumbnails.forget(released);
+        self.thumbnails.enqueue(layers);
         let now_ns = self.now_ns();
         self.pump_deferred_thumbnails(now_ns);
     }
@@ -4311,7 +4323,7 @@ impl OwnerLoopState {
                 self.rt.request_language();
             }
             OwnerMsg::LanguagePrepared(request, localization) => if self.rt.language.prepared(request, localization) { self.rt.publish_language(); },
-            OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
+            OwnerMsg::RequestThumbnails { drawing, layers, released } => self.rt.request_thumbnails(drawing, layers, released),
             OwnerMsg::RequestGalleryThumbs(reqs) => self.rt.request_gallery_thumbs(reqs),
             OwnerMsg::Gallery(reply) => {
                 self.rt.on_gallery(reply);
@@ -4322,7 +4334,7 @@ impl OwnerLoopState {
                 self.rt.on_gallery_artwork_captured(tab_id, document_id, entry_key, texture);
             }
             OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
-                &self.rt.comp_tx, request, pixels, self.rt.session.engine().has_active_stroke(),
+                &self.rt.comp_tx, request, pixels, self.rt.session.state().document_file.drawing, self.rt.session.engine().has_active_stroke(),
             ),
             OwnerMsg::RequestBrushSwatches(ids) => self.rt.request_brush_swatches(ids),
             OwnerMsg::SetFilterPreviewDemand(demand) => {
@@ -9853,10 +9865,14 @@ mod tests {
         owner.turn();
         let requested = |owner: &super::fixture::OwnerFixture, revision: u64| owner.runtime().thumbnails.pending.iter()
             .find_map(|(&request, &entry)| (entry == (1, false, revision)).then_some(request));
-        owner.send(OwnerMsg::RequestThumbnails(vec![(1, 10, false)]));
+        let drawing = owner.state().document_file.drawing;
+        owner.send(OwnerMsg::RequestThumbnails { drawing: drawing + 1, layers: vec![(1, 10, false)], released: Vec::new() });
+        owner.turn();
+        assert!(requested(&owner, 10).is_none(), "a request made for another drawing is not rendered from this one");
+        owner.send(OwnerMsg::RequestThumbnails { drawing, layers: vec![(1, 10, false)], released: Vec::new() });
         owner.turn();
         let before = requested(&owner, 10).expect("the layer thumbnail goes to the canvas worker");
-        owner.send(OwnerMsg::RequestThumbnails(vec![(1, 20, false)]));
+        owner.send(OwnerMsg::RequestThumbnails { drawing, layers: vec![(1, 20, false)], released: Vec::new() });
         owner.turn();
         let after = requested(&owner, 20).expect("the stroke's revision goes to the canvas worker without waiting for the older one");
         let _ = owner.compositor_messages();
@@ -9865,10 +9881,10 @@ mod tests {
         }
         owner.turn();
         let shown: Vec<_> = owner.compositor_messages().into_iter().filter_map(|message| match message {
-            CompMsg::UploadTexture { key, .. } if key.namespace == layer_thumb_key(1, false, 0).namespace => Some(key),
+            CompMsg::UploadTexture { key, .. } if key.namespace == layer_ui_app::TextureNamespace::LayerThumb.id() => Some(key),
             _ => None,
         }).collect();
-        assert_eq!(shown, vec![layer_thumb_key(1, false, 20)], "only the stroke's revision reaches the layer row");
+        assert_eq!(shown, vec![layer_thumb_key(drawing, 1, false, 20)], "only the stroke's revision reaches the layer row");
     }
 
     #[test]
@@ -9903,11 +9919,18 @@ mod tests {
         let expected = space.convert(layer_core::color::RgbSpace::Srgb, [200., 150., 50.].map(|v| v / 255.))
             .map(|v| ((v.clamp(0., 1.) * 255.).round() * 87. / 255.).round() as u8);
         assert_eq!(pixels.as_ref().unwrap(), &([1, 2], vec![expected[0], expected[1], expected[2], 87, 0, 0, 0, 0]));
-        queue.finish(&comp_tx, request, pixels, true);
+        queue.finish(&comp_tx, request, pixels, 0, true);
         assert!(rx.try_recv().is_err());
 
         queue.enqueue(vec![(1, 500, false)]);
         assert!(queue.deferred.is_empty());
+        queue.forget(vec![(1, 499, false)]);
+        queue.enqueue(vec![(1, 500, false)]);
+        assert!(queue.deferred.is_empty(), "the release of an older revision keeps the newer upload on record");
+        queue.forget(vec![(1, 500, false)]);
+        queue.enqueue(vec![(1, 500, false)]);
+        assert_eq!(queue.deferred.get(&(1, false)), Some(&500), "a thumbnail the compositor handed back is rendered again when its row asks");
+        queue.deferred.clear();
 
         queue.enqueue(vec![(1, 200, false)]);
         let (id2, mask2, rev2) = queue.pop_next_deferred().expect("undo revision");
@@ -9918,7 +9941,7 @@ mod tests {
         queue.send_or_defer_upload(
             &comp_tx,
             CompMsg::UploadTexture {
-                key: layer_thumb_key(1, false, 200),
+                key: layer_thumb_key(0, 1, false, 200),
                 pool: layer_thumb_pool(),
                 width: 2,
                 height: 2,
@@ -9935,7 +9958,7 @@ mod tests {
         let msg = rx.try_recv().expect("flushed latest upload");
         assert!(matches!(
             msg,
-            CompMsg::UploadTexture { key, .. } if key == layer_thumb_key(1, false, 200)
+            CompMsg::UploadTexture { key, .. } if key == layer_thumb_key(0, 1, false, 200)
         ));
         assert!(rx.try_recv().is_err());
     }
@@ -13658,7 +13681,7 @@ mod tests {
         assert!(owner.session().engine().has_scene_preview());
 
         let layer_id = owner.state().layers[0].id;
-        owner.send(OwnerMsg::RequestThumbnails(vec![(layer_id, 1, false)]));
+        owner.send(OwnerMsg::RequestThumbnails { drawing: owner.state().document_file.drawing, layers: vec![(layer_id, 1, false)], released: Vec::new() });
         owner.turn();
         assert!(owner.runtime().thumbnails.pending.is_empty());
         assert!(!owner.runtime().thumbnails.deferred.is_empty());

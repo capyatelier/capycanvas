@@ -1339,8 +1339,14 @@ impl WorkspaceHost {
     pub fn set_proof_texture_ready(&mut self) {
         self.state.panels.set_proof_texture_ready();
     }
-    pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) {
-        self.state.panels.set_layer_thumbnail(id, mask, rev, tex);
+    pub fn set_layer_thumbnail(&mut self, drawing: u64, id: u64, mask: bool, rev: u64, tex: u64) {
+        self.state.panels.set_layer_thumbnail(drawing, id, mask, rev, tex);
+    }
+    pub fn release_layer_thumbnail(&mut self, texture: u64) {
+        self.state.panels.release_layer_thumbnail(texture);
+    }
+    pub fn take_released_layer_thumbnails(&mut self, drawing: u64) -> Vec<(u64, u64, bool)> {
+        self.state.panels.take_released_layer_thumbnails(drawing)
     }
     pub fn has_filter_preview_texture(&self, id: &str) -> bool {
         self.state.panels.shared.filter_preview_textures.peek(&ctk::hash_key(id)).is_some()
