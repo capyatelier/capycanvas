@@ -1975,6 +1975,8 @@ fn two_windows_on_one_store_reconcile_remembered_eraser_across_sketch_paint_phot
     let store = SqliteTestStore::new("eraser-two-windows-switch");
     let mut b = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
     let mut a = ControllerWindow::open(store.clone(), Platform::Gtk, 2_000);
+    b.host.resize(1280, 800, 1.0);
+    a.host.resize(1280, 800, 1.0);
     assert_eq!(b.controller.manager.active_id().as_deref(), Some(illustrator));
     assert_eq!(a.controller.manager.active_id().as_deref(), Some(painter));
 
