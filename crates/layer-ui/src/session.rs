@@ -19812,6 +19812,85 @@ mod tests {
         assert!(high_radius > low_radius * 1.9);
         assert_eq!(s.engine.backend().dabs, dabs);
     }
+
+    #[test]
+    fn hover_outline_resets_at_lift_without_leave_even_when_hidden_while_painting() {
+        let mut s = session(Platform::Gtk);
+        assert_eq!(s.state.settings.brush_outline, BrushOutline::HideWhilePainting);
+        let mut brush = default_brush(DefaultBrushPreset::AllaPrima);
+        brush.tip = layer_core::BrushTip::Mask(AssetId::from("cursor-test"));
+        s.engine.set_brush(brush).unwrap();
+        let make_ev = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, x: f32, y: f32, pressure: f32| {
+            let mut e = event(s, seq, phase, pressure);
+            e.surface_position = Point { x, y };
+            e.timestamp_ns = seq * 8_000_000;
+            e
+        };
+        let pointer = |s: &mut UiSession<Recorder>, seq: u64, phase: ContactPhase, x: f32, y: f32| {
+            s.input(UiInput::Pointer {
+                id: 1,
+                phase,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: [x, y],
+                time_ns: seq * 8_000_000,
+            })
+            .unwrap()
+        };
+        let outline_points = |c: CanvasCursor| -> Vec<([f32; 2], [f32; 2])> {
+            c.segments
+                .into_iter()
+                .filter(|seg| seg.marker == 0.0)
+                .map(|seg| (seg.from, seg.to))
+                .collect()
+        };
+        let mut seq = 1;
+        for step in 0..=12 {
+            let ev = make_ev(&s, seq, PenPhase::Hover, 100. + 5. * step as f32, 100., 0.);
+            s.cursor_input(Some(ev));
+            let _ = s.canvas_cursor().unwrap();
+            seq += 1;
+        }
+
+        let down = make_ev(&s, seq, PenPhase::Down, 160., 100., 0.8);
+        assert!(pointer(&mut s, seq, ContactPhase::Down, 160., 100.).paint);
+        s.cursor_input(Some(down));
+        s.pen(down);
+        s.frame(down.timestamp_ns, down.timestamp_ns).unwrap();
+        assert!(outline_points(s.canvas_cursor().unwrap()).is_empty());
+        seq += 1;
+
+        for (x, y) in [
+            (160., 110.), (160., 120.), (160., 130.), (160., 140.),
+            (170., 140.), (180., 140.), (190., 140.), (200., 140.),
+        ] {
+            let mv = make_ev(&s, seq, PenPhase::Move, x, y, 0.8);
+            assert!(pointer(&mut s, seq, ContactPhase::Move, x, y).paint);
+            s.cursor_input(Some(mv));
+            s.pen(mv);
+            s.frame(mv.timestamp_ns, mv.timestamp_ns).unwrap();
+            seq += 1;
+        }
+
+        let up = make_ev(&s, seq, PenPhase::Up, 200., 140., 0.0);
+        assert!(pointer(&mut s, seq, ContactPhase::Up, 200., 140.).paint);
+        s.cursor_input(Some(up));
+        s.pen(up);
+        s.frame(up.timestamp_ns + 20_000_000, up.timestamp_ns + 20_000_000).unwrap();
+        seq += 1;
+
+        let after_lift_up = outline_points(s.canvas_cursor().unwrap());
+        assert!(!after_lift_up.is_empty());
+        let post_hover = make_ev(&s, seq, PenPhase::Hover, 200., 140., 0.0);
+        s.cursor_input(Some(post_hover));
+        let after_lift_hover = outline_points(s.canvas_cursor().unwrap());
+
+        s.cursor_input(None);
+        s.cursor_input(Some(post_hover));
+        let fresh_reentry = outline_points(s.canvas_cursor().unwrap());
+        assert_eq!(after_lift_up, fresh_reentry);
+        assert_eq!(after_lift_hover, fresh_reentry);
+    }
     #[test]
     fn menu_sections_are_nonempty_unique_and_keep_related_commands_together() {
         for sections in [FILE_MENU, VIEW_MENU].map(|m| m.sections) {

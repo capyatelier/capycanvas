@@ -291,6 +291,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     dab_generator: DabGenerator,
     finalized_real_points: usize,
     active_stroke: Option<ActiveStroke>,
+    hover_epoch: u64,
     paint_grant: frame_steps::PaintGrant,
     live_preview_grant: frame_steps::PaintGrant,
     pending_up: Option<(PenEvent, u64)>,
@@ -424,6 +425,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             dab_generator,
             finalized_real_points: 0,
             active_stroke: None,
+            hover_epoch: 0,
             paint_grant: frame_steps::PaintGrant::default(),
             live_preview_grant: frame_steps::PaintGrant::live_preview(),
             pending_up: None,
@@ -508,7 +510,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
-            finalized_real_points:_,active_stroke:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
+            finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
@@ -1252,14 +1254,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         } else {
             // Hovering pens report zero pressure; show the nominal footprint.
             point.pressure = 1.0;
+            hover.sync_hover_epoch(self.hover_epoch);
             hover.set_space(self.document().composition().color.space);
             hover.set_barrel_twist(event.flags.contains(SampleFlags::BARREL_TWIST));
-            const HOVER_HEADING_LEASH_SURFACE_PX: f32 = 16.0;
-            let [a, b, c, d, _, _] = self.transforms.back().unwrap().surface_to_document;
-            hover.set_hover_heading_leash(HOVER_HEADING_LEASH_SURFACE_PX * a.hypot(b).max(c.hypot(d)));
             let brush = self.input_brush(&event);
             hover.cursor_seed(self.document().next_stroke_id(), &brush);
-            hover.cursor_contacts(point, &brush)
+            hover.hover_cursor_contacts(
+                point,
+                &brush,
+                event.surface_position,
+                self.transforms.back().unwrap().surface_to_document,
+            )
         };
         for dab in &mut contacts {
             dab.center.x += offset.x;
@@ -4550,6 +4555,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     wet: frame_steps::WetPending::default(),
                 };
                 self.active_stroke = Some(active);
+                self.hover_epoch = self.hover_epoch.wrapping_add(1);
                 self.admitted_pen |= event.tool.is_pen() && !event.flags.contains(SampleFlags::UNCLASSIFIED);
                 self.recording.begin(
                     event.timestamp_ns,
@@ -10916,6 +10922,186 @@ mod tests {
         let turned = facing(1.1, measured) - facing(0.6, measured);
         assert!((turned - 0.5).abs() < 0.1, "the outline follows the barrel: {turned}");
         assert_eq!(facing(1.1, SampleFlags::PRIMARY), facing(0.6, SampleFlags::PRIMARY), "pens without a sensor face their lean");
+    }
+
+    #[test]
+    fn hover_heading_holds_across_pan_zoom_rotate_and_preserves_hover_independent_down() {
+        let brush = default_brush(DefaultBrushPreset::AllaPrima);
+        let angle_of = |d: Dab| d.rotation[1].atan2(d.rotation[0]);
+        let angle_diff = |a: f32, b: f32| (a - b).sin().atan2((a - b).cos()).abs();
+        let make_ev = |seq: u64, phase: PenPhase, x: f32, y: f32, ms: u64, rev: u64| {
+            let mut e = event(seq, phase, x);
+            e.surface_position = Point { x, y };
+            e.timestamp_ns = ms * 1_000_000;
+            e.view_revision = rev;
+            e
+        };
+
+        let (_producer, mut eng) = engine("hover-surface-space", 512, 512);
+        eng.set_brush(brush.clone()).unwrap();
+        let mut hover = DabGenerator::default();
+        let mut seq = 1;
+        let mut ms = 0;
+        let _ = eng.cursor_contacts(make_ev(seq, PenPhase::Hover, 100., 100., ms, 0), &mut hover, 0);
+        let mut before_pan = 0.0;
+        for step in 1..=15 {
+            seq += 1;
+            ms += 8;
+            let outline = eng.cursor_contacts(
+                make_ev(seq, PenPhase::Hover, 100. + 4. * step as f32, 100., ms, 0),
+                &mut hover,
+                0,
+            );
+            before_pan = angle_of(outline[0]);
+        }
+        assert!(angle_diff(before_pan, brush.angle_radians) < 0.05);
+
+        let pan = ViewTransform { revision: 1, surface_to_document: [1., 0., 0., 1., 80., -50.] };
+        eng.set_view(view(512, 512), pan);
+        seq += 1;
+        ms += 8;
+        let after_pan = angle_of(eng.cursor_contacts(make_ev(seq, PenPhase::Hover, 160., 100., ms, 1), &mut hover, 0)[0]);
+        assert!(angle_diff(after_pan, before_pan) < 1e-5, "pan rotated still pointer: {after_pan} vs {before_pan}");
+
+        let zoom = ViewTransform { revision: 2, surface_to_document: [0.4, 0., 0., 0.4, 80., -50.] };
+        eng.set_view(view(512, 512), zoom);
+        seq += 1;
+        ms += 8;
+        let after_zoom = angle_of(eng.cursor_contacts(make_ev(seq, PenPhase::Hover, 160., 100., ms, 2), &mut hover, 0)[0]);
+        assert!(angle_diff(after_zoom, before_pan) < 1e-5, "zoom rotated still pointer: {after_zoom} vs {before_pan}");
+
+        let (s, c) = (std::f32::consts::FRAC_PI_4.sin(), std::f32::consts::FRAC_PI_4.cos());
+        let rot = ViewTransform { revision: 3, surface_to_document: [c, -s, s, c, 0., 0.] };
+        eng.set_view(ViewState { width_px: 512, height_px: 512, document_to_surface: [c, s, -s, c, 0., 0.] }, rot);
+        seq += 1;
+        ms += 8;
+        let rot_dab = eng.cursor_contacts(make_ev(seq, PenPhase::Hover, 160., 100., ms, 3), &mut hover, 0)[0];
+        let screen_vec = [
+            c.mul_add(rot_dab.rotation[0], -s * rot_dab.rotation[1]),
+            s.mul_add(rot_dab.rotation[0], c * rot_dab.rotation[1]),
+        ];
+        let after_rot_screen = screen_vec[1].atan2(screen_vec[0]);
+        assert!(angle_diff(after_rot_screen, before_pan) < 1e-5, "rotate shifted screen outline: {after_rot_screen} vs {before_pan}");
+
+        let run_stroke = |with_hover: bool, drag_down: bool| -> (Option<f32>, Vec<Dab>) {
+            let (mut prod, mut e) = engine("hover-into-down", 512, 512);
+            e.set_brush(brush.clone()).unwrap();
+            let mut h = DabGenerator::default();
+            let mut hover_angle = None;
+            let mut n = 1u64;
+            let mut t_ms = 0u64;
+            if with_hover {
+                let _ = e.cursor_contacts(make_ev(n, PenPhase::Hover, 100., 100., t_ms, 0), &mut h, 0);
+                for step in 1..=12 {
+                    n += 1;
+                    t_ms += 8;
+                    let _ = e.cursor_contacts(make_ev(n, PenPhase::Hover, 100. + 5. * step as f32, 100., t_ms, 0), &mut h, 0);
+                }
+                for step in 1..=12 {
+                    n += 1;
+                    t_ms += 8;
+                    let out = e.cursor_contacts(make_ev(n, PenPhase::Hover, 160., 100. + step as f32, t_ms, 0), &mut h, 0);
+                    hover_angle = Some(angle_of(out[0]));
+                }
+            }
+            n += 1;
+            t_ms += 8;
+            prod.push(make_ev(n, PenPhase::Down, 160., 112., t_ms, 0)).unwrap();
+            if drag_down {
+                for step in 1..=8 {
+                    n += 1;
+                    t_ms += 8;
+                    prod.push(make_ev(n, PenPhase::Move, 160., 112. + 5. * step as f32, t_ms, 0)).unwrap();
+                }
+            }
+            n += 1;
+            t_ms += 8;
+            let end_y = if drag_down { 152. } else { 112. };
+            prod.push(make_ev(n, PenPhase::Up, 160., end_y, t_ms, 0)).unwrap();
+            e.render_frame_at((t_ms + 20) * 1_000_000).unwrap();
+            let stroke = e.completed_stroke.clone().expect("stroke committed");
+            let mut dabs = Vec::new();
+            DabGenerator::generate(&stroke, e.document().composition().color.space, &mut dabs);
+            (hover_angle, dabs)
+        };
+
+        let (hover_before_tap, tap_with_hover) = run_stroke(true, false);
+        let (_, tap_without_hover) = run_stroke(false, false);
+        assert_eq!(tap_with_hover, tap_without_hover, "tap replay must be hover-independent");
+
+        let (hover_before_drag, drag_with_hover) = run_stroke(true, true);
+        let (_, drag_without_hover) = run_stroke(false, true);
+        assert_eq!(drag_with_hover, drag_without_hover, "drag replay must be hover-independent");
+
+        let hover_ang = hover_before_tap.unwrap();
+        let tap_ang = angle_of(tap_with_hover[0]);
+        let drag_ang = angle_of(drag_with_hover[0]);
+        assert!(angle_diff(hover_ang, drag_ang) < 0.4, "hover={hover_ang} drag_first={drag_ang} tap={tap_ang} hover_drag={:?}", hover_before_drag);
+        assert!(angle_diff(hover_ang, tap_ang) > 0.8, "hover={hover_ang} tap={tap_ang} drag={drag_ang}");
+    }
+
+    #[test]
+    fn hover_heading_resets_at_lift_without_leave_and_matches_fresh_reentry() {
+        let brush = default_brush(DefaultBrushPreset::AllaPrima);
+        let (mut prod, mut eng) = engine("hover-lift-reset", 512, 512);
+        eng.set_brush(brush.clone()).unwrap();
+        let make_ev = |seq: u64, phase: PenPhase, x: f32, y: f32, ms: u64| {
+            let mut e = event(seq, phase, x);
+            e.surface_position = Point { x, y };
+            e.timestamp_ns = ms * 1_000_000;
+            e
+        };
+        let angle_of = |d: Dab| d.rotation[1].atan2(d.rotation[0]);
+        let angle_diff = |a: f32, b: f32| (a - b).sin().atan2((a - b).cos()).abs();
+
+        let mut hover = DabGenerator::default();
+        let mut seq = 1;
+        let mut ms = 0;
+        let _ = eng.cursor_contacts(make_ev(seq, PenPhase::Hover, 100., 100., ms), &mut hover, 0);
+        let mut right_angle = 0.0;
+        for step in 1..=12 {
+            seq += 1;
+            ms += 8;
+            let out = eng.cursor_contacts(make_ev(seq, PenPhase::Hover, 100. + 5. * step as f32, 100., ms), &mut hover, 0);
+            right_angle = angle_of(out[0]);
+        }
+        assert!(angle_diff(right_angle, brush.angle_radians) < 0.05);
+
+        seq += 1;
+        ms += 8;
+        prod.push(make_ev(seq, PenPhase::Down, 160., 100., ms)).unwrap();
+        for step in 1..=4 {
+            seq += 1;
+            ms += 8;
+            prod.push(make_ev(seq, PenPhase::Move, 160., 100. + 10. * step as f32, ms)).unwrap();
+        }
+        for step in 1..=4 {
+            seq += 1;
+            ms += 8;
+            prod.push(make_ev(seq, PenPhase::Move, 160. + 10. * step as f32, 140., ms)).unwrap();
+        }
+        seq += 1;
+        ms += 8;
+        prod.push(make_ev(seq, PenPhase::Up, 200., 140., ms)).unwrap();
+        eng.render_frame_at((ms + 20) * 1_000_000).unwrap();
+
+        seq += 1;
+        ms += 24;
+        let lift_hover = make_ev(seq, PenPhase::Hover, 200., 140., ms);
+        let after_lift = eng.cursor_contacts(lift_hover, &mut hover, 0);
+        let mut fresh = DabGenerator::default();
+        let fresh_reentry = eng.cursor_contacts(lift_hover, &mut fresh, 0);
+        assert_eq!(after_lift, fresh_reentry, "outline after lift without leave diverged from fresh re-entry");
+
+        seq += 1;
+        ms += 8;
+        let jitter = make_ev(seq, PenPhase::Hover, 201., 140., ms);
+        assert_eq!(eng.cursor_contacts(jitter, &mut hover, 0), eng.cursor_contacts(jitter, &mut fresh, 0));
+
+        seq += 1;
+        ms += 8;
+        let up_move = make_ev(seq, PenPhase::Hover, 200., 134., ms);
+        assert_eq!(eng.cursor_contacts(up_move, &mut hover, 0), eng.cursor_contacts(up_move, &mut fresh, 0));
     }
 
     #[test]
