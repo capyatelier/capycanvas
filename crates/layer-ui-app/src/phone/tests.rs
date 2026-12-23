@@ -11835,3 +11835,42 @@ fn phone_brushes_and_brush_library_header_glyphs_use_medium_drawer_icon_size() {
         }
     }
 }
+
+#[test]
+fn brush_editor_section_pills_scrolled_into_view_are_drawn() {
+    for viewport in [[411.0, 891.0], [360.0, 640.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+        let labels: Vec<Arc<str>> = h.snap.brush_settings.as_ref().expect("brush editor open").sections.iter().map(|group| group.label.clone()).collect();
+        let strip = |h: &PhoneHarness| *h.host.latest_layout().scroll_bindings.iter()
+            .find_map(|(_, binding)| (binding.axis == ctk::GestureAxis::Horizontal).then_some(binding)).expect("section strip scrolls sideways");
+        let pills = |built: &crate::BuiltScene, strip: ctk_scene::Rect| -> Vec<(Arc<str>, bool)> {
+            let scene = &built.scene;
+            labels.iter().filter_map(|label| scene.display_list.commands.iter().find_map(|cmd| {
+                let DrawCmd::TextRun(run) = cmd else { return None };
+                let world = cmd.world_bounds(&scene.transforms);
+                let clip = cmd.clip().and_then(|id| scene.clips.resolved(id, &scene.transforms)).map_or(world, |(rect, _)| rect);
+                (run.text.as_ref() == label.as_ref() && !world.intersect(strip).is_empty()).then(|| (label.clone(), !world.intersect(clip).is_empty()))
+            })).collect()
+        };
+        let start = strip(&h);
+        assert!(start.max_scroll_y > 0.0, "{viewport:?}: the section pills overflow the strip");
+        let in_view = pills(&h.frame(), start.viewport_rect);
+        assert!(in_view.iter().all(|(_, drawn)| *drawn) && in_view.len() < labels.len(), "{viewport:?}: {in_view:?}");
+
+        let y = start.viewport_rect.y + start.viewport_rect.height * 0.5;
+        let (from, to) = (start.viewport_rect.max_x() - 12.0, start.viewport_rect.x + 12.0);
+        let _ = h.touch(7, PointerPhase::Down, [from, y], 2);
+        for step in 1..=12 {
+            let _ = h.touch(7, PointerPhase::Move, [from + (to - from) * step as f32 / 12.0, y], 8);
+            let _ = h.frame();
+        }
+        let _ = h.touch(7, PointerPhase::Up, [to, y], 8);
+        for _ in 0..60 { let _ = h.frame(); }
+        let end = strip(&h);
+        assert!(end.built_offset_y > 0.0, "{viewport:?}: the drag scrolled the strip");
+        let in_view = pills(&h.frame(), end.viewport_rect);
+        assert!(in_view.iter().any(|(label, _)| label == labels.last().unwrap()), "{viewport:?}: the last pill scrolled into view: {in_view:?}");
+        assert!(in_view.iter().all(|(_, drawn)| *drawn), "{viewport:?}: every pill in the strip is drawn: {in_view:?}");
+    }
+}

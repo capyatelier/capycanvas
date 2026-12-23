@@ -1420,9 +1420,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let cells = m.chips(ctx, theme, entries, f32::INFINITY);
                     let content = cells.last().map_or(0.0, |(cell, _)| cell.max_x());
                     let row = Rect::new(area.x, area.y, area.width, cells.first().map_or(0.0, |(cell, _)| cell.height));
-                    let guard = binding.strip.as_mut().map(|begin| begin(ctx, row, content));
-                    ctx.with_clip(row, Radii::ZERO, |ctx| paint_chips(ctx, theme, &m, binding, *id, area, cells));
-                    if let Some(guard) = guard { ctx.end_scroll(guard); }
+                    match binding.strip.as_mut().map(|begin| begin(ctx, row, content)) {
+                        Some(scroll) => {
+                            paint_chips(ctx, theme, &m, binding, *id, area, cells);
+                            ctx.end_scroll(scroll);
+                        }
+                        None => ctx.with_clip(row, Radii::ZERO, |ctx| paint_chips(ctx, theme, &m, binding, *id, area, cells)),
+                    }
                 }
                 FormBlock::Tiles { id, entries, size: TileSize::Icon } => {
                     for ((index, entry), cell) in entries.iter().enumerate().zip(m.icon_tiles(area, entries.len())) {
@@ -3925,6 +3929,76 @@ mod tests {
         assert!((cy_0 - y_200).abs() < 1.0, "More/Fewer must start closing up from expanded y: {cy_0} vs {y_200}");
         assert!(cy_0 > cy_20 && cy_20 > cy_60 && cy_60 > cy_200, "More/Fewer must close up smoothly: 0={cy_0}, 20={cy_20}, 60={cy_60}, 200={cy_200}");
         assert!((cy_200 - more_closed.y).abs() < 1.0);
+    }
+
+    #[test]
+    fn strip_chips_scrolled_sideways_into_view_are_drawn_and_scrolled_out_chips_are_clipped() {
+        use ctk::motion::CompositorMotionState;
+        use ctk::retained::SceneAssembly;
+        use ctk::tree::PodDamageTracker;
+        use ctk::{BuildInputs, Component, Components, LocalHit, PaintCtx};
+        use ctk_scene::{DrawCmd, TransformTree};
+
+        const LABELS: [&str; 8] = ["Main", "Tip", "Texture", "Material", "Color", "Blending", "Smoothing", "Dynamics"];
+        let screen = Rect::new(0.0, 0.0, 360.0, 120.0);
+        let strip = Rect::new(20.0, 10.0, 200.0, 60.0);
+
+        struct StripForm {
+            theme: CapyTheme,
+            loc: std::sync::Arc<layer_ui::Localizer>,
+            pool: ctk::StableTransformPool<u64>,
+            strip: Rect,
+        }
+
+        impl Component for StripForm {
+            type Key = u8;
+            type Target = LocalHit;
+            type Msg = ();
+            type BuildCtx<'a> = f32;
+            type EventCtx<'a> = ();
+
+            fn key(&self) -> u8 { 1 }
+
+            fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let offset_x = *inputs.current_frame();
+                let entry = |label| FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+                let form = Form { blocks: vec![FormBlock::Strip { id: 1u8, entries: LABELS.map(entry).to_vec() }] };
+                let mount = out.mount_id(&1).unwrap();
+                let pool = &self.pool;
+                let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
+                let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
+                let mut begin = |ctx: &mut PaintCtx<'_, LocalHit, u8>, viewport: Rect, content: f32| ctx.begin_scroll(pool,
+                    ctk::ScrollSpec { key: 7, viewport, content_height: content, offset_y: offset_x, axis: ctk::GestureAxis::Horizontal },
+                    |_, _| LocalHit::probe(mount, 99));
+                form.paint(out, &self.theme, self.strip, FormStyle::BrushColumn, &mut FormBinding {
+                    owner: 1u8, parent: NodeId(1), clip: self.strip, bind: &mut bind, thumb: &mut thumb, rows: None,
+                    strip: Some(&mut begin), loc: &self.loc, missing_images: None, top_fade: false,
+                });
+            }
+        }
+
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(StripForm { theme: CapyTheme::default(), loc: layer_ui::Localizer::shared(layer_ui::UiLanguage::English), pool: ctk::StableTransformPool::default(), strip });
+        let (mut damage, mut motion) = (PodDamageTracker::new(), CompositorMotionState::new());
+        let mut drawn = |offset_x: f32, now_ns: u64| -> Vec<(&'static str, Rect)> {
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [screen.width, screen.height], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_selected(&offset_x, ([screen.width, screen.height], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+            let scene = assembly.finalize([screen.width, screen.height], 1, false, now_ns, &mut damage, &mut motion).0;
+            LABELS.into_iter().filter_map(|label| scene.display_list.commands.iter().find_map(|cmd| {
+                let DrawCmd::TextRun(run) = cmd else { return None };
+                let clip = run.clip.and_then(|id| scene.clips.resolved(id, &scene.transforms)).map_or(screen, |(rect, _)| rect);
+                let shown = cmd.world_bounds(&scene.transforms).intersect(clip);
+                (run.text.as_ref() == label && !shown.is_empty()).then_some((label, shown))
+            })).collect()
+        };
+
+        let at_start = drawn(0.0, 0);
+        assert!(at_start.iter().all(|(_, shown)| strip.intersect(*shown) == *shown), "chips stay inside the strip: {at_start:?}");
+        assert!(!at_start.iter().any(|(label, _)| *label == "Dynamics"), "the last chip starts off the strip: {at_start:?}");
+        let scrolled = drawn(400.0, 1_000_000);
+        assert!(scrolled.iter().any(|(label, _)| *label == "Dynamics"), "the last chip scrolled into the strip is drawn: {scrolled:?}");
+        assert!(!scrolled.iter().any(|(label, _)| *label == "Main"), "the first chip scrolled out of the strip is clipped: {scrolled:?}");
+        assert!(scrolled.iter().all(|(_, shown)| strip.intersect(*shown) == *shown), "scrolled chips stay inside the strip: {scrolled:?}");
     }
 
     #[test]
