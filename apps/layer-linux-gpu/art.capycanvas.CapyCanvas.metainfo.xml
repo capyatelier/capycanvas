@@ -9,6 +9,10 @@
   <name xml:lang="zh-CN">水豚画布</name>
   <name xml:lang="zh_TW">水豚畫布</name>
   <name xml:lang="zh-TW">水豚畫布</name>
+  <name xml:lang="zh_HK">水豚畫布</name>
+  <name xml:lang="zh-HK">水豚畫布</name>
+  <name xml:lang="zh_MO">水豚畫布</name>
+  <name xml:lang="zh-MO">水豚畫布</name>
   <name xml:lang="ko">카피 캔버스</name>
   <name xml:lang="es">Capy Canvas</name>
   <name xml:lang="pt_BR">Capy Canvas</name>
@@ -21,12 +25,18 @@
   <name xml:lang="vi">Capy Canvas</name>
   <name xml:lang="tr">Capy Canvas</name>
   <name xml:lang="it">Capy Canvas</name>
+  <name xml:lang="zh">水豚画布</name>
+  <name xml:lang="pt">Capy Canvas</name>
   <summary>Sketch, paint and edit photos</summary>
   <summary xml:lang="ja">スケッチ・ペイント・写真編集</summary>
   <summary xml:lang="zh_CN">速写、绘画与照片编辑</summary>
   <summary xml:lang="zh-CN">速写、绘画与照片编辑</summary>
   <summary xml:lang="zh_TW">速寫、繪畫與照片編輯</summary>
   <summary xml:lang="zh-TW">速寫、繪畫與照片編輯</summary>
+  <summary xml:lang="zh_HK">速寫、繪畫與照片編輯</summary>
+  <summary xml:lang="zh-HK">速寫、繪畫與照片編輯</summary>
+  <summary xml:lang="zh_MO">速寫、繪畫與照片編輯</summary>
+  <summary xml:lang="zh-MO">速寫、繪畫與照片編輯</summary>
   <summary xml:lang="ko">스케치, 페인팅, 사진 편집</summary>
   <summary xml:lang="es">Dibuja, pinta y edita fotos</summary>
   <summary xml:lang="pt_BR">Desenhe, pinte e edite fotos</summary>
@@ -39,6 +49,8 @@
   <summary xml:lang="vi">Phác thảo, vẽ và chỉnh ảnh</summary>
   <summary xml:lang="tr">Çiz, boya, fotoğraf düzenle</summary>
   <summary xml:lang="it">Disegna, dipingi, ritocca foto</summary>
+  <summary xml:lang="zh">速写、绘画与照片编辑</summary>
+  <summary xml:lang="pt">Desenhe, pinte e edite fotos</summary>
   <developer id="art.capycanvas">
     <name>Capy Atelier</name>
   </developer>
@@ -49,6 +61,10 @@
     <p xml:lang="zh-CN">水豚画布是一款跨平台应用，配备强大的 GPU 加速绘画引擎，适用于速写、插画和照片编辑。画笔能模拟真实的铅笔、墨水和颜料，也提供专业线稿与漫画创作所需的工具。导入 Photoshop、Clip Studio 和 Procreate 文件，保留图层、效果、蒙版和混合模式。其他应用里你喜欢的笔刷也都能用。最棒的是，它完全免费，所有代码都已开源。</p>
     <p xml:lang="zh_TW">水豚畫布是一款跨平台應用程式，配備強大的 GPU 加速繪畫引擎，適用於速寫、插畫和照片編輯。筆刷能模擬真實的鉛筆、墨水和顏料，也提供專業線稿與漫畫創作所需的工具。匯入 Photoshop、Clip Studio 和 Procreate 檔案，保留圖層、效果、遮色片和混合模式。其他應用程式裡喜愛的筆刷也都能使用。最棒的是，它完全免費，所有程式碼都是開源的。</p>
     <p xml:lang="zh-TW">水豚畫布是一款跨平台應用程式，配備強大的 GPU 加速繪畫引擎，適用於速寫、插畫和照片編輯。筆刷能模擬真實的鉛筆、墨水和顏料，也提供專業線稿與漫畫創作所需的工具。匯入 Photoshop、Clip Studio 和 Procreate 檔案，保留圖層、效果、遮色片和混合模式。其他應用程式裡喜愛的筆刷也都能使用。最棒的是，它完全免費，所有程式碼都是開源的。</p>
+    <p xml:lang="zh_HK">水豚畫布是一款跨平台應用程式，配備強大的 GPU 加速繪畫引擎，適用於速寫、插畫和照片編輯。筆刷能模擬真實的鉛筆、墨水和顏料，也提供專業線稿與漫畫創作所需的工具。匯入 Photoshop、Clip Studio 和 Procreate 檔案，保留圖層、效果、遮色片和混合模式。其他應用程式裡喜愛的筆刷也都能使用。最棒的是，它完全免費，所有程式碼都是開源的。</p>
+    <p xml:lang="zh-HK">水豚畫布是一款跨平台應用程式，配備強大的 GPU 加速繪畫引擎，適用於速寫、插畫和照片編輯。筆刷能模擬真實的鉛筆、墨水和顏料，也提供專業線稿與漫畫創作所需的工具。匯入 Photoshop、Clip Studio 和 Procreate 檔案，保留圖層、效果、遮色片和混合模式。其他應用程式裡喜愛的筆刷也都能使用。最棒的是，它完全免費，所有程式碼都是開源的。</p>
+    <p xml:lang="zh_MO">水豚畫布是一款跨平台應用程式，配備強大的 GPU 加速繪畫引擎，適用於速寫、插畫和照片編輯。筆刷能模擬真實的鉛筆、墨水和顏料，也提供專業線稿與漫畫創作所需的工具。匯入 Photoshop、Clip Studio 和 Procreate 檔案，保留圖層、效果、遮色片和混合模式。其他應用程式裡喜愛的筆刷也都能使用。最棒的是，它完全免費，所有程式碼都是開源的。</p>
+    <p xml:lang="zh-MO">水豚畫布是一款跨平台應用程式，配備強大的 GPU 加速繪畫引擎，適用於速寫、插畫和照片編輯。筆刷能模擬真實的鉛筆、墨水和顏料，也提供專業線稿與漫畫創作所需的工具。匯入 Photoshop、Clip Studio 和 Procreate 檔案，保留圖層、效果、遮色片和混合模式。其他應用程式裡喜愛的筆刷也都能使用。最棒的是，它完全免費，所有程式碼都是開源的。</p>
     <p xml:lang="ko">카피 캔버스는 강력한 GPU 가속 페인팅 엔진을 갖춘, 스케치·일러스트·사진 편집용 크로스 플랫폼 앱입니다. 브러시가 실제 연필과 잉크, 물감을 재현하고, 전문적인 선화와 만화 작업에 필요한 도구도 모두 갖췄습니다. Photoshop, Clip Studio 및 Procreate 파일을 레이어, 효과, 마스크, 혼합 모드와 함께 가져올 수 있습니다. 다른 앱에서 즐겨 쓰는 브러시도 모두 사용할 수 있습니다. 무엇보다 100% 무료이고 모든 코드가 오픈 소스입니다.</p>
     <p xml:lang="es">Capy Canvas es una aplicación multiplataforma para bocetos, ilustración y edición de fotos, con un potente motor de pintura acelerado por GPU. Sus pinceles simulan lápiz, tinta y pintura reales, e incluye las herramientas que necesitas para entintado profesional y cómics. Importa archivos de Photoshop, Clip Studio y Procreate con sus capas, efectos, máscaras y modos de mezcla. Usa todos tus pinceles favoritos de otras apps. Y lo mejor: es 100 % gratis y todo el código es abierto.</p>
     <p xml:lang="pt_BR">O Capy Canvas é um aplicativo multiplataforma para esboços, ilustração e edição de fotos, com um poderoso motor de pintura acelerado por GPU. Os pincéis simulam lápis, nanquim e tinta de verdade, e ele traz as ferramentas de que você precisa para line art profissional e quadrinhos. Importe arquivos do Photoshop, do Clip Studio e do Procreate com as camadas, efeitos, máscaras e modos de mesclagem. Use todos os seus pincéis favoritos de outros apps. E o melhor: é 100% gratuito e todo o código é aberto.</p>
@@ -61,6 +77,8 @@
     <p xml:lang="vi">Capy Canvas là ứng dụng đa nền tảng để phác thảo, minh họa và chỉnh sửa ảnh, với công cụ vẽ tăng tốc GPU mạnh mẽ. Cọ vẽ mô phỏng bút chì, mực và màu vẽ thật, kèm đủ công cụ cho line art chuyên nghiệp và truyện tranh. Nhập tệp Photoshop, Clip Studio và Procreate với lớp, hiệu ứng, mặt nạ và chế độ hòa trộn. Dùng tất cả cọ yêu thích của bạn từ các ứng dụng khác. Tuyệt nhất là ứng dụng miễn phí 100% và toàn bộ mã nguồn đều mở.</p>
     <p xml:lang="tr">Capy Canvas, güçlü bir GPU hızlandırmalı boyama motoruna sahip, eskiz, illüstrasyon ve fotoğraf düzenleme için çapraz platformlu bir uygulamadır. Fırçaları gerçek kurşun kalem, mürekkep ve boyayı taklit eder; profesyonel çizgi çalışması ve çizgi roman için gereken tüm araçlar da içinde. Photoshop, Clip Studio ve Procreate dosyalarını katmanları, efektleri, maskeleri ve karıştırma modlarıyla içe aktar. Başka uygulamalardaki favori fırçalarının hepsini kullan. En güzeli de %100 ücretsiz olması ve tüm kodunun açık kaynak olması.</p>
     <p xml:lang="it">Capy Canvas è un’app multipiattaforma per schizzi, illustrazione e fotoritocco, con un potente motore di pittura accelerato dalla GPU. I suoi pennelli simulano matita, inchiostro e colori veri, e include tutti gli strumenti che servono per l’inchiostrazione professionale e i fumetti. Importa i file di Photoshop, Clip Studio e Procreate con i livelli, gli effetti, le maschere e i metodi di fusione. Usa tutti i tuoi pennelli preferiti delle altre app. E la cosa migliore: è gratis al 100% e tutto il codice è open source.</p>
+    <p xml:lang="zh">水豚画布是一款跨平台应用，配备强大的 GPU 加速绘画引擎，适用于速写、插画和照片编辑。画笔能模拟真实的铅笔、墨水和颜料，也提供专业线稿与漫画创作所需的工具。导入 Photoshop、Clip Studio 和 Procreate 文件，保留图层、效果、蒙版和混合模式。其他应用里你喜欢的笔刷也都能用。最棒的是，它完全免费，所有代码都已开源。</p>
+    <p xml:lang="pt">O Capy Canvas é um aplicativo multiplataforma para esboços, ilustração e edição de fotos, com um poderoso motor de pintura acelerado por GPU. Os pincéis simulam lápis, nanquim e tinta de verdade, e ele traz as ferramentas de que você precisa para line art profissional e quadrinhos. Importe arquivos do Photoshop, do Clip Studio e do Procreate com as camadas, efeitos, máscaras e modos de mesclagem. Use todos os seus pincéis favoritos de outros apps. E o melhor: é 100% gratuito e todo o código é aberto.</p>
     <ul>
       <li>Live watercolor brushes, plus pencil, charcoal, ink, gouache, oil and airbrush</li>
       <li xml:lang="ja">リアルタイム水彩ブラシに加え、鉛筆、木炭、墨・インク、ガッシュ、油彩、エアブラシ</li>
@@ -68,6 +86,10 @@
       <li xml:lang="zh-CN">实时水彩画笔，以及铅笔、炭笔、墨水、水粉、油画和喷枪</li>
       <li xml:lang="zh_TW">即時水彩筆刷，以及鉛筆、炭筆、墨水、水粉、油畫和噴槍</li>
       <li xml:lang="zh-TW">即時水彩筆刷，以及鉛筆、炭筆、墨水、水粉、油畫和噴槍</li>
+      <li xml:lang="zh_HK">即時水彩筆刷，以及鉛筆、炭筆、墨水、水粉、油畫和噴槍</li>
+      <li xml:lang="zh-HK">即時水彩筆刷，以及鉛筆、炭筆、墨水、水粉、油畫和噴槍</li>
+      <li xml:lang="zh_MO">即時水彩筆刷，以及鉛筆、炭筆、墨水、水粉、油畫和噴槍</li>
+      <li xml:lang="zh-MO">即時水彩筆刷，以及鉛筆、炭筆、墨水、水粉、油畫和噴槍</li>
       <li xml:lang="ko">실시간 수채화 브러시에 연필, 목탄, 잉크, 과슈, 유화, 에어브러시까지</li>
       <li xml:lang="es">Acuarela en vivo, además de lápiz, carboncillo, tinta, gouache, óleo y aerógrafo</li>
       <li xml:lang="pt_BR">Aquarela ao vivo, além de lápis, carvão vegetal, nanquim, guache, óleo e aerógrafo</li>
@@ -80,12 +102,18 @@
       <li xml:lang="vi">Cọ màu nước tức thì, cùng bút chì, than vẽ, mực, màu bột, sơn dầu và bút phun</li>
       <li xml:lang="tr">Canlı sulu boya, ayrıca kurşun kalem, kömür, mürekkep, guaj, yağlı boya ve pistole</li>
       <li xml:lang="it">Acquerelli dal vivo, oltre a matita, carboncino, inchiostro, gouache, olio e aerografo</li>
+      <li xml:lang="zh">实时水彩画笔，以及铅笔、炭笔、墨水、水粉、油画和喷枪</li>
+      <li xml:lang="pt">Aquarela ao vivo, além de lápis, carvão vegetal, nanquim, guache, óleo e aerógrafo</li>
       <li>38 paper textures, color mixing and physical blending</li>
       <li xml:lang="ja">38種類の紙テクスチャと、絵の具のように混ざる色</li>
       <li xml:lang="zh_CN">38 种纸张纹理，以及模拟真实颜料混色</li>
       <li xml:lang="zh-CN">38 种纸张纹理，以及模拟真实颜料混色</li>
       <li xml:lang="zh_TW">38 種紙張紋理，以及模擬真實顏料混色</li>
       <li xml:lang="zh-TW">38 種紙張紋理，以及模擬真實顏料混色</li>
+      <li xml:lang="zh_HK">38 種紙張紋理，以及模擬真實顏料混色</li>
+      <li xml:lang="zh-HK">38 種紙張紋理，以及模擬真實顏料混色</li>
+      <li xml:lang="zh_MO">38 種紙張紋理，以及模擬真實顏料混色</li>
+      <li xml:lang="zh-MO">38 種紙張紋理，以及模擬真實顏料混色</li>
       <li xml:lang="ko">종이 질감 38종과 물감처럼 섞이는 색</li>
       <li xml:lang="es">38 texturas de papel y mezcla física de colores</li>
       <li xml:lang="pt_BR">38 texturas de papel e mistura física de cores</li>
@@ -98,12 +126,18 @@
       <li xml:lang="vi">38 loại vân giấy và pha màu vật lý</li>
       <li xml:lang="tr">38 kâğıt dokusu ve fiziksel renk karışımı</li>
       <li xml:lang="it">38 texture di carta e miscela fisica dei colori</li>
+      <li xml:lang="zh">38 种纸张纹理，以及模拟真实颜料混色</li>
+      <li xml:lang="pt">38 texturas de papel e mistura física de cores</li>
       <li>Pen pressure and tilt</li>
       <li xml:lang="ja">筆圧とペンの傾き</li>
       <li xml:lang="zh_CN">笔压和倾斜</li>
       <li xml:lang="zh-CN">笔压和倾斜</li>
       <li xml:lang="zh_TW">筆壓和傾斜</li>
       <li xml:lang="zh-TW">筆壓和傾斜</li>
+      <li xml:lang="zh_HK">筆壓和傾斜</li>
+      <li xml:lang="zh-HK">筆壓和傾斜</li>
+      <li xml:lang="zh_MO">筆壓和傾斜</li>
+      <li xml:lang="zh-MO">筆壓和傾斜</li>
       <li xml:lang="ko">필압과 펜 기울기</li>
       <li xml:lang="es">Presión e inclinación del lápiz</li>
       <li xml:lang="pt_BR">Pressão e inclinação da caneta</li>
@@ -116,12 +150,18 @@
       <li xml:lang="vi">Lực nhấn và độ nghiêng bút</li>
       <li xml:lang="tr">Kalem basıncı ve eğimi</li>
       <li xml:lang="it">Pressione e inclinazione della penna</li>
+      <li xml:lang="zh">笔压和倾斜</li>
+      <li xml:lang="pt">Pressão e inclinação da caneta</li>
       <li>Custom taper and smoothing for clean line art</li>
       <li xml:lang="ja">きれいな線画のための入り抜きの調整と手ブレ補正</li>
       <li xml:lang="zh_CN">自定义收笔和笔画平滑，线稿干净利落</li>
       <li xml:lang="zh-CN">自定义收笔和笔画平滑，线稿干净利落</li>
       <li xml:lang="zh_TW">自訂收筆和筆畫平滑，線稿乾淨俐落</li>
       <li xml:lang="zh-TW">自訂收筆和筆畫平滑，線稿乾淨俐落</li>
+      <li xml:lang="zh_HK">自訂收筆和筆畫平滑，線稿乾淨俐落</li>
+      <li xml:lang="zh-HK">自訂收筆和筆畫平滑，線稿乾淨俐落</li>
+      <li xml:lang="zh_MO">自訂收筆和筆畫平滑，線稿乾淨俐落</li>
+      <li xml:lang="zh-MO">自訂收筆和筆畫平滑，線稿乾淨俐落</li>
       <li xml:lang="ko">깔끔한 선화를 위한 획 끝 모양 조절과 선 보정</li>
       <li xml:lang="es">Afinado de trazos a medida y suavizado para un entintado limpio</li>
       <li xml:lang="pt_BR">Afinamento personalizado dos traços e suavização para line art limpa</li>
@@ -134,12 +174,18 @@
       <li xml:lang="vi">Tùy chỉnh đầu và đuôi nét, làm mượt cho line art gọn gàng</li>
       <li xml:lang="tr">Temiz çizgi çalışması için özel uç inceltme ve yumuşatma</li>
       <li xml:lang="it">Assottigliamento su misura e levigatura per un’inchiostrazione pulita</li>
+      <li xml:lang="zh">自定义收笔和笔画平滑，线稿干净利落</li>
+      <li xml:lang="pt">Afinamento personalizado dos traços e suavização para line art limpa</li>
       <li>Gap-closing fill, lasso fill and automatic flatting for comics</li>
       <li xml:lang="ja">漫画のための隙間を閉じる塗りつぶし、投げなわ塗り、自動下塗り</li>
       <li xml:lang="zh_CN">闭合间隙填充、套索填充和自动铺底色，适合漫画创作</li>
       <li xml:lang="zh-CN">闭合间隙填充、套索填充和自动铺底色，适合漫画创作</li>
       <li xml:lang="zh_TW">閉合間隙填色、套索填色和自動鋪底色，適合漫畫創作</li>
       <li xml:lang="zh-TW">閉合間隙填色、套索填色和自動鋪底色，適合漫畫創作</li>
+      <li xml:lang="zh_HK">閉合間隙填色、套索填色和自動鋪底色，適合漫畫創作</li>
+      <li xml:lang="zh-HK">閉合間隙填色、套索填色和自動鋪底色，適合漫畫創作</li>
+      <li xml:lang="zh_MO">閉合間隙填色、套索填色和自動鋪底色，適合漫畫創作</li>
+      <li xml:lang="zh-MO">閉合間隙填色、套索填色和自動鋪底色，適合漫畫創作</li>
       <li xml:lang="ko">만화를 위한 틈 닫기 채우기, 올가미 채우기, 자동 밑색 채우기</li>
       <li xml:lang="es">Relleno que cierra huecos, relleno con lazo y colores planos automáticos para cómics</li>
       <li xml:lang="pt_BR">Preenchimento que fecha lacunas, preenchimento com laço e cores planas automáticas para quadrinhos</li>
@@ -152,12 +198,18 @@
       <li xml:lang="vi">Tô màu khép khe hở, tô vùng chọn tự do và tô nền tự động cho truyện tranh</li>
       <li xml:lang="tr">Çizgi roman için boşluk kapatan dolgu, kement dolgusu ve otomatik düz renk</li>
       <li xml:lang="it">Riempimento che chiude gli spazi, riempimento con lazo e tinte piatte automatiche per i fumetti</li>
+      <li xml:lang="zh">闭合间隙填充、套索填充和自动铺底色，适合漫画创作</li>
+      <li xml:lang="pt">Preenchimento que fecha lacunas, preenchimento com laço e cores planas automáticas para quadrinhos</li>
       <li>Layers, clipping masks, blend modes and pressure-sensitive vector layers</li>
       <li xml:lang="ja">レイヤー、クリッピングマスク、合成モード、筆圧対応のベクターレイヤー</li>
       <li xml:lang="zh_CN">图层、剪贴蒙版、混合模式和支持笔压的矢量图层</li>
       <li xml:lang="zh-CN">图层、剪贴蒙版、混合模式和支持笔压的矢量图层</li>
       <li xml:lang="zh_TW">圖層、剪裁遮色片、混合模式和支援筆壓的向量圖層</li>
       <li xml:lang="zh-TW">圖層、剪裁遮色片、混合模式和支援筆壓的向量圖層</li>
+      <li xml:lang="zh_HK">圖層、剪裁遮色片、混合模式和支援筆壓的向量圖層</li>
+      <li xml:lang="zh-HK">圖層、剪裁遮色片、混合模式和支援筆壓的向量圖層</li>
+      <li xml:lang="zh_MO">圖層、剪裁遮色片、混合模式和支援筆壓的向量圖層</li>
+      <li xml:lang="zh-MO">圖層、剪裁遮色片、混合模式和支援筆壓的向量圖層</li>
       <li xml:lang="ko">레이어, 클리핑 마스크, 혼합 모드, 필압을 살린 벡터 레이어</li>
       <li xml:lang="es">Capas, máscaras de recorte, modos de mezcla y capas vectoriales con presión</li>
       <li xml:lang="pt_BR">Camadas, máscaras de corte, modos de mesclagem e camadas vetoriais com pressão</li>
@@ -170,12 +222,18 @@
       <li xml:lang="vi">Lớp, mặt nạ cắt, chế độ hòa trộn và lớp vector theo lực nhấn</li>
       <li xml:lang="tr">Katmanlar, kırpma maskeleri, karıştırma modları ve basınca duyarlı vektör katmanları</li>
       <li xml:lang="it">Livelli, maschere di ritaglio, metodi di fusione e livelli vettoriali sensibili alla pressione</li>
+      <li xml:lang="zh">图层、剪贴蒙版、混合模式和支持笔压的矢量图层</li>
+      <li xml:lang="pt">Camadas, máscaras de corte, modos de mesclagem e camadas vetoriais com pressão</li>
       <li>Massive 10,000-pixel brushes and a live brush editor</li>
       <li xml:lang="ja">10,000ピクセルの巨大ブラシとリアルタイムのブラシ編集</li>
       <li xml:lang="zh_CN">10,000 像素的超大画笔和实时笔刷编辑器</li>
       <li xml:lang="zh-CN">10,000 像素的超大画笔和实时笔刷编辑器</li>
       <li xml:lang="zh_TW">10,000 像素的超大筆刷和即時筆刷編輯器</li>
       <li xml:lang="zh-TW">10,000 像素的超大筆刷和即時筆刷編輯器</li>
+      <li xml:lang="zh_HK">10,000 像素的超大筆刷和即時筆刷編輯器</li>
+      <li xml:lang="zh-HK">10,000 像素的超大筆刷和即時筆刷編輯器</li>
+      <li xml:lang="zh_MO">10,000 像素的超大筆刷和即時筆刷編輯器</li>
+      <li xml:lang="zh-MO">10,000 像素的超大筆刷和即時筆刷編輯器</li>
       <li xml:lang="ko">10,000픽셀 초대형 브러시와 실시간 브러시 편집기</li>
       <li xml:lang="es">Pinceles enormes de 10.000 píxeles y un editor de pinceles en vivo</li>
       <li xml:lang="pt_BR">Pincéis enormes de 10.000 pixels e um editor de pincéis ao vivo</li>
@@ -188,12 +246,18 @@
       <li xml:lang="vi">Cọ khổng lồ 10.000 điểm ảnh và chỉnh cọ thời gian thực</li>
       <li xml:lang="tr">Dev 10.000 piksellik fırçalar ve canlı fırça düzenleyici</li>
       <li xml:lang="it">Pennelli enormi da 10.000 pixel e un editor dei pennelli in tempo reale</li>
+      <li xml:lang="zh">10,000 像素的超大画笔和实时笔刷编辑器</li>
+      <li xml:lang="pt">Pincéis enormes de 10.000 pixels e um editor de pincéis ao vivo</li>
       <li>Multi-layer liquify</li>
       <li xml:lang="ja">複数レイヤーをゆがめる</li>
       <li xml:lang="zh_CN">多图层液化</li>
       <li xml:lang="zh-CN">多图层液化</li>
       <li xml:lang="zh_TW">多圖層液化</li>
       <li xml:lang="zh-TW">多圖層液化</li>
+      <li xml:lang="zh_HK">多圖層液化</li>
+      <li xml:lang="zh-HK">多圖層液化</li>
+      <li xml:lang="zh_MO">多圖層液化</li>
+      <li xml:lang="zh-MO">多圖層液化</li>
       <li xml:lang="ko">다중 레이어 왜곡</li>
       <li xml:lang="es">Licuar varias capas</li>
       <li xml:lang="pt_BR">Liquefazer camadas</li>
@@ -206,12 +270,18 @@
       <li xml:lang="vi">Biến dạng nhiều lớp</li>
       <li xml:lang="tr">Katmanlı sıvılaştır</li>
       <li xml:lang="it">Fluidifica livelli</li>
+      <li xml:lang="zh">多图层液化</li>
+      <li xml:lang="pt">Liquefazer camadas</li>
       <li>57 non-destructive effects and adjustments, such as Painterly, Halftone and Crosshatch</li>
       <li xml:lang="ja">絵画風、網点、クロスハッチなど、非破壊で使える57種類の効果と色調補正</li>
       <li xml:lang="zh_CN">绘画效果、半调、交叉排线等 57 种非破坏性特效和调整</li>
       <li xml:lang="zh-CN">绘画效果、半调、交叉排线等 57 种非破坏性特效和调整</li>
       <li xml:lang="zh_TW">繪畫效果、半色調、交叉排線等 57 種非破壞性特效和調整</li>
       <li xml:lang="zh-TW">繪畫效果、半色調、交叉排線等 57 種非破壞性特效和調整</li>
+      <li xml:lang="zh_HK">繪畫效果、半色調、交叉排線等 57 種非破壞性特效和調整</li>
+      <li xml:lang="zh-HK">繪畫效果、半色調、交叉排線等 57 種非破壞性特效和調整</li>
+      <li xml:lang="zh_MO">繪畫效果、半色調、交叉排線等 57 種非破壞性特效和調整</li>
+      <li xml:lang="zh-MO">繪畫效果、半色調、交叉排線等 57 種非破壞性特效和調整</li>
       <li xml:lang="ko">회화 효과, 하프톤, 교차선 등 비파괴 효과와 조정 57종</li>
       <li xml:lang="es">57 efectos y ajustes no destructivos, como Efecto pictórico, Semitono y Trama cruzada</li>
       <li xml:lang="pt_BR">57 efeitos e ajustes não destrutivos, como Efeito de pintura, Meio-tom e Hachura cruzada</li>
@@ -224,12 +294,18 @@
       <li xml:lang="vi">57 hiệu ứng và điều chỉnh không phá hủy, như Nét hội họa, Tram và Gạch chéo</li>
       <li xml:lang="tr">Resimsel, Yarım ton ve Çapraz tarama gibi 57 tahribatsız efekt ve ayarlama</li>
       <li xml:lang="it">57 effetti e regolazioni non distruttivi, come Effetto pittura, Retino e Tratteggio incrociato</li>
+      <li xml:lang="zh">绘画效果、半调、交叉排线等 57 种非破坏性特效和调整</li>
+      <li xml:lang="pt">57 efeitos e ajustes não destrutivos, como Efeito de pintura, Meio-tom e Hachura cruzada</li>
       <li>Frequency separation, dodge and burn, clone and heal tools for photo retouching</li>
       <li xml:lang="ja">写真レタッチのための周波数分離、覆い焼き・焼き込み、コピースタンプ、修復ブラシ</li>
       <li xml:lang="zh_CN">用于照片修饰的频率分离、减淡与加深、仿制图章和修复画笔</li>
       <li xml:lang="zh-CN">用于照片修饰的频率分离、减淡与加深、仿制图章和修复画笔</li>
       <li xml:lang="zh_TW">用於相片修飾的頻率分離、加亮與加深、仿製印章和修復筆刷</li>
       <li xml:lang="zh-TW">用於相片修飾的頻率分離、加亮與加深、仿製印章和修復筆刷</li>
+      <li xml:lang="zh_HK">用於相片修飾的頻率分離、加亮與加深、仿製印章和修復筆刷</li>
+      <li xml:lang="zh-HK">用於相片修飾的頻率分離、加亮與加深、仿製印章和修復筆刷</li>
+      <li xml:lang="zh_MO">用於相片修飾的頻率分離、加亮與加深、仿製印章和修復筆刷</li>
+      <li xml:lang="zh-MO">用於相片修飾的頻率分離、加亮與加深、仿製印章和修復筆刷</li>
       <li xml:lang="ko">사진 보정을 위한 주파수 분리, 닷지 및 번, 복제 도장, 복구 브러시</li>
       <li xml:lang="es">Separación de frecuencias, sobreexponer y subexponer, tampón de clonar y pincel corrector para el retoque fotográfico</li>
       <li xml:lang="pt_BR">Separação de frequências, subexposição e superexposição, carimbo de clonagem e pincel de correção para retoque de fotos</li>
@@ -242,12 +318,18 @@
       <li xml:lang="vi">Tách tần số, làm sáng và làm tối, dấu sao chép và cọ phục hồi để chỉnh sửa ảnh</li>
       <li xml:lang="tr">Fotoğraf rötuşu için frekans ayrımı, açıklaştırma ve koyulaştırma, klonlama damgası ve düzeltme fırçası</li>
       <li xml:lang="it">Separazione di frequenze, scherma e brucia, timbro clone e pennello correttivo per il fotoritocco</li>
+      <li xml:lang="zh">用于照片修饰的频率分离、减淡与加深、仿制图章和修复画笔</li>
+      <li xml:lang="pt">Separação de frequências, subexposição e superexposição, carimbo de clonagem e pincel de correção para retoque de fotos</li>
       <li>HDR and wide-gamut color with ICC profiles, print proofing and CMYK export</li>
       <li xml:lang="ja">HDRカラーと広色域、ICCカラープロファイル、印刷プルーフ、CMYK書き出し</li>
       <li xml:lang="zh_CN">HDR 色彩与广色域，支持 ICC 颜色配置文件、打印校样和导出 CMYK</li>
       <li xml:lang="zh-CN">HDR 色彩与广色域，支持 ICC 颜色配置文件、打印校样和导出 CMYK</li>
       <li xml:lang="zh_TW">HDR 色彩與廣色域，支援 ICC 色彩描述檔、列印校樣和匯出 CMYK</li>
       <li xml:lang="zh-TW">HDR 色彩與廣色域，支援 ICC 色彩描述檔、列印校樣和匯出 CMYK</li>
+      <li xml:lang="zh_HK">HDR 色彩與廣色域，支援 ICC 色彩描述檔、列印校樣和匯出 CMYK</li>
+      <li xml:lang="zh-HK">HDR 色彩與廣色域，支援 ICC 色彩描述檔、列印校樣和匯出 CMYK</li>
+      <li xml:lang="zh_MO">HDR 色彩與廣色域，支援 ICC 色彩描述檔、列印校樣和匯出 CMYK</li>
+      <li xml:lang="zh-MO">HDR 色彩與廣色域，支援 ICC 色彩描述檔、列印校樣和匯出 CMYK</li>
       <li xml:lang="ko">HDR 색상과 넓은 색 영역, ICC 색상 프로파일, 인쇄 교정, CMYK 내보내기</li>
       <li xml:lang="es">Color HDR y gama amplia con perfiles de color ICC, prueba de impresión y exportación a CMYK</li>
       <li xml:lang="pt_BR">Cor HDR e ampla gama de cores com perfis de cor ICC, prova de impressão e exportação em CMYK</li>
@@ -260,12 +342,18 @@
       <li xml:lang="vi">Màu HDR và dải màu rộng với hồ sơ màu ICC, mô phỏng bản in và xuất CMYK</li>
       <li xml:lang="tr">ICC renk profilleri, baskı renk provası ve CMYK dışa aktarma ile HDR renk ve geniş renk gamı</li>
       <li xml:lang="it">Colore HDR e ampia gamma cromatica con profili colore ICC, prova di stampa ed esportazione CMYK</li>
+      <li xml:lang="zh">HDR 色彩与广色域，支持 ICC 颜色配置文件、打印校样和导出 CMYK</li>
+      <li xml:lang="pt">Cor HDR e ampla gama de cores com perfis de cor ICC, prova de impressão e exportação em CMYK</li>
       <li>Customizable workspaces for sketching, painting and photo editing</li>
       <li xml:lang="ja">スケッチ、ペイント、写真編集向けにカスタマイズできるワークスペース</li>
       <li xml:lang="zh_CN">可自定义的工作区，适合速写、绘画和照片编辑</li>
       <li xml:lang="zh-CN">可自定义的工作区，适合速写、绘画和照片编辑</li>
       <li xml:lang="zh_TW">可自訂的工作區，適合速寫、繪畫和相片編輯</li>
       <li xml:lang="zh-TW">可自訂的工作區，適合速寫、繪畫和相片編輯</li>
+      <li xml:lang="zh_HK">可自訂的工作區，適合速寫、繪畫和相片編輯</li>
+      <li xml:lang="zh-HK">可自訂的工作區，適合速寫、繪畫和相片編輯</li>
+      <li xml:lang="zh_MO">可自訂的工作區，適合速寫、繪畫和相片編輯</li>
+      <li xml:lang="zh-MO">可自訂的工作區，適合速寫、繪畫和相片編輯</li>
       <li xml:lang="ko">스케치, 페인팅, 사진 편집에 맞게 마음대로 꾸미는 작업 영역</li>
       <li xml:lang="es">Espacios de trabajo personalizables para bocetar, pintar y editar fotos</li>
       <li xml:lang="pt_BR">Áreas de trabalho personalizáveis para esboçar, pintar e editar fotos</li>
@@ -278,12 +366,18 @@
       <li xml:lang="vi">Không gian làm việc tùy chỉnh cho phác thảo, vẽ và chỉnh sửa ảnh</li>
       <li xml:lang="tr">Eskiz, boyama ve fotoğraf düzenleme için özelleştirilebilir çalışma alanları</li>
       <li xml:lang="it">Aree di lavoro personalizzabili per schizzi, pittura e fotoritocco</li>
+      <li xml:lang="zh">可自定义的工作区，适合速写、绘画和照片编辑</li>
+      <li xml:lang="pt">Áreas de trabalho personalizáveis para esboçar, pintar e editar fotos</li>
       <li>Zen mode: click the capybara to make the interface disappear</li>
       <li xml:lang="ja">集中モード：カピバラをクリックすると画面の操作部が消えます</li>
       <li xml:lang="zh_CN">专注模式：点击水豚，隐藏整个界面</li>
       <li xml:lang="zh-CN">专注模式：点击水豚，隐藏整个界面</li>
       <li xml:lang="zh_TW">專注模式：點一下水豚，隱藏整個介面</li>
       <li xml:lang="zh-TW">專注模式：點一下水豚，隱藏整個介面</li>
+      <li xml:lang="zh_HK">專注模式：點一下水豚，隱藏整個介面</li>
+      <li xml:lang="zh-HK">專注模式：點一下水豚，隱藏整個介面</li>
+      <li xml:lang="zh_MO">專注模式：點一下水豚，隱藏整個介面</li>
+      <li xml:lang="zh-MO">專注模式：點一下水豚，隱藏整個介面</li>
       <li xml:lang="ko">집중 모드: 카피바라를 클릭하면 인터페이스가 사라집니다</li>
       <li xml:lang="es">Modo Zen: haz clic en el capibara para ocultar la interfaz</li>
       <li xml:lang="pt_BR">Modo Zen: clique na capivara para esconder a interface</li>
@@ -296,12 +390,18 @@
       <li xml:lang="vi">Chế độ Zen: bấm vào capybara để ẩn giao diện</li>
       <li xml:lang="tr">Zen modu: kapibaraya tıkla, arayüz gizlensin</li>
       <li xml:lang="it">Modalità Zen: fai clic sul capibara per nascondere l’interfaccia</li>
+      <li xml:lang="zh">专注模式：点击水豚，隐藏整个界面</li>
+      <li xml:lang="pt">Modo Zen: clique na capivara para esconder a interface</li>
       <li>Exactly the same features on mobile and desktop</li>
       <li xml:lang="ja">モバイル版でも、パソコン版とまったく同じ機能</li>
       <li xml:lang="zh_CN">移动版和电脑版的功能完全一样</li>
       <li xml:lang="zh-CN">移动版和电脑版的功能完全一样</li>
       <li xml:lang="zh_TW">行動版和電腦版的功能完全一樣</li>
       <li xml:lang="zh-TW">行動版和電腦版的功能完全一樣</li>
+      <li xml:lang="zh_HK">行動版和電腦版的功能完全一樣</li>
+      <li xml:lang="zh-HK">行動版和電腦版的功能完全一樣</li>
+      <li xml:lang="zh_MO">行動版和電腦版的功能完全一樣</li>
+      <li xml:lang="zh-MO">行動版和電腦版的功能完全一樣</li>
       <li xml:lang="ko">모바일 앱에서도 데스크톱 앱과 똑같은 기능</li>
       <li xml:lang="es">Exactamente las mismas funciones en la app móvil y en la versión de escritorio</li>
       <li xml:lang="pt_BR">Exatamente os mesmos recursos em dispositivos móveis e no computador</li>
@@ -314,12 +414,18 @@
       <li xml:lang="vi">Ứng dụng di động có đầy đủ các tính năng như bản trên máy tính</li>
       <li xml:lang="tr">Mobil uygulamada masaüstü sürümüyle tam olarak aynı özellikler</li>
       <li xml:lang="it">Esattamente le stesse funzioni nell’app mobile e nella versione per computer</li>
+      <li xml:lang="zh">移动版和电脑版的功能完全一样</li>
+      <li xml:lang="pt">Exatamente os mesmos recursos em dispositivos móveis e no computador</li>
       <li>Anything can be a hotkey, with presets from Photoshop, Clip Studio, Procreate, Krita, GIMP and Affinity</li>
       <li xml:lang="ja">どの操作にもショートカットを設定でき、Photoshop、Clip Studio、Procreate、Krita、GIMP、Affinityのプリセットも用意</li>
       <li xml:lang="zh_CN">任何操作都能设快捷键，并提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 预设</li>
       <li xml:lang="zh-CN">任何操作都能设快捷键，并提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 预设</li>
       <li xml:lang="zh_TW">任何操作都能設快速鍵，並提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 預設集</li>
       <li xml:lang="zh-TW">任何操作都能設快速鍵，並提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 預設集</li>
+      <li xml:lang="zh_HK">任何操作都能設快速鍵，並提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 預設集</li>
+      <li xml:lang="zh-HK">任何操作都能設快速鍵，並提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 預設集</li>
+      <li xml:lang="zh_MO">任何操作都能設快速鍵，並提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 預設集</li>
+      <li xml:lang="zh-MO">任何操作都能設快速鍵，並提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 預設集</li>
       <li xml:lang="ko">모든 작업에 단축키를 지정할 수 있고 Photoshop, Clip Studio, Procreate, Krita, GIMP, Affinity 프리셋도 제공</li>
       <li xml:lang="es">Atajos para todo, con preajustes de Photoshop, Clip Studio, Procreate, Krita, GIMP y Affinity</li>
       <li xml:lang="pt_BR">Atalhos para tudo, com predefinições do Photoshop, Clip Studio, Procreate, Krita, GIMP e Affinity</li>
@@ -332,12 +438,18 @@
       <li xml:lang="vi">Phím tắt cho mọi lệnh, kèm bộ phím có sẵn của Photoshop, Clip Studio, Procreate, Krita, GIMP và Affinity</li>
       <li xml:lang="tr">Photoshop, Clip Studio, Procreate, Krita, GIMP ve Affinity hazır ayarlarıyla her işleme bir kısayol</li>
       <li xml:lang="it">Scorciatoie per tutto, con preset di Photoshop, Clip Studio, Procreate, Krita, GIMP e Affinity</li>
+      <li xml:lang="zh">任何操作都能设快捷键，并提供 Photoshop、Clip Studio、Procreate、Krita、GIMP 和 Affinity 预设</li>
+      <li xml:lang="pt">Atalhos para tudo, com predefinições do Photoshop, Clip Studio, Procreate, Krita, GIMP e Affinity</li>
       <li>A file manager made for artwork from Capy Canvas, Procreate, Photoshop and Clip Studio</li>
       <li xml:lang="ja">カピカン、Procreate、Photoshop、Clip Studioの作品のためのファイル管理</li>
       <li xml:lang="zh_CN">为水豚画布、Procreate、Photoshop 和 Clip Studio 画作而设的文件管理器</li>
       <li xml:lang="zh-CN">为水豚画布、Procreate、Photoshop 和 Clip Studio 画作而设的文件管理器</li>
       <li xml:lang="zh_TW">為水豚畫布、Procreate、Photoshop 和 Clip Studio 畫作設計的檔案管理員</li>
       <li xml:lang="zh-TW">為水豚畫布、Procreate、Photoshop 和 Clip Studio 畫作設計的檔案管理員</li>
+      <li xml:lang="zh_HK">為水豚畫布、Procreate、Photoshop 和 Clip Studio 畫作設計的檔案管理員</li>
+      <li xml:lang="zh-HK">為水豚畫布、Procreate、Photoshop 和 Clip Studio 畫作設計的檔案管理員</li>
+      <li xml:lang="zh_MO">為水豚畫布、Procreate、Photoshop 和 Clip Studio 畫作設計的檔案管理員</li>
+      <li xml:lang="zh-MO">為水豚畫布、Procreate、Photoshop 和 Clip Studio 畫作設計的檔案管理員</li>
       <li xml:lang="ko">카피 캔버스, Procreate, Photoshop, Clip Studio 그림을 위한 파일 관리자</li>
       <li xml:lang="es">Un gestor de archivos para tus obras de Capy Canvas, Procreate, Photoshop y Clip Studio</li>
       <li xml:lang="pt_BR">Um gerenciador de arquivos feito para artes do Capy Canvas, do Procreate, do Photoshop e do Clip Studio</li>
@@ -350,6 +462,8 @@
       <li xml:lang="vi">Quản lý tệp dành cho tranh từ Capy Canvas, Procreate, Photoshop và Clip Studio</li>
       <li xml:lang="tr">Capy Canvas, Procreate, Photoshop ve Clip Studio çizimleri için dosya yöneticisi</li>
       <li xml:lang="it">Un archivio per le tue opere fatte con Capy Canvas, Procreate, Photoshop e Clip Studio</li>
+      <li xml:lang="zh">为水豚画布、Procreate、Photoshop 和 Clip Studio 画作而设的文件管理器</li>
+      <li xml:lang="pt">Um gerenciador de arquivos feito para artes do Capy Canvas, do Procreate, do Photoshop e do Clip Studio</li>
     </ul>
     <p>Thank you to the Fedora Design Team, axo1otl and David Revoy for the artwork in our screenshots. The rest are public domain paintings and our own work, with full credits at capycanvas.art/credits/.</p>
     <p xml:lang="ja">スクリーンショットで作品を使わせていただいた Fedora Design Team、axo1otl、David Revoy に感謝します。そのほかはパブリックドメインの絵画と、私たち自身の作品です。すべてのクレジットは capycanvas.art/ja/credits/ に載せています。</p>
@@ -357,6 +471,10 @@
     <p xml:lang="zh-CN">感谢 Fedora Design Team、axo1otl 和 David Revoy，我们的截图中用到了他们的作品。其余是公有领域的画作和我们自己的作品，完整的致谢名单见 capycanvas.art/zh/credits/。</p>
     <p xml:lang="zh_TW">感謝 Fedora Design Team、axo1otl 和 David Revoy，我們的截圖中使用了他們的作品。其餘是公有領域的畫作和我們自己的作品，完整的致謝名單請見 capycanvas.art/zh-Hant/credits/。</p>
     <p xml:lang="zh-TW">感謝 Fedora Design Team、axo1otl 和 David Revoy，我們的截圖中使用了他們的作品。其餘是公有領域的畫作和我們自己的作品，完整的致謝名單請見 capycanvas.art/zh-Hant/credits/。</p>
+    <p xml:lang="zh_HK">感謝 Fedora Design Team、axo1otl 和 David Revoy，我們的截圖中使用了他們的作品。其餘是公有領域的畫作和我們自己的作品，完整的致謝名單請見 capycanvas.art/zh-Hant/credits/。</p>
+    <p xml:lang="zh-HK">感謝 Fedora Design Team、axo1otl 和 David Revoy，我們的截圖中使用了他們的作品。其餘是公有領域的畫作和我們自己的作品，完整的致謝名單請見 capycanvas.art/zh-Hant/credits/。</p>
+    <p xml:lang="zh_MO">感謝 Fedora Design Team、axo1otl 和 David Revoy，我們的截圖中使用了他們的作品。其餘是公有領域的畫作和我們自己的作品，完整的致謝名單請見 capycanvas.art/zh-Hant/credits/。</p>
+    <p xml:lang="zh-MO">感謝 Fedora Design Team、axo1otl 和 David Revoy，我們的截圖中使用了他們的作品。其餘是公有領域的畫作和我們自己的作品，完整的致謝名單請見 capycanvas.art/zh-Hant/credits/。</p>
     <p xml:lang="ko">스크린샷에 쓰인 작품을 만든 Fedora Design Team, axo1otl, David Revoy께 감사드립니다. 나머지는 퍼블릭 도메인 그림과 저희가 직접 만든 작품입니다. 전체 크레딧은 capycanvas.art/ko/credits/에서 볼 수 있습니다.</p>
     <p xml:lang="es">Gracias al Fedora Design Team, a axo1otl y a David Revoy por las obras de nuestras capturas. El resto son pinturas de dominio público y obras nuestras. Tienes todos los créditos en capycanvas.art/es/credits/.</p>
     <p xml:lang="pt_BR">Obrigado ao Fedora Design Team, a axo1otl e a David Revoy pelas obras nas nossas capturas de tela. As demais são pinturas em domínio público e trabalhos nossos. Veja todos os créditos em capycanvas.art/pt-BR/credits/.</p>
@@ -369,6 +487,8 @@
     <p xml:lang="vi">Cảm ơn Fedora Design Team, axo1otl và David Revoy vì các tác phẩm trong ảnh chụp màn hình của chúng tôi. Phần còn lại là tranh thuộc phạm vi công cộng và tác phẩm của chính chúng tôi. Xem đầy đủ phần ghi công tại capycanvas.art/vi/credits/.</p>
     <p xml:lang="tr">Ekran görüntülerimizdeki eserler için Fedora Design Team, axo1otl ve David Revoy’a teşekkür ederiz. Diğerleri kamu malı resimler ve kendi çalışmalarımız. Tam listeyi capycanvas.art/tr/credits/ adresinde bulabilirsin.</p>
     <p xml:lang="it">Grazie al Fedora Design Team, ad axo1otl e a David Revoy per le opere nei nostri screenshot. Le altre sono dipinti di pubblico dominio e lavori nostri. Trovi tutti i crediti su capycanvas.art/it/credits/.</p>
+    <p xml:lang="zh">感谢 Fedora Design Team、axo1otl 和 David Revoy，我们的截图中用到了他们的作品。其余是公有领域的画作和我们自己的作品，完整的致谢名单见 capycanvas.art/zh/credits/。</p>
+    <p xml:lang="pt">Obrigado ao Fedora Design Team, a axo1otl e a David Revoy pelas obras nas nossas capturas de tela. As demais são pinturas em domínio público e trabalhos nossos. Veja todos os créditos em capycanvas.art/pt-BR/credits/.</p>
   </description>
   <launchable type="desktop-id">art.capycanvas.CapyCanvas.desktop</launchable>
   <url type="homepage">https://capycanvas.art/</url>
@@ -399,6 +519,10 @@
       <caption xml:lang="zh-CN">数字绘画</caption>
       <caption xml:lang="zh_TW">數位繪畫</caption>
       <caption xml:lang="zh-TW">數位繪畫</caption>
+      <caption xml:lang="zh_HK">數位繪畫</caption>
+      <caption xml:lang="zh-HK">數位繪畫</caption>
+      <caption xml:lang="zh_MO">數位繪畫</caption>
+      <caption xml:lang="zh-MO">數位繪畫</caption>
       <caption xml:lang="ko">디지털 페인팅</caption>
       <caption xml:lang="es">Pintura digital</caption>
       <caption xml:lang="pt_BR">Pintura digital</caption>
@@ -411,6 +535,8 @@
       <caption xml:lang="vi">Vẽ kỹ thuật số</caption>
       <caption xml:lang="tr">Dijital boyama</caption>
       <caption xml:lang="it">Pittura digitale</caption>
+      <caption xml:lang="zh">数字绘画</caption>
+      <caption xml:lang="pt">Pintura digital</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/01-paint.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/01-paint.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/01-paint.png</image>
@@ -443,6 +569,10 @@
       <caption xml:lang="zh-CN">实时水彩</caption>
       <caption xml:lang="zh_TW">即時水彩</caption>
       <caption xml:lang="zh-TW">即時水彩</caption>
+      <caption xml:lang="zh_HK">即時水彩</caption>
+      <caption xml:lang="zh-HK">即時水彩</caption>
+      <caption xml:lang="zh_MO">即時水彩</caption>
+      <caption xml:lang="zh-MO">即時水彩</caption>
       <caption xml:lang="ko">실시간 수채화</caption>
       <caption xml:lang="es">Acuarela en vivo</caption>
       <caption xml:lang="pt_BR">Aquarela ao vivo</caption>
@@ -455,6 +585,8 @@
       <caption xml:lang="vi">Màu nước tức thì</caption>
       <caption xml:lang="tr">Canlı sulu boya</caption>
       <caption xml:lang="it">Acquerelli dal vivo</caption>
+      <caption xml:lang="zh">实时水彩</caption>
+      <caption xml:lang="pt">Aquarela ao vivo</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/02-watercolor.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/02-watercolor.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/02-watercolor.png</image>
@@ -487,6 +619,10 @@
       <caption xml:lang="zh-CN">作品图库</caption>
       <caption xml:lang="zh_TW">作品圖庫</caption>
       <caption xml:lang="zh-TW">作品圖庫</caption>
+      <caption xml:lang="zh_HK">作品圖庫</caption>
+      <caption xml:lang="zh-HK">作品圖庫</caption>
+      <caption xml:lang="zh_MO">作品圖庫</caption>
+      <caption xml:lang="zh-MO">作品圖庫</caption>
       <caption xml:lang="ko">작품 갤러리</caption>
       <caption xml:lang="es">Galería de artista</caption>
       <caption xml:lang="pt_BR">Galeria de artista</caption>
@@ -499,6 +635,8 @@
       <caption xml:lang="vi">Thư viện tranh</caption>
       <caption xml:lang="tr">Sanatçı galerisi</caption>
       <caption xml:lang="it">Galleria d’artista</caption>
+      <caption xml:lang="zh">作品图库</caption>
+      <caption xml:lang="pt">Galeria de artista</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/03-gallery.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/03-gallery.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/03-gallery.png</image>
@@ -531,6 +669,10 @@
       <caption xml:lang="zh-CN">纸上铅笔</caption>
       <caption xml:lang="zh_TW">紙上鉛筆</caption>
       <caption xml:lang="zh-TW">紙上鉛筆</caption>
+      <caption xml:lang="zh_HK">紙上鉛筆</caption>
+      <caption xml:lang="zh-HK">紙上鉛筆</caption>
+      <caption xml:lang="zh_MO">紙上鉛筆</caption>
+      <caption xml:lang="zh-MO">紙上鉛筆</caption>
       <caption xml:lang="ko">종이 위의 연필</caption>
       <caption xml:lang="es">Lápiz sobre papel</caption>
       <caption xml:lang="pt_BR">Lápis sobre papel</caption>
@@ -543,6 +685,8 @@
       <caption xml:lang="vi">Bút chì trên giấy</caption>
       <caption xml:lang="tr">Kâğıtta karakalem</caption>
       <caption xml:lang="it">Matita su carta</caption>
+      <caption xml:lang="zh">纸上铅笔</caption>
+      <caption xml:lang="pt">Lápis sobre papel</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/04-graphite.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/04-graphite.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/04-graphite.png</image>
@@ -575,6 +719,10 @@
       <caption xml:lang="zh-CN">专注模式</caption>
       <caption xml:lang="zh_TW">專注模式</caption>
       <caption xml:lang="zh-TW">專注模式</caption>
+      <caption xml:lang="zh_HK">專注模式</caption>
+      <caption xml:lang="zh-HK">專注模式</caption>
+      <caption xml:lang="zh_MO">專注模式</caption>
+      <caption xml:lang="zh-MO">專注模式</caption>
       <caption xml:lang="ko">집중 모드</caption>
       <caption xml:lang="es">Modo Zen</caption>
       <caption xml:lang="pt_BR">Modo Zen</caption>
@@ -587,6 +735,8 @@
       <caption xml:lang="vi">Chế độ Zen</caption>
       <caption xml:lang="tr">Zen modu</caption>
       <caption xml:lang="it">Modalità Zen</caption>
+      <caption xml:lang="zh">专注模式</caption>
+      <caption xml:lang="pt">Modo Zen</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/05-zen.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/05-zen.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/05-zen.png</image>
@@ -619,6 +769,10 @@
       <caption xml:lang="zh-CN">实时笔刷编辑器</caption>
       <caption xml:lang="zh_TW">即時筆刷編輯器</caption>
       <caption xml:lang="zh-TW">即時筆刷編輯器</caption>
+      <caption xml:lang="zh_HK">即時筆刷編輯器</caption>
+      <caption xml:lang="zh-HK">即時筆刷編輯器</caption>
+      <caption xml:lang="zh_MO">即時筆刷編輯器</caption>
+      <caption xml:lang="zh-MO">即時筆刷編輯器</caption>
       <caption xml:lang="ko">실시간 브러시 편집기</caption>
       <caption xml:lang="es">Editor de pinceles</caption>
       <caption xml:lang="pt_BR">Editor de pincéis</caption>
@@ -631,6 +785,8 @@
       <caption xml:lang="vi">Chỉnh cọ tức thì</caption>
       <caption xml:lang="tr">Fırça düzenleyici</caption>
       <caption xml:lang="it">Editor dei pennelli</caption>
+      <caption xml:lang="zh">实时笔刷编辑器</caption>
+      <caption xml:lang="pt">Editor de pincéis</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/06-editor.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/06-editor.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/06-editor.png</image>
@@ -663,6 +819,10 @@
       <caption xml:lang="zh-CN">57 种特效</caption>
       <caption xml:lang="zh_TW">57 種特效</caption>
       <caption xml:lang="zh-TW">57 種特效</caption>
+      <caption xml:lang="zh_HK">57 種特效</caption>
+      <caption xml:lang="zh-HK">57 種特效</caption>
+      <caption xml:lang="zh_MO">57 種特效</caption>
+      <caption xml:lang="zh-MO">57 種特效</caption>
       <caption xml:lang="ko">특수 효과 57종</caption>
       <caption xml:lang="es">57 efectos especiales</caption>
       <caption xml:lang="pt_BR">57 efeitos especiais</caption>
@@ -675,6 +835,8 @@
       <caption xml:lang="vi">57 hiệu ứng đặc biệt</caption>
       <caption xml:lang="tr">57 özel efekt</caption>
       <caption xml:lang="it">57 effetti speciali</caption>
+      <caption xml:lang="zh">57 种特效</caption>
+      <caption xml:lang="pt">57 efeitos especiais</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/07-effects.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/07-effects.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/07-effects.png</image>
@@ -707,6 +869,10 @@
       <caption xml:lang="zh-CN">照片编辑工作室</caption>
       <caption xml:lang="zh_TW">相片編輯工作室</caption>
       <caption xml:lang="zh-TW">相片編輯工作室</caption>
+      <caption xml:lang="zh_HK">相片編輯工作室</caption>
+      <caption xml:lang="zh-HK">相片編輯工作室</caption>
+      <caption xml:lang="zh_MO">相片編輯工作室</caption>
+      <caption xml:lang="zh-MO">相片編輯工作室</caption>
       <caption xml:lang="ko">사진 편집 스튜디오</caption>
       <caption xml:lang="es">Estudio de fotos</caption>
       <caption xml:lang="pt_BR">Estúdio de fotos</caption>
@@ -719,6 +885,8 @@
       <caption xml:lang="vi">Studio chỉnh ảnh</caption>
       <caption xml:lang="tr">Fotoğraf stüdyosu</caption>
       <caption xml:lang="it">Studio fotografico</caption>
+      <caption xml:lang="zh">照片编辑工作室</caption>
+      <caption xml:lang="pt">Estúdio de fotos</caption>
       <image type="source" width="1920" height="1200">https://capycanvas.art/store/flatpak/en/08-photo.png</image>
       <image type="source" width="1920" height="1200" xml:lang="ja">https://capycanvas.art/store/flatpak/ja/08-photo.png</image>
       <image type="source" width="1920" height="1200" xml:lang="zh_CN">https://capycanvas.art/store/flatpak/zh-Hans/08-photo.png</image>
@@ -891,6 +1059,10 @@
     <keyword xml:lang="zh-CN">绘图</keyword>
     <keyword xml:lang="zh_TW">繪圖</keyword>
     <keyword xml:lang="zh-TW">繪圖</keyword>
+    <keyword xml:lang="zh_HK">繪圖</keyword>
+    <keyword xml:lang="zh-HK">繪圖</keyword>
+    <keyword xml:lang="zh_MO">繪圖</keyword>
+    <keyword xml:lang="zh-MO">繪圖</keyword>
     <keyword xml:lang="ko">드로잉</keyword>
     <keyword xml:lang="es">Dibujo</keyword>
     <keyword xml:lang="pt_BR">Desenho</keyword>
@@ -903,12 +1075,18 @@
     <keyword xml:lang="vi">Vẽ</keyword>
     <keyword xml:lang="tr">Çizim</keyword>
     <keyword xml:lang="it">Disegno</keyword>
+    <keyword xml:lang="zh">绘图</keyword>
+    <keyword xml:lang="pt">Desenho</keyword>
     <keyword>Painting</keyword>
     <keyword xml:lang="ja">絵画</keyword>
     <keyword xml:lang="zh_CN">绘画</keyword>
     <keyword xml:lang="zh-CN">绘画</keyword>
     <keyword xml:lang="zh_TW">繪畫</keyword>
     <keyword xml:lang="zh-TW">繪畫</keyword>
+    <keyword xml:lang="zh_HK">繪畫</keyword>
+    <keyword xml:lang="zh-HK">繪畫</keyword>
+    <keyword xml:lang="zh_MO">繪畫</keyword>
+    <keyword xml:lang="zh-MO">繪畫</keyword>
     <keyword xml:lang="ko">페인팅</keyword>
     <keyword xml:lang="es">Pintura</keyword>
     <keyword xml:lang="pt_BR">Pintura</keyword>
@@ -921,12 +1099,18 @@
     <keyword xml:lang="vi">Hội họa</keyword>
     <keyword xml:lang="tr">Boyama</keyword>
     <keyword xml:lang="it">Pittura</keyword>
+    <keyword xml:lang="zh">绘画</keyword>
+    <keyword xml:lang="pt">Pintura</keyword>
     <keyword>Illustration</keyword>
     <keyword xml:lang="ja">イラスト</keyword>
     <keyword xml:lang="zh_CN">插画</keyword>
     <keyword xml:lang="zh-CN">插画</keyword>
     <keyword xml:lang="zh_TW">插畫</keyword>
     <keyword xml:lang="zh-TW">插畫</keyword>
+    <keyword xml:lang="zh_HK">插畫</keyword>
+    <keyword xml:lang="zh-HK">插畫</keyword>
+    <keyword xml:lang="zh_MO">插畫</keyword>
+    <keyword xml:lang="zh-MO">插畫</keyword>
     <keyword xml:lang="ko">일러스트</keyword>
     <keyword xml:lang="es">Ilustración</keyword>
     <keyword xml:lang="pt_BR">Ilustração</keyword>
@@ -939,5 +1123,7 @@
     <keyword xml:lang="vi">Minh họa</keyword>
     <keyword xml:lang="tr">İllüstrasyon</keyword>
     <keyword xml:lang="it">Illustrazione</keyword>
+    <keyword xml:lang="zh">插画</keyword>
+    <keyword xml:lang="pt">Ilustração</keyword>
   </keywords>
 </component>

@@ -1,5 +1,6 @@
 import gzip
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -27,25 +28,38 @@ class StoreMetadataTests(unittest.TestCase):
             for _ in range(2):
                 app_names.write_names('linux', output)
                 self.assertEqual({name: (output / name).read_bytes() for name in paths}, original)
+            regional = {'zh-Hans': ['zh_CN', 'zh-CN', 'zh'], 'zh-Hant': ['zh_TW', 'zh-TW', 'zh_HK', 'zh-HK', 'zh_MO', 'zh-MO'], 'pt-BR': ['pt_BR', 'pt-BR', 'pt']}
+            folders = {language: folder for folder, languages in regional.items() for language in languages}
+            languages = sorted(['ja', 'ko', 'es', 'id', 'fr', 'de', 'ru', 'th', 'vi', 'tr', 'it', *folders])
+            desktop = (output / paths[0]).read_text(encoding='utf-8')
+            for field in ['Name', 'Comment', 'Keywords']:
+                labels = dict(re.findall(rf'^{field}\[([^]]+)\]=(.*)$', desktop, re.M))
+                self.assertEqual(sorted(labels), [language for language in languages if '-' not in language])
+                for language, folder in folders.items():
+                    if '-' not in language:
+                        self.assertEqual(labels[language], labels[regional[folder][0]])
             component = ET.parse(output / paths[1]).getroot()
             description = component.find('description')
             features = len(app_names.store_keys('feature'))
-            for parent, tag, count in [(component, 'name', 1), (component, 'summary', 1), (description, 'p', 2), (description.find('ul'), 'li', features)]:
-                self.assertEqual(len({element.get(app_names.XML_LANG, 'en').replace('_', '-') for element in parent.findall(tag)}), 15)
-                self.assertEqual(sum(app_names.XML_LANG not in element.attrib for element in parent.findall(tag)), count)
-                translations = {element.get(app_names.XML_LANG): element.text for element in parent.findall(tag)}
-                for posix, bcp47 in [('zh_CN', 'zh-CN'), ('zh_TW', 'zh-TW'), ('pt_BR', 'pt-BR')]:
-                    self.assertEqual(translations[posix], translations[bcp47])
+            groups = [(component, 'name', 1), (component, 'summary', 1), (description, 'p', 2), (description.find('ul'), 'li', features), (component.find('keywords'), 'keyword', 3)]
+            groups += [(screenshot, 'caption', 1) for screenshot in component.findall('screenshots/screenshot')]
+            for parent, tag, count in groups:
+                elements = parent.findall(tag)
+                self.assertEqual(sum(app_names.XML_LANG not in element.attrib for element in elements), count)
+                self.assertEqual(sorted(element.get(app_names.XML_LANG) for element in elements if app_names.XML_LANG in element.attrib), sorted(languages * count))
+                translations = {}
+                for element in elements:
+                    translations.setdefault(element.get(app_names.XML_LANG), []).append(element.text)
+                for language, folder in folders.items():
+                    self.assertEqual(translations[language], translations[regional[folder][0]])
+                self.assertEqual([element.get(app_names.XML_LANG) for element in elements][-2:], ['zh', 'pt'])
             self.assertEqual(len(component.findall('screenshots/screenshot')), len(app_names.store_keys('caption')))
             for screenshot in component.findall('screenshots/screenshot'):
-                self.assertEqual(len({element.get(app_names.XML_LANG, 'en').replace('_', '-') for element in screenshot.findall('caption')}), 15)
                 self.assertEqual([element.get(app_names.XML_LANG) for element in screenshot.findall('image')][-2:], ['zh', 'pt'])
                 images = {element.get(app_names.XML_LANG): element for element in screenshot.findall('image')}
                 english = images.pop(None)
                 self.assertRegex(english.text, r'^https://capycanvas\.art/store/flatpak/en/\d\d-[a-z]+\.png$')
-                regional = {'zh-Hans': ['zh_CN', 'zh-CN', 'zh'], 'zh-Hant': ['zh_TW', 'zh-TW', 'zh_HK', 'zh-HK', 'zh_MO', 'zh-MO'], 'pt-BR': ['pt_BR', 'pt-BR', 'pt']}
-                folders = {language: folder for folder, languages in regional.items() for language in languages}
-                self.assertEqual(sorted(images), sorted(['ja', 'ko', 'es', 'id', 'fr', 'de', 'ru', 'th', 'vi', 'tr', 'it', *folders]))
+                self.assertEqual(sorted(images), languages)
                 for language, image in images.items():
                     self.assertEqual(image.text, english.text.replace('/en/', f'/{folders.get(language, language)}/'))
                     self.assertEqual({k: v for k, v in image.attrib.items() if k != app_names.XML_LANG}, english.attrib)

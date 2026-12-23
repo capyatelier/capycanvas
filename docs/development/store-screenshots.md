@@ -93,7 +93,8 @@ unchanged: libappstream 1.x matches only the hyphenated tag or the bare
 language, and older software centers use the desktop locale. `zh_HK`, `zh-HK`,
 `zh_MO` and `zh-MO` reuse the Traditional Chinese images. Generic `pt` and `zh`
 cover the other Portuguese and Chinese locales and come last, because
-libappstream picks the first variant that matches. Use `gnome` for light screenshot
+libappstream picks the first variant that matches. Names, summaries,
+descriptions, captions and keywords use the same locales. Use `gnome` for light screenshot
 environments and `gnome:dark` for dark. GNOME Software can show both theme
 variants, so each should stand on its own. Captions describe the
 feature shown. Add and validate the final metadata after the image URLs are live.

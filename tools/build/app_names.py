@@ -22,25 +22,26 @@ def desktop_locale(tag):
     return {'zh-Hans': 'zh_CN', 'zh-Hant': 'zh_TW', 'pt-BR': 'pt_BR'}.get(tag, tag)
 
 
-def image_locales(tag):
+def store_locales(tags):
     regions = {'zh-Hans': ['CN'], 'zh-Hant': ['TW', 'HK', 'MO'], 'pt-BR': ['BR']}
-    if tag not in regions:
-        return [tag], []
-    language = tag.split('-')[0]
-    exact = [f'{language}{separator}{region}' for region in regions[tag] for separator in '_-']
-    return exact, [] if tag == 'zh-Hant' else [language]
+    exact, fallbacks = [], []
+    for tag in tags:
+        if tag == 'en':
+            continue
+        if tag not in regions:
+            exact.append((tag, tag))
+            continue
+        language = tag.split('-')[0]
+        exact += [(f'{language}{separator}{region}', tag) for region in regions[tag] for separator in '_-']
+        if tag != 'zh-Hant':
+            fallbacks.append((language, tag))
+    return exact + fallbacks
 
 
 def localized_images(source, tags):
     folder, _, name = source.text.rsplit('/', 2)
-    exact, fallbacks = [], []
-    for tag in tags:
-        if tag != 'en':
-            languages, generic = image_locales(tag)
-            exact += [(language, tag) for language in languages]
-            fallbacks += [(language, tag) for language in generic]
     images = [source]
-    for language, tag in exact + fallbacks:
+    for language, tag in store_locales(tags):
         image = ET.Element('image', {**source.attrib, XML_LANG: language})
         image.text = f'{folder}/{tag}/{name}'
         images.append(image)
@@ -56,15 +57,14 @@ def app_names():
     return names
 
 
-def localized_elements(tag, values):
-    elements = []
-    for locale, text in values.items():
-        language = desktop_locale(locale)
-        locales = [None] if locale == 'en' else list(dict.fromkeys([language, language.replace('_', '-')]))
-        for language in locales:
-            element = ET.Element(tag, {} if language is None else {XML_LANG: language})
-            element.text = text
-            elements.append(element)
+def localized_elements(name, values):
+    english = ET.Element(name)
+    english.text = values['en']
+    elements = [english]
+    for language, tag in store_locales(values):
+        element = ET.Element(name, {XML_LANG: language})
+        element.text = values[tag]
+        elements.append(element)
     return elements
 
 
@@ -94,8 +94,8 @@ def write_linux(output, names):
                 for locale in names}
     for field, values in [('Name', names), ('Comment', copy['summary']), ('Keywords', keywords)]:
         source = re.sub(rf'^{field}\[[^]]+\]=.*\n', '', source, flags=re.M)
-        labels = ''.join(f'{field}{"" if locale == "en" else "[" + desktop_locale(locale) + "]"}={value}\n'
-                         for locale, value in values.items())
+        labels = f'{field}={values["en"]}\n' + ''.join(f'{field}[{language}]={values[tag]}\n'
+                                                     for language, tag in store_locales(values) if '-' not in language)
         source = re.sub(rf'^{field}=.*\n', lambda _: labels, source, count=1, flags=re.M)
     desktop.write_text(source, encoding='utf-8')
     path = output / 'art.capycanvas.CapyCanvas.metainfo.xml'

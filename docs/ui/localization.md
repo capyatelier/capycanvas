@@ -60,9 +60,12 @@ language's `store.ftl`; these exported messages must be literal one-line text. R
 or store message. The Flatpak build lists shipped languages as fully translated
 in the composed AppStream catalog. Shared catalog checks require complete
 Fluent translations; no gettext or Qt translation domain is declared.
-Regional XML text includes POSIX and BCP 47 locale aliases for GNOME Software
-and AppStream library consumers. Desktop entries and screenshot images keep
-their desktop locale tags.
+Regional XML text and screenshot images include POSIX and BCP 47 locale aliases
+for GNOME Software and AppStream library consumers; desktop entries use the
+POSIX form. Every Linux store field follows the app's own language choice:
+`zh_HK` and `zh_MO` get Traditional Chinese, and generic `zh` and `pt`, listed
+last, give other Chinese and Portuguese regions Simplified Chinese and
+Brazilian Portuguese.
 Windows MSIX packaging indexes the same names with MakePRI for localized package
 and launcher labels.
 Launcher labels follow the operating system's language; app text follows the
