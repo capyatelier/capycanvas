@@ -3,9 +3,9 @@ use std::sync::Arc;
 use super::*;
 use crate::brush_settings::{self, BrushSettingsAction, BrushSettingsInput, BrushSettingsSession};
 
-fn floating_brush_settings_scale(narrow: bool, phone: bool, library: bool, scale: DrawerScale) -> Option<f32> {
+fn floating_brush_settings_scale(narrow: bool, phone: bool, scale: DrawerScale) -> Option<f32> {
     match (phone, narrow) {
-        (true, _) => library.then(|| crate::PhoneLayout::drawer_scale().factor()),
+        (true, _) => Some(crate::PhoneLayout::drawer_scale().factor()),
         (false, true) => None,
         (false, false) => Some(scale.factor()),
     }
@@ -130,7 +130,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     view.bounds = bounds;
                     view.narrow = narrow;
                     view.phone = phone;
-                    view.tile_scale = floating_brush_settings_scale(narrow, phone, library_open, DrawerScale::floating_panel(viewport));
+                    view.tile_scale = floating_brush_settings_scale(narrow, phone, DrawerScale::floating_panel(viewport));
                 }
                 return Ok(if changed_layout {
                     self.changed(crate::regions::BRUSH, false)
@@ -1453,7 +1453,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let narrow = !phone
                         && !drawer.picker.is_some_and(DrawerPicker::is_single_column)
                         && placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH;
-                    tile_scale = if phone && !is_library { None } else { placed.tile_scale };
+                    tile_scale = placed.tile_scale;
                     let session = self.brush_settings.as_mut().unwrap();
                     session.frame.bounds = Some(placed.bounds);
                     session.narrow = narrow;
@@ -1468,10 +1468,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             session.phone = phone;
         }
         if !anchored && let Some(session) = self.brush_settings.as_ref() {
-            tile_scale = floating_brush_settings_scale(session.narrow, session.phone, is_library, scale);
-        }
-        if is_library && self.brush_settings.as_ref().is_some_and(|session| session.phone) {
-            tile_scale = Some(crate::PhoneLayout::drawer_scale().factor());
+            tile_scale = floating_brush_settings_scale(session.narrow, session.phone, scale);
         }
         let default_bounds = Bounds {
             x: 280.,

@@ -3521,3 +3521,39 @@ fn closes_from_header_is_false_on_phone_and_true_for_floating_windows() {
     unscaled_anchored.tile_scale = None;
     assert!(unscaled_anchored.closes_from_header());
 }
+
+#[test]
+fn phone_brush_editor_keeps_medium_drawer_scale_without_changing_desktop_or_tablet() {
+    let phone_factor = crate::PhoneLayout::drawer_scale().factor();
+    for viewport in [[411.0_f32, 891.0], [891.0, 411.0]] {
+        let mut s = session(Platform::Android);
+        s.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let standalone = s.state.brush_settings.as_ref().expect("standalone edit brush");
+        assert!(standalone.phone && !standalone.anchored && standalone.page == crate::LibraryPage::Brush);
+        assert_eq!(standalone.tile_scale, Some(phone_factor), "standalone {viewport:?}");
+
+        s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+        s.dispatch(UiAction::Phone {
+            action: PhoneAction::Picker { picker: crate::DrawerPicker::Brush { family: crate::BrushSetFamily::Drawing } },
+        }).unwrap();
+        let preset = s.state.brush_settings.as_ref().expect("anchored brushes").preset;
+        s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::OpenBrush { id: preset } }).unwrap();
+        let anchored = s.state.brush_settings.as_ref().expect("anchored edit brush");
+        assert!(anchored.phone && anchored.anchored && anchored.page == crate::LibraryPage::Brush);
+        assert_eq!(anchored.tile_scale, Some(phone_factor), "anchored {viewport:?}");
+    }
+
+    for (platform, viewport, expected_scale) in [
+        (Platform::Gtk, [1440.0_f32, 900.0], Some(crate::DrawerScale::floating_panel([1440.0, 900.0]).factor())),
+        (Platform::Ios, [1180.0, 820.0], Some(crate::DrawerScale::floating_panel([1180.0, 820.0]).factor())),
+        (Platform::Gtk, [580.0, 800.0], None),
+    ] {
+        let mut s = session(platform);
+        s.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let view = s.state.brush_settings.as_ref().expect("floating edit brush");
+        assert!(!view.phone && view.page == crate::LibraryPage::Brush);
+        assert_eq!(view.tile_scale, expected_scale, "{platform:?} {viewport:?}");
+    }
+}

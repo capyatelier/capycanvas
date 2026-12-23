@@ -837,7 +837,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         if matches!(row.control, FormControl::Button { .. }) { return m.f.button_row_height; }
         if m.brush_column {
-            return if m.stacked(&row.control) { m.label.line_height + BRUSH_SEGMENT_GAP + m.control } else { NUMBER_ROW_HEIGHT.max(m.inline_control_height(&row.control)) };
+            return if m.stacked(&row.control) { m.label.line_height + BRUSH_SEGMENT_GAP + m.control } else { m.f.brush_slider_slots.row_height().max(m.inline_control_height(&row.control)) };
         }
         if m.panel {
             if row.label.is_empty() && matches!(row.control, FormControl::Field { .. }) {
@@ -949,9 +949,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::TypeFooter(_) => brush_type_footer_height(theme),
                 FormBlock::Break => 0.0,
                 FormBlock::Setting(setting) => self.row_height(ctx, theme, &m, &setting.row, w - m.trailing(setting)),
-                FormBlock::Number(_) | FormBlock::More { .. } => NUMBER_ROW_HEIGHT,
+                FormBlock::Number(_) | FormBlock::More { .. } => m.f.brush_slider_slots.row_height(),
                 FormBlock::Chips { entries, .. } => m.chips(ctx, theme, entries, width).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
-                FormBlock::Strip { entries, .. } => m.chips(ctx, theme, entries, f32::INFINITY).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
+                FormBlock::Strip { entries, .. } => m.chips(ctx, theme, entries, f32::INFINITY).last().map_or(0.0, |(cell, _)| {
+                    if m.f.chip_strip_height > cell.height { m.f.chip_strip_height } else { cell.max_y() + m.gap }
+                }),
                 FormBlock::Curve { curve, square, readouts, .. } => {
                     let plot_h = if m.brush_column && *square {
                         (w - BRUSH_CURVE_Y_AXIS - BRUSH_CURVE_Y_GAP).clamp(64.0, BRUSH_CURVE_SIZE)
@@ -1431,17 +1433,23 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         });
                     }
                 }
-                FormBlock::Chips { id, entries } => paint_chips(ctx, theme, &m, binding, *id, area, m.chips(ctx, theme, entries, area.width)),
+                FormBlock::Chips { id, entries } => paint_chips(ctx, theme, &m, binding, *id, (area, 0.0), m.chips(ctx, theme, entries, area.width)),
                 FormBlock::Strip { id, entries } => {
-                    let cells = m.chips(ctx, theme, entries, f32::INFINITY);
+                    let mut cells = m.chips(ctx, theme, entries, f32::INFINITY);
+                    let pill_h = cells.first().map_or(0.0, |(cell, _)| cell.height);
+                    let strip_h = if cells.is_empty() { 0.0 } else { m.f.chip_strip_height.max(pill_h) };
+                    let offset_y = ((strip_h - pill_h) * 0.5).round().max(0.0);
+                    if offset_y > 0.0 {
+                        for (cell, _) in &mut cells { cell.y += offset_y; }
+                    }
                     let content = cells.last().map_or(0.0, |(cell, _)| cell.max_x());
-                    let row = Rect::new(area.x, area.y, area.width, cells.first().map_or(0.0, |(cell, _)| cell.height));
+                    let row = Rect::new(area.x, area.y, area.width, strip_h);
                     match binding.strip.as_mut().map(|begin| begin(ctx, row, content)) {
                         Some(scroll) => {
-                            paint_chips(ctx, theme, &m, binding, *id, area, cells);
+                            paint_chips(ctx, theme, &m, binding, *id, (area, strip_h), cells);
                             ctx.end_scroll(scroll);
                         }
-                        None => ctx.with_clip(row, Radii::ZERO, |ctx| paint_chips(ctx, theme, &m, binding, *id, area, cells)),
+                        None => ctx.with_clip(row, Radii::ZERO, |ctx| paint_chips(ctx, theme, &m, binding, *id, (area, strip_h), cells)),
                     }
                 }
                 FormBlock::Tiles { id, entries, size: TileSize::Icon } => {
@@ -2797,10 +2805,15 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
 }
 
 fn paint_chips<O: Copy + Eq + Hash, I: Copy + Hash>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>,
-    id: I, area: Rect, cells: Vec<(Rect, &FormEntry<'_>)>) {
+    id: I, (area, hit_height): (Rect, f32), cells: Vec<(Rect, &FormEntry<'_>)>) {
     for (index, (cell, entry)) in cells.into_iter().enumerate() {
         let cell = cell.translate(area.x, area.y);
-        let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, entry.enabled,
+        let hit_rect = if hit_height > cell.height {
+            Rect::new(cell.x, area.y, cell.width, hit_height)
+        } else {
+            cell
+        };
+        let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, hit_rect, entry.enabled,
             MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
         Button::new(m.chip_class(), cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
         if entry.marked {
@@ -3482,6 +3495,63 @@ mod tests {
             assert!(heights.iter().all(|h| *h >= control), "rows {heights:?} must hold a {control} px control");
             assert!(heights.iter().all(|h| *h >= NUMBER_ROW_HEIGHT), "rows {heights:?} keep the editor's {NUMBER_ROW_HEIGHT} px pitch");
         }
+    }
+
+    #[test]
+    fn phone_brush_editor_metrics_scale_brush_column_without_changing_desktop_for_drawer() {
+        use crate::components::number_row::{EDITOR_PEN_HEIGHT, EDITOR_PEN_PAD_X};
+
+        let desktop_medium = CapyTheme::dark_default().for_drawer(Some(layer_ui::DrawerScale::dialog()));
+        let base = CapyTheme::dark_default();
+        let phone = CapyTheme::dark_default().for_phone_brush_editor();
+
+        for (name, theme) in [("base", &base), ("desktop-medium", &desktop_medium)] {
+            assert_eq!(theme.metrics.form.brush_slider_slots, ctk::SliderRowSlots::GTK, "{name}: slider slots");
+            assert_eq!(theme.metrics.form.brush_slider_slots.row_height(), NUMBER_ROW_HEIGHT, "{name}: slider row height");
+            assert_eq!(theme.metrics.form.editor_pen_button, [EDITOR_PEN_HEIGHT, EDITOR_PEN_PAD_X, 14.0], "{name}: pen button");
+            assert_eq!(theme.metrics.form.chip_height, 24.0, "{name}: chip height");
+            assert_eq!(theme.metrics.form.chip_strip_height, 0.0, "{name}: strip height");
+            assert_eq!(theme.metrics.form.eye_width, 28.0, "{name}: eye width");
+            assert_eq!(theme.metrics.form.input_button, 24.0, "{name}: input button");
+            assert_eq!(theme.metrics.form.well_tile[0], 42.0, "{name}: well tile");
+            assert_eq!((theme.metrics.prop_toggle_width, theme.metrics.prop_toggle_height, theme.metrics.prop_toggle_knob_diameter), (44.0, 26.0, 20.0), "{name}: switch");
+        }
+
+        let pm = &phone.metrics;
+        assert_eq!(pm.form.brush_slider_slots, pm.slider_row_slots());
+        assert_eq!(pm.form.brush_slider_slots.row_height(), 48.0);
+        assert_eq!(pm.form.editor_pen_button, [32.0, 12.0, 19.0]);
+        assert_eq!(pm.form.chip_height, pm.control_height);
+        assert_eq!(pm.form.chip_strip_height, pm.drawer.chip_strip_height);
+        assert_eq!(pm.form.eye_width, 37.0);
+        assert_eq!(pm.form.input_button, 32.0);
+        assert_eq!(pm.form.well_tile, [56.0, 5.0, 3.0]);
+        assert_eq!((pm.prop_toggle_width, pm.prop_toggle_height, pm.prop_toggle_knob_diameter), (59.0, 35.0, 27.0));
+
+        struct StripProbe(Option<(f32, f32)>);
+        impl Component for StripProbe {
+            type Key = u8;
+            type BuildCtx<'a> = CapyTheme;
+            type EventCtx<'a> = ();
+            type Target = ();
+            type Msg = ();
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
+                let theme = inputs.current_frame();
+                let entry = |label| FormEntry {
+                    label, detail: "", icon: None, swatch: None, image: None, image_key: None,
+                    mask: false, selected: false, enabled: true, marked: false, warning: false,
+                };
+                let strip = Form { blocks: vec![FormBlock::Strip { id: 1u8, entries: vec![entry("Main"), entry("Stroke")] }] };
+                let layout = strip.layout(out, theme, 320.0, FormStyle::Panel);
+                self.0 = Some((layout.height, theme.metrics.form.chip_height));
+            }
+        }
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [400.0, 200.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(StripProbe(None));
+        comps.build_scene(&phone, [400.0, 200.0], 1.0, &mut assembly.splice_target());
+        assert_eq!(comps.get(&0).and_then(|p| p.0), Some((48.0, 35.0)));
     }
 
     #[test]

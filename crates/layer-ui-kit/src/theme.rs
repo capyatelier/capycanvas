@@ -882,6 +882,9 @@ pub struct FormMetrics {
     pub page_pad: [f32; 3],
     pub page_title_gap: f32,
     pub footer_rule_pad: f32,
+    pub chip_strip_height: f32,
+    pub brush_slider_slots: ctk::SliderRowSlots,
+    pub editor_pen_button: [f32; 3],
 }
 
 impl FormMetrics {
@@ -928,6 +931,13 @@ impl FormMetrics {
         footer_gap: 8.0,
         footer_button_pad: 16.0,
         chip_height: 24.0,
+        chip_strip_height: 0.0,
+        brush_slider_slots: ctk::SliderRowSlots::GTK,
+        editor_pen_button: [
+            crate::components::number_row::EDITOR_PEN_HEIGHT,
+            crate::components::number_row::EDITOR_PEN_PAD_X,
+            14.0,
+        ],
         stage_pad: 3.0,
         ordered_pad: 12.0,
         grip_width: 16.0,
@@ -1351,6 +1361,23 @@ impl CapyMetrics {
             Some(scale) => self.for_drawer(scale),
             None => self,
         }
+    }
+
+    pub fn for_phone_brush_editor(self) -> Self {
+        let mut out = self.for_drawer(layer_ui::PhoneLayout::drawer_scale());
+        out.form.brush_slider_slots = out.slider_row_slots();
+        out.form.editor_pen_button = out.form.editor_pen_button.map(|v| out.drawer_scaled(v));
+        out.form.chip_height = out.control_height;
+        out.form.chip_strip_height = out.drawer.chip_strip_height;
+        out.form.eye_width = out.drawer_scaled(out.form.eye_width);
+        out.form.input_button = out.drawer_scaled(out.form.input_button);
+        out.form.change_button = out.drawer_scaled(out.form.change_button);
+        out.form.well_tile = out.form.well_tile.map(|v| out.drawer_scaled(v));
+        out.form.well_radius = out.drawer_scaled(out.form.well_radius);
+        out.prop_toggle_width = out.drawer_scaled(out.prop_toggle_width);
+        out.prop_toggle_height = out.control_height;
+        out.prop_toggle_knob_diameter = out.drawer_scaled(out.prop_toggle_knob_diameter);
+        out
     }
 
     pub fn for_phone_sheet(mut self) -> Self {
@@ -1856,6 +1883,15 @@ impl CapyTheme {
         }
         let metrics = self.metrics.with_palette_swatch_span(span);
         Self { metrics, ..*self }
+    }
+
+    pub fn for_phone_brush_editor(&self) -> Self {
+        let metrics = self.metrics.for_phone_brush_editor();
+        Self {
+            tokens: Self::build_tokens(self.palette, metrics),
+            metrics,
+            ..*self
+        }
     }
 
     pub fn for_phone_sheet(&self) -> Self {

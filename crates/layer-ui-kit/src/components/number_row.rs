@@ -318,6 +318,7 @@ pub const EDITOR_PEN_PAD_X: f32 = 9.0;
 pub struct PenDynamicsButton<'a> {
     pub rect: Rect,
     pad_x: f32,
+    icon_size: f32,
     inputs: &'a [layer_ui::PenInput],
     more: Option<String>,
 }
@@ -337,7 +338,8 @@ impl<'a> PenDynamicsButton<'a> {
     pub fn place_editor<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, caption: &mut Rect, label: &str,
         details: &'a layer_ui::ToolSettingDetails) -> Option<Self> {
         if details.dynamics.is_empty() { return None; }
-        Self::place_inputs(ctx, theme, caption, label, &details.inputs, 3, (EDITOR_PEN_PAD_X, 1.0, EDITOR_PEN_HEIGHT))
+        let [height, pad_x, icon_size] = theme.metrics.form.editor_pen_button;
+        Self::place_inputs_with_icon(ctx, theme, caption, label, &details.inputs, 3, (pad_x, 1.0, height, icon_size))
     }
 
     fn place_inputs<T, O>(
@@ -349,14 +351,26 @@ impl<'a> PenDynamicsButton<'a> {
         room: usize,
         (pad_x, lead_gap, height): (f32, f32, f32),
     ) -> Option<Self> {
+        Self::place_inputs_with_icon(ctx, theme, caption, label, inputs, room, (pad_x, lead_gap, height, 14.))
+    }
+
+    fn place_inputs_with_icon<T, O>(
+        ctx: &PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        caption: &mut Rect,
+        label: &str,
+        inputs: &'a [layer_ui::PenInput],
+        room: usize,
+        (pad_x, lead_gap, height, icon_size): (f32, f32, f32, f32),
+    ) -> Option<Self> {
         let shown = inputs.len().min(room);
         let more = (shown < inputs.len()).then(|| format!("+{}", inputs.len() - shown));
         let gap = PANEL_CONTROL_METRICS.compound_spacing;
         let content_width = if inputs.is_empty() {
-            14. + PEN_PLUS_GAP + ctx.measure_text("+", theme.metrics.typography.caption, None).width.ceil()
+            icon_size + PEN_PLUS_GAP + ctx.measure_text("+", theme.metrics.typography.caption, None).width.ceil()
         } else {
             let icon_count = shown as f32;
-            icon_count * 14. + (icon_count - 1.) * gap
+            icon_count * icon_size + (icon_count - 1.) * gap
                 + more.as_ref().map_or(0., |n| ctx.measure_text(n, theme.metrics.typography.caption, None).width.ceil() + gap)
         };
         let width = 2. * pad_x + content_width.max(theme.metrics.icon.md);
@@ -369,7 +383,7 @@ impl<'a> PenDynamicsButton<'a> {
             width,
             height,
         );
-        Some(Self { rect, pad_x, inputs: &inputs[..shown], more })
+        Some(Self { rect, pad_x, icon_size, inputs: &inputs[..shown], more })
     }
 
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, state: Interaction,
@@ -384,12 +398,12 @@ impl<'a> PenDynamicsButton<'a> {
             ctx.declare(self.rect).radius(theme.metrics.radius.control).fill(fill).focus_ring(ring).finish();
         }
         let gap = PANEL_CONTROL_METRICS.compound_spacing;
-        let icon_y = self.rect.y + ((self.rect.height - 14.) * 0.5).round();
+        let icon_y = self.rect.y + ((self.rect.height - self.icon_size) * 0.5).round();
         let text_h = theme.metrics.typography.caption.line_height.min(self.rect.height);
         let text_y = self.rect.y + ((self.rect.height - text_h) * 0.5).round();
         let mut x = self.rect.x + self.pad_x;
         if self.inputs.is_empty() {
-            let r = Rect::new(x, icon_y, 14., 14.);
+            let r = Rect::new(x, icon_y, self.icon_size, self.icon_size);
             ctx.declare(r).icon("layer-pen-symbolic", ink, None).finish();
             record(ElementKind::Icon, r, Some("layer-pen-symbolic"));
             let plus_x = r.max_x() + PEN_PLUS_GAP;
@@ -400,7 +414,7 @@ impl<'a> PenDynamicsButton<'a> {
         }
         for input in self.inputs {
             let icon = input.icon();
-            let r = Rect::new(x, icon_y, 14., 14.);
+            let r = Rect::new(x, icon_y, self.icon_size, self.icon_size);
             ctx.declare(r).icon(icon, ink, None).finish();
             record(ElementKind::Icon, r, Some(icon));
             x = r.max_x() + gap;
@@ -479,7 +493,8 @@ impl PenDynamicsPopover {
         let pitch = m.control_height + m.spacing.sm;
         let header = m.typography.header.line_height + m.spacing.sm + m.typography.caption.line_height + m.spacing.md;
         let height = 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + 12.;
-        let surface = PanelPopover::paint(ctx, theme, opener, viewport, 280. + 24., height);
+        let width = (280.0_f32 + 24.0).min((viewport.width - 2.0 * (m.spacing.panel_inset + 12.0)).max(220.0));
+        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, height);
         let content = surface.content;
         let line = |y, height| Rect::new(content.x + 12., y, (content.width - 24.).max(0.), height);
         let heading = line(content.y + 10., m.typography.header.line_height);
@@ -753,7 +768,7 @@ impl NumberRowLayout {
             let style = TextStyle::new(font.size).with_weight(font.weight).with_tabular_nums(true);
             ctx.measure_styled_text(TextMeasureRequest::new(text, style)).width + 2.0 * READOUT_PAD_X
         });
-        Self::slider_row(rect, theme, ctk::SliderRowSlots::GTK, width)
+        Self::slider_row(rect, theme, m.form.brush_slider_slots, width)
     }
 
     fn slider_row(rect: Rect, theme: &CapyTheme, slots: ctk::SliderRowSlots, natural: f32) -> Self {
@@ -1432,6 +1447,21 @@ mod tests {
         assert_eq!(tool_pen.height, 14.0);
         assert!(editor_pen.width > tool_pen.width + 10.0, "editor pen button has wider side padding: editor={editor_pen:?} tool={tool_pen:?}");
         assert!(editor_pen.max_y() <= brush_layout.track_rect.unwrap().y, "editor pen hover box stays above track");
+
+        let phone = CapyTheme::dark_default().for_phone_brush_editor();
+        let phone_row = Rect::new(40.0, 20.0, 320.0, phone.metrics.form.brush_slider_slots.row_height());
+        let [ph, ppad, picon] = phone.metrics.form.editor_pen_button;
+        let ((phone_bl, phone_pen), _) = capture([400.0, 200.0], |ctx| {
+            let bl = NumberRowLayout::brush_setting(ctx, phone_row, &phone, Some("18 px"));
+            let mut ec = bl.label_rect;
+            let ep = PenDynamicsButton::place_inputs_with_icon(ctx, &phone, &mut ec, "Brush size", &inputs, 3, (ppad, 1.0, ph, picon)).unwrap();
+            (bl, ep.rect)
+        });
+        let phone_track = phone_bl.track_rect.unwrap();
+        assert_eq!(phone_row.height, 48.0);
+        assert!(phone_bl.label_rect.max_y() <= phone_track.y, "phone label {:?} clears track {phone_track:?}", phone_bl.label_rect);
+        assert_eq!(phone_pen.height, 32.0);
+        assert!(phone_pen.max_y() <= phone_track.y, "phone editor pen button {phone_pen:?} clears track {phone_track:?}");
     }
 
     #[test]

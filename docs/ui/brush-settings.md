@@ -237,9 +237,10 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
 - **Narrow windows and phones.** Below 560 px of free width, the sidebar becomes
   a sideways-scrolling chip row inside the panel and Engine moves to the end of
   Main on Settings, while search expands in the header on both pages.
-  Phones present a narrow sheet (about 45% height in portrait, narrow side sheet
-  in landscape) so the canvas stays drawable beside or above it, and switching
-  between Library and Settings keeps the same drawer open.
+  Phones present a narrow sheet at the Medium phone drawer scale (about 45%
+  height in portrait, narrow side sheet in landscape) so the canvas stays
+  drawable beside or above it, and switching between Library and Settings keeps
+  the same drawer open.
 - **Preview strip.** The strip under the title bar has a soft tint of the
   panel and no border. It renders the brush rows' sample stroke
   (`swatch_stroke`) in the rows' ink, or in its own colors for a brush that

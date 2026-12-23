@@ -62,9 +62,31 @@ pub(crate) struct BrushSettingsHost {
     active_curve_contact: crate::panels::ActiveContact<PenInput>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BrushSettingsRetainedKey {
+    search_open: bool,
+    library_search_open: bool,
+    dynamics: Option<&'static str>,
+    editing: Option<BrushItem>,
+    form_contact: bool,
+    library_scrolls: [u64; 3],
+    form_scrolls: [u64; 3],
+}
+
 impl BrushSettingsHost {
     pub(crate) fn has_brush_contact(&self) -> bool {
         self.form.has_contact() || self.form.has_slider_drag() || self.numeric.has_active_drag()
+    }
+    pub(crate) fn retained_key(&self) -> BrushSettingsRetainedKey {
+        BrushSettingsRetainedKey {
+            search_open: self.search_open,
+            library_search_open: self.library.search_open,
+            dynamics: self.dynamics.open_key(),
+            editing: self.numeric.editing_id().copied(),
+            form_contact: self.form.has_contact(),
+            library_scrolls: self.library.scroll_views().map(ctk::ScrollView::revision),
+            form_scrolls: self.form.scroll_views().map(ctk::ScrollView::revision),
+        }
     }
     pub(crate) fn numeric_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> {
         let id = self.numeric.editing_id()?;
@@ -102,6 +124,10 @@ pub(crate) fn floating_visible(ctx: &CapyCtx<'_>) -> bool {
 }
 
 fn view(snap: Option<&UiSnapshot>) -> Option<&BrushSettingsView> { snap?.brush_settings.as_deref() }
+
+pub(crate) fn phone_theme(base: &layer_ui_kit::CapyTheme, snap: &UiSnapshot) -> layer_ui_kit::CapyTheme {
+    if view(Some(snap)).is_some_and(|v| v.page != LibraryPage::Library) { base.for_phone_brush_editor() } else { crate::phone::phone_drawer_theme(base) }
+}
 
 fn field_values(view: &BrushSettingsView) -> Vec<(DialogItem, FormValue<'_>)> {
     let mut values = vec![(item(BrushItem::Search), FormValue::Search(&view.query))];
@@ -500,34 +526,17 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         let _theme = inputs.read(|ctx| ctx.frame().theme);
         let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
         let _open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
-        let _bs_key = inputs.read(|ctx| (
-            ctx.state().brush_settings.search_open,
-            ctx.state().brush_settings.library.search_open,
-            ctx.state().brush_settings.dynamics.open_key(),
-            ctx.state().brush_settings.numeric.editing_id().copied(),
-            ctx.state().brush_settings.form.has_contact(),
-            ctx.state().brush_settings.library.scroll_views().map(ctk::ScrollView::revision),
-            ctx.state().brush_settings.form.scroll_views().map(ctk::ScrollView::revision),
-        ));
+        let _bs_key = inputs.read(|ctx| ctx.state().brush_settings.retained_key());
         inputs.publish((out, mount), |ctx, (out, mount)| {
             let (frame, state) = (ctx.frame(), ctx.state());
             let Some(phone) = frame.resolved.and_then(|r| r.phone.as_ref()) else { return };
             let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::BrushSettings).or(frame.snapshot) else { return };
-            let is_library = snap.brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library);
-            let sheet_theme = if is_library {
-                crate::phone::phone_drawer_theme(&frame.theme)
-            } else {
-                crate::phone::phone_sheet_theme(&frame.theme)
-            };
+            let sheet_theme = phone_theme(&frame.theme, snap);
             let open_menu = crate::overlays::open_canvas_menu(state);
             let (presented, built) = crate::phone::paint_phone_sheet(
                 out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::BrushSettings, snap, frame.now_ns, true,
                 |out, _, local, content, filter_footer| {
-                    let bottom_clearance = if is_library {
-                        local.scroll_bottom_extra(content, &sheet_theme)
-                    } else {
-                        [0.0; 2]
-                    };
+                    let bottom_clearance = local.scroll_bottom_extra(content, &sheet_theme);
                     let (mut parts, tile_requests) = paint_panel(ctx, snap, out, mount, &sheet_theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node(), grip: local.grip_hit, phone_sheet: true }, Some(content), bottom_clearance)?;
                     if let Some((bar, footer)) = filter_footer {
                         layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
@@ -818,7 +827,8 @@ fn paint_panel(
         PanelHost::Floating { .. } => FloatingPanelId::BrushSettings.node(),
         PanelHost::Embedded { parent, .. } => parent,
     };
-    if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, pen_parent, view)
+    let popover_theme = if view.phone { theme } else { &frame.theme };
+    if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, pen_parent, popover_theme, view)
         && matches!(host, PanelHost::Floating { .. })
     {
         out.set_base_rect(panel.bounds.union(popover), false);
@@ -846,7 +856,8 @@ pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &lay
     let extent = if view.page == LibraryPage::Library || view.available {
         [layer_ui::BRUSH_SETTINGS_WIDTH, layer_ui::BRUSH_SETTINGS_HEIGHT]
     } else {
-        FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(&theme.for_drawer(view.drawer_scale()), view.bounds.width)
+        let drawer_theme = if view.phone { theme.for_phone_brush_editor() } else { theme.for_drawer(view.drawer_scale()) };
+        FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(&drawer_theme, view.bounds.width)
     };
     Some(brush(BrushSettingsAction::Measure { extent, viewport }))
 }
@@ -857,7 +868,7 @@ pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_k
             && view.available
             && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active))
     })?;
-    let drawer_theme = theme.for_drawer(view.drawer_scale());
+    let drawer_theme = if view.phone { theme.for_phone_brush_editor() } else { theme.for_drawer(view.drawer_scale()) };
     let pad = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(
         &drawer_theme,
         layer_ui_kit::bounds_to_rect(view.bounds),
@@ -1664,13 +1675,12 @@ pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
 }
 
 fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>, parts: &mut ctk::PartTable<OverlayPart>, mount: ctk::MountId,
-    parent: accesskit::NodeId, view: &BrushSettingsView) -> Option<Rect> {
+    parent: accesskit::NodeId, theme: &layer_ui_kit::CapyTheme, view: &BrushSettingsView) -> Option<Rect> {
     use layer_ui_kit::components::controls::ToolNumberStyle;
     use layer_ui_kit::components::number_row::{NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsPopover, resolve_slider_fill_and_text};
     let state = frame.state();
     let host = &state.brush_settings;
     let row = view.row(host.dynamics.open_key()?)?;
-    let theme = &frame.frame().theme;
     let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
     let scope = out.begin_overlay();
     let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting);

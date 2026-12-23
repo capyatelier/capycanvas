@@ -27613,3 +27613,91 @@ fn a_layer_row_never_paints_another_drawings_thumbnail_and_shows_its_own_at_once
     assert!(!paints(&built), "a row whose slot the other drawing took shows its placeholder, never the other drawing's picture");
     assert!(built.panels.requested_thumbnails.contains(&(layer, revision, mask)), "and asks again for its own");
 }
+
+#[test]
+fn desktop_and_tablet_brush_editor_keep_36px_sliders_and_44x26_switches() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, CommandId, ToolOption};
+    use layer_ui_kit::components::form::FormTarget;
+    use layer_ui_kit::components::number_row::NUMBER_ROW_HEIGHT;
+
+    let hit_rect = |host: &WorkspaceHost, item: BrushItem, target: FormTarget| -> Option<ctk_scene::Rect> {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| {
+            layout.parts.form_part(*hit).filter(|p| p.item == DialogItem::Brush(item) && p.target == target).map(|_| *r)
+        })
+    };
+
+    for (label, platform, viewport, narrow) in [
+        ("desktop-1440", Platform::Gtk, [1440.0_f32, 900.0], false),
+        ("tablet-1024", Platform::Ios, [1024.0, 768.0], false),
+        ("desktop-narrow", Platform::Gtk, [580.0, 800.0], true),
+    ] {
+        let mut session = test_session_with_preset(platform, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.update_snapshot(snap.clone(), 0);
+        let built = host.build_scene(viewport, 1.0, Some(true), 100_000_000);
+
+        let size_row = hit_rect(&host, BrushItem::Setting("size"), FormTarget::Row).expect("size row");
+        assert!((size_row.height - NUMBER_ROW_HEIGHT).abs() <= 0.5, "{label}: slider row stays {NUMBER_ROW_HEIGHT}px, got {size_row:?}");
+        let size_eye = hit_rect(&host, BrushItem::Setting("size"), FormTarget::Eye).expect("size eye");
+        assert!((size_eye.width - 28.0).abs() <= 0.5, "{label}: eye stays 28px wide, got {size_eye:?}");
+        let size_pen = hit_rect(&host, BrushItem::Setting("size"), FormTarget::Pen).expect("size pen");
+        assert!((size_pen.height - 24.0).abs() <= 0.5, "{label}: pen button stays 24px, got {size_pen:?}");
+
+        if narrow {
+            let strip = *host.latest_layout().scroll_bindings.iter()
+                .find_map(|(_, b)| (b.axis == ctk::GestureAxis::Horizontal).then_some(b))
+                .expect("narrow section strip");
+            assert!((strip.viewport_rect.height - 24.0).abs() <= 0.5, "{label}: narrow pills stay 24px: {:?}", strip.viewport_rect);
+        }
+
+        let pen_pt = [size_pen.x + size_pen.width * 0.5, size_pen.y + size_pen.height * 0.5];
+        for a in host.pointer_click(pen_pt, viewport, 120_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        let _ = host.build_scene(viewport, 1.0, Some(true), 140_000_000);
+        let dyn_slider = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            match host.latest_layout().parts.form_part(*hit) {
+                Some(p) if matches!(p.item, DialogItem::Brush(BrushItem::Dynamic(_))) && p.target == FormTarget::Slider => Some(*r),
+                _ => None,
+            }
+        }).expect("desktop pen popover slider");
+        assert!((dyn_slider.height - 26.0).abs() <= 0.5, "{label}: pen popover row stays 26px, got {dyn_slider:?}");
+
+        let mut built_sw = None;
+        for section in [BrushSettingsSection::Blending, BrushSettingsSection::Stroke, BrushSettingsSection::Tip, BrushSettingsSection::Texture, BrushSettingsSection::Main] {
+            session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section } }).unwrap();
+            let _ = session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::More { section } });
+            let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+            let has_switch = snap.brush_settings.as_ref().is_some_and(|v| v.shown.iter().any(|group| {
+                group.choices.iter().any(|c| matches!(c.option, ToolOption::Checklist { .. }))
+                    || group.actions.iter().any(|a| a.checkable)
+            }));
+            if has_switch {
+                host.update_snapshot(snap, 200_000_000);
+                built_sw = Some(host.build_scene(viewport, 1.0, Some(true), 220_000_000));
+                break;
+            }
+        }
+        let built_sw = built_sw.expect("section with switch");
+        let has_44x26 = built_sw.scene.display_list.commands.iter().any(|cmd| match cmd {
+            DrawCmd::QuadSdf { .. } => {
+                let w = cmd.world_bounds(&built_sw.scene.transforms);
+                (w.width - 44.0).abs() <= 0.5 && (w.height - 26.0).abs() <= 0.5
+            }
+            _ => false,
+        });
+        assert!(has_44x26, "{label}: panel switch stays 44x26");
+
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap, 300_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 320_000_000);
+        let well_tile = hit_rect(&host, BrushItem::Textures, FormTarget::Option(0)).expect("texture well tile");
+        assert!((well_tile.width - 42.0).abs() <= 0.5 && (well_tile.height - 42.0).abs() <= 0.5, "{label}: well tile stays 42px, got {well_tile:?}");
+        let _ = built;
+    }
+}

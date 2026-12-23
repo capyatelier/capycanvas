@@ -355,12 +355,7 @@ impl MountedDockSurface {
                 let pm = ctx.state().panels.mount_for(PanelSlot::Drawer(DrawerId::Phone), d.page_panel(p));
                 pm.map(|m| ctx.state().panels.state_revision(m))
             }).collect();
-            let bs_key = d.is_picker().then(|| (
-                ctx.state().brush_settings.search_open,
-                ctx.state().brush_settings.library.search_open,
-                ctx.state().brush_settings.library.scroll_views().map(ctk::ScrollView::revision),
-                ctx.state().brush_settings.form.scroll_views().map(ctk::ScrollView::revision),
-            ));
+            let bs_key = d.is_picker().then(|| ctx.state().brush_settings.retained_key());
             Some((
                 s.revision,
                 anchor,
@@ -379,10 +374,6 @@ impl MountedDockSurface {
         let _want_inventory = inputs.read(|ctx| ctx.frame().want_inventory);
         let _navigator_whole = inputs.read(|ctx| (ctx.state().transition_hero_whole, ctx.state().navigator_generation, ctx.state().navigator_handoff));
         let _open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
-        let _bs_form = inputs.read(|ctx| (
-            ctx.state().brush_settings.numeric.editing_id().copied(),
-            ctx.state().brush_settings.form.has_contact(),
-        ));
         inputs.publish((out, &mut *self, mount, anchor), |ctx, (out, this, mount, anchor)| {
             this.begin_build();
             let (f, s) = (ctx.frame(), ctx.state());
@@ -391,10 +382,10 @@ impl MountedDockSurface {
             let Some(drawer) = find_drawer(snapshot, DrawerId::Phone) else { return };
             if drawer.tabs.is_none() { this.tabs.clear(); }
             let mut table = crate::targets::MountedParts::take_workspace(&s.parts_builder, mount);
-            let list_scaled = drawer.uses_phone_list_scale()
-                && (!drawer.is_picker()
-                    || snapshot.brush_settings.as_deref().is_none_or(|v| v.page == layer_ui::LibraryPage::Library));
-            let drawer_theme = if list_scaled {
+            let list_scaled = drawer.uses_phone_list_scale();
+            let drawer_theme = if drawer.is_picker() {
+                crate::brush_settings::phone_theme(&f.theme, snapshot)
+            } else if list_scaled {
                 crate::phone::phone_drawer_theme(&f.theme)
             } else {
                 crate::phone::phone_sheet_theme(&f.theme)

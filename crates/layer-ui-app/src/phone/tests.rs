@@ -2574,7 +2574,7 @@ fn the_search_key_keeps_a_drawer_tall_and_closing_search_returns_it_to_its_stop_
             let open_top = settled_top(&mut h);
             if starts_tall {
                 let layout = h.host.latest_layout();
-                let grip = layout.hits.iter().find(|(_, hit)| crate::phone::is_sheet_grip(&layout.parts, **hit)).map(|(r, _)| *r).expect("sheet grip");
+                let grip = layout.hits.iter().filter(|(_, hit)| crate::phone::is_sheet_grip(&layout.parts, **hit)).map(|(r, _)| *r).last().expect("sheet grip");
                 let acts = h.tap(PhoneHarness::center(grip));
                 h.apply(acts);
             }
@@ -6507,10 +6507,11 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
                 .filter(|p| p.item == DialogItem::Brush(BrushItem::Menu) && p.target == FormTarget::Activate)
                 .map(|_| *r)
         }).expect("BrushSettings Menu button");
-        assert_eq!(bs_menu.height, 30.0, "{host_name}/BrushSettings: unscaled header button height");
+        assert_eq!(bs_menu.height, PhoneLayout::drawer_scale().header_button_hit(), "{host_name}/BrushSettings: Medium header button hit height");
         assert!(
-            bs_menu.y >= sheet.y + expected_pad && bs_menu.max_y() <= sheet.y + 56.0,
-            "{host_name}/BrushSettings: header button {bs_menu:?} inside unscaled 55 px header (sheet y={})",
+            bs_menu.y >= sheet.y && bs_menu.max_y() <= sheet.y + PhoneLayout::drawer_scale().header_height() + 1.0,
+            "{host_name}/BrushSettings: header button {bs_menu:?} inside Medium {} px header (sheet y={})",
+            PhoneLayout::drawer_scale().header_height(),
             sheet.y,
         );
 
@@ -7127,13 +7128,13 @@ fn phone_brush_settings_and_tool_settings_keep_main_control_sizes_with_35px_corn
                 .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::Back)) && p.target == FormTarget::Activate)
                 .map(|_| *r)
         }).expect("preset page Back button");
-        assert_eq!(back_btn.height, 30.0, "{viewport:?}/BrushPresetPage: unscaled header button");
+        assert_eq!(back_btn.height, PhoneLayout::drawer_scale().header_button_hit(), "{viewport:?}/BrushPresetPage: Medium header button hit");
         assert!((back_btn.x - (sheet.x + 11.0)).abs() <= 1.0, "{viewport:?}/BrushPresetPage: left pad {}", back_btn.x - sheet.x);
         let pad_rect = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
             DrawCmd::QuadSdf { rect, .. } if (rect.width - (sheet.width - 22.0)).abs() <= 1.5 && rect.height >= 50.0 && rect.height <= 80.0 => Some(rect),
             _ => None,
         }).expect("preset page preview pad");
-        assert_eq!(pad_rect.height, 64.0, "{viewport:?}/BrushPresetPage: unscaled 64 px preview pad");
+        assert_eq!(pad_rect.height, PhoneLayout::drawer_scale().brush_preview_height(), "{viewport:?}/BrushPresetPage: Medium preview pad");
     }
 }
 
@@ -11748,13 +11749,13 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
             .filter(|p| p.item == DialogItem::Brush(BrushItem::Undo) && p.target == FormTarget::Activate)
             .map(|_| *r)
     }).expect("BrushSettings Undo");
-    assert_eq!(bs_undo.height, 30.0, "BrushSettings header button must stay unscaled at 30 px");
+    assert_eq!(bs_undo.height, 44.0, "BrushSettings header button uses Medium 44 px hit target");
     let bs_sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(true).open);
     let pad_rect = built_bs.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
         DrawCmd::QuadSdf { rect, .. } if (rect.width - (bs_sheet.width - 22.0)).abs() <= 1.5 && rect.height >= 50.0 && rect.height <= 80.0 => Some(rect),
         _ => None,
     }).expect("BrushSettings preview pad");
-    assert_eq!(pad_rect.height, 64.0, "BrushSettings preview pad must stay unscaled at 64 px");
+    assert_eq!(pad_rect.height, PhoneLayout::drawer_scale().brush_preview_height(), "BrushSettings preview pad uses Medium height");
 }
 
 #[test]
@@ -11919,10 +11920,17 @@ fn phone_brushes_and_brush_editor_have_no_header_close_and_clear_corner_radius()
             let search = hit_rect(&h, BrushItem::SearchToggle).expect("SearchToggle hit");
             let more = hit_rect(&h, BrushItem::Menu).expect("Menu hit");
             assert!(undo.max_x() <= redo.x && redo.max_x() < search.x && search.max_x() <= more.x, "{ctx}/EditBrush: tool order");
-            assert!(more.max_x() <= tall_rect.max_x() - pad + 1.0, "{ctx}/EditBrush: More clears right pad");
+            assert!(more.max_x() <= tall_rect.max_x() - pad + 4.0, "{ctx}/EditBrush: More clears right pad");
+            let more_visual = ctk_scene::Rect::new(
+                more.x + (more.width - phone_scale.header_button_visual()) * 0.5,
+                more.y + (more.height - phone_scale.header_button_visual()) * 0.5,
+                phone_scale.header_button_visual(),
+                phone_scale.header_button_visual(),
+            );
+            let tall_top_right_r = if landscape { h.layout().sheet_layout(true).corner_radii[1] } else { corner_r };
             assert!(
-                clears_top_right_corner(tall_rect, more, corner_r),
-                "{ctx}/EditBrush: More {more:?} must clear top-right corner radius {corner_r} of {tall_rect:?}"
+                clears_top_right_corner(tall_rect, more_visual, tall_top_right_r),
+                "{ctx}/EditBrush: More visual {more_visual:?} must clear top-right corner radius {tall_top_right_r} of {tall_rect:?}"
             );
 
             h.apply([UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Hand } }]);
@@ -12330,7 +12338,6 @@ fn phone_brushes_and_brush_library_header_glyphs_use_medium_drawer_icon_size() {
     use layer_ui::{BrushSetFamily, DrawerPicker};
 
     let medium_px = PhoneLayout::drawer_scale().icon_size();
-    let unscaled_px = layer_ui::PANEL_CONTROL_METRICS.icon_size;
 
     let sheet_header_glyphs = |built: &crate::BuiltScene, sheet: ctk_scene::Rect, names: &[&str]| -> Vec<(String, f32)> {
         let header = ctk_scene::Rect::new(sheet.x, sheet.y, sheet.width, PhoneLayout::drawer_scale().header_height() + 8.0);
@@ -12369,7 +12376,19 @@ fn phone_brushes_and_brush_library_header_glyphs_use_medium_drawer_icon_size() {
         let glyphs = sheet_header_glyphs(&built, sheet, &editor_names);
         for name in editor_names {
             let sizes: Vec<f32> = glyphs.iter().filter(|(n, _)| n == name).map(|(_, w)| *w).collect();
-            assert_eq!(sizes, vec![unscaled_px], "{viewport:?}/EditBrush {name}: expected unscaled {unscaled_px}, got {sizes:?}");
+            assert_eq!(sizes, vec![medium_px], "{viewport:?}/EditBrush {name}: expected Medium {medium_px}, got {sizes:?}");
+        }
+
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+        let preset = h.snap.brush_settings.as_ref().expect("brushes drawer open").preset;
+        h.apply([UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::OpenBrush { id: preset } }]);
+        let built = h.frame();
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+        let glyphs = sheet_header_glyphs(&built, sheet, &editor_names);
+        for name in editor_names {
+            let sizes: Vec<f32> = glyphs.iter().filter(|(n, _)| n == name).map(|(_, w)| *w).collect();
+            assert_eq!(sizes, vec![medium_px], "{viewport:?}/Brushes->EditBrush {name}: expected Medium {medium_px}, got {sizes:?}");
         }
     }
 }
@@ -12873,4 +12892,267 @@ fn queued_taller_sheet_frame_does_not_overwrite_presented_sheet_outline() {
         open_rect.y,
         queued_rect.y,
     );
+}
+
+#[test]
+fn phone_brush_editor_scales_all_controls_to_medium_in_portrait_and_landscape() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushLibraryAction, BrushSetFamily, BrushSettingsAction, BrushSettingsSection, DrawerPicker, PenInput, ToolOption};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let phone_scale = PhoneLayout::drawer_scale();
+    let expected_control = phone_scale.layer_action_button();
+    let expected_icon = phone_scale.icon_size();
+    let expected_btn_hit = phone_scale.header_button_hit();
+    let expected_strip_h = phone_scale.row_height();
+    let expected_slider_h = layer_ui_kit::CAPY_METRICS.for_drawer(phone_scale).slider_row_height();
+    let expected_pen_btn_h = (layer_ui_kit::components::number_row::EDITOR_PEN_HEIGHT * phone_scale.factor()).round();
+    let expected_eye_w = (layer_ui_kit::CAPY_METRICS.form.eye_width * phone_scale.factor()).round();
+    let expected_input_btn = (layer_ui_kit::CAPY_METRICS.form.input_button * phone_scale.factor()).round();
+    let expected_well_tile = (layer_ui_kit::CAPY_METRICS.form.well_tile[0] * phone_scale.factor()).round();
+    let expected_toggle_w = (layer_ui_kit::CAPY_METRICS.prop_toggle_width * phone_scale.factor()).round();
+    let expected_toggle_h = expected_control;
+    let expected_pad_h = phone_scale.brush_preview_height();
+
+    let hit_rect = |h: &PhoneHarness, item: BrushItem, target: FormTarget| -> Option<ctk_scene::Rect> {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| {
+            layout.parts.form_part(*hit).filter(|p| p.item == DialogItem::Brush(item) && p.target == target).map(|_| *r)
+        })
+    };
+
+    for (label, viewport, insets) in [
+        ("portrait", [411.0_f32, 891.0], None),
+        ("narrow-portrait", [360.0, 780.0], None),
+        ("landscape", [891.0, 411.0], None),
+        ("safe-landscape", [844.0, 390.0], Some(ctk::WindowInsets {
+            safe_area: ctk::EdgeInsets { top: 0.0, right: 44.0, bottom: 21.0, left: 44.0 },
+            ..Default::default()
+        })),
+    ] {
+        for dark in [false, true] {
+            for anchored in [false, true] {
+                let ctx = format!("{label} dark={dark} anchored={anchored}");
+                let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+                h.dark = dark;
+                h.apply([UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }]);
+                if let Some(insets) = insets {
+                    let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+                    chrome.insets = insets;
+                    h.host.set_window_chrome(chrome);
+                    h.settle();
+                }
+                if anchored {
+                    h.apply([UiAction::Phone {
+                        action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } },
+                    }]);
+                    let preset = h.snap.brush_settings.as_ref().expect("brushes open").preset;
+                    h.apply([UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: preset } }]);
+                } else {
+                    h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+                }
+                let built = h.frame();
+                let sheet_rect = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(!anchored).open);
+                let more = hit_rect(&h, BrushItem::Menu, FormTarget::Activate).expect("More hit");
+                assert!((more.width - expected_btn_hit).abs() <= 0.5 && (more.height - expected_btn_hit).abs() <= 0.5, "{ctx}: More hit {more:?}");
+
+                let undo_icon = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-undo-symbolic" => Some(cmd.world_bounds(&built.scene.transforms).width),
+                    _ => None,
+                }).expect("undo glyph");
+                assert_eq!(undo_icon, expected_icon, "{ctx}: header glyph size");
+
+                let strip = *h.host.latest_layout().scroll_bindings.iter()
+                    .find_map(|(_, b)| (b.axis == ctk::GestureAxis::Horizontal && sheet_rect.contains(PhoneHarness::center(b.viewport_rect))).then_some(b))
+                    .expect("section pill strip");
+                assert!((strip.viewport_rect.height - expected_strip_h).abs() <= 0.5, "{ctx}: strip height {:?}", strip.viewport_rect);
+                let first_pill_quad = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, .. } => {
+                        let w = cmd.world_bounds(&built.scene.transforms);
+                        (strip.viewport_rect.contains([w.x + w.width * 0.5, w.y + w.height * 0.5]) && w.height >= 20.0 && w.height <= expected_strip_h && rect.width > 20.0)
+                            .then_some(w)
+                    }
+                    _ => None,
+                }).expect("first section pill quad");
+                assert!((first_pill_quad.height - expected_control).abs() <= 0.5, "{ctx}: pill height {first_pill_quad:?}");
+
+                let size_row = hit_rect(&h, BrushItem::Setting("size"), FormTarget::Row).expect("size row hit");
+                assert!((size_row.height - expected_slider_h).abs() <= 0.5, "{ctx}: slider row height {size_row:?}");
+                let size_label = hit_rect(&h, BrushItem::Setting("size"), FormTarget::Label).expect("size label hit");
+                let size_track = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { .. } => {
+                        let w = cmd.world_bounds(&built.scene.transforms);
+                        (size_row.contains([w.x + w.width * 0.5, w.y + w.height * 0.5]) && (w.height - 4.0).abs() <= 0.5 && w.width > 40.0).then_some(w)
+                    }
+                    _ => None,
+                }).expect("size slider track");
+                assert!(size_label.max_y() <= size_track.y + 0.5, "{ctx}: size label {size_label:?} must clear track {size_track:?}");
+
+                let size_eye = hit_rect(&h, BrushItem::Setting("size"), FormTarget::Eye).expect("size eye hit");
+                assert!((size_eye.width - expected_eye_w).abs() <= 0.5 && (size_eye.height - expected_control).abs() <= 0.5, "{ctx}: eye {size_eye:?}");
+
+                let size_pen = hit_rect(&h, BrushItem::Setting("size"), FormTarget::Pen).expect("size pen button hit");
+                assert!((size_pen.height - expected_pen_btn_h).abs() <= 0.5, "{ctx}: pen button {size_pen:?}");
+                assert!(size_pen.max_y() <= size_track.y + 0.5, "{ctx}: pen button {size_pen:?} clears track {size_track:?}");
+
+                let base_theme = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() };
+                if let Some(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: pad_sz, .. } }) = crate::brush_settings::pad_size(Some(&h.snap), 1.0, &base_theme) {
+                    assert!((pad_sz[1] - expected_pad_h).abs() <= 0.5, "{ctx}: pad_size height {pad_sz:?}");
+                }
+
+                let pen_pt = [size_pen.x + size_pen.width * 0.5, size_pen.y + size_pen.height * 0.5];
+                let _ = h.touch(11, PointerPhase::Down, pen_pt, 2);
+                let _ = h.touch(11, PointerPhase::Up, pen_pt, 20);
+                let _ = h.frame();
+                let dyn_slider = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                    match h.host.latest_layout().parts.form_part(*hit) {
+                        Some(p) if matches!(p.item, DialogItem::Brush(BrushItem::Dynamic(_))) && p.target == FormTarget::Slider => Some(*r),
+                        _ => None,
+                    }
+                }).expect("pen dynamics popover slider");
+                assert!((dyn_slider.height - expected_control).abs() <= 0.5, "{ctx}: pen popover slider {dyn_slider:?}");
+                let popover_surface = hit_rect(&h, BrushItem::PenPopover, FormTarget::Activate).expect("pen popover surface");
+                assert!(popover_surface.x >= -0.5 && popover_surface.max_x() <= viewport[0] + 0.5, "{ctx}: popover fits width {popover_surface:?}");
+                let _ = h.host.dismiss_transient(None);
+                let _ = h.frame();
+                assert!(hit_rect(&h, BrushItem::PenPopover, FormTarget::Activate).is_none(), "{ctx}: pen popover dismissed");
+
+                h.apply([
+                    UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Blending } },
+                    UiAction::BrushSettings { action: BrushSettingsAction::More { section: BrushSettingsSection::Blending } },
+                ]);
+                let switch_item = h.snap.brush_settings.as_ref().expect("view").shown.iter().find_map(|group| {
+                    group.choices.iter().find_map(|c| match c.option {
+                        ToolOption::Checklist { id, .. } => Some(BrushItem::Choice(id)),
+                        _ => None,
+                    })
+                }).expect("blending switch");
+                let scroll_body_to = |h: &mut PhoneHarness, sheet: ctk_scene::Rect, check: &dyn Fn(&PhoneHarness) -> Option<ctk_scene::Rect>, label: &str| -> (crate::BuiltScene, ctk_scene::Rect) {
+                    let mut built = h.frame();
+                    if let Some(r) = check(h) { return (built, r); }
+                    let body = *h.host.latest_layout().scroll_bindings.iter()
+                        .find_map(|(_, b)| (b.axis == ctk::GestureAxis::Vertical && sheet.contains(PhoneHarness::center(b.viewport_rect))).then_some(b))
+                        .unwrap_or_else(|| panic!("{label}: vertical form scroll missing"));
+                    let pt = PhoneHarness::center(body.viewport_rect);
+                    for _ in 0..24 {
+                        h.now += 16 * MS;
+                        let _ = h.host.scroll_event_for_scene(ctk::ScrollInput::new(pt, [0.0, 60.0], h.now), 0, None);
+                        built = h.frame();
+                        if let Some(r) = check(h) { return (built, r); }
+                    }
+                    panic!("{label}: target not found after scroll");
+                };
+                let (built, switch_hit) = scroll_body_to(&mut h, sheet_rect, &|h| hit_rect(h, switch_item, FormTarget::Activate), &format!("{ctx}/switch"));
+                assert!((switch_hit.width - expected_toggle_w).abs() <= 0.5 && (switch_hit.height - expected_toggle_h).abs() <= 0.5, "{ctx}: switch {switch_hit:?}");
+                let has_switch_quad = built.scene.display_list.commands.iter().any(|cmd| match cmd {
+                    DrawCmd::QuadSdf { .. } => {
+                        let w = cmd.world_bounds(&built.scene.transforms);
+                        (w.width - expected_toggle_w).abs() <= 0.5 && (w.height - expected_toggle_h).abs() <= 0.5
+                    }
+                    _ => false,
+                });
+                assert!(has_switch_quad, "{ctx}: painted switch capsule {expected_toggle_w}x{expected_toggle_h}");
+
+                h.apply([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }]);
+                let _ = h.frame();
+                let well_tile = hit_rect(&h, BrushItem::Textures, FormTarget::Option(0)).expect("texture well tile");
+                assert!((well_tile.width - expected_well_tile).abs() <= 0.5 && (well_tile.height - expected_well_tile).abs() <= 0.5, "{ctx}: well tile {well_tile:?}");
+
+                h.apply([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }]);
+                let _ = h.frame();
+                let active_input = h.snap.brush_settings.as_ref().expect("view").pen.active.first().map(|a| (a.input, a.expanded));
+                if let Some((input, false)) = active_input {
+                    h.apply([UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input } }]);
+                    let _ = h.frame();
+                } else if active_input.is_none() {
+                    h.apply([UiAction::BrushSettings { action: BrushSettingsAction::OpenPenInput { input: PenInput::Pressure } }]);
+                    let _ = h.frame();
+                }
+                let find_input_remove = |h: &PhoneHarness| h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                    match h.host.latest_layout().parts.form_part(*hit) {
+                        Some(p) if matches!(p.item, DialogItem::Brush(BrushItem::PenAmount(_))) && p.target == FormTarget::Toggle(0) => Some(*r),
+                        _ => None,
+                    }
+                });
+                let (_, btn) = scroll_body_to(&mut h, sheet_rect, &find_input_remove, &format!("{ctx}/pen-input"));
+                assert!((btn.width - expected_input_btn).abs() <= 0.5 && (btn.height - expected_input_btn).abs() <= 0.5, "{ctx}: pen input button {btn:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn phone_medium_drawers_outside_the_brush_editor_keep_plain_medium_metrics() {
+    use crate::hit::DrawerId;
+    use layer_ui::{BrushSetFamily, DrawerPicker, EffectAction, LibraryPage};
+    use layer_ui_kit::metrics::properties::TOGGLE_TRAIL_RESERVE;
+
+    let scale = PhoneLayout::drawer_scale();
+    let medium = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+    let a11y_rect = |h: &PhoneHarness, author: &str| -> Option<ctk_scene::Rect> {
+        let tree = h.host.build_accessibility_tree();
+        let b = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author)).and_then(|(_, n)| n.bounds())?;
+        Some(ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+    };
+    let assert_paint_matches_measure = |h: &PhoneHarness, ctx: &str| {
+        let Some((kind, natural)) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false) else { return };
+        let body = h
+            .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
+            .unwrap_or_else(|| panic!("{ctx}: phone drawer body"));
+        let open = h.layout().sheet_policy(kind, Some(natural), false).stops[1];
+        assert!((body.height - open).abs() <= 0.5, "{ctx}: painted sheet {body:?} vs measured open {open} (natural {natural})");
+    };
+
+    for dark in [false, true] {
+        for viewport in [[411.0_f32, 891.0], [891.0, 411.0]] {
+            let cases: [(&str, Vec<UiAction>); 5] = [
+                ("Layers", vec![
+                    UiAction::Effect { action: EffectAction::Insert { effect: "photo_filter".into() } },
+                    UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } },
+                ]),
+                ("Adjustments", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Adjustments } }]),
+                ("FilterTypes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::FilterTypes } }]),
+                ("Brushes", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]),
+                ("Select", vec![
+                    UiAction::Invoke { command: CommandId::Lasso },
+                    UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } },
+                ]),
+            ];
+            for (name, actions) in cases {
+                let ctx = format!("{viewport:?} dark={dark} {name}");
+                let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+                h.dark = dark;
+                h.apply(actions);
+                let _ = h.frame();
+                let drawer = h.snap.customization.drawer.as_ref().unwrap_or_else(|| panic!("{ctx}: drawer open"));
+                assert!(drawer.uses_phone_list_scale(), "{ctx}: Medium phone drawer");
+                assert!(h.snap.brush_settings.as_deref().is_none_or(|v| v.page == LibraryPage::Library), "{ctx}: Library page");
+                assert_paint_matches_measure(&h, &ctx);
+                if name != "Layers" { continue; }
+
+                let disclosure = a11y_rect(&h, "layer-properties-disclosure").unwrap_or_else(|| panic!("{ctx}: Properties disclosure"));
+                let actions = h.tap(PhoneHarness::center(disclosure));
+                h.apply(actions);
+                let built = h.frame();
+                assert_eq!(h.snap.customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true), "{ctx}: Properties open");
+                assert_paint_matches_measure(&h, &format!("{ctx}/Properties"));
+
+                let control = h.snap.document.layer_properties.controls.iter().find(|c| c.key == "preserve_luminance").expect("Preserve luminosity");
+                let switch = a11y_rect(&h, "property-preserve_luminance").unwrap_or_else(|| panic!("{ctx}: Properties switch"));
+                assert_eq!([switch.width, switch.height], [medium.prop_toggle_width, medium.prop_toggle_height], "{ctx}: Properties switch {switch:?}");
+                let world = |cmd: &DrawCmd| cmd.world_bounds(&built.scene.transforms);
+                let knob = built.scene.display_list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })).map(world)
+                    .find(|r| r.width < switch.width && switch.contains(PhoneHarness::center(*r)) && (r.width - r.height).abs() <= 0.5)
+                    .unwrap_or_else(|| panic!("{ctx}: Properties switch knob"));
+                assert_eq!(knob.width, medium.prop_toggle_knob_diameter, "{ctx}: Properties switch knob {knob:?}");
+                let label = built.scene.display_list.commands.iter()
+                    .find_map(|cmd| matches!(cmd, DrawCmd::TextRun(run) if run.text.as_ref() == control.label).then(|| world(cmd)))
+                    .unwrap_or_else(|| panic!("{ctx}: Properties switch label"));
+                assert_eq!(label.width, switch.max_x() - label.x - TOGGLE_TRAIL_RESERVE, "{ctx}: Properties switch label {label:?}");
+            }
+        }
+        let base = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() };
+        assert!(crate::phone::phone_drawer_theme(&base) == base.for_drawer(Some(scale)), "dark={dark}: Medium phone drawer theme differs from for_drawer");
+    }
 }
