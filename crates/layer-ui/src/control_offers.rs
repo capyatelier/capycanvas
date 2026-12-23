@@ -633,7 +633,17 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         if pair[0].is_none() && pair[1].is_none() { return (None, pair); }
         let mut builder = OfferBuilder::new();
         let target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
-        for field in pair.iter().flatten() { builder.push_setting(target, field.id); }
+        for (binding, control, field) in [
+            (ToolbarNumericBinding::BrushSize, ToolbarControl::BrushSizeSlider, &pair[0]),
+            (ToolbarNumericBinding::BrushStrength, ToolbarControl::BrushStrengthSlider, &pair[1]),
+        ] {
+            if let Some(field) = field {
+                builder.push_setting(target, field.id);
+                if field.numeric.same_rules(&binding.numeric()) {
+                    builder.push_action(target, UiAction::ToggleSliderBookmark { control });
+                }
+            }
+        }
         (Some(builder), pair)
     }
 
@@ -892,7 +902,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 fallback(t_pair[1].is_some(), ToolbarNumericBinding::BrushStrength),
             ]
         };
-        let phone_sliders = bind(&surfaces[ControlSurface::PhoneRails.index()], p_pair, false);
+        let phone_sliders = bind(&surfaces[ControlSurface::PhoneRails.index()], p_pair, true);
         let toolbar_sliders = bind(&surfaces[ControlSurface::Toolbar.index()], t_pair, true);
         next.controls = ControlOffers { surfaces, phone_sliders, toolbar_sliders, toolbar_slider_fallbacks };
         if !next.tool_menus.is_empty() {

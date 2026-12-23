@@ -3123,6 +3123,8 @@ fn review11e_valid_double_tap_pairs_across_all_control_families() {
         matches!(h.host.latest_layout().parts.phone(*hit), Some(PhonePart::SliderTrack(0))).then_some(*r)
     }).expect("phone size rail");
     let rail_pt = [rail_rect.x + rail_rect.width * 0.5, rail_rect.y + rail_rect.height * 0.8];
+    for a in h.tap_scene(PointerSource::Touch { id: 2 }, rail_pt, 4) { h.dispatch_user(a); }
+    h.now += 80 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 3 }, rail_pt, 4) { h.dispatch_user(a); }
     h.now += 80 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 4 }, rail_pt, 4) { h.dispatch_user(a); }

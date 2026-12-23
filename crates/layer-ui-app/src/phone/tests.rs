@@ -10,7 +10,6 @@ use layer_ui::{
     PhoneLayout, PhoneTileKind, Platform, ToolbarControl, UiAction, UiSession, UiSnapshot,
     WorkspaceChoice, WorkspacePreset,
 };
-use layer_ui_kit::components::brush_slider::PHONE_SLIDER_PEEK_HOLD_NS;
 use layer_ui_kit::components::header::phone::PhonePart;
 use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
 
@@ -470,12 +469,12 @@ fn edge_sliders_relative_scrub_tap_peek_dismissal_and_keyboard() {
         h.apply(peek_acts);
         if h.layout().sliders_peek {
             assert!((h.snap.brush.brush.diameter - initial_diameter).abs() < 0.01, "track tap peek must not change diameter");
-            let due = h.host.next_timer_ns().expect("tap peek hold timer scheduled");
-            assert!(due >= h.now && due <= h.now + PHONE_SLIDER_PEEK_HOLD_NS + 100 * MS);
-            h.now = due + MS;
-            let _ = h.host.tick_timers(h.now);
-            let _ = h.frame();
-            assert!(h.host.next_timer_ns().is_none(), "tap peek clears cleanly after hold deadline");
+            assert!(h.host.next_timer_ns().is_none(), "tap open must not arm a peek timer");
+            let open_scene = h.frame();
+            assert!(open_scene.panels.requested_toolbar_stamp);
+            let receipt = open_scene.scene.hit_regions.1.expect("phone preview transient");
+            assert!(h.host.dismiss_transient(Some(receipt.generation)).consumed);
+            assert!(!h.frame().panels.requested_toolbar_stamp);
         } else {
             assert!(h.snap.brush.brush.diameter > initial_diameter, "always-visible landscape rail track tap snaps immediately");
             h.apply([UiAction::SetToolSetting { id: "size".into(), value: initial_diameter }]);
@@ -1159,7 +1158,8 @@ fn steer7_sliders_gesture_inset_rail_grab_reorder_turn_and_midpoint_slots() {
     let tu = h.touch(32, PointerPhase::Up, away2, 16);
     h.apply(td.into_ui_actions().chain(tu.into_ui_actions()));
     assert!((h.snap.brush.brush.diameter - diam_before_tap).abs() < 0.01, "stationary rail tap does not change diameter");
-    assert!(h.host.next_timer_ns().is_some(), "stationary rail tap arms timed peek");
+    assert!(h.host.next_timer_ns().is_none(), "stationary rail tap keeps rail open without a timer");
+    assert!(h.frame().panels.requested_toolbar_stamp, "stationary rail tap keeps preview card open");
 
     let mut rh = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
     let t0_id = rh.snap.phone_bar.as_deref().unwrap().tiles[0].id;
@@ -9192,7 +9192,8 @@ fn steer36_phone_edge_sliders_grab_zone_finger_relative_vs_snap_and_exact_pointe
             let peek_pt = [press_x, geom.travel_rect.y + 4.0];
             let peek_acts = h.tap(peek_pt);
             h.apply(peek_acts);
-            assert!(h.host.next_timer_ns().is_some(), "{d_name}/{t_name}: initial track tap reveals rail");
+            assert!(h.host.next_timer_ns().is_none(), "{d_name}/{t_name}: revealed rail has no peek timer");
+            assert!(h.frame().panels.requested_toolbar_stamp, "{d_name}/{t_name}: initial track tap reveals rail");
             let press_pos = [press_x, knob_y - px_12mm];
             let down: Vec<_> = h.touch(11, PointerPhase::Down, press_pos, 2).into_ui_actions().collect();
             let down_cid = down.iter().find_map(|a| match a {
@@ -9227,6 +9228,8 @@ fn steer36_phone_edge_sliders_grab_zone_finger_relative_vs_snap_and_exact_pointe
             ] {
                 for (dist_name, dist_px) in [("2mm", px_2mm), ("12mm", px_12mm)] {
                     let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+                    let peek_acts = h.tap([press_x, geom.travel_rect.y + 4.0]);
+                    h.apply(peek_acts);
                     let press_pos = [press_x, knob_y - dist_px];
                     h.now += 2 * MS;
                     let ev_down = PointerEvent::from_source(source, PointerPhase::Down, press_pos, h.viewport, h.now).with_device_ns(h.now);
@@ -9256,18 +9259,15 @@ fn steer36_phone_edge_sliders_grab_zone_finger_relative_vs_snap_and_exact_pointe
             }
         }
 
-        for (label, source_pair, dist_px, reveal_first) in [
-            ("touch_inside_5mm", (PointerSource::Touch { id: 21 }, PointerSource::Touch { id: 22 }), px_2mm, false),
-            ("touch_revealed_inside_5mm", (PointerSource::Touch { id: 23 }, PointerSource::Touch { id: 24 }), px_2mm, true),
-            ("mouse_on_knob", (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }), 0.0, false),
-            ("pen_on_knob", (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }), 0.0, false),
+        for (label, source_pair, dist_px) in [
+            ("touch_revealed_inside_5mm", (PointerSource::Touch { id: 23 }, PointerSource::Touch { id: 24 }), px_2mm),
+            ("mouse_on_knob", (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }), 0.0),
+            ("pen_on_knob", (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }), 0.0),
         ] {
             let (mut h, _, geom, press_x, knob_y) = setup(density, 2, false);
-            if reveal_first {
-                let peek_acts = h.tap([press_x, geom.travel_rect.y + 4.0]);
-                h.apply(peek_acts);
-                h.now += 600 * MS;
-            }
+            let peek_acts = h.tap([press_x, geom.travel_rect.y + 4.0]);
+            h.apply(peek_acts);
+            h.now += 600 * MS;
             let default_size = {
                 let mut ref_h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
                 ref_h.apply([UiAction::ResetToolSetting { id: "size".into() }]);
@@ -9361,7 +9361,7 @@ fn steer36_hidden_phone_rail_finger_tap_peeks_and_drag_snaps_past_slop() {
             "{d_name}: hidden rail finger tap 15 mm away must leave diameter unchanged (got {}, start {start_val})",
             h.snap.brush.brush.diameter,
         );
-        assert!(h.host.next_timer_ns().is_some(), "{d_name}: hidden rail finger tap 15 mm away must arm peek timer");
+        assert!(h.host.next_timer_ns().is_none(), "{d_name}: hidden rail finger tap 15 mm away must not arm a peek timer");
         assert!(h.frame().panels.requested_toolbar_stamp, "{d_name}: hidden rail finger tap 15 mm away must reveal preview");
 
         let (mut h, numeric, geom, press_x, knob_y) = setup(density);
@@ -9549,6 +9549,8 @@ fn steer36_landscape_phone_rail_snaps_at_press_without_waiting_for_peek() {
             ] {
                 for (dist_name, dist_px) in [("2mm", px_2mm), ("12mm", px_12mm)] {
                     let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+                    let peek_acts = h.tap([press_x, geom.travel_rect.y + 4.0]);
+                    h.apply(peek_acts);
                     let press_pos = [press_x, knob_y - dist_px];
                     h.now += 2 * MS;
                     let d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, press_pos, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
@@ -9632,7 +9634,8 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
         let t1_d: Vec<_> = h.touch(81, PointerPhase::Down, reveal_pt, 2).into_ui_actions().collect();
         let t1_u: Vec<_> = h.touch(81, PointerPhase::Up, reveal_pt, 16).into_ui_actions().collect();
         h.apply(t1_d.into_iter().chain(t1_u));
-        assert!(h.host.next_timer_ns().is_some(), "{reveal_kind}: initial track tap must peek rail");
+        assert!(h.host.next_timer_ns().is_none(), "{reveal_kind}: initial track tap opens without timer");
+        assert!(h.frame().panels.requested_toolbar_stamp, "{reveal_kind}: initial track tap opens preview");
         assert!((h.snap.brush.brush.diameter - 84.0).abs() < 1e-3, "{reveal_kind}: reveal tap must leave size unchanged");
 
         let far_pt = [press_x, far_y];
@@ -9699,6 +9702,13 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
         assert!(slider_layout.track_peek_hit.contains(off_knob));
 
         h.now += 2 * MS;
+        let reveal_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, on_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.now += 16 * MS;
+        let reveal_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, on_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.apply(reveal_d.into_iter().chain(reveal_u));
+        h.now += 500 * MS;
+
+        h.now += 2 * MS;
         let t1_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, on_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
         h.now += 16 * MS;
         let t1_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, on_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
@@ -9726,11 +9736,10 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
     for (d_name, density) in [("note10", note10), ("desktop96", desktop)] {
         let px_2mm = density.mm_to_logical_px(2.0);
         let cases = [
-            ("touch_hidden_2mm", [411.0, 869.0], (PointerSource::Touch { id: 91 }, PointerSource::Touch { id: 92 }), px_2mm, false),
             ("touch_revealed_2mm", [411.0, 869.0], (PointerSource::Touch { id: 93 }, PointerSource::Touch { id: 94 }), px_2mm, true),
             ("touch_landscape_2mm", [869.0, 411.0], (PointerSource::Touch { id: 95 }, PointerSource::Touch { id: 96 }), px_2mm, false),
-            ("mouse_on_knob", [411.0, 869.0], (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }), 0.0, false),
-            ("pen_on_knob", [411.0, 869.0], (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }), 0.0, false),
+            ("mouse_on_knob", [411.0, 869.0], (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }), 0.0, true),
+            ("pen_on_knob", [411.0, 869.0], (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }), 0.0, true),
         ];
         for (label, vp, source_pair, dist_px, reveal_first) in cases {
             let (mut h, _, _, geom, press_x, knob_y) = setup_with(vp, density, 84.0);
@@ -9765,10 +9774,15 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
         let off = slider_layout.touch_thumb_hit.height * 0.5 + 2.0;
         let pt = [press_x, knob_y - off];
         assert!(!slider_layout.touch_thumb_hit.contains(pt) && off < note10.mm_to_logical_px(5.0));
+        let rev_d: Vec<_> = h.touch(96, PointerPhase::Down, pt, 2).into_ui_actions().collect();
+        let rev_u: Vec<_> = h.touch(96, PointerPhase::Up, pt, 16).into_ui_actions().collect();
+        h.apply(rev_d.into_iter().chain(rev_u));
+        h.now += 500 * MS;
         let t1_d: Vec<_> = h.touch(97, PointerPhase::Down, pt, 2).into_ui_actions().collect();
         let t1_u: Vec<_> = h.touch(97, PointerPhase::Up, pt, 16).into_ui_actions().collect();
         h.apply(t1_d.into_iter().chain(t1_u));
-        assert!(h.host.next_timer_ns().is_some(), "note10 4.5 mm track tap arms peek timer before Down2 reset");
+        assert!(h.host.next_timer_ns().is_none(), "note10 4.5 mm track tap opens without timer");
+        assert!(h.frame().panels.requested_toolbar_stamp);
         let t2_d: Vec<_> = h.touch(98, PointerPhase::Down, pt, 80).into_ui_actions().collect();
         let t2_u: Vec<_> = h.touch(98, PointerPhase::Up, pt, 16).into_ui_actions().collect();
         h.apply(t2_d.into_iter().chain(t2_u));
@@ -9777,7 +9791,7 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
             "note10 4.5 mm grab-zone double-tap must reset to default {default_size}, got {}",
             h.snap.brush.brush.diameter,
         );
-        assert!(h.host.next_timer_ns().is_none(), "note10 4.5 mm Down2 reset must dismiss peek timer");
+        assert!(h.host.next_timer_ns().is_none(), "note10 4.5 mm Down2 reset leaves no timer");
         assert!(!h.frame().panels.requested_toolbar_stamp, "note10 4.5 mm Down2 reset must dismiss preview bubble");
     }
 }
@@ -10157,4 +10171,424 @@ fn a_hold_above_the_color_drawer_keeps_picking_when_it_then_moves_across_the_edg
         button: layer_ui::PointerButton::Primary, position: up, time_ns: due + 16 * MS }).unwrap();
     let followed = h.session.color_picker_overlay().map(|overlay| overlay.sample);
     assert!(followed.is_some_and(|sample| sample != held), "picking follows the finger from {held:?}: {followed:?}");
+}
+
+#[test]
+fn steer37_phone_knob_and_track_taps_stay_open_without_timer_across_glass_and_solid() {
+    use layer_ui::{PreferenceAction, PreferenceId, PreferenceValue};
+
+    for (mode_name, tr_choice, hc) in [("glass", 2u32, false), ("solid", 0u32, false), ("high_contrast", 2u32, true)] {
+        for (orient, viewport) in [("portrait", [411.0, 869.0]), ("landscape", [869.0, 411.0])] {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+            h.apply([
+                UiAction::Preferences {
+                    action: PreferenceAction::Edit {
+                        id: PreferenceId::Transparency,
+                        value: PreferenceValue::Choice(tr_choice),
+                    },
+                },
+                UiAction::SystemContrastChanged { high_contrast: hc },
+                UiAction::SetToolSetting { id: "size".into(), value: 24.0 },
+            ]);
+            let start_val = h.snap.brush.brush.diameter;
+            let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
+            let down: Vec<_> = h.touch(10, PointerPhase::Down, knob, 2).into_ui_actions().collect();
+            let up: Vec<_> = h.touch(10, PointerPhase::Up, knob, 16).into_ui_actions().collect();
+            h.apply(down.into_iter().chain(up));
+            assert!((h.snap.brush.brush.diameter - start_val).abs() < 1e-3, "{mode_name}/{orient}: knob tap keeps value");
+            assert!(h.frame().panels.requested_toolbar_stamp, "{mode_name}/{orient}: knob tap keeps rail & preview card open");
+            assert!(h.host.next_timer_ns().is_none(), "{mode_name}/{orient}: knob tap must not arm a peek timer");
+
+            h.now += 5_000 * MS;
+            let _ = h.host.tick_timers(h.now);
+            assert!(h.frame().panels.requested_toolbar_stamp, "{mode_name}/{orient}: rail & card remain open after 5 s");
+
+            let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
+            let far_pt = [knob[0], geom.travel_rect.y + 8.0];
+            let down2: Vec<_> = h.touch(11, PointerPhase::Down, far_pt, 2).into_ui_actions().collect();
+            let up2: Vec<_> = h.touch(11, PointerPhase::Up, far_pt, 500).into_ui_actions().collect();
+            h.apply(down2.into_iter().chain(up2));
+            assert!(h.snap.brush.brush.diameter > start_val + 10.0, "{mode_name}/{orient}: open rail long press away moves knob");
+            assert!(h.frame().panels.requested_toolbar_stamp, "{mode_name}/{orient}: open rail lift without drag keeps card open");
+            assert!(h.host.next_timer_ns().is_none(), "{mode_name}/{orient}: open rail lift has no timer");
+        }
+    }
+}
+
+#[test]
+fn steer37_phone_preview_card_hit_bookmark_and_nonmodal_outside_canvas_dismiss() {
+    use ctk::{DisplayDensity, WindowChromeState};
+
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_window_chrome(
+        WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+            .with_display_density(DisplayDensity::from_android_dpi(401.0, 401.0, 2.625)),
+    );
+    h.apply([UiAction::SetToolSetting { id: "size".into(), value: 36.0 }]);
+    let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
+
+    let d1: Vec<_> = h.touch(21, PointerPhase::Down, knob, 2).into_ui_actions().collect();
+    let m1: Vec<_> = h.touch(21, PointerPhase::Move, [knob[0], knob[1] - 48.0], 16).into_ui_actions().collect();
+    let u1: Vec<_> = h.touch(21, PointerPhase::Up, [knob[0], knob[1] - 48.0], 16).into_ui_actions().collect();
+    h.apply(d1.into_iter().chain(m1).chain(u1));
+    let dragged_val = h.snap.brush.brush.diameter;
+    assert!(dragged_val > 40.0);
+    assert!(!h.frame().panels.requested_toolbar_stamp, "drag closes rail & preview on lift");
+
+    let new_knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("moved knob"));
+    let d2: Vec<_> = h.touch(22, PointerPhase::Down, new_knob, 2).into_ui_actions().collect();
+    let u2: Vec<_> = h.touch(22, PointerPhase::Up, new_knob, 16).into_ui_actions().collect();
+    h.apply(d2.into_iter().chain(u2));
+    let open_scene = h.frame();
+    assert!(open_scene.panels.requested_toolbar_stamp, "knob tap after drag reopens preview");
+    assert!(open_scene.scene.hit_regions.exclusive_touch_at(new_knob), "phone brush rail opts into exclusive touch");
+    let receipt = open_scene.scene.hit_regions.1.expect("phone preview must publish NonmodalTransient receipt");
+    assert!(!receipt.consume_outside, "outside press must pass through to canvas");
+    assert!(!open_scene.scene.hit_regions.exclusive_touch_at(PhoneHarness::center(receipt.bounds.rect)), "preview card is not exclusive touch");
+    let tile_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(h.snap.phone_bar.as_ref().unwrap().tiles[0].id)).expect("ordinary phone tile"));
+    assert!(!open_scene.scene.hit_regions.exclusive_touch_at(tile_pt), "ordinary phone tile is not exclusive touch");
+
+    let canvas_pt = [205.0, 430.0];
+    assert!(!open_scene.scene.hit_regions.opaque_at(canvas_pt), "canvas remains open beneath nonmodal preview");
+    assert!(!receipt.contains(canvas_pt, open_scene.scene.hit_regions.corner_curve()), "canvas press is outside transient");
+
+    let card_center = PhoneHarness::center(receipt.bounds.rect);
+    assert!(open_scene.scene.hit_regions.opaque_at(card_center), "preview card body must have a real hit target");
+    let card_down = h.touch(23, PointerPhase::Down, card_center, 2);
+    let card_up = h.touch(23, PointerPhase::Up, card_center, 16);
+    assert!(card_down.consumed && card_up.consumed, "tapping preview card body consumes press");
+    assert!(h.frame().panels.requested_toolbar_stamp, "tapping preview card body keeps card open");
+
+    let tree = h.host.build_accessibility_tree();
+    let bm_bounds = tree.nodes.iter()
+        .find(|(_, node)| node.author_id() == Some("slider-bookmark"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("phone preview card must mount accessible slider-bookmark button");
+    let bm_pt = [(bm_bounds.x0 + bm_bounds.x1) as f32 * 0.5, (bm_bounds.y0 + bm_bounds.y1) as f32 * 0.5];
+    let bm_d: Vec<_> = h.touch(24, PointerPhase::Down, bm_pt, 2).into_ui_actions().collect();
+    let bm_u: Vec<_> = h.touch(24, PointerPhase::Up, bm_pt, 16).into_ui_actions().collect();
+    h.apply(bm_d.into_iter().chain(bm_u));
+    let key = h.snap.brush.brush.preset.to_string();
+    let marks = h.snap.settings.settings.slider_bookmarks.get(&key)
+        .map_or(&[][..], |m| m.values(&layer_ui::ToolbarNumericBinding::BrushSize));
+    assert_eq!(marks.len(), 1, "tapping + on phone card must save current dragged value");
+    assert!((marks[0] - dragged_val).abs() < 1e-2);
+    assert!(h.frame().panels.requested_toolbar_stamp, "tapping + keeps preview card open");
+
+    assert!(h.host.dismiss_transient(Some(receipt.generation)).consumed, "outside canvas press dismisses phone preview via NonmodalTransient");
+    assert!(!h.frame().panels.requested_toolbar_stamp, "phone preview closed after outside transient dismissal");
+
+    let reopen_d: Vec<_> = h.touch(25, PointerPhase::Down, new_knob, 2).into_ui_actions().collect();
+    let reopen_u: Vec<_> = h.touch(25, PointerPhase::Up, new_knob, 16).into_ui_actions().collect();
+    h.apply(reopen_d.into_iter().chain(reopen_u));
+    let reopened = h.frame();
+    let receipt2 = reopened.scene.hit_regions.1.expect("reopened NonmodalTransient");
+    assert_ne!(receipt2.generation, receipt.generation);
+    assert!(!h.host.dismiss_transient(Some(receipt.generation)).consumed, "stale receipt must not close reopened preview");
+    assert!(h.frame().panels.requested_toolbar_stamp);
+
+    let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
+    let numeric = h.snap.controls.resolve_phone_slider(0).unwrap().field.numeric.clone();
+    let mark_fill = crate::panel_ctx::resolve_slider_fill_and_text(&numeric, dragged_val).0;
+    let mark_y = geom.travel_rect.max_y() - geom.travel_rect.height * mark_fill;
+    h.apply([UiAction::SetToolSetting { id: "size".into(), value: 8.0 }]);
+    let reopen2_d: Vec<_> = h.touch(26, PointerPhase::Down, [new_knob[0], geom.travel_rect.max_y() - 6.0], 2).into_ui_actions().collect();
+    let reopen2_u: Vec<_> = h.touch(26, PointerPhase::Up, [new_knob[0], geom.travel_rect.max_y() - 6.0], 16).into_ui_actions().collect();
+    h.apply(reopen2_d.into_iter().chain(reopen2_u));
+    let _ = h.frame();
+    let near_mark = [new_knob[0], mark_y + 6.0];
+    let recall_d: Vec<_> = h.touch(27, PointerPhase::Down, near_mark, 2).into_ui_actions().collect();
+    let recall_u: Vec<_> = h.touch(27, PointerPhase::Up, near_mark, 16).into_ui_actions().collect();
+    h.apply(recall_d.into_iter().chain(recall_u));
+    assert!((h.snap.brush.brush.diameter - dragged_val).abs() < 1e-2, "tap near tick on open phone rail recalls exact saved value");
+
+    let _ = h.frame();
+    let tree2 = h.host.build_accessibility_tree();
+    let rm_bounds = tree2.nodes.iter()
+        .find(|(_, node)| node.author_id() == Some("slider-bookmark"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("minus bookmark button");
+    let rm_pt = [(rm_bounds.x0 + rm_bounds.x1) as f32 * 0.5, (rm_bounds.y0 + rm_bounds.y1) as f32 * 0.5];
+    let rm_d: Vec<_> = h.touch(28, PointerPhase::Down, rm_pt, 2).into_ui_actions().collect();
+    let rm_u: Vec<_> = h.touch(28, PointerPhase::Up, rm_pt, 16).into_ui_actions().collect();
+    h.apply(rm_d.into_iter().chain(rm_u));
+    let marks_after = h.snap.settings.settings.slider_bookmarks.get(&key)
+        .map_or(&[][..], |m| m.values(&layer_ui::ToolbarNumericBinding::BrushSize));
+    assert!(marks_after.is_empty(), "tapping - removes saved point");
+}
+
+#[test]
+fn steer37_phone_hidden_rail_opens_for_all_inputs_and_open_rail_double_tap_anywhere_resets() {
+    use ctk::{DisplayDensity, WindowChromeState};
+
+    let default_size = {
+        let mut ref_h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        ref_h.apply([UiAction::ResetToolSetting { id: "size".into() }]);
+        ref_h.snap.brush.brush.diameter
+    };
+
+    for (src_name, s1, s2, s3) in [
+        ("touch", PointerSource::Touch { id: 31 }, PointerSource::Touch { id: 32 }, PointerSource::Touch { id: 33 }),
+        ("pen", PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }),
+        ("mouse", PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }),
+    ] {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_window_chrome(
+            WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+                .with_display_density(DisplayDensity::default()),
+        );
+        h.apply([UiAction::SetToolSetting { id: "size".into(), value: 84.0 }]);
+        let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size track");
+        let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
+        let far_pt = [track.x + track.width * 0.5, geom.travel_rect.y + 10.0];
+
+        h.now += 2 * MS;
+        let d1: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s1, PointerPhase::Down, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.now += 16 * MS;
+        let u1: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s1, PointerPhase::Up, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.apply(d1.into_iter().chain(u1));
+        assert!(
+            (h.snap.brush.brush.diameter - 84.0).abs() < 1e-2,
+            "{src_name}: first press on hidden portrait rail must only open it (got {})",
+            h.snap.brush.brush.diameter,
+        );
+        assert!(h.frame().panels.requested_toolbar_stamp, "{src_name}: hidden rail tap opens preview");
+
+        h.now += 80 * MS;
+        let d2: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s2, PointerPhase::Down, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.now += 16 * MS;
+        let u2: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s2, PointerPhase::Up, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.apply(d2.into_iter().chain(u2));
+        assert!(
+            (h.snap.brush.brush.diameter - default_size).abs() > 10.0 && h.snap.brush.brush.diameter > 200.0,
+            "{src_name}: second tap after hidden reveal is an ordinary tap that moves knob, not reset (got {})",
+            h.snap.brush.brush.diameter,
+        );
+        let _ = h.frame();
+
+        h.now += 80 * MS;
+        let d3: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s3, PointerPhase::Down, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.now += 16 * MS;
+        let u3: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s3, PointerPhase::Up, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.apply(d3.into_iter().chain(u3));
+        assert!(
+            (h.snap.brush.brush.diameter - default_size).abs() < 1e-2,
+            "{src_name}: double-tap away from knob on open rail must reset to default {default_size} (got {})",
+            h.snap.brush.brush.diameter,
+        );
+        assert!(!h.frame().panels.requested_toolbar_stamp, "{src_name}: reset closes preview");
+    }
+
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_window_chrome(
+        WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+            .with_display_density(DisplayDensity::default()),
+    );
+    h.apply([UiAction::SetToolSetting { id: "size".into(), value: 84.0 }]);
+    let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
+    let box_21px = [knob[0], knob[1] - 21.0];
+    let d: Vec<_> = h.touch(35, PointerPhase::Down, box_21px, 2).into_ui_actions().collect();
+    let u: Vec<_> = h.touch(35, PointerPhase::Up, box_21px, 16).into_ui_actions().collect();
+    h.apply(d.into_iter().chain(u));
+    assert!(
+        (h.snap.brush.brush.diameter - 84.0).abs() < 1e-2,
+        "hidden portrait rail press 21 px from knob at 96 ppi must only open, not jump (got {})",
+        h.snap.brush.brush.diameter,
+    );
+
+    let mut hold_h = PhoneHarness::new(Platform::Android, [869.0, 411.0], 1.0, WorkspacePreset::Painter);
+    hold_h.apply([UiAction::SetToolSetting { id: "size".into(), value: 84.0 }]);
+    let knob = PhoneHarness::center(hold_h.part_rect(PhonePart::Slider(0)).expect("landscape knob"));
+    let d1: Vec<_> = hold_h.touch(36, PointerPhase::Down, knob, 2).into_ui_actions().collect();
+    let u1: Vec<_> = hold_h.touch(36, PointerPhase::Up, knob, 450).into_ui_actions().collect();
+    hold_h.apply(d1.into_iter().chain(u1));
+    let d2: Vec<_> = hold_h.touch(37, PointerPhase::Down, knob, 80).into_ui_actions().collect();
+    let u2: Vec<_> = hold_h.touch(37, PointerPhase::Up, knob, 16).into_ui_actions().collect();
+    hold_h.apply(d2.into_iter().chain(u2));
+    assert!(
+        (hold_h.snap.brush.brush.diameter - 84.0).abs() < 1e-2,
+        "holding knob past hold_ns then quick press must NOT reset (got {})",
+        hold_h.snap.brush.brush.diameter,
+    );
+}
+
+#[test]
+fn steer37_phone_slop_uses_policy_for_touch_and_pen_while_keeping_mouse_3px() {
+    let mut h = PhoneHarness::new(Platform::Android, [869.0, 411.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_gesture_policy(ctk::GesturePolicy { slop: 12.0, ..ctk::GesturePolicy::logical(1.0) });
+    h.apply([UiAction::SetToolSetting { id: "size".into(), value: 40.0 }]);
+    let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("landscape knob"));
+
+    let d: Vec<_> = h.touch(41, PointerPhase::Down, knob, 2).into_ui_actions().collect();
+    let wobble: Vec<_> = h.touch(41, PointerPhase::Move, [knob[0], knob[1] - 6.0], 16).into_ui_actions().collect();
+    let u: Vec<_> = h.touch(41, PointerPhase::Up, [knob[0], knob[1] - 6.0], 16).into_ui_actions().collect();
+    h.apply(d.into_iter().chain(wobble).chain(u));
+    assert!(
+        (h.snap.brush.brush.diameter - 40.0).abs() < 1e-2,
+        "6 px finger wobble under 12 px policy slop must stay a tap (got {})",
+        h.snap.brush.brush.diameter,
+    );
+    assert!(h.frame().panels.requested_toolbar_stamp, "sub-slop finger wobble keeps preview open");
+
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    h.now += 2 * MS;
+    let md: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Down, knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+    h.now += 16 * MS;
+    let mm: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Move, [knob[0], knob[1] - 4.0], h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+    h.now += 16 * MS;
+    let mu: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Up, [knob[0], knob[1] - 4.0], h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+    h.apply(md.into_iter().chain(mm).chain(mu));
+    assert!(!h.frame().panels.requested_toolbar_stamp, "mouse 4 px move exceeds 3 px mouse slop and closes on lift");
+}
+
+#[test]
+fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_optimistic_knob() {
+    use ctk::text_edit::KEYSYM_ESCAPE;
+
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+    h.set_insets(ctk::WindowInsets {
+        system_gestures: ctk::EdgeInsets { left: 24.0, right: 24.0, ..Default::default() },
+        system_bars_visible: true,
+        ..Default::default()
+    });
+    h.apply([UiAction::SetToolSetting { id: "size".into(), value: 8.0 }]);
+    let start_excl = h.host.system_gesture_exclusions();
+    let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
+    let _ = h.touch(51, PointerPhase::Down, knob, 2);
+    let _ = h.touch(51, PointerPhase::Move, [knob[0], knob[1] - 120.0], 16);
+    let live_excl = h.host.system_gesture_exclusions();
+    assert_ne!(live_excl, start_excl, "Android Back exclusion rect must follow optimistic knob before snapshot ack");
+    let cancel_acts: Vec<_> = h.touch(51, PointerPhase::Cancel, [knob[0], knob[1] - 120.0], 16).into_ui_actions().collect();
+    h.apply(cancel_acts);
+    assert!((h.snap.brush.brush.diameter - 8.0).abs() < 1e-2, "system Cancel rolls back diameter");
+    assert!(!h.frame().panels.requested_toolbar_stamp, "system Cancel closes rail");
+
+    let begin_drag = |h: &mut PhoneHarness, id: u64, start_size: f32| {
+        h.apply([UiAction::SetToolSetting { id: "size".into(), value: start_size }]);
+        let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
+        let d: Vec<_> = h.touch(id, PointerPhase::Down, knob, 2).into_ui_actions().collect();
+        let m: Vec<_> = h.touch(id, PointerPhase::Move, [knob[0], knob[1] - 60.0], 16).into_ui_actions().collect();
+        h.apply(d.into_iter().chain(m));
+        assert!(h.snap.brush.brush.diameter > start_size + 10.0);
+        assert!(h.host.has_pointer_capture());
+    };
+
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Illustrator);
+    let initial_preset = h.snap.brush.brush.preset;
+    begin_drag(&mut h, 60, 20.0);
+    h.apply([UiAction::Invoke { command: CommandId::Eraser }]);
+    assert!(!h.host.has_pointer_capture(), "tool change mid-drag must release rail capture");
+    assert!(!h.frame().panels.requested_toolbar_stamp, "tool change mid-drag must close preview");
+    h.apply([UiAction::SelectBrush { id: initial_preset }]);
+    assert!(
+        (h.snap.brush.brush.diameter - 20.0).abs() < 1e-2,
+        "switching Brush -> Eraser mid-drag must roll back Brush's saved size to 20.0 (got {})",
+        h.snap.brush.brush.diameter,
+    );
+
+    let other_preset = h.snap.brush.tool_panels.brush_sets.groups.iter()
+        .chain(&h.snap.brush.tool_panels.brush_sets.subtools)
+        .find_map(|item| match item.action {
+            UiAction::SelectBrush { id } if id != initial_preset => Some(id),
+            _ => None,
+        });
+    if let Some(other_id) = other_preset {
+        begin_drag(&mut h, 59, 19.0);
+        h.apply([UiAction::SelectBrush { id: other_id }]);
+        assert!(!h.host.has_pointer_capture(), "brush preset change mid-drag releases capture");
+        h.apply([UiAction::SelectBrush { id: initial_preset }]);
+        assert!(
+            (h.snap.brush.brush.diameter - 19.0).abs() < 1e-2,
+            "switching brush preset mid-drag must roll back original preset size to 19.0 (got {})",
+            h.snap.brush.brush.diameter,
+        );
+    }
+
+    {
+        let mut ws_h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        let switcher = SwitcherFixture::new(Platform::Android, &[
+            ("sketch", "Sketch", WorkspacePreset::Painter),
+            ("paint", "Paint", WorkspacePreset::Illustrator),
+        ]);
+        switcher.activate(&mut ws_h, "sketch");
+        begin_drag(&mut ws_h, 58, 21.0);
+        ws_h.apply([UiAction::Phone {
+            action: PhoneAction::BeginWorkspaceSwitch { target: "paint".into(), adoption_serial: None },
+        }]);
+        assert!(!ws_h.host.has_pointer_capture(), "workspace change mid-drag releases capture");
+        assert!(!ws_h.frame().panels.requested_toolbar_stamp, "workspace change mid-drag closes preview");
+        switcher.activate(&mut ws_h, "paint");
+        switcher.activate(&mut ws_h, "sketch");
+        assert!(
+            (ws_h.snap.brush.brush.diameter - 21.0).abs() < 1e-2,
+            "workspace switch mid-drag must roll back size to 21.0 (got {})",
+            ws_h.snap.brush.brush.diameter,
+        );
+    }
+
+    begin_drag(&mut h, 61, 22.0);
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    assert!(!h.host.has_pointer_capture(), "opening phone menu mid-drag releases capture");
+    assert!(
+        (h.snap.brush.brush.diameter - 22.0).abs() < 1e-2,
+        "opening phone menu mid-drag rolls back diameter to 22.0 (got {})",
+        h.snap.brush.brush.diameter,
+    );
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+
+    begin_drag(&mut h, 62, 24.0);
+    let sheet_tile = h.snap.phone_bar.as_ref().unwrap().tiles.iter()
+        .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Panel { .. })))
+        .map(|t| t.id)
+        .expect("sheet tile");
+    h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: sheet_tile } }]);
+    assert!(!h.host.has_pointer_capture(), "opening phone sheet mid-drag releases capture");
+    assert!(
+        (h.snap.brush.brush.diameter - 24.0).abs() < 1e-2,
+        "opening phone sheet mid-drag rolls back diameter to 24.0 (got {})",
+        h.snap.brush.brush.diameter,
+    );
+    h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+
+    begin_drag(&mut h, 63, 26.0);
+    let back_out = h.host.handle_back_gesture(BackGesture::Committed, h.now + 10 * MS);
+    let back_acts: Vec<_> = back_out.into_ui_actions().collect();
+    assert!(!back_acts.iter().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })));
+    h.apply(back_acts);
+    assert!(!h.host.has_pointer_capture() && (h.snap.brush.brush.diameter - 26.0).abs() < 1e-2, "Back mid-drag rolls back");
+
+    let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
+    let td: Vec<_> = h.touch(64, PointerPhase::Down, knob, 2).into_ui_actions().collect();
+    let tu: Vec<_> = h.touch(64, PointerPhase::Up, knob, 16).into_ui_actions().collect();
+    h.apply(td.into_iter().chain(tu));
+    assert!(h.frame().panels.requested_toolbar_stamp);
+    let scrub_start = h.host.handle_back_gesture(BackGesture::Started, h.now + 5 * MS);
+    assert!(!scrub_start.consumed, "Back Started while open rail shows must not scrub gallery");
+    let back_idle = h.host.handle_back_gesture(BackGesture::Committed, h.now + 10 * MS);
+    assert!(back_idle.consumed && !back_idle.ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })));
+    assert!(!h.frame().panels.requested_toolbar_stamp, "Back on idle open rail closes it without going to gallery");
+
+    begin_drag(&mut h, 65, 28.0);
+    let esc_out = h.host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, h.now + 10 * MS);
+    let esc_acts: Vec<_> = esc_out.into_ui_actions().collect();
+    h.apply(esc_acts);
+    assert!(!h.host.has_pointer_capture() && (h.snap.brush.brush.diameter - 28.0).abs() < 1e-2, "Escape mid-drag rolls back");
+
+    begin_drag(&mut h, 66, 30.0);
+    let mut blur_out = crate::UiEventOutcome::default();
+    h.host.dismiss_all_popups(&mut blur_out);
+    let blur_acts: Vec<_> = blur_out.into_ui_actions().collect();
+    h.apply(blur_acts);
+    let _ = h.session.input(layer_ui::UiInput::Blur).unwrap();
+    h.publish();
+    assert!(!h.host.has_pointer_capture(), "blur releases rail capture");
+    assert!((h.snap.brush.brush.diameter - 30.0).abs() < 1e-2, "blur rolls back held drag to 30.0 (got {})", h.snap.brush.brush.diameter);
+
+    begin_drag(&mut h, 67, 32.0);
+    h.viewport = [869.0, 411.0];
+    let _ = h.session.set_viewport(h.viewport, h.viewport.map(|v| v as u32));
+    h.publish();
+    let _ = h.frame();
+    assert!(!h.host.has_pointer_capture(), "rotation mid-drag releases capture");
+    assert!((h.snap.brush.brush.diameter - 32.0).abs() < 1e-2, "rotation mid-drag rolls back to 32.0 (got {})", h.snap.brush.brush.diameter);
 }

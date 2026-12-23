@@ -327,7 +327,25 @@ impl Component for CapyComponent {
                         if in_settings_bar { R::bar_slider(ev.source) } else { R::slider(ev.source, *vertical) },
                         None,
                     ),
-                    P::Slider { vertical, surface: crate::panels::SliderSurface::Scrub, .. } => (R::scrub_slider(ev.source, *vertical), None),
+                    P::Slider { id, vertical, surface: crate::panels::SliderSurface::Scrub, .. } => {
+                        let tap = match id {
+                            crate::SliderId::ToolbarSize(_) => Some(layer_ui::ToolbarNumericBinding::BrushSize),
+                            crate::SliderId::ToolbarStrength(_) => Some(layer_ui::ToolbarNumericBinding::BrushStrength),
+                            _ => None,
+                        }
+                        .and_then(|binding| {
+                            let snap = ctx.snapshot()?;
+                            let bound = snap.controls.resolve_toolbar_slider(binding)?;
+                            bound.reset.map(|_| T::CONTROL.keyed(ctk::hash_key((
+                                "toolbar-slider",
+                                hit.mount,
+                                id,
+                                snap.brush.toolbar_context,
+                                bound.field.id,
+                            ))))
+                        });
+                        (R::scrub_slider(ev.source, *vertical), tap)
+                    }
                     P::NumericReadout { bar_track, .. } => {
                         if ctx.state().panels.is_editing_part(hit.mount, part, ctx.focused()) {
                             (R::text_selection(ev.source), Some(T::TEXT))
@@ -693,6 +711,7 @@ impl Component for CapyComponent {
     ) -> Option<Update<AppIntent>> {
         match self {
             Self::Header(_) => header::accessibility_action(ctx, req),
+            Self::PhoneSliders(_) => crate::phone::sliders_accessibility_action(ctx, req),
             Self::CollapsedColumn(id, _) => a11y::panels::action_collapsed_column(*id, ctx, req),
             component @ (Self::Group(..) | Self::Drawer(..)) => a11y::panels::action_dock_surface(component.key(), ctx, req),
             Self::Bubble(b) => bubbles::accessibility_action(b.id, ctx, req),

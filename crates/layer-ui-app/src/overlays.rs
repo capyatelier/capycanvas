@@ -1054,6 +1054,10 @@ pub(crate) fn open_menu(
         anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
     if opened {
+        let reduced = state.motion.reduced_motion();
+        if state.phone.dismiss_slider_preview_at(input_ns, reduced) || state.panels.dismiss_all_toolbar_previews() {
+            out.needs_rebuild = true;
+        }
         state.popups.prefer_submenu_pages(pages);
         if let Some(lane) = state.phone.cancel_pager_for_popup() {
             let mut ev_ctx = CapyEventCtx::new(state, &[], components.focused_node(), input_ns);

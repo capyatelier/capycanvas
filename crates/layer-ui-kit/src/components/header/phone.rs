@@ -11,8 +11,8 @@ use layer_ui::{
     TileStyle, ToolbarNumericBinding,
 };
 use crate::components::brush_slider::{
-    BrushSliderGeometry, BrushSliderPreviewSpec, PhoneEdgeSliderLayout,
-    paint_brush_slider_preview, paint_phone_edge_slider_layout,
+    BrushSliderGeometry, BrushSliderPreviewMountSpec, BrushSliderPreviewSpec,
+    PhoneEdgeSliderLayout, mount_brush_slider_preview, paint_phone_edge_slider_layout,
 };
 use crate::components::phone_sheet::{paint_phone_grid_content, phone_grid_radii};
 use crate::bounds_to_rect;
@@ -36,6 +36,8 @@ pub enum PhonePart {
     Tile(u32),
     Slider(usize),
     SliderTrack(usize),
+    SliderPreview,
+    SliderBookmark(usize),
     WindowControl(WindowControlButton),
 }
 
@@ -184,6 +186,8 @@ pub struct PhoneSliderMountEntry<'a> {
 
 pub struct PhoneSliderPreviewMount<'a> {
     pub index: usize,
+    pub generation: u64,
+    pub show_bookmark: bool,
     pub stamp_texture: Option<(u64, u32, u32, f32, f32)>,
     pub localizer: &'a Localizer,
 }
@@ -386,6 +390,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
     out.set_root_transform(content.root_transform);
 
     let mut painted = Rect::ZERO;
+    let mut hit_layouts = active_layouts;
     out.with_transform(content.root_transform, |out| {
         out.with_effect(content.effect, |out| {
             for (index, entry) in content.entries.iter().enumerate() {
@@ -403,27 +408,30 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                 } else {
                     active_layout.with_rest_envelope(&phone_slider_layout(layout, entry.rest_rect, entry.fill))
                 };
-                if !hit_layout.track_peek_hit.is_empty() {
-                    let track_hit = controls.hit(PhonePart::SliderTrack(index));
-                    out.hit_unconditional(hit_layout.track_peek_hit, track_hit);
-                }
+                hit_layouts[index] = hit_layout;
                 let part = PhonePart::Slider(index);
                 let a11y_rect = entry.rect.intersect(viewport);
-                let state = controls.button(part, true).bind_split(
-                    out,
-                    owner,
-                    hit_layout.touch_thumb_hit,
-                    hit_layout.drawn_thumb,
-                    ButtonParent::Node(PHONE_BAR_NODE_ID),
-                    || {
-                        let mut node = Node::new(Role::Slider);
-                        node.set_author_id(format!("phone-slider-{index}"));
-                        node.set_label(entry.title);
-                        node.set_value(entry.value_text);
-                        node.set_bounds(ak_rect(a11y_rect));
-                        node
-                    },
-                );
+                let state = out.with_exclusive_touch(|out| {
+                    if !hit_layout.track_peek_hit.is_empty() {
+                        let track_hit = controls.hit(PhonePart::SliderTrack(index));
+                        out.hit_unconditional(hit_layout.track_peek_hit, track_hit);
+                    }
+                    controls.button(part, true).bind_split(
+                        out,
+                        owner,
+                        hit_layout.touch_thumb_hit,
+                        hit_layout.drawn_thumb,
+                        ButtonParent::Node(PHONE_BAR_NODE_ID),
+                        || {
+                            let mut node = Node::new(Role::Slider);
+                            node.set_author_id(format!("phone-slider-{index}"));
+                            node.set_label(entry.title);
+                            node.set_value(entry.value_text);
+                            node.set_bounds(ak_rect(a11y_rect));
+                            node
+                        },
+                    )
+                });
                 paint_phone_edge_slider_layout(
                     out,
                     theme,
@@ -441,26 +449,47 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
             && let Some(Some(entry)) = content.entries.get(preview.index)
             && !entry.rect.is_empty()
         {
-            let scope = out.begin_overlay();
-            let _ = paint_brush_slider_preview(
+            let bookmarked = entry.bookmarks.iter().any(|b| b.selected);
+            let bm_part = PhonePart::SliderBookmark(preview.index);
+            let bm_probe = LocalHit::probe(mount, bm_part.key());
+            let bm_state = out.interaction_for_owned(&owner, &bm_probe, Some(bm_part.node()));
+            let card_hit = controls.hit(PhonePart::SliderPreview);
+            let opener = hit_layouts[preview.index]
+                .track_peek_hit
+                .union(hit_layouts[preview.index].touch_thumb_hit);
+            let _ = mount_brush_slider_preview(
                 out,
                 theme,
-                &BrushSliderPreviewSpec {
-                    control: PhoneLayout::SLIDERS[preview.index],
-                    tile_style: TileStyle::Medium,
-                    axis: Axis::Vertical,
-                    value: entry.value,
-                    handle_rect: active_layouts[preview.index].drawn_thumb,
-                    strip_rect: entry.rect,
-                    viewport,
-                    free_rect: Some(phone_slider_preview_free_rect(layout)),
-                    stamp_texture: preview.stamp_texture,
-                    bookmarked: entry.bookmarks.iter().any(|b| b.selected),
-                    bookmark_state: Interaction::default(),
-                    localizer: preview.localizer,
+                &BrushSliderPreviewMountSpec {
+                    preview: BrushSliderPreviewSpec {
+                        control: PhoneLayout::SLIDERS[preview.index],
+                        tile_style: TileStyle::Medium,
+                        axis: Axis::Vertical,
+                        value: entry.value,
+                        handle_rect: active_layouts[preview.index].drawn_thumb,
+                        strip_rect: entry.rect,
+                        viewport,
+                        free_rect: Some(phone_slider_preview_free_rect(layout)),
+                        stamp_texture: preview.stamp_texture,
+                        show_bookmark: preview.show_bookmark,
+                        bookmarked,
+                        bookmark_state: bm_state,
+                        localizer: preview.localizer,
+                    },
+                    generation: preview.generation,
+                    opener,
+                },
+                card_hit,
+                |out, painted, label| {
+                    let _ = controls.button(bm_part, true).bind(
+                        out,
+                        owner,
+                        painted.rect,
+                        ButtonParent::Node(PHONE_BAR_NODE_ID),
+                        || ctk::a11y::labeled_button("slider-bookmark", label, painted.rect),
+                    );
                 },
             );
-            out.end_overlay(scope);
         }
     });
 
@@ -842,6 +871,8 @@ mod tests {
             effect: EffectId::ROOT,
             preview: Some(PhoneSliderPreviewMount {
                 index: 0,
+                generation: 1,
+                show_bookmark: true,
                 stamp_texture: None,
                 localizer: &loc,
             }),
@@ -981,11 +1012,11 @@ mod tests {
             let track_pt = [visible_x, size_rect.y + 8.0];
 
             assert_eq!(
-                controller.hit_test_press(&active_layouts, &rest_layouts, touch, thumb_pt, 0),
+                controller.hit_test_press(&active_layouts, &rest_layouts, touch, thumb_pt),
                 Some((0, crate::components::brush_slider::PhoneEdgeSliderHit::Thumb))
             );
             assert_eq!(
-                controller.hit_test_press(&active_layouts, &rest_layouts, touch, track_pt, 0),
+                controller.hit_test_press(&active_layouts, &rest_layouts, touch, track_pt),
                 Some((0, crate::components::brush_slider::PhoneEdgeSliderHit::Track))
             );
 

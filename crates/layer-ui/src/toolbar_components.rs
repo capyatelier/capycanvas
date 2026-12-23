@@ -652,8 +652,14 @@ pub const TOOLBAR_SLIDER_PAINT: ToolbarSliderPaint = ToolbarSliderPaint {
     radius: 4.,
 };
 
+pub const TOOLBAR_SLIDER_MOUSE_SLOP: f32 = 3.0;
+
+pub fn toolbar_slider_dragging_with_slop(moved: bool, delta: [f32; 2], slop: f32) -> bool {
+    moved || delta[0].hypot(delta[1]) >= slop
+}
+
 pub fn toolbar_slider_dragging(moved: bool, delta: [f32; 2]) -> bool {
-    moved || delta[0].hypot(delta[1]) >= 3.
+    toolbar_slider_dragging_with_slop(moved, delta, TOOLBAR_SLIDER_MOUSE_SLOP)
 }
 
 #[test]

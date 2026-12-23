@@ -20,7 +20,7 @@ pub(crate) enum SettingEditKind {
         preset: u32, stored_id: String, before_value: f32, latest_value: f32,
         before_values: Box<crate::brush_settings::BrushValues>, engine_gesture_id: u64,
     },
-    Setting { brush_preset: Option<u32>, before_value: f32 },
+    Setting { brush_preset: Option<(u32, bool)>, stored_id: Option<String>, before_value: f32 },
     VectorWidth { engine_gesture_id: u64 },
     Liquify,
 }
@@ -833,9 +833,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let latest_value = self.start_live_brush_edit(preset, &stored_id, before_value, initial_value, gid)?;
                 (SettingEditKind::LiveBrush { preset, stored_id, before_value, latest_value, before_values, engine_gesture_id: gid }, self.changed(regions::BRUSH, true))
             } else {
-                let brush_preset = (!non_brush).then_some(self.state.brush.preset);
-                let before_value = brush_preset
-                    .and_then(|_| tool_settings::value(self.engine.configured_brush(), tool_settings::stored(&setting_id, self.engine.configured_brush())))
+                let brush_preset = (!non_brush).then_some((self.state.brush.preset, self.is_erasing()));
+                let stored_id = (!non_brush)
+                    .then(|| tool_settings::stored(&setting_id, self.engine.configured_brush()).to_owned());
+                let before_value = stored_id
+                    .as_deref()
+                    .and_then(|id| tool_settings::value(self.engine.configured_brush(), id))
                     .or(before).unwrap_or(0.0);
                 let change = match initial_value {
                     Some(v) => {
@@ -845,7 +848,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     None => UiChange::default(),
                 };
-                (SettingEditKind::Setting { brush_preset, before_value }, change)
+                (SettingEditKind::Setting { brush_preset, stored_id, before_value }, change)
             }
         };
         if surface == ControlSurface::PhoneRails && let Some(before) = before {
@@ -908,7 +911,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             SettingEditKind::LiveBrush { preset, stored_id, before_value, latest_value, before_values, engine_gesture_id } => {
                 self.finish_live_brush_edit(preset, stored_id, before_value, value.unwrap_or(latest_value), *before_values, engine_gesture_id)
             }
-            SettingEditKind::Setting { brush_preset, before_value } => {
+            SettingEditKind::Setting { brush_preset, before_value, .. } => {
                 let is_drying = edit.setting_id == "drying_time";
                 match value {
                     Some(v) => {
@@ -952,11 +955,26 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_brush_settings();
                 regions::BRUSH
             }
-            SettingEditKind::Setting { brush_preset: Some(preset), before_value } => {
-                if self.state.brush.preset == preset { let _ = self.apply_tool_setting(edit.setting_id, before_value, false); }
+            SettingEditKind::Setting { brush_preset: Some((preset, erasing)), stored_id, before_value } => {
+                if let Some(stored_id) = stored_id {
+                    let _ = self.try_mutate_session(|m| {
+                        m.tools.set_override_for(preset, &stored_id, before_value, erasing, m.localization)
+                    });
+                    if self.state.brush.preset == preset && self.is_erasing() == erasing {
+                        let space = self.engine.document().composition().color.space;
+                        if let Ok(mut brush) = self.tools.brush_in_for(preset, space, erasing) {
+                            let _ = self.prepare_brush_tips(&mut brush, true);
+                            self.state.brush.diameter = brush.diameter;
+                            self.state.brush.opacity = brush.opacity;
+                            let _ = self.engine.set_brush(brush);
+                            let _ = self.apply_brush();
+                        }
+                        self.refresh_brush_settings();
+                    }
+                }
                 regions::BRUSH
             }
-            SettingEditKind::Setting { brush_preset: None, before_value } => {
+            SettingEditKind::Setting { brush_preset: None, before_value, .. } => {
                 let is_drying = edit.setting_id == "drying_time";
                 let _ = self.apply_tool_setting(edit.setting_id, before_value, false);
                 if is_drying { regions::BRUSH | regions::SETTINGS } else { regions::BRUSH | regions::DOCUMENT }

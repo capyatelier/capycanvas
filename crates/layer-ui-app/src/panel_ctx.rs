@@ -595,12 +595,6 @@ impl<'a> PanelContentContext<'a> {
         let hit = self.register_part(part);
         self.paint.hit_cursor(rect, cursor, hit)
     }
-    pub fn push_part_shaped_cursor(
-        &mut self, rect: Rect, shape: ctk_scene::ShapeKind, radii: Radii, cursor: CursorIcon, part: PanelPart,
-    ) -> Option<Rect> {
-        let hit = self.register_part(part);
-        self.paint.shaped_hit(rect, shape, radii, cursor, hit)
-    }
     pub fn declare(&mut self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) {
         self.paint.a11y_owned(Some(parent.unwrap_or(self.a11y_parent)), id, self.component_key(), node);
     }
@@ -637,6 +631,13 @@ impl<'a> PanelContentContext<'a> {
         paint(self);
         self.panel_clip = clip;
         self.paint.end_overlay(scope);
+    }
+
+    pub fn with_exclusive_touch<R>(&mut self, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let start = self.paint.hit_count();
+        let result = paint(self);
+        self.paint.mark_exclusive_touch_from(start);
+        result
     }
 
     pub fn with_scroll<R>(

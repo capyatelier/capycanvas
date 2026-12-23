@@ -2076,8 +2076,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let floating = self.floating_resize.take();
                 let workspace = self.workspace_drag.take();
                 self.workspace_tab_drag = None;
-                if self.cancel_active_live_slider() {
-                    reply.change = reply.change.merged(self.changed(regions::BRUSH, true));
+                let cancelled_setting = self.cancel_active_setting_edit();
+                if cancelled_setting != 0 {
+                    reply.change = reply.change.merged(self.changed(cancelled_setting, true));
                 }
                 if divider.is_some()
                     || floating.is_some()
@@ -8759,12 +8760,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.last_phone_sheet_sig = sheet_sig;
             self.state.phone.sheet_serial = self.state.phone.sheet_serial.wrapping_add(1).max(1);
             dirty |= regions::LAYOUT;
+            if sheet_sig.is_some() {
+                dirty |= self.invalidate_controls(control_offers::SurfaceMask::PHONE_RAILS);
+            }
         }
         let menu_sig = (self.state.phone.menu, self.state.phone.menu_navigation.current());
         if menu_sig != self.last_phone_menu_sig {
+            let menu_open = menu_sig.0;
             self.last_phone_menu_sig = menu_sig;
             self.state.phone.menu_serial = self.state.phone.menu_serial.wrapping_add(1).max(1);
             dirty |= regions::LAYOUT;
+            if menu_open {
+                dirty |= self.invalidate_controls(control_offers::SurfaceMask::PHONE_RAILS);
+            }
         }
         if self.phone_layout().is_some() { dirty } else { 0 }
     }
@@ -8797,7 +8805,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if regions & (regions::DOCUMENT|regions::BRUSH)!=0 {self.prepare_region_tools();}
         self.update_shader_idle();
-        self.update_toolbar_context();
+        regions |= self.update_toolbar_context();
         self.sync_phone_bound_sliders();
         self.note_tool();
         if regions & regions::CAMERA != 0 {
@@ -8975,13 +8983,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.tools.brush_in(id, self.engine.document().composition().color.space).ok()
         }).collect()
     }
-    fn update_toolbar_context(&mut self) {
+    fn update_toolbar_context(&mut self) -> u32 {
         let mut target = self.state.toolbar_context();
         target.generation = 0;
         if self.last_toolbar_context != Some(target) {
             self.last_toolbar_context = Some(target);
             self.state.toolbar_context_generation += 1;
-            let _ = self.invalidate_controls(
+            let dirty = self.invalidate_controls(
                 control_offers::SurfaceMask::PHONE_RAILS
                     | control_offers::SurfaceMask::TOOLBAR
                     | control_offers::SurfaceMask::TOOL_PANEL
@@ -8989,7 +8997,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     | control_offers::SurfaceMask::SETTINGS_BAR,
             );
             self.state.phone.slider = None;
+            return dirty;
         }
+        0
     }
     fn refresh_commands(&mut self) -> bool {
         #[cfg(test)]

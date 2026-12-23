@@ -352,10 +352,6 @@ pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, stat
         ctk::hash_key("phone-name-bar-wake"),
         state.phone.pager.name_bar.borrow().wake_at_ns().map(|at| (at, ctk::Update::consumed().with_rebuild())),
     );
-    components.schedule(
-        ctk::hash_key("phone-slider-peek-wake"),
-        state.phone.sliders.wake_at_ns().map(|at| (at, ctk::Update::consumed().with_rebuild())),
-    );
 }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, u32, CapyTheme);
 
@@ -1010,7 +1006,10 @@ impl WorkspaceHost {
         self.state.workspace.zoom.is_open().then(|| ctk::FocusScopeId::popover(self.state.workspace.zoom.generation()))
     }
     fn has_mounted_transient(&self) -> bool {
-        self.mounted_popover_scope().is_some() || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
+        self.mounted_popover_scope().is_some()
+            || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
+            || self.state.phone.has_open_slider_preview()
+            || self.state.panels.has_toolbar_preview()
     }
     fn input_layout_at(&mut self, seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> Option<Arc<LayoutTree>> {
         let layout = if seq == 0 { &self.state.layout } else { self.inputs.at(seq)? }.clone();
@@ -1219,7 +1218,7 @@ impl WorkspaceHost {
     }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
         let reduced = self.state.motion.reduced_motion();
-        let peek_closed = self.state.phone.dismiss_slider_peek(now_ns, reduced);
+        let peek_closed = self.state.phone.dismiss_slider_preview_at(now_ns, reduced);
         let focused = self.components.focused_node();
         let (changed, lost) = {
             let mut ctx = CapyEventCtx::new(&mut self.state, &[], focused, now_ns);
@@ -1245,6 +1244,11 @@ impl WorkspaceHost {
     }
     pub fn dismiss_transient(&mut self, generation: Option<u64>) -> UiEventOutcome {
         let (mut changed, bar_closed) = self.state.panels.dismiss_transient(generation);
+        let phone_mount = self.components.mount_id(&ComponentKey::PhoneSliders);
+        if generation.is_none_or(|g| phone_mount.is_some_and(|m| self.state.phone.slider_preview_generation(m) == g)) {
+            let reduced = self.state.motion.reduced_motion();
+            changed |= self.state.phone.dismiss_slider_preview(reduced);
+        }
         changed |= self.state.workspace.zoom.dismiss(generation)
             | crate::brush_settings::dismiss(&mut self.state, generation);
         let mut out = UiEventOutcome::default();
@@ -1281,6 +1285,19 @@ impl WorkspaceHost {
         out
     }
     pub fn dismiss_all_popups(&mut self, out: &mut UiEventOutcome) {
+        let captured = self.components.captured_owner();
+        let cancel_slider = matches!(captured, Some(ComponentKey::PhoneSliders))
+            || captured.and_then(|key| self.components.mount_id(&key))
+                .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount));
+        if cancel_slider {
+            let mut win = WindowOutcome::default();
+            let now_ns = self.state.phone.last_now_ns();
+            let focused = self.components.focused_node();
+            ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win,
+                |s| CapyEventCtx::new(s, &[], focused, now_ns));
+            self.inputs.release();
+            self.merge_outcome(win, now_ns, out);
+        }
         if self.state.dismiss_all_popups(&mut self.components) {
             self.reconcile_closed_menu(&mut WindowOutcome::default());
             out.needs_rebuild = true;
@@ -1479,7 +1496,7 @@ impl WorkspaceHost {
         let phone = self.phone_layout()?;
         let insets = [phone.insets[0].max(phone.safe_area[0]), phone.insets[2].max(phone.safe_area[2])];
         let blocked = phone
-            .edge_mask_for_fills(snap.phone_sliders_visible(phone), snap.phone_slider_fills())
+            .edge_mask_for_fills(snap.phone_sliders_visible(phone), self.state.phone.slider_fills(snap))
             .blocked_rects()
             .into_iter()
             .map(layer_ui_kit::bounds_to_rect)
@@ -1512,7 +1529,7 @@ impl WorkspaceHost {
             .android_exclusion_rects_for_fills(
                 snap.phone_exclusions_blocked(),
                 snap.phone_sliders_visible(phone),
-                snap.phone_slider_fills(),
+                self.state.phone.slider_fills(snap),
                 self.state.last_scale.max(0.5),
             )
             .into_iter()
@@ -2567,12 +2584,19 @@ impl WorkspaceHost {
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
         let captured = self.components.captured_owner();
+        let slider_captured = matches!(captured, Some(ComponentKey::PhoneSliders))
+            || captured.and_then(|key| self.components.mount_id(&key))
+                .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount));
+        let modal_opened = (crate::overlays::modal_open(&next)
+            && !self.state.snapshot.as_deref().is_some_and(crate::overlays::modal_open))
+            || (next.command_search.is_some()
+                && !self.state.snapshot.as_deref().is_some_and(|s| s.command_search.is_some()));
         let cancel_workspace = workspace_changed && (self.components.has_mounted_contact()
+            || slider_captured
             || matches!(captured, Some(ComponentKey::Workspace | ComponentKey::Group(..) | ComponentKey::Drawer(..))));
-        let cancel_toolbar = toolbar_context_changed && (
-            captured.and_then(|key| self.components.mount_id(&key))
-                .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount))
-            || (matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
+        let cancel_toolbar = (toolbar_context_changed || modal_opened) && (
+            slider_captured
+            || (toolbar_context_changed && matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
         );
         let active_bar_ctx = |snap: &UiSnapshot, command: bool| {
             let slot = if command { layer_ui::CanvasBarSlot::Command } else { layer_ui::CanvasBarSlot::Settings };
@@ -2609,8 +2633,10 @@ impl WorkspaceHost {
             toolbar_changed |= canceled.needs_rebuild;
             self.inputs.release();
         }
-        if toolbar_context_changed {
+        if workspace_changed || toolbar_context_changed {
             toolbar_changed |= self.state.panels.invalidate_brush_context();
+        } else if modal_opened {
+            toolbar_changed |= self.state.panels.dismiss_all_toolbar_previews();
         }
         if self.pending_layer_context.is_some()
             && self.state.snapshot.as_deref().and_then(crate::popup::active_document_id_str) != crate::popup::active_document_id_str(&next)
@@ -2727,24 +2753,12 @@ impl WorkspaceHost {
             };
             layout = current;
         }
-        let background_touch = self.components.is_background_touch(&event);
+        let background_touch = self.components.is_background_touch(&event) || self.components.is_exclusive_secondary_touch(&event);
         let scrollbar_changed = if background_touch { false } else { self.state.shell.observe_input_device(event.source) };
-        let mut peek_dismissed = false;
         let origin = if down {
             if !background_touch {
                 self.pending_layer_context = None;
                 self.sync_popup_viewport(layout.usable_viewport);
-                let on_slider = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets)
-                    .is_some_and(|(routed, _)| matches!(
-                        layout.parts.phone(routed.target),
-                        Some(layer_ui_kit::components::header::phone::PhonePart::Slider(_) | layer_ui_kit::components::header::phone::PhonePart::SliderTrack(_))
-                    ))
-                    || layout.snapshot.as_deref().zip(layout.resolved.as_deref().and_then(|r| r.phone.as_ref()))
-                        .is_some_and(|(snap, phone)| self.state.phone.press_hits_slider(snap, phone, &event));
-                if !on_slider {
-                    let reduced = self.state.motion.reduced_motion();
-                    peek_dismissed = self.state.phone.dismiss_slider_peek(event.now_ns, reduced);
-                }
             }
             None
         } else { self.inputs.captured_for(lane).cloned() };
@@ -2769,7 +2783,7 @@ impl WorkspaceHost {
             self.components.clear_double_click();
             return snapped.unwrap_or_default();
         }
-        win.needs_rebuild |= scrollbar_changed || peek_dismissed;
+        win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
         self.begin_chrome_contact(contact.as_ref());
         let mut out = self.finish_outcome(win, now_ns);

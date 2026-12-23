@@ -4093,16 +4093,17 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
             })
             .expect("slider:size");
         let cx = slider.x + slider.width * 0.5;
-        let cy = slider.y + slider.height * 0.5;
-        let span = (if vertical { slider.height } else { slider.width } * 0.42).min(120.0);
-        let down = host.touch_event(1, ContactPhase::Down, [cx, cy], viewport, 1_000_000);
+        let cy = if vertical { slider.max_y() - 1.5 } else { slider.y + slider.height * 0.5 };
+        let start = if vertical { [cx, cy] } else { [slider.x + 1.5, cy] };
+        let span = (if vertical { slider.height - 3.0 } else { slider.width - 3.0 }).min(120.0);
+        let down = host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000);
         assert!(down.consumed);
         let mut clamped_steps = 0usize;
         let mut prev_val = None;
         for i in 1..=100 {
             let p = i as f32 / 100.0;
             let offset = span * (std::f32::consts::PI * p).sin();
-            let point = if vertical { [cx, cy - offset] } else { [cx + offset, cy] };
+            let point = if vertical { [start[0], start[1] - offset] } else { [start[0] + offset, start[1]] };
             let mv = host.touch_event(1, ContactPhase::Move, point, viewport, 1_000_000 + i as u64 * 10_000_000);
             if mv.ui_actions().next().is_none() && prev_val.is_some() {
                 clamped_steps += 1;
@@ -4111,7 +4112,7 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
                 prev_val = Some(format!("{a:?}"));
             }
         }
-        let _ = host.touch_event(1, ContactPhase::Up, [cx, cy], viewport, 2_000_000_000);
+        let _ = host.touch_event(1, ContactPhase::Up, start, viewport, 2_000_000_000);
         assert!(
             prev_val.is_some(),
             "scale={scale}: dragging the size slider produced no actions (slider={slider:?}, span={span})"

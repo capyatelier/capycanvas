@@ -670,6 +670,15 @@ impl PanelRegistry {
     pub(crate) fn has_toolbar_contact(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_some_and(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_toolbar_contact()))
     }
+    pub(crate) fn has_toolbar_preview(&self) -> bool {
+        self.instances.values().any(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_preview()))
+    }
+    pub(crate) fn dismiss_all_toolbar_previews(&mut self) -> bool {
+        self.instances.values_mut().fold(false, |changed, instance| changed | match &mut instance.body {
+            PanelBody::Toolbar(t) => t.dismiss_preview(),
+            _ => false,
+        })
+    }
     pub(crate) fn palettes_history_expanded(&self, slot: PanelSlot) -> bool {
         self.instances.values().any(|i| i.slot == slot && matches!(&i.body, PanelBody::Palettes(p) if p.history_expanded()))
     }
