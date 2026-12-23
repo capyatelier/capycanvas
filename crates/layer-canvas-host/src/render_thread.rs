@@ -81,6 +81,11 @@ pub struct SurfaceProbeInfo {
     pub swap_chain_addresses: Vec<String>,
 }
 
+fn surface_validation_failure(watch: &layer_host::DeviceWatch) -> String {
+    let cause = watch.failure().unwrap_or_else(|| "the device reported no error".into());
+    format!("Canvas surface validation failed: {cause}")
+}
+
 struct ComposedDraw {
     base: (wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture, Vec<[u32; 4]>),
     base_damage: Vec<[u32; 4]>,
@@ -5025,9 +5030,7 @@ impl Worker {
                     self.configure_surface();
                     Ok(None)
                 }
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    Err("Wayland surface validation failed".into())
-                }
+                wgpu::CurrentSurfaceTexture::Validation => Err(surface_validation_failure(&self.watch)),
             },
             WorkerSurface::Offscreen { texture, .. } => {
                 Ok(texture.clone().map(AcquiredCanvasTarget::Offscreen))

@@ -1295,6 +1295,13 @@ fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_th
 }
 
 #[test]
+fn a_surface_validation_failure_names_the_device_error_behind_it() {
+    let watch = layer_host::DeviceWatch::default();
+    watch.report_lost("Canvas GPU stopped (Unknown): counter sample buffer refused");
+    assert_eq!(surface_validation_failure(&watch), "Canvas surface validation failed: Canvas GPU stopped (Unknown): counter sample buffer refused");
+}
+
+#[test]
 fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet() {
     use layer_core::authored::{Occurrence, OccurrenceContent, PaintSource, PortableId};
     let (mut worker, commands, _chrome, _reply) = channels(Default::default());
