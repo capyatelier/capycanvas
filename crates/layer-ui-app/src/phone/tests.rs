@@ -11924,3 +11924,38 @@ fn insert_tools_rows_space_the_icon_equally_from_the_row_edge_and_the_label() {
         assert!((before - after).abs() <= 0.5, "{viewport:?} row {row:?} icon {icon:?} label {text:?}: {before} before vs {after} after");
     }
 }
+
+#[test]
+fn insert_tools_header_buttons_match_the_other_phone_page_headers() {
+    use crate::dialogs::DialogItem;
+    use layer_ui::DialogHeaderAction;
+    fn header_button(h: &mut PhoneHarness, action: DialogHeaderAction, label: &str) -> (ctk_scene::Rect, [f32; 2], bool) {
+        let built = h.frame();
+        let layout = h.host.latest_layout();
+        let rect = layout.hits.iter().find_map(|(rect, hit)| {
+            layout.parts.form_part(*hit).filter(|p| p.item == DialogItem::Header(action)).map(|_| *rect)
+        }).unwrap_or_else(|| panic!("{action:?} header button"));
+        let text = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == label && rect.contains([run.rect.x + 1.0, run.rect.y + 1.0]) => Some(run.rect),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label} label"));
+        let filled = built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect: r, .. } if *r == rect));
+        (rect, [text.x - rect.x, rect.max_x() - text.max_x()], filled)
+    }
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut prefs = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        prefs.apply([UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }]);
+        let done = header_button(&mut prefs, DialogHeaderAction::Close, "Done");
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+        let picker = h.snap.tool_picker.clone().unwrap();
+        let add = header_button(&mut h, DialogHeaderAction::Primary, &picker.confirm_label);
+        let cancel = header_button(&mut h, DialogHeaderAction::Cancel, "Cancel");
+        for (name, (rect, pad, filled)) in [("confirm", add), ("cancel", cancel)] {
+            assert!(filled, "{viewport:?} {name} has a fill like Done");
+            assert_eq!((rect.y, rect.height), (done.0.y, done.0.height), "{viewport:?} {name} {rect:?} sits like Done {:?}", done.0);
+            assert!((pad[0] - pad[1]).abs() <= 0.5 && (pad[0] - done.1[0]).abs() <= 0.5, "{viewport:?} {name} label pad {pad:?} vs Done {:?}", done.1);
+        }
+        assert_eq!(viewport[0] - add.0.max_x(), viewport[0] - done.0.max_x(), "{viewport:?} confirm keeps Done's edge inset");
+    }
+}

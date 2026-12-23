@@ -905,8 +905,8 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, loc, theme, missing_images) });
 }
 
-fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
-    controls: &mut ChromeMount<O, OverlayPart<A, I>>, button: &PageButton<'p, I>, theme: &CapyTheme, pane: bool,
+fn header_button<'p, A, I: Copy + Hash>(
+    hit: &mut impl FnMut(OverlayPart<A, I>) -> LocalHit, button: &PageButton<'p, I>, theme: &CapyTheme, pane: bool,
 ) -> DialogHeaderButton<'p, CapyButton> {
     let header = if pane { CapyButton::PaneHeader } else { CapyButton::Header };
     let part = OverlayPart::Form(button.item);
@@ -920,7 +920,7 @@ fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
         PageButtonKind::Close => (Some(theme.metrics.icons.window_close), CapyButton::WindowClose, (f.header_button - f.close_diameter) * 0.5),
         PageButtonKind::Search { active } => (Some("system-search-symbolic"), if active { CapyButton::Raised } else { header }, 0.0),
     };
-    DialogHeaderButton { label: button.label, icon, inset, class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
+    DialogHeaderButton { label: button.label, icon, inset, class, node: part.node().expect("form parts have nodes"), hit: hit(part), enabled: button.enabled }
 }
 
 struct PageHeader<'p, I> {
@@ -939,15 +939,25 @@ struct PageSurface {
 }
 
 fn paint_page_header<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
-    ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, rect: Rect,
+    ctx: &mut PaintCtx<'_, LocalHit, O>, owner: O, hit: &mut impl FnMut(OverlayPart<A, I>) -> LocalHit, rect: Rect,
     PageHeader { title, subtitle, dialog, buttons: [start, end], pane }: PageHeader<'p, I>, style: &ctk::DialogStyle, theme: &CapyTheme,
 ) {
     let pad = ((rect.height - theme.metrics.form.header_button) * 0.5).max(0.0);
     let bar = Rect::new(rect.x + pad, rect.y + pad, (rect.width - pad * 2.0).max(0.0), rect.height - pad * 2.0);
-    let (start, end) = (start.map(|b| header_button(controls, b, theme, pane)), end.map(|b| header_button(controls, b, theme, pane)));
+    let (start, end) = (start.map(|b| header_button(hit, b, theme, pane)), end.map(|b| header_button(hit, b, theme, pane)));
     let style = if pane { ctk::DialogStyle { heading_color: theme.palette.view_foreground, ..*style } } else { *style };
     let opacity = theme.backdrop_content_opacity(ctx, ("header", pane));
-    ctx.with_opacity(opacity, |ctx| DialogHeaderBar { title, subtitle, start, end, dialog, owner: controls.owner }.paint(ctx, theme, &style, bar));
+    ctx.with_opacity(opacity, |ctx| DialogHeaderBar { title, subtitle, start, end, dialog, owner }.paint(ctx, theme, &style, bar));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_page_header_bar<O: Copy + Eq + Hash, A, I: Copy + Hash, K>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>, parts: &mut ctk::PartTable<OverlayPart<A, I>>, owner: O, mount: MountId,
+    dialog: NodeId, page: &PageDialog<'_, I, K>, rect: Rect, theme: &CapyTheme,
+) {
+    let style = theme.dialog_style(page.class, ctx.tone, Interaction::NONE);
+    let header = PageHeader { title: page.title, subtitle: page.subtitle, dialog, buttons: [page.start.as_ref(), page.end.as_ref()], pane: false };
+    paint_page_header(ctx, owner, &mut |part| reg_overlay(parts, mount, part), rect, header, &style, theme);
 }
 
 fn alert_response(class: CapyButton) -> CapyButton {
@@ -1184,7 +1194,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         ctx.declare(r).shape(style.shape).radii(Radii::new(radius, 0.0, 0.0, radius)).fill(sidebar).finish();
         ctx.declare(Rect::new(r.max_x() - 1.0, r.y, 1.0, r.height)).fill(c.sidebar_border).finish();
         let bar = Rect::new(r.x, r.y, r.width - 1.0, header);
-        paint_page_header(ctx, controls, bar, PageHeader { title: side.title, subtitle: None, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
+        paint_page_header(ctx, owner, &mut |part| controls.hit(part), bar, PageHeader { title: side.title, subtitle: None, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
         let mut top = bar.max_y() + f.sidebar_pad;
         if let Some(search) = &side.bar {
             let width = (r.width - 2.0 * f.nav_row_margin).max(0.0);
@@ -1201,7 +1211,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         let chrome = PageChrome::of(page, theme);
         let header = chrome.header;
         if !chrome.plain {
-            paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header),
+            paint_page_header(ctx, owner, &mut |part| controls.hit(part), Rect::new(pane.x, pane.y, pane.width, header),
                 PageHeader { title: page.title, subtitle: page.subtitle, dialog, buttons: [page.start.as_ref(), page.end.as_ref()], pane: false }, style, theme);
         }
         let footer = chrome.footer(ctx, page, theme, pane.width);

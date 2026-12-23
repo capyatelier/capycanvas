@@ -1094,15 +1094,6 @@ fn overlay_reg(parts: &mut ctk::PartTable<OverlayPart>, mount: MountId, part: Ov
     parts.register_hit(mount, part.part_key(), part)
 }
 
-fn phone_header_btn<'a>(
-    b: &layer_ui_kit::components::header::overlays::PageButton<'a, DialogItem>,
-    parts: &mut ctk::PartTable<OverlayPart>, mount: MountId,
-) -> ctk::DialogHeaderButton<'a, layer_ui_kit::CapyButton> {
-    let p = OverlayPart::Form(b.item);
-    let node = p.node().expect("btn node");
-    ctk::DialogHeaderButton { label: b.label, icon: b.icon, inset: 0.0, class: b.class, node, hit: overlay_reg(parts, mount, p), enabled: b.enabled }
-}
-
 fn phone_alert_motion(
     out: &mut CapyPaintCtx<'_>,
     phone: &layer_ui::PhoneLayout,
@@ -1196,12 +1187,10 @@ fn build_phone_popup(
             let pad = theme.metrics.form.sheet_margin;
             let inner_w = (safe.width - pad * 2.0).max(layer_ui::PhoneLayout::TILE_SIZE);
             let card_hit = overlay_reg(&mut parts, mount, OverlayPart::DialogCard);
-            let style = ctk::DialogCatalog::dialog_style(theme, layer_ui_kit::CapyDialog::Sheet, out.tone, ctk::Interaction::NONE);
             layer_ui_kit::components::phone_sheet::paint_edge_sheet(out, theme, &sample, None, ctk_scene::GlassMode::CanvasBlur, |out, _| {
                 out.hit_unconditional(full, card_hit);
-                let hdr_r = Rect::new(safe.x + pad, safe.y, inner_w, theme.metrics.form.header_height);
-                let (start, end) = (top.start.as_ref().map(|b| phone_header_btn(b, &mut parts, mount)), top.end.as_ref().map(|b| phone_header_btn(b, &mut parts, mount)));
-                ctk::DialogHeaderBar { title: top.title, subtitle: top.subtitle, start, end, dialog, owner: ComponentKey::Popups }.paint(out, theme, &style, hdr_r);
+                let hdr_r = Rect::new(safe.x, safe.y, safe.width, theme.metrics.form.header_height);
+                layer_ui_kit::components::header::overlays::paint_page_header_bar(out, &mut parts, ComponentKey::Popups, mount, dialog, &top, hdr_r, theme);
                 let max_cols = phone.max_cols.max(1);
                 let content_top = hdr_r.max_y() + theme.metrics.spacing.sm;
                 let content_r = Rect::new(safe.x + pad, content_top, inner_w, (safe.max_y() - content_top).max(0.0));
