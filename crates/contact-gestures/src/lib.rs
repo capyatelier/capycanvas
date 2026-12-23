@@ -324,6 +324,7 @@ impl Contacts {
     pub fn repeat_fingers(&self) -> usize { self.points.len() }
     pub fn moved(&self) -> bool { self.chord.moved }
     pub fn peak(&self) -> usize { self.chord.peak }
+    pub fn first_down_ns(&self) -> u64 { self.chord.first_ns }
     pub fn contact_position(&self, id: u64) -> Option<[f32; 2]> { self.points.iter().find(|p| p.id == id).map(|p| p.position) }
     pub fn contact_origin(&self, id: u64) -> Option<[f32; 2]> { self.points.iter().find(|p| p.id == id).map(|p| p.origin) }
     pub fn rebase_origin(&mut self, id: u64, pos: [f32; 2]) {

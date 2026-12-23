@@ -227,8 +227,10 @@ the finger, so the finger does not hide it. The sampled point and the magnified
 view stay centered on the finger's contact, including when the loupe is clamped
 at a viewport edge; the crosshair at the loupe's center marks that contact. Pen
 and mouse sample at the pointer. Lifting accepts.
-A second finger toggles visible/selected-layer sampling when a paintable layer
-is selected. A fine stacked-layer mark above and to the right of the crosshair indicates raw layer
+A second finger that lands before the held finger moves past touch slop closes
+the picker without picking a color, and both fingers navigate the canvas. After
+that move, a second finger toggles visible/selected-layer sampling when a
+paintable layer is selected. A fine stacked-layer mark above and to the right of the crosshair indicates raw layer
 sampling, whether changed by touch or the Source dropdown. Changing source keeps
 the settings drawer open. Hold timing, movement slop and sequence
 ownership belong to each client; sampling, preview, acceptance and cancellation belong

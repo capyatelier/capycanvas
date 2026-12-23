@@ -1879,6 +1879,45 @@ fn a_finger_joining_a_pending_pinch_moves_the_canvas_only_from_the_join() {
 }
 
 #[test]
+fn a_second_finger_after_the_hold_loupe_navigates_until_the_first_finger_moves() {
+    let mut missed = Vec::new();
+    for platform in [Platform::Web, Platform::Ios, Platform::Android, Platform::Gtk] {
+        for (second_ms, premove, frames) in [(380u64, 0f32, true), (450, 0., true), (450, 0., false), (460, 12., true)] {
+            let mut s = session(platform);
+            let (zoom, colors, checkpoint, tool) = (s.state.camera.zoom, s.state.colors.clone(), s.engine.checkpoint(), s.state.layer_tools.tool);
+            finger(&mut s, 10, ContactPhase::Down, [525., 400.], 0);
+            let mut t = 0;
+            while frames && t + 16 < second_ms { t += 16; pinch_frame(&mut s, t); }
+            if !s.renderer_mut().sample_requests.is_empty() {
+                picker_reply(&mut s, [0.2, 0.5, 0.1, 1.]);
+                pinch_frame(&mut s, t + 1);
+            }
+            if premove > 0. {
+                for i in 1..=4 { finger(&mut s, 10, ContactPhase::Move, [525. - premove * i as f32 / 4., 400.], t + 1 + i); }
+            }
+            let a0 = 525. - premove;
+            finger(&mut s, 11, ContactPhase::Down, [675., 400.], second_ms);
+            for i in 1..=30u64 {
+                let grow = 75. * i as f32 / 30.;
+                finger(&mut s, 10, ContactPhase::Move, [a0 - grow, 400.], second_ms + i * 8);
+                finger(&mut s, 11, ContactPhase::Move, [675. + grow, 400.], second_ms + 4 + i * 8);
+                pinch_frame(&mut s, second_ms + 6 + i * 8);
+            }
+            let ratio = s.state.camera.zoom / zoom;
+            let picking = s.eyedropper.picking.previous.is_some();
+            finger(&mut s, 10, ContactPhase::Up, [a0 - 75., 400.], second_ms + 300);
+            finger(&mut s, 11, ContactPhase::Up, [750., 400.], second_ms + 306);
+            pinch_frame(&mut s, second_ms + 320);
+            let navigates = premove == 0.;
+            let kept = s.state.colors == colors && s.engine.checkpoint() == checkpoint && s.state.layer_tools.tool == tool;
+            let ok = if navigates { (ratio - 300. / 150.).abs() < 1e-4 && !picking && kept } else { ratio == 1. && picking };
+            if !ok { missed.push(format!("{platform:?} second {second_ms} ms premove {premove} frames {frames}: zoom {ratio} picker {picking} colour and history kept {kept}")); }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+#[test]
 fn two_finger_tap_allows_12pt_single_member_drift_for_default_rebound_draw_and_disabled() {
     let mut default_undo = painted_session();
     let cam = default_undo.state.camera.clone();

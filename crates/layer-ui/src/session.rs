@@ -1410,6 +1410,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().shader_input();
         let mut reply = InputReply::default();
         if self.finger_input(&input, &mut reply)? { return Ok(reply); }
+        reply.change = reply.change.merged(self.release_held_picker(&input));
         let gesture = self.recognize_touch_gesture(&input);
         let mut contact = None;
         if self.workspace_transition && !matches!(input, UiInput::ReleaseKeys) {

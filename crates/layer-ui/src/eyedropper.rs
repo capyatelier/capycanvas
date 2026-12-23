@@ -62,6 +62,7 @@ pub(crate) struct Picking {
     pub position: Option<[f32; 2]>,
     pub published_point: [Option<[f32; 2]>; 2],
     pub touch: Option<u64>,
+    pub held_at: Option<[f32; 2]>,
     pub touch_offset: f32,
     pub finishing: bool,
     pub consumed: Vec<(crate::PointerKind, u64)>,

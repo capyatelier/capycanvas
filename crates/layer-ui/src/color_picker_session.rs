@@ -46,6 +46,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.eyedropper.picking.original = Some(self.state.display_colors().definition());
         self.eyedropper.picking.finishing = false;
         self.eyedropper.picking.touch = None;
+        self.eyedropper.picking.held_at = None;
         if self.eyedropper.layer && !self.picker_layer_available() {
             self.eyedropper.layer = false;
         }
@@ -242,12 +243,26 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.eyedropper.picking.consumed.push((PointerKind::Touch, id));
             }
             self.eyedropper.picking.touch = Some(id);
+            self.eyedropper.picking.held_at = self.eyedropper.calibration.is_none().then_some(position);
             self.eyedropper.picking.touch_offset = self.eyedropper.finger_offset.unwrap_or_else(|| crate::finger_loupe_offset(None, self.surface_scale()));
             self.picker_position(position);
             let change = self.changed(regions::COLOR_PREVIEW | regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION, true);
             reply.change = reply.change.merged(change);
         }
         Ok(reply.change)
+    }
+
+    pub(super) fn release_held_picker(&mut self, input: &UiInput) -> UiChange {
+        let UiInput::Pointer { id, phase: ContactPhase::Down, kind: PointerKind::Touch, .. } = *input else { return UiChange::default() };
+        let picking = &self.eyedropper.picking;
+        let Some(held) = picking.touch.filter(|&touch| touch != id && picking.held_at.is_some() && !picking.finishing) else { return UiChange::default() };
+        let Some(position) = self.touch.contacts.contact_position(held) else { return UiChange::default() };
+        let down_ns = self.touch.contacts.first_down_ns();
+        self.cancel_picker();
+        self.eyedropper.picking.consumed.retain(|&contact| contact != (PointerKind::Touch, held));
+        self.touch.clear();
+        self.touch.sample(held, ContactPhase::Down, position, down_ns, self.interaction.touch_policy, true);
+        self.changed(regions::COLOR_PREVIEW | regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION, true)
     }
 
     pub(super) fn color_picker_input(
@@ -300,7 +315,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PointerKind::Touch => {
                         if self.eyedropper.picking.touch == Some(id) {
                             match phase {
-                                ContactPhase::Move => self.picker_position(position),
+                                ContactPhase::Move => {
+                                    let policy = contact_gestures::Policy::from(self.interaction.touch_policy);
+                                    self.eyedropper.picking.held_at = self.eyedropper.picking.held_at.filter(|&at| !policy.moved_past(at, position));
+                                    self.picker_position(position);
+                                }
                                 ContactPhase::Up => {
                                     self.finish_picker(position);
                                 }
