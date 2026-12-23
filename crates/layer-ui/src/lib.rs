@@ -13,7 +13,7 @@ pub use session::control_offers::{
     SliderBinding, SliderFallback,
 };
 pub mod snapshot;
-pub use snapshot::{PhoneWorkspacePage, UiSnapshot};
+pub use snapshot::{NavigatorHandoff, PhoneWorkspacePage, UiSnapshot};
 mod battery;
 pub use battery::{Battery, BatteryCharge, BatteryReading};
 mod document_delivery_copy;

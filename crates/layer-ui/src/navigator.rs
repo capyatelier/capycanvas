@@ -41,6 +41,18 @@ impl NavigatorGeometry {
             scale,
         })
     }
+    pub fn fitted_work_area(camera: &Camera, document: [u32; 2], extent: [u32; 2]) -> Option<[[f32; 2]; 4]> {
+        if document.contains(&0) || extent.contains(&0) {
+            return None;
+        }
+        let sx = extent[0] as f32 / document[0] as f32;
+        let sy = extent[1] as f32 / document[1] as f32;
+        let [x, y, w, h] = camera.work_area;
+        Some([[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|[x, y]| {
+            let point = camera.input_transform().map(Point { x, y });
+            [point.x * sx, point.y * sy]
+        }))
+    }
     pub fn document_point(&self, [x, y]: [f32; 2]) -> [f32; 2] {
         [
             (x - self.image.x) / self.scale,
@@ -109,6 +121,26 @@ mod tests {
             ([8000, 1000], 0.25),
         ] {
             assert_eq!(NavigatorGeometry::overview_aspect(document), aspect);
+        }
+    }
+
+    #[test]
+    fn fitted_work_area_maps_extreme_aspect_overview_without_second_inset() {
+        let mut camera = Camera::new([4096, 64], [1200, 800]);
+        camera.work_area = [0.0, 0.0, 1200.0, 800.0];
+        camera.zoom = 1.0;
+        camera.center_on([2048.0, 32.0]);
+        let fitted = NavigatorGeometry::new(&camera, [4096, 64], [264.0, 264.0]).unwrap();
+        assert_eq!([fitted.image.width.round() as u32, fitted.image.height.round() as u32], [256, 4]);
+        assert!(NavigatorGeometry::new(&camera, [4096, 64], [256.0, 4.0]).is_none());
+        let mapped = NavigatorGeometry::fitted_work_area(&camera, [4096, 64], [256, 4])
+            .expect("fitted overview extent must map work area without panel inset");
+        let expected = fitted.work_area.map(|[x, y]| [
+            (x - fitted.image.x) * 256.0 / fitted.image.width,
+            (y - fitted.image.y) * 4.0 / fitted.image.height,
+        ]);
+        for (actual, want) in mapped.into_iter().zip(expected) {
+            assert!((actual[0] - want[0]).abs() < 1e-4 && (actual[1] - want[1]).abs() < 1e-4);
         }
     }
 }

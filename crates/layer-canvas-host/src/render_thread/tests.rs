@@ -3462,6 +3462,7 @@ fn reopened_standalone_navigator_clears_stale_image_and_publishes_refresh_on_idl
     let mut harness = QuietWorker::start([128, 128], false);
     let slot = harness.worker.navigator_handle();
     let target = NavigatorTarget {
+        generation: 1,
         extent: [64, 64],
         placement: layer_render_wgpu::OverviewPlacement {
             bounds: [0., 0., 64., 64.],
@@ -3945,6 +3946,7 @@ fn navigator_only_refresh_does_not_stall_composed_chrome_presents() {
     );
     let slot = harness.worker.navigator_handle();
     let target = NavigatorTarget {
+        generation: 1,
         extent: [64, 64],
         placement: layer_render_wgpu::OverviewPlacement {
             bounds: [0., 0., 64., 64.],
@@ -7501,4 +7503,102 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
     assert!(presented_rx.try_recv().is_ok(), "chrome-only repeat after B must present");
     let fb_repeat = feedbacks.lock().unwrap().pop_back().expect("chrome repeat feedback");
     assert_eq!(fb_repeat.presentation, 0, "chrome-only repeat after B handoff must have presentation id 0");
+}
+
+#[test]
+fn tab_switch_holds_incoming_navigator_publication_until_canvas_handoff_presents() {
+    let extent = [128u32, 128];
+    let doc_b = solid_paint_doc(extent, [32, 80, 220, 255]);
+    let color = doc_b.composition().color;
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 1, position: [0, 0], scale: OutputScale::new(1.0), corner_radius: 0.0 };
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+
+    let now = Arc::new(AtomicU64::new(1_000_000_000));
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default());
+    let (owner, _commands, _chrome, _reply) = channels(color);
+    let report = owner.report.clone();
+    let nav_slot: NavigatorSlot = Arc::default();
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(parent),
+            transition: None,
+            chrome: None,
+            runtime: Arc::new(SetClock(now)),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { navigator: nav_slot.clone(), report: report.clone(), ..WorkerSlots::default() },
+        color,
+        &localization,
+    ))
+    .unwrap();
+    worker.chrome = visible_chrome();
+    worker.display_rate_hz = 60;
+    worker.awaiting_switch_handoff = true;
+    worker.set_view(view, geom).unwrap();
+    worker.navigator.target = Some(NavigatorTarget {
+        generation: 7,
+        extent: [64, 64],
+        placement: layer_render_wgpu::OverviewPlacement {
+            bounds: [0.0, 0.0, 64.0, 64.0],
+            clip: None,
+            work_area: [[0.0, 0.0], [64.0, 0.0], [64.0, 64.0], [0.0, 64.0]],
+            outline_linear: [1.0, 1.0, 1.0],
+            scale: 1.0,
+            opacity: 1.0,
+        },
+    });
+    worker.sync_navigator_visibility();
+    pollster::block_on(worker.presenter.prepare(&worker.renderer)).unwrap();
+    let deadline = web_time::Instant::now() + Duration::from_secs(10);
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        assert!(web_time::Instant::now() < deadline, "timed out preparing main presenter chrome");
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut submitted = false;
+    while !submitted || !worker.renderer.showing_drawing() || !worker.renderer.showing_navigator() {
+        assert!(web_time::Instant::now() < deadline, "timed out waiting for B drawing and navigator");
+        if worker.renderer.can_submit()
+            && matches!(
+                worker.renderer.submit_when_ready(solid_packet(&doc_b, view, extent), None),
+                std::task::Poll::Ready(Ok(_))
+            )
+        {
+            submitted = true;
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    assert!(worker.renderer.showing_navigator());
+    loop {
+        worker.present_navigator().unwrap();
+        if nav_slot.lock().unwrap().is_some()
+            || worker.navigator.presenter.as_ref().is_some_and(|p| p.pipelines_ready(&worker.renderer))
+        {
+            break;
+        }
+        assert!(web_time::Instant::now() < deadline, "timed out preparing Navigator overview presenter");
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.present_navigator().unwrap();
+    assert!(
+        nav_slot.lock().unwrap().is_none(),
+        "incoming worker must not publish B's Navigator overview before B's canvas handoff presents"
+    );
+
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok(), "canvas handoff must present B's first frame");
+    let published = nav_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Navigator overview must publish as soon as B's canvas handoff presents");
+    assert_eq!(published.generation, 7, "published Navigator must carry its target generation");
+    assert_eq!(published.document_extent, extent, "published Navigator must carry its rendered document extent");
 }

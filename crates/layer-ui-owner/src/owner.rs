@@ -1290,24 +1290,38 @@ struct WorkerSpawnEnv<'a> {
     localization: &'a Arc<Localizer>,
     recorder: &'a Option<Arc<FrameRecorder>>,
     comp_tx: &'a CompSender,
+    ui_tx: &'a CapyUiSender,
     host_textures: &'a Arc<SharedHostTextures>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: &'a Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
 }
 
 impl WorkerSpawnEnv<'_> {
+    fn install_navigator(&self, renderer: &RenderWorker, retain_handoff: bool) {
+        let (generation, retained) = self
+            .host_textures
+            .replace_navigator(renderer.navigator_handle(), retain_handoff);
+        let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+        if !retained {
+            let _ = self.ui_tx.send(UiMsg::App(
+                CapyUiEvent::NavigatorReady { generation, ready: false },
+                Delivery::BeforeRender,
+            ));
+        }
+    }
+
     fn spawn(
         &self,
         color: layer_core::color::DocumentColor,
         (transition, start): (Option<CanvasTransition>, StartGate),
     ) -> Result<RenderWorker, String> {
+        let retain_handoff = transition.as_ref().is_some_and(|t| t.intent().captures_held());
         #[cfg(test)]
         if let Some(pool) = self.surface_lease.downcast_ref::<fixture::DetachedWorkerPool>() {
             let renderer = pool.spawn(color, self.wake.clone(), transition);
             renderer.clock.set_dedicated_owner(true);
             renderer.set_recorder(self.recorder.clone());
-            self.host_textures.set_navigator(renderer.navigator_handle());
-            let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+            self.install_navigator(&renderer, retain_handoff);
             self.all_stats.lock().unwrap().push(renderer.stats.clone());
             return Ok(renderer);
         }
@@ -1325,8 +1339,7 @@ impl WorkerSpawnEnv<'_> {
         )?;
         renderer.clock.set_dedicated_owner(true);
         renderer.set_recorder(self.recorder.clone());
-        self.host_textures.set_navigator(renderer.navigator_handle());
-        let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+        self.install_navigator(&renderer, retain_handoff);
         #[cfg(any(test, feature = "test-support"))]
         self.all_stats.lock().unwrap().push(renderer.stats.clone());
         Ok(renderer)
@@ -1345,7 +1358,9 @@ struct NavigatorRequest {
     spec: Option<layer_ui_kit::components::charts::NavigatorOverviewSpec>,
     shown: Option<[u32; 2]>,
     resized_ns: u64,
-    forwarded: u64,
+    forwarded: (u64, u64),
+    notified_ready_generation: u64,
+    document_switched: bool,
 }
 
 impl NavigatorRequest {
@@ -1367,30 +1382,62 @@ impl NavigatorRequest {
 }
 
 impl OwnerRuntime {
+    pub(super) fn reset_navigator_host(&mut self, clear_demand: bool) {
+        let generation = self.host_textures.reset_navigator(clear_demand);
+        self.navigator.shown = None;
+        self.navigator.forwarded = (0, 0);
+        self.navigator.notified_ready_generation = 0;
+        let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+        let _ = self.ui_tx.send(UiMsg::App(
+            CapyUiEvent::NavigatorReady { generation, ready: false },
+            Delivery::BeforeRender,
+        ));
+    }
+
     fn sync_navigator(&mut self, now_ns: u64) -> Result<(), String> {
+        if self.is_canvas_idle() || self.canvas_stopped {
+            return self.session.renderer_mut().set_navigator(None).map_err(|e| e.to_string());
+        }
         let extent = self.navigator.extent(now_ns);
+        let generation = self.host_textures.navigator_generation();
         let scale = self.scale.factor().max(0.5);
         let state = self.session.state();
         let document = state.tabs.iter().find(|t| t.active).or_else(|| state.tabs.first()).map(|t| [t.width, t.height]);
         let target = extent.zip(self.navigator.spec).zip(document).and_then(|((extent, spec), document)| {
             let [w, h] = extent.map(|side| side as f32);
-            let g = layer_ui::NavigatorGeometry::new(&state.camera, document, [w, h])?;
-            let local = |[x, y]: [f32; 2]| [(x - g.image.x) * w / g.image.width, (y - g.image.y) * h / g.image.height];
-            Some(layer_canvas_host::render_thread::NavigatorTarget { extent, placement: layer_render_wgpu::OverviewPlacement {
-                bounds: [0.0, 0.0, w, h], clip: None, work_area: g.work_area.map(local),
-                outline_linear: spec.outline_linear, scale, opacity: 1.0,
-            } })
+            let work_area = layer_ui::NavigatorGeometry::fitted_work_area(&state.camera, document, extent)?;
+            Some(layer_canvas_host::render_thread::NavigatorTarget {
+                generation,
+                extent,
+                placement: layer_render_wgpu::OverviewPlacement {
+                    bounds: [0.0, 0.0, w, h], clip: None, work_area,
+                    outline_linear: spec.outline_linear, scale, opacity: 1.0,
+                },
+            })
         });
         self.session.renderer_mut().set_navigator(target).map_err(|e| e.to_string())
     }
 
     fn forward_navigator(&mut self, now_ns: u64) -> Option<u64> {
-        let doc_id = self.session.engine().document().scene().artwork().id;
-        let doc_changed = self.host_textures.set_active_document(doc_id);
-        let revision = self.session.engine().backend().navigator_handle().lock().ok()?.as_ref().map_or(0, |n| n.revision);
-        if doc_changed || revision != self.navigator.forwarded {
-            self.navigator.forwarded = revision;
+        if self.is_canvas_idle() || self.canvas_stopped {
+            if self.host_textures.has_navigator_image() || self.navigator.forwarded != (0, 0) {
+                self.reset_navigator_host(true);
+                let _ = self.session.renderer_mut().set_navigator(None);
+            }
+            return None;
+        }
+        if let Some(published) = self.host_textures.published_navigator_revision()
+            && published != self.navigator.forwarded
+        {
+            self.navigator.forwarded = published;
             let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+            if self.navigator.notified_ready_generation != published.0 {
+                self.navigator.notified_ready_generation = published.0;
+                let _ = self.ui_tx.send(UiMsg::App(
+                    CapyUiEvent::NavigatorReady { generation: published.0, ready: true },
+                    Delivery::BeforeRender,
+                ));
+            }
         }
         let deadline = self.navigator.deadline()?;
         if now_ns >= deadline && let Err(error) = self.sync_navigator(now_ns) { self.surface_host_error(error); }
@@ -1672,6 +1719,7 @@ impl OwnerRuntime {
         }
         let active_doc = self.session.engine().document();
         let active_canvas_size = active_doc.composition().size;
+        (snap.navigator_generation, snap.navigator_handoff) = self.host_textures.navigator_snapshot_state();
         let active_paper_color = gallery::active_document_paper_color(active_doc);
         let gallery = self.gallery.view(
             self.drawing_tabs.order(),
@@ -2092,6 +2140,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             recorder: &self.recorder,
             comp_tx: &self.comp_tx,
+            ui_tx: &self.ui_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
@@ -2762,6 +2811,7 @@ impl OwnerRuntime {
         if std::mem::replace(&mut self.canvas_stopped, true) {
             return Ok(());
         }
+        self.reset_navigator_host(true);
         ctk_runtime::platform::report_error(format_args!("capy-owner canvas stopped: {error}"));
         let change = self.session.suspend_renderer()?;
         self.session.set_host_error_copy(Some(layer_ui::DocumentHostErrorCopy::Document(layer_ui::DocumentHostError::CanvasStopped)));
@@ -3040,6 +3090,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             recorder: &self.recorder,
             comp_tx: &self.comp_tx,
+            ui_tx: &self.ui_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
@@ -3064,6 +3115,10 @@ impl OwnerRuntime {
 
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
         self.live_edit_dabs.reset_session();
+        self.navigator.shown = None;
+        self.navigator.forwarded = (0, 0);
+        self.navigator.notified_ready_generation = 0;
+        self.navigator.document_switched = true;
         self.brush_preview.invalidate();
         self.brush_pad.invalidate();
         let mut cancelled = self.brush_textures.reset_renderer();
@@ -3178,6 +3233,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             recorder: &self.recorder,
             comp_tx: &self.comp_tx,
+            ui_tx: &self.ui_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
@@ -3229,6 +3285,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             recorder: &self.recorder,
             comp_tx: &self.comp_tx,
+            ui_tx: &self.ui_tx,
             host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
@@ -4307,6 +4364,15 @@ impl OwnerLoopState {
             OwnerMsg::SetWaveform(request) => self.rt.waveform.set(request),
             OwnerMsg::SetNavigator(spec) => {
                 self.rt.navigator.spec = spec;
+                if spec.is_some() {
+                    self.rt.host_textures.set_navigator_demand(true);
+                    if std::mem::take(&mut self.rt.navigator.document_switched) {
+                        self.rt.navigator.shown = None;
+                    }
+                } else {
+                    self.rt.navigator.document_switched = false;
+                    self.rt.reset_navigator_host(true);
+                }
                 let now_ns = self.rt.now_ns();
                 if let Err(error) = self.rt.sync_navigator(now_ns) { self.rt.surface_host_error(error); }
             }
@@ -15602,5 +15668,462 @@ mod tests {
             android(&mut owner, &mut router, ACTION_CANCEL, 0, &[(11, TOOL_TYPE_FINGER, [540.0, 440.0], t0 + 340 * ms)]);
             assert_eq!(owner.session().state().camera.view(), repl_moved.view(), "cancel after replacement baseline restores to replacement baseline");
         }
+    }
+
+    #[test]
+    fn owner_tab_switch_keeps_previous_navigator_texture_registered_until_incoming_worker_publishes() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::render_thread::PublishedNavigator;
+        use layer_ui::NavigatorHandoff;
+        use layer_ui_kit::components::charts::{
+            NavigatorOverviewSpec, navigator_live_texture_id, navigator_stand_in_texture_id,
+        };
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let make_tex = |label: &str| {
+            rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: 128, height: 96, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex_a = make_tex("owner-nav-a");
+        let tex_b = make_tex("owner-nav-b");
+        let tex_c = make_tex("owner-nav-c");
+        let spec = NavigatorOverviewSpec { extent: [128, 96], outline_linear: [1.0, 1.0, 1.0] };
+
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1280, 800], None);
+        owner.report_launch_presented();
+        owner.turn();
+        owner.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::New { group: false, clipped: false },
+        });
+        owner.turn();
+        let tab_a = owner.runtime().drawing_tabs.selected().to_string();
+
+        let create_tab = |owner: &mut super::fixture::OwnerFixture, expected_len: usize| -> String {
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewDocument });
+            owner.turn();
+            let nd_id = owner.session().new_drawing_view().unwrap().id;
+            owner.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create });
+            for _ in 0..8 {
+                owner.turn();
+                if owner.runtime().drawing_tabs.order().len() == expected_len {
+                    break;
+                }
+            }
+            assert_eq!(owner.runtime().drawing_tabs.order().len(), expected_len);
+            owner.runtime().drawing_tabs.selected().to_string()
+        };
+        let tab_b = create_tab(&mut owner, 2);
+        let tab_c = create_tab(&mut owner, 3);
+        assert_ne!(tab_a, tab_b);
+        assert_ne!(tab_b, tab_c);
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.clone()));
+        owner.send(OwnerMsg::SetNavigator(Some(spec)));
+        owner.turn();
+        assert_eq!(owner.runtime().drawing_tabs.selected().to_string(), tab_a);
+        let gen_a = owner.runtime().host_textures.navigator_generation();
+        assert_eq!(owner.runtime().snapshot.navigator_generation, gen_a);
+        let size_a = owner.session().engine().document().composition().size;
+
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() =
+            Some(PublishedNavigator { generation: gen_a, texture: tex_a.clone(), revision: 1, document_extent: size_a });
+        owner.turn();
+        assert!(
+            owner.runtime().host_textures.latest().iter().any(|t| t.id == navigator_live_texture_id(gen_a) && t.texture == tex_a),
+            "settled tab A must expose A's Navigator texture"
+        );
+        let ready_events_a = owner.ui.try_iter().filter(|msg| {
+            matches!(msg, UiMsg::App(CapyUiEvent::NavigatorReady { generation, ready: true }, _) if *generation == gen_a)
+        }).count();
+        assert_eq!(ready_events_a, 1, "initial publication on generation A must send UI readiness once");
+
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() =
+            Some(PublishedNavigator { generation: gen_a, texture: tex_a.clone(), revision: 2, document_extent: size_a });
+        owner.turn();
+        let ready_events_a_rev2 = owner.ui.try_iter().filter(|msg| {
+            matches!(msg, UiMsg::App(CapyUiEvent::NavigatorReady { .. }, _))
+        }).count();
+        assert_eq!(ready_events_a_rev2, 0, "same-generation revision updates must be compositor-only");
+        let _ = owner.runtime().host_textures.latest();
+
+        let handoff_a = NavigatorHandoff {
+            texture_id: navigator_stand_in_texture_id(gen_a),
+            document_size: size_a,
+        };
+        owner.send(OwnerMsg::SelectDrawingTab(tab_b.clone()));
+        owner.turn();
+        assert_eq!(owner.runtime().drawing_tabs.selected().to_string(), tab_b);
+        let gen_b = owner.runtime().host_textures.navigator_generation();
+        assert!(gen_b > gen_a);
+        assert_eq!(owner.runtime().snapshot.navigator_generation, gen_b);
+        assert_eq!(owner.runtime().snapshot.navigator_handoff, Some(handoff_a));
+        assert!(
+            owner.runtime().host_textures.latest().iter().any(|t| t.id == handoff_a.texture_id && t.texture == tex_a),
+            "switching A -> B must keep A's Navigator texture registered under A's generation ID until B publishes"
+        );
+
+        let size_b = owner.session().engine().document().composition().size;
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() =
+            Some(PublishedNavigator { generation: gen_a, texture: tex_b.clone(), revision: 99, document_extent: size_b });
+        owner.turn();
+        assert!(
+            owner.runtime().host_textures.latest().iter().any(|t| t.id == handoff_a.texture_id && t.texture == tex_a),
+            "stale generation publication on B must be ignored"
+        );
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_c.clone()));
+        owner.turn();
+        assert_eq!(owner.runtime().drawing_tabs.selected().to_string(), tab_c);
+        let gen_c = owner.runtime().host_textures.navigator_generation();
+        assert!(gen_c > gen_b);
+        assert_eq!(owner.runtime().snapshot.navigator_handoff, Some(handoff_a));
+        assert!(
+            owner.runtime().host_textures.latest().iter().any(|t| t.id == handoff_a.texture_id && t.texture == tex_a),
+            "rapid A -> B -> C before B publishes must keep A's Navigator texture registered"
+        );
+
+        let size_c = owner.session().engine().document().composition().size;
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() =
+            Some(PublishedNavigator { generation: gen_c, texture: tex_c.clone(), revision: 1, document_extent: size_c });
+        owner.turn();
+        let after_c = owner.runtime().host_textures.latest();
+        assert!(after_c.iter().any(|t| t.id == navigator_live_texture_id(gen_c) && t.texture == tex_c), "matching C publication must expose C");
+        assert!(!after_c.iter().any(|t| t.texture == tex_a), "matching C publication must drop A's handoff");
+
+        owner.send(OwnerMsg::SetNavigator(None));
+        owner.turn();
+        assert!(owner.runtime().host_textures.latest().is_empty(), "SetNavigator(None) must clear cached Navigator images");
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_b.clone()));
+        owner.turn();
+        assert!(
+            owner.runtime().host_textures.latest().is_empty(),
+            "switching tabs while Navigator is hidden must not retain previous document's stand-in"
+        );
+
+        owner.send(OwnerMsg::SetNavigator(Some(spec)));
+        owner.turn();
+        let gen_b2 = owner.runtime().host_textures.navigator_generation();
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() =
+            Some(PublishedNavigator { generation: gen_b2, texture: tex_b.clone(), revision: 1, document_extent: size_b });
+        owner.turn();
+        let after_reopen = owner.runtime().host_textures.latest();
+        assert!(after_reopen.iter().any(|t| t.id == navigator_live_texture_id(gen_b2) && t.texture == tex_b));
+        assert!(!after_reopen.iter().any(|t| t.texture == tex_c));
+    }
+
+    #[test]
+    fn owner_tab_switch_to_extreme_aspect_document_replaces_handoff_overview() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::render_thread::PublishedNavigator;
+        use layer_ui::NewDrawingAction;
+        use layer_ui_kit::components::charts::{
+            NavigatorOverviewSpec, navigator_live_texture_id, navigator_stand_in_texture_id,
+        };
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let make_tex = |label: &str, w: u32, h: u32| {
+            rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex_a = make_tex("extreme-nav-a", 128, 96);
+        let tex_b = make_tex("extreme-nav-b", 256, 4);
+
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1280, 800], None);
+        owner.report_launch_presented();
+        owner.turn();
+        owner.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::New { group: false, clipped: false },
+        });
+        owner.turn();
+        let tab_a = owner.runtime().drawing_tabs.selected().to_string();
+
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewDocument });
+        owner.turn();
+        let nd_id = owner.session().new_drawing_view().unwrap().id;
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Unit { unit: layer_ui::LengthUnit::Px } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Linked { linked: false } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Width { value: 4096.0 } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Height { value: 64.0 } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Create });
+        for _ in 0..8 {
+            owner.turn();
+            if owner.runtime().drawing_tabs.order().len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(owner.runtime().drawing_tabs.order().len(), 2);
+        assert_eq!(owner.session().engine().document().composition().size, [4096, 64]);
+        let tab_b = owner.runtime().drawing_tabs.selected().to_string();
+        assert_ne!(tab_a, tab_b);
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a));
+        owner.send(OwnerMsg::SetNavigator(Some(NavigatorOverviewSpec { extent: [128, 96], outline_linear: [1.0, 1.0, 1.0] })));
+        owner.turn();
+        let gen_a = owner.runtime().host_textures.navigator_generation();
+        let size_a = owner.session().engine().document().composition().size;
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() =
+            Some(PublishedNavigator { generation: gen_a, texture: tex_a.clone(), revision: 1, document_extent: size_a });
+        owner.turn();
+        assert!(owner.runtime().host_textures.latest().iter().any(|t| t.id == navigator_live_texture_id(gen_a) && t.texture == tex_a));
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_b));
+        owner.send(OwnerMsg::SetNavigator(Some(NavigatorOverviewSpec { extent: [256, 4], outline_linear: [1.0, 1.0, 1.0] })));
+        owner.turn();
+        let gen_b = owner.runtime().host_textures.navigator_generation();
+        assert!(owner.runtime().host_textures.latest().iter().any(|t| t.id == navigator_stand_in_texture_id(gen_a) && t.texture == tex_a));
+        let target_b = owner
+            .session()
+            .engine()
+            .backend()
+            .navigator_target()
+            .expect("4096x64 document with fitted 256x4 extent must send a live NavigatorTarget to worker B");
+        assert_eq!(target_b.generation, gen_b);
+        assert_eq!(target_b.extent, [256, 4]);
+
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() =
+            Some(PublishedNavigator { generation: gen_b, texture: tex_b.clone(), revision: 1, document_extent: [4096, 64] });
+        owner.turn();
+        let settled_b = owner.runtime().host_textures.latest();
+        assert!(settled_b.iter().any(|t| t.id == navigator_live_texture_id(gen_b) && t.texture == tex_b));
+        assert!(!settled_b.iter().any(|t| t.texture == tex_a), "4096x64 B overview must retire A's handoff");
+    }
+
+    #[test]
+    fn owner_crop_wide_to_tall_before_new_overview_retains_wide_pixels_with_wide_extent_on_tab_switch() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::pacing::FrameFeedback;
+        use layer_canvas_host::platform::CanvasPlatform;
+        use layer_canvas_host::render_thread::{RenderWorker, WakeHost};
+        use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion};
+        use layer_render::{CanvasRenderer, FramePacket, ViewState};
+        use layer_ui::{CommandId, NavigatorHandoff, NewDrawingAction};
+        use layer_ui_kit::components::charts::{
+            NavigatorOverviewSpec, navigator_stand_in_texture_id,
+        };
+
+        struct OffscreenNavSurface {
+            initial_applied: AtomicBool,
+        }
+        impl CanvasSurface for OffscreenNavSurface {
+            fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
+                Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+            }
+            fn on_offscreen_present(&mut self, _: [u32; 2]) {
+                self.initial_applied.store(true, std::sync::atomic::Ordering::Release);
+            }
+            fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
+            fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
+            fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
+            fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
+            fn describe_sdr(&mut self) -> Result<layer_canvas_host::display_color::ViewColor, String> {
+                Ok(layer_canvas_host::display_color::ViewColor::Srgb)
+            }
+            fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
+            fn take_initial_commit(&mut self) -> bool {
+                self.initial_applied.swap(false, std::sync::atomic::Ordering::AcqRel)
+            }
+            fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
+            fn feedback_pending(&self) -> bool { false }
+            fn watching_display(&self) -> bool { false }
+            fn set_clock(&mut self, _: Arc<layer_canvas_host::frame_clock::FrameClock>) {}
+            fn has_viewport(&self) -> bool { true }
+            fn geometry(&mut self, _: Geometry) -> bool { false }
+            fn initial_commit(&self) {}
+            fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
+            fn feedback(&mut self, _: u64, _: FrameFeedback) {}
+            fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
+        }
+        struct OffscreenNavParent;
+        impl CanvasParent for OffscreenNavParent {
+            fn create_surface(&self, _: Arc<layer_canvas_host::frame_clock::FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+                Ok(Box::new(OffscreenNavSurface { initial_applied: AtomicBool::new(false) }))
+            }
+        }
+        struct NoopWakeHost;
+        impl WakeHost for NoopWakeHost {
+            fn wake_canvas(&self) {}
+            fn chrome_ready(&self, _: u64) {}
+            fn brush_stamp(&self, _: u64) {}
+            fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+        }
+
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1280, 800], None);
+        owner.report_launch_presented();
+        owner.turn();
+        owner.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::New { group: false, clipped: false },
+        });
+        owner.turn();
+        let tab_b = owner.runtime().drawing_tabs.selected().to_string();
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::NewDocument });
+        owner.turn();
+        let nd_id = owner.session().new_drawing_view().unwrap().id;
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Unit { unit: layer_ui::LengthUnit::Px } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Linked { linked: false } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Width { value: 1600.0 } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Height { value: 800.0 } });
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Create });
+        for _ in 0..8 {
+            owner.turn();
+            if owner.runtime().drawing_tabs.order().len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(owner.session().engine().document().composition().size, [1600, 800]);
+        let tab_a = owner.runtime().drawing_tabs.selected().to_string();
+        assert_ne!(tab_a, tab_b);
+
+        owner.send(OwnerMsg::SetNavigator(Some(NavigatorOverviewSpec { extent: [160, 80], outline_linear: [1.0, 1.0, 1.0] })));
+        owner.turn();
+        let gen_a = owner.runtime().host_textures.navigator_generation();
+        let target_a = owner
+            .session()
+            .engine()
+            .backend()
+            .navigator_target()
+            .expect("owner must send a NavigatorTarget for tab A");
+        assert_eq!(target_a.generation, gen_a);
+        assert_eq!(target_a.extent, [160, 80]);
+
+        let platform = CanvasPlatform::test();
+        let mut gpu_worker = RenderWorker::new_with_host(
+            owner.runtime().loop_host.as_ref(),
+            CONTENT_STAGE,
+            platform,
+            OffscreenNavParent,
+            None,
+            Arc::new(NoopWakeHost),
+            owner.session().engine().document().composition().color,
+            layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+            None,
+            None,
+        )
+        .expect("physical GPU required");
+        let wait_ready = web_time::Instant::now() + std::time::Duration::from_secs(15);
+        while !gpu_worker.ready().unwrap() {
+            assert!(web_time::Instant::now() < wait_ready, "timed out waiting for GPU worker readiness");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        gpu_worker.finish_startup_catalog().unwrap();
+        gpu_worker.geometry = Some(Geometry { epoch: 1, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0.0 });
+        gpu_worker.present_frames = true;
+        gpu_worker
+            .prepare_startup(
+                owner.session().engine().document().clone(),
+                layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),
+                false,
+            )
+            .unwrap();
+        while !gpu_worker.startup.canvas_ready {
+            let _ = gpu_worker.ready().unwrap();
+            assert!(web_time::Instant::now() < wait_ready, "timed out waiting for GPU worker startup");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        gpu_worker.set_navigator(Some(target_a)).unwrap();
+
+        let render_overview = |worker: &mut RenderWorker, doc: &layer_core::Document, min_revision: u64, expected_extent: [u32; 2]| {
+            let extent = doc.composition().size;
+            let view = ViewState { width_px: 128, height_px: 128, document_to_surface: [0.05, 0., 0., 0.05, 0., 0.] };
+            let deadline = web_time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut sent = false;
+            loop {
+                let _ = worker.ready().unwrap();
+                let _ = worker.grant_ready_chrome().unwrap();
+                if let Some(published) = worker.navigator_handle().lock().unwrap().clone()
+                    && published.revision > min_revision
+                    && published.document_extent == expected_extent
+                {
+                    return published;
+                }
+                let needs_frame = !sent || worker.next_frame() == layer_render::FrameDemand::Work;
+                if needs_frame && worker.submit_open() && worker.can_submit() {
+                    worker
+                        .submit(FramePacket {
+                            time_seconds: 0.0,
+                            view,
+                            document_extent: extent,
+                            scene: doc.scene(),
+                            inspect_mask: None,
+                            selection_overlays: None,
+                            dabs: &[],
+                            dab_batches: &[],
+                            restore_rasters: &[],
+                            stamp_publication: None,
+                            reset_layers: !sent,
+                            commit_rasters: true,
+                            composite_all: true,
+                            blend_space: Default::default(),
+                        })
+                        .unwrap();
+                    sent = true;
+                }
+                assert!(
+                    web_time::Instant::now() < deadline,
+                    "timed out waiting for Navigator overview at extent {expected_extent:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        let pub_wide = render_overview(&mut gpu_worker, owner.session().engine().document(), 0, [1600, 800]);
+        assert_eq!([pub_wide.texture.width(), pub_wide.texture.height()], [160, 80]);
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() = Some(pub_wide.clone());
+        owner.turn();
+        let consumed_wide = owner.runtime().host_textures.latest();
+        assert!(consumed_wide.iter().any(|t| t.texture == pub_wide.texture));
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Crop });
+        owner.dispatch(UiAction::Invoke { command: CommandId::CropRatioSixteenNine });
+        owner.dispatch(UiAction::Invoke { command: CommandId::CropSwapOrientation });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Pencil });
+        owner.turn();
+        let cropped = owner.session().engine().document().composition().size;
+        assert!(cropped[1] > cropped[0], "A must be cropped to a tall portrait canvas: {cropped:?}");
+
+        let pub_tall = render_overview(&mut gpu_worker, owner.session().engine().document(), pub_wide.revision, cropped);
+        assert_eq!([pub_tall.texture.width(), pub_tall.texture.height()], [160, 80]);
+        assert_ne!(
+            pub_tall.texture,
+            pub_wide.texture,
+            "rendering cropped extent {cropped:?} at unchanged 160x80 target size must allocate a fresh GPU texture instead of overwriting wide A's retained texture in place"
+        );
+        *owner.session().engine().backend().navigator_handle().lock().unwrap() = Some(pub_tall.clone());
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_b));
+        owner.turn();
+        assert_eq!(
+            owner.runtime().snapshot.navigator_handoff,
+            Some(NavigatorHandoff {
+                texture_id: navigator_stand_in_texture_id(gen_a),
+                document_size: [1600, 800],
+            }),
+            "switching tabs before syncing the cropped overview must retain wide A's [1600, 800] extent, not the cropped {cropped:?}"
+        );
+        let during_b = owner.runtime().host_textures.latest();
+        assert_eq!(during_b.len(), 1);
+        assert_eq!(during_b[0].id, navigator_stand_in_texture_id(gen_a));
+        assert_eq!(during_b[0].texture, pub_wide.texture);
+        assert_ne!(during_b[0].texture, pub_tall.texture);
+        drop(gpu_worker.stop());
     }
 }

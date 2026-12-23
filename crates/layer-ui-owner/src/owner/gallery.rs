@@ -2299,6 +2299,8 @@ impl OwnerRuntime {
                         self.clear_gallery_tab_state(tab_id);
                     } else {
                         self.gallery.canvas_idle = true;
+                        self.reset_navigator_host(true);
+                        let _ = self.session.renderer_mut().set_navigator(None);
                         self.clear_gallery_tab_state(tab_id);
                         self.drawing_tabs.startup_replaceable = true;
                     }
@@ -3039,6 +3041,8 @@ impl OwnerRuntime {
                 self.refresh_gallery_snapshot_gpu();
                 self.drawing_tabs.startup_replaceable = true;
                 self.gallery.canvas_idle = true;
+                self.reset_navigator_host(true);
+                let _ = self.session.renderer_mut().set_navigator(None);
                 self.show_screen(ScreenMode::Gallery);
                 if !keep_recovery {
                     self.take_recovered_tab(closing_tab, false);

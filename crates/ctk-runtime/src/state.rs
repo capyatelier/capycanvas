@@ -338,6 +338,18 @@ pub struct SharedTelemetry {
     pub closed: WindowClosed,
 }
 
+impl SharedTelemetry {
+    pub fn host_textures_settled(&self) -> bool {
+        let Some(source) = self.host_textures.lock().unwrap().clone() else {
+            return true;
+        };
+        let current = source.revisions();
+        let synced = self.synced_host_textures.lock().unwrap();
+        synced.len() == current.len()
+            && current.iter().all(|(id, revision)| synced.get(id) == Some(revision))
+    }
+}
+
 #[derive(Default)]
 pub struct PresentCount {
     state: Mutex<Presents>,

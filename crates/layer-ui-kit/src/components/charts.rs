@@ -1768,9 +1768,29 @@ pub struct NavigatorOverviewSpec {
 
 pub const NAVIGATOR_TEXTURE_ID: u64 = 0x4e41_5649_4741_544f;
 pub const NAVIGATOR_STAND_IN_TEXTURE_ID: u64 = 0x4e41_5649_4741_5450;
+const NAVIGATOR_LIVE_TEXTURE_BASE: u64 = 0x4e41_564c_0000_0000;
+const NAVIGATOR_STAND_IN_TEXTURE_BASE: u64 = 0x4e41_5653_0000_0000;
+
+pub const fn navigator_live_texture_id(generation: u64) -> u64 {
+    if generation == 0 {
+        NAVIGATOR_TEXTURE_ID
+    } else {
+        NAVIGATOR_LIVE_TEXTURE_BASE | (generation & 0xFFFF_FFFF)
+    }
+}
+
+pub const fn navigator_stand_in_texture_id(generation: u64) -> u64 {
+    if generation == 0 {
+        NAVIGATOR_STAND_IN_TEXTURE_ID
+    } else {
+        NAVIGATOR_STAND_IN_TEXTURE_BASE | (generation & 0xFFFF_FFFF)
+    }
+}
 
 pub struct NavigatorImage {
+    pub generation: u64,
     pub geometry: Option<layer_ui::NavigatorGeometry>,
+    pub handoff: Option<(u64, layer_ui::NavigatorGeometry)>,
     pub clip: Rect,
     pub scale: f32,
     pub fallback_texture: Option<u64>,
@@ -1790,13 +1810,26 @@ pub fn paint_navigator_frame<T, O>(
             .finish();
     }
     let bounds = snap_rect_inward(crate::bounds_to_rect(image.geometry?.image).translate(rect.x, rect.y), image.scale);
+    let handoff = image.handoff.map(|(id, g)| {
+        (id, snap_rect_inward(crate::bounds_to_rect(g.image).translate(rect.x, rect.y), image.scale))
+    });
     let visible = !bounds.intersect(image.clip).is_empty();
-    let stand_in = if visible {
-        ctx.paint_stand_in(bounds, ctk::MotionStandIn::Placeholder { fill: image.paper_fill, radii: Radii::ZERO });
-        if let Some(id) = image.fallback_texture {
-            ctx.paint_stand_in(bounds, ctk::MotionStandIn::Texture { id, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE });
+    let handoff_visible = handoff.is_some_and(|(_, b)| !b.intersect(image.clip).is_empty());
+    let stand_in_id = navigator_stand_in_texture_id(image.generation);
+    let stand_in = if visible || handoff_visible {
+        if let Some((handoff_id, hb)) = handoff.filter(|_| handoff_visible) {
+            ctx.paint_stand_in(hb, ctk::MotionStandIn::Texture { id: handoff_id, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE });
+        } else if handoff.is_none() && visible {
+            ctx.paint_stand_in(bounds, ctk::MotionStandIn::Placeholder { fill: image.paper_fill, radii: Radii::ZERO });
+            if let Some(id) = image.fallback_texture {
+                ctx.paint_stand_in(bounds, ctk::MotionStandIn::Texture { id, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE });
+            }
         }
-        ctk::MotionStandIn::Texture { id: NAVIGATOR_STAND_IN_TEXTURE_ID, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE }
+        if visible {
+            ctk::MotionStandIn::Texture { id: stand_in_id, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE }
+        } else {
+            ctk::MotionStandIn::None
+        }
     } else {
         ctk::MotionStandIn::None
     };
@@ -1808,7 +1841,7 @@ pub fn paint_navigator_frame<T, O>(
     Some(ctx.motion_content(bounds, stand_in, |ctx| {
         if visible {
             ctx.paint_stand_in(bounds, stand_in);
-            ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+            ctx.declare(bounds).image(if image.generation == 0 { NAVIGATOR_TEXTURE_ID } else { navigator_live_texture_id(image.generation) }, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
         }
         spec
     }))
@@ -2932,7 +2965,7 @@ mod tests {
             let mut spec = None;
             let commands = paint_with(|ctx, theme| {
                 spec = paint_navigator_frame(ctx, theme, rect, Interaction::NONE, NavigatorImage {
-                    geometry, clip, scale: 1.5, fallback_texture: None, paper_fill: Color::WHITE,
+                    generation: 0, geometry, handoff: None, clip, scale: 1.5, fallback_texture: None, paper_fill: Color::WHITE,
                 });
             });
             (spec, commands.iter().any(|cmd| matches!(cmd, DrawCmd::Image { texture_id: NAVIGATOR_TEXTURE_ID, .. })))
@@ -2947,7 +2980,7 @@ mod tests {
         let moving_cmds = paint_with(|ctx, theme| {
             ctx.with_surface_motion(true, |ctx| {
                 moving_demand = paint_navigator_frame(ctx, theme, rect, Interaction::NONE, NavigatorImage {
-                    geometry, clip: Rect::new(0., 0., 400., 400.), scale: 1.5, fallback_texture: Some(99), paper_fill: Color::WHITE,
+                    generation: 0, geometry, handoff: None, clip: Rect::new(0., 0., 400., 400.), scale: 1.5, fallback_texture: Some(99), paper_fill: Color::WHITE,
                 });
             });
         });

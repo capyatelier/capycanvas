@@ -50,14 +50,17 @@ pub trait WakeHost: Send + Sync + 'static {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavigatorTarget {
+    pub generation: u64,
     pub extent: [u32; 2],
     pub placement: layer_render_wgpu::OverviewPlacement,
 }
 
 #[derive(Clone)]
 pub struct PublishedNavigator {
+    pub generation: u64,
     pub texture: wgpu::Texture,
     pub revision: u64,
+    pub document_extent: [u32; 2],
 }
 
 pub type NavigatorSlot = Arc<std::sync::Mutex<Option<PublishedNavigator>>>;
@@ -66,6 +69,7 @@ struct NavigatorSurface {
     target: Option<NavigatorTarget>,
     presenter: Option<ViewportPresenter>,
     texture: Option<wgpu::Texture>,
+    document_extent: [u32; 2],
     slot: NavigatorSlot,
     revision: u64,
 }
@@ -3652,7 +3656,9 @@ impl Worker {
                     self.sync_compilation_hidden();
                 }
                 Command::Navigator(target) => {
-                    if target.is_none() {
+                    let generation_changed = self.navigator.target.map(|t| t.generation)
+                        != target.map(|t| t.generation);
+                    if target.is_none() || generation_changed {
                         self.clear_published_navigator();
                     }
                     self.navigator.target = target;
@@ -3900,7 +3906,7 @@ impl Worker {
             elevated_idle_deadline_ns: None,
             wake,
             presented,
-            navigator: NavigatorSurface { target: None, presenter: None, texture: None, slot: navigator, revision: 0 },
+            navigator: NavigatorSurface { target: None, presenter: None, texture: None, document_extent: [0, 0], slot: navigator, revision: 0 },
             probe_info: probe,
             drawn: 0,
             picker: None,
@@ -4459,12 +4465,21 @@ impl Worker {
     }
     fn present_navigator(&mut self) -> Result<(), String> {
         let Some(target) = self.navigator.target.filter(|t| t.extent[0] > 0 && t.extent[1] > 0) else { return Ok(()) };
-        if !self.renderer.showing_navigator() { return Ok(()); }
         if self.navigator.presenter.is_none() {
             self.navigator.presenter = Some(ViewportPresenter::for_overview_surface(&self.renderer,
                 wgpu::TextureFormat::Rgba8Unorm, layer_render_wgpu::SdrSurfaceColor::Srgb).map_err(error)?);
         }
-        if self.navigator.texture.as_ref().is_none_or(|t| [t.width(), t.height()] != target.extent) {
+        if let Some(presenter) = self.navigator.presenter.as_mut() {
+            presenter.inherit_proof(&self.renderer, &self.presenter);
+            presenter.set_overviews(&self.renderer, &[target.placement]);
+        }
+        if !self.renderer.showing_navigator() || self.awaiting_switch_handoff { return Ok(()); }
+        let document_extent = self.renderer.document_extent();
+        let Some(presenter) = self.navigator.presenter.as_mut() else { return Ok(()) };
+        if !presenter.pipelines_ready(&self.renderer) || !presenter.needs_overview_present(&self.renderer, target.extent) { return Ok(()); }
+        if self.navigator.texture.as_ref().is_none_or(|t| [t.width(), t.height()] != target.extent)
+            || self.navigator.document_extent != document_extent
+        {
             self.navigator.texture = Some(self.renderer.device().create_texture(&wgpu::TextureDescriptor {
                 label: Some("navigator overview"),
                 size: wgpu::Extent3d { width: target.extent[0], height: target.extent[1], depth_or_array_layers: 1 },
@@ -4473,15 +4488,18 @@ impl Worker {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }));
+            self.navigator.document_extent = document_extent;
         }
-        let (Some(presenter), Some(texture)) = (self.navigator.presenter.as_mut(), self.navigator.texture.as_ref()) else { return Ok(()) };
-        presenter.inherit_proof(&self.renderer, &self.presenter);
-        presenter.set_overviews(&self.renderer, &[target.placement]);
-        if !presenter.pipelines_ready(&self.renderer) || !presenter.needs_overview_present(&self.renderer, target.extent) { return Ok(()); }
+        let Some(texture) = self.navigator.texture.as_ref() else { return Ok(()) };
         presenter.present_overviews(&self.renderer, &texture.create_view(&Default::default()), target.extent).map_err(error)?;
         self.navigator.revision += 1;
         if let Ok(mut slot) = self.navigator.slot.lock() {
-            *slot = Some(PublishedNavigator { texture: texture.clone(), revision: self.navigator.revision });
+            *slot = Some(PublishedNavigator {
+                generation: target.generation,
+                texture: texture.clone(),
+                revision: self.navigator.revision,
+                document_extent,
+            });
         }
         self.wake.wake_canvas();
         Ok(())
@@ -4495,6 +4513,7 @@ impl Worker {
     }
     fn clear_published_navigator(&mut self) {
         self.navigator.texture = None;
+        self.navigator.document_extent = [0, 0];
         if let Some(presenter) = &mut self.navigator.presenter {
             presenter.set_target_retention(layer_render_wgpu::TargetRetention::Discarded);
         }

@@ -149,6 +149,7 @@ pub enum CapyUiEvent {
     ShowDrawings,
     MenuAction(UiAction),
     GalleryLiveTexture { key: u64, texture: Option<u64> },
+    NavigatorReady { generation: u64, ready: bool },
     TransitionHeroPresented(Option<(u64, [f32; 4])>),
     TransitionHeroWhole(Option<u64>),
     TransitionHeroPending(bool),
@@ -375,51 +376,157 @@ impl PresentationClock for FrameClockAdapter {
     }
 }
 
-#[derive(Default)]
-struct NavigatorStandIn {
-    document: Option<layer_core::PortableId>,
+struct NavigatorHostState {
+    slot: layer_canvas_host::render_thread::NavigatorSlot,
+    generation: u64,
+    demand: bool,
     published: Option<layer_canvas_host::render_thread::PublishedNavigator>,
+    published_revision: u64,
+    handoff: Option<layer_canvas_host::render_thread::PublishedNavigator>,
+    handoff_revision: u64,
+}
+
+impl NavigatorHostState {
+    fn new(slot: layer_canvas_host::render_thread::NavigatorSlot) -> Self {
+        Self {
+            slot,
+            generation: 1,
+            demand: false,
+            published: None,
+            published_revision: 0,
+            handoff: None,
+            handoff_revision: 0,
+        }
+    }
+
+    fn live_changed(&self, live: &layer_canvas_host::render_thread::PublishedNavigator) -> bool {
+        self.published.as_ref().is_none_or(|prev| {
+            prev.generation != live.generation
+                || prev.revision != live.revision
+                || prev.texture != live.texture
+                || prev.document_extent != live.document_extent
+        })
+    }
+
+    fn peek_live(&self) -> Option<layer_canvas_host::render_thread::PublishedNavigator> {
+        let generation = self.generation;
+        self.slot
+            .lock()
+            .ok()
+            .and_then(|nav| nav.clone())
+            .filter(|nav| nav.generation == generation)
+    }
+
+    fn consume_live(&mut self) -> Option<layer_canvas_host::render_thread::PublishedNavigator> {
+        let live = self.peek_live()?;
+        if self.live_changed(&live) {
+            self.published_revision = self.published_revision.wrapping_add(1).max(1);
+            self.published = Some(live.clone());
+        }
+        self.handoff = None;
+        Some(live)
+    }
+
+    fn reset(&mut self, clear_demand: bool) -> u64 {
+        if clear_demand {
+            self.demand = false;
+        }
+        self.published = None;
+        self.handoff = None;
+        if let Ok(mut nav) = self.slot.lock() {
+            *nav = None;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
 }
 
 pub struct SharedHostTextures {
-    navigator: Mutex<layer_canvas_host::render_thread::NavigatorSlot>,
-    navigator_stand_in: Mutex<NavigatorStandIn>,
+    navigator: Mutex<NavigatorHostState>,
     extras: Mutex<std::collections::HashMap<u64, (wgpu::Texture, u64)>>,
 }
 
 impl SharedHostTextures {
     pub fn new(navigator: layer_canvas_host::render_thread::NavigatorSlot) -> Self {
         Self {
-            navigator: Mutex::new(navigator),
-            navigator_stand_in: Mutex::new(NavigatorStandIn::default()),
+            navigator: Mutex::new(NavigatorHostState::new(navigator)),
             extras: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    pub fn set_navigator(&self, navigator: layer_canvas_host::render_thread::NavigatorSlot) {
-        if let Ok(mut guard) = self.navigator.lock() {
-            *guard = navigator;
-        }
-        if let Ok(mut stand_in) = self.navigator_stand_in.lock() {
-            stand_in.published = None;
-        }
+    pub fn navigator_generation(&self) -> u64 {
+        self.navigator.lock().map_or(0, |state| state.generation)
     }
 
-    pub fn set_active_document(&self, document: layer_core::PortableId) -> bool {
-        let switched = if let Ok(mut stand_in) = self.navigator_stand_in.lock() {
-            if stand_in.document == Some(document) {
-                return false;
-            }
-            let had_doc = stand_in.document.is_some();
-            *stand_in = NavigatorStandIn { document: Some(document), published: None };
-            had_doc
-        } else {
-            return false;
-        };
-        if switched && let Ok(slot) = self.navigator.lock() && let Ok(mut nav) = slot.lock() {
-            *nav = None;
+    pub fn navigator_snapshot_state(&self) -> (u64, Option<layer_ui::NavigatorHandoff>) {
+        self.navigator.lock().map_or((0, None), |state| {
+            (
+                state.generation,
+                state
+                    .handoff
+                    .as_ref()
+                    .filter(|h| !h.document_extent.contains(&0))
+                    .map(|h| layer_ui::NavigatorHandoff {
+                        texture_id: layer_ui_kit::components::charts::navigator_stand_in_texture_id(h.generation),
+                        document_size: h.document_extent,
+                    }),
+            )
+        })
+    }
+
+    pub fn has_navigator_image(&self) -> bool {
+        self.navigator
+            .lock()
+            .is_ok_and(|state| state.published.is_some() || state.handoff.is_some())
+    }
+
+    pub fn set_navigator_demand(&self, active: bool) -> u64 {
+        if !active {
+            return self.reset_navigator(true);
         }
-        true
+        let Ok(mut state) = self.navigator.lock() else {
+            return 0;
+        };
+        state.demand = true;
+        state.generation
+    }
+
+    pub fn reset_navigator(&self, clear_demand: bool) -> u64 {
+        let Ok(mut state) = self.navigator.lock() else {
+            return 0;
+        };
+        state.reset(clear_demand)
+    }
+
+    pub fn replace_navigator(
+        &self,
+        slot: layer_canvas_host::render_thread::NavigatorSlot,
+        retain_handoff: bool,
+    ) -> (u64, bool) {
+        let Ok(mut state) = self.navigator.lock() else {
+            return (0, false);
+        };
+        let generation = state.generation;
+        let previous = state.published.take().filter(|nav| nav.generation == generation);
+        state.slot = slot;
+        state.generation = generation.wrapping_add(1).max(1);
+        if retain_handoff && state.demand {
+            if let Some(previous) = previous {
+                state.handoff_revision = state.published_revision;
+                state.handoff = Some(previous);
+            }
+        } else {
+            state.handoff = None;
+        }
+        (state.generation, state.handoff.is_some())
+    }
+
+    pub fn published_navigator_revision(&self) -> Option<(u64, u64)> {
+        let state = self.navigator.lock().ok()?;
+        let generation = state.generation;
+        let nav = state.slot.lock().ok()?;
+        let nav = nav.as_ref().filter(|nav| nav.generation == generation)?;
+        Some((nav.generation, nav.revision))
     }
 
     pub fn set_extra(&self, id: u64, texture: wgpu::Texture) {
@@ -439,27 +546,27 @@ impl SharedHostTextures {
 impl ctk_runtime::platform::HostTextureSource for SharedHostTextures {
     fn latest(&self) -> Vec<ctk_runtime::platform::HostTexture> {
         let mut out = Vec::new();
-        if let Ok(slot_guard) = self.navigator.lock()
-            && let Ok(nav_guard) = slot_guard.lock()
-            && let Some(navigator) = nav_guard.clone()
-        {
-            if let Ok(mut stand_in) = self.navigator_stand_in.lock() {
-                stand_in.published = Some(navigator.clone());
+        if let Ok(mut state) = self.navigator.lock() {
+            if let Some(navigator) = state.consume_live() {
+                out.push(ctk_runtime::platform::HostTexture {
+                    id: layer_ui_kit::components::charts::navigator_live_texture_id(navigator.generation),
+                    texture: navigator.texture,
+                    revision: state.published_revision,
+                });
             }
-            out.push(ctk_runtime::platform::HostTexture {
-                id: layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID,
-                texture: navigator.texture,
-                revision: navigator.revision,
-            });
-        }
-        if let Ok(stand_in) = self.navigator_stand_in.lock()
-            && let Some(published) = stand_in.published.as_ref()
-        {
-            out.push(ctk_runtime::platform::HostTexture {
-                id: layer_ui_kit::components::charts::NAVIGATOR_STAND_IN_TEXTURE_ID,
-                texture: published.texture.clone(),
-                revision: published.revision,
-            });
+            if let Some(published) = state.published.as_ref() {
+                out.push(ctk_runtime::platform::HostTexture {
+                    id: layer_ui_kit::components::charts::navigator_stand_in_texture_id(published.generation),
+                    texture: published.texture.clone(),
+                    revision: state.published_revision,
+                });
+            } else if let Some(handoff) = state.handoff.as_ref() {
+                out.push(ctk_runtime::platform::HostTexture {
+                    id: layer_ui_kit::components::charts::navigator_stand_in_texture_id(handoff.generation),
+                    texture: handoff.texture.clone(),
+                    revision: state.handoff_revision,
+                });
+            }
         }
         if let Ok(extras) = self.extras.lock() {
             for (&id, (texture, revision)) in extras.iter() {
@@ -468,6 +575,43 @@ impl ctk_runtime::platform::HostTextureSource for SharedHostTextures {
                     texture: texture.clone(),
                     revision: *revision,
                 });
+            }
+        }
+        out
+    }
+
+    fn revisions(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        if let Ok(state) = self.navigator.lock() {
+            if let Some(live) = state.peek_live() {
+                let revision = if state.live_changed(&live) {
+                    state.published_revision.wrapping_add(1).max(1)
+                } else {
+                    state.published_revision
+                };
+                out.push((
+                    layer_ui_kit::components::charts::navigator_live_texture_id(live.generation),
+                    revision,
+                ));
+                out.push((
+                    layer_ui_kit::components::charts::navigator_stand_in_texture_id(live.generation),
+                    revision,
+                ));
+            } else if let Some(published) = state.published.as_ref() {
+                out.push((
+                    layer_ui_kit::components::charts::navigator_stand_in_texture_id(published.generation),
+                    state.published_revision,
+                ));
+            } else if let Some(handoff) = state.handoff.as_ref() {
+                out.push((
+                    layer_ui_kit::components::charts::navigator_stand_in_texture_id(handoff.generation),
+                    state.handoff_revision,
+                ));
+            }
+        }
+        if let Ok(extras) = self.extras.lock() {
+            for (&id, (_, revision)) in extras.iter() {
+                out.push((id, *revision));
             }
         }
         out
@@ -937,7 +1081,7 @@ pub struct CapyCtkApp {
     tile_image_inflight: std::collections::HashSet<u64>,
     gallery_thumbs: Arc<[layer_ui::gallery::GalleryThumb]>,
     waveform_revision: Option<u64>,
-    navigator: Option<NavigatorOverviewSpec>,
+    navigator: Option<(u64, NavigatorOverviewSpec)>,
     filter_preview_demand: FilterPreviewDemand,
     filter_preview_dirty: bool,
     chrome: Arc<CapyChrome>,
@@ -1463,6 +1607,10 @@ impl CtkApp for CapyCtkApp {
                         self.host.set_gallery_live_texture(key, texture);
                         AppDirty::default()
                     }
+                    CapyUiEvent::NavigatorReady { generation, ready } => AppDirty {
+                        rebuild: self.host.set_navigator_ready(generation, ready),
+                        ..Default::default()
+                    },
                     CapyUiEvent::TransitionHeroPresented(presented) => AppDirty {
                         rebuild: self.host.set_transition_hero_presented(presented),
                         ..Default::default()
@@ -1643,11 +1791,15 @@ impl CtkApp for CapyCtkApp {
         }
         match built.panels.navigator_overviews.first().copied() {
             None => if self.navigator.take().is_some() {
+                self.host.clear_navigator_handoff();
                 actions.push(CapyAction(OwnerMsg::SetNavigator(None)));
             },
-            Some(demand) => if let Some(spec) = demand.into_live() && self.navigator != Some(spec) {
-                self.navigator = Some(spec);
-                actions.push(CapyAction(OwnerMsg::SetNavigator(Some(spec))));
+            Some(demand) => if let Some(spec) = demand.into_live() {
+                let key = (self.host.navigator_generation(), spec);
+                if self.navigator != Some(key) {
+                    self.navigator = Some(key);
+                    actions.push(CapyAction(OwnerMsg::SetNavigator(Some(spec))));
+                }
             },
         }
         match built.panels.waveform_request {
@@ -6316,5 +6468,661 @@ mod tests {
         let _ = gal_app.notify(AppEvent::Custom { query: CapyUiEvent::SnapScreenSwitch, viewport: vp, scale: 1.0, now_ns: 5_100 });
         let gal_sel = menu(&mut gal_app, CommandId::SelectAll, 5_200);
         assert_eq!(ui_actions(&gal_sel.ops), vec![UiAction::Gallery { action: GalleryAction::SelectAll }]);
+    }
+
+    #[test]
+    fn navigator_tab_switch_holds_previous_texture_through_ordinary_and_rapid_switches_until_incoming_publishes() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::render_thread::{NavigatorSlot, PublishedNavigator};
+        use layer_ui::NavigatorHandoff;
+        use layer_ui_kit::components::charts::{
+            navigator_live_texture_id, navigator_stand_in_texture_id,
+        };
+
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let make_tex = |label: &str, w: u32, h: u32| {
+            rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex_a = make_tex("nav-a", 160, 80);
+        let tex_b = make_tex("nav-b", 80, 160);
+        let tex_c = make_tex("nav-c", 100, 100);
+
+        let slot_a: NavigatorSlot = Arc::new(Mutex::new(None));
+        let host_textures = SharedHostTextures::new(slot_a.clone());
+        let gen_a = host_textures.set_navigator_demand(true);
+        assert_eq!(gen_a, 1);
+        *slot_a.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_a, texture: tex_a.clone(), revision: 1, document_extent: [1600, 800],
+        });
+
+        let ids_of = |textures: &[ctk_runtime::platform::HostTexture]| -> Vec<u64> {
+            let mut out: Vec<_> = textures.iter().map(|t| t.id).collect();
+            out.sort_unstable();
+            out
+        };
+        let settled_a = host_textures.latest();
+        assert_eq!(ids_of(&settled_a), vec![navigator_live_texture_id(gen_a), navigator_stand_in_texture_id(gen_a)]);
+        assert!(settled_a.iter().all(|t| t.texture == tex_a));
+
+        let slot_b: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_b, retained_b) = host_textures.replace_navigator(slot_b.clone(), true);
+        assert!(retained_b && gen_b > gen_a);
+        let handoff_a = NavigatorHandoff {
+            texture_id: navigator_stand_in_texture_id(gen_a),
+            document_size: [1600, 800],
+        };
+        assert_eq!(host_textures.navigator_snapshot_state(), (gen_b, Some(handoff_a)));
+        let during_ab = host_textures.latest();
+        assert_eq!(ids_of(&during_ab), vec![navigator_stand_in_texture_id(gen_a)]);
+        assert_eq!(during_ab[0].texture, tex_a, "A -> B must hold A's texture until B publishes");
+
+        let slot_c: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_c, retained_c) = host_textures.replace_navigator(slot_c.clone(), true);
+        assert!(retained_c && gen_c > gen_b);
+        assert_eq!(host_textures.navigator_snapshot_state(), (gen_c, Some(handoff_a)));
+        *slot_b.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_b, texture: tex_b.clone(), revision: 1, document_extent: [800, 1600],
+        });
+        *slot_c.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_b, texture: tex_b.clone(), revision: 1, document_extent: [800, 1600],
+        });
+        assert_eq!(
+            host_textures.published_navigator_revision(),
+            None,
+            "stale generation B overview in C's slot must be ignored"
+        );
+        let during_abc = host_textures.latest();
+        assert_eq!(ids_of(&during_abc), vec![navigator_stand_in_texture_id(gen_a)]);
+        assert_eq!(during_abc[0].texture, tex_a, "rapid A -> B -> C must hold A until a matching generation arrives");
+
+        *slot_c.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_c, texture: tex_c.clone(), revision: 1, document_extent: [800, 800],
+        });
+        assert_eq!(host_textures.published_navigator_revision(), Some((gen_c, 1)));
+        let after_c = host_textures.latest();
+        assert_eq!(ids_of(&after_c), vec![navigator_live_texture_id(gen_c), navigator_stand_in_texture_id(gen_c)]);
+        assert!(after_c.iter().all(|t| t.texture == tex_c));
+
+        let slot_surface_only: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_so, retained_so) = host_textures.replace_navigator(slot_surface_only, false);
+        assert!(!retained_so && gen_so > gen_c);
+        assert_eq!(host_textures.navigator_snapshot_state(), (gen_so, None));
+        assert!(
+            host_textures.latest().is_empty(),
+            "SurfaceOnly switch must clear both cached Navigator images"
+        );
+
+        let vp = [1440.0, 900.0];
+        let (mut session, mut snap_a, _) = measured_preset(vp, Platform::Gtk, layer_ui::WorkspacePreset::Illustrator, 1.0);
+        let group = session.state().workspace.layout.panel_group(layer_ui::Panel::Navigator).unwrap();
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: layer_ui::Panel::Navigator }).unwrap();
+        let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        snap_a = snap_a.publish_session(&mut session, change, 2);
+        snap_a.launch = layer_ui::LaunchView::SETTLED;
+        snap_a.navigator_generation = gen_a;
+        snap_a.navigator_handoff = None;
+        let tabs_for = |active: usize| {
+            vec![
+                layer_ui::DocumentTab { id: "1".into(), title: "Wide".into(), width: 1600, height: 800, active: active == 0, modified: false, location: String::new() },
+                layer_ui::DocumentTab { id: "2".into(), title: "Tall".into(), width: 800, height: 1600, active: active == 1, modified: false, location: String::new() },
+                layer_ui::DocumentTab { id: "3".into(), title: "Square".into(), width: 800, height: 800, active: active == 2, modified: false, location: String::new() },
+            ]
+        };
+        Arc::make_mut(&mut snap_a.document).tabs = tabs_for(0);
+        let mut snap_b = snap_a.clone();
+        snap_b.revision += 1;
+        snap_b.navigator_generation = gen_b;
+        snap_b.navigator_handoff = Some(handoff_a);
+        Arc::make_mut(&mut snap_b.document).tabs = tabs_for(1);
+        let mut snap_c = snap_b.clone();
+        snap_c.revision += 1;
+        snap_c.navigator_generation = gen_c;
+        snap_c.navigator_handoff = Some(handoff_a);
+        Arc::make_mut(&mut snap_c.document).tabs = tabs_for(2);
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let tex_rect = |built: &BuiltAppScene<CapyAction>, target: u64| {
+            built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { rect, texture_id, .. } if *texture_id == target => Some(*rect),
+                _ => None,
+            })
+        };
+        let nav_spec = |built: &BuiltAppScene<CapyAction>| {
+            built.actions.iter().find_map(|CapyAction(m)| match m {
+                OwnerMsg::SetNavigator(Some(spec)) => Some(*spec),
+                _ => None,
+            })
+        };
+
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_a), now_ns: 1_000_000_000 });
+        let _ = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_a, ready: true },
+            viewport: vp, scale: 1.0, now_ns: 1_000_000_000,
+        });
+        let built_a = app.build_scene(vp, 1.0, 1_000_000_000);
+        let rect_a = tex_rect(&built_a, navigator_live_texture_id(gen_a)).expect("settled A draws live Navigator");
+        assert_eq!(tex_rect(&built_a, navigator_stand_in_texture_id(gen_a)), Some(rect_a));
+        assert!((rect_a.width / rect_a.height - 2.0).abs() < 0.08, "A rect must be 2:1 landscape: {rect_a:?}");
+
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_b), now_ns: 1_016_000_000 });
+        let built_b = app.build_scene(vp, 1.0, 1_016_000_000);
+        let rect_handoff_b = tex_rect(&built_b, handoff_a.texture_id).expect("waiting B draws A handoff");
+        assert!((rect_handoff_b.width / rect_handoff_b.height - 2.0).abs() < 0.08, "B must hold A's 2:1 aspect: {rect_handoff_b:?}");
+        let spec_b = nav_spec(&built_b).expect("waiting B requests B's extent");
+        assert!(spec_b.extent[1] > spec_b.extent[0], "B request must be portrait: {spec_b:?}");
+
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_c), now_ns: 1_032_000_000 });
+        let stale_outcome = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_b, ready: true },
+            viewport: vp, scale: 1.0, now_ns: 1_040_000_000,
+        });
+        assert!(!stale_outcome.dirty.rebuild, "stale generation B NavigatorReady must be ignored on C");
+        let built_c_waiting = app.build_scene(vp, 1.0, 1_048_000_000);
+        let rect_handoff_c = tex_rect(&built_c_waiting, handoff_a.texture_id)
+            .expect("rapid A -> B -> C must still hold A's handoff bounds");
+        assert!((rect_handoff_c.width / rect_handoff_c.height - 2.0).abs() < 0.08, "C must still hold A's 2:1 aspect: {rect_handoff_c:?}");
+        let rect_c_live = tex_rect(&built_c_waiting, navigator_live_texture_id(gen_c)).expect("waiting C prepares C's live bounds");
+        assert!((rect_c_live.width / rect_c_live.height - 1.0).abs() < 0.08, "C live rect must be 1:1: {rect_c_live:?}");
+
+        let ready_c = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_c, ready: true },
+            viewport: vp, scale: 1.0, now_ns: 1_120_000_000,
+        });
+        assert!(ready_c.dirty.rebuild, "matching generation C NavigatorReady must clear handoff bounds");
+        let built_c_ready = app.build_scene(vp, 1.0, 1_120_000_000);
+        let rect_c_settled = tex_rect(&built_c_ready, navigator_live_texture_id(gen_c)).expect("settled C draws live Navigator");
+        assert_eq!(tex_rect(&built_c_ready, navigator_stand_in_texture_id(gen_c)), Some(rect_c_settled));
+        assert_eq!(tex_rect(&built_c_ready, handoff_a.texture_id), None);
+    }
+
+    #[test]
+    fn hidden_navigator_reopened_after_tab_switch_settles_shows_incoming_document_not_stale_stand_in() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::render_thread::{NavigatorSlot, PublishedNavigator};
+        use layer_ui_kit::components::charts::{
+            navigator_live_texture_id, navigator_stand_in_texture_id,
+        };
+
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let make_tex = |label: &str, w: u32, h: u32| {
+            rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex_a = make_tex("hidden-nav-a", 160, 80);
+        let tex_b = make_tex("hidden-nav-b", 80, 160);
+
+        let slot_a: NavigatorSlot = Arc::new(Mutex::new(None));
+        let host_textures = SharedHostTextures::new(slot_a.clone());
+        let gen_a = host_textures.set_navigator_demand(true);
+        *slot_a.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_a, texture: tex_a.clone(), revision: 1, document_extent: [1600, 800],
+        });
+        assert!(host_textures.latest().iter().any(|t| t.texture == tex_a));
+
+        let vp = [1440.0, 900.0];
+        let (mut session, mut snap_a, _) = measured_preset(vp, Platform::Gtk, layer_ui::WorkspacePreset::Illustrator, 1.0);
+        let group = session.state().workspace.layout.panel_group(layer_ui::Panel::Navigator).unwrap();
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: layer_ui::Panel::Navigator }).unwrap();
+        let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        snap_a = snap_a.publish_session(&mut session, change, 2);
+        snap_a.launch = layer_ui::LaunchView::SETTLED;
+        snap_a.navigator_generation = gen_a;
+        let tabs_for = |active: usize| {
+            vec![
+                layer_ui::DocumentTab { id: "1".into(), title: "Wide".into(), width: 1600, height: 800, active: active == 0, modified: false, location: String::new() },
+                layer_ui::DocumentTab { id: "2".into(), title: "Tall".into(), width: 800, height: 1600, active: active == 1, modified: false, location: String::new() },
+            ]
+        };
+        Arc::make_mut(&mut snap_a.document).tabs = tabs_for(0);
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let set_nav = |built: &BuiltAppScene<CapyAction>| {
+            built.actions.iter().find_map(|CapyAction(m)| match m {
+                OwnerMsg::SetNavigator(spec) => Some(*spec),
+                _ => None,
+            })
+        };
+        let tex_rect = |built: &BuiltAppScene<CapyAction>, target: u64| {
+            built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { rect, texture_id, .. } if *texture_id == target => Some(*rect),
+                _ => None,
+            })
+        };
+
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_a.clone()), now_ns: 1_000_000_000 });
+        let _ = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_a, ready: true },
+            viewport: vp, scale: 1.0, now_ns: 1_000_000_000,
+        });
+        let built_a = app.build_scene(vp, 1.0, 1_000_000_000);
+        assert!(set_nav(&built_a).flatten().is_some());
+
+        let other_panel = app.host.resolved_layout().unwrap().groups.iter()
+            .find(|g| g.id == group)
+            .and_then(|g| g.panels.iter().copied().find(|&p| p != layer_ui::Panel::Navigator))
+            .expect("peer panel in Navigator group");
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: other_panel }).unwrap();
+        let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let mut snap_a_hidden = snap_a.publish_session(&mut session, change, 3);
+        Arc::make_mut(&mut snap_a_hidden.document).tabs = tabs_for(0);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_a_hidden.clone()), now_ns: 1_016_000_000 });
+        let built_hidden = app.build_scene(vp, 1.0, 1_016_000_000);
+        assert_eq!(set_nav(&built_hidden), Some(None), "hiding Navigator must emit SetNavigator(None)");
+
+        let gen_hidden = host_textures.set_navigator_demand(false);
+        assert!(host_textures.latest().is_empty(), "SetNavigator(None) must clear both cached Navigator images");
+        let _ = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_hidden, ready: false },
+            viewport: vp, scale: 1.0, now_ns: 1_020_000_000,
+        });
+
+        let slot_b: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_b, retained_b) = host_textures.replace_navigator(slot_b.clone(), true);
+        assert!(!retained_b, "tab switch while Navigator is hidden must not promote A's stand-in to handoff");
+        assert!(host_textures.latest().is_empty(), "no stale A texture may be registered after hidden switch to B");
+
+        let mut snap_b_hidden = snap_a_hidden.clone();
+        snap_b_hidden.revision += 1;
+        snap_b_hidden.navigator_generation = gen_b;
+        Arc::make_mut(&mut snap_b_hidden.document).tabs = tabs_for(1);
+        let _ = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_b, ready: false },
+            viewport: vp, scale: 1.0, now_ns: 1_030_000_000,
+        });
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_b_hidden.clone()), now_ns: 1_032_000_000 });
+        let _ = app.build_scene(vp, 1.0, 1_032_000_000);
+
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: layer_ui::Panel::Navigator }).unwrap();
+        let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let mut snap_b_reopened = snap_b_hidden.publish_session(&mut session, change, 4);
+        snap_b_reopened.navigator_generation = gen_b;
+        Arc::make_mut(&mut snap_b_reopened.document).tabs = tabs_for(1);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_b_reopened), now_ns: 1_200_000_000 });
+        let built_b_reopened = app.build_scene(vp, 1.0, 1_200_000_000);
+        let spec_b = set_nav(&built_b_reopened).flatten().expect("reopening Navigator on B must request B's overview");
+        assert!(spec_b.extent[1] > spec_b.extent[0], "reopened Navigator on B must request B's portrait extent");
+        let rect_b_live = tex_rect(&built_b_reopened, navigator_live_texture_id(gen_b)).expect("reopened B draws live slot at B bounds");
+        let rect_b_stand_in = tex_rect(&built_b_reopened, navigator_stand_in_texture_id(gen_b)).expect("reopened B draws stand-in slot at B bounds");
+        assert_eq!(rect_b_stand_in, rect_b_live);
+        assert_eq!(tex_rect(&built_b_reopened, navigator_stand_in_texture_id(gen_a)), None, "reopened Navigator after B settles must not hold A's handoff");
+        assert!(host_textures.latest().iter().all(|t| t.texture != tex_a), "reopened Navigator must never expose A's stand-in");
+
+        assert_eq!(host_textures.set_navigator_demand(true), gen_b);
+        *slot_b.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_b, texture: tex_b.clone(), revision: 1, document_extent: [800, 1600],
+        });
+        let settled_b = host_textures.latest();
+        assert!(settled_b.iter().any(|t| t.id == navigator_live_texture_id(gen_b) && t.texture == tex_b));
+        assert!(settled_b.iter().any(|t| t.id == navigator_stand_in_texture_id(gen_b) && t.texture == tex_b));
+        assert!(settled_b.iter().all(|t| t.texture != tex_a));
+    }
+
+    #[test]
+    fn navigator_reset_racing_publication_never_reinstalls_stale_clone() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::render_thread::{NavigatorSlot, PublishedNavigator};
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let tex_a = rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("race-nav-a"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+
+        let slot: NavigatorSlot = Arc::new(Mutex::new(None));
+        let host_textures = Arc::new(SharedHostTextures::new(slot.clone()));
+        let gen1 = host_textures.set_navigator_demand(true);
+        *slot.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen1, texture: tex_a.clone(), revision: 1, document_extent: [64, 64],
+        });
+        assert_eq!(host_textures.latest().len(), 2);
+
+        let gen2 = host_textures.reset_navigator(true);
+        assert!(gen2 > gen1);
+        *slot.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen1, texture: tex_a.clone(), revision: 2, document_extent: [64, 64],
+        });
+        assert!(
+            host_textures.latest().is_empty(),
+            "a stale-generation write completing after reset must never reinstall the previous Navigator image"
+        );
+        assert_eq!(host_textures.published_navigator_revision(), None);
+
+        let rounds = 256usize;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        for round in 0..rounds {
+            let round_slot: NavigatorSlot = Arc::new(Mutex::new(None));
+            let (gen_round, _) = host_textures.replace_navigator(round_slot.clone(), false);
+            host_textures.set_navigator_demand(true);
+            *round_slot.lock().unwrap() = Some(PublishedNavigator {
+                generation: gen_round,
+                texture: tex_a.clone(),
+                revision: round as u64 + 1,
+                document_extent: [64, 64],
+            });
+            let reader_textures = Arc::clone(&host_textures);
+            let reader_barrier = Arc::clone(&barrier);
+            let reader = std::thread::spawn(move || {
+                reader_barrier.wait();
+                let _ = reader_textures.latest();
+            });
+            barrier.wait();
+            if round % 2 == 0 {
+                let _ = host_textures.reset_navigator(true);
+            } else {
+                let empty_slot: NavigatorSlot = Arc::new(Mutex::new(None));
+                let _ = host_textures.replace_navigator(empty_slot, false);
+            }
+            reader.join().unwrap();
+            assert!(
+                host_textures.latest().is_empty(),
+                "round {round}: concurrent latest() racing reset/replacement must never leave a stale clone installed"
+            );
+        }
+    }
+
+    #[test]
+    fn navigator_revision_poll_does_not_commit_unseen_image_across_skipped_generation() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::render_thread::{NavigatorSlot, PublishedNavigator};
+        use layer_ui::NavigatorHandoff;
+        use layer_ui_kit::components::charts::{
+            navigator_live_texture_id, navigator_stand_in_texture_id,
+        };
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let make_tex = |label: &str, w: u32, h: u32| {
+            rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex_a = make_tex("skip-a", 160, 80);
+        let tex_b = make_tex("skip-b", 80, 160);
+
+        let slot_a: NavigatorSlot = Arc::new(Mutex::new(None));
+        let host_textures = Arc::new(SharedHostTextures::new(slot_a.clone()));
+        let gen_a = host_textures.set_navigator_demand(true);
+        *slot_a.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_a, texture: tex_a.clone(), revision: 1, document_extent: [1600, 800],
+        });
+        assert!(host_textures.latest().iter().any(|t| t.texture == tex_a));
+
+        let handoff_a = NavigatorHandoff {
+            texture_id: navigator_stand_in_texture_id(gen_a),
+            document_size: [1600, 800],
+        };
+        let slot_b: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_b, retained_b) = host_textures.replace_navigator(slot_b.clone(), true);
+        assert!(retained_b);
+        *slot_b.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_b, texture: tex_b, revision: 1, document_extent: [800, 1600],
+        });
+        assert_eq!(host_textures.published_navigator_revision(), Some((gen_b, 1)));
+        let pending_b_revs = host_textures.revisions();
+        assert_eq!(
+            pending_b_revs,
+            vec![
+                (navigator_live_texture_id(gen_b), 2),
+                (navigator_stand_in_texture_id(gen_b), 2),
+            ],
+            "read-only revisions() must report B's pending revisions so ui_settled waits for compositor sync"
+        );
+        assert_eq!(
+            host_textures.navigator_snapshot_state(),
+            (gen_b, Some(handoff_a)),
+            "polling revision and revisions() must remain read-only and keep A's retained handoff before compositor samples B"
+        );
+
+        let slot_c: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_c, retained_c) = host_textures.replace_navigator(slot_c, true);
+        assert!(retained_c);
+        assert_eq!(
+            host_textures.navigator_snapshot_state(),
+            (gen_c, Some(handoff_a)),
+            "switching to C before compositor samples B must preserve A's texture ID and document size"
+        );
+        let during_c = host_textures.latest();
+        assert_eq!(during_c.len(), 1);
+        assert_eq!(during_c[0].id, handoff_a.texture_id);
+        assert_eq!(
+            during_c[0].texture,
+            tex_a,
+            "switching to C before compositor samples B must preserve A instead of promoting unseen B"
+        );
+        assert_eq!(host_textures.revisions(), vec![(handoff_a.texture_id, during_c[0].revision)]);
+    }
+
+    #[test]
+    fn navigator_batched_b_ready_with_c_snapshot_keeps_b_aspect_and_invalidates_phone_drawer() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_canvas_host::render_thread::{NavigatorSlot, PublishedNavigator};
+        use layer_ui::{NavigatorHandoff, Panel, PhoneAction, WorkspacePreset};
+        use layer_ui_kit::components::charts::{
+            navigator_live_texture_id, navigator_stand_in_texture_id,
+        };
+
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let make_tex = |label: &str, w: u32, h: u32| {
+            rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex_a = make_tex("batch-a", 160, 80);
+        let tex_b = make_tex("batch-b", 80, 160);
+
+        let slot_a: NavigatorSlot = Arc::new(Mutex::new(None));
+        let host_textures = SharedHostTextures::new(slot_a.clone());
+        let gen_a = host_textures.set_navigator_demand(true);
+        *slot_a.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_a, texture: tex_a, revision: 1, document_extent: [1600, 800],
+        });
+        let _ = host_textures.latest();
+
+        let slot_b: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_b, retained_b) = host_textures.replace_navigator(slot_b.clone(), true);
+        assert!(retained_b);
+        let handoff_a = host_textures.navigator_snapshot_state().1.expect("A retained for B");
+        assert_eq!(handoff_a, NavigatorHandoff {
+            texture_id: navigator_stand_in_texture_id(gen_a),
+            document_size: [1600, 800],
+        });
+        *slot_b.lock().unwrap() = Some(PublishedNavigator {
+            generation: gen_b, texture: tex_b.clone(), revision: 1, document_extent: [800, 1600],
+        });
+        let _ = host_textures.latest();
+
+        let slot_c: NavigatorSlot = Arc::new(Mutex::new(None));
+        let (gen_c, retained_c) = host_textures.replace_navigator(slot_c, true);
+        assert!(retained_c);
+        let handoff_b = NavigatorHandoff {
+            texture_id: navigator_stand_in_texture_id(gen_b),
+            document_size: [800, 1600],
+        };
+        assert_eq!(host_textures.navigator_snapshot_state(), (gen_c, Some(handoff_b)));
+        let c_bindings = host_textures.latest();
+        assert_eq!(c_bindings.len(), 1);
+        assert_eq!(c_bindings[0].id, handoff_b.texture_id);
+        assert_eq!(c_bindings[0].texture, tex_b);
+
+        let vp = [1440.0, 900.0];
+        let (mut session, mut snap_a, _) = measured_preset(vp, Platform::Gtk, WorkspacePreset::Illustrator, 1.0);
+        let group = session.state().workspace.layout.panel_group(Panel::Navigator).unwrap();
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Navigator }).unwrap();
+        let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        snap_a = snap_a.publish_session(&mut session, change, 2);
+        snap_a.launch = layer_ui::LaunchView::SETTLED;
+        snap_a.navigator_generation = gen_a;
+        snap_a.navigator_handoff = None;
+        let tabs_for = |active: usize| {
+            vec![
+                layer_ui::DocumentTab { id: "1".into(), title: "Wide".into(), width: 1600, height: 800, active: active == 0, modified: false, location: String::new() },
+                layer_ui::DocumentTab { id: "2".into(), title: "Tall".into(), width: 800, height: 1600, active: active == 1, modified: false, location: String::new() },
+                layer_ui::DocumentTab { id: "3".into(), title: "Square".into(), width: 800, height: 800, active: active == 2, modified: false, location: String::new() },
+            ]
+        };
+        Arc::make_mut(&mut snap_a.document).tabs = tabs_for(0);
+        let mut snap_b = snap_a.clone();
+        snap_b.revision += 1;
+        snap_b.navigator_generation = gen_b;
+        snap_b.navigator_handoff = Some(handoff_a);
+        Arc::make_mut(&mut snap_b.document).tabs = tabs_for(1);
+        let mut snap_c = snap_b.clone();
+        snap_c.revision += 1;
+        (snap_c.navigator_generation, snap_c.navigator_handoff) = host_textures.navigator_snapshot_state();
+        Arc::make_mut(&mut snap_c.document).tabs = tabs_for(2);
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let tex_rect = |built: &BuiltAppScene<CapyAction>, target: u64| {
+            built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { rect, texture_id, .. } if *texture_id == target => Some(*rect),
+                _ => None,
+            })
+        };
+        let resolved_nav_draws = |built: &BuiltAppScene<CapyAction>, bindings: &[ctk_runtime::platform::HostTexture]| {
+            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { rect, texture_id, .. } => bindings
+                    .iter()
+                    .find(|binding| binding.id == *texture_id)
+                    .map(|binding| (*rect, binding.texture.clone())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_a), now_ns: 1_000_000_000 });
+        let _ = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_a, ready: true },
+            viewport: vp, scale: 1.0, now_ns: 1_000_000_000,
+        });
+        let _ = app.build_scene(vp, 1.0, 1_000_000_000);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_b), now_ns: 1_016_000_000 });
+        let built_b = app.build_scene(vp, 1.0, 1_016_000_000);
+        let rect_b_handoff = tex_rect(&built_b, handoff_a.texture_id).expect("B draws A handoff");
+        assert!((rect_b_handoff.width / rect_b_handoff.height - 2.0).abs() < 0.08);
+
+        let outgoing_draws = resolved_nav_draws(&built_b, &c_bindings);
+        assert!(!outgoing_draws.is_empty(), "C's outgoing capture of B's last scene must draw portrait B");
+        for (rect, texture) in &outgoing_draws {
+            assert_eq!(*texture, tex_b, "outgoing capture must bind portrait B");
+            assert!(
+                (rect.width / rect.height - 0.5).abs() < 0.08,
+                "outgoing capture of B's last scene against C's bindings must draw B at B's 1:2 portrait rect, not A's 2:1: {rect:?}"
+            );
+        }
+
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap_c), now_ns: 1_032_000_000 });
+        let stale_b_ready = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_b, ready: true },
+            viewport: vp, scale: 1.0, now_ns: 1_032_000_000,
+        });
+        assert!(!stale_b_ready.dirty.rebuild);
+        let built_c_waiting = app.build_scene(vp, 1.0, 1_032_000_000);
+        let incoming_draws = resolved_nav_draws(&built_c_waiting, &c_bindings);
+        assert!(!incoming_draws.is_empty(), "C waiting must draw portrait B");
+        for (rect, texture) in &incoming_draws {
+            assert_eq!(*texture, tex_b, "C waiting must bind portrait B");
+            assert!(
+                (rect.width / rect.height - 0.5).abs() < 0.08,
+                "C waiting must draw B at B's 1:2 portrait rect: {rect:?}"
+            );
+        }
+
+        let phone_vp = [390.0, 844.0];
+        let (mut phone_session, mut phone_snap, mut phone_seq) = measured_preset(phone_vp, Platform::Android, WorkspacePreset::Painter, 1.0);
+        let c = phone_session.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Navigator } }).unwrap();
+        phone_seq += 1;
+        phone_snap = phone_snap.publish_session(&mut phone_session, c, phone_seq);
+        phone_snap.launch = layer_ui::LaunchView::SETTLED;
+        phone_snap.navigator_generation = gen_c;
+        phone_snap.navigator_handoff = Some(handoff_b);
+        Arc::make_mut(&mut phone_snap.document).tabs = tabs_for(2);
+        let (phone_owner, _phone_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut phone_app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), phone_owner, Arc::new(CapyChrome::default()));
+        let _ = phone_app.notify(AppEvent::Snapshot { snapshot: Arc::new(phone_snap), now_ns: 2_000_000_000 });
+        let mut settled_phone = None;
+        for step in 0..80u64 {
+            let t = 2_000_000_000 + step * 16_000_000;
+            let built = phone_app.build_scene(phone_vp, 1.0, t);
+            if !built.animating {
+                settled_phone = Some((built, t));
+                break;
+            }
+        }
+        let (phone_waiting, settled_t) = settled_phone.expect("phone Navigator drawer settles");
+        let phone_handoff = tex_rect(&phone_waiting, handoff_b.texture_id)
+            .expect("phone drawer waiting draws B handoff");
+        assert!(
+            (phone_handoff.width / phone_handoff.height - 0.5).abs() < 0.08,
+            "phone drawer waiting must draw B's 1:2 portrait aspect: {phone_handoff:?}"
+        );
+        let phone_ready = phone_app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: gen_c, ready: true },
+            viewport: phone_vp, scale: 1.0, now_ns: settled_t + 16_000_000,
+        });
+        assert!(phone_ready.dirty.rebuild);
+        let phone_after = phone_app.build_scene(phone_vp, 1.0, settled_t + 16_000_000);
+        assert!(tex_rect(&phone_after, navigator_live_texture_id(gen_c)).is_some());
+        assert_eq!(
+            tex_rect(&phone_after, handoff_b.texture_id),
+            None,
+            "clearing navigator_handoff must invalidate phone drawer cached inputs without a new snapshot revision"
+        );
+        let next_gen = gen_c + 1;
+        let phone_next = phone_app.notify(AppEvent::Custom {
+            query: CapyUiEvent::NavigatorReady { generation: next_gen, ready: true },
+            viewport: phone_vp, scale: 1.0, now_ns: settled_t + 32_000_000,
+        });
+        assert!(phone_next.dirty.rebuild, "advancing navigator_generation without a snapshot must rebuild");
+        let phone_after_gen = phone_app.build_scene(phone_vp, 1.0, settled_t + 32_000_000);
+        assert!(
+            tex_rect(&phone_after_gen, navigator_live_texture_id(next_gen)).is_some(),
+            "phone drawer must update its live texture ID when navigator_generation advances"
+        );
     }
 }

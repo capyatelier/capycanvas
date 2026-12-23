@@ -161,6 +161,12 @@ pub struct PhoneWorkspacePage {
     pub tiles: Vec<crate::PhoneTileView>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NavigatorHandoff {
+    pub texture_id: u64,
+    pub document_size: [u32; 2],
+}
+
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub revision: u64,
@@ -177,6 +183,8 @@ pub struct UiSnapshot {
     pub hdr_display_available: bool,
     pub gamut_warning: bool,
     pub toolbar_context_generation: u64,
+    pub navigator_generation: u64,
+    pub navigator_handoff: Option<NavigatorHandoff>,
     pub filter_catalog_revision: u64,
     pub layout: Arc<LayoutSnapshot>,
     pub brush: Arc<BrushSnapshot>,
@@ -494,6 +502,8 @@ impl UiSnapshot {
             hdr_display_available: state.hdr_display_available,
             gamut_warning: state.gamut_warning,
             toolbar_context_generation: state.toolbar_context_generation,
+            navigator_generation: 0,
+            navigator_handoff: None,
             filter_catalog_revision: state.filter_catalog_revision,
             layout: Arc::new(LayoutSnapshot {
                 workspace: state.workspace.snapshot(),
@@ -684,6 +694,8 @@ impl UiSnapshot {
             hdr_display_available: state.hdr_display_available,
             gamut_warning: state.gamut_warning,
             toolbar_context_generation: state.toolbar_context_generation,
+            navigator_generation: self.navigator_generation,
+            navigator_handoff: self.navigator_handoff,
             filter_catalog_revision: state.filter_catalog_revision,
             layout: if layout_dirty {
                 Arc::new(LayoutSnapshot {

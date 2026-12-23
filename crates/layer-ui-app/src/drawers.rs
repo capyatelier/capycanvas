@@ -377,7 +377,7 @@ impl MountedDockSurface {
         let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
         let _drawer_scroll_rev = inputs.read(|ctx| ctx.state().phone.drawer_scroll.revision());
         let _want_inventory = inputs.read(|ctx| ctx.frame().want_inventory);
-        let _navigator_whole = inputs.read(|ctx| ctx.state().transition_hero_whole);
+        let _navigator_whole = inputs.read(|ctx| (ctx.state().transition_hero_whole, ctx.state().navigator_generation, ctx.state().navigator_handoff));
         let _open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
         let _bs_form = inputs.read(|ctx| (
             ctx.state().brush_settings.numeric.editing_id().copied(),

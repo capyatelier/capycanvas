@@ -462,6 +462,9 @@ pub(crate) struct HostState {
     pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
     pub(crate) has_presented_scene: bool,
+    pub(crate) navigator_generation: u64,
+    pub(crate) navigator_ready_generation: Option<u64>,
+    pub(crate) navigator_handoff: Option<layer_ui::NavigatorHandoff>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -561,6 +564,9 @@ impl HostState {
             last_gallery_hero_key: 0,
             gallery_item_rects: RefCell::new(HashMap::new()),
             has_presented_scene: false,
+            navigator_generation: 0,
+            navigator_ready_generation: None,
+            navigator_handoff: None,
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
@@ -1448,6 +1454,36 @@ impl WorkspaceHost {
         self.state.glass_ready = ready;
         self.state.screen_switch.set_chrome_ready(ready, now_ns);
         self.state.screen_switch.is_animating() || (ready && self.state.phone.rail_reveal.is_withheld())
+    }
+
+    pub fn navigator_generation(&self) -> u64 {
+        self.state.navigator_generation
+    }
+
+    pub fn clear_navigator_handoff(&mut self) -> bool {
+        self.state.navigator_ready_generation = None;
+        let cleared = self.state.navigator_handoff.take().is_some();
+        if cleared {
+            self.state.pending_full_redraw = true;
+        }
+        cleared
+    }
+
+    pub fn set_navigator_ready(&mut self, generation: u64, ready: bool) -> bool {
+        if generation != 0 && generation < self.state.navigator_generation {
+            return false;
+        }
+        let gen_changed = generation > self.state.navigator_generation;
+        if gen_changed {
+            self.state.navigator_generation = generation;
+        }
+        let current = self.state.navigator_generation;
+        self.state.navigator_ready_generation = ready.then_some(current);
+        let cleared = self.state.navigator_handoff.take().is_some();
+        if cleared || gen_changed {
+            self.state.pending_full_redraw = true;
+        }
+        cleared || gen_changed
     }
 
     pub fn snap_screen_switch_for_input(&mut self) -> bool {

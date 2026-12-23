@@ -988,6 +988,46 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
     }))
 }
 
+fn sync_host_texture_entries<T: Clone + PartialEq>(
+    latest: impl IntoIterator<Item = (u64, u64, T)>,
+    host_texture_revisions: &mut HashMap<u64, (u64, T)>,
+    synced_host_textures: &std::sync::Mutex<HashMap<u64, u64>>,
+    settled_scene_seq: &AtomicU64,
+    mut apply: impl FnMut(u64, Option<&T>) -> bool,
+) -> Vec<u64> {
+    let (mut changed, mut synced) = (Vec::new(), Vec::new());
+    let mut present = std::collections::HashSet::new();
+    for (id, revision, texture) in latest {
+        present.insert(id);
+        synced.push((id, revision));
+        let current = (revision, texture);
+        if host_texture_revisions.insert(id, current.clone()) == Some(current) {
+            continue;
+        }
+        if apply(id, Some(&host_texture_revisions[&id].1)) {
+            changed.push(id);
+        }
+    }
+    let stale: Vec<u64> = host_texture_revisions
+        .keys()
+        .copied()
+        .filter(|id| !present.contains(id))
+        .collect();
+    for id in stale {
+        host_texture_revisions.remove(&id);
+        if apply(id, None) {
+            changed.push(id);
+        }
+    }
+    let mut synced_map = synced_host_textures.lock().unwrap();
+    if !changed.is_empty() {
+        settled_scene_seq.store(0, Ordering::Release);
+    }
+    synced_map.clear();
+    synced_map.extend(synced);
+    changed
+}
+
 impl<App: CtkApp> CompositorLoop<App> {
     fn new(
         CompositorStart { prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx }: CompositorStart<App>,
@@ -1090,31 +1130,20 @@ impl<App: CtkApp> CompositorLoop<App> {
 
     fn sync_host_textures(&mut self) {
         let Some(source) = self.shared.telemetry.host_textures.lock().unwrap().clone() else { return };
-        let (mut changed, mut synced) = (Vec::new(), Vec::new());
-        let mut present = std::collections::HashSet::new();
-        for texture in source.latest() {
-            present.insert(texture.id);
-            synced.push((texture.id, texture.revision));
-            let current = (texture.revision, texture.texture.clone());
-            if self.host_texture_revisions.insert(texture.id, current.clone()) == Some(current) { continue; }
-            let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.driver.renderer.register_texture(&self.device, texture.id, &view);
-            changed.push(texture.id);
-        }
-        let stale: Vec<u64> = self
-            .host_texture_revisions
-            .keys()
-            .copied()
-            .filter(|id| !present.contains(id))
-            .collect();
-        for id in stale {
-            self.host_texture_revisions.remove(&id);
-            if self.driver.renderer.unregister_texture(id) {
-                changed.push(id);
-            }
-        }
-        if !changed.is_empty() { self.shared.telemetry.settled_scene_seq.store(0, Ordering::Release); }
-        self.shared.telemetry.synced_host_textures.lock().unwrap().extend(synced);
+        let changed = sync_host_texture_entries(
+            source.latest().into_iter().map(|t| (t.id, t.revision, t.texture)),
+            &mut self.host_texture_revisions,
+            &self.shared.telemetry.synced_host_textures,
+            &self.shared.telemetry.settled_scene_seq,
+            |id, texture| match texture {
+                Some(texture) => {
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.driver.renderer.register_texture(&self.device, id, &view);
+                    true
+                }
+                None => self.driver.renderer.unregister_texture(id),
+            },
+        );
         let Some(scene) = self.latest_frame.as_ref().map(|frame| &frame.scene).filter(|_| !changed.is_empty()) else { return };
         let window = ctk_scene::Rect::new(0.0, 0.0, scene.display_list.viewport.width, scene.display_list.viewport.height);
         let damage = scene.display_list.commands.iter()
@@ -3173,5 +3202,112 @@ mod tests {
             (false, true),
             "opaque Gallery->Gallery cross-fade keeps hides_content true while fading"
         );
+    }
+
+    #[test]
+    fn sync_host_textures_replaces_stale_ids_across_many_generations() {
+        let mut host_texture_revisions: HashMap<u64, (u64, u32)> = HashMap::new();
+        let synced_host_textures: std::sync::Mutex<HashMap<u64, u64>> = std::sync::Mutex::new(HashMap::new());
+        let settled_scene_seq = AtomicU64::new(0);
+        let mut unregistered = 0usize;
+
+        for generation in 1..=200u64 {
+            let live_id = 0x4e41_564c_0000_0000 | generation;
+            let stand_in_id = 0x4e41_5653_0000_0000 | generation;
+            settled_scene_seq.store(generation, Ordering::Release);
+            let changed = sync_host_texture_entries(
+                [(live_id, generation, generation as u32), (stand_in_id, generation, generation as u32)],
+                &mut host_texture_revisions,
+                &synced_host_textures,
+                &settled_scene_seq,
+                |_, texture| {
+                    if texture.is_none() {
+                        unregistered += 1;
+                    }
+                    true
+                },
+            );
+            assert!(changed.contains(&live_id) && changed.contains(&stand_in_id));
+            let synced = synced_host_textures.lock().unwrap();
+            assert_eq!(settled_scene_seq.load(Ordering::Acquire), 0, "generation {generation}: a changed texture clears the settled scene before its revisions are visible");
+            assert_eq!(
+                synced.len(),
+                2,
+                "generation {generation}: synced_host_textures must drop stale IDs instead of growing unboundedly"
+            );
+            assert_eq!(synced.get(&live_id), Some(&generation));
+            assert_eq!(synced.get(&stand_in_id), Some(&generation));
+            assert_eq!(host_texture_revisions.len(), 2);
+        }
+        assert_eq!(unregistered, 398);
+
+        let unchanged = host_texture_revisions.iter().map(|(&id, &(revision, texture))| (id, revision, texture)).collect::<Vec<_>>();
+        settled_scene_seq.store(7, Ordering::Release);
+        assert!(sync_host_texture_entries(unchanged, &mut host_texture_revisions, &synced_host_textures, &settled_scene_seq, |_, _| true).is_empty());
+        assert_eq!(settled_scene_seq.load(Ordering::Acquire), 7, "an unchanged sync keeps the settled scene");
+
+        let _ = sync_host_texture_entries(
+            std::iter::empty::<(u64, u64, u32)>(),
+            &mut host_texture_revisions,
+            &synced_host_textures,
+            &settled_scene_seq,
+            |_, _| true,
+        );
+        assert!(synced_host_textures.lock().unwrap().is_empty());
+        assert!(host_texture_revisions.is_empty());
+    }
+
+    #[test]
+    fn host_textures_settled_queries_revisions_without_calling_latest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReadOnlyProbeSource {
+            latest_calls: AtomicUsize,
+            revisions: std::sync::Mutex<Vec<(u64, u64)>>,
+        }
+
+        impl crate::platform::HostTextureSource for ReadOnlyProbeSource {
+            fn latest(&self) -> Vec<crate::platform::HostTexture> {
+                self.latest_calls.fetch_add(1, Ordering::AcqRel);
+                panic!("host_textures_settled must query revisions(), never latest()")
+            }
+
+            fn revisions(&self) -> Vec<(u64, u64)> {
+                self.revisions.lock().unwrap().clone()
+            }
+        }
+
+        let source = Arc::new(ReadOnlyProbeSource {
+            latest_calls: AtomicUsize::new(0),
+            revisions: std::sync::Mutex::new(vec![(11, 1), (12, 1)]),
+        });
+        let telemetry = SharedTelemetry::default();
+        *telemetry.host_textures.lock().unwrap() = Some(source.clone());
+
+        assert!(!telemetry.host_textures_settled(), "unsynced revisions must report not settled");
+        assert_eq!(source.latest_calls.load(Ordering::Acquire), 0);
+
+        let mut host_texture_revisions = HashMap::new();
+        let _ = sync_host_texture_entries(
+            [(11, 1, 1u32), (12, 1, 1u32)],
+            &mut host_texture_revisions,
+            &telemetry.synced_host_textures,
+            &telemetry.settled_scene_seq,
+            |_, _| true,
+        );
+        assert!(telemetry.host_textures_settled());
+
+        *source.revisions.lock().unwrap() = vec![(12, 1)];
+        assert!(!telemetry.host_textures_settled(), "stale synced ID must report not settled until replaced");
+
+        let _ = sync_host_texture_entries(
+            [(12, 1, 1u32)],
+            &mut host_texture_revisions,
+            &telemetry.synced_host_textures,
+            &telemetry.settled_scene_seq,
+            |_, _| true,
+        );
+        assert!(telemetry.host_textures_settled());
+        assert_eq!(source.latest_calls.load(Ordering::Acquire), 0);
     }
 }

@@ -213,12 +213,9 @@ impl<App: CtkApp> CtkAppHost<App> {
 
     pub fn ui_settled(&self) -> bool {
         let telemetry = &self.shared.telemetry;
+        let textures = telemetry.host_textures_settled();
         let built = telemetry.built_scene_seq.load(Ordering::Acquire);
-        built != 0 && telemetry.settled_scene_seq.load(Ordering::Acquire) == built
-            && telemetry.host_textures.lock().unwrap().as_ref().is_none_or(|source| {
-                let synced = telemetry.synced_host_textures.lock().unwrap();
-                source.latest().iter().all(|texture| synced.get(&texture.id) == Some(&texture.revision))
-            })
+        textures && built != 0 && telemetry.settled_scene_seq.load(Ordering::Acquire) == built
     }
 
     pub fn hits_ui(&self, pos: [f32; 2]) -> bool {

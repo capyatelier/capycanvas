@@ -963,6 +963,21 @@ pub(crate) fn update_snapshot(
         e.seq > state.phone.pager.last_switch_seq()
             && e.outcome == layer_ui::PhoneWorkspaceSwitchOutcome::Committed
     });
+    let next_gen = next.navigator_generation;
+    if next_gen > state.navigator_generation {
+        state.navigator_generation = next_gen;
+        if state.navigator_ready_generation.is_some_and(|ready| ready < next_gen) {
+            state.navigator_ready_generation = None;
+        }
+    }
+    if next.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
+        || state.snapshot.as_deref().is_some_and(flight_carries_switch)
+        || (next_gen != 0 && state.navigator_ready_generation == Some(next_gen))
+    {
+        state.navigator_handoff = None;
+    } else if next_gen == state.navigator_generation && next_gen != 0 {
+        state.navigator_handoff = next.navigator_handoff;
+    }
     if state.snapshot.as_deref().is_some_and(|prev| (switched(prev.layout.workspace_id.as_deref(), next.layout.workspace_id.as_deref()) && !pager_carries_workspace_switch)
         || (switched(crate::popup::active_document_id_str(prev), crate::popup::active_document_id_str(&next)) && !flight_carries_switch(prev))
         || gallery_view_changed(prev))
@@ -1810,6 +1825,8 @@ pub(crate) fn build_scene_inner(
                 hero_doc_aspect.map(f32::to_bits),
                 state.transition_hero_presented.map(|(t, p)| (t, p.map(f32::to_bits))),
                 state.transition_hero_whole,
+                state.navigator_generation,
+                state.navigator_handoff,
                 state.transition_hero_canvas_bounds.map(|b| (
                     b.clip_rect.to_array().map(f32::to_bits),
                     b.paper_rect.map(|r| r.to_array().map(f32::to_bits)),

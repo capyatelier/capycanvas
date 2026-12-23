@@ -125,6 +125,10 @@ pub struct HostTexture {
 
 pub trait HostTextureSource: MaybeSend + MaybeSync + 'static {
     fn latest(&self) -> Vec<HostTexture>;
+
+    fn revisions(&self) -> Vec<(u64, u64)> {
+        self.latest().into_iter().map(|t| (t.id, t.revision)).collect()
+    }
 }
 
 pub struct GpuContext {
