@@ -1644,7 +1644,7 @@ where
                 let state = ctk::paint::MountedButton { hit, node, enabled: btn.enabled }
                     .bind(ctx, owner, if drawer_header { hit_r } else { r }, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(btn.label, if drawer_header { hit_r } else { r }));
                 let icon = btn.icon.or(match btn.kind { PageButtonKind::Back => Some(m.icons.submenu_back), _ => None });
-                let button = ctk::Button::new(btn.class, r).radius(button_radius).icon_size(m.form.header_icon).state(state.with(Interaction::DISABLED, !btn.enabled));
+                let button = ctk::Button::new(btn.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !btn.enabled));
                 match icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(btn.label).paint(ctx, theme) };
                 left = hit_r.max_x() + if drawer_header { slot_gap.max(bsh::BACK_GAP) } else { bsh::BACK_GAP };
             }
@@ -1672,8 +1672,18 @@ where
                 let target = if drawer_header { hit_r } else { r };
                 let state = ctk::paint::MountedButton { hit: *hit, node: *node, enabled: tool.enabled }
                     .bind(ctx, owner, target, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, target));
-                let button = ctk::Button::new(tool.class, r).radius(button_radius).icon_size(m.form.header_icon).state(state.with(Interaction::DISABLED, !tool.enabled));
-                match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
+                let disabled = state.with(Interaction::DISABLED, !tool.enabled);
+                if tool.kind == PageButtonKind::Close {
+                    let diameter = m.form.close_diameter.min(r.width).min(r.height);
+                    let close_r = Rect::new(r.x + (r.width - diameter) * 0.5, r.y + (r.height - diameter) * 0.5, diameter, diameter);
+                    ctk::Button::new(CapyButton::WindowClose, close_r)
+                        .state(disabled)
+                        .icon(m.icons.window_close)
+                        .paint(ctx, theme);
+                } else {
+                    let button = ctk::Button::new(tool.class, r).radius(button_radius).state(disabled);
+                    match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
+                }
             }
             let title_gap = if drawer_header { m.drawer.padding } else { m.spacing.md };
             let free = (right - left - title_gap).max(0.0);

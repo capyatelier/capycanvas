@@ -11734,3 +11734,52 @@ fn phone_paint_and_photo_brush_family_drawers_show_header_title_search_and_add()
         }
     }
 }
+
+#[test]
+fn phone_brushes_and_brush_library_header_glyphs_use_medium_drawer_icon_size() {
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+
+    let medium_px = PhoneLayout::drawer_scale().icon_size();
+    let unscaled_px = layer_ui::PANEL_CONTROL_METRICS.icon_size;
+
+    let sheet_header_glyphs = |built: &crate::BuiltScene, sheet: ctk_scene::Rect, names: &[&str]| -> Vec<(String, f32)> {
+        let header = ctk_scene::Rect::new(sheet.x, sheet.y, sheet.width, PhoneLayout::drawer_scale().header_height() + 8.0);
+        built.scene.display_list.commands.iter().filter_map(|cmd| {
+            let DrawCmd::Icon { icon, .. } = cmd else { return None };
+            let b = cmd.world_bounds(&built.scene.transforms);
+            (names.contains(&icon.as_str()) && header.contains([b.x + b.width * 0.5, b.y + b.height * 0.5]))
+                .then(|| (icon.to_string(), b.width))
+        }).collect()
+    };
+
+    for viewport in [[411.0, 891.0], [891.0, 411.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+        for (label, tall, open) in [
+            ("Brushes drawer", false, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }),
+            ("Blenders drawer", false, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Sculpt } } }),
+            ("Erasers drawer", false, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Eraser } } }),
+            ("BrushLibrary sheet", true, UiAction::Invoke { command: CommandId::BrushLibrary }),
+        ] {
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            h.apply([open]);
+            let built = h.frame();
+            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(tall).open);
+            let glyphs = sheet_header_glyphs(&built, sheet, &["system-search-symbolic", "layer-plus-symbolic"]);
+            for name in ["system-search-symbolic", "layer-plus-symbolic"] {
+                let sizes: Vec<f32> = glyphs.iter().filter(|(n, _)| n == name).map(|(_, w)| *w).collect();
+                assert_eq!(sizes, vec![medium_px], "{viewport:?}/{label} {name}: expected Medium {medium_px}, got {sizes:?}");
+            }
+        }
+
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+        let built = h.frame();
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(true).open);
+        let editor_names = ["layer-undo-symbolic", "layer-redo-symbolic", "system-search-symbolic", "layer-more-symbolic"];
+        let glyphs = sheet_header_glyphs(&built, sheet, &editor_names);
+        for name in editor_names {
+            let sizes: Vec<f32> = glyphs.iter().filter(|(n, _)| n == name).map(|(_, w)| *w).collect();
+            assert_eq!(sizes, vec![unscaled_px], "{viewport:?}/EditBrush {name}: expected unscaled {unscaled_px}, got {sizes:?}");
+        }
+    }
+}

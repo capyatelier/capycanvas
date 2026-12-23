@@ -73,7 +73,7 @@ fn button(calibration_item: CalibrationItem, label: &str, class: CapyButton, ena
 }
 fn close_button(panel: &PressureCalibrationView) -> PageButton<'_, DialogItem> {
     PageButton {
-        icon: Some("layer-window-close-symbolic"),
+        icon: None,
         kind: PageButtonKind::Close,
         ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true)
     }

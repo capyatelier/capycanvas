@@ -822,7 +822,6 @@ pub struct FormMetrics {
     pub tip_order_margin: [f32; 2],
     pub name_error_radius: f32,
     pub panel_header_button: [f32; 2],
-    pub header_icon: f32,
     pub pad_radius: f32,
     pub panel_nav_radius: f32,
     pub panel_nav_pad: [f32; 2],
@@ -961,7 +960,6 @@ impl FormMetrics {
         tip_order_margin: [2.0, 4.0],
         name_error_radius: squircle_radius(6.0),
         panel_header_button: [30.0, squircle_radius(6.0)],
-        header_icon: PANEL_CONTROL_METRICS.icon_size,
         pad_radius: squircle_radius(8.0),
         panel_nav_radius: squircle_radius(6.0),
         panel_nav_pad: [6.0, 6.0],
@@ -2268,6 +2266,7 @@ impl ButtonCatalog for CapyTheme {
                 if class == CapyButton::WindowClose {
                     s.shape = ShapeKind::Squircle;
                     s.radius = m.form.close_diameter * 0.5;
+                    s.icon_size = layer_ui::PANEL_CONTROL_METRICS.icon_size;
                 } else if class == CapyButton::Response {
                     [s.radius, s.pad_x] = m.form.response_radius_pad;
                 }

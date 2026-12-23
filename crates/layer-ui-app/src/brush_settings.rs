@@ -613,8 +613,12 @@ fn paint_panel(
         item: part(brush, FormTarget::Activate), label, icon: Some(icon), kind: PageButtonKind::Text, class: CapyButton::Standard, enabled,
     };
     let close = PageButton {
+        item: part(BrushItem::Close, FormTarget::Activate),
+        label: &view.close_tooltip,
+        icon: None,
         kind: PageButtonKind::Close,
-        ..tool(BrushItem::Close, &*view.close_tooltip, "layer-window-close-symbolic", true)
+        class: CapyButton::Standard,
+        enabled: true,
     };
     let section_node = ctk::a11y::keyed_node(FloatingPanelId::BrushSettings.node().0, "section");
     let page_motion = form.page(state.allocator.id_for(PropertyTarget::DialogPage(section_node)));

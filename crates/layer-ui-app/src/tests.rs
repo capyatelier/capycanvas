@@ -26391,21 +26391,87 @@ fn floating_editor_header_glyphs_match_the_settings_close_glyph() {
             (names.contains(&icon.as_str()) && area.contains([rect.x, rect.y])).then_some(rect.width)
         }).collect()
     };
+    let close_icon = layer_ui_kit::CAPY_METRICS.icons.window_close;
     let mut session = test_session();
     session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
-    let settings = glyphs(&mut host, &[layer_ui_kit::CAPY_METRICS.icons.window_close], "page-dialog");
-    assert!(!settings.is_empty(), "Settings paints its close glyph");
+    let settings = glyphs(&mut host, &[close_icon], "page-dialog");
+    assert_eq!(settings, vec![layer_ui::PANEL_CONTROL_METRICS.icon_size], "Settings paints its close glyph");
     session.dispatch(UiAction::CloseSettings).unwrap();
-    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
-    let snap = apply_host_measurements(&mut session, viewport, 1., 2);
-    assert_eq!(snap.brush_settings.as_deref().and_then(|v| v.drawer_scale()), Some(layer_ui::DrawerScale::dialog()), "the floating editor is on the Medium grid");
-    host.update_snapshot(snap, 1);
-    let editor = glyphs(&mut host, &["layer-window-close-symbolic", "layer-undo-symbolic", "layer-redo-symbolic", "layer-more-symbolic", "system-search-symbolic"], "floating-panel");
-    assert!(editor.len() >= 2, "the editor header paints its glyphs: {editor:?}");
-    assert!(editor.iter().chain(&settings).all(|w| *w == settings[0]), "header glyphs differ: Settings {settings:?}, brush editor {editor:?}");
+
+    for (seq, open) in [
+        (2, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }),
+        (3, UiAction::Invoke { command: CommandId::BrushLibrary }),
+    ] {
+        session.dispatch(open).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1., seq);
+        assert_eq!(snap.brush_settings.as_deref().and_then(|v| v.drawer_scale()), Some(layer_ui::DrawerScale::dialog()));
+        host.update_snapshot(snap, seq);
+        let close = glyphs(&mut host, &[close_icon], "floating-panel");
+        assert_eq!(close, settings, "floating panel close glyph must match Settings: {close:?} vs {settings:?}");
+        session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    }
+}
+
+#[test]
+fn floating_editor_and_brushes_header_tools_use_drawer_scaled_icon_size_on_desktop_and_tablet() {
+    let close_icon = layer_ui_kit::CAPY_METRICS.icons.window_close;
+    let back_icon = layer_ui_kit::CAPY_METRICS.icons.submenu_back;
+    let close_px = layer_ui::PANEL_CONTROL_METRICS.icon_size;
+    let scaled_px = layer_ui::DrawerScale::dialog().icon_size();
+
+    let header_glyphs = |host: &mut WorkspaceHost, viewport: [f32; 2], names: &[&str]| -> Vec<(String, f32)> {
+        let frame = host.build_scene(viewport, 1.0, Some(true), 10_000_000_000);
+        let tree = host.build_accessibility_tree();
+        let b = tree.nodes.iter()
+            .find(|(_, n)| n.role() == accesskit::Role::Dialog && n.author_id() == Some("floating-panel"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("floating-panel");
+        let header = ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, b.width() as f32, 72.0);
+        frame.scene.display_list.commands.iter().filter_map(|cmd| {
+            let DrawCmd::Icon { icon, rect, .. } = cmd else { return None };
+            (names.contains(&icon.as_str()) && header.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]))
+                .then(|| (icon.to_string(), rect.width))
+        }).collect()
+    };
+
+    for (label, platform, viewport, preset) in [
+        ("desktop", Platform::Gtk, [1440.0, 900.0], layer_ui::WorkspacePreset::Illustrator),
+        ("tablet-sketch", Platform::Android, [1024.0, 768.0], layer_ui::WorkspacePreset::Painter),
+        ("tablet-paint", Platform::Ios, [1280.0, 800.0], layer_ui::WorkspacePreset::Illustrator),
+    ] {
+        let mut session = test_session_with_preset(platform, viewport.map(|v| v as u32), preset);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_accessibility_active(true);
+
+        session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        assert_eq!(snap.brush_settings.as_deref().and_then(|v| v.drawer_scale()), Some(layer_ui::DrawerScale::dialog()), "{label}/Brushes");
+        host.update_snapshot(snap.clone(), 1);
+        let lib_icons = header_glyphs(&mut host, viewport, &["system-search-symbolic", "layer-plus-symbolic", close_icon]);
+        for name in ["system-search-symbolic", "layer-plus-symbolic"] {
+            let sizes: Vec<f32> = lib_icons.iter().filter(|(n, _)| n == name).map(|(_, w)| *w).collect();
+            assert_eq!(sizes, vec![scaled_px], "{label}/Brushes {name}: expected scaled {scaled_px}, got {sizes:?}");
+        }
+        let lib_close: Vec<f32> = lib_icons.iter().filter(|(n, _)| n == close_icon).map(|(_, w)| *w).collect();
+        assert_eq!(lib_close, vec![close_px], "{label}/Brushes close: expected {close_px}, got {lib_close:?}");
+
+        let preset = snap.brush_settings.as_deref().unwrap().preset;
+        session.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::OpenBrush { id: preset } }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        assert_eq!(snap.brush_settings.as_deref().and_then(|v| v.drawer_scale()), Some(layer_ui::DrawerScale::dialog()), "{label}/Editor");
+        host.update_snapshot(snap, 2);
+        let editor_names = [back_icon, "layer-undo-symbolic", "layer-redo-symbolic", "system-search-symbolic", "layer-more-symbolic", close_icon];
+        let editor_icons = header_glyphs(&mut host, viewport, &editor_names);
+        for name in [back_icon, "layer-undo-symbolic", "layer-redo-symbolic", "system-search-symbolic", "layer-more-symbolic"] {
+            let sizes: Vec<f32> = editor_icons.iter().filter(|(n, _)| n == name).map(|(_, w)| *w).collect();
+            assert_eq!(sizes, vec![scaled_px], "{label}/Editor {name}: expected scaled {scaled_px}, got {sizes:?}");
+        }
+        let editor_close: Vec<f32> = editor_icons.iter().filter(|(n, _)| n == close_icon).map(|(_, w)| *w).collect();
+        assert_eq!(editor_close, vec![close_px], "{label}/Editor close: expected {close_px}, got {editor_close:?}");
+    }
 }
 
 #[test]
