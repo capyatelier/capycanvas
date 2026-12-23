@@ -2189,6 +2189,7 @@ dependencies = [
  "ctk-render",
  "ctk-runtime",
  "ctk-scene",
+ "layer-build-info",
  "layer-canvas-host",
  "layer-color",
  "layer-core",

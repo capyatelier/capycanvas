@@ -3,6 +3,8 @@ pub mod app;
 pub mod capy_app;
 pub mod owner;
 pub mod owner_state;
+#[cfg(any(test, feature = "bench"))]
+pub mod bench;
 mod filter_previews;
 mod tile_images;
 mod waveform;
@@ -13,6 +15,8 @@ mod system_status;
 mod brush_textures;
 
 pub use app::{CanvasHostInit, ForwardedOpens, GpuApp, LaunchArgs, MenuActionSender, launch_args};
+#[cfg(any(test, feature = "bench"))]
+pub use app::BenchArgs;
 pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
 pub use ctk_runtime::services::FileHandle;

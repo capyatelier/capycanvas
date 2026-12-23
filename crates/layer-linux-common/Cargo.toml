@@ -18,6 +18,7 @@ harness = false
 
 [features]
 release-identity = []
+bench = []
 test-support = ["layer-canvas-host/test-support"]
 
 [dependencies]

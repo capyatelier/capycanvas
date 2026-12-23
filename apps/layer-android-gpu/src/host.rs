@@ -17,10 +17,12 @@ use std::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const APP_ID: &str = layer_host::StorageIdentity::ANDROID.chosen(cfg!(feature = "release-identity"));
+const APP_ID: &str = layer_host::StorageIdentity::ANDROID.chosen(cfg!(feature = "release-identity"), cfg!(feature = "bench"));
 const INITIAL_LOGICAL_SIZE: [u32; 2] = [1280, 800];
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "bench")]
+static BENCH_PLAN: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
 
 struct JniAndroidGalleryBridge;
 
@@ -331,6 +333,12 @@ fn run(
             if let Err(error) = app.wait_configured(Duration::from_secs(30)) {
                 eprintln!("{error}");
             }
+            #[cfg(feature = "bench")]
+            if let Some((relative, root)) = BENCH_PLAN.lock().ok().and_then(|mut plan| plan.take()) {
+                use layer_ui_owner::bench::{BenchHost, BenchLaunch, PlanFile, ResultsDir};
+                let results = ResultsDir::Under(root.join("results"));
+                layer_ui_owner::bench::start(&app, BenchLaunch { plan: PlanFile::Under { root, relative }, results, close_when_done: false, replay: layer_ui_owner::bench::ReplayThread::sleeping(ctk_runtime::linux::raise_input_thread) }, BenchHost { platform: "android", app_id: APP_ID.into(), thermal: crate::system_status::thermal });
+            }
             let opens = layer_ui_owner::ForwardedOpens::default();
             let forward = opens.clone();
             ctk_android::forward_opened_files(Some(Box::new(move |files| forward.open(files))));
@@ -372,6 +380,20 @@ fn storage_roots(
         Ok(StorageRoots::new(files.clone(), files, no_backup, cache.clone(), cache.join("temp")))
     })?;
     Ok((roots, None))
+}
+
+#[cfg(feature = "bench")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_gpu_GpuActivity_benchPlan<'local>(
+    mut env: JNIEnv<'local>, _: JClass<'local>, relative: JString<'local>, root: JString<'local>,
+) {
+    ctk_android::jni_entry((), || {
+        if let (Ok(Some(relative)), Ok(Some(root))) = (optional_jstring(&mut env, &relative), optional_jstring(&mut env, &root))
+            && let Ok(mut slot) = BENCH_PLAN.lock()
+        {
+            *slot = Some((PathBuf::from(relative), PathBuf::from(root)));
+        }
+    })
 }
 
 #[unsafe(no_mangle)]

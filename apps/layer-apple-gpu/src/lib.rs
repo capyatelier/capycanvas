@@ -16,8 +16,16 @@ mod host {
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
-    pub const APP_ID: &str = layer_host::StorageIdentity::APPLE.chosen(cfg!(feature = "release-identity"));
+    pub const APP_ID: &str = layer_host::StorageIdentity::APPLE.chosen(cfg!(feature = "release-identity"), cfg!(feature = "bench"));
     pub const DEFAULT_INITIAL_SIZE: [u32; 2] = [1280, 860];
+
+    #[cfg(feature = "bench")]
+    fn thermal_reading() -> layer_ui_owner::bench::Thermal {
+        match ctk_apple::thermal_state() {
+            Some(state) => layer_ui_owner::bench::Thermal { state, cool: matches!(state, "nominal" | "fair") },
+            None => layer_ui_owner::bench::Thermal::UNKNOWN,
+        }
+    }
 
     fn storage() -> Result<&'static StorageRoots, String> {
         static ROOTS: OnceLock<Result<StorageRoots, String>> = OnceLock::new();
@@ -252,6 +260,20 @@ mod host {
         };
         if let Err(err) = app.wait_configured(Duration::from_secs(30)) {
             eprintln!("{err}");
+        }
+        #[cfg(feature = "bench")]
+        if let Some(plan) = std::env::var_os("CAPY_BENCH_PLAN").filter(|plan| !plan.is_empty())
+            && let Some(documents) = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"))
+        {
+            use layer_ui_owner::bench::{BenchHost, BenchLaunch, PlanFile, RATE_HZ, ReplayThread, ResultsDir};
+            let replay = ReplayThread {
+                raise: || ctk_apple::raise_input_thread(Duration::from_nanos(1_000_000_000 / RATE_HZ)),
+                wait: "mach_wait_until",
+                wait_until: |_, deadline_ns| ctk_apple::wait_until_uptime_ns(deadline_ns),
+            };
+            let results = ResultsDir::Under(documents.join("capy-bench"));
+            let launch = BenchLaunch { plan: PlanFile::Exact(documents.join(plan)), results, close_when_done: cfg!(target_os = "macos"), replay };
+            layer_ui_owner::bench::start(&app, launch, BenchHost { platform: if cfg!(target_os = "ios") { "ios" } else { "macos" }, app_id: APP_ID.into(), thermal: thermal_reading });
         }
         let opens = layer_ui_owner::ForwardedOpens::default();
         let forward = opens.clone();

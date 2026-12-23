@@ -22,7 +22,9 @@ mod services;
 #[cfg(target_os = "windows")]
 pub mod shell;
 
-pub use clock::{qpc_now_ns, qpc_ticks_to_ns, thread_cpu_ms};
+pub use clock::{qpc_now_ns, qpc_ticks_to_ns};
+#[cfg(target_os = "windows")]
+pub use clock::raise_input_thread;
 pub use protocol::SingleInstance;
 
 #[cfg(target_os = "windows")]

@@ -58,9 +58,9 @@ pub use menu_role::MenuRole;
 #[cfg(target_os = "ios")]
 pub use uikit::{is_ipad, run_app, terminate_app};
 #[cfg(target_vendor = "apple")]
-pub use clock::{thread_cpu_ms, uptime_ns};
+pub use clock::{raise_input_thread, thread_cpu_ms, uptime_ns, wait_until_uptime_ns};
 #[cfg(target_vendor = "apple")]
-pub use device_status::{InternalBattery, internal_battery, local_time_text};
+pub use device_status::{InternalBattery, internal_battery, local_time_text, thermal_state};
 #[cfg(target_vendor = "apple")]
 pub use presented::{PresentationFeedback, PresentedSink};
 pub use display::{DisplayColor, DisplaySample};

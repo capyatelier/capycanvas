@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 site="${1:-apps/layer-web-gpu/site}"
 profile="${2:-${CAPY_RUST_PROFILE:-dev-perf}}"
-cargo build --locked --profile "$profile" -p layer-web-gpu --target wasm32-unknown-unknown
+cargo build --locked --profile "$profile" -p layer-web-gpu --target wasm32-unknown-unknown ${CAPY_WEB_FEATURES:+--features "$CAPY_WEB_FEATURES"}
 directory="$profile"
 if [[ "$profile" == dev || "$profile" == test ]]; then directory=debug; fi
 mkdir -p "$site"

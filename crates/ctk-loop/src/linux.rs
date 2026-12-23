@@ -33,6 +33,15 @@ pub fn loop_host() -> Arc<dyn LoopHost> {
     Arc::new(ThreadLoopHost::new(Arc::new(MonotonicClock), Arc::new(|| Ok(Arc::new(EventFdLoopWaker::new()?) as Arc<dyn LoopWaker>))))
 }
 
+const INPUT_NICE: libc::c_int = -8;
+
+pub fn raise_input_thread() -> Result<String, String> {
+    match unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, INPUT_NICE) } {
+        0 => Ok(format!("nice {INPUT_NICE}")),
+        _ => Err(format!("nice {INPUT_NICE}: {}", std::io::Error::last_os_error())),
+    }
+}
+
 pub struct MonotonicClock;
 
 impl RuntimeClock for MonotonicClock {

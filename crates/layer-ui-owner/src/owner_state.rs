@@ -200,11 +200,19 @@ pub enum OwnerMsg {
     StrokeRecordingDelivered(Result<RecordingDelivery, String>),
     RestartCanvas,
     Platform(ctk_runtime::lifecycle::PlatformEvent),
+    #[cfg(any(test, feature = "bench"))]
+    BenchArm { run: u32, repeat: u32, capacity: usize, detail: bool, profile: bool },
+    #[cfg(any(test, feature = "bench"))]
+    BenchDrain(mpsc::Sender<layer_canvas_host::frame_record::BenchDrain>),
+    #[cfg(any(test, feature = "bench"))]
+    BenchQuit,
+    #[cfg(any(test, feature = "bench"))]
+    BenchResetBrushes(mpsc::Sender<Result<(), String>>),
     #[cfg(any(test, feature = "test-support"))]
     InjectStallMs(u64),
     #[cfg(any(test, feature = "test-support"))]
     CaptureCanvas(mpsc::Sender<Result<layer_canvas_host::render_thread::Readback, String>>),
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "bench"))]
     OpenProject(Box<layer_core::Document>, mpsc::Sender<Result<[u32; 2], String>>),
     Shutdown,
 }
@@ -254,6 +262,96 @@ pub struct OwnerQuery {
     pub workspace_images_pending: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub stats: Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>,
+    #[cfg(any(test, feature = "bench"))]
+    pub bench: BenchFacts,
+}
+
+impl OwnerQuery {
+    pub fn unsettled(&self) -> impl Iterator<Item = &'static str> {
+        [
+            ("frames_rendered", self.frames_rendered > 0),
+            ("startup_complete", self.startup_complete),
+            ("paint_ready", self.paint_ready),
+            ("frames_idle", self.frames_idle),
+            ("workspace_ready", self.workspace_ready),
+            ("workspace_busy", !self.workspace_busy),
+            ("pending_document_edits", !self.pending_document_edits),
+        ]
+        .into_iter()
+        .filter_map(|(term, holds)| (!holds).then_some(term))
+    }
+
+    pub fn settled(&self) -> bool {
+        self.unsettled().next().is_none()
+    }
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BenchLayer {
+    pub id: u64,
+    pub opacity: f32,
+    pub blend: u32,
+    pub paint_revision: u64,
+    pub content: Option<u64>,
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BenchDown {
+    pub ordinal: u64,
+    pub contact: u64,
+    pub refusal: Option<String>,
+    pub memory_refusals: u64,
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BenchCommit {
+    pub ordinal: u64,
+    pub stroke: u64,
+    pub input_events: u64,
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BenchFacts {
+    pub launch_decided: bool,
+    pub input_events: u64,
+    pub committed_strokes: u64,
+    pub commits: Vec<BenchCommit>,
+    pub downs: Vec<BenchDown>,
+    pub memory_refusals: u64,
+    pub stroke_refusal: Option<String>,
+    pub grid_epoch: u64,
+    pub checkpoint: u64,
+    pub layers: Vec<BenchLayer>,
+    pub document_to_surface: [f32; 6],
+    pub work_area: [f32; 4],
+    pub scale: f32,
+    pub prediction: serde_json::Value,
+    pub device: BenchDevice,
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BenchAdapter {
+    pub name: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: String,
+    pub backend: String,
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BenchDevice {
+    pub adapter: BenchAdapter,
+    pub timestamp_queries: bool,
+    pub gpu_phases: bool,
+    pub present_mode: String,
+    pub refresh_hz: Option<f64>,
+    pub shown_source: String,
 }
 
 pub fn dark_theme_override_from_env() -> Option<bool> {

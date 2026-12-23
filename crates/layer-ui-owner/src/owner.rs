@@ -68,6 +68,12 @@ pub(crate) fn wall_now_ms() -> u64 {
 }
 
 const CANVAS_RETIREMENT_LIMIT_NS: u64 = 10_000_000_000;
+#[cfg(any(test, feature = "bench"))]
+const BENCH_DRAIN_WAIT_NS: u64 = 2_000_000_000;
+#[cfg(any(test, feature = "bench"))]
+const BENCH_DOWNS: usize = 256;
+#[cfg(any(test, feature = "bench"))]
+const BENCH_DRAIN_POLL_NS: u64 = 4_000_000;
 const CHROME_IGNORED_REGIONS: u32 = layer_ui::regions::COLOR_PREVIEW
     | layer_ui::regions::PRESSURE_CALIBRATION
     | layer_ui::regions::TILT_CALIBRATION
@@ -775,6 +781,10 @@ struct OwnerRuntime {
     non_canvas_focus: Arc<AtomicBool>,
     drawing_tabs: DrawingTabStore<RenderWorker>,
     recorder: Option<Arc<FrameRecorder>>,
+    #[cfg(any(test, feature = "bench"))]
+    bench_drain: Option<(mpsc::Sender<layer_canvas_host::frame_record::BenchDrain>, u64)>,
+    #[cfg(any(test, feature = "bench"))]
+    bench_downs: (u64, std::collections::VecDeque<crate::owner_state::BenchDown>),
     pen_sequence: u64,
     painting_pen: Option<u64>,
     recovery: Option<recovery::OwnerRecovery>,
@@ -3326,6 +3336,67 @@ impl OwnerRuntime {
                 || self.brush_preview.pending || self.brush_pad.pending || self.brush_textures.pending(),
             #[cfg(any(test, feature = "test-support"))]
             stats: engine.backend().stats.clone(),
+            #[cfg(any(test, feature = "bench"))]
+            bench: self.bench_facts(),
+        }
+    }
+
+    #[cfg(any(test, feature = "bench"))]
+    fn note_bench_down(&mut self, contact: u64) {
+        let metrics = self.session.engine().metrics();
+        let (count, downs) = &mut self.bench_downs;
+        *count += 1;
+        if downs.len() == BENCH_DOWNS {
+            downs.pop_front();
+        }
+        downs.push_back(crate::owner_state::BenchDown {
+            ordinal: *count, contact, refusal: Some("NotPainting".into()), memory_refusals: metrics.stroke_memory_refusals + metrics.saved_tile_refusals,
+        });
+    }
+
+    #[cfg(any(test, feature = "bench"))]
+    fn rule_bench_down(&mut self, refusal: Option<String>) {
+        if let Some(down) = self.bench_downs.1.back_mut() {
+            down.refusal = refusal;
+        }
+    }
+
+    #[cfg(any(test, feature = "bench"))]
+    fn bench_facts(&self) -> crate::owner_state::BenchFacts {
+        let (engine, state) = (self.session.engine(), self.session.state());
+        let metrics = engine.metrics();
+        let pen_down = layer_engine::PenEvent {
+            device_id: 0, sequence: 0, timestamp_ns: 0, view_revision: 0, surface_position: layer_core::Point { x: 0.0, y: 0.0 },
+            pressure: 1.0, tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase: layer_engine::PenPhase::Down,
+            tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::NONE,
+        };
+        let settings = &state.settings;
+        crate::owner_state::BenchFacts {
+            launch_decided: !self.gallery.is_enabled() || !self.gallery.launch_pending(),
+            input_events: metrics.input_events,
+            committed_strokes: metrics.committed_strokes,
+            commits: engine.commit_log().iter().map(|commit| crate::owner_state::BenchCommit {
+                ordinal: commit.ordinal, stroke: commit.stroke.0, input_events: commit.input_events,
+            }).collect(),
+            downs: self.bench_downs.1.iter().cloned().collect(),
+            memory_refusals: metrics.stroke_memory_refusals + metrics.saved_tile_refusals,
+            stroke_refusal: engine.stroke_refusal(&pen_down).map(|refusal| format!("{refusal:?}")),
+            grid_epoch: engine.backend().clock.grid_epoch(),
+            checkpoint: engine.checkpoint(),
+            layers: state.layers.iter().map(|layer| crate::owner_state::BenchLayer {
+                id: layer.id, opacity: layer.opacity, blend: layer.blend, paint_revision: layer.paint_revision,
+                content: layer_ui::occurrence_handle(layer.id).ok().and_then(|handle| {
+                    let scene = engine.document().scene();
+                    scene.source_target(handle).and_then(|target| scene.raster(target)).map(|raster| raster.identity())
+                }),
+            }).collect(),
+            document_to_surface: state.camera.document_to_surface(),
+            work_area: state.camera.work_area,
+            scale: self.scale.factor(),
+            prediction: serde_json::json!({
+                "feedback": settings.feedback, "platform_prediction": settings.platform_prediction, "prediction_ms": settings.prediction_ms,
+            }),
+            device: self.bench_device(),
         }
     }
 
@@ -3415,6 +3486,35 @@ impl OwnerRuntime {
                 recorder.unpainted(from_ns, tail, (draw, now_ns));
             }
         }
+    }
+
+    #[cfg(any(test, feature = "bench"))]
+    fn bench_device(&self) -> crate::owner_state::BenchDevice {
+        let worker = self.session.engine().backend();
+        let probe = worker.surface_probe_info().unwrap_or_default();
+        crate::owner_state::BenchDevice {
+            adapter: crate::owner_state::BenchAdapter {
+                name: probe.adapter, vendor: probe.vendor, device: probe.device, driver: probe.driver, backend: probe.backend,
+            },
+            timestamp_queries: probe.timestamp_queries,
+            gpu_phases: probe.gpu_phases,
+            present_mode: probe.present_mode,
+            refresh_hz: worker.clock.refresh().map(|period| 1e9 / period as f64),
+            shown_source: worker.clock.shown_source().name().to_owned(),
+        }
+    }
+
+    #[cfg(any(test, feature = "bench"))]
+    fn reply_bench_drain(&mut self, now_ns: u64) -> Option<u64> {
+        let (_, deadline) = self.bench_drain.as_ref()?;
+        let recorder = self.recorder.as_ref();
+        let shown = self.session.engine().backend().clock.shown_source();
+        if now_ns < *deadline && recorder.is_some_and(|recorder| !recorder.complete(shown)) {
+            return Some(now_ns.saturating_add(BENCH_DRAIN_POLL_NS).min(*deadline));
+        }
+        let (reply, _) = self.bench_drain.take()?;
+        let _ = reply.send(recorder.map_or_else(Default::default, |recorder| recorder.drain(shown)));
+        None
     }
 
     fn reply_query(&mut self, reply: mpsc::Sender<OwnerQuery>) {
@@ -3704,6 +3804,10 @@ impl OwnerRuntime {
             pending_window_control_order: None,
             drawing_tabs,
             recorder,
+            #[cfg(any(test, feature = "bench"))]
+            bench_drain: None,
+            #[cfg(any(test, feature = "bench"))]
+            bench_downs: (0, std::collections::VecDeque::new()),
             pen_sequence: 0,
             painting_pen: None,
             recovery: None,
@@ -3764,7 +3868,17 @@ impl OwnerLoopState {
         for sample in batch.samples() {
             self.rt.pen_sequence += 1;
             let event = PenEvent { view_revision, ..PenEvent::from_sample(&batch, sample, self.rt.pen_sequence) };
+            #[cfg(any(test, feature = "bench"))]
+            let bench_down = batch.kind() == content_input::BatchKind::Real && event.phase == PenPhase::Down;
+            #[cfg(any(test, feature = "bench"))]
+            if bench_down {
+                self.rt.note_bench_down(batch.contact());
+            }
             if !self.rt.workspace_admits(&event.phase) {
+                #[cfg(any(test, feature = "bench"))]
+                if bench_down {
+                    self.rt.rule_bench_down(Some("WorkspaceRefused".into()));
+                }
                 continue;
             }
             match batch.kind() {
@@ -3843,6 +3957,11 @@ impl OwnerLoopState {
                 }
                 self.rt.painting_pen = matches!(event.phase, PenPhase::Down | PenPhase::Move).then_some(event.device_id);
                 self.rt.paint_contact(event);
+                #[cfg(any(test, feature = "bench"))]
+                if event.phase == PenPhase::Down {
+                    let refusal = self.rt.session.engine().stroke_refusal(&event).map(|refusal| format!("{refusal:?}"));
+                    self.rt.rule_bench_down(refusal);
+                }
                 return;
             }
         }
@@ -3855,6 +3974,28 @@ impl OwnerLoopState {
 
     fn handle_other_msg(&mut self, msg: OwnerMsg, immediate_expedite: &mut bool) {
         match msg {
+            #[cfg(any(test, feature = "bench"))]
+            OwnerMsg::BenchArm { run, repeat, capacity, detail, profile } => {
+                let flags = layer_canvas_host::frame_record::BenchFlags { detail: detail || profile, profile };
+                if let Some(recorder) = &self.rt.recorder { recorder.arm(run, repeat, capacity, flags); }
+            }
+            #[cfg(any(test, feature = "bench"))]
+            OwnerMsg::BenchDrain(reply) => {
+                self.rt.bench_drain = Some((reply, self.rt.now_ns().saturating_add(BENCH_DRAIN_WAIT_NS)));
+            }
+            #[cfg(any(test, feature = "bench"))]
+            OwnerMsg::BenchQuit => self.rt.finish_window_close(),
+            #[cfg(any(test, feature = "bench"))]
+            OwnerMsg::BenchResetBrushes(reply) => {
+                let reset = self.rt.session.reset_brushes().map(|change| {
+                    let regions = change.regions;
+                    self.rt.pending_regions |= regions;
+                    self.rt.needs_present |= change.needs_present();
+                    self.rt.publish_snapshot(change, SnapshotSource::Action);
+                    self.rt.observe_workspace_regions(regions);
+                });
+                let _ = reply.send(reset);
+            }
             #[cfg(any(test, feature = "test-support"))]
             OwnerMsg::CaptureCanvas(reply) => {
                 let _ = reply.send(self.rt.session.engine().backend().request_capture(layer_canvas_host::display_color::ViewColor::Srgb));
@@ -4459,9 +4600,12 @@ impl OwnerLoopState {
                     std::thread::sleep(Duration::from_millis(ms));
                 }
             }
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "bench"))]
             OwnerMsg::OpenProject(project, reply) => {
                 let res = self.rt.adopt_project(*project, None, false);
+                if res.is_ok() {
+                    self.rt.show_opened_drawing();
+                }
                 let _ = reply.send(res);
                 *immediate_expedite = true;
             }
@@ -4770,6 +4914,8 @@ impl ModelApp for OwnerLoopState {
             }
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
+        #[cfg(any(test, feature = "bench"))]
+        if let Some(poll) = self.rt.reply_bench_drain(now_wait) { next.at(poll); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
         self.rt.sync_unsaved_work();
         if let Some(due) = self.rt.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due()) {
@@ -5239,6 +5385,33 @@ mod tests {
     use super::requests::{Opened, read_open};
     use ctk_runtime::services::FileHandle;
     use layer_ui::Platform;
+
+    #[test]
+    fn a_bench_drain_waits_for_gpu_done_times_until_its_deadline() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let recorder = owner.runtime().recorder.clone().expect("bench builds record presents");
+        let drain = |owner: &mut super::fixture::OwnerFixture, done: bool| {
+            owner.send(OwnerMsg::BenchArm { run: 3, repeat: 2, capacity: 64, detail: false, profile: false });
+            owner.turn();
+            let id = recorder.begin((0, 0), Default::default()).unwrap().id;
+            recorder.handed(id, true, 1);
+            let (reply, replied) = mpsc::channel();
+            owner.send(OwnerMsg::BenchDrain(reply));
+            for _ in 0..3 { owner.turn(); }
+            assert!(replied.try_recv().is_err(), "a present without its done time holds the drain");
+            if done { recorder.done(id, 2); }
+            let drained = (0..400).find_map(|_| { owner.turn(); replied.try_recv().ok() }).expect("the drain replies by its deadline");
+            assert!(drained.frames_csv.lines().any(|row| row.starts_with(&format!("3,2,{id},0,presented,"))), "{}", drained.frames_csv);
+            drained.complete
+        };
+        assert!(drain(&mut owner, true), "the drain replies once every present has its done time");
+        assert!(!drain(&mut owner, false), "the deadline replies with what was recorded");
+        assert!(recorder.begin((0, 0), Default::default()).is_none(), "a drained recorder waits for the next arm");
+    }
 
     #[test]
     fn test_3_core_document_commands_schedule_one_owner_turn_apply_undo_and_redo_and_settle() {
@@ -7284,6 +7457,35 @@ mod tests {
     }
 
     #[test]
+    fn a_bench_brush_reset_returns_a_resized_brush_to_its_stock_size_without_asking() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        let preset = owner.session().state().brush.preset;
+        let stock = layer_core::DefaultBrushPreset::ALL.iter().find(|p| **p as u32 == preset).map(|p| layer_core::default_brush(*p).diameter).unwrap();
+        owner.dispatch(UiAction::SetBrushSize { value: stock + 40.0 });
+        owner.settle(16);
+        assert_eq!(owner.session().state().brush.diameter, stock + 40.0);
+        let (reply, reset) = mpsc::channel();
+        owner.send(OwnerMsg::BenchResetBrushes(reply));
+        owner.settle(16);
+        assert_eq!(reset.try_recv().unwrap(), Ok(()));
+        assert_eq!(owner.session().state().brush.diameter, stock, "the reset applies without a confirmation");
+    }
+
+    #[test]
+    fn a_bench_quit_closes_the_window_without_waiting_for_held_writes() {
+        let (dir, _roots, mut owner) = settings_fixture();
+        owner.hold_storage(true);
+        owner.dispatch(UiAction::SetTheme { theme: Some(layer_ui::Theme::Dark) });
+        owner.turn();
+        owner.send(OwnerMsg::BenchQuit);
+        owner.turn();
+        assert!(owner.closing(), "the bench closes the window while a write is held");
+        owner.hold_storage(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn closing_the_window_waits_for_the_last_settings_write() {
         use layer_ui::Theme;
         let (dir, roots, mut owner) = settings_fixture();
@@ -8297,6 +8499,53 @@ mod tests {
         owner.render_now();
         assert!(owner.runtime().waiting_for_worker, "after that one attempt the owner waits for the merge");
         assert_eq!(owner.take_frames(), 0);
+    }
+
+    #[test]
+    fn each_bench_pen_down_records_whether_the_canvas_admitted_it() {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.worker.publish_backing();
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let mut normalizer = ContactNormalizer::new();
+        let mut stroke = |owner: &mut super::fixture::OwnerFixture, contact, position| {
+            for phase in [PenPhase::Down, PenPhase::Move, PenPhase::Up] {
+                let now = owner.clock.now_ns();
+                let batches = normalizer.normalize_real(
+                    BatchMeta::new(Arc::clone(&device), contact, ToolKind::Pen, SampleFlags::PRIMARY, now),
+                    &[Sample { position, pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase, estimate: None }],
+                );
+                for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+                owner.clock.advance_ms(8);
+                owner.turn();
+            }
+            owner.settle(16);
+        };
+        let editing = owner.runtime().session.state().layer_properties.layer;
+        let content = |owner: &super::fixture::OwnerFixture| owner.runtime().bench_facts().layers.into_iter().find(|layer| Some(layer.id) == editing).and_then(|layer| layer.content);
+        let blank = content(&owner);
+        stroke(&mut owner, 1, [500.0, 400.0]);
+        let painted = content(&owner);
+        assert!(blank.is_some() && painted != blank, "a committed stroke gives the target layer new content");
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+        owner.settle(16);
+        assert_eq!(content(&owner), blank, "undo restores the target layer's content");
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Redo });
+        owner.settle(16);
+        assert_eq!(content(&owner), painted);
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::CloneStamp as u32 });
+        owner.settle(16);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.settle(64);
+        stroke(&mut owner, 2, [600.0, 400.0]);
+        let downs: Vec<_> = owner.runtime().bench_facts().downs.into_iter().map(|down| (down.ordinal, down.contact, down.refusal)).collect();
+        assert_eq!(downs, [(1, 1, None), (2, 2, Some("EmptySource(References)".to_owned()))]);
+        assert_eq!(owner.runtime().session.engine().metrics().committed_strokes, 1, "the refused contact left no stroke");
     }
 
     #[test]

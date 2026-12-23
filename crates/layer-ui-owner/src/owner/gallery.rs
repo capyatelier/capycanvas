@@ -9456,6 +9456,23 @@ mod tests {
     }
 
     #[test]
+    fn an_opened_project_leaves_the_gallery_for_its_canvas() {
+        let (dir, roots) = temp_roots("open-project-canvas");
+        let mut owner = OwnerFixture::with_storage_detached([1280, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery));
+        let names = layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        owner.send(OwnerMsg::OpenProject(Box::new(layer_core::Document::new(PortableId::random(), 400, 300, names)), reply_tx));
+        owner.deliver();
+        assert_eq!(reply_rx.recv().unwrap(), Ok([400, 300]));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Canvas
+            && !owner.runtime().is_canvas_idle()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn live_tile_textures_are_keyed_by_document_identity_and_dropped_on_tab_replace_or_remove() {
         let (dir, roots) = temp_roots("live-doc-key");
         let mut owner = OwnerFixture::with_storage_detached([1280, 800], Some(roots.clone()));

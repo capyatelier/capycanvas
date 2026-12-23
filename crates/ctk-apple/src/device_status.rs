@@ -1,4 +1,4 @@
-use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSLocale};
+use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSLocale, NSProcessInfo, NSProcessInfoThermalState};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InternalBattery {
@@ -6,6 +6,16 @@ pub struct InternalBattery {
     pub charging: bool,
     pub charged: bool,
     pub low: bool,
+}
+
+pub fn thermal_state() -> Option<&'static str> {
+    objc2::rc::autoreleasepool(|_| match NSProcessInfo::processInfo().thermalState() {
+        NSProcessInfoThermalState::Nominal => Some("nominal"),
+        NSProcessInfoThermalState::Fair => Some("fair"),
+        NSProcessInfoThermalState::Serious => Some("serious"),
+        NSProcessInfoThermalState::Critical => Some("critical"),
+        _ => None,
+    })
 }
 
 pub fn local_time_text() -> String {

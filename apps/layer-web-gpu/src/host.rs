@@ -14,7 +14,7 @@ use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-const APP_ID: &str = "art.capycanvas.web";
+pub(crate) const APP_ID: &str = "art.capycanvas.web";
 const ROOT_ID: &str = "capy";
 
 struct WebHostServices {
@@ -219,6 +219,8 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
             pen_info_fn: Arc::new(pen_device_info),
         })
     })?;
+    #[cfg(feature = "bench")]
+    let bench_owner = app.owner.clone();
     let owner = app.owner.clone();
     ctk_web::on_launch_files(move |files| owner.send(OwnerMsg::OpenFiles(files)));
     while app.ui_presents() == 0 {
@@ -229,6 +231,8 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     }
     std::mem::forget(app);
     wasm_bindgen_futures::JsFuture::from(ctk_web::first_presented()).await?;
+    #[cfg(feature = "bench")]
+    crate::bench::install(bench_owner)?;
     Ok(())
 }
 

@@ -261,14 +261,7 @@ impl Bench {
             if met && self.shown.is_none() {
                 self.shown = Some(at);
             }
-            let quiet = query.frames_rendered > 0
-                && query.startup_complete
-                && query.paint_ready
-                && query.frames_idle
-                && query.workspace_ready
-                && !query.workspace_busy
-                && !query.pending_document_edits;
-            if met && quiet {
+            if met && query.settled() {
                 let idle = *since.get_or_insert(at);
                 if at.saturating_sub(idle) >= stable {
                     return Ok(Some(idle));

@@ -208,7 +208,13 @@ mod host {
             window_class: storage::instance_window_class(&String::from_utf16_lossy(&name[..name.len() - 1])),
             open_paths_tag: storage::OPEN_PATHS_TAG,
         };
-        let Some(_claim) = claim_or_forward(&instance, &cli_paths)? else { return Ok(()) };
+        let Some(_claim) = claim_or_forward(&instance, &cli_paths)? else {
+            #[cfg(feature = "bench")]
+            if let Some(bench) = &launch.bench {
+                layer_ui_owner::bench::refuse_forwarded(bench, &bench_host());
+            }
+            return Ok(());
+        };
 
         let opens = layer_ui_owner::ForwardedOpens::default();
         let forward = opens.clone();
@@ -221,9 +227,23 @@ mod host {
             show_startup_failure(window_id.load(Ordering::Acquire), &failure);
             std::process::exit(STARTUP_FAILURE_EXIT);
         }
+        #[cfg(feature = "bench")]
+        let (cli_paths, bench) = match launch.bench {
+            Some(bench) => (Vec::new(), Some(layer_ui_owner::bench::start(&app, layer_ui_owner::bench::BenchLaunch::desktop(bench, ctk_win32::raise_input_thread), bench_host()))),
+            None => (cli_paths, None),
+        };
         app.open_files(cli_paths);
         app.run_until_closed(Some(&opens));
+        #[cfg(feature = "bench")]
+        if let Some(bench) = bench {
+            std::process::exit(bench.exit_code());
+        }
         Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    fn bench_host() -> layer_ui_owner::bench::BenchHost {
+        layer_ui_owner::bench::BenchHost { platform: "windows", app_id: storage::DEFAULT_FOLDER.into(), thermal: || layer_ui_owner::bench::Thermal::UNKNOWN }
     }
 }
 

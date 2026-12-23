@@ -20,14 +20,41 @@ use std::time::Duration;
 pub struct LaunchArgs {
     pub files: Vec<PathBuf>,
     pub window_size: Option<[u32; 2]>,
+    #[cfg(any(test, feature = "bench"))]
+    pub bench: Option<BenchArgs>,
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BenchArgs {
+    pub plan: PathBuf,
+    pub out: PathBuf,
 }
 
 pub fn launch_args<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<LaunchArgs> {
     let mut launch = LaunchArgs::default();
     let mut args = args.into_iter();
     let mut positional = false;
+    #[cfg(any(test, feature = "bench"))]
+    let (mut plan, mut out) = (None, None);
     while let Some(arg) = args.next() {
         let value = arg.as_ref();
+        #[cfg(any(test, feature = "bench"))]
+        if !positional {
+            let flag = [("--bench-plan", &mut plan), ("--bench-out", &mut out)].into_iter().find_map(|(name, slot)| {
+                let inline = value.strip_prefix(name).and_then(|rest| rest.strip_prefix('='));
+                (value == name || inline.is_some()).then_some((inline, slot))
+            });
+            if let Some((inline, slot)) = flag {
+                let path = match inline {
+                    Some(path) => path.to_owned(),
+                    None => args.next()?.as_ref().to_owned(),
+                };
+                *slot = Some(PathBuf::from(path)).filter(|path| !path.as_os_str().is_empty());
+                slot.as_ref()?;
+                continue;
+            }
+        }
         if positional {
             if !value.is_empty() { launch.files.push(PathBuf::from(value)); }
         } else if value == "--" {
@@ -39,6 +66,14 @@ pub fn launch_args<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<L
         } else if !value.is_empty() && !value.starts_with("--") {
             launch.files.push(PathBuf::from(value));
         }
+    }
+    #[cfg(any(test, feature = "bench"))]
+    {
+        launch.bench = match (plan, out) {
+            (Some(plan), Some(out)) if launch.files.is_empty() => Some(BenchArgs { plan, out }),
+            (None, None) => None,
+            _ => return None,
+        };
     }
     Some(launch)
 }
@@ -484,14 +519,28 @@ mod tests {
         let parse = |args: &[&str]| super::launch_args(args.iter().copied());
         let files = |names: &[&str]| names.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
         assert_eq!(parse(&["--verbose", "heavy.capy", "", "--", "--literal.capy"]),
-            Some(super::LaunchArgs { files: files(&["heavy.capy", "--literal.capy"]), window_size: None }));
+            Some(super::LaunchArgs { files: files(&["heavy.capy", "--literal.capy"]), window_size: None, ..Default::default() }));
         assert_eq!(parse(&["--window-size", "412x891", "a.capy"]),
-            Some(super::LaunchArgs { files: files(&["a.capy"]), window_size: Some([412, 891]) }));
-        assert_eq!(parse(&["--window-size=1440x900"]), Some(super::LaunchArgs { files: Vec::new(), window_size: Some([1440, 900]) }));
+            Some(super::LaunchArgs { files: files(&["a.capy"]), window_size: Some([412, 891]), ..Default::default() }));
+        assert_eq!(parse(&["--window-size=1440x900"]), Some(super::LaunchArgs { files: Vec::new(), window_size: Some([1440, 900]), ..Default::default() }));
         assert_eq!(parse(&["--", "--window-size=412x891"]),
-            Some(super::LaunchArgs { files: files(&["--window-size=412x891"]), window_size: None }));
-        assert_eq!(parse(&["--window-sizes", "a.capy"]), Some(super::LaunchArgs { files: files(&["a.capy"]), window_size: None }));
+            Some(super::LaunchArgs { files: files(&["--window-size=412x891"]), window_size: None, ..Default::default() }));
+        assert_eq!(parse(&["--window-sizes", "a.capy"]), Some(super::LaunchArgs { files: files(&["a.capy"]), window_size: None, ..Default::default() }));
         for invalid in [&["--window-size", "279x900"][..], &["--window-size=wide"], &["--window-size"], &["--window-size", "412x"]] {
+            assert_eq!(parse(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn bench_launches_take_their_plan_and_results_folder_and_no_files() {
+        let parse = |args: &[&str]| super::launch_args(args.iter().copied());
+        let bench = |plan: &str, out: &str| Some(super::BenchArgs { plan: plan.into(), out: out.into() });
+        let launch = parse(&["--bench-plan", "plan.json", "--bench-out=runs/a"]).unwrap();
+        assert_eq!((launch.bench, launch.files), (bench("plan.json", "runs/a"), Vec::new()));
+        assert_eq!(parse(&["--bench-plan", "plan.json", "--bench-out=runs/a", "a.capy"]), None, "a bench launch refuses files before it can forward them");
+        assert_eq!(parse(&["--bench-out", "o", "--bench-plan=p.json"]).unwrap().bench, bench("p.json", "o"));
+        assert_eq!(parse(&["--", "--bench-plan", "p.json"]).unwrap().bench, None);
+        for invalid in [&["--bench-plan", "p.json"][..], &["--bench-out", "o"], &["--bench-plan"], &["--bench-plan=", "--bench-out", "o"]] {
             assert_eq!(parse(invalid), None, "{invalid:?}");
         }
     }

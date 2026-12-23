@@ -23,6 +23,7 @@ class GpuActivity : Activity() {
         if (debuggable && intent?.getBooleanExtra("capy_capture_language_key", false) == true) {
             android.system.Os.setenv("CAPY_CAPTURE_LANGUAGE_KEY", "1", true)
         }
+        if (BuildConfig.CAPY_BENCH) intent?.getStringExtra("capy_bench_plan")?.let { benchPlan(it, File(filesDir, "bench").path) }
         presence = CtkShell.attach(this) {
             launch(
                 filesDir.path,
@@ -91,6 +92,8 @@ class GpuActivity : Activity() {
     }
 
     private companion object {
+        @JvmStatic external fun benchPlan(relative: String, root: String)
+
         @JvmStatic external fun launch(
             files: String,
             noBackup: String,

@@ -11,5 +11,6 @@ pub mod tablet;
 mod text_input;
 
 pub use a11y::AccessibilityBridge;
+pub use ctk_runtime::linux::raise_input_thread;
 pub use shell::{WaylandEmbeddedSurface, WaylandRuntimePlatform};
 pub use single_instance::{Claim, SingleInstance};

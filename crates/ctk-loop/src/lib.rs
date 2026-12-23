@@ -883,6 +883,47 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    struct LongTurn {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        released: bool,
+        turns: u32,
+    }
+
+    impl LoopBody for LongTurn {
+        fn handle(&mut self) -> Handled {
+            self.turns += 1;
+            if self.turns > 1 {
+                return Handled::Stop;
+            }
+            self.entered.send(()).unwrap();
+            self.released = self.release.recv_timeout(Duration::from_secs(10)).is_ok();
+            Handled::Changed
+        }
+
+        fn render(&mut self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_send_returns_while_the_loop_is_inside_a_long_turn() {
+        let waker: Arc<dyn LoopWaker> = Arc::new(CondvarWaker::new(Arc::new(StdMonotonicClock)));
+        let (tx, rx) = mpsc::channel();
+        let sender = ChannelSender::new(tx, waker.clone());
+        let ((entered, entry), (release, held)) = (mpsc::channel(), mpsc::channel());
+        let looping = std::thread::spawn(move || {
+            let mut body = LongTurn { entered, release: held, released: false, turns: 0 };
+            run(&mut body, &*waker);
+            body.released
+        });
+        entry.recv_timeout(Duration::from_secs(10)).expect("the loop enters its long turn");
+        sender.send(7).unwrap();
+        release.send(()).unwrap();
+        assert!(looping.join().unwrap(), "the send returned before the loop's turn was released");
+        assert_eq!(rx.try_recv(), Ok(7));
+    }
+
     struct Counter {
         inbox: mpsc::Receiver<u32>,
         seen: mpsc::Sender<(String, u32)>,

@@ -9,7 +9,12 @@ val capyRustProfile = providers.gradleProperty("capyRustProfile")
     .orElse(providers.environmentVariable("CAPY_RUST_PROFILE"))
 val capyMinSdk = 31
 val capyReleaseIdentity = providers.gradleProperty("capyReleaseIdentity").isPresent
+val capyBench = providers.gradleProperty("capyBench").isPresent
+check(!(capyBench && capyReleaseIdentity)) { "A bench build cannot use the release identity" }
 val capyApplicationId = providers.gradleProperty("capyApplicationId")
+val capyUploadKeystore = providers.environmentVariable("CAPY_UPLOAD_KEYSTORE")
+check(!(capyBench && capyApplicationId.isPresent)) { "A bench build is always art.capycanvas.bench; drop capyApplicationId" }
+check(!(capyBench && capyUploadKeystore.isPresent)) { "A bench build is signed with the debug key; unset CAPY_UPLOAD_KEYSTORE" }
 val capyVersion = Regex("^version = \"(\\d+)\\.(\\d+)\\.(\\d+)\"$", RegexOption.MULTILINE)
     .find(providers.fileContents(rootProject.layout.projectDirectory.file("../../Cargo.toml")).asText.get())!!
     .groupValues.drop(1).map(String::toInt)
@@ -28,8 +33,9 @@ android {
     buildToolsVersion = "37.0.0"
     ndkVersion = "29.0.14206865"
     defaultConfig {
-        applicationId = capyApplicationId.getOrElse(if (capyReleaseIdentity) "art.capycanvas" else "art.capycanvas.gpu")
-        manifestPlaceholders["capyAppLabel"] = providers.gradleProperty("capyAppLabel").getOrElse(if (capyReleaseIdentity) "@string/capy_app_name" else "Capy GPU Android")
+        applicationId = capyApplicationId.getOrElse(if (capyReleaseIdentity) "art.capycanvas" else if (capyBench) "art.capycanvas.bench" else "art.capycanvas.gpu")
+        manifestPlaceholders["capyAppLabel"] = providers.gradleProperty("capyAppLabel").getOrElse(if (capyReleaseIdentity) "@string/capy_app_name" else if (capyBench) "Capy Bench" else "Capy GPU Android")
+        buildConfigField("boolean", "CAPY_BENCH", capyBench.toString())
         minSdk = capyMinSdk
         targetSdk = 37
         versionCode = capyVersionCode
@@ -40,7 +46,8 @@ android {
         getByName("release") {
             applicationIdSuffix = ".editor".takeIf { capyReleaseIdentity && !capyApplicationId.isPresent }
             ndk.debugSymbolLevel = "FULL"
-            providers.environmentVariable("CAPY_UPLOAD_KEYSTORE").orNull?.let { keystore ->
+            if (capyBench) signingConfig = signingConfigs.getByName("debug")
+            capyUploadKeystore.orNull?.let { keystore ->
                 signingConfig = signingConfigs.create("upload") {
                     storeFile = file(keystore)
                     storePassword = providers.environmentVariable("CAPY_UPLOAD_KEYSTORE_PASSWORD").get()
@@ -53,6 +60,9 @@ android {
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/res").get().asFile)
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/appNames").get().asFile)
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/capy/assets").get().asFile)
+    buildFeatures {
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -68,7 +78,8 @@ androidComponents.onVariants { variant ->
         commandLine(listOf("cargo", "ndk") + capyAbis.flatMap { listOf("-t", it) } +
             listOf("--platform", "$capyMinSdk", "-o", jniDirectory.get().asFile.absolutePath,
                 "build", "--locked", "--profile", profile, "-p", "layer-android-gpu") +
-            (if (capyReleaseIdentity) listOf("--features", "release-identity") else emptyList()))
+            (if (capyReleaseIdentity) listOf("--features", "release-identity") else emptyList()) +
+            (if (capyBench) listOf("--features", "bench") else emptyList()))
         inputs.files(fileTree(rootDir.resolve("../../crates")) { include("**/*.rs", "**/*.wgsl", "**/*.pgm", "**/*.png", "**/*.bin", "**/Cargo.toml") })
         inputs.files(fileTree(rootDir.resolve("../../vendor")) { include("**/*.rs", "**/*.wgsl", "**/Cargo.toml") })
         inputs.files(fileTree(rootDir.resolve("../layer-android-gpu")) { include("**/*.rs", "**/Cargo.toml") })
@@ -77,6 +88,7 @@ androidComponents.onVariants { variant ->
         inputs.property("abi", capyAbis)
         inputs.property("profile", profile)
         inputs.property("releaseIdentity", capyReleaseIdentity)
+        inputs.property("bench", capyBench)
     }
     variant.sources.jniLibs?.addGeneratedSourceDirectory(rustBuild) { it.jniDirectory }
 }

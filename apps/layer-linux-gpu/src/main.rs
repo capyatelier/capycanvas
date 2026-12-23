@@ -10,7 +10,13 @@ fn main() {
     let forward = opens.clone();
     let bus_name = format!("{}.Gpu", layer_linux_common::storage::APP_ID);
     let instance = match SingleInstance::claim(&bus_name, &files, Box::new(move |files| forward.open(files))) {
-        Ok(Claim::Forwarded) => return,
+        Ok(Claim::Forwarded) => {
+            #[cfg(feature = "bench")]
+            if let Some(bench) = &launch.bench {
+                layer_ui_owner::bench::refuse_forwarded(bench, &bench_host());
+            }
+            return;
+        }
         Ok(Claim::Primary(instance)) => Some(instance),
         Err(err) => {
             eprintln!("Files opened from other launches will start another window: {err}");
@@ -28,7 +34,21 @@ fn main() {
         eprintln!("{err}");
         std::process::exit(1);
     }
+    #[cfg(feature = "bench")]
+    let (files, bench) = match launch.bench {
+        Some(bench) => (Vec::new(), Some(layer_ui_owner::bench::start(&app, layer_ui_owner::bench::BenchLaunch::desktop(bench, ctk_wayland::raise_input_thread), bench_host()))),
+        None => (files, None),
+    };
     app.open_files(files);
     app.run_until_closed(Some(&opens));
     drop(instance);
+    #[cfg(feature = "bench")]
+    if let Some(bench) = bench {
+        std::process::exit(bench.exit_code());
+    }
+}
+
+#[cfg(feature = "bench")]
+fn bench_host() -> layer_ui_owner::bench::BenchHost {
+    layer_ui_owner::bench::BenchHost { platform: "linux", app_id: layer_linux_common::storage::APP_ID.into(), thermal: || layer_ui_owner::bench::Thermal::UNKNOWN }
 }

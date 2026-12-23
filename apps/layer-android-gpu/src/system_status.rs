@@ -42,6 +42,24 @@ pub(crate) fn read() -> Option<layer_ui_owner::SystemStatus> {
     Some(layer_ui_owner::SystemStatus { clock_text, battery: battery.and_then(battery_from_sticky_intent) })
 }
 
+#[cfg(feature = "bench")]
+pub(crate) fn thermal() -> layer_ui_owner::bench::Thermal {
+    const STATES: [&str; 7] = ["none", "light", "moderate", "severe", "critical", "emergency", "shutdown"];
+    let status = STATUS.get().and_then(|(vm, class)| {
+        let mut env = vm.attach_current_thread_permanently().ok()?;
+        let class: &JClass = class.as_obj().into();
+        let status = env.call_static_method(class, "thermal", "()I", &[]).and_then(|value| value.i());
+        if status.is_err() {
+            let _ = env.exception_clear();
+        }
+        status.ok().and_then(|status| usize::try_from(status).ok())
+    });
+    match status.and_then(|status| Some((status, *STATES.get(status)?))) {
+        Some((status, state)) => layer_ui_owner::bench::Thermal { state, cool: status <= 1 },
+        None => layer_ui_owner::bench::Thermal::UNKNOWN,
+    }
+}
+
 fn battery_from_sticky_intent([level, scale, status, low]: [i32; 4]) -> Option<Battery> {
     if level < 0 || scale <= 0 {
         return None;

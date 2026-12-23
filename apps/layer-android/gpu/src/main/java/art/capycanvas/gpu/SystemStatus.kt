@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Looper
+import android.os.PowerManager
 import android.text.format.DateFormat
 import java.util.Date
 
@@ -20,6 +21,9 @@ internal object SystemStatus {
         if (Looper.getMainLooper().isCurrentThread) return null
         return DateFormat.getTimeFormat(context).format(Date())
     }
+
+    @JvmStatic fun thermal(): Int =
+        (context?.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.currentThermalStatus ?: -1
 
     @JvmStatic fun battery(): IntArray? {
         val context = context ?: return null

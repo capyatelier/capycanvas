@@ -26,8 +26,8 @@ mod imp {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
-        GetCurrentThread, GetThreadTimes, INFINITE, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
-        WaitForMultipleObjects,
+        GetCurrentThread, GetThreadTimes, INFINITE, SetEvent, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
+        TIMER_ALL_ACCESS, WaitForMultipleObjects,
     };
 
     fn qpc_frequency() -> u64 {
@@ -62,6 +62,10 @@ mod imp {
 
     fn ft_to_u64(ft: FILETIME) -> u64 {
         (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+    }
+
+    pub fn raise_input_thread() -> Result<String, String> {
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }.map(|()| "highest".into()).map_err(|error| format!("highest: {error}"))
     }
 
     pub fn thread_cpu_ms() -> f64 {
@@ -155,7 +159,7 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{qpc_now_ns, thread_cpu_ms};
+pub use imp::{qpc_now_ns, raise_input_thread, thread_cpu_ms};
 #[cfg(target_os = "windows")]
 pub(crate) use imp::{WaitableTimerLoopWaker, pointer_timestamp, qpc_count_to_ns};
 

@@ -3,12 +3,17 @@
 use layer_host::StorageRoots;
 use std::{ffi::OsString, path::PathBuf};
 
-pub const APP_ID: &str = if cfg!(feature = "release-identity") {
-    "art.capycanvas.CapyCanvas"
-} else {
-    "art.capycanvas.CapyCanvas.Devel"
-};
-const FOLDER: &str = if cfg!(feature = "release-identity") { "capycanvas" } else { "capycanvas-devel" };
+const fn identity(release: bool, bench: bool) -> (&'static str, &'static str) {
+    match (release, bench) {
+        (true, true) => panic!("a bench build cannot use the release identity"),
+        (true, false) => ("art.capycanvas.CapyCanvas", "capycanvas"),
+        (false, true) => ("art.capycanvas.CapyCanvas.Bench", "capycanvas-bench"),
+        (false, false) => ("art.capycanvas.CapyCanvas.Devel", "capycanvas-devel"),
+    }
+}
+const IDENTITY: (&str, &str) = identity(cfg!(feature = "release-identity"), cfg!(feature = "bench"));
+pub const APP_ID: &str = IDENTITY.0;
+const FOLDER: &str = IDENTITY.1;
 
 fn xdg_dir(env: impl Fn(&str) -> Option<OsString>, key: &str, fallback: &str) -> Result<PathBuf, String> {
     if let Some(value) = env(key).map(PathBuf::from).filter(|p| p.is_absolute()) { return Ok(value); }
@@ -292,6 +297,18 @@ mod tests {
         let en = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
         assert_eq!(state.banner_view(&en), None);
         assert_eq!(state.path(&en).iter().map(|segment| segment.label.as_str()).collect::<Vec<_>>(), ["App storage", "Capy Canvas"]);
+    }
+
+    #[test]
+    fn release_development_and_bench_builds_keep_separate_app_ids_and_folders() {
+        let builds = [identity(true, false), identity(false, false), identity(false, true)];
+        assert_eq!(builds, [
+            ("art.capycanvas.CapyCanvas", "capycanvas"),
+            ("art.capycanvas.CapyCanvas.Devel", "capycanvas-devel"),
+            ("art.capycanvas.CapyCanvas.Bench", "capycanvas-bench"),
+        ]);
+        assert_eq!(IDENTITY, identity(cfg!(feature = "release-identity"), cfg!(feature = "bench")));
+        assert!(std::panic::catch_unwind(|| identity(true, true)).is_err());
     }
 
     #[test]
