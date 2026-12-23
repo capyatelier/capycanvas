@@ -333,23 +333,27 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                 multi_select: false,
             });
         }
-        blocks.extend(group.colors.iter().map(|color| FormBlock::Setting(FormSetting {
-            row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: &color.description, enabled: true,
-                control: FormControl::Color(FormSwatch::rgb(color.color, None)) },
-            eye: None,
-            reset: color.changed.then_some(&*color.default_tooltip),
-            toggles: Vec::new(),
-        })));
         let second = |id: Option<&str>| id.is_some_and(layer_ui::is_second_tip_setting);
         let (second_choices, choices): (Vec<_>, Vec<_>) = group.choices.iter().partition(|choice| second(choice.id()));
         let (second_rows, tail): (Vec<_>, Vec<_>) = tail.iter().partition(|row| second(Some(row.setting.id)));
         let toggle = |choice: &&BrushSettingsChoice| matches!(choice.option, ToolOption::Checklist { .. });
         let (toggles, choices): (Vec<_>, Vec<_>) = choices.into_iter().partition(toggle);
+        let push_colors = |blocks: &mut Vec<FormBlock<'a, DialogItem>>| {
+            blocks.extend(group.colors.iter().map(|color| FormBlock::Setting(FormSetting {
+                row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: &color.description, enabled: true,
+                    control: FormControl::Color(FormSwatch::rgb(color.color, None)) },
+                eye: None,
+                reset: color.changed.then_some(&*color.default_tooltip),
+                toggles: Vec::new(),
+            })));
+        };
         if group.section == BrushSettingsSection::Main {
+            push_colors(&mut blocks);
             blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
             for choice in choices { push_choice(choice, &mut blocks); }
         } else {
             for choice in choices { push_choice(choice, &mut blocks); }
+            push_colors(&mut blocks);
             blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
         }
         let (second_toggles, second_choices): (Vec<_>, Vec<_>) = second_choices.into_iter().partition(toggle);

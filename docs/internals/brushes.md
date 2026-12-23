@@ -394,8 +394,19 @@ strength `k`:
   highlight.
 - **Two colors** (`Color`) applies only to wet stamps. It needs no hits. The
   second image's first layer, read at the tip-local position at the
-  reservoir's scale, mixes fresh paint toward the secondary colour, so one load
-  carries two colours that turn with the tip.
+  reservoir's scale, mixes fresh paint toward the brush's second color, so one
+  load carries two colors that turn with the tip.
+
+By default (`SecondColorSource::ColorPanel`), brushes that use a second color
+— a Two colors stamp tip, contact bristle streaks (`contact.bristles`), or
+secondary color dynamics (`stamp_secondary_jitter`, `stroke_secondary_jitter`,
+`BrushTarget::SecondaryColor`) — take their primary from the color panel's
+foreground swatch (or the temporary paint when active) and their second color
+from the background swatch, regardless of which swatch is selected. Single-color
+brushes keep the selected swatch. Setting `secondary_color_source` to
+`SecondColorSource::Brush` ("This brush" in the Color section) keeps the brush's
+own stored `secondary_color_rgba_linear` for all three uses (also feeding
+`bristles.streak_rgba_linear`) without swatch changes overwriting it.
 
 Path modes apply only to dry stamps and Two colors only to wet ones; any other
 combination paints as Off. Off keeps the original pipelines, so a brush without

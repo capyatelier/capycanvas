@@ -7917,8 +7917,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.document().composition().color.space,
             &mut brush,
         )?;
+        let paint_color = self.state.colors.primary_for(&brush);
         self.engine.set_brush(brush).map_err(error)?;
-        self.engine.set_paint_color(self.state.colors.definition());
+        self.engine.set_paint_color(paint_color);
         self.engine.set_tool(tool);
         self.refresh_tools();
         Ok(())
@@ -8169,8 +8170,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         brush.diameter = state.diameter;
         brush.opacity = state.opacity;
         let tool = stroke_paint(state.tool, &self.state.colors, self.engine.document().composition().color.space, &mut brush)?;
+        let paint_color = self.state.colors.primary_for(&brush);
         self.engine.set_brush(brush).map_err(error)?;
-        self.engine.set_paint_color(self.state.colors.definition());
+        self.engine.set_paint_color(paint_color);
         self.engine.set_tool(tool);
         self.sync_live_contact_metadata();
         self.refresh_tools();

@@ -792,9 +792,8 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     assert!(view.group(BrushSettingsSection::Smoothing).unwrap().rows.iter().any(|r| r.setting.id == "fade_steps" && !r.basic && !r.in_use));
 
     let color_group = view.group(BrushSettingsSection::Color).unwrap();
-    assert_eq!(color_group.colors.len(), 1);
-    assert_eq!(color_group.colors[0].id, "secondary_color");
-    assert!(!color_group.colors[0].changed);
+    assert!(color_group.choices.iter().any(|c| c.id() == Some("secondary_color_source") && c.basic));
+    assert!(color_group.colors.is_empty());
     assert_eq!(color_group.rows.len(), 8);
 
     assert!(s.state.tool_panel_settings().any(|t| t.id == "smoothing_strength"));
@@ -805,18 +804,24 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     let subtool_changed = |s: &UiSession<Recorder>| s.state.tool_set.subtools.iter().find(|i| i.selected).unwrap().changed;
     assert!(!subtool_changed(&s));
 
+    s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
+    let color_group = s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).unwrap();
+    assert_eq!(color_group.colors.len(), 1);
+    assert_eq!(color_group.colors[0].id, "secondary_color");
+    assert!(!color_group.colors[0].changed);
+
     let teal = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.7, 0.65, 1.0]).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetColor { id: "secondary_color".into(), color: teal } }).unwrap();
     assert!(subtool_changed(&s));
     let cg = s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).unwrap();
     assert!(cg.changed && cg.colors[0].changed && cg.colors[0].in_use);
-    assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 1);
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 2);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetColor { id: "secondary_color".into(), color: teal } }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
-    assert!(!subtool_changed(&s));
+    assert!(!s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).unwrap().colors[0].changed);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
-    assert!(subtool_changed(&s));
+    assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).unwrap().colors[0].changed);
 
     let saved = s.editing_state();
     let mut restored = session(Platform::Gtk);
@@ -828,6 +833,7 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     );
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "secondary_color".into() } }).unwrap();
+    s.dispatch(UiAction::ResetToolSetting { id: "secondary_color_source".into() }).unwrap();
     assert!(!subtool_changed(&s));
 
     s.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value: 0.0 }).unwrap();
@@ -1323,6 +1329,11 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     setup.taper.fixed_widths = [8.0, 8.0];
                     setup.taper.proportional_shares = [0.25, 0.25];
                 }
+                tool_settings::SECOND_COLOR_SOURCE => {
+                    setup.color_rgba_linear = [0.8, 0.1, 0.1, 1.0];
+                    setup.color_dynamics.stamp_secondary_jitter = 1.0;
+                    setup.color_dynamics.secondary_color_rgba_linear = [0.1, 0.9, 0.2, 1.0];
+                }
                 "angle_follow" if setup.contact.is_some_and(|contact| contact.dry.is_some()) => setup.shape.follow_tilt = 0.0,
                 _ => {}
             }
@@ -1353,6 +1364,19 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             if id == tool_settings::TAPER {
                 setup.taper = setup.taper_for_input(false);
                 edited.taper = edited.taper_for_input(false);
+            }
+            if id == tool_settings::SECOND_COLOR_SOURCE {
+                let mut panel = crate::ColorState::default();
+                panel.apply(crate::ColorAction::SetSlot {
+                    slot: crate::ColorSlot::Foreground,
+                    color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.8, 0.1, 0.1, 1.0]).unwrap(),
+                }).unwrap();
+                panel.apply(crate::ColorAction::SetSlot {
+                    slot: crate::ColorSlot::Background,
+                    color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.2, 0.9, 1.0]).unwrap(),
+                }).unwrap();
+                panel.load_paint(&mut setup, layer_core::color::RgbSpace::Srgb).unwrap();
+                panel.load_paint(&mut edited, layer_core::color::RgbSpace::Srgb).unwrap();
             }
 
             let paints_without_path = edited.second_tip.as_ref().is_some_and(|second| id == "second_mode" && !second.mode.follows_path());
@@ -1686,6 +1710,15 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             if id == "scatter_radial" {
                 s.dispatch(UiAction::SetToolSetting { id: "scatter_along".into(), value: 2.0 }).unwrap();
                 s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 2.0 }).unwrap();
+            }
+            if id == tool_settings::SECOND_COLOR_SOURCE {
+                s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 1.0 }).unwrap();
+                s.dispatch(UiAction::BrushSettings {
+                    action: BrushSettingsAction::SetColor {
+                        id: "secondary_color".into(),
+                        color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.9, 0.2, 1.0]).unwrap(),
+                    },
+                }).unwrap();
             }
             let before_brush = s.engine.configured_brush().clone();
             let before_pad = pad_request(&mut s);

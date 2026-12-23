@@ -1120,8 +1120,31 @@ impl BrushGrain {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum SecondColorSource {
+    #[default]
+    ColorPanel = 0,
+    Brush = 1,
+}
+
+impl SecondColorSource {
+    pub const ALL: [Self; 2] = [Self::ColorPanel, Self::Brush];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::ColorPanel
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushColorDynamics {
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_or_default",
+        skip_serializing_if = "SecondColorSource::is_default"
+    )]
+    pub secondary_color_source: SecondColorSource,
     /// Straight linear document RGB and independent coverage alpha. Preset
     /// owners convert profiled colors into document coordinates before use.
     pub secondary_color_rgba_linear: [f32; 4],
@@ -1138,6 +1161,7 @@ pub struct BrushColorDynamics {
 impl Default for BrushColorDynamics {
     fn default() -> Self {
         Self {
+            secondary_color_source: SecondColorSource::ColorPanel,
             secondary_color_rgba_linear: [0.02, 0.02, 0.018, 1.0],
             stamp_hue_jitter: 0.0,
             stamp_saturation_jitter: 0.0,
@@ -1683,6 +1707,23 @@ impl BrushSnapshot {
 
     pub fn previews_in_color(&self) -> bool {
         self.mixes_stamp_paint() || self.active_second_tip().is_some_and(|second| second.mode.shades())
+    }
+
+    pub fn uses_second_color(&self) -> bool {
+        if matches!(self.execution_class(), BrushExecution::Smudge | BrushExecution::Liquify)
+            || self.execution.retouches()
+            || self.moves_paint_only()
+        {
+            return false;
+        }
+        self.active_second_tip().is_some_and(|second| second.mode == SecondTipMode::Color)
+            || self.contact.is_some_and(|contact| contact.bristles.is_some())
+            || self.color_dynamics.stamp_secondary_jitter > 0.0
+            || self.color_dynamics.stroke_secondary_jitter > 0.0
+            || self.mappings.iter().any(|mapping| {
+                mapping.target == BrushTarget::SecondaryColor
+                    && (mapping.output_scale != 0.0 || mapping.output_bias != 0.0)
+            })
     }
 
     pub fn active_second_tip(&self) -> Option<&BrushSecondTip> {
@@ -4585,6 +4626,47 @@ mod tests {
         assert_eq!(editor.document().target_raster(target), Some(&before));
         assert!(editor.undo().unwrap());
         assert_eq!(editor.document().target_raster(target), Some(&before));
+    }
+
+    #[test]
+    fn stock_presets_default_to_color_panel_and_detect_second_color_uses() {
+        for preset in DefaultBrushPreset::ALL {
+            let brush = default_brush(preset);
+            assert_eq!(brush.color_dynamics.secondary_color_source, SecondColorSource::ColorPanel, "{preset:?}");
+        }
+        assert!(default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat).uses_second_color());
+        assert!(default_brush(DefaultBrushPreset::BristlePaintbrush).uses_second_color());
+        assert!(!default_brush(DefaultBrushPreset::GPen).uses_second_color());
+        assert!(!default_brush(DefaultBrushPreset::Paintbrush).uses_second_color());
+        assert!(!default_brush(DefaultBrushPreset::Smudge).uses_second_color());
+        assert!(!default_brush(DefaultBrushPreset::LiquifyPush).uses_second_color());
+
+        let mut jittered = default_brush(DefaultBrushPreset::Paintbrush);
+        jittered.color_dynamics.stamp_secondary_jitter = 0.25;
+        assert!(jittered.uses_second_color());
+
+        let mut mapped = default_brush(DefaultBrushPreset::Paintbrush);
+        mapped.mappings = Arc::from([BrushMapping {
+            sensor: BrushSensor::Pressure,
+            target: BrushTarget::SecondaryColor,
+            combine: BrushCombine::Add,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.5,
+            output_bias: 0.0,
+            curve: BrushCurve::LINEAR,
+        }]);
+        assert!(mapped.uses_second_color());
+
+        let encoded = serde_json::to_value(BrushColorDynamics::default()).unwrap();
+        assert!(encoded.get("secondary_color_source").is_none());
+        let brush_mode = BrushColorDynamics {
+            secondary_color_source: SecondColorSource::Brush,
+            ..Default::default()
+        };
+        let encoded_brush = serde_json::to_value(brush_mode).unwrap();
+        assert_eq!(encoded_brush["secondary_color_source"], "brush");
+        assert_eq!(serde_json::from_value::<BrushColorDynamics>(encoded_brush).unwrap(), brush_mode);
     }
 }
 #[cfg(test)]

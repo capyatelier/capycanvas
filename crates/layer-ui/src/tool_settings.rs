@@ -3,7 +3,7 @@
 use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::sync::Arc;
-use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, MAX_BRUSH_DIAMETER, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
+use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, MAX_BRUSH_DIAMETER, SecondColorSource, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
 use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
@@ -706,10 +706,13 @@ pub(crate) fn paints_color_for(base_preset: u32, brush: &BrushSnapshot) -> bool 
     !lays_no_pigment(brush)
 }
 
+pub(crate) const SECOND_COLOR_SOURCE: &str = "secondary_color_source";
+
 pub(crate) fn is_color_setting(id: &str) -> bool {
     matches!(
         id,
-        "secondary_color"
+        SECOND_COLOR_SOURCE
+            | "secondary_color"
             | "stamp_hue_jitter"
             | "stamp_saturation_jitter"
             | "stamp_lightness_jitter"
@@ -862,6 +865,11 @@ const ANGLE_FOLLOWS: [(u8, MessageId); 5] = [
     (3, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_TWIST),
 ];
 
+const SECOND_COLOR_SOURCES: [(SecondColorSource, MessageId); 2] = [
+    (SecondColorSource::ColorPanel, MessageId::BRUSH_SETTINGS_SECOND_COLOR_PANEL),
+    (SecondColorSource::Brush, MessageId::BRUSH_SETTINGS_SECOND_COLOR_THIS_BRUSH),
+];
+
 const WATERCOLOR_TIPS: [(WatercolorTip, MessageId); 5] = [
     (WatercolorTip::Round, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_POINTED_ROUND),
     (WatercolorTip::Flat, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_FLAT),
@@ -871,6 +879,18 @@ const WATERCOLOR_TIPS: [(WatercolorTip, MessageId); 5] = [
 ];
 
 pub(crate) const CHOICES: &[ChoiceSetting] = &[
+    ChoiceSetting {
+        id: SECOND_COLOR_SOURCE,
+        label: MessageId::BRUSH_SETTINGS_SECOND_COLOR_SOURCE,
+        group: MessageId::BRUSH_SETTINGS_SECTION_COLOR,
+        toggle: false,
+        applicable: can_paint_color,
+        options: || SECOND_COLOR_SOURCES.iter().map(|(source, label)| (*source as u8, *label)).collect(),
+        get: |b| b.color_dynamics.secondary_color_source as u8,
+        set: |b, v| SECOND_COLOR_SOURCES.iter().find(|(source, _)| *source as u8 == v)
+            .map(|(source, _)| b.color_dynamics.secondary_color_source = *source)
+            .is_some(),
+    },
     ChoiceSetting {
         id: "blend_mode",
         label: MessageId::RESOURCES_BLEND_MODE,
@@ -1045,11 +1065,12 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
 ];
 
 pub(crate) fn choice_basic(id: &str) -> bool {
-    matches!(id, "blend_mode" | "overlap" | "watercolor_tip" | "angle_follow" | "grain_placement" | "grain_mode" | "second_mode" | "second_follow" | TAPER | COLOR_MIXING)
+    matches!(id, SECOND_COLOR_SOURCE | "blend_mode" | "overlap" | "watercolor_tip" | "angle_follow" | "grain_placement" | "grain_mode" | "second_mode" | "second_follow" | TAPER | COLOR_MIXING)
 }
 
 pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
     match id {
+        SECOND_COLOR_SOURCE => brush.color_dynamics.secondary_color_source != SecondColorSource::ColorPanel || brush.uses_second_color(),
         TAPER => brush.taper.mode != TaperMode::Off,
         COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
         "anti_aliasing" => !brush.rendering.anti_aliasing,
@@ -1252,6 +1273,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "blur" => MessageId::TOOL_SETTING_ABOUT_BLUR,
         "wetness_jitter" => MessageId::TOOL_SETTING_ABOUT_WETNESS_VARIATION,
         "tip_order" => MessageId::TOOL_SETTING_ABOUT_TIP_ORDER,
+        SECOND_COLOR_SOURCE => MessageId::TOOL_SETTING_ABOUT_SECOND_COLOR_SOURCE,
         "secondary_color" => MessageId::TOOL_SETTING_ABOUT_SECONDARY_COLOR,
         "tip_shape" => MessageId::TOOL_SETTING_ABOUT_TIP_SHAPE,
         "tip_images" => MessageId::TOOL_SETTING_ABOUT_TIP_IMAGES,

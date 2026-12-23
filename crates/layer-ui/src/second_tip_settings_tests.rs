@@ -822,7 +822,8 @@ fn two_colors_shows_one_image_and_replaces_only_the_first_slice() {
     assert_eq!(well.shape_options.iter().map(|option| option.shape).collect::<Vec<_>>(), [crate::BrushTipShape::Image]);
     assert!(well.order.is_none());
     let view = s.state.brush_settings.as_ref().unwrap();
-    assert!(view.choice("second_mode").unwrap().description.contains("second color in Color") && view.color("secondary_color").is_some(), "Two colors points to the second color it paints");
+    assert!(view.choice("second_mode").unwrap().description.contains("second color in Color") && view.choice("secondary_color_source").is_some(), "Two colors points to the second color it paints");
+    assert!(view.color("secondary_color").is_none());
     assert_eq!(well.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.id.to_string()).collect::<Vec<_>>(), [leaf.as_str()]);
     let other = well.tiles.iter().find(|tile| *tile.id != *leaf && *tile.id != *splatter).unwrap();
     s.dispatch(other.action.clone()).unwrap();

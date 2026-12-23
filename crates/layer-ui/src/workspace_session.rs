@@ -550,8 +550,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         region.last_fill = self.region_tools.last_fill;
         let requests_before = self.state.requests.len();
         self.prepare_brush_tips(&mut brush, true)?;
+        let paint_color = state.colors.primary_for(&brush);
         self.engine.set_brush(brush.clone()).map_err(error)?;
-        self.engine.set_paint_color(state.colors.definition());
+        self.engine.set_paint_color(paint_color);
         self.state.brush = BrushState { preset: active_preset, base, tool: resolved_tool,
             diameter: brush.diameter, opacity: brush.opacity, color: state.colors.preview(state.colors.definition()) };
         self.tool_origin = None;

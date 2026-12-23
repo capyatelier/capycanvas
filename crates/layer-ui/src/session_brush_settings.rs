@@ -1305,7 +1305,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn tool_setting_offered(&self, id: &str) -> bool {
         tool_settings::shown(&self.state.tool_settings, tool_settings::base_setting(id)).is_some()
             || self.layer_interaction.tool == LayerCanvasTool::Paint
-                && (tool_settings::choice(id).is_some_and(|choice| choice.applies(self.engine.configured_brush()))
+                && (tool_settings::choice(id).is_some_and(|choice| {
+                    choice.applies(self.engine.configured_brush())
+                        && (!tool_settings::is_color_setting(choice.id)
+                            || (!self.is_erasing()
+                                && tool_settings::paints_color_for(self.state.brush.base, self.engine.configured_brush())))
+                })
                     || id == tool_settings::COLOR_MIXING && tool_settings::color_mixing_in_settings_for(self.state.brush.base, self.engine.configured_brush())
                     || id == tool_settings::TAPER && layer_engine::can_taper(self.engine.configured_brush()))
     }
@@ -1566,7 +1571,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|option| matches!(option, ToolOption::Choice { id: tool_settings::TAPER, .. }))
             .cloned().collect::<Vec<_>>();
         let localization = &self.state.localization;
-        let dropdown = |id, label, items| ToolOption::Choice { id, label, segmented: false, labeled: true, columns: None, beside: None, before: None, heading: None, items };
+        let dropdown = |id, label, segmented, items| ToolOption::Choice { id, label, segmented, labeled: true, columns: None, beside: None, before: None, heading: None, items };
         let item = |id: &'static str, label, value: u8, selected| crate::ToolSetItem { enabled: true, disabled_reason: None, tooltip: None, label: localization.text(label), icon: "",
             action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, tap_action: None, selected, preview: None, changed: false };
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);
@@ -1574,6 +1579,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or_else(|| defaults.second_tip.as_ref().map(|second| f32::from(second.mode as u8))).unwrap_or(0.);
         for choice in tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)
+                && (!tool_settings::is_color_setting(choice.id)
+                    || (!self.is_erasing() && tool_settings::paints_color_for(self.state.brush.base, brush)))
                 && tool_settings::second_tip_shows(self.state.brush.base, choice.id, brush)
                 && self.second_tip_setting_applies(choice.id)
                 && (choice.id != "squash_direction"
@@ -1581,11 +1588,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || (defaults.aspect - 1.0).abs() > 1e-6)
         }) {
             let second_mode = choice.id == "second_mode";
+            let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
             let current = if second_mode { tool_settings::shown_second_tip_mode(self.state.brush.base, brush, stroke) as u8 } else { choice.value(brush) };
             choices.push(if choice.toggle {
                 ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), items: vec![item(choice.id, choice.label, u8::from(current == 0), current == 1)] }
             } else {
-                dropdown(choice.id, localization.text(choice.label), choice.options_for(brush).into_iter()
+                dropdown(choice.id, localization.text(choice.label), segmented, choice.options_for(brush).into_iter()
                     .filter(|(value, _)| !second_mode || tool_settings::second_tip_modes(self.state.brush.base, brush, stroke).iter().any(|mode| *mode as u8 == *value))
                     .map(|(value, label)| crate::ToolSetItem {
                         enabled: !(second_mode && value == current && f32::from(value) != authored_mode),
@@ -1672,6 +1680,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             paints_color: !self.is_erasing(),
             stroke: self.stroke_use(self.state.brush.tool, &self.state.colors),
             overrides: self.tools.overrides.get(&preset),
+            has_color_override: self.tools.colors.get(&preset).is_some_and(|colors| !colors.is_empty()),
             has_changes: self.tools.has_changes(preset),
             brush,
             defaults: &defaults,

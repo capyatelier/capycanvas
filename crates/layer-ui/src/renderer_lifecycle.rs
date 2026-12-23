@@ -449,10 +449,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let destination = self.engine.document().composition().color.space;
         let transform = previous.engine.document().composition().color.space.linear_transform(destination);
         let mut brush = previous.engine.configured_brush().clone();
-        previous.state.colors.load_paint(&mut brush, destination)?;
         let secondary = &mut brush.color_dynamics.secondary_color_rgba_linear;
         let rgb = layer_core::color::rgb::apply(transform, [secondary[0],secondary[1],secondary[2]].map(f64::from));
         secondary[..3].copy_from_slice(&rgb.map(|v|v as f32));
+        previous.state.colors.load_paint(&mut brush, destination)?;
         self.engine.set_brush(brush).map_err(error)?;
         self.state.brush = previous.state.brush.clone();
         self.state.colors = previous.state.colors.clone();

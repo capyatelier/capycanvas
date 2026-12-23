@@ -14592,6 +14592,7 @@ fn brush_settings_colour_row_edits_the_brush_colour_in_the_colour_editor() {
     for action in built.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
 
+    click_dialog(&mut host, &mut session, dialog_node(DialogItem::Brush(B::Choice("secondary_color_source")), T::Option(1)), &mut snap, 1_500_000);
     click_dialog(&mut host, &mut session, dialog_node(DialogItem::Brush(B::Color("secondary_color")), T::Activate), &mut snap, 2_000_000);
     assert!(snap.color_editor.is_some(), "the colour swatch opens the shared colour editor");
     let ce_id = snap.color_editor.as_ref().unwrap().id;
@@ -17996,6 +17997,7 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     let tex_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture });
     assert!(tex_import.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == tex_ref)));
 
+    session.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Color } }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_400_000);
     host.record_submitted_scene(5);

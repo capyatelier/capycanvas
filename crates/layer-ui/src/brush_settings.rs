@@ -95,7 +95,7 @@ impl BrushSettingsSection {
             "flow" | "strength" | "watercolor_strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
             | "scatter_along" | "scatter_across" | "scatter_radial" | "scatter_bias" | "timed_emission"
             | "breakup" | "breakup_speed" => return Self::Stroke,
-            "secondary_color" | "stamp_hue_jitter" | "stamp_saturation_jitter" | "stamp_lightness_jitter"
+            tool_settings::SECOND_COLOR_SOURCE | "secondary_color" | "stamp_hue_jitter" | "stamp_saturation_jitter" | "stamp_lightness_jitter"
             | "stamp_secondary_jitter" | "stroke_hue_jitter" | "stroke_saturation_jitter"
             | "stroke_lightness_jitter" | "stroke_secondary_jitter" => return Self::Color,
             "smoothing_strength" | "fade_steps" => return Self::Smoothing,
@@ -1825,6 +1825,7 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub paints_color: bool,
     pub stroke: tool_settings::StrokeUse,
     pub overrides: Option<&'a Overrides>,
+    pub has_color_override: bool,
     pub has_changes: bool,
     pub brush: &'a BrushSnapshot,
     pub defaults: &'a BrushSnapshot,
@@ -2175,7 +2176,10 @@ pub(crate) fn view(
         target.changed |= changed;
         target.rows.push(row);
     }
-    if input.paints_color && tool_settings::paints_color_for(input.base_preset, input.brush) {
+    if input.paints_color
+        && tool_settings::paints_color_for(input.base_preset, input.brush)
+        && input.brush.color_dynamics.secondary_color_source == layer_core::SecondColorSource::Brush
+    {
         let current_linear = input.brush.color_dynamics.secondary_color_rgba_linear;
         let default_linear = input.defaults.color_dynamics.secondary_color_rgba_linear;
         let color_changed = current_linear.into_iter().zip(default_linear).any(|(a, b)| (a - b).abs() >= 1e-6);
@@ -2183,10 +2187,7 @@ pub(crate) fn view(
             .unwrap_or(layer_core::color::RgbColor::BLACK);
         let default_color = layer_core::color::RgbColor::from_linear(input.space, default_linear)
             .unwrap_or(layer_core::color::RgbColor::BLACK);
-        let in_use = color_changed
-            || input.brush.color_dynamics.stamp_secondary_jitter > 0.0
-            || input.brush.color_dynamics.stroke_secondary_jitter > 0.0
-            || input.brush.mappings.iter().any(|m| m.target == BrushTarget::SecondaryColor);
+        let in_use = true;
         let menu = color_changed
             .then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "secondary_color".into() } }))
             .into_iter()
@@ -2515,8 +2516,17 @@ pub(crate) fn view(
     if hidden_second > 0 {
         group(&mut sections, BrushSettingsSection::Tip, localizer).changed = true;
     }
+    let hidden_color = usize::from(
+        input.paints_color
+            && tool_settings::paints_color_for(input.base_preset, input.brush)
+            && input.brush.color_dynamics.secondary_color_source != layer_core::SecondColorSource::Brush
+            && input.has_color_override,
+    );
+    if hidden_color > 0 {
+        group(&mut sections, BrushSettingsSection::Color, localizer).changed = true;
+    }
     sections.sort_by_key(|group| BrushSettingsSection::ALL.iter().position(|section| *section == group.section));
-    let changes = hidden_second + sections.iter().map(|group| group.rows.iter().filter(|row| {
+    let changes = hidden_second + hidden_color + sections.iter().map(|group| group.rows.iter().filter(|row| {
         row.changed && (group.section != BrushSettingsSection::Main || tool_settings::is_working_setting(row.setting.id))
     }).count()
         + group.choices.iter().filter(|choice| choice.changed && group.section != BrushSettingsSection::Main).count()

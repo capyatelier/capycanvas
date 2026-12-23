@@ -487,26 +487,36 @@ pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, Manif
         strict_setting_curves(item, version)?;
     }
     let valid_mix = |v: f32| layer_core::ColorMixSpace::ALL.iter().any(|s| f32::from(*s as u8) == v);
+    let valid_second_color = |v: f32| layer_core::SecondColorSource::ALL.iter().any(|s| f32::from(*s as u8) == v);
     for section in ["brushes", "overrides"] {
         if let Some(items) = obj.get_mut(section).and_then(|v| v.as_array_mut()) {
             for item in items {
-                if let Some(settings) = item.get_mut("settings").and_then(|v| v.as_object_mut())
-                    && let Some(raw) = settings.get(crate::tool_settings::COLOR_MIXING)
-                    && !raw.as_f64().is_some_and(|n| valid_mix(n as f32))
-                {
-                    settings.remove(crate::tool_settings::COLOR_MIXING);
+                if let Some(settings) = item.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                    if let Some(raw) = settings.get(crate::tool_settings::COLOR_MIXING)
+                        && !raw.as_f64().is_some_and(|n| valid_mix(n as f32))
+                    {
+                        settings.remove(crate::tool_settings::COLOR_MIXING);
+                    }
+                    if let Some(raw) = settings.get(crate::tool_settings::SECOND_COLOR_SOURCE)
+                        && !raw.as_f64().is_some_and(|n| valid_second_color(n as f32))
+                    {
+                        settings.remove(crate::tool_settings::SECOND_COLOR_SOURCE);
+                    }
                 }
             }
         }
     }
     let mut manifest: BrushArchiveManifest = serde_json::from_value(value).map_err(|e| ManifestError::Invalid(format!("Invalid brush manifest: {e}")))?;
-    let drop_unknown_mix = |settings: &mut BTreeMap<String, f32>| {
+    let drop_unknown_choices = |settings: &mut BTreeMap<String, f32>| {
         if let Some(&v) = settings.get(crate::tool_settings::COLOR_MIXING) && !valid_mix(v) {
             settings.remove(crate::tool_settings::COLOR_MIXING);
         }
+        if let Some(&v) = settings.get(crate::tool_settings::SECOND_COLOR_SOURCE) && !valid_second_color(v) {
+            settings.remove(crate::tool_settings::SECOND_COLOR_SOURCE);
+        }
     };
-    for b in &mut manifest.brushes { drop_unknown_mix(&mut b.settings); }
-    for ov in &mut manifest.overrides { drop_unknown_mix(&mut ov.settings); }
+    for b in &mut manifest.brushes { drop_unknown_choices(&mut b.settings); }
+    for ov in &mut manifest.overrides { drop_unknown_choices(&mut ov.settings); }
     manifest.validate()?;
     manifest.canonicalize();
     Ok(manifest)

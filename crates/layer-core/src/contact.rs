@@ -98,8 +98,7 @@ pub struct BrushBristles {
     /// Paint carried at the start of each stroke.
     pub load: f32,
     /// A second paint on the hairs, in straight linear document RGB. Thick
-    /// ridges of paint show it. Painting tools load the color swatch that is
-    /// not painting.
+    /// ridges of paint show it.
     pub streak_rgba_linear: [f32; 4],
     /// Clumps the hairs gather into across the fan, 0 for evenly spread hairs.
     #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "is_zero_count")]

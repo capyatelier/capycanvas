@@ -747,7 +747,10 @@ pub(crate) fn resolve_live_brush_and_style(
     .into_owned();
     brush.color_rgba_linear = editable.contact.primary_color_linear;
     if let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
-        bristles.streak_rgba_linear = editable.contact.secondary_color_linear;
+        bristles.streak_rgba_linear = match brush.color_dynamics.secondary_color_source {
+            layer_core::SecondColorSource::ColorPanel => editable.contact.secondary_color_linear,
+            layer_core::SecondColorSource::Brush => brush.color_dynamics.secondary_color_rgba_linear,
+        };
     }
     if editable.target.is_coverage() {
         brush = brush.normalized_for_mask();
@@ -1174,6 +1177,7 @@ mod tests {
         };
 
         let rich_dynamics = BrushColorDynamics {
+            secondary_color_source: layer_core::SecondColorSource::Brush,
             secondary_color_rgba_linear: [0.13, 0.47, 0.89, 1.0],
             stamp_hue_jitter: 0.17,
             stamp_saturation_jitter: 0.23,

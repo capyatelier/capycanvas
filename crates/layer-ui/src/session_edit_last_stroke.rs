@@ -325,7 +325,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             return;
         }
         let base_preset = self.state.brush.base;
-        let resolved_curves = mapping_curves_from(self.engine.configured_brush());
+        let configured = self.engine.configured_brush();
+        let resolved_curves = mapping_curves_from(configured);
+        let synced_secondary = edits
+            .iter()
+            .any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE)
+            .then_some(configured.color_dynamics.secondary_color_rgba_linear);
         let own_overrides = if reset_curve_keys.iter().any(|k| !k.is_setting()) {
             self.tools.own_curve_override_keys(preset)
         } else {
@@ -343,6 +348,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     &resolved_curves,
                 )?
             };
+            if let Some(secondary) = synced_secondary {
+                next.color_dynamics.secondary_color_rgba_linear = secondary;
+                if let Some(bristles) = next.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
+                    bristles.streak_rgba_linear = secondary;
+                }
+            }
             apply_matching_curves(&mut next, &reset_curve_keys, &own_overrides, &resolved_curves);
             Some(next)
         }));
@@ -472,6 +483,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
             next.color_dynamics.secondary_color_rgba_linear = secondary;
+            if let Some(bristles) = next.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
+                bristles.streak_rgba_linear = secondary;
+            }
             Some(next)
         }));
         self.engine.settle_last_stroke(edit);
@@ -545,7 +559,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             .then(|| configured.second_tip.clone());
         let texture_change = (delta.overrides.texture.is_some() || delta.baseline.texture.is_some())
             .then(|| configured.grain.clone());
-        let secondary_color_change = (!delta.overrides.colors.is_empty() || !delta.baseline.colors.is_empty())
+        let secondary_color_change = (!delta.overrides.colors.is_empty()
+            || !delta.baseline.colors.is_empty()
+            || edits.iter().any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE))
             .then_some(configured.color_dynamics.secondary_color_rgba_linear);
         let resolved_curves = mapping_curves_from(configured);
         let own_overrides = if curve_keys.iter().any(|k| !k.is_setting()) {
@@ -570,6 +586,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             if let Some(secondary) = secondary_color_change {
                 next.color_dynamics.secondary_color_rgba_linear = secondary;
+                if let Some(bristles) = next.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
+                    bristles.streak_rgba_linear = secondary;
+                }
             }
             if !edits.is_empty() {
                 next = apply_setting_edits(
@@ -1005,8 +1024,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.document().composition().color.space,
             &mut brush,
         )?;
+        let paint_color = self.state.colors.primary_for(&brush);
         self.engine.set_brush(brush).map_err(error)?;
-        self.engine.set_paint_color(self.state.colors.definition());
+        self.engine.set_paint_color(paint_color);
         self.engine.set_tool(tool);
         Ok(())
     }

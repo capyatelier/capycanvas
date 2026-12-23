@@ -502,19 +502,34 @@ impl ColorState {
             _ => self.foreground,
         }
     }
-    /// The remembered color that is not painting.
-    pub fn other_definition(&self) -> RgbColor {
-        match self.paint_slot {
-            ColorSlot::Background => self.foreground,
-            _ => self.background,
+    pub fn primary_for(&self, brush: &layer_core::BrushSnapshot) -> RgbColor {
+        if brush.color_dynamics.secondary_color_source == layer_core::SecondColorSource::ColorPanel
+            && brush.uses_second_color()
+        {
+            match self.paint_slot {
+                ColorSlot::Temporary => self.temporary,
+                _ => self.foreground,
+            }
+        } else {
+            self.definition()
         }
     }
-    /// Loads the painting color into a brush, and the other color into a
-    /// bristle brush's streaks.
     pub fn load_paint(&self, brush: &mut layer_core::BrushSnapshot, space: RgbSpace) -> Result<(), String> {
-        brush.color_rgba_linear = self.definition().linear_in(space)?;
-        if let Some(bristles) = brush.contact.as_mut().and_then(|contact| contact.bristles.as_mut()) {
-            bristles.streak_rgba_linear = self.other_definition().linear_in(space)?;
+        brush.color_rgba_linear = self.primary_for(brush).linear_in(space)?;
+        let second = match brush.color_dynamics.secondary_color_source {
+            layer_core::SecondColorSource::ColorPanel if brush.uses_second_color() => {
+                let second = self.background.linear_in(space)?;
+                brush.color_dynamics.secondary_color_rgba_linear = second;
+                Some(second)
+            }
+            layer_core::SecondColorSource::Brush => Some(brush.color_dynamics.secondary_color_rgba_linear),
+            layer_core::SecondColorSource::ColorPanel => None,
+        };
+        if let (Some(second), Some(bristles)) = (
+            second,
+            brush.contact.as_mut().and_then(|contact| contact.bristles.as_mut()),
+        ) {
+            bristles.streak_rgba_linear = second;
         }
         Ok(())
     }

@@ -863,26 +863,345 @@ fn stale_document_epoch_proof_actions_drop_silently_while_current_epoch_applies(
 }
 
 #[test]
-fn bristle_streaks_carry_the_color_that_is_not_painting() {
-    use layer_core::color::{RgbColor,RgbSpace};
-    let mut s=session(Platform::Gtk);
-    s.select_brush(DefaultBrushPreset::BristlePaintbrush as u32).unwrap();
-    let olive=RgbColor::new(RgbSpace::Srgb,[0.5,0.5,0.1,1.]).unwrap();
-    let red=RgbColor::new(RgbSpace::Srgb,[0.7,0.1,0.1,1.]).unwrap();
-    for (slot,color) in [(ColorSlot::Foreground,olive),(ColorSlot::Background,red)] {
-        s.dispatch(UiAction::Color {action:ColorAction::SetSlot {slot,color}}).unwrap();
+fn two_color_brushes_use_panel_foreground_and_background_regardless_of_selected_swatch() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    let mut s = session(Platform::Gtk);
+    let olive = RgbColor::new(RgbSpace::Srgb, [0.5, 0.5, 0.1, 1.]).unwrap();
+    let red = RgbColor::new(RgbSpace::Srgb, [0.7, 0.1, 0.1, 1.]).unwrap();
+    let cyan = RgbColor::new(RgbSpace::Srgb, [0.1, 0.7, 0.8, 1.]).unwrap();
+    let gold = RgbColor::new(RgbSpace::Srgb, [0.9, 0.75, 0.1, 1.]).unwrap();
+    let space = s.engine.document().composition().color.space;
+    let lin = |c: RgbColor| c.linear_in(space).unwrap();
+
+    for (slot, color) in [(ColorSlot::Foreground, olive), (ColorSlot::Background, red)] {
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot, color } }).unwrap();
     }
-    let space=s.engine.document().composition().color.space;
-    let paints=|s:&UiSession<Recorder>| {
-        let brush=s.engine.configured_brush();
-        (brush.color_rgba_linear,brush.contact.unwrap().bristles.unwrap().streak_rgba_linear)
+
+    s.select_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat as u32).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(olive));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(red));
+
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(olive));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(red));
+
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: gold } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(gold));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(red));
+
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: cyan } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(gold));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(cyan));
+
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Temporary } }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: olive } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(olive));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(cyan));
+
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    s.select_brush(DefaultBrushPreset::BristlePaintbrush as u32).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(gold));
+    assert_eq!(s.engine.configured_brush().contact.unwrap().bristles.unwrap().streak_rgba_linear, lin(cyan));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(cyan));
+
+    s.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(cyan));
+    assert_eq!(s.engine.configured_brush().contact.unwrap().bristles.unwrap().streak_rgba_linear, lin(gold));
+
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(gold));
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(cyan));
+
+    s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(gold));
+    s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 0.5 }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(cyan));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(gold));
+
+    s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 0.0 }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(gold));
+    s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter@pressure".into(), value: 0.6 }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_rgba_linear, lin(cyan));
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(gold));
+}
+
+#[test]
+fn this_brush_uses_stored_second_color_and_ignores_swatch_changes() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+    use layer_core::color::{RgbColor, RgbSpace};
+    let mut s = session(Platform::Gtk);
+    let space = s.engine.document().composition().color.space;
+    let lin = |c: RgbColor| c.linear_in(space).unwrap();
+    let teal = RgbColor::new(RgbSpace::Srgb, [0.1, 0.7, 0.65, 1.]).unwrap();
+    let red = RgbColor::new(RgbSpace::Srgb, [0.8, 0.1, 0.1, 1.]).unwrap();
+    let blue = RgbColor::new(RgbSpace::Srgb, [0.1, 0.2, 0.85, 1.]).unwrap();
+    let yellow = RgbColor::new(RgbSpace::Srgb, [0.95, 0.85, 0.1, 1.]).unwrap();
+
+    for (slot, color) in [(ColorSlot::Foreground, red), (ColorSlot::Background, blue)] {
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot, color } }).unwrap();
+    }
+
+    for preset in [
+        DefaultBrushPreset::DoubleLoadedAcrylicFlat,
+        DefaultBrushPreset::BristlePaintbrush,
+        DefaultBrushPreset::Paintbrush,
+    ] {
+        s.select_brush(preset as u32).unwrap();
+        if preset == DefaultBrushPreset::Paintbrush {
+            s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 0.5 }).unwrap();
+        }
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+
+        let view = s.state.brush_settings.as_ref().unwrap();
+        let color_group = view.group(BrushSettingsSection::Color).unwrap();
+        let choice = color_group.choices.iter().find(|c| c.id() == Some("secondary_color_source")).unwrap();
+        assert_eq!(choice.in_tool_panel, None);
+        assert!(color_group.colors.is_empty());
+        assert!(!s.state.tool_panel_settings().any(|t| t.id == "secondary_color_source"));
+
+        s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
+        let view = s.state.brush_settings.as_ref().unwrap();
+        assert_eq!(view.group(BrushSettingsSection::Color).unwrap().colors.len(), 1);
+
+        s.dispatch(UiAction::BrushSettings {
+            action: BrushSettingsAction::SetColor { id: "secondary_color".into(), color: teal },
+        }).unwrap();
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(teal));
+        if let Some(bristles) = s.engine.configured_brush().contact.and_then(|c| c.bristles) {
+            assert_eq!(bristles.streak_rgba_linear, lin(teal));
+        }
+
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: yellow } }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(teal));
+        if let Some(bristles) = s.engine.configured_brush().contact.and_then(|c| c.bristles) {
+            assert_eq!(bristles.streak_rgba_linear, lin(teal));
+        }
+
+        s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 0.0 }).unwrap();
+        assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).unwrap().colors.is_empty());
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(red));
+
+        s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(teal));
+        if let Some(bristles) = s.engine.configured_brush().contact.and_then(|c| c.bristles) {
+            assert_eq!(bristles.streak_rgba_linear, lin(teal));
+        }
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: red } }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: blue } }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+    }
+}
+
+#[test]
+fn color_panel_paint_keeps_held_second_color_across_strokes_and_reload() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::SecondColorSource;
+    let english = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    let space = s.engine.document().composition().color.space;
+    let lin = |c: RgbColor| c.linear_in(space).unwrap();
+    let white = RgbColor::new(RgbSpace::Srgb, [1., 1., 1., 1.]).unwrap();
+    let navy = RgbColor::new(RgbSpace::Srgb, [0.1, 0.2, 0.7, 1.]).unwrap();
+    let dlaf = DefaultBrushPreset::DoubleLoadedAcrylicFlat as u32;
+    let held_orange = crate::tools::defaults(DefaultBrushPreset::DoubleLoadedAcrylicFlat)
+        .color_dynamics
+        .secondary_color_rgba_linear;
+
+    for (slot, color) in [(ColorSlot::Foreground, navy), (ColorSlot::Background, white)] {
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot, color } }).unwrap();
+    }
+    s.select_brush(dlaf).unwrap();
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_source, SecondColorSource::ColorPanel);
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(white));
+
+    let stroke = |session: &mut UiSession<Recorder>, seq: u64| {
+        let mut down = event(session, seq, PenPhase::Down, 0.8);
+        down.surface_position = Point { x: 120., y: 120. };
+        session.pen(down);
+        let mut mov = event(session, seq + 1, PenPhase::Move, 0.8);
+        mov.surface_position = Point { x: 240., y: 120. };
+        session.pen(mov);
+        let mut up = event(session, seq + 2, PenPhase::Up, 0.0);
+        up.surface_position = Point { x: 240., y: 120. };
+        session.pen(up);
+        session.frame(seq + 3, seq + 10).unwrap();
     };
-    s.dispatch(UiAction::Color {action:ColorAction::Select {slot:ColorSlot::Foreground}}).unwrap();
-    assert_eq!(paints(&s),(olive.linear_in(space).unwrap(),red.linear_in(space).unwrap()));
-    s.dispatch(UiAction::Color {action:ColorAction::Select {slot:ColorSlot::Background}}).unwrap();
-    assert_eq!(paints(&s),(red.linear_in(space).unwrap(),olive.linear_in(space).unwrap()),"painting with the second color streaks with the first");
-    s.dispatch(UiAction::Color {action:ColorAction::Swap}).unwrap();
-    assert_eq!(paints(&s).1,red.linear_in(space).unwrap());
+    stroke(&mut s, 10);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
+    assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, held_orange);
+    let swatch = s.state.brush_settings.as_ref().unwrap()
+        .group(BrushSettingsSection::Color).unwrap()
+        .colors.iter().find(|c| c.id == "secondary_color").unwrap();
+    let swatch_lin = swatch.color.linear_in(space).unwrap();
+    for (a, b) in swatch_lin.into_iter().zip(held_orange) {
+        assert!((a - b).abs() < 1e-4, "swatch={swatch_lin:?} held={held_orange:?}");
+    }
+
+    s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 0.0 }).unwrap();
+    stroke(&mut s, 40);
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let restored = crate::EditingState::restore(&saved, &english);
+    let mut reloaded = session(Platform::Gtk);
+    reloaded.restore_editing(restored).unwrap();
+    assert_eq!(reloaded.engine.configured_brush().color_dynamics.secondary_color_source, SecondColorSource::ColorPanel);
+    assert_eq!(reloaded.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, lin(white));
+
+    stroke(&mut reloaded, 70);
+    reloaded.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
+    assert_eq!(reloaded.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, held_orange);
+}
+
+#[test]
+fn old_saved_brush_and_pack_without_secondary_color_source_open_as_color_panel_keeping_color() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::SecondColorSource;
+    let english = Localizer::shared(UiLanguage::English);
+    let teal = RgbColor::new(RgbSpace::Srgb, [0.1, 0.7, 0.65, 1.]).unwrap();
+    let red = RgbColor::new(RgbSpace::Srgb, [0.8, 0.1, 0.1, 1.]).unwrap();
+    let blue = RgbColor::new(RgbSpace::Srgb, [0.1, 0.2, 0.85, 1.]).unwrap();
+    let own = crate::tools::OWN_BRUSH_FIRST;
+    let dlaf = DefaultBrushPreset::DoubleLoadedAcrylicFlat as u32;
+
+    let saved_json = serde_json::json!({
+        "version": 1,
+        "tools": {
+            "colors": {
+                dlaf.to_string(): { "secondary_color": teal }
+            },
+            "brushes": {
+                own.to_string(): {
+                    "base": dlaf,
+                    "name": "Saved Double",
+                    "settings": {},
+                    "colors": { "secondary_color": teal }
+                }
+            }
+        }
+    });
+    let restored = crate::EditingState::restore(&saved_json.to_string(), &english);
+    let mut s = session(Platform::Gtk);
+    s.restore_editing(restored).unwrap();
+    let space = s.engine.document().composition().color.space;
+    for (slot, color) in [(ColorSlot::Foreground, red), (ColorSlot::Background, blue)] {
+        s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot, color } }).unwrap();
+    }
+
+    for id in [dlaf, own] {
+        s.select_brush(id).unwrap();
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_source, SecondColorSource::ColorPanel);
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, blue.linear_in(space).unwrap());
+        s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_source, SecondColorSource::Brush);
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, teal.linear_in(space).unwrap());
+    }
+
+    let uid = layer_core::PortableId::random();
+    let old_pack = serde_json::json!({
+        "format": crate::brush_pack::BRUSH_ARCHIVE_FORMAT,
+        "version": crate::brush_pack::BRUSH_ARCHIVE_VERSION,
+        "kind": "pack",
+        "brushes": [{
+            "uid": uid,
+            "base": "builtin:DoubleLoadedAcrylicFlat",
+            "name": "Pack Double",
+            "settings": {},
+            "colors": { "secondary_color": teal }
+        }]
+    });
+    let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&old_pack).unwrap()).unwrap();
+    let snap = parsed.brushes[0].to_snapshot().unwrap();
+    assert_eq!(snap.color_dynamics.secondary_color_source, SecondColorSource::ColorPanel);
+    assert_eq!(snap.color_dynamics.secondary_color_rgba_linear, teal.linear_in(RgbSpace::Srgb).unwrap());
+
+    let new_pack = serde_json::json!({
+        "format": crate::brush_pack::BRUSH_ARCHIVE_FORMAT,
+        "version": crate::brush_pack::BRUSH_ARCHIVE_VERSION,
+        "kind": "pack",
+        "brushes": [{
+            "uid": uid,
+            "base": "builtin:DoubleLoadedAcrylicFlat",
+            "name": "Pack Own Color",
+            "settings": { "secondary_color_source": 1.0 },
+            "colors": { "secondary_color": teal }
+        }]
+    });
+    let parsed_new = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&new_pack).unwrap()).unwrap();
+    let snap_new = parsed_new.brushes[0].to_snapshot().unwrap();
+    assert_eq!(snap_new.color_dynamics.secondary_color_source, SecondColorSource::Brush);
+    assert_eq!(snap_new.color_dynamics.secondary_color_rgba_linear, teal.linear_in(RgbSpace::Srgb).unwrap());
+}
+
+#[test]
+fn unreadable_secondary_color_source_falls_back_to_color_panel_without_error() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::SecondColorSource;
+    let english = Localizer::shared(UiLanguage::English);
+    let teal = RgbColor::new(RgbSpace::Srgb, [0.1, 0.7, 0.65, 1.]).unwrap();
+    let own = crate::tools::OWN_BRUSH_FIRST;
+    let dlaf = DefaultBrushPreset::DoubleLoadedAcrylicFlat as u32;
+    let uid = layer_core::PortableId::random();
+
+    for bad in [
+        serde_json::json!("bogus"),
+        serde_json::json!(99.0),
+        serde_json::json!(-1.0),
+        serde_json::json!(0.5),
+        serde_json::json!(null),
+    ] {
+        let editing_json = serde_json::json!({
+            "version": 1,
+            "tools": {
+                "overrides": { dlaf.to_string(): { "secondary_color_source": bad } },
+                "colors": { dlaf.to_string(): { "secondary_color": teal } },
+                "brushes": {
+                    own.to_string(): {
+                        "base": dlaf,
+                        "name": "Bad Value",
+                        "settings": { "secondary_color_source": bad },
+                        "colors": { "secondary_color": teal }
+                    }
+                }
+            }
+        });
+        let restored = crate::EditingState::restore(&editing_json.to_string(), &english);
+        restored.validate().unwrap();
+        for id in [dlaf, own] {
+            let brush = restored.tools.brush(id).unwrap();
+            assert_eq!(brush.color_dynamics.secondary_color_source, SecondColorSource::ColorPanel, "bad={bad}");
+            assert_eq!(brush.color_dynamics.secondary_color_rgba_linear, teal.linear_in(RgbSpace::Srgb).unwrap(), "bad={bad}");
+        }
+
+        let pack_json = serde_json::json!({
+            "format": crate::brush_pack::BRUSH_ARCHIVE_FORMAT,
+            "version": crate::brush_pack::BRUSH_ARCHIVE_VERSION,
+            "kind": "pack",
+            "brushes": [{
+                "uid": uid,
+                "base": "builtin:DoubleLoadedAcrylicFlat",
+                "name": "Pack Bad Value",
+                "settings": { "secondary_color_source": bad },
+                "colors": { "secondary_color": teal }
+            }]
+        });
+        let manifest = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&pack_json).unwrap()).unwrap();
+        let snap = manifest.brushes[0].to_snapshot().unwrap();
+        assert_eq!(snap.color_dynamics.secondary_color_source, SecondColorSource::ColorPanel, "pack bad={bad}");
+        assert_eq!(snap.color_dynamics.secondary_color_rgba_linear, teal.linear_in(RgbSpace::Srgb).unwrap(), "pack bad={bad}");
+
+        let mut dyn_val = serde_json::to_value(layer_core::BrushColorDynamics::default()).unwrap();
+        dyn_val["secondary_color_source"] = bad.clone();
+        let decoded: layer_core::BrushColorDynamics = serde_json::from_value(dyn_val).unwrap();
+        assert_eq!(decoded.secondary_color_source, SecondColorSource::ColorPanel, "core bad={bad}");
+    }
 }
 
 fn p28_gradient_session(tool:bool)->UiSession<Recorder>{
