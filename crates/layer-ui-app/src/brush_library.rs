@@ -469,7 +469,7 @@ impl BrushLibraryHost {
         } else if let Some(vp) = sets_vp {
             self.paint_desktop_sets(frame_ctx, out, mount, vp, lib, loc, theme, bottom_clearance[0]);
         }
-        self.paint_main_pane(frame_ctx, out, mount, main, lib, loc, theme, narrow, bottom_clearance[1]);
+        self.paint_main_pane(frame_ctx, out, mount, main, lib, loc, theme, narrow, view.phone, bottom_clearance[1]);
         self.paint_drag_overlay(out, theme);
     }
 
@@ -626,6 +626,7 @@ impl BrushLibraryHost {
                         library: Some(BrushLibraryRowSpec {
                             subtitle: row.location.as_deref().unwrap_or(""), own: false, pinned: false,
                             accent_ring: false, chevron: None, swipe_offset: 0.0, lifted: false, flush_horizontal,
+                            raise_preview: false,
                         }),
                     });
                 });
@@ -922,7 +923,7 @@ impl BrushLibraryHost {
     fn paint_main_pane(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        rect: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, narrow: bool, bottom_extra: f32,
+        rect: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, narrow: bool, phone: bool, bottom_extra: f32,
     ) {
         let layout = LibraryMainLayout::compute(
             rect,
@@ -934,14 +935,14 @@ impl BrushLibraryHost {
             self.paint_rename_field(out, mount, field_r, bar_r, lib, loc, theme);
         }
         layout.paint_divider(out, theme);
-        self.paint_brush_list(frame_ctx, out, mount, layout.list_viewport, lib, loc, theme, bottom_extra);
+        self.paint_brush_list(frame_ctx, out, mount, layout.list_viewport, lib, loc, theme, phone, bottom_extra);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn paint_brush_list(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, bottom_extra: f32,
+        vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, phone: bool, bottom_extra: f32,
     ) {
         let owner = mount.owner();
         let empty_msg = match &lib.source {
@@ -985,6 +986,7 @@ impl BrushLibraryHost {
                             accent_ring: row.highlighted,
                             chevron: (row.active && swipe_off == 0.0).then_some(chev_st),
                             swipe_offset: swipe_off, lifted, flush_horizontal: false,
+                            raise_preview: phone,
                         }),
                     })
                 });

@@ -13213,3 +13213,108 @@ fn phone_menu_footer_buttons_paint_capy_far_left_search_left_of_settings_and_ful
         }
     }
 }
+
+#[test]
+fn phone_brush_tiles_raise_stroke_preview_while_desktop_and_tablet_draw_the_same() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSetFamily, DrawerPicker, ToolbarControl};
+    use layer_ui_kit::components::controls::BrushSwatchTexture;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let [bw, bh] = BrushSwatchTexture::BUNDLED_SIZE;
+    let find_row_and_swatch = |built: &crate::BuiltScene, layout: &crate::host::LayoutTree, tex: u64, brush_id: u32, label: &str| {
+        let row = layout.hits.iter().find_map(|(r, hit)| {
+            layout.parts.with_overlay(*hit, |p| match p {
+                crate::overlays::OverlayPart::Form(FormPart {
+                    item: DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(id))),
+                    target: FormTarget::Activate,
+                }) if *id == brush_id => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("brush row rect");
+        let swatch = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Image { texture_id, cutout: false, .. } if *texture_id == tex => {
+                Some(cmd.world_bounds(&built.scene.transforms))
+            }
+            _ => None,
+        }).expect("brush swatch image");
+        let text = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == label => {
+                let r = cmd.world_bounds(&built.scene.transforms);
+                (!r.intersect(row).is_empty()).then_some(r)
+            }
+            _ => None,
+        }).expect("brush label rect");
+        (row, swatch, text)
+    };
+
+    for dark in [false, true] {
+        for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+            h.dark = dark;
+            h.apply([UiAction::Phone {
+                action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } },
+            }]);
+            let lib = h.snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap();
+            let target = &lib.brushes[0];
+            let (brush_id, label) = (target.id, target.label.to_string());
+            let tex = 9101;
+            h.host.set_brush_swatch(brush_id, 1, tex, bw, bh);
+            let built = h.frame();
+            let (row, swatch, text) = find_row_and_swatch(&built, h.host.latest_layout(), tex, brush_id, &label);
+            let theme = crate::phone::phone_drawer_theme(&layer_ui_kit::CapyTheme::light_default());
+            let pad_y = (theme.metrics.drawer.padding * 0.5).round().clamp(4.0, 8.0);
+            assert!(
+                swatch.y <= row.y + 0.5 && swatch.y < row.y + pad_y - 1.0,
+                "phone {viewport:?} dark={dark}: stroke preview must be raised above centered pad_y={pad_y}: row={row:?} swatch={swatch:?}",
+            );
+            assert!(
+                swatch.max_y() > text.y && swatch.max_y() < text.max_y() - 1.0,
+                "phone {viewport:?} dark={dark}: stroke preview must overlap label less while keeping some overlap: swatch={swatch:?} text={text:?}",
+            );
+        }
+
+        for (label_kind, platform, viewport) in [
+            ("desktop", Platform::Gtk, [1280.0_f32, 800.0]),
+            ("tablet", Platform::Ios, [1024.0_f32, 768.0]),
+        ] {
+            let mut session = test_session_with_preset(platform, viewport.map(|v| v as u32), WorkspacePreset::Painter);
+            session.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
+            let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+            let mut host = WorkspaceHost::with_platform(platform);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(viewport, 1.0, Some(dark), 0);
+            let opener = host.target_rect(crate::TargetQuery::HeaderTool(
+                ToolbarControl::Command { command: CommandId::DrawingBrush },
+            )).expect("header brush tool");
+            let pt = PhoneHarness::center(opener);
+            for step in 0..2 {
+                let ts = 50_000_000 * (step + 1);
+                for a in host.pointer_click(pt, viewport, ts).into_ui_actions() {
+                    session.dispatch(a).unwrap();
+                }
+                snap = apply_host_measurements(&mut session, viewport, 1.0, step + 2);
+                host.update_snapshot(snap.clone(), ts + 10_000_000);
+                let _ = host.build_scene(viewport, 1.0, Some(dark), ts + 20_000_000);
+                if snap.brush_settings.as_deref().and_then(|b| b.library.as_deref()).is_some() {
+                    break;
+                }
+            }
+            let lib = snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap();
+            let target = &lib.brushes[0];
+            let (brush_id, label) = (target.id, target.label.to_string());
+            let tex = 9102;
+            host.set_brush_swatch(brush_id, 1, tex, bw, bh);
+            let built = host.build_scene(viewport, 1.0, Some(dark), 300_000_000);
+            let (row, swatch, _text) = find_row_and_swatch(&built, host.latest_layout(), tex, brush_id, &label);
+            let top_gap = swatch.y - row.y;
+            let bottom_gap = row.max_y() - swatch.max_y();
+            assert!(
+                (top_gap - bottom_gap).abs() <= 0.5 && top_gap >= 3.5,
+                "{label_kind} dark={dark}: desktop/tablet brush preview must remain vertically centered: row={row:?} swatch={swatch:?}",
+            );
+        }
+    }
+}

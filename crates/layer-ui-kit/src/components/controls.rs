@@ -789,6 +789,7 @@ pub struct BrushLibraryRowSpec<'a> {
     pub swipe_offset: f32,
     pub lifted: bool,
     pub flush_horizontal: bool,
+    pub raise_preview: bool,
 }
 
 pub struct BrushPreviewRowSpec<'a> {
@@ -859,13 +860,19 @@ pub fn paint_brush_preview_row<T, O>(
             let (pad_x, pad_y) = (if flush_horizontal { 0.0 } else { m.drawer.padding }, library_row_pad_y(theme));
             let name_style = m.typography.body;
             let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
-            let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
-            let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
-            let label_band_y = preview_rect.max_y() - label_band_h;
+            let content_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
+            let label_band_h = name_style.line_height.min(content_rect.height * 0.42);
+            let label_band_y = content_rect.max_y() - label_band_h;
+            let preview_lift = if lib.is_some_and(|l| l.raise_preview) {
+                pad_y.min(label_band_h * 0.5)
+            } else {
+                0.0
+            };
+            let preview_rect = content_rect.translate(0.0, -preview_lift);
             if let Some(swatch) = spec.swatch {
                 if let BrushSwatchTexture::Filter(texture) = swatch {
-                    let h = (label_band_y - preview_rect.y - m.spacing.xs).max(4.0);
-                    let strip = Rect::new(preview_rect.x, preview_rect.y, preview_rect.width, h);
+                    let h = (label_band_y - content_rect.y - m.spacing.xs).max(4.0);
+                    let strip = Rect::new(content_rect.x, content_rect.y, content_rect.width, h);
                     let paint_strip = |ctx: &mut PaintCtx<'_, T, O>| {
                         ctx.declare(strip).radius(m.radius.xs).image(texture, [0., 0., 1., 1.], Color::WHITE.with_alpha(content_alpha)).finish();
                     };
@@ -875,7 +882,7 @@ pub fn paint_brush_preview_row<T, O>(
                         paint_strip(ctx);
                     }
                 } else if spec.erase_cutout {
-                    swatch.paint_cutout(ctx, theme, preview_rect, [row_rect.y + m.spacing.xs, label_band_y], content_alpha);
+                    swatch.paint_cutout(ctx, theme, content_rect, [row_rect.y + m.spacing.xs, label_band_y], content_alpha);
                 } else {
                     swatch.paint(ctx, theme, preview_rect, content_alpha);
                 }
@@ -2478,6 +2485,7 @@ mod tests {
                                     swipe_offset: 0.0,
                                     lifted: false,
                                     flush_horizontal: false,
+                                    raise_preview: false,
                                 }),
                             },
                         )
@@ -2523,6 +2531,65 @@ mod tests {
                     if run.text.as_ref() == "Round Wash" && (run.font_weight - theme.metrics.typography.body.weight).abs() < 0.01)));
                 assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Watercolor")));
                 assert!(!idle_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Watercolor")));
+            }
+        }
+    }
+
+    #[test]
+    fn raised_phone_brush_preview_moves_stroke_up_leaving_partial_label_overlap_and_keeping_unraised_identical() {
+        for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let theme = base.for_drawer(Some(layer_ui::PhoneLayout::drawer_scale()));
+            for width in [202.0, 217.0, 300.0] {
+                let row_h = brush_library_row_height(&theme, width);
+                let row = Rect::new(0.0, 0.0, width, row_h);
+                let paint = |raise_preview: bool| {
+                    capture([width, row_h], |ctx| {
+                        paint_brush_preview_row(
+                            ctx,
+                            &theme,
+                            BrushPreviewRowSpec {
+                                key: 7,
+                                rect: row,
+                                icon: "brush",
+                                label: "Round Brush",
+                                swatch: Some(BrushSwatchTexture::Bundled(99)),
+                                erase_cutout: false,
+                                changed: false,
+                                unavailable: false,
+                                state: Interaction::NONE,
+                                library: Some(BrushLibraryRowSpec {
+                                    subtitle: "",
+                                    own: false,
+                                    pinned: false,
+                                    accent_ring: false,
+                                    chevron: None,
+                                    swipe_offset: 0.0,
+                                    lifted: false,
+                                    flush_horizontal: false,
+                                    raise_preview,
+                                }),
+                            },
+                        )
+                    })
+                };
+                let (plain_layout, plain_cmds) = paint(false);
+                let (raised_layout, raised_cmds) = paint(true);
+                let image_rect = |cmds: &[DrawCmd]| {
+                    cmds.iter().find_map(|c| match c {
+                        DrawCmd::Image { texture_id: 99, rect, .. } => Some(*rect),
+                        _ => None,
+                    }).expect("swatch image")
+                };
+                let plain_img = image_rect(&plain_cmds);
+                let raised_img = image_rect(&raised_cmds);
+                assert_eq!(plain_layout.label_rect, raised_layout.label_rect, "{width}: label stays anchored");
+                assert_eq!((raised_img.width, raised_img.height), (plain_img.width, plain_img.height), "{width}: stroke aspect ratio stays intact");
+                assert!(raised_img.y >= row.y && raised_img.y < plain_img.y - 3.0, "{width}: raised={raised_img:?} plain={plain_img:?}");
+                assert!(
+                    raised_img.max_y() > raised_layout.label_rect.y && raised_img.max_y() < plain_img.max_y(),
+                    "{width}: partial overlap stays: raised={raised_img:?} label={:?}",
+                    raised_layout.label_rect,
+                );
             }
         }
     }
