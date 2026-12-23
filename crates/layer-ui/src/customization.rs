@@ -710,6 +710,10 @@ pub enum CustomizationAction {
         control: ToolbarControl,
         selected: bool,
     },
+    PickerInsertBefore {
+        id: u32,
+        before: Option<u32>,
+    },
     ConfirmTools {
         id: u32,
     },
@@ -1812,6 +1816,20 @@ impl PhoneGridInsertPreview {
 
     pub fn cell_position(&self, index: usize, landscape: bool, swapped: bool) -> (usize, usize) {
         crate::phone_grid_cell_position(index, self.cols, self.rows, landscape, swapped)
+    }
+
+    pub fn gap_insert_index(&self, gap: usize) -> usize {
+        let end = self.insert_index + self.inserted_count;
+        if gap <= self.insert_index { gap } else if gap >= end { gap - self.inserted_count } else { self.insert_index }
+    }
+
+    pub fn dragged_insert_index(&self, grabbed: usize, cell: usize) -> usize {
+        cell.saturating_sub(grabbed.saturating_sub(self.insert_index)).min(self.tiles.len() - self.inserted_count)
+    }
+
+    pub fn insert_before(&self, index: usize) -> Option<u32> {
+        let end = self.insert_index + self.inserted_count;
+        self.tiles[..self.insert_index].iter().chain(&self.tiles[end..]).nth(index).map(|t| t.id)
     }
 }
 
@@ -2921,6 +2939,15 @@ impl CustomizationState {
                     p.selected.retain(|c| *c != control);
                 }
                 p.error = None;
+            }
+            PickerInsertBefore { before: target, .. } => {
+                let p = self.picker.as_mut().ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TOOL_PICKER_IS_CLOSED).to_string())?;
+                let ToolDestination::Phone { before, preset } = &mut p.destination
+                    else { return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TARGET_TOOL_NO_LONGER_EXISTS).to_string()) };
+                if target.is_some_and(|id| !layout.effective_phone_grid(*preset).tiles.iter().any(|t| t.id == id)) {
+                    return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TARGET_TOOL_NO_LONGER_EXISTS).to_string());
+                }
+                *before = target;
             }
             ConfirmTools { .. } => {
                 let picker = self.picker.as_mut().ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TOOL_PICKER_IS_CLOSED).to_string())?;

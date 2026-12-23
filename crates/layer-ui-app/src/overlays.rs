@@ -1,7 +1,7 @@
 use accesskit::NodeId;
 use ctk::{
     Components, DialogKey, KeyPress, LocalHit, MenuKeyOutcome, MountId,
-    PointerEvent, PointerPhase, SearchKeyAction, Update, button_pointer_update, close_menu_popup,
+    PointerEvent, PointerPhase, ReorderStep, SearchKeyAction, Update, button_pointer_update, close_menu_popup,
     dialog_key, hash_key, open_menu_popup,
 };
 use ctk_scene::Rect;
@@ -542,7 +542,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let mut missing = Vec::new();
     let parts = if let Some(phone) = phone {
         let mut view = DialogView { area: wa, viewport, presentation: alert, notice, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
-        if let Some(parts) = build_phone_popup(out, mount, phone, frame, loc, theme, &mut view, &mut missing) {
+        if let Some(parts) = build_phone_popup(out, mount, phone, frame, state.phone.tool_preview.as_ref(), loc, theme, &mut view, &mut missing) {
             parts
         } else {
             let overlay = out.begin_overlay();
@@ -632,10 +632,75 @@ fn swipe_pointer(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
     }
 }
 
+pub(crate) struct ToolPreviewDrag {
+    reorder: ctk::ReorderDrag<usize>,
+    picker: u32,
+    cells: Vec<Rect>,
+    insert_index: usize,
+}
+
+fn tool_preview_pointer(ctx: &mut CapyEventCtx<'_>, pressed: Option<LocalHit>, ev: &PointerEvent) -> Option<Update<AppIntent>> {
+    let snap = ctx.snapshot_arc()?;
+    let picker = snap.tool_picker.as_deref()?;
+    let preview = picker.phone_preview.as_ref()?;
+    let insert = |before| Update::intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::PickerInsertBefore { id: picker.id, before } }));
+    let cell_at = |cells: &[Rect], pos: [f32; 2]| cells.iter().position(|cell| cell.contains(pos));
+    if let Some(mut drag) = ctx.state_mut().phone.tool_preview.take().filter(|drag| drag.picker == picker.id) {
+        let step = drag.reorder.track(ev, || 0);
+        let grabbed = *drag.reorder.source();
+        let (mut done, mut drop) = (false, None);
+        let update = step.flat_map(|step| match step {
+            ReorderStep::Moved(pos) => {
+                if let Some(cell) = cell_at(&drag.cells, pos) { drag.insert_index = preview.dragged_insert_index(grabbed, cell); }
+                Update::consumed().with_rebuild()
+            }
+            ReorderStep::Dropped(pos) => {
+                let grid = drag.cells.iter().fold(drag.cells[0], |grid, cell| grid.union(*cell));
+                drop = cell_at(&drag.cells, pos).map(|cell| preview.dragged_insert_index(grabbed, cell))
+                    .or_else(|| grid.contains(pos).then_some(drag.insert_index));
+                done = true;
+                Update::consumed()
+            }
+            ReorderStep::Cancelled => { done = true; Update::consumed() }
+        });
+        if !done {
+            ctx.state_mut().phone.tool_preview = Some(drag);
+            return Some(update);
+        }
+        return Some(match drop.filter(|&index| index != preview.insert_index) {
+            Some(index) => insert(preview.insert_before(index)).with_release().with_rebuild(),
+            None => update,
+        });
+    }
+    let hit = pressed?;
+    let part = ctx.parts().form_part(hit).filter(|part| part.item == DialogItem::ToolPreview)?;
+    let inserted = preview.insert_index..preview.insert_index + preview.inserted_count;
+    let cells: Vec<_> = (0..preview.tiles.len()).filter_map(|index| {
+        let target = if inserted.contains(&index) { FormTarget::Grip(index) } else { FormTarget::Option(index) };
+        let tile = ctx.parts().overlay_hit(hit.mount, &OverlayPart::Form(FormPart { item: DialogItem::ToolPreview, target }))?;
+        Some((index, ctx.rect_of(tile)?))
+    }).collect();
+    match part.target {
+        FormTarget::Grip(grabbed) if ctk::Pickup::Immediate.lifts(ev) => {
+            let cells: Vec<_> = cells.into_iter().map(|(_, rect)| rect).collect();
+            let reorder = ctk::ReorderDrag::pickup(grabbed, ev, *cells.get(grabbed)?);
+            ctx.state_mut().phone.tool_preview = Some(ToolPreviewDrag { reorder, picker: picker.id, cells, insert_index: preview.insert_index });
+            Some(Update::consumed().with_capture().with_rebuild())
+        }
+        FormTarget::Option(_) => {
+            let landscape = ctx.layout().resolved.as_ref().and_then(|r| r.phone.as_ref()).is_some_and(|phone| phone.landscape);
+            Some(button_pointer_update(ev, || ctk::drop_slot(cells, ev.pos, !landscape)
+                .map_or_else(Update::consumed, |slot| insert(preview.insert_before(preview.gap_insert_index(slot.gap))))))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn handle_popups_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, pressed_part: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
     if ctx.state().dialogs.swiping() { return swipe_pointer(ctx, ev); }
+    if let Some(update) = tool_preview_pointer(ctx, pressed_part.or(hit), ev) { return update; }
     let on_sheet_grip = hit.and_then(|h| ctx.parts().form_part(h)).is_some_and(|p| p.item == DialogItem::SheetGrip);
     if ctx.state().phone.sheet.is_held() || on_sheet_grip {
         let layout = ctx.layout_arc();
@@ -1111,7 +1176,7 @@ fn phone_alert_motion(
 #[allow(clippy::too_many_arguments)]
 fn build_phone_popup(
     out: &mut CapyPaintCtx<'_>, mount: MountId, phone: &layer_ui::PhoneLayout,
-    frame: &crate::host::BuildFrameCtx<'_>, loc: &layer_ui::Localizer, theme: &layer_ui_kit::CapyTheme,
+    frame: &crate::host::BuildFrameCtx<'_>, preview_drag: Option<&ToolPreviewDrag>, loc: &layer_ui::Localizer, theme: &layer_ui_kit::CapyTheme,
     view: &mut DialogView<'_, DialogItem, PropertyTarget>, missing: &mut Vec<u64>,
 ) -> Option<ctk::PartTable<OverlayPart>> {
     use layer_ui::PhoneSheetKind;
@@ -1166,7 +1231,7 @@ fn build_phone_popup(
             out.end_overlay(overlay);
             return Some(parts);
         }
-        if view.pages.len() == 1 && let Some(preview) = frame.snapshot.and_then(|s| s.tool_picker.as_deref()).and_then(|tp| tp.phone_preview.as_ref()) {
+        if view.pages.len() == 1 && let Some(picker) = frame.snapshot.and_then(|s| s.tool_picker.as_deref()) && let Some(preview) = picker.phone_preview.as_ref() {
             let (top, overlay) = (view.pages.pop().unwrap(), out.begin_overlay());
             let mut parts = base(out, view.notice.take(), Vec::new(), missing);
             let (full, dialog) = (Rect::from_size(phone.viewport), layer_ui_kit::components::header::ids::page_dialog_node(0));
@@ -1199,9 +1264,18 @@ fn build_phone_popup(
                 );
                 if let Some(prev_r) = prev_rect {
                     let color_pair = frame.snapshot.map(|s| layer_ui_kit::components::controls::ColorPair::new(&s.brush.colors, s.display_headroom, s.sdr_rendition));
-                    let _ = layer_ui_kit::components::phone_sheet::paint_phone_grid_preview(out, theme, &layer_ui_kit::components::phone_sheet::PhoneGridPreviewSpec {
-                        bounds: prev_r, preview, color_pair, max_cols, landscape: phone.landscape, swapped: phone.swapped,
+                    let drag = preview_drag.filter(|drag| drag.picker == picker.id).map(|drag| layer_ui_kit::components::phone_sheet::PhoneGridPreviewDrag {
+                        insert_index: drag.insert_index, offset: drag.reorder.drag.delta(),
                     });
+                    let layout = layer_ui_kit::components::phone_sheet::paint_phone_grid_preview(out, theme, &layer_ui_kit::components::phone_sheet::PhoneGridPreviewSpec {
+                        bounds: prev_r, preview, color_pair, max_cols, landscape: phone.landscape, swapped: phone.swapped, drag,
+                    });
+                    let inserted = preview.insert_index..preview.insert_index + preview.inserted_count;
+                    for (index, &rect) in layout.tile_rects.iter().enumerate().filter(|(_, rect)| !rect.is_empty()) {
+                        let target = if inserted.contains(&index) { FormTarget::Grip(index) } else { FormTarget::Option(index) };
+                        let hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::ToolPreview, target }));
+                        out.hit(rect, hit);
+                    }
                 }
                 if !body_r.is_empty() {
                     let form_h = top.form.height(out, theme, body_r.width.max(layer_ui::PhoneLayout::TILE_SIZE), top.style);

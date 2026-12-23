@@ -14,6 +14,7 @@ descriptions do not override it.
 | Reorderable button or tile body | Hold, then drag | Hold, then drag | Hold, then drag |
 | Saved palette color tiles | Drag without a hold | Drag without a hold | Drag without a hold |
 | Customize Title Bar: entire editable item or component-bank chip | Drag without a hold | Drag without a hold | Drag without a hold |
+| Phone Add Tools grid preview: the tools being added (other tiles only pick where they go) | Drag without a hold | Drag without a hold | Drag without a hold |
 | Grab handle, including a handle inside a tile or list row | Drag without a hold | Drag without a hold | Drag without a hold |
 | Title bar, panel/tab strip, individual workspace tab, unused draggable header space | Drag without a hold | Drag without a hold | Drag without a hold |
 | Other reorderable list-row bodies | Drag without a hold | Hold, then drag | Hold, then drag |

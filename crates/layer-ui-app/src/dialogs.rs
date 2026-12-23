@@ -35,7 +35,7 @@ pub enum DialogItem {
     PresetSearch, PresetTabs, PresetTiles, SavePreset, DeletePreset, PresetName, PresetGroup,
     PaperTiles, Relief, Transparent, PaperColors,
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
-    ToolName, ToolSearch, ToolChoices, Toolbars, DeleteToolbar,
+    ToolName, ToolSearch, ToolChoices, ToolPreview, Toolbars, DeleteToolbar,
     Relative, Anchor, Constrain, Resample, Radius,
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,

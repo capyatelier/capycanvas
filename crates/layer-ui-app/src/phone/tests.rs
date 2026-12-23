@@ -11959,3 +11959,80 @@ fn insert_tools_header_buttons_match_the_other_phone_page_headers() {
         assert_eq!(viewport[0] - add.0.max_x(), viewport[0] - done.0.max_x(), "{viewport:?} confirm keeps Done's edge inset");
     }
 }
+
+#[test]
+fn insert_tools_preview_taps_and_drags_choose_where_new_tools_go() {
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget;
+    fn cells(h: &PhoneHarness) -> Vec<(FormTarget, ctk_scene::Rect)> {
+        let layout = h.host.latest_layout();
+        let mut cells: Vec<_> = layout.hits.iter().filter_map(|(rect, hit)| {
+            layout.parts.form_part(*hit).filter(|p| p.item == DialogItem::ToolPreview).map(|p| (p.target, *rect))
+        }).collect();
+        cells.sort_by_key(|(target, _)| match target { FormTarget::Option(i) | FormTarget::Grip(i) => *i, _ => usize::MAX });
+        cells
+    }
+    fn picker(h: &PhoneHarness) -> Arc<layer_ui::ToolPickerView> { h.snap.tool_picker.clone().unwrap() }
+    fn edge(rect: ctk_scene::Rect, landscape: bool, trailing: bool) -> [f32; 2] {
+        let t = if trailing { 0.8 } else { 0.2 };
+        if landscape { [rect.x + rect.width * 0.5, rect.y + rect.height * t] } else { [rect.x + rect.width * t, rect.y + rect.height * 0.5] }
+    }
+    let insert = |id, before| UiAction::Customize { action: CustomizationAction::PickerInsertBefore { id, before } };
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let landscape = viewport[0] > viewport[1];
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        let grid: Vec<u32> = h.snap.phone_bar.as_deref().unwrap().tiles.iter().map(|t| t.id).collect();
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+        let id = picker(&h).id;
+        assert_eq!(picker(&h).phone_preview.as_ref().unwrap().insert_index, grid.len());
+
+        let acts = h.tap(edge(cells(&h)[2].1, landscape, false));
+        assert_eq!(acts, vec![insert(id, Some(grid[2]))], "{viewport:?}");
+        h.apply(acts);
+        assert_eq!(picker(&h).phone_preview.as_ref().unwrap().insert_index, 2);
+        let acts = h.tap(edge(cells(&h).last().unwrap().1, landscape, true));
+        assert_eq!(acts, vec![insert(id, None)], "{viewport:?} trailing half of the last tile chooses the end");
+        h.apply(acts);
+        h.apply([insert(id, Some(grid[1]))]);
+
+        for command in [CommandId::Select, CommandId::Crop] {
+            h.apply([UiAction::Customize { action: CustomizationAction::PickerSelect { id, control: ToolbarControl::Command { command }, selected: true } }]);
+        }
+        let preview = picker(&h).phone_preview.clone().unwrap();
+        assert_eq!((preview.insert_index, preview.inserted_count), (1, 2));
+        let before = cells(&h);
+        assert!(matches!(before[1].0, FormTarget::Grip(1)) && matches!(before[2].0, FormTarget::Grip(2)) && matches!(before[3].0, FormTarget::Option(3)));
+
+        let still = PhoneHarness::center(before[4].1);
+        let _ = h.touch(7, PointerPhase::Down, still, 2);
+        let moved: Vec<_> = h.touch(7, PointerPhase::Move, PhoneHarness::center(before[6].1), 16).into_ui_actions().collect();
+        let released: Vec<_> = h.touch(7, PointerPhase::Up, PhoneHarness::center(before[6].1), 16).into_ui_actions().collect();
+        assert!(moved.is_empty() && released.is_empty(), "{viewport:?} existing tiles do not drag: {moved:?} {released:?}");
+        assert_eq!(picker(&h).phone_preview.as_ref().unwrap().insert_index, 1);
+
+        let grab = PhoneHarness::center(before[2].1);
+        let _ = h.touch(8, PointerPhase::Down, grab, 2);
+        let _ = h.touch(8, PointerPhase::Move, [grab[0] + 6.0, grab[1] + 6.0], 16);
+        let _ = h.touch(8, PointerPhase::Move, PhoneHarness::center(before[5].1), 16);
+        let lifted = h.frame();
+        let ghosts: Vec<_> = lifted.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::ShadowSdf { rect, .. } if (rect.width - before[0].1.width).abs() < 0.5 && (rect.height - before[0].1.height).abs() < 0.5 => Some(*rect),
+            _ => None,
+        }).collect();
+        assert!(ghosts.len() == 2 && ghosts.iter().any(|g| g.contains(PhoneHarness::center(before[5].1))), "{viewport:?} the lifted group follows the finger: {ghosts:?}");
+        let pencil = ctk_scene::IconId::intern(h.snap.phone_bar.as_deref().unwrap().tiles[3].icon.unwrap());
+        assert!(lifted.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, .. }
+            if *icon == pencil && before[3].1.contains(PhoneHarness::center(*rect)))), "{viewport:?} the tiles after the group make room");
+        let dropped: Vec<_> = h.touch(8, PointerPhase::Up, PhoneHarness::center(before[5].1), 16).into_ui_actions().collect();
+        assert_eq!(dropped, vec![insert(id, Some(grid[4]))], "{viewport:?} the grabbed tile lands in the cell under the finger");
+        h.apply(dropped);
+        let preview = picker(&h).phone_preview.clone().unwrap();
+        assert_eq!(preview.insert_index, 4);
+        let existing: Vec<u32> = preview.tiles.iter().filter(|t| t.id != 0).map(|t| t.id).collect();
+        assert_eq!(existing, grid, "{viewport:?} existing tiles keep their order");
+
+        h.apply([UiAction::Customize { action: CustomizationAction::ConfirmTools { id } }]);
+        let kinds: Vec<_> = h.snap.phone_bar.as_deref().unwrap().tiles.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds[4..6], [CommandId::Select, CommandId::Crop].map(|command| PhoneTileKind::Control(ToolbarControl::Command { command })));
+    }
+}

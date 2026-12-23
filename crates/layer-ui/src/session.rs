@@ -3929,6 +3929,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 CustomizationAction::PickerName { id, .. }
                 | CustomizationAction::PickerSearch { id, .. }
                 | CustomizationAction::PickerSelect { id, .. }
+                | CustomizationAction::PickerInsertBefore { id, .. }
                 | CustomizationAction::ConfirmTools { id }
                 | CustomizationAction::CancelTools { id } => {
                     self.state.customization.picker.as_ref().is_none_or(|p| p.id != *id)
@@ -5158,7 +5159,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         | C::SetColumnDrawers { .. } | C::SetColumnAutoHide { .. } | C::ApplyColumnStack { .. }
                         | C::CloseColumn { .. } | C::CloseExpanded | C::OpenControl { .. } | C::CloseControl
                         | C::NewToolbar { .. } | C::InsertTools { .. } | C::PickerName { .. } | C::PickerSearch { .. }
-                        | C::PickerSelect { .. } | C::CancelTools { .. } => false,
+                        | C::PickerSelect { .. } | C::PickerInsertBefore { .. } | C::CancelTools { .. } => false,
                     }
                 };
                 let is_bar_settings = matches!(

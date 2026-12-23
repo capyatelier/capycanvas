@@ -1084,6 +1084,34 @@ fn phone_tool_picker_preview_and_snapshot_pager_cache() {
 }
 
 #[test]
+fn phone_tool_picker_moves_where_new_tools_go_before_and_after_picking() {
+    for viewport in [[390, 844], [844, 390]] {
+        let mut s = phone_session_for(Platform::Android, WorkspacePreset::Painter, viewport);
+        let grid: Vec<u32> = s.state.effective_phone_grid().tiles.iter().map(|t| t.id).collect();
+        s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }).unwrap();
+        let id = s.tool_picker().unwrap().id;
+        let customize = |action| UiAction::Customize { action };
+        s.dispatch(customize(CustomizationAction::PickerInsertBefore { id, before: Some(grid[2]) })).unwrap();
+        assert_eq!(s.tool_picker().unwrap().phone_preview.unwrap().insert_index, 2);
+        assert!(s.dispatch(customize(CustomizationAction::PickerInsertBefore { id, before: Some(u32::MAX) })).is_err());
+        for command in [CommandId::Select, CommandId::Crop] {
+            s.dispatch(customize(CustomizationAction::PickerSelect { id, control: ToolbarControl::Command { command }, selected: true })).unwrap();
+        }
+        let preview = s.tool_picker().unwrap().phone_preview.unwrap();
+        assert_eq!((preview.insert_index, preview.inserted_count), (2, 2));
+        assert_eq!([0, 2, 3, 4, 5, 8].map(|gap| preview.gap_insert_index(gap)), [0, 2, 2, 2, 3, 6]);
+        assert_eq!([(2, 0), (3, 0), (3, 6), (2, 7), (3, 3)].map(|(grabbed, cell)| preview.dragged_insert_index(grabbed, cell)), [0, 0, 5, 6, 2]);
+        assert_eq!([0, 3, 6].map(|index| preview.insert_before(index)), [Some(grid[0]), Some(grid[3]), None]);
+        s.dispatch(customize(CustomizationAction::PickerInsertBefore { id, before: preview.insert_before(5) })).unwrap();
+        s.dispatch(customize(CustomizationAction::ConfirmTools { id })).unwrap();
+        let tiles = &s.state.effective_phone_grid().tiles;
+        assert_eq!(tiles.iter().filter(|t| grid.contains(&t.id)).map(|t| t.id).collect::<Vec<_>>(), grid);
+        assert_eq!(tiles[5..7].iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [CommandId::Select, CommandId::Crop].map(|command| crate::PhoneTileKind::Control(ToolbarControl::Command { command })));
+    }
+}
+
+#[test]
 fn full_bleed_phone_chrome_clears_all_cutout_and_safe_area_insets() {
     let cases = [
         ("portrait_top_cutout_bottom_gesture", [390u32, 844], [0., 36., 0., 0.], [0., 36., 0., 24.], false),
