@@ -585,7 +585,7 @@ pub struct PresentedHitSnapshot {
     pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
     pub editor_edge_back: Option<EditorEdgeBack>,
     pub viewport: Option<ctk_scene::Size>,
-    pub scroll_offsets: Arc<[(ScrollAreaKey, f32)]>,
+    pub scroll_offsets: Arc<[ctk::PresentedScroll]>,
     pub scroll_hits: Arc<[(ScrollId, ctk_scene::Rect, [f32; 2])]>,
     pub(crate) platform: Option<Arc<crate::ui::FramePlatform>>,
 }
@@ -674,8 +674,19 @@ impl UiOwned {
     }
 
     pub(crate) fn present_frame_sampled(&self, frame: &Frame, scrolls: &ctk_scene::ScrollTree) -> bool {
-        let sampled = || frame.direct_scroll_targets.iter().map(|target| {
-            (target.key, scrolls.get(target.scroll_id).map_or(target.offset_y, |node| target.axis.along(node.offset.current())))
+        self.present_frame_with_motion(frame, scrolls, |_| false)
+    }
+
+    pub(crate) fn present_frame_with_motion(
+        &self,
+        frame: &Frame,
+        scrolls: &ctk_scene::ScrollTree,
+        coasting: impl Fn(ScrollAreaKey) -> bool,
+    ) -> bool {
+        let sampled = || frame.direct_scroll_targets.iter().map(|target| ctk::PresentedScroll {
+            key: target.key,
+            offset_y: scrolls.get(target.scroll_id).map_or(target.offset_y, |node| target.axis.along(node.offset.current())),
+            coasting: coasting(target.key),
         });
         let scroll_hit = |&(id, vp, built): &(ctk_scene::ScrollId, ctk_scene::Rect, [f32; 2])| {
             let live = scrolls.get(id).map_or(built, |node| node.offset.current());
@@ -699,7 +710,7 @@ impl UiOwned {
             return true;
         }
         let mut targets = frame.direct_scroll_targets.clone();
-        for (target, (_, offset_y)) in targets.iter_mut().zip(offsets.iter()) { target.offset_y = *offset_y; }
+        for (target, scroll) in targets.iter_mut().zip(offsets.iter()) { target.offset_y = scroll.offset_y; }
         self.direct_scrolls.lock().unwrap().update(frame.scene_seq, targets);
         let regions = Arc::new(frame.scene.hit_regions.clone());
         self.presented_hits.store(Arc::new(PresentedHitSnapshot {

@@ -4674,6 +4674,101 @@ mod tests {
     }
 
     #[test]
+    fn a_touch_or_pen_down_on_a_coasting_gallery_stops_the_fling_and_starts_no_reorder_hold() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut view = selecting(40);
+        view.select_mode = false;
+        let key = layer_ui_kit::components::gallery::gallery_scroll_key();
+        let ms = 1_000_000u64;
+
+        for source in [ctk::PointerSource::Touch { id: 1 }, ctk::PointerSource::Pen { tool_id: 0 }] {
+            let mut host = gallery_host(viewport, view.clone());
+            let mut seq = 1u64;
+            let mut built = host.build_scene(viewport, 1.0, Some(false), 1_000 * ms);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            let mut comp = ctk::CompositorMotionState::new();
+            let scroll_id = host.latest_layout().scroll_bindings.get(&key).expect("gallery binding").scroll_id;
+            let start = rect_center(gallery_part_rect(&host, GalleryPart::Item(1)));
+            let apply_effects = |comp: &mut ctk::CompositorMotionState, ops: &[AppOutputOp]| {
+                for op in ops {
+                    match op {
+                        AppOutputOp::Effect(ctk::Effect::ScrollTo(k, y)) if *k == key => comp.set_scroll_offset(scroll_id, *y),
+                        AppOutputOp::Effect(effect) => comp.apply_effects(std::slice::from_ref(effect)),
+                        _ => {}
+                    }
+                }
+            };
+            let ack_scroll = |host: &mut WorkspaceHost, comp: &ctk::CompositorMotionState, seq: u64, offset_y: f32| {
+                host.ack_presented_scrolls(seq, Arc::from([ctk::PresentedScroll { key, offset_y, coasting: comp.is_scroll_coasting(key) }]));
+            };
+            let mut t = 1_000 * ms;
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Down, start, viewport, t).with_device_ns(t));
+            for step in 1..=4 {
+                t += 8 * ms;
+                let out = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Move, [start[0], start[1] - 25.0 * step as f32], viewport, t).with_device_ns(t));
+                apply_effects(&mut comp, &out.ops);
+            }
+            t += 8 * ms;
+            let up = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Up, [start[0], start[1] - 100.0], viewport, t).with_device_ns(t));
+            apply_effects(&mut comp, &up.ops);
+            assert!(comp.is_active(), "{source:?}: gallery fling must be coasting after release");
+
+            let mut caught = 0.0;
+            for frame in 1..=10u64 {
+                if frame % 4 == 0 {
+                    seq += 1;
+                    built = host.build_scene(viewport, 1.0, Some(false), t);
+                    host.record_submitted_scene(seq);
+                    host.ack_scene_presented(seq);
+                    comp.sync_from(&built.motion);
+                    comp.clear_scroll_offsets();
+                }
+                t += 8 * ms;
+                let mut scene = built.scene.clone();
+                let step = comp.apply_and_step(t, &mut scene);
+                for (k, y) in step.scroll_updates { host.sync_scroll_offset(k, y); }
+                caught = scene.scrolls.get(scroll_id).unwrap().offset.current()[1];
+                ack_scroll(&mut host, &comp, seq, caught);
+            }
+            assert!(comp.is_active() && caught > 100.0, "{source:?}: gallery must still coast 80 ms later: {caught}");
+            seq += 1;
+            built = host.build_scene(viewport, 1.0, Some(false), t);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            comp.sync_from(&built.motion);
+            comp.clear_scroll_offsets();
+            ack_scroll(&mut host, &comp, seq, caught);
+
+            let tile_pt = host.latest_layout().hits.iter().find_map(|(r, h)| {
+                let Some(GalleryPart::Item(_)) = host.latest_layout().parts.gallery(*h) else { return None };
+                let c = rect_center(*r);
+                (c[1] > 120.0 && c[1] < viewport[1] - 40.0).then_some(c)
+            }).expect("visible gallery tile after coasting");
+            t += ms;
+            let down = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Down, tile_pt, viewport, t).with_device_ns(t));
+            apply_effects(&mut comp, &down.ops);
+            assert!(!comp.is_active(), "{source:?}: Down on coasting gallery must stop the fling");
+            ack_scroll(&mut host, &comp, seq, caught);
+            let held = host.tick_timers(t + ctk::LONG_PRESS_NS + 50 * ms);
+            assert!(gallery_actions(&held.ops).is_empty(),
+                "{source:?}: holding after stopping a coasting gallery must start no hold-to-reorder: {:?}",
+                gallery_actions(&held.ops));
+            let lifted = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Up, tile_pt, viewport, t + ctk::LONG_PRESS_NS + 60 * ms).with_device_ns(t + ctk::LONG_PRESS_NS + 60 * ms));
+            assert!(gallery_actions(&lifted.ops).is_empty(),
+                "{source:?}: lift after holding stopped gallery must emit no gallery action: {:?}",
+                gallery_actions(&lifted.ops));
+
+            let rest_t = t + ctk::LONG_PRESS_NS + 120 * ms;
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Down, tile_pt, viewport, rest_t).with_device_ns(rest_t));
+            let rest_held = host.tick_timers(rest_t + ctk::LONG_PRESS_NS + 50 * ms);
+            assert!(gallery_actions(&rest_held.ops).iter().any(|a| matches!(a, GalleryAction::StartSelecting { .. })),
+                "{source:?}: positive control — holding on now-resting gallery must start hold-to-reorder");
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Up, tile_pt, viewport, rest_t + ctk::LONG_PRESS_NS + 60 * ms).with_device_ns(rest_t + ctk::LONG_PRESS_NS + 60 * ms));
+        }
+    }
+
+    #[test]
     fn in_select_mode_a_touch_drag_from_empty_space_and_the_wheel_over_a_tile_scroll_instead_of_moving_tiles() {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut host = gallery_host(viewport, selecting(40));

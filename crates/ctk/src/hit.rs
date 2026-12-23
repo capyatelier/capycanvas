@@ -45,12 +45,20 @@ pub fn select_scrollable_index<T>(
         .map(|(idx, _)| idx)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentedScroll {
+    pub key: ScrollAreaKey,
+    pub offset_y: f32,
+    pub coasting: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollHitOffset {
     pub scroll_id: ScrollId,
     pub viewport_rect: Rect,
     pub delta_y: f32,
     pub axis: contact_gestures::Axis,
+    pub coasting: bool,
 }
 
 impl ScrollHitOffset {
@@ -92,11 +100,15 @@ impl<T> ScrollBindings<T> {
             offset_y: offset(key).clamp(0., b.max_scroll_y),
         }).collect()
     }
-    pub fn fill_hit_offsets(&self, mut current: impl FnMut(ScrollAreaKey) -> Option<f32>, out: &mut Vec<ScrollHitOffset>) {
+    pub fn fill_hit_offsets(&self, mut current: impl FnMut(ScrollAreaKey) -> (Option<f32>, bool), out: &mut Vec<ScrollHitOffset>) {
         out.clear();
-        out.extend(self.iter().map(|(&key, b)| ScrollHitOffset {
-            scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, axis: b.axis,
-            delta_y: b.built_offset_y - current(key).unwrap_or(b.built_offset_y).clamp(0., b.max_scroll_y),
+        out.extend(self.iter().map(|(&key, b)| {
+            let (offset, coasting) = current(key);
+            ScrollHitOffset {
+                scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, axis: b.axis,
+                delta_y: b.built_offset_y - offset.unwrap_or(b.built_offset_y).clamp(0., b.max_scroll_y),
+                coasting,
+            }
         }));
     }
 }

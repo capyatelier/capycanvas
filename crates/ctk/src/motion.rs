@@ -402,7 +402,13 @@ impl CompositorMotionState {
         }
     }
 
-    pub fn set_scroll_offset(&mut self, id: ScrollId, offset_y: f32) { self.scroll_offsets.insert(id, offset_y); }
+    pub fn set_scroll_offset(&mut self, id: ScrollId, offset_y: f32) {
+        self.scroll_flings.retain(|f| f.scroll_id != id);
+        self.scroll_offsets.insert(id, offset_y);
+    }
+    pub fn is_scroll_coasting(&self, key: ScrollAreaKey) -> bool {
+        self.scroll_flings.iter().any(|f| f.key == key)
+    }
     pub fn has_scroll_offsets(&self) -> bool { !self.scroll_offsets.is_empty() }
     pub fn has_scroll_motion(&self) -> bool { self.has_scroll_offsets() || !self.scroll_flings.is_empty() }
     pub fn clear_scroll_offsets(&mut self) { self.scroll_offsets.clear(); }

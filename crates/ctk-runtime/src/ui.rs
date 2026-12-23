@@ -208,7 +208,7 @@ pub enum AppEvent<S = (), Q = ()> {
     ScenePresented {
         scene_seq: u64,
         retain_from: u64,
-        scroll_offsets: Arc<[(ScrollAreaKey, f32)]>,
+        scroll_offsets: Arc<[ctk::PresentedScroll]>,
         pointer: Option<crate::state::PointerHoverSample>,
         now_ns: u64,
     },
@@ -667,7 +667,7 @@ struct UiLoop<App: CtkApp> {
     initialized: bool,
     scene_seq: u64,
     last_presented_scene_seq: u64,
-    last_presented_scrolls: Arc<[(ScrollAreaKey, f32)]>,
+    last_presented_scrolls: Arc<[ctk::PresentedScroll]>,
     retained_from: u64,
     last_font_epoch: u64,
     reconciler: PlatformReconciler,
@@ -2191,7 +2191,12 @@ pub(crate) mod tests {
         motion.apply_and_step(100, &mut working);
         assert!(shared.ui.present_frame_sampled(&first, &working.scrolls));
         assert!(!shared.ui.present_frame_sampled(&first, &working.scrolls));
-        assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[(ScrollAreaKey(5), 40.)]);
+        assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, |k| k == ScrollAreaKey(5)));
+        assert!(!shared.ui.present_frame_with_motion(&first, &working.scrolls, |k| k == ScrollAreaKey(5)));
+        assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: true }]);
+        assert!(shared.ui.present_frame_with_motion(&first, &working.scrolls, |_| false));
+        assert_eq!(shared.ui.presented_hits().scroll_offsets.as_ref(), &[ctk::PresentedScroll { key: ScrollAreaKey(5), offset_y: 40., coasting: false }]);
         ui_tx.send(UiMsg::ScenePresented { scene_seq: first.scene_seq }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(count("scene_presented"), presentation_count + 1);

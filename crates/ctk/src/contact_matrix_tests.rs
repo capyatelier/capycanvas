@@ -1663,3 +1663,238 @@ fn mid_gesture_hover_during_move_does_not_guard_later_release() {
     let up = ev(PointerPhase::Up, [180.0, 100.0], 1_300 * ms, false);
     assert!(!comps.touch_is_palm_guarded(&up), "mid-gesture hover during Move must not poison release after grace");
 }
+
+#[test]
+fn coasting_nested_scroll_owns_down_immediately_for_inner_outer_and_both() {
+    use crate::{CompositorMotionState, Effect, ScrollHitOffset};
+    use ParentedEvent as E;
+    use PointerPhase::*;
+
+    let viewport = [600.0, 400.0];
+    let ms = 1_000_000u64;
+    let scroll_offsets = |ctx: &ParentedCtx, comp: &CompositorMotionState| -> Vec<ScrollHitOffset> {
+        [
+            (ScrollAreaKey(10), ctx.outer_v),
+            (ScrollAreaKey(11), ctx.inner_h),
+            (ScrollAreaKey(12), ctx.inner_v),
+        ]
+        .into_iter()
+        .map(|(key, b)| ScrollHitOffset {
+            scroll_id: b.scroll_id,
+            viewport_rect: b.viewport_rect,
+            delta_y: 0.0,
+            axis: b.axis,
+            coasting: comp.is_scroll_coasting(key),
+        })
+        .collect()
+    };
+    let send = |c: &mut Components<ParentedComponent>, ctx: &mut ParentedCtx, hits: &OwnedHits<ParentedTarget, u8>, comp: &mut CompositorMotionState, src: PointerSource, phase: PointerPhase, pos: [f32; 2], ns: u64| {
+        let scrolls = scroll_offsets(ctx, comp);
+        let ev = PointerEvent::from_source(src, phase, pos, viewport, ns).with_device_ns(ns);
+        let current = matches!(phase, PointerPhase::Down | PointerPhase::Move | PointerPhase::Up)
+            .then(|| hits.hit_test_owned_for(pos, src).map(|(_, owner, target, rect)| (RoutedHit { owner, target: *target }, rect)))
+            .flatten();
+        let upd = c.route_mounted_pointer(ctx, hits, &scrolls, ev, current).0;
+        let effects: Vec<_> = upd.effects_iter().cloned().collect();
+        comp.apply_effects(&effects);
+        upd
+    };
+    let fling = |c: &mut Components<ParentedComponent>, ctx: &mut ParentedCtx, hits: &OwnedHits<ParentedTarget, u8>, comp: &mut CompositorMotionState, src: PointerSource, start: [f32; 2], t: &mut u64| {
+        let _ = send(c, ctx, hits, comp, src, Down, start, *t);
+        for step in 1..=4 {
+            *t += 8 * ms;
+            let _ = send(c, ctx, hits, comp, src, Move, [start[0], start[1] - 20.0 * step as f32], *t);
+        }
+        *t += 8 * ms;
+        let up = send(c, ctx, hits, comp, src, Up, [start[0], start[1] - 80.0], *t);
+        assert!(up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))), "fling must start on release");
+    };
+
+    for (dev_name, src) in [("finger", PointerSource::Touch { id: 1 }), ("pen", PointerSource::Pen { tool_id: 7 })] {
+        let mut ctx = ParentedCtx::new();
+        let hits = build_parented_hits(&ctx, true);
+        let inner_child = [70.0, 140.0];
+        let outer_child = [70.0, 260.0];
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ParentedComponent::default());
+        let mut comp = CompositorMotionState::new();
+        let mut t = 100 * ms;
+        fling(&mut c, &mut ctx, &hits, &mut comp, src, inner_child, &mut t);
+        t += 80 * ms;
+        let inner_before = c.get(&0).unwrap().inner_v.offset_y();
+        let down = send(&mut c, &mut ctx, &hits, &mut comp, src, Down, inner_child, t);
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(12))),
+            "{dev_name} inner-only: Down must emit CancelFling for inner_v");
+        assert_eq!(c.get(&0).unwrap().eager_downs, 0, "{dev_name} inner-only: EagerChild must not receive Down");
+        assert!(c.pressed().is_none() && c.contact().is_none(), "{dev_name} inner-only: no press highlight");
+        let _ = send(&mut c, &mut ctx, &hits, &mut comp, src, Move, [inner_child[0], inner_child[1] - 3.0], t + 16 * ms);
+        assert!((c.get(&0).unwrap().inner_v.offset_y() - (inner_before + 3.0)).abs() < 0.5,
+            "{dev_name} inner-only: 3 pt move below slop must drag inner_v immediately");
+        assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0, "{dev_name} inner-only: outer_v must stay still");
+        let up = send(&mut c, &mut ctx, &hits, &mut comp, src, Up, [inner_child[0], inner_child[1] - 3.0], t + 32 * ms);
+        assert!(up.intents_iter().next().is_none(), "{dev_name} inner-only: lift must emit no child intent");
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ParentedComponent::default());
+        let mut comp = CompositorMotionState::new();
+        let mut t = 100 * ms;
+        fling(&mut c, &mut ctx, &hits, &mut comp, src, outer_child, &mut t);
+        t += 80 * ms;
+        let outer_before = c.get(&0).unwrap().outer_v.offset_y();
+        let down = send(&mut c, &mut ctx, &hits, &mut comp, src, Down, inner_child, t);
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(10))),
+            "{dev_name} outer-only: Down inside inner_v must stop coasting outer_v");
+        assert_eq!(c.get(&0).unwrap().eager_downs, 0, "{dev_name} outer-only: EagerChild must not receive Down");
+        let _ = send(&mut c, &mut ctx, &hits, &mut comp, src, Move, [inner_child[0], inner_child[1] - 3.0], t + 16 * ms);
+        assert!((c.get(&0).unwrap().outer_v.offset_y() - (outer_before + 3.0)).abs() < 0.5,
+            "{dev_name} outer-only: 3 pt move below slop must drag outer_v immediately");
+        assert_eq!(c.get(&0).unwrap().inner_v.offset_y(), 0.0, "{dev_name} outer-only: resting inner_v must stay still");
+        let up = send(&mut c, &mut ctx, &hits, &mut comp, src, Up, [inner_child[0], inner_child[1] - 3.0], t + 32 * ms);
+        assert!(up.intents_iter().next().is_none());
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(ParentedComponent::default());
+        let mut comp = CompositorMotionState::new();
+        let mut t = 100 * ms;
+        fling(&mut c, &mut ctx, &hits, &mut comp, src, inner_child, &mut t);
+        t += 20 * ms;
+        fling(&mut c, &mut ctx, &hits, &mut comp, src, outer_child, &mut t);
+        t += 80 * ms;
+        let inner_before = c.get(&0).unwrap().inner_v.offset_y();
+        let outer_before = c.get(&0).unwrap().outer_v.offset_y();
+        let down = send(&mut c, &mut ctx, &hits, &mut comp, src, Down, inner_child, t);
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(12))),
+            "{dev_name} both: Down must stop inner_v");
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(10))),
+            "{dev_name} both: Down must stop outer_v in the same frame");
+        let up = send(&mut c, &mut ctx, &hits, &mut comp, src, Up, inner_child, t + 20 * ms);
+        assert!(up.intents_iter().next().is_none() && !up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))),
+            "{dev_name} both: still lift must emit no intent and no fling");
+        assert_eq!(c.get(&0).unwrap().inner_v.offset_y(), inner_before);
+        assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), outer_before);
+
+        t += 60 * ms;
+        fling(&mut c, &mut ctx, &hits, &mut comp, src, inner_child, &mut t);
+        t += 20 * ms;
+        fling(&mut c, &mut ctx, &hits, &mut comp, src, outer_child, &mut t);
+        t += 80 * ms;
+        let inner_before = c.get(&0).unwrap().inner_v.offset_y();
+        let outer_before = c.get(&0).unwrap().outer_v.offset_y();
+        let down = send(&mut c, &mut ctx, &hits, &mut comp, src, Down, inner_child, t);
+        assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(12)))
+            && down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(10))));
+        let _ = send(&mut c, &mut ctx, &hits, &mut comp, src, Move, [inner_child[0], inner_child[1] - 3.0], t + 16 * ms);
+        assert!((c.get(&0).unwrap().inner_v.offset_y() - (inner_before + 3.0)).abs() < 0.5,
+            "{dev_name} both: innermost coasting scroll must own the drag");
+        assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), outer_before,
+            "{dev_name} both: outer coasting scroll must stay stopped");
+        let _ = send(&mut c, &mut ctx, &hits, &mut comp, src, Up, [inner_child[0], inner_child[1] - 3.0], t + 32 * ms);
+
+        let _ = send(&mut c, &mut ctx, &hits, &mut comp, src, Down, outer_child, t + 60 * ms);
+        let tap = send(&mut c, &mut ctx, &hits, &mut comp, src, Up, outer_child, t + 80 * ms);
+        assert_eq!(tap.intents_iter().copied().collect::<Vec<_>>(), vec![E::PlainTap],
+            "{dev_name}: next tap on resting list must still activate");
+    }
+
+    let mut ctx = ParentedCtx::new();
+    let hits = build_parented_hits(&ctx, true);
+    let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    c.push(ParentedComponent::default());
+    let mut comp = CompositorMotionState::new();
+    let mut t = 100 * ms;
+    fling(&mut c, &mut ctx, &hits, &mut comp, PointerSource::Touch { id: 1 }, [70.0, 260.0], &mut t);
+    t += 80 * ms;
+    let mouse = PointerSource::Mouse { button: crate::MouseButton::Primary };
+    let _ = send(&mut c, &mut ctx, &hits, &mut comp, mouse, Down, [70.0, 260.0], t);
+    let up = send(&mut c, &mut ctx, &hits, &mut comp, mouse, Up, [70.0, 260.0], t + 20 * ms);
+    assert_eq!(up.intents_iter().copied().collect::<Vec<_>>(), vec![E::PlainTap],
+        "mouse click on coasting list remains unchanged");
+}
+
+#[test]
+fn coasting_scroll_first_move_produces_same_drag_state_as_slop_won_drag() {
+    use crate::{CompositorMotionState, ScrollHitOffset};
+    use PointerPhase::*;
+
+    let viewport = [600.0, 400.0];
+    let ms = 1_000_000u64;
+    let send = |c: &mut Components<ParentedComponent>, ctx: &mut ParentedCtx, hits: &OwnedHits<ParentedTarget, u8>, comp: &mut CompositorMotionState, src: PointerSource, phase: PointerPhase, pos: [f32; 2], ns: u64| {
+        let scrolls = [ScrollHitOffset {
+            scroll_id: ctx.outer_v.scroll_id,
+            viewport_rect: ctx.outer_v.viewport_rect,
+            delta_y: 0.0,
+            axis: ctx.outer_v.axis,
+            coasting: comp.is_scroll_coasting(ScrollAreaKey(10)),
+        }];
+        let ev = PointerEvent::from_source(src, phase, pos, viewport, ns).with_device_ns(ns);
+        let current = matches!(phase, PointerPhase::Down | PointerPhase::Move | PointerPhase::Up)
+            .then(|| hits.hit_test_owned_for(pos, src).map(|(_, owner, target, rect)| (RoutedHit { owner, target: *target }, rect)))
+            .flatten();
+        let upd = c.route_mounted_pointer(ctx, hits, &scrolls, ev, current).0;
+        let effects: Vec<_> = upd.effects_iter().cloned().collect();
+        comp.apply_effects(&effects);
+        upd
+    };
+
+    for (dev_name, src) in [("finger", PointerSource::Touch { id: 1 }), ("pen", PointerSource::Pen { tool_id: 7 })] {
+        let mut ctx = ParentedCtx::new();
+        let hits = build_parented_hits(&ctx, true);
+        let lane = crate::ContactLane::of(src);
+        let pos = [70.0, 260.0];
+
+        let mut caught = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        caught.push(ParentedComponent::default());
+        let mut caught_comp = CompositorMotionState::new();
+        let mut t = 100 * ms;
+        let _ = send(&mut caught, &mut ctx, &hits, &mut caught_comp, src, Down, pos, t);
+        for step in 1..=4 {
+            t += 8 * ms;
+            let _ = send(&mut caught, &mut ctx, &hits, &mut caught_comp, src, Move, [pos[0], pos[1] - 20.0 * step as f32], t);
+        }
+        t += 8 * ms;
+        let _ = send(&mut caught, &mut ctx, &hits, &mut caught_comp, src, Up, [pos[0], pos[1] - 80.0], t);
+        assert!(caught_comp.is_scroll_coasting(ScrollAreaKey(10)));
+        let down_t = t + 80 * ms;
+        let offset = caught.get(&0).unwrap().outer_v.offset_y();
+
+        let _ = send(&mut caught, &mut ctx, &hits, &mut caught_comp, src, Down, pos, down_t);
+        assert!(!caught_comp.is_scroll_coasting(ScrollAreaKey(10)));
+        assert!(!caught.get(&0).unwrap().outer_v.has_active_drag(),
+            "{dev_name}: drag begins on first Move, not before");
+        let _ = send(&mut caught, &mut ctx, &hits, &mut caught_comp, src, Move, [pos[0], pos[1] - 12.0], down_t + 16 * ms);
+
+        let mut slop_won = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comp = ParentedComponent::default();
+        comp.outer_v.on_binding(ctx.outer_v);
+        comp.outer_v.sync_offset(offset, Some(ctx.outer_v.max_scroll_y));
+        slop_won.push(comp);
+        let mut slop_comp = CompositorMotionState::new();
+        let _ = send(&mut slop_won, &mut ctx, &hits, &mut slop_comp, src, Down, pos, down_t);
+        let _ = send(&mut slop_won, &mut ctx, &hits, &mut slop_comp, src, Move, [pos[0], pos[1] - 12.0], down_t + 16 * ms);
+
+        assert_eq!(caught.captured_owner_in(lane), slop_won.captured_owner_in(lane),
+            "{dev_name}: captured owner must match slop-won drag");
+        assert_eq!(caught.pressed(), slop_won.pressed(),
+            "{dev_name}: pressed state must match slop-won drag");
+        assert_eq!(caught.contact(), slop_won.contact(),
+            "{dev_name}: contact state must match slop-won drag");
+        assert_eq!(caught.get(&0).unwrap().outer_v.offset_y(), slop_won.get(&0).unwrap().outer_v.offset_y(),
+            "{dev_name}: scroll offset must match slop-won drag");
+        assert!(caught.get(&0).unwrap().outer_v.active_drag_state().is_some(),
+            "{dev_name}: caught coasting scroll must enter ScrollDragState on first Move");
+        assert_eq!(
+            caught.get(&0).unwrap().outer_v.active_drag_state(),
+            slop_won.get(&0).unwrap().outer_v.active_drag_state(),
+            "{dev_name}: ScrollDragState after first Move on coasting scroll must equal slop-won drag",
+        );
+
+        let up_c = send(&mut caught, &mut ctx, &hits, &mut caught_comp, src, Up, [pos[0], pos[1] - 12.0], down_t + 32 * ms);
+        let up_s = send(&mut slop_won, &mut ctx, &hits, &mut slop_comp, src, Up, [pos[0], pos[1] - 12.0], down_t + 32 * ms);
+        assert_eq!(
+            up_c.effects_iter().collect::<Vec<_>>(),
+            up_s.effects_iter().collect::<Vec<_>>(),
+            "{dev_name}: release effects must match slop-won drag",
+        );
+    }
+}

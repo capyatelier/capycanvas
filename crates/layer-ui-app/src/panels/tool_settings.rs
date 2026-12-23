@@ -6544,8 +6544,8 @@ mod tests {
         let small_scroll = host.scroll_event(zoom_center, [0.0, 20.0], 405_000_000);
         assert!(small_scroll.consumed && !small_scroll.needs_rebuild,
             "20 px scroll below 44 px threshold must scroll without rebuilding");
-        let sampled_offsets: Arc<[(ScrollAreaKey, f32)]> = host.direct_scroll_targets().into_iter()
-            .map(|t| (t.key, t.offset_y)).collect::<Vec<_>>().into();
+        let sampled_offsets: Arc<[ctk::PresentedScroll]> = host.direct_scroll_targets().into_iter()
+            .map(|t| ctk::PresentedScroll { key: t.key, offset_y: t.offset_y, coasting: false }).collect::<Vec<_>>().into();
         assert!(host.ack_presented_scrolls(3, sampled_offsets));
         let exposed_y = ((overscan_row.y - 20.0) + (overscan_row.max_y() - 20.0).min(zoom_binding.viewport_rect.max_y())) * 0.5;
         let exposed_pt = [overscan_row.x + overscan_row.width * 0.5, exposed_y];

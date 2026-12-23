@@ -73,7 +73,7 @@ pub use focus::{
 pub use drop::{DropHover, drop_target_at};
 pub use measure::MeasuredSurfaces;
 pub use hit::{
-    HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset,
+    HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, PresentedScroll, RoutedHit, ScrollHitOffset,
     ScrollBindings, in_scroll_hit_range, select_scrollable_index,
 };
 pub use host::{

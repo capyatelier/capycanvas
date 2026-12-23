@@ -758,7 +758,7 @@ pub(crate) fn key_press_to_ui_input(
     })
 }
 
-fn input_geometry(presentation: Option<&ctk_runtime::state::PresentedHitSnapshot>) -> (u64, Option<&[(ctk::ScrollAreaKey, f32)]>) {
+fn input_geometry(presentation: Option<&ctk_runtime::state::PresentedHitSnapshot>) -> (u64, Option<&[ctk::PresentedScroll]>) {
     presentation.map_or((0, None), |receipt| (receipt.scene_seq, Some(receipt.scroll_offsets.as_ref())))
 }
 
@@ -2795,15 +2795,15 @@ mod tests {
         let future = app.build_scene(viewport, 1., 3);
         app.on_scene_submitted(2);
         assert_eq!(row(&mut app), before, "unpresented compositor offset and future scene do not move semantics");
-        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([(target.key, 40.)]), pointer: None, now_ns: 3 });
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([ctk::PresentedScroll { key: target.key, offset_y: 40., coasting: false }]), pointer: None, now_ns: 3 });
         let after = row(&mut app);
         assert_eq!(after.y0, before.y0 - 40., "actual direct-scroll offset must move the retained semantic row");
-        let offsets = future.direct_scroll_targets.iter().map(|target| (target.key, future.scene.scrolls.get(target.scroll_id).unwrap().offset.current()[1])).collect::<Arc<[_]>>();
-        assert_eq!(offsets.iter().find(|(key, _)| *key == target.key).map(|(_, offset)| *offset), Some(40.), "replacement scene preserves the subthreshold offset of retained commands");
+        let offsets = future.direct_scroll_targets.iter().map(|target| ctk::PresentedScroll { key: target.key, offset_y: future.scene.scrolls.get(target.scroll_id).unwrap().offset.current()[1], coasting: false }).collect::<Arc<[_]>>();
+        assert_eq!(offsets.iter().find(|s| s.key == target.key).map(|s| s.offset_y), Some(40.), "replacement scene preserves the subthreshold offset of retained commands");
         app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 1, scroll_offsets: offsets, pointer: None, now_ns: 4 });
         let second = row(&mut app);
         assert_eq!(second, after, "newly presented retained scene keeps actual scrolled geometry");
-        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([(target.key, 0.)]), pointer: None, now_ns: 5 });
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([ctk::PresentedScroll { key: target.key, offset_y: 0., coasting: false }]), pointer: None, now_ns: 5 });
         assert_eq!(row(&mut app), second, "stale prior scene receipt cannot overwrite the currently presented bounds");
     }
 
@@ -3238,7 +3238,7 @@ mod tests {
             _ => None,
         }).expect("actual input router direct-scroll request");
         assert_eq!(offset, delta);
-        assert_eq!(shared.ui.presented_hits().scroll_offsets.iter().find_map(|(key, offset)| frame.direct_scroll_targets.iter().any(|target| target.scroll_id == scroll_id && target.key == *key).then_some(*offset)), Some(0.));
+        assert_eq!(shared.ui.presented_hits().scroll_offsets.iter().find_map(|s| frame.direct_scroll_targets.iter().any(|target| target.scroll_id == scroll_id && target.key == s.key).then_some(s.offset_y)), Some(0.));
 
         let mut routed = Vec::new();
         for pressed in [true, false] {

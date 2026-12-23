@@ -1339,13 +1339,21 @@ impl<C: Component> Components<C> {
         let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
         if let Some(drained) = self.consume_drained_tap(&event) { self.sync_contact(lane); return drained; }
         let raw = (event.source, event.phase, event.pos, event.device_ns);
-        let out = match self.observe_raw_tap(ctx, event, hit.as_ref()) {
-            TapObservation::Handled(out) => { self.sync_contact(lane); return out; }
-            TapObservation::DirectText(ev) => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
-            TapObservation::Continue(ev, leaf_offers) => match hits_and_scrolls {
-                Some((hits, scrolls)) if mounted => self.route_mounted_pointer_inner(ctx, hits, scrolls, ev, hit, leaf_offers),
-                _ => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
-            },
+        let mut pending_event = Some(event);
+        let out = if mounted && let Some((hits, scrolls)) = hits_and_scrolls
+            && let Some(caught) = self.catch_coasting_scroll(ctx, hits, scrolls, &mut pending_event)
+        {
+            caught
+        } else {
+            let event = pending_event.unwrap();
+            match self.observe_raw_tap(ctx, event, hit.as_ref()) {
+                TapObservation::Handled(out) => { self.sync_contact(lane); return out; }
+                TapObservation::DirectText(ev) => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
+                TapObservation::Continue(ev, leaf_offers) => match hits_and_scrolls {
+                    Some((hits, scrolls)) if mounted => self.route_mounted_pointer_inner(ctx, hits, scrolls, ev, hit, leaf_offers),
+                    _ => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
+                },
+            }
         };
         self.finish_raw_tap(raw, &out.0);
         self.sync_contact(lane);
@@ -1725,6 +1733,9 @@ impl<C: Component> Components<C> {
         let (mut resp, mut transition) = self.dispatcher.cancel_lane_with(lane, device_ns, now_ns, window_leave, |owner, cancel_ev| {
             let Some(&idx) = index.get(&owner) else { return Update::ignored() };
             let routed = interaction.take_pressed_routed_in(lane);
+            if let Some(r) = routed.as_ref() && let Some(view) = entries[idx].scroll_view(ctx, &r.target).filter(|v| v.has_active_drag()) {
+                return view.handle_pointer(cancel_ev, None);
+            }
             entries[idx].handle(
                 ctx,
                 routed.as_ref(),
@@ -1733,7 +1744,7 @@ impl<C: Component> Components<C> {
             )
         });
         if let Some(mounted) = mounted {
-            resp.merge(mounted.cancel(ctx, &mut self.entries, &self.index));
+            resp.merge(mounted.cancel(ctx, &mut self.entries, &self.index, now_ns));
             resp.consumed = true;
             if transition == CaptureTransition::Unchanged {
                 transition = CaptureTransition::Cancelled(mounted.source);
@@ -2225,8 +2236,8 @@ pub fn wheel_delta(axis: Axis, delta: [f32; 2]) -> f32 {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ScrollDragState {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScrollDragState {
     axis: Axis,
     scroll_id: ScrollId,
     transform_id: Option<TransformId>,
@@ -2372,6 +2383,48 @@ impl ScrollView {
     pub fn built_offset_y(&self) -> f32 { self.built_offset_y }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn has_active_drag(&self) -> bool { self.drag.is_some() || self.thumb_drag.is_some() }
+
+    #[cfg(test)]
+    pub(crate) fn active_drag_state(&self) -> Option<&ScrollDragState> { self.drag.as_deref() }
+
+    pub(crate) fn has_overshoot(&self) -> bool { self.overshoot != 0.0 }
+
+    pub(crate) fn stop_coasting<Msg>(&mut self) -> Update<Msg> {
+        let shown = self.offset_y + self.overshoot;
+        self.revision = self.revision.wrapping_add(1);
+        Update::ignored()
+            .with_effect(Effect::CancelFling(self.key))
+            .with_effect(Effect::ScrollTo(self.key, shown))
+    }
+
+    pub(crate) fn settle_stopped_overshoot<Msg>(&mut self, now_ns: u64) -> Update<Msg> {
+        let Some(b) = self.bound else { return Update::ignored() };
+        let overshoot = std::mem::take(&mut self.overshoot);
+        let from = self.offset_y + overshoot;
+        let clamped = from.clamp(0.0, b.max_scroll_y.max(0.0));
+        self.revision = self.revision.wrapping_add(1);
+        if from == clamped {
+            return Update::ignored().with_rebuild();
+        }
+        self.offset_y = from;
+        let edge = self.touch_edge();
+        let drag = ScrollDragState {
+            axis: b.axis,
+            scroll_id: b.scroll_id,
+            transform_id: Some(b.transform_id),
+            max_scroll_y: b.max_scroll_y,
+            origin_y: 0.0,
+            start_raw_y: scroll_settle_spec(b.max_scroll_y, edge).raw(from),
+            edge,
+            settle: crate::DragSettle::at(from),
+            finger: crate::DragVelocity::default(),
+            moved: false,
+            now_ns,
+        };
+        let mut resp = Update::ignored().with_rebuild();
+        self.start_settle(drag, from, 0.0, now_ns, now_ns, &mut resp);
+        resp
+    }
 
     pub fn sync_offset(&mut self, offset_y: f32, max_scroll_y: Option<f32>) -> bool {
         let clamped = max_scroll_y.map_or(offset_y.max(0.0), |m| offset_y.clamp(0.0, m.max(0.0)));

@@ -554,7 +554,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     let scroll_offsets = [ScrollHitOffset {
         scroll_id: rebased_scroll,
         viewport_rect: Rect::new(200.0, 100.0, 100.0, 80.0),
-        delta_y: -30.0, axis: contact_gestures::Axis::Vertical,
+        delta_y: -30.0, axis: contact_gestures::Axis::Vertical, coasting: false,
     }];
     let (_, row_owner, row_target, row_rect) = hits
         .hit_test_owned_scrolled([220.0, 125.0], &scroll_offsets)
@@ -758,7 +758,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let scroll_offsets = [ScrollHitOffset {
         scroll_id: rebased_scroll,
         viewport_rect: Rect::new(100.0, 50.0, 160.0, 120.0),
-        delta_y: -15.0, axis: contact_gestures::Axis::Vertical,
+        delta_y: -15.0, axis: contact_gestures::Axis::Vertical, coasting: false,
     }];
     let (_, row_owner, row_target, row_rect) = hits
         .hit_test_owned_scrolled([130.0, 90.0], &scroll_offsets)
@@ -2520,7 +2520,7 @@ fn mounted_scroll_viewports_preserve_paint_order_and_route_reused_keys_to_the_hi
     let direct = bindings.direct_targets(|_| 50.);
     assert_eq!(direct.iter().map(|t| t.scroll_id).collect::<Vec<_>>(), [lower, upper]);
     let mut offsets = Vec::new();
-    bindings.fill_hit_offsets(|k| (k == key).then_some(50.), &mut offsets);
+    bindings.fill_hit_offsets(|k| ((k == key).then_some(50.), false), &mut offsets);
     assert_eq!(offsets.iter().map(|o| o.delta_y).collect::<Vec<_>>(), [-40., -30., 0.]);
 }
 
@@ -4605,7 +4605,7 @@ fn a_horizontal_scroll_offsets_hits_sideways_and_scrolls_by_wheel_and_drag_along
     let binding = &crate::ScrollBinding { built_offset_y: axis.along(node.offset.current()), scroll_id: scope.scroll_id, transform_id: node.transform,
         viewport_rect: Rect::new(0.0, 0.0, 200.0, 40.0), max_scroll_y: axis.along(node.max_scroll()), axis };
     assert_eq!((binding.axis, binding.max_scroll_y, binding.built_offset_y, binding.length()), (Axis::Horizontal, 300.0, 60.0, 200.0));
-    let live = ScrollHitOffset { scroll_id: scope.scroll_id, viewport_rect: binding.viewport_rect, delta_y: 60.0 - 100.0, axis };
+    let live = ScrollHitOffset { scroll_id: scope.scroll_id, viewport_rect: binding.viewport_rect, delta_y: 60.0 - 100.0, axis, coasting: false };
     assert_eq!(live.shift(Rect::new(40.0, 5.0, 50.0, 30.0)), Rect::new(0.0, 5.0, 50.0, 30.0));
 
     assert_eq!(crate::wheel_delta(Axis::Horizontal, [0.0, 24.0]), 24.0, "a plain wheel scrolls a sideways strip as GTK does");

@@ -270,9 +270,14 @@ impl<C: Component> MountedContacts<C> {
         ContactGesture { intent, phase, first, now_ns, device_ns, policy: self.policy, paths: &self.paths,
             pair: self.recognizer.pair_motion().or_else(|| self.recognizer.released_pair()) }
     }
-    pub(super) fn cancel(&self, ctx: &mut C::EventCtx<'_>, entries: &mut [C], index: &HashMap<C::Key, usize>) -> Update<C::Msg> {
+    pub(super) fn cancel(&self, ctx: &mut C::EventCtx<'_>, entries: &mut [C], index: &HashMap<C::Key, usize>, now_ns: u64) -> Update<C::Msg> {
         if self.paths.len() > 1 && let Some(((hit, rect), intent)) = &self.winner && let Some(&i) = index.get(&hit.owner) {
             return entries[i].handle(ctx, Some(hit), *rect, ComponentInput::ContactGesture(&self.event(*intent, PointerPhase::Cancel, false, 0, 0)));
+        }
+        if self.down.is_some() && let Some(((hit, _), Intent::Drag(_))) = &self.winner && let Some(&i) = index.get(&hit.owner)
+            && let Some(view) = entries[i].scroll_view(ctx, &hit.target)
+        {
+            return view.settle_stopped_overshoot(now_ns);
         }
         Update::ignored()
     }
@@ -586,7 +591,7 @@ impl<C: Component> Components<C> {
                 self.interaction.clicks.clear();
                 let mut out = Update::consumed();
                 if let Some(mut group) = self.gestures[slot].take() {
-                    out.merge(group.cancel(ctx, &mut self.entries, &self.index));
+                    out.merge(group.cancel(ctx, &mut self.entries, &self.index, event.now_ns));
                     self.settle_press(lane, &mut group);
                 }
                 let (cancel, change) = if self.dispatcher.has_lane_capture(lane) {
@@ -602,6 +607,64 @@ impl<C: Component> Components<C> {
                 None
             }
         }
+    }
+
+    pub(super) fn catch_coasting_scroll(
+        &mut self,
+        ctx: &mut C::EventCtx<'_>,
+        hits: &OwnedHits<C::Target, C::Key>,
+        scrolls: &[crate::ScrollHitOffset],
+        pending_event: &mut Option<PointerEvent>,
+    ) -> Option<(Update<C::Msg>, CaptureTransition)>
+    where
+        C::Target: Clone + PartialEq,
+    {
+        let event = pending_event.as_ref()?;
+        let lane = ContactLane::of(event.source);
+        if event.phase != PointerPhase::Down
+            || !crate::allows_drag_scroll(event.source)
+            || self.gestures[lane.index()].is_some()
+            || self.dispatcher.has_lane_capture(lane)
+        {
+            return None;
+        }
+        let mut coasting = Vec::new();
+        for (hit, rect) in hits.hit_path_for(event.pos, scrolls, Some(event.source)) {
+            if !self.target_is_live(&hit.target) { continue; }
+            let Some(binding) = C::scroll_area(ctx, &hit.target).filter(|b| b.max_scroll_y > 0.0) else { continue };
+            if !scrolls.iter().any(|s| s.scroll_id == binding.scroll_id && s.coasting) { continue; }
+            let Some(&idx) = self.index.get(&hit.owner) else { continue };
+            let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target) else { continue };
+            let key = view.key();
+            if let Some(existing) = coasting.iter_mut().find(|(_, _, _, k)| *k == key) {
+                *existing = (hit.clone(), rect, binding, key);
+            } else {
+                coasting.push((hit.clone(), rect, binding, key));
+            }
+        }
+        if coasting.is_empty() { return None; }
+        let event = pending_event.take()?;
+        let mut stopped = Update::consumed();
+        for (i, (hit, _, _, _)) in coasting.iter().enumerate() {
+            if let Some(&idx) = self.index.get(&hit.owner)
+                && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target)
+            {
+                stopped.merge(view.stop_coasting());
+                if i > 0 && view.has_overshoot() {
+                    stopped.merge(view.settle_stopped_overshoot(event.now_ns));
+                }
+            }
+        }
+        let (inner_hit, inner_rect, inner_binding, _) = coasting.remove(0);
+        self.interaction.clicks.clear();
+        self.interaction.drained_tap = None;
+        self.captions[lane.index()] = None;
+        let mut group = MountedContacts::new(event.source, self.gesture_policy);
+        group.winner = Some(((inner_hit.clone(), inner_rect), Intent::Drag(inner_binding.axis)));
+        group.recognizer.contact(contact_id(event.source), Phase::Down, Some(event.pos), event.device_ns, group.policy, true);
+        group.add(event, vec![((inner_hit, inner_rect), GestureOffers::scroll(inner_binding.axis))]);
+        self.gestures[lane.index()] = Some(group);
+        Some((stopped, CaptureTransition::Unchanged))
     }
 
     pub(super) fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
@@ -629,8 +692,8 @@ impl<C: Component> Components<C> {
             let Some((leaf, rect)) = current.as_ref().filter(|_| phase == Phase::Down && !self.dispatcher.has_lane_capture(lane)) else {
                 return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
             };
-            let directional = C::directional_claim(ctx, leaf, *rect, &event);
             let drag_scroll_source = crate::allows_drag_scroll(event.source);
+            let directional = C::directional_claim(ctx, leaf, *rect, &event);
             let (mut path, meta) = if directional.is_some() || ordinary.is_some() || drag_scroll_source {
                 MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, &event, Some(ordinary.unwrap_or(GestureOffers::NONE)))
             } else {
@@ -701,7 +764,7 @@ impl<C: Component> Components<C> {
         let mut transition = CaptureTransition::Unchanged;
         if !live || phase == Phase::Cancel || g.suppressed && g.winner.is_some() {
             self.interaction.clicks.clear();
-            out.merge(g.cancel(ctx, &mut self.entries, &self.index));
+            out.merge(g.cancel(ctx, &mut self.entries, &self.index, event.now_ns));
             if self.dispatcher.has_lane_capture(lane) {
                 let leave = live && !g.suppressed && event.is_window_leave();
                 let (cancel, change) = self.cancel_lane_with(lane, ctx, event.device_ns, event.now_ns, leave);
@@ -789,17 +852,25 @@ impl<C: Component> Components<C> {
                         out.merge(self.route_input(&hit.owner, ctx, Some(hit), *rect, ComponentInput::ContactGesture(&ev)));
                     }
                 } else if *intent != Intent::Hold || g.hold_drag && (g.down.is_none() || phase == Phase::Move && g.recognizer.moved()) {
-                    event.gesture = Some(*intent);
-                    if let Some(mut down) = g.down.take() {
-                        down.gesture = Some(*intent);
-                        if *intent == Intent::Hold { (down.now_ns, down.device_ns) = (event.now_ns, event.device_ns); }
-                        let delivery_rect = if *intent == Intent::Tap(1) { leaf_live_rect.unwrap_or(*rect) } else { *rect };
-                        let (begin, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), down, Some((hit.clone(), delivery_rect)));
-                        out.merge(if g.held { begin.with_menu_dismissal() } else { begin }); transition = change;
+                    if matches!(intent, Intent::Drag(_)) && g.down.is_some() && phase != Phase::Move {
+                        if let Some(&idx) = self.index.get(&hit.owner)
+                            && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target)
+                        {
+                            out.merge(view.settle_stopped_overshoot(event.now_ns));
+                        }
+                    } else {
+                        event.gesture = Some(*intent);
+                        if let Some(mut down) = g.down.take() {
+                            down.gesture = Some(*intent);
+                            if *intent == Intent::Hold { (down.now_ns, down.device_ns) = (event.now_ns, event.device_ns); }
+                            let delivery_rect = if *intent == Intent::Tap(1) { leaf_live_rect.unwrap_or(*rect) } else { *rect };
+                            let (begin, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), down, Some((hit.clone(), delivery_rect)));
+                            out.merge(if g.held { begin.with_menu_dismissal() } else { begin }); transition = change;
+                        }
+                        let (update, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+                        out.merge(update);
+                        if change != CaptureTransition::Unchanged { transition = change; }
                     }
-                    let (update, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
-                    out.merge(update);
-                    if change != CaptureTransition::Unchanged { transition = change; }
                 }
             }
         }

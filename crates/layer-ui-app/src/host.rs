@@ -66,7 +66,7 @@ pub enum BackGesture {
     Cancelled,
 }
 
-pub type PresentedScene<'a> = (u64, Option<&'a [(ScrollAreaKey, f32)]>);
+pub type PresentedScene<'a> = (u64, Option<&'a [ctk::PresentedScroll]>);
 
 #[derive(Clone, Debug)]
 pub struct BuiltScene {
@@ -223,7 +223,7 @@ pub(crate) struct LayoutTree {
     pub(crate) scale: f32,
     pub(crate) viewport: [f32; 2],
     pub(crate) usable_viewport: Rect,
-    pub(crate) sampled_scroll_offsets: Option<Arc<[(ScrollAreaKey, f32)]>>,
+    pub(crate) sampled_scroll_offsets: Option<Arc<[ctk::PresentedScroll]>>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
     pub(crate) sheet_edge: Option<crate::phone::SheetEdge>,
@@ -270,12 +270,13 @@ impl LayoutTree {
     pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
     }
-    fn scroll_hit_offsets(&self, live: Option<&HostState>, captured: Option<&[(ScrollAreaKey, f32)]>, out: &mut Vec<ScrollHitOffset>) {
+    fn scroll_hit_offsets(&self, live: Option<&HostState>, captured: Option<&[ctk::PresentedScroll]>, out: &mut Vec<ScrollHitOffset>) {
         let sampled = captured.or(self.sampled_scroll_offsets.as_deref());
         self.scroll_bindings.fill_hit_offsets(|key| {
-            live.and_then(|state| state.live_scroll_offset(key)).or_else(|| {
-                sampled?.iter().find(|(k, _)| *k == key).map(|(_, y)| *y)
-            })
+            let entry = sampled.and_then(|s| s.iter().find(|p| p.key == key));
+            let offset = live.and_then(|state| state.live_scroll_offset(key))
+                .or_else(|| entry.map(|p| p.offset_y));
+            (offset, entry.is_some_and(|p| p.coasting))
         }, out);
     }
 }
@@ -991,10 +992,10 @@ impl WorkspaceHost {
             self.sync_popup_viewport(layout.usable_viewport)
         })
     }
-    pub fn ack_presented_scrolls(&mut self, scene_seq: u64, offsets: Arc<[(ScrollAreaKey, f32)]>) -> bool {
+    pub fn ack_presented_scrolls(&mut self, scene_seq: u64, offsets: Arc<[ctk::PresentedScroll]>) -> bool {
         if self.inputs.presented_seq() != scene_seq { return false; }
         let Some(layout) = self.inputs.at_mut(scene_seq) else { return false; };
-        let sampled = (!offsets.iter().all(|(key, y)| layout.scroll_bindings.get(key).map_or(0., |b| b.built_offset_y) == *y)).then_some(offsets);
+        let sampled = (!offsets.iter().all(|s| !s.coasting && layout.scroll_bindings.get(&s.key).map_or(0., |b| b.built_offset_y) == s.offset_y)).then_some(offsets);
         if layout.sampled_scroll_offsets == sampled { return false; }
         Arc::make_mut(layout).sampled_scroll_offsets = sampled;
         true
@@ -1018,7 +1019,7 @@ impl WorkspaceHost {
             || self.state.phone.has_open_slider_preview()
             || self.state.panels.has_toolbar_preview()
     }
-    fn input_layout_at(&mut self, seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> Option<Arc<LayoutTree>> {
+    fn input_layout_at(&mut self, seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> Option<Arc<LayoutTree>> {
         let layout = if seq == 0 { &self.state.layout } else { self.inputs.at(seq)? }.clone();
         layout.scroll_hit_offsets((seq == 0).then_some(&self.state), captured, &mut self.scroll_offsets);
         Some(layout)
@@ -1952,7 +1953,7 @@ impl WorkspaceHost {
             ..Default::default()
         })
     }
-    pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
+    pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
         let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
         if let Some(out) = self.record_modifier_secondary_click(event.source, event.modifiers) {
             return merge_snapped_outcome(snapped, out);
@@ -2509,7 +2510,7 @@ impl WorkspaceHost {
             if let Some(offsets) = &layout.sampled_scroll_offsets {
                 semantics.project_scroll_bounds(&mut update, |transform| {
                     let key = layout.scroll_bindings.iter().find_map(|(key, binding)| (binding.transform_id == transform).then_some(key))?;
-                    offsets.iter().find_map(|(k, y)| (k == key).then_some(*y))
+                    offsets.iter().find_map(|s| (s.key == *key).then_some(s.offset_y))
                 });
             }
             if let Some(focus) = self.components.focused_node() && update.nodes.iter().any(|(id, _)| *id == focus) {
@@ -2548,7 +2549,7 @@ impl WorkspaceHost {
         self.record_popup_rename_invoker(opener_mount, &win);
         self.finish_outcome(win, now_ns)
     }
-    pub fn scroll_event_for_scene(&mut self, scroll: ScrollInput, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
+    pub fn scroll_event_for_scene(&mut self, scroll: ScrollInput, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
         let now_ns = scroll.now_ns;
         let revealed = self.state.shell.observe_wheel(now_ns);
         let seq = if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
@@ -2709,7 +2710,7 @@ impl WorkspaceHost {
     pub fn dispatch_pointer(&mut self, event: PointerEvent) -> UiEventOutcome {
         self.dispatch_pointer_for_scene(event, 0, None)
     }
-    pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
+    pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
         let lane = ctk::ContactLane::of(event.source);
         let down = event.phase == PointerPhase::Down;
         let mut reversed_press = false;
