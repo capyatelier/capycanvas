@@ -7725,10 +7725,7 @@ mod tests {
             assert!(settle_until(&mut owner, |owner| {
                 matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.drawings.iter().any(|d| d.name == "Orca")
             }));
-            for _ in 0..2 {
-                owner.settle(64);
-                owner.report_launch_presented();
-            }
+            owner.report_launch_presented();
             owner.settle(64);
             Self { dir, copy, chooser, owner }
         }
@@ -12117,16 +12114,8 @@ mod tests {
     }
 
     fn reveal_launch(owner: &mut OwnerFixture) {
-        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
-        owner.worker.show_drawing();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !owner.runtime().snapshot.launch.finished && std::time::Instant::now() < deadline {
-            owner.deliver();
-            owner.turn();
-            owner.report_launch_presented();
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(owner.runtime().snapshot.launch.finished);
+        owner.report_launch_presented();
+        assert!(settle_until(owner, |owner| owner.runtime().snapshot.launch.finished));
     }
 
     fn revealed_snapshots(owner: &OwnerFixture) -> Vec<Arc<layer_ui::UiSnapshot>> {
@@ -12224,12 +12213,9 @@ mod tests {
     }
 
     fn drive_launch(owner: &mut OwnerFixture, turns: usize) {
-        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
-        owner.worker.show_drawing();
+        owner.report_launch_presented();
         for _ in 0..turns {
-            owner.deliver();
             owner.turn();
-            owner.report_launch_presented();
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -18520,6 +18506,22 @@ mod tests {
         copy.owner.dispatch(UiAction::Gallery { action: copy_prompt_2.confirm });
         assert!(settle_until(&mut copy.owner, |_| std::fs::read(&copy.copy).is_ok_and(|bytes| bytes == b"CAPY-COPY")));
         assert_eq!(copy.chooser.chooser_requests().len(), 1);
+    }
+
+    #[test]
+    fn a_drawing_edited_as_its_launch_is_presented_still_finishes_the_launch() {
+        let (dir, roots) = temp_roots("launch-edited-as-presented");
+        let mut owner = OwnerFixture::with_storage_detached([1280, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        create_named_drawing(&mut owner, "Harbour", None);
+        owner.report_launch_presented();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.settle(64);
+        assert!(owner.runtime().snapshot.launch.finished);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

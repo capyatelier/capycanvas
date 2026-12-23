@@ -1786,7 +1786,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, artwork_capture_texture: None, held_contexts: None,
+            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, artwork_capture_texture: None, held_contexts: None,
             held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None,
         };
         (worker, detached)
@@ -2770,6 +2770,7 @@ pub struct DetachedWorker {
     startup_generations: Vec<u64>,
     launch_requests: Vec<Option<u64>>,
     pending_launch: Option<LaunchRequest>,
+    presents_launches: bool,
     hdr_views: Vec<Option<layer_core::color::hdr::SdrRendition>>,
     hidden: bool,
     frames: usize,
@@ -2814,6 +2815,7 @@ impl DetachedWorker {
                 Command::LaunchFrame(request) => {
                     self.launch_requests.push(request.as_ref().map(|request| request.frame));
                     self.pending_launch = request;
+                    if self.presents_launches { self.complete_launch_frame(); }
                 }
                 Command::Frame(frame, _) => match &mut self.held_frames {
                     Some(held) => held.push(*frame),
@@ -2874,6 +2876,10 @@ impl DetachedWorker {
     }
     pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
         std::mem::take(&mut self.launch_requests)
+    }
+    pub fn present_launches(&mut self) {
+        self.presents_launches = true;
+        self.complete_launch_frame();
     }
     pub fn complete_launch_frame(&mut self) -> bool {
         let Some(request) = self.pending_launch.take() else { return false };

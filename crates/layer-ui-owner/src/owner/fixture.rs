@@ -17,6 +17,7 @@ pub(super) struct DetachedWorkerPool {
     workers: Mutex<Vec<DetachedWorker>>,
     hold_presented: AtomicBool,
     hold_whole: AtomicBool,
+    presents_launches: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
     switch_intents: Mutex<Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>>>,
 }
@@ -27,6 +28,7 @@ impl DetachedWorkerPool {
             workers: Mutex::new(Vec::new()),
             hold_presented: AtomicBool::new(false),
             hold_whole: AtomicBool::new(false),
+            presents_launches: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
             switch_intents: Mutex::new(Vec::new()),
         }
@@ -76,6 +78,9 @@ impl DetachedWorkerPool {
             worker.set_drawing_whole(false);
         }
         worker.set_artwork_capture_texture(self.artwork_capture_texture.lock().unwrap().clone());
+        if self.presents_launches.load(Ordering::Acquire) {
+            worker.present_launches();
+        }
         self.workers.lock().unwrap().push(worker);
         renderer
     }
@@ -100,8 +105,9 @@ impl DetachedWorkerPool {
 
     pub(super) fn report_launch_presented(&self) {
         let mut workers = self.workers.lock().unwrap();
+        self.presents_launches.store(true, Ordering::Release);
         for worker in workers.iter_mut() {
-            worker.complete_launch_frame();
+            worker.present_launches();
         }
     }
 
@@ -805,7 +811,7 @@ impl OwnerFixture {
     pub(super) fn report_launch_presented(&mut self) {
         self.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         self.worker.show_drawing();
-        self.worker.complete_launch_frame();
+        self.worker.present_launches();
         if let Some(pool) = &self.detached_pool {
             pool.report_launch_presented();
         }
