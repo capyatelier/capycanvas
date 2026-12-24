@@ -100,8 +100,10 @@ Only real dependency requests hold readiness and wake their owner on completion;
 warming keeps its scheduling class without requesting another frame.
 Native hosts run three eighths of `available_parallelism()`, rounded up and
 clamped to one through six, required jobs at once, plus one thread for an
-optional pipeline compile. Only independent required pipeline recipes compile
-concurrently. Generic recipes,
+optional pipeline compile. Only independent required recipes, pipelines and
+built-in brush tips, compile concurrently
+(`brush_tips_are_generated_while_an_unrelated_pipeline_is_still_compiling`).
+Other generic recipes,
 effect preparation, validation and optional work run alone; ordered jobs retain
 queue order. Optional work waits for required jobs to finish, but required work
 never waits for an in-flight optional pipeline compile: native hosts start it on

@@ -90,7 +90,7 @@ struct Inner<T> {
     validating: std::cell::Cell<u32>,
     #[cfg(target_arch = "wasm32")]
     preparation: std::cell::OnceCell<futures_util::future::Shared<futures_util::future::LocalBoxFuture<'static, Result<(), String>>>>,
-    async_pipeline: bool,
+    independent: bool,
     factory: Mutex<Option<Factory<T>>>,
 }
 pub(super) struct Deferred<T>(Arc<Inner<T>>);
@@ -128,6 +128,16 @@ impl<T> Deferred<T> {
         Self::boxed(Box::new(move |_| Compilation::Ready(factory.take().expect("resource recipe")())), false)
     }
     #[cfg(not(target_arch = "wasm32"))]
+    pub fn independent(factory: impl FnOnce() -> T + Send + 'static) -> Self {
+        let mut factory = Some(factory);
+        Self::boxed(Box::new(move |_| Compilation::Ready(factory.take().expect("resource recipe")())), true)
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn independent(factory: impl FnOnce() -> T + 'static) -> Self {
+        let mut factory = Some(factory);
+        Self::boxed(Box::new(move |_| Compilation::Ready(factory.take().expect("resource recipe")())), true)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn pipeline(factory: impl FnMut(CompileMode) -> Compilation<T> + Send + 'static) -> Self {
         Self::boxed(Box::new(factory), true)
     }
@@ -135,7 +145,7 @@ impl<T> Deferred<T> {
     pub fn pipeline(factory: impl FnMut(CompileMode) -> Compilation<T> + 'static) -> Self {
         Self::boxed(Box::new(factory), true)
     }
-    fn boxed(factory: Factory<T>, async_pipeline: bool) -> Self {
+    fn boxed(factory: Factory<T>, independent: bool) -> Self {
         Self(Arc::new(Inner {
             value: OnceLock::new(),
             error: OnceLock::new(),
@@ -143,12 +153,12 @@ impl<T> Deferred<T> {
             validating: std::cell::Cell::new(0),
             #[cfg(target_arch = "wasm32")]
             preparation: Default::default(),
-            async_pipeline,
+            independent,
             factory: Mutex::new(Some(factory)),
         }))
     }
-    pub fn async_pipeline(&self) -> bool {
-        self.0.async_pipeline
+    pub fn is_independent(&self) -> bool {
+        self.0.independent
     }
     pub fn compile(&self) -> &T {
         self.try_compile().unwrap_or_else(|failure| panic!("{}", failure.message))
@@ -161,7 +171,7 @@ impl<T> Deferred<T> {
         let durable = |message: &str| Failure { message: message.into(), transient: false };
         let Some(create) = factory.as_mut() else { return Err(durable(self.error().unwrap_or("resource recipe"))); };
         #[cfg(target_arch = "wasm32")]
-        assert!(!self.0.async_pipeline, "Pipeline used before preparation");
+        assert!(!self.0.independent, "Pipeline used before preparation");
         #[cfg(target_arch = "wasm32")]
         let mode = CompileMode::Async;
         #[cfg(not(target_arch = "wasm32"))]

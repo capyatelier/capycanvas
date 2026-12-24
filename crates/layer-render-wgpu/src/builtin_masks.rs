@@ -23,7 +23,7 @@ impl Masks {
                 .filter(|(id, _)| *id != WHITE_MASK_ASSET)
                 .map(|(id, generate)| Mask {
                     id: AssetId::from(id),
-                    pixels: Deferred::new(move || std::sync::Mutex::new(Some(generate(id)))),
+                    pixels: Deferred::independent(move || std::sync::Mutex::new(Some(generate(id)))),
                     requested: false,
                     uploaded: false,
                 })

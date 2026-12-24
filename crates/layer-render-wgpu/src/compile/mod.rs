@@ -184,7 +184,7 @@ impl Scope {
         let changed=self.with_queue(|q| {
             let demand=Demand {owner:self.0.id,generation,class};
             q.live(&demand) && recipe.error().is_none()
-                && q.submit(Key::Recipe(recipe.identity()),demand,recipe.async_pipeline(),||platform::pipeline(recipe.clone()))
+                && q.submit(Key::Recipe(recipe.identity()),demand,recipe.is_independent(),||platform::pipeline(recipe.clone()))
         });
         if changed {self.0.coordinator.notify_one();}
     }
