@@ -278,7 +278,8 @@ fn cold_object_thumbnails_and_retouch_reads_retry_until_exact_pixels_are_ready()
             assert_eq!(&thumbnail.bytes[offset..offset+4],&[255,0,0,255]);
         } else {
             let (target,view)=create_color_target(&r.device,extent,"prepared retouch read regression");
-            assert!(r.draw_retouch_source(&view,[0;2],extent,[1.;2],[0.;2]).unwrap());r.wait_idle().unwrap();
+            assert!(crate::test_support::wait_until("the retouch pipelines compile",||match r.draw_retouch_source(&view,[0;2],extent,[1.;2],[0.;2]) {
+                Err(GpuRasterError::NotReady)=>Err(()),result=>Ok(result.unwrap())}));r.wait_idle().unwrap();
             let pixels=crate::test_support::floats(&crate::layer_tests::page_bytes(&r,&target));
             close(pixels[32*256+32],[1.,0.,0.,1.]);
             assert_eq!(r.retouch.as_ref().unwrap().cached_pages(),1);

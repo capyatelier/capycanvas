@@ -1144,7 +1144,8 @@ impl WgpuRasterizer {
     /// `scale * p + offset`. The target is read as the stroke found it, over
     /// the references below it. Returns whether every page was ready; during
     /// a contact a page that is not stays transparent.
-    pub fn draw_retouch_source(
+    #[cfg(test)]
+    pub(crate) fn draw_retouch_source(
         &mut self,
         destination: &wgpu::TextureView,
         origin: [u32; 2],
@@ -1158,7 +1159,7 @@ impl WgpuRasterizer {
             &wgpu::CommandEncoderDescriptor { label: Some("retouch source") },
         );
         let mut retouch = self.retouch_sources();
-        let complete = retouch.encode_gather(self, destination, Gather { region, scale, offset, stroke: None }, &mut encoder);
+        let complete = if retouch.compiled() { retouch.encode_gather(self, destination, Gather { region, scale, offset, stroke: None }, &mut encoder) } else { Err(GpuRasterError::NotReady) };
         retouch.cache.drawn();
         self.retouch = Some(retouch);
         let complete = complete?;
