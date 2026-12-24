@@ -2152,6 +2152,7 @@ impl Cache {
     }
     pub(super) fn write_back(&mut self,r:&mut WgpuRasterizer,scene:&Scene,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
         self.end_contact(encoder);
+        if let Some(overview)=&mut self.overview {overview.write_back(r,scene,encoder)?;}
         let Some(window)=self.pixels.committed_root().map(|root|root.image().clone()) else {return Ok(());};
         let Some(frame)=self.pages.lock().unwrap().expected().cloned() else {return Ok(());};
         let cells=self.cells.get_mut().unwrap();
@@ -2450,6 +2451,7 @@ impl Cache {
     }
     pub(super) fn has_direct_cells(&self)->bool {
         self.cells.lock().unwrap().cells.iter().any(|cell|cell.shown.as_ref().is_some_and(|shown|shown.direct))
+            || self.overview.as_deref().is_some_and(Self::has_direct_cells)
     }
     pub(crate) fn hole_area(&self,visible:PixelRect)->PixelRect {
         let outside=if self.plan.bounds.intersect(visible)==visible {PixelRect::EMPTY}else {visible};
