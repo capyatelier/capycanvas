@@ -219,7 +219,10 @@ fn dab_at(i: u32) -> Dab {
         dab_packet.words[k + 4u], dab_packet.words[k + 5u], dab_packet.words[k + 6u]);
 }
 
-fn dispatched(z: u32) -> u32 { return dispatch[z >> 2u][z & 3u]; }
+fn lane_u32(v: vec4<u32>, k: u32) -> u32 {
+    return select(select(v.x, v.y, k == 1u), select(v.z, v.w, k == 3u), k >= 2u);
+}
+fn dispatched(z: u32) -> u32 { return lane_u32(dispatch[z >> 2u], z & 3u); }
 fn place(index: u32) -> vec2<i32> { return vec2<i32>(i32(index % ATLAS_SLOTS), i32(index / ATLAS_SLOTS)); }
 fn origin(index: u32) -> vec2<i32> { return place(index) * SLOT; }
 fn padded(index: u32) -> vec2<i32> { return place(index) * PITCH + 1; }
@@ -231,8 +234,10 @@ fn flag_stride_ro() -> u32 { return arrayLength(&tile_flags_ro) >> 3u; }
 fn flag_stride_rw() -> u32 { return arrayLength(&tile_flags) >> 3u; }
 
 fn neighbour(index: u32, step: vec2<i32>) -> u32 {
-    if step.x == 0 || step.y == 0 { return slots[index].axis[select(select(1u, 3u, step.y < 0), select(0u, 2u, step.x < 0), step.x != 0)]; }
-    return slots[index].diagonal[select(select(3u, 2u, step.x < 0), select(0u, 1u, step.x < 0), step.y > 0)];
+    if step.x == 0 || step.y == 0 {
+        return lane_u32(slots[index].axis, select(select(1u, 3u, step.y < 0), select(0u, 2u, step.x < 0), step.x != 0));
+    }
+    return lane_u32(slots[index].diagonal, select(select(3u, 2u, step.x < 0), select(0u, 1u, step.x < 0), step.y > 0));
 }
 
 struct Source { slot: u32, local: vec2<i32>, inside: bool }
@@ -354,7 +359,7 @@ fn within_dab(i: u32, pos: vec2<f32>, suction: bool) -> bool {
 
 fn dab_tile(index: u32) -> u32 {
     if index >= 4u * (dab_packet.info.z - dab_packet.info.y) { return 0u; }
-    return bitcast<vec4<u32>>(dab_packet.words[dab_packet.info.y + (index >> 2u)])[index & 3u];
+    return lane_u32(bitcast<vec4<u32>>(dab_packet.words[dab_packet.info.y + (index >> 2u)]), index & 3u);
 }
 
 fn group_contact(centre: vec2<f32>, pos: vec4<f32>, sweep: vec2<f32>) -> vec2<bool> {
@@ -3282,9 +3287,13 @@ fn blur4_edge(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7:
     return vec2<f32>(h1, h4);
 }
 
+fn bake_groups_at(i: u32) -> u32 {
+    return lane_u32(bake_batch.groups[i >> 2u], i & 3u);
+}
+
 @compute @workgroup_size(8, 8)
 fn reach_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
-    if bake_batch.groups[gid.z / 4u][gid.z % 4u] == 0u { return; }
+    if bake_groups_at(gid.z) == 0u { return; }
     let o = i32(id.x);
     let y = i32(id.y);
     if o >= PITCH || y >= REACH_ROWS { return; }
@@ -3324,7 +3333,7 @@ fn reach_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
 
 @compute @workgroup_size(8, 8)
 fn reach_v(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
-    if bake_batch.groups[gid.z / 4u][gid.z % 4u] == 0u { return; }
+    if bake_groups_at(gid.z) == 0u { return; }
     let x = i32(id.x);
     let o = i32(id.y);
     if x >= PITCH || o >= PITCH { return; }
@@ -3367,7 +3376,7 @@ fn reach_v(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
 
 @compute @workgroup_size(16)
 fn clear_reach_dirty(@builtin(local_invocation_index) lane: u32) {
-    if lane < bake_batch.info.x && bake_batch.groups[lane / 4u][lane % 4u] != 0u {
+    if lane < bake_batch.info.x && bake_groups_at(lane) != 0u {
         atomicStore(&tile_flags[bake_batch.tiles[lane].x], 0u);
     }
 }
@@ -3427,7 +3436,7 @@ fn bake_prep(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
     let py = i32(id.y);
     if px >= PITCH || py >= PITCH { return; }
     let batch_idx = gid.z;
-    let groups = bake_batch.groups[batch_idx / 4u][batch_idx % 4u];
+    let groups = bake_groups_at(batch_idx);
     let step_g = 16u / CELL_PX;
     let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * step_g;
     let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * step_g;
@@ -3451,7 +3460,7 @@ fn bake_prep_coarse(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
     let py = i32(id.y);
     if px >= PITCH || py >= PITCH { return; }
     let batch_idx = gid.z;
-    let groups = bake_batch.groups[batch_idx / 4u][batch_idx % 4u];
+    let groups = bake_groups_at(batch_idx);
     let step_g = 16u / CELL_PX;
     let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * step_g;
     let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * step_g;
@@ -3485,7 +3494,7 @@ fn bake_subcells(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgrou
     let py = i32(id.y);
     if px >= PITCH || py >= PITCH { return; }
     let batch_idx = gid.z;
-    let groups = bake_batch.groups[batch_idx / 4u][batch_idx % 4u];
+    let groups = bake_groups_at(batch_idx);
     let step_g = 16u / CELL_PX;
     let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * step_g;
     let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * step_g;
@@ -3555,7 +3564,7 @@ fn coverage_tap(h: Home, tile_g: vec2<i32>, sc: vec2<i32>) -> vec2<f32> {
 @compute @workgroup_size(16, 16)
 fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let index = baked.x;
-    let packed = bake_batch.groups[batch_index.x / 4u][batch_index.x % 4u];
+    let packed = bake_groups_at(batch_index.x);
     let start = select(vec2<u32>(packed & 255u, (packed >> 8u) & 255u) * 16u, vec2<u32>(0u), all(groups.xy == vec2<u32>(16u)));
     let pixel = vec2<i32>(id.xy + start);
     let bidx = batch_index.x;
@@ -3635,7 +3644,7 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
 @compute @workgroup_size(16, 16)
 fn bake_sample_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let bidx = batch_index.x;
-    let packed = bake_batch.groups[bidx / 4u][bidx % 4u];
+    let packed = bake_groups_at(bidx);
     let start = select(vec2<u32>(packed & 255u, (packed >> 8u) & 255u) * 16u, vec2<u32>(0u), all(groups.xy == vec2<u32>(16u)));
     let pixel = vec2<i32>(id.xy + start);
     let doc_px = vec2<i32>(baked.zw * 256u) + pixel;

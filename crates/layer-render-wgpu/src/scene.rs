@@ -57,7 +57,7 @@ pub(super) fn same_metadata(r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
     })
 }
 mod stack;
-mod fold;
+pub(crate) mod fold;
 pub(crate) mod windows;
 pub(super) use previews::FilterPreviews;
 pub(super) mod sources;

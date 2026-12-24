@@ -46,20 +46,24 @@ const RESOLVE_HARD_CUT: u32 = 262144u;
 const RESOLVE_RECURSIVE: u32 = 524288u;
 const RESOLVE_GAMMA_BLEND: u32 = 1048576u;
 
+fn lane_i32(v: vec4<i32>, k: u32) -> i32 {
+    return select(select(v.x, v.y, k == 1u), select(v.z, v.w, k == 3u), k >= 2u);
+}
+
 fn slot_at(tx: u32, ty: u32) -> i32 {
     let idx = ty * 6u + tx;
-    return params.slots[idx >> 2u][idx & 3u];
+    return lane_i32(params.slots[idx >> 2u], idx & 3u);
 }
 
 fn amount_slot_at(tx: u32, ty: u32) -> i32 {
     let idx = ty * 6u + tx;
-    return params.amount_slots[idx >> 2u][idx & 3u];
+    return lane_i32(params.amount_slots[idx >> 2u], idx & 3u);
 }
 
 fn preview_slot_at(local_u: vec2<u32>, preview_shift: u32) -> i32 {
     let du = local_u >> vec2<u32>(preview_shift);
     let idx = select((du.y >> 6u) * 2u + (du.x >> 6u), 0u, preview_shift >= 2u);
-    return params.preview_slots[idx];
+    return lane_i32(params.preview_slots, idx);
 }
 
 fn read_preview_sample(local_u: vec2<u32>, preview_shift: u32) -> vec4<f32> {

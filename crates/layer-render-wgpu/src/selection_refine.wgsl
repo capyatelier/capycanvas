@@ -49,8 +49,10 @@ fn previous_at(p: vec2<f32>) -> f32 {
     return select(value,1.-value,previous.info.x != 0u);
 }
 fn weight(d: i32) -> f32 {
-    let i=u32(abs(d));
-    return weights[i/4u][i%4u];
+    let i = u32(abs(d));
+    let v = weights[i >> 2u];
+    let k = i & 3u;
+    return select(select(v.x, v.y, k == 1u), select(v.z, v.w, k == 3u), k >= 2u);
 }
 fn inside(p: vec2<i32>) -> bool {
     return all(p >= vec2<i32>(params.area.xy)) && all(p < vec2<i32>(params.area.zw));

@@ -116,7 +116,10 @@ struct FineSlot {
 @group(0) @binding(39) var<storage, read_write> tile_flags: array<atomic<u32>>;
 @group(0) @binding(40) var linear_sampler: sampler;
 
-fn dispatched(z: u32) -> u32 { return dispatch[z >> 2u][z & 3u]; }
+fn lane_u32(v: vec4<u32>, k: u32) -> u32 {
+    return select(select(v.x, v.y, k == 1u), select(v.z, v.w, k == 3u), k >= 2u);
+}
+fn dispatched(z: u32) -> u32 { return lane_u32(dispatch[z >> 2u], z & 3u); }
 fn fine_place(slot: u32) -> vec2<i32> { return vec2<i32>(i32(slot % ATLAS_SLOTS), i32(slot / ATLAS_SLOTS)); }
 fn fine_origin(slot: u32) -> vec2<i32> { return fine_place(slot) * SLOT; }
 fn fine_padded(slot: u32) -> vec2<i32> { return fine_place(slot) * PITCH + 1; }
@@ -497,8 +500,10 @@ fn reaches(edges: u32, copy: i32) -> bool {
 }
 
 fn fine_neighbour(index: u32, step: vec2<i32>) -> u32 {
-    if step.x == 0 || step.y == 0 { return fine_slots[index].axis[select(select(1u, 3u, step.y < 0), select(0u, 2u, step.x < 0), step.x != 0)]; }
-    return fine_slots[index].diagonal[select(select(3u, 2u, step.x < 0), select(0u, 1u, step.x < 0), step.y > 0)];
+    if step.x == 0 || step.y == 0 {
+        return lane_u32(fine_slots[index].axis, select(select(1u, 3u, step.y < 0), select(0u, 2u, step.x < 0), step.x != 0));
+    }
+    return lane_u32(fine_slots[index].diagonal, select(select(3u, 2u, step.x < 0), select(0u, 1u, step.x < 0), step.y > 0));
 }
 
 fn copy_at(index: u32, local: vec2<i32>, edges: u32, copy: i32) -> vec2<i32> {

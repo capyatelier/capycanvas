@@ -19,6 +19,14 @@ FOLD_SLOT_BINDINGS
 @group(1) @binding(FOLD_TRANSFER) var<storage, read> transfer: array<vec2<f32>>;
 @group(2) @binding(0) var fold_output: texture_storage_2d<rgba32float, write>;
 
+fn lane_u32(v: vec4<u32>, k: u32) -> u32 {
+    return select(select(v.x, v.y, k == 1u), select(v.z, v.w, k == 3u), k >= 2u);
+}
+
+fn lane_f32(v: vec4<f32>, k: u32) -> f32 {
+    return select(select(v.x, v.y, k == 1u), select(v.z, v.w, k == 3u), k >= 2u);
+}
+
 fn fold_native(value: vec4<f32>) -> vec4<f32> {
     let samples = vec4<u32>(round(clamp(value, vec4(0.), vec4(1.)) * 255.));
     return native_associated(native_color(samples, u32(fold.integer_max), 65535u / u32(fold.integer_max)), true);
@@ -34,12 +42,12 @@ fn fold_layers(@builtin(global_invocation_id) id: vec3<u32>) {
     var raw = vec4(0.);
     var mask = 1.;
     for (var k = fold.backdrop; k < fold.count; k++) {
-        let role = fold.roles[k / 4u][k % 4u];
+        let role = lane_u32(fold.roles[k >> 2u], k & 3u);
         var value: vec4<f32>;
         switch k {
 FOLD_SLOT_CASES        }
         if (role & FOLD_NATIVE) != 0u { value = fold_native(value); }
-        if (role & FOLD_BASE) != 0u { raw = vec4(0.); mask = fold.coverage[k / 4u][k % 4u]; }
+        if (role & FOLD_BASE) != 0u { raw = vec4(0.); mask = lane_f32(fold.coverage[k >> 2u], k & 3u); }
         if (role & FOLD_MASK) != 0u {
             mask = mix(value.r, 1. - value.r, f32((role & FOLD_INVERTED) != 0u));
         } else if (role & FOLD_OVERLAY) != 0u {
@@ -51,7 +59,7 @@ FOLD_SLOT_CASES        }
             var color = raw;
             if (role & FOLD_CONTRIBUTION) != 0u { color = working_encode(value) + working_encode(raw) * (1. - value.a); }
             else if fold.convert != 0u { color = working_encode(raw); }
-            let src = color * mask * fold.opacity[k / 4u][k % 4u];
+            let src = color * mask * lane_f32(fold.opacity[k >> 2u], k & 3u);
             acc = src + acc * (1. - src.a);
         }
     }

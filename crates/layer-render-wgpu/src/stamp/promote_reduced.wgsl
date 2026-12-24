@@ -21,7 +21,9 @@ struct PromoteReducedSlot {
 
 fn neighbor_slot(slot_entry: PromoteReducedSlot, tx: u32, ty: u32) -> i32 {
     let idx = ty * 3u + tx;
-    return slot_entry.neighbors[idx >> 2u][idx & 3u];
+    let v = slot_entry.neighbors[idx >> 2u];
+    let k = idx & 3u;
+    return select(select(v.x, v.y, k == 1u), select(v.z, v.w, k == 3u), k >= 2u);
 }
 
 fn read_single(slot_entry: PromoteReducedSlot, cx: i32, cy: i32, per_slot: i32) -> f32 {

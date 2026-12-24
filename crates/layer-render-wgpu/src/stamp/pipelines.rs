@@ -249,7 +249,8 @@ fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
 }
 fn read_wet_amount(slot: u32, lx: u32, ly: u32) -> f32 {
     let q = preview_buf[slot * 512u + ly * 8u + (lx >> 3u)];
-    let word = q[(lx >> 1u) & 3u];
+    let k = (lx >> 1u) & 3u;
+    let word = select(select(q.x, q.y, k == 1u), select(q.z, q.w, k == 3u), k >= 2u);
     let pair = unpack2x16unorm(word);
     return select(pair.x, pair.y, (lx & 1u) != 0u);
 }
@@ -314,7 +315,9 @@ fn read_second_word(slot: u32, lx: u32, ly: u32) -> u32 {
 
 const SECOND_READ_WIDE: &str = r#"
 fn read_second_word(slot: u32, lx: u32, ly: u32) -> u32 {
-    return preview_buf[slot * 512u + ly * 8u + (lx >> 3u)][(lx >> 1u) & 3u];
+    let q = preview_buf[slot * 512u + ly * 8u + (lx >> 3u)];
+    let k = (lx >> 1u) & 3u;
+    return select(select(q.x, q.y, k == 1u), select(q.z, q.w, k == 3u), k >= 2u);
 }
 "#;
 
@@ -1439,12 +1442,21 @@ mod tests {
                         .map(|out| resolve_second_wgsl(layer_core::color::RgbSpace::Srgb, sampling, SECOND_IO[i], out))
                 })) {
                     let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{mode:?} filterable={filterable}: {e}"));
-                    naga::valid::Validator::new(
+                    let info = naga::valid::Validator::new(
                         naga::valid::ValidationFlags::all(),
                         naga::valid::Capabilities::all(),
                     )
                     .validate(&module)
                     .unwrap_or_else(|e| panic!("{mode:?} filterable={filterable}: {e}"));
+                    let hits = crate::shader_limits::tests::dynamic_buffer_vector_accesses(&module, &info, true);
+                    assert!(hits.is_empty(), "{mode:?} filterable={filterable}: dynamic vector access {hits:?}");
+                    if mode == StorageMode::ColorF32 && !filterable {
+                        assert_eq!(
+                            crate::shader_limits::tests::spirv_dynamic_buffer_vector_chains(&module, &info, "main"),
+                            0,
+                            "{mode:?}: emitted dynamic buffer-vector OpAccessChain in SPIR-V"
+                        );
+                    }
                 }
             }
             for src in [
@@ -1468,12 +1480,14 @@ mod tests {
                 wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 7),
             ] {
                 let module = naga::front::wgsl::parse_str(&src).unwrap();
-                naga::valid::Validator::new(
+                let info = naga::valid::Validator::new(
                     naga::valid::ValidationFlags::all(),
                     naga::valid::Capabilities::all(),
                 )
                 .validate(&module)
                 .unwrap();
+                let hits = crate::shader_limits::tests::dynamic_buffer_vector_accesses(&module, &info, true);
+                assert!(hits.is_empty(), "stamp shader uses dynamic vector access: {hits:?}");
             }
         }
     }

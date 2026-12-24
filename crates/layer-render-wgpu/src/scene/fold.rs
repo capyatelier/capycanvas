@@ -100,7 +100,7 @@ impl Fold {
     }
 }
 
-fn source() -> String {
+pub(crate) fn source() -> String {
     let bindings: String = (0..SLOTS).map(|slot| format!("@group(1) @binding({slot}) var slot{slot}: texture_2d<f32>;\n")).collect();
     let cases: String = (0..SLOTS).map(|slot| if slot + 1 < SLOTS { format!("            case {slot}u: {{ value = textureLoad(slot{slot}, p, 0); }}\n") }
         else { format!("            default: {{ value = textureLoad(slot{slot}, p, 0); }}\n") }).collect();

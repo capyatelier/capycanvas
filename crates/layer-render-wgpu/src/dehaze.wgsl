@@ -71,7 +71,7 @@ var<workgroup> counts:array<atomic<u32>,256>;
 }
 var<workgroup> totals:array<u32,256>;
 @compute @workgroup_size(256) fn rank_select(@builtin(local_invocation_index) lane:u32){
-    var count=0u;for(var group=0u;group<64u;group++){count+=a[group*64u+lane/4u][lane%4u];}totals[lane]=count;workgroupBarrier();
+    let k=lane&3u;var count=0u;for(var group=0u;group<64u;group++){let v=a[group*64u+(lane>>2u)];count+=select(select(v.x,v.y,k==1u),select(v.z,v.w,k==3u),k>=2u);}totals[lane]=count;workgroupBarrier();
     if lane!=0u{return;}var state=b[0];var extra=b[1];
     if p.aux.x==24u && p.aux.y==0u {var total=0u;for(var i=0u;i<256u;i++){total+=totals[i];}state.z=max(1u,(total+999u)/1000u);state.w=total;}
     var remaining=state.z;var selected=0u;

@@ -38,7 +38,7 @@ impl ValidatedModule {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -113,6 +113,189 @@ mod tests {
             assert_eq!(actual,wgpu::Limits {max_compute_workgroup_storage_size:expected,
                 ..wgpu::Limits::downlevel_defaults().using_resolution(supported.clone())});
             assert_eq!(actual.check_limits(&supported),storage>=16352);
+        }
+    }
+
+    pub(crate) fn dynamic_buffer_vector_accesses(
+        module: &naga::Module,
+        info: &naga::valid::ModuleInfo,
+        include_values: bool,
+    ) -> Vec<String> {
+        let mut hits = Vec::new();
+        let mut scan = |name: &str, function: &naga::Function, finfo: &naga::valid::FunctionInfo| {
+            for (_, expr) in function.expressions.iter() {
+                if let naga::Expression::Access { base, .. } = expr {
+                    match finfo[*base].ty.inner_with(&module.types) {
+                        naga::TypeInner::Pointer { base: pointee, space }
+                            if matches!(space, naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. })
+                                && matches!(module.types[*pointee].inner, naga::TypeInner::Vector { .. }) =>
+                        {
+                            hits.push(format!("{name}: {space:?} vector"));
+                        }
+                        naga::TypeInner::Vector { .. } if include_values => {
+                            hits.push(format!("{name}: vector value"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        for (handle, function) in module.functions.iter() {
+            scan(function.name.as_deref().unwrap_or("<fn>"), function, &info[handle]);
+        }
+        for (index, ep) in module.entry_points.iter().enumerate() {
+            scan(&ep.name, &ep.function, info.get_entry_point(index));
+        }
+        hits
+    }
+
+    pub(crate) fn spirv_dynamic_buffer_vector_chains(
+        module: &naga::Module,
+        info: &naga::valid::ModuleInfo,
+        entry: &str,
+    ) -> usize {
+        let pipeline = naga::back::spv::PipelineOptions {
+            shader_stage: naga::ShaderStage::Compute,
+            entry_point: entry.into(),
+        };
+        let options = naga::back::spv::Options { lang_version: (1, 3), ..Default::default() };
+        let (module, info) = naga::back::pipeline_constants::process_overrides(
+            module,
+            info,
+            Some((naga::ShaderStage::Compute, &pipeline.entry_point)),
+            &Default::default(),
+        )
+        .unwrap();
+        let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline)).unwrap();
+        let mut types = std::collections::HashMap::<u32, (u16, Vec<u32>)>::new();
+        let mut const_vals = std::collections::HashMap::<u32, u32>::new();
+        let mut ptr_types = std::collections::HashMap::<u32, u32>::new();
+        let mut count = 0usize;
+        let mut i = 5usize;
+        while i < words.len() {
+            let word = words[i];
+            let len = (word >> 16) as usize;
+            let op = (word & 0xFFFF) as u16;
+            let ops = &words[i + 1..i + len];
+            match op {
+                21..=32 => {
+                    types.insert(ops[0], (op, ops[1..].to_vec()));
+                }
+                43 if ops.len() >= 3 => {
+                    const_vals.insert(ops[1], ops[2]);
+                }
+                46 => {
+                    const_vals.insert(ops[1], 0);
+                }
+                55 | 59 => {
+                    ptr_types.insert(ops[1], ops[0]);
+                }
+                65 | 66 => {
+                    ptr_types.insert(ops[1], ops[0]);
+                    if let Some((32, ptr)) = types.get(&ops[0])
+                        && matches!(ptr[0], 2 | 12)
+                    {
+                        let mut cur = ptr_types
+                            .get(&ops[2])
+                            .and_then(|t| types.get(t))
+                            .map(|(_, p)| p[1]);
+                        for &idx_id in &ops[3..] {
+                            let Some(ty_id) = cur else { break };
+                            match types.get(&ty_id) {
+                                Some((23, vec_ops)) => {
+                                    if !const_vals.contains_key(&idx_id) {
+                                        count += 1;
+                                    }
+                                    cur = Some(vec_ops[0]);
+                                }
+                                Some((28 | 29, arr_ops)) => {
+                                    cur = Some(arr_ops[0]);
+                                }
+                                Some((30, members)) => {
+                                    cur = const_vals
+                                        .get(&idx_id)
+                                        .and_then(|&m| members.get(m as usize).copied());
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += len;
+        }
+        count
+    }
+
+    #[test]
+    fn shaders_avoid_dynamic_buffer_vector_indexing() {
+        let bad_uniform = ValidatedModule::parse("
+            struct P { slots: array<vec4<i32>, 9> }
+            @group(0) @binding(0) var<uniform> p: P;
+            @group(0) @binding(1) var<storage, read_write> out: array<i32>;
+            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                out[id.x] = p.slots[id.x >> 2u][id.x & 3u];
+            }
+        ").unwrap();
+        assert!(!dynamic_buffer_vector_accesses(&bad_uniform.module, &bad_uniform.info, false).is_empty());
+        assert!(spirv_dynamic_buffer_vector_chains(&bad_uniform.module, &bad_uniform.info, "main") > 0);
+
+        let bad_storage = ValidatedModule::parse("
+            struct S { axis: vec4<u32> }
+            @group(0) @binding(0) var<storage, read> s: array<S>;
+            @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                out[id.x] = s[0u].axis[id.x & 3u];
+            }
+        ").unwrap();
+        assert!(!dynamic_buffer_vector_accesses(&bad_storage.module, &bad_storage.info, false).is_empty());
+        assert!(spirv_dynamic_buffer_vector_chains(&bad_storage.module, &bad_storage.info, "main") > 0);
+
+        let fold_src = crate::compose_wgsl(&[
+            &crate::working_color::source(layer_core::color::RgbSpace::Srgb),
+            include_str!("scene_convert.wgsl"),
+            include_str!("native_tiles/validity.wgsl"),
+            include_str!("native_tiles/decode.wgsl"),
+            &crate::scene::fold::source(),
+        ]);
+        let mut shaders: Vec<(String, String, Option<&str>)> = vec![
+            ("scene_fold".into(), fold_src.into_owned(), Some("fold_layers")),
+            ("selection_refine".into(), include_str!("selection_refine.wgsl").into(), Some("feather_h")),
+            ("dehaze".into(), crate::dehaze::SOURCE.into(), Some("rank_select")),
+        ];
+        for pitch in [crate::watercolor::CellPitch::Fine, crate::watercolor::CellPitch::Coarse] {
+            let header = pitch.shader_header();
+            let sim_src = crate::compose_wgsl(&[
+                &header,
+                include_str!("paper_sample.wgsl"),
+                include_str!("selection_clip.wgsl"),
+                include_str!("watercolor/sim.wgsl"),
+                include_str!("watercolor/ribbon.wgsl"),
+            ]);
+            shaders.push((format!("watercolor/sim ({pitch:?})"), sim_src.into_owned(), Some("bake_prep")));
+            let coarse_src = format!("{header}\n{}", include_str!("watercolor/coarse.wgsl"));
+            shaders.push((format!("watercolor/coarse ({pitch:?})"), coarse_src, Some("carry_prep")));
+        }
+
+        for (label, src, spv_entry) in shaders {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&src)));
+            let hits = dynamic_buffer_vector_accesses(&module, &info, false);
+            assert!(hits.is_empty(), "{label} uses dynamic buffer vector indexing: {hits:?}");
+            if let Some(entry) = spv_entry {
+                assert_eq!(
+                    spirv_dynamic_buffer_vector_chains(&module, &info, entry),
+                    0,
+                    "{label} ({entry}) emits dynamic buffer-vector OpAccessChain in SPIR-V"
+                );
+            }
         }
     }
 }
