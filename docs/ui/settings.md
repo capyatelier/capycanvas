@@ -338,13 +338,14 @@ timing. The shared recognizer turns a tap into an
 action only when all of these hold:
 
 - Two to four fingers land without lifting in between.
-- Every finger stays within the tap allowance (the touch slop multiplied by the
-  finger count: 16, 24, or 32 pt at the default 8 pt slop) and does not start a
-  canvas pan, zoom, or rotation.
+- Every finger stays within the tap allowance of where it landed (the touch slop
+  multiplied by the finger count: 16, 24, or 32 pt at the default 8 pt slop),
+  including while the other fingers are still landing. A canvas pan, zoom, or
+  rotation starts after one touch slop and does not rule out the tap.
 - Every finger lifts within the 500 ms chord window.
 - No pen, picker, placement or stroke owns the canvas.
 
-A recognized tap restores any view jitter from its brief contacts. Hosts that
+A recognized tap restores the view its brief contacts moved. Hosts that
 cannot supply timestamps send `time_ns: 0`, which disables taps.
 
 Holding two or three fingers repeats the corresponding Undo or Redo binding

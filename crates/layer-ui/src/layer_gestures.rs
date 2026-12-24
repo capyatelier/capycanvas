@@ -15,7 +15,7 @@ impl LayerGesture {
         match intent {
             Intent::Tap(2) if first == last => Some(Self::Opacity(first)),
             Intent::Hold if first == last => Some(Self::Contents(first)),
-            Intent::Transform | Intent::QuickPinch { .. } if first != last
+            Intent::Transform | Intent::QuickPinch { .. } | Intent::Tap(2) if first != last
                 && pinch.is_some_and(|p| p.converged(slop, 0.55)) => Some(Self::Merge(first, last)),
             _ => None,
         }

@@ -403,7 +403,7 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
 }
 
 #[test]
-fn canvas_chords_scale_tap_slop_by_peak_count_while_keeping_hold_and_transform_strict() {
+fn canvas_chords_scale_tap_slop_by_peak_count_while_hold_and_transform_start_at_one_slop() {
     let ms = 1_000_000u64;
     let policy = Policy::logical(1.0);
 
@@ -451,12 +451,14 @@ fn canvas_chords_scale_tap_slop_by_peak_count_while_keeping_hold_and_transform_s
         assert_eq!(peak_after_lift.contact(2, Phase::Up, Some([600.0, 0.0]), 60 * ms, policy, true), expect, "peak after lift disp={disp}");
     }
 
-    let mut crossed_early = Contacts::default();
-    crossed_early.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
-    let _ = crossed_early.contact(1, Phase::Move, Some([9.0, 0.0]), 20 * ms, policy, true);
-    crossed_early.contact(2, Phase::Down, Some([200.0, 0.0]), 30 * ms, policy, true);
-    crossed_early.contact(1, Phase::Up, Some([9.0, 0.0]), 40 * ms, policy, true);
-    assert_eq!(crossed_early.contact(2, Phase::Up, Some([200.0, 0.0]), 50 * ms, policy, true), None, "earlier 1-finger crossing is never forgiven");
+    for (early, expect) in [(9.0, Some(Intent::Tap(2))), (15.9, Some(Intent::Tap(2))), (16.0, None)] {
+        let mut c = Contacts::default();
+        c.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+        let _ = c.contact(1, Phase::Move, Some([early, 0.0]), 20 * ms, policy, true);
+        c.contact(2, Phase::Down, Some([200.0, 0.0]), 30 * ms, policy, true);
+        c.contact(1, Phase::Up, Some([early, 0.0]), 40 * ms, policy, true);
+        assert_eq!(c.contact(2, Phase::Up, Some([200.0, 0.0]), 50 * ms, policy, true), expect, "first finger drifts {early} before the second lands");
+    }
 
     let custom = Policy { hold_ms: 400, double_tap_ms: 300, slop: 10.0 };
     for (disp, expect) in [(19.9, Some(Intent::Tap(2))), (20.0, None)] {
@@ -504,16 +506,16 @@ fn canvas_chords_scale_tap_slop_by_peak_count_while_keeping_hold_and_transform_s
     interleaved.contact(1, Phase::Up, Some([10.0, 0.0]), 40 * ms, policy, true);
     assert_eq!(interleaved.contact(2, Phase::Up, Some([200.0, 0.0]), 35 * ms, policy, true), Some(Intent::Tap(2)), "interleaved timestamps across IDs stay valid");
 
-    let mut pan_beats_quad = Contacts::default();
-    for id in 0..4u64 { pan_beats_quad.contact(id, Phase::Down, Some([100.0 * id as f32, 0.0]), (10 + id) * ms, policy, true); }
+    let mut drifting_quad = Contacts::default();
+    for id in 0..4u64 { drifting_quad.contact(id, Phase::Down, Some([100.0 * id as f32, 0.0]), (10 + id) * ms, policy, true); }
     let mut claimed = false;
     for id in 0..4u64 {
-        claimed |= pan_beats_quad.contact(id, Phase::Move, Some([100.0 * id as f32 + 9.0, 0.0]), (30 + id) * ms, policy, true) == Some(Intent::Transform);
+        claimed |= drifting_quad.contact(id, Phase::Move, Some([100.0 * id as f32 + 9.0, 0.0]), (30 + id) * ms, policy, true) == Some(Intent::Transform);
     }
     assert!(claimed, "coherent 9 pt pan must claim transform even on 4 fingers");
     let mut tap = None;
-    for id in 0..4u64 { tap = tap.or(pan_beats_quad.contact(id, Phase::Up, Some([100.0 * id as f32 + 9.0, 0.0]), (60 + id) * ms, policy, true)); }
-    assert_eq!(tap, None, "transform kills 4-finger tap below 4*s");
+    for id in 0..4u64 { tap = tap.or(drifting_quad.contact(id, Phase::Up, Some([100.0 * id as f32 + 9.0, 0.0]), (60 + id) * ms, policy, true)); }
+    assert_eq!(tap, Some(Intent::Tap(4)), "a started pan inside the tap allowance is still a tap");
 }
 
 #[test]
@@ -641,5 +643,52 @@ fn up_to_down_on_release_confirms_clean_lift_and_yields_to_drag_or_hold() {
         cleared.clear_seed();
         assert!(cleared.seed_key().is_none());
         assert_eq!(cleared.up(device, 2, [10.0, 10.0], 200 * ms, true), None);
+    }
+}
+
+fn play(fingers: usize, end_ms: u64, slop: f32, path: impl Fn(usize, f32) -> [f32; 2]) -> Vec<Intent> {
+    let policy = Policy { slop, ..Policy::logical(1.0) };
+    let mut c = Contacts::default();
+    let mut intents = Vec::new();
+    for ms in (0..=end_ms).step_by(8) {
+        for i in 0..fingers {
+            let land = 12 * i as u64;
+            if ms < land / 8 * 8 { continue; }
+            let phase = if ms == land / 8 * 8 { Phase::Down } else { Phase::Move };
+            intents.extend(c.contact(i as u64, phase, Some(path(i, ms as f32 / end_ms as f32)), (1_000 + ms) * 1_000_000 + i as u64, policy, true));
+        }
+    }
+    for i in 0..fingers {
+        intents.extend(c.contact(i as u64, Phase::Up, Some(path(i, 1.0)), (1_001 + end_ms) * 1_000_000 + i as u64, policy, true));
+    }
+    intents
+}
+
+#[test]
+fn a_multi_finger_tap_survives_whole_hand_drift_up_to_its_allowance_in_every_direction() {
+    type Path<'a> = Box<dyn Fn(usize, f32) -> [f32; 2] + 'a>;
+    for slop in [8.0, 24.0] {
+        for fingers in 2..=4 {
+            let home = |i: usize| [slop * 25.0 * i as f32, slop * 3.0 * (i % 2) as f32];
+            let middle = home(fingers - 1)[0] / 2.0;
+            for (share, taps) in [(0.6, true), (0.97, true), (1.03, false)] {
+                let drift = share * slop * fingers as f32;
+                let mut hands: Vec<(String, Path<'_>)> = Vec::new();
+                for degrees in (0..360).step_by(30) {
+                    let (sin, cos) = (degrees as f32).to_radians().sin_cos();
+                    hands.push((format!("together {degrees}°"), Box::new(move |i, u| [home(i)[0] + drift * u * cos, home(i)[1] + drift * u * sin])));
+                }
+                for (name, way) in [("apart", 1.0), ("closer", -1.0)] {
+                    hands.push((name.into(), Box::new(move |i, u| [home(i)[0] + way * drift * u * (home(i)[0] - middle).signum(), home(i)[1]])));
+                }
+                hands.push(("twist".into(), Box::new(move |i, u| [home(i)[0], home(i)[1] + drift * u * (home(i)[0] - middle).signum()])));
+                for (name, path) in hands {
+                    let intents = play(fingers, 160, slop, path);
+                    let tapped = intents.last() == Some(&Intent::Tap(fingers as u8));
+                    assert_eq!(tapped, taps, "{fingers} fingers {name}, {share} of the allowance, slop {slop}: {intents:?}");
+                    assert!(intents.contains(&Intent::Transform) || share < 0.97, "{fingers} fingers {name}: navigation keeps starting at one slop");
+                }
+            }
+        }
     }
 }

@@ -1924,6 +1924,44 @@ fn a_second_finger_after_the_hold_loupe_navigates_until_the_first_finger_moves()
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
+const FINGER_MODES: [FingerDrawing; 3] = [FingerDrawing::On, FingerDrawing::Off, FingerDrawing::MoveCanvas];
+
+fn hand(s: &mut UiSession<Recorder>, fingers: u64, start: u64, end: u64, path: impl Fn(u64, f32) -> [f32; 2]) {
+    for id in 0..fingers { finger(s, 10 + id, ContactPhase::Down, path(id, 0.), start + id * 10); }
+    for ms in (start + fingers * 10..end).step_by(8) {
+        for id in 0..fingers { finger(s, 10 + id, ContactPhase::Move, path(id, (ms - start) as f32 / (end - start) as f32), ms); }
+    }
+    for id in 0..fingers { finger(s, 10 + id, ContactPhase::Up, path(id, 1.), end + id * 10); }
+}
+
+#[test]
+fn a_tap_whose_whole_hand_drifts_undoes_once_and_puts_the_view_back() {
+    let home = |id: u64| [300. + 200. * id as f32, 400.];
+    for mode in FINGER_MODES {
+        for (drift, taps) in [(12., true), (15.5, true), (17., false)] {
+            for (way, step) in [("together", [[1., 0.]; 2]), ("up", [[0., -1.]; 2]), ("apart", [[-1., 0.], [1., 0.]]), ("twist", [[0., -1.], [0., 1.]])] {
+                let mut s = painted_session();
+                s.state.settings.finger_drawing = mode;
+                let (view, checkpoint) = (s.state.camera.view(), s.engine.checkpoint());
+                hand(&mut s, 2, 0, 120, |id, u| [0, 1].map(|axis| home(id)[axis] + drift * u * step[id as usize][axis]));
+                assert_eq!(s.engine.checkpoint() != checkpoint, taps, "{mode:?} {way} {drift}");
+                assert_eq!(s.state.camera.view() == view, taps, "{mode:?} {way} {drift}: only a tap puts the view back");
+                assert_eq!(s.command(CommandId::Redo).enabled, taps);
+            }
+        }
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = mode;
+        let (view, checkpoint) = (s.state.camera.view(), s.engine.checkpoint());
+        finger(&mut s, 10, ContactPhase::Down, home(0), 0);
+        finger(&mut s, 10, ContactPhase::Move, [312., 400.], 30);
+        finger(&mut s, 11, ContactPhase::Down, home(1), 60);
+        finger(&mut s, 10, ContactPhase::Up, [312., 400.], 110);
+        finger(&mut s, 11, ContactPhase::Up, home(1), 120);
+        assert_ne!(s.engine.checkpoint(), checkpoint, "{mode:?}: the first finger may drift before the second lands");
+        assert_eq!(s.state.camera.view(), view, "{mode:?}");
+    }
+}
+
 #[test]
 fn two_finger_tap_allows_12pt_single_member_drift_for_default_rebound_draw_and_disabled() {
     let mut default_undo = painted_session();

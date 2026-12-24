@@ -40,6 +40,19 @@ fn layer_two_finger_gestures_distinguish_actions_from_swipes() {
 }
 
 #[test]
+fn a_short_pinch_merges_neighbouring_rows_even_within_the_tap_allowance() {
+    for ms in [120, 400] {
+        let mut t = LayerTouches::default();
+        contact(&mut t, 1, ContactPhase::Down, [50., 50.], 10, 0);
+        contact(&mut t, 2, ContactPhase::Down, [50., 92.], 20, 10);
+        contact(&mut t, 1, ContactPhase::Move, [50., 62.], 10, ms - 20);
+        contact(&mut t, 2, ContactPhase::Move, [50., 80.], 20, ms - 10);
+        assert!(contact(&mut t, 1, ContactPhase::Up, [50., 62.], 10, ms).1.is_none());
+        assert_eq!(contact(&mut t, 2, ContactPhase::Up, [50., 80.], 20, ms + 10).1, Some(LayerGesture::Merge(10, 20)), "{ms} ms");
+    }
+}
+
+#[test]
 fn layer_gestures_reject_cancel_extra_contacts_surfaces_and_drag_pickup() {
     for case in 0..5 {
         let mut t = LayerTouches::default();

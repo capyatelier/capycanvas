@@ -267,7 +267,7 @@ struct Chord {
     first_up_ns: Option<u64>,
     peak: usize,
     moved: bool,
-    tap_moved: bool,
+    tap_travel: f32,
     disposition: Disposition,
     hold_ns: Option<u64>,
     pair_origin: Option<[[f32; 2]; 2]>,
@@ -279,6 +279,14 @@ struct Chord {
 
 impl Chord {
     fn timely(&self) -> bool { self.peak == 1 || self.joins_in_time(self.last_down_ns) }
+    fn open(&self) -> bool {
+        self.timely() && match self.disposition {
+            Disposition::Pending => true,
+            Disposition::Accepted(Intent::Transform | Intent::Drag(_)) => self.peak > 1,
+            _ => false,
+        }
+    }
+    fn within_tap_travel(&self, slop: f32) -> bool { self.tap_travel < self.peak as f32 * slop }
     fn joins_in_time(&self, down_ns: u64) -> bool { self.first_ns != 0 && down_ns.saturating_sub(self.first_ns) <= CHORD_NS }
 }
 
@@ -431,14 +439,12 @@ impl Contacts {
                 None
             }
             Some(ControlMotion::Eligible) => None,
-            Some(ControlMotion::Left | ControlMotion::Suppressed) => { (self.chord.moved, self.chord.tap_moved) = (true, true); None }
-            Some(ControlMotion::Drag(axis)) => { (self.chord.moved, self.chord.tap_moved) = (true, true); Some(axis) }
+            Some(ControlMotion::Left | ControlMotion::Suppressed) => { (self.chord.moved, self.chord.tap_travel) = (true, f32::INFINITY); None }
+            Some(ControlMotion::Drag(axis)) => { (self.chord.moved, self.chord.tap_travel) = (true, f32::INFINITY); Some(axis) }
             None => {
                 let axis = Axis::motion(origin, pos, policy.slop);
                 self.chord.moved |= axis.is_some();
-                let limit = if self.chord.peak > 1 { self.chord.peak as f32 * policy.slop } else { policy.slop };
-                let dist = (pos[0] - origin[0]).hypot(pos[1] - origin[1]);
-                self.chord.tap_moved |= !dist.is_finite() || dist >= limit;
+                self.chord.tap_travel = self.chord.tap_travel.max((pos[0] - origin[0]).hypot(pos[1] - origin[1]));
                 axis
             }
         };
@@ -530,7 +536,7 @@ impl Contacts {
         chord.first_up_ns = Some(first_up);
         chord.hold_ns = None;
         chord.scrub = None;
-        if !self.points.is_empty() || !chord.timely() || !matches!(chord.disposition, Disposition::Pending | Disposition::Accepted(Intent::Transform)) {
+        if !self.points.is_empty() || !chord.open() {
             return None;
         }
         if chord.peak == 2 && !chord.pair_broken {
@@ -541,7 +547,7 @@ impl Contacts {
             }
         }
         let within_time = control_tap || chord.last_ns.saturating_sub(chord.first_ns) <= CHORD_NS;
-        (chord.disposition == Disposition::Pending && !chord.tap_moved && (1..=4).contains(&chord.peak) && within_time)
+        (chord.within_tap_travel(policy.slop) && (1..=4).contains(&chord.peak) && within_time)
             .then_some(Intent::Tap(chord.peak as u8))
     }
 }
