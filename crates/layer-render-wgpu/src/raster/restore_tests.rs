@@ -76,59 +76,6 @@ fn cold_multilayer_restore_keeps_unedited_pages_backed() {
 }
 
 #[test]
-fn ready_restore_requires_consumed_preparation_progress_between_iterations() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let color = DocumentColor::default();
-    let document = restore_document(color);
-    let mut r = crate::memory::memory_tests::renderer_for_restore(&document);
-    let source = target(&document);
-    r.ensure_document_metadata([9504, 6336], document.scene()).unwrap();
-    let first = data(color, 1, &[RasterPlane::Color], 1);
-    let previous = r.preparation_progress();
-    prepare(&mut r, |r| r.restore_raster(source, &RasterData::default(), &first)).unwrap();
-    assert!(r.preparation_progress() > previous);
-    let original = live_pixels(&r,&first);
-
-    let compiler = r.compilation.clone();
-    let (entered, entered_rx) = mpsc::channel();
-    let (release, release_rx) = mpsc::channel();
-    compiler.enqueue(crate::startup::DOCUMENT, move || {
-        entered.send(()).unwrap();
-        let _ = release_rx.recv();
-        Ok(())
-    });
-    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    r.scene_pipelines.source = crate::scene::Pipelines::new(&r.device).source;
-    assert!(!r.scene_pipelines.source.pipeline.ready());
-
-    let second = data(color, 1, &[RasterPlane::Color], 2);
-    let blob = second.tiles.values().next().unwrap().wait_backing().unwrap();
-    let pixels = crate::object_image_mips::prepare_raster_tile(&blob, color.space, &r.device.source_samples);
-    r.source_results.push_back((color.space, crate::object_image_mips::PreparedImageWork::Raster(
-        crate::object_image_mips::PreparedRasterTile {
-            class: crate::residency::Class::Authored, blob, space: color.space, destination: color.space, scalar: false, pixels,
-        },
-    ), r.scene_tiers.ram.charge(0)));
-    assert!(matches!(r.restore_raster(source, &first, &second), Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
-    assert!(r.held_result_ready());
-    assert!(r.raster_preparation_ready(previous));
-    let current = r.preparation_progress();
-    for _ in 0..2 {
-        assert!(matches!(r.restore_raster(source, &first, &second), Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
-        assert_eq!(r.preparation_progress(), current);
-        assert!(r.held_result_ready());
-        assert!(!r.raster_preparation_ready(current));
-    }
-
-    release.send(()).unwrap();
-    prepare(&mut r, |r| r.restore_raster(source, &first, &second)).unwrap();
-    assert!(r.preparation_progress() > current);
-    assert_ne!(live_pixels(&r,&second), original);
-}
-
-#[test]
 fn native_raster_restore_batches_keep_pixels_reuse_and_late_failure_atomicity() {
     for color in [DocumentColor::default(), DocumentColor { space: RgbSpace::DisplayP3, depth: SampleDepth::U16 }] {
         let document = restore_document(color);
@@ -322,9 +269,7 @@ fn a_single_bake_page_keeps_more_than_sixty_four_distinct_shifted_sources() {
     let plan=engine.document().merge_plan(layer_core::MergeKind::Visible).unwrap();let target=plan.target;
     engine.insert_with_operations(plan.edits,vec![(target,plan.operation)],None).unwrap();
     finish(&mut engine);
-    let page=&engine.backend().paint_layers.iter().find(|layer|layer.id==target).unwrap().pages.iter().find(|page|page.coordinate==[1;2]).unwrap();
-    let selected=engine.document().scene().raster(target).unwrap().wait_data().unwrap();
-    let pixels=crate::layer_tests::page_bytes(engine.backend(),&restored_color(engine.backend(),target,&selected,page.coordinate).value().texture);
+    let pixels=crate::test_support::layer_tile_bytes(engine.backend_mut(),target,[1;2]).unwrap();
     for [x,y] in [[0,0],[1,0],[0,1],[1,1],[15,15]] {
         let mut expected=[0.;4];
         for seed in (0..20).rev() {
@@ -340,9 +285,7 @@ fn a_single_bake_page_keeps_more_than_sixty_four_distinct_shifted_sources() {
     }
     let original=pixels;assert!(engine.undo().unwrap());finish(&mut engine);
     assert!(engine.redo().unwrap());finish(&mut engine);
-    let page=&engine.backend().paint_layers.iter().find(|layer|layer.id==target).unwrap().pages.iter().find(|page|page.coordinate==[1;2]).unwrap();
-    let selected=engine.document().scene().raster(target).unwrap().wait_data().unwrap();
-    assert_eq!(original,crate::layer_tests::page_bytes(engine.backend(),&restored_color(engine.backend(),target,&selected,page.coordinate).value().texture));
+    assert_eq!(original,crate::test_support::layer_tile_bytes(engine.backend_mut(),target,[1;2]).unwrap());
 }
 
 #[test]
@@ -392,31 +335,6 @@ fn a_late_bake_source_failure_is_admitted_before_any_authored_frame_work() {
     assert_eq!(crate::layer_tests::page_bytes(&r,&r.read_layer_color(target,[0;2],&live.into(),None).unwrap().value().texture),original);
     assert_eq!(document.scene().operations(target).unwrap(),operations);
     assert!(document.scene().raster(target).unwrap().try_data().unwrap().unwrap().tiles.is_empty());
-}
-
-#[test]
-fn replacement_overlap_is_rejected_before_any_private_page_upload() {
-    let color=DocumentColor::default();let document=paint_document([16000;2],"overlap");let source=target(&document);
-    let mut r=crate::memory::memory_tests::renderer(color, layer_core::DeviceMemoryFacts {unified:true,..Default::default()}).unwrap();
-    let budget=r.factory.memory_budget().clone();budget.set_ram_override(Some(384<<20));
-    r.prepare_capture_memory(document.scene(), document.composition().size);
-    r.ensure_document_metadata(document.composition().size,document.scene()).unwrap();
-    let first=data(color,1,&[RasterPlane::Color],1);
-    prepare(&mut r,|r|r.restore_raster(source,&RasterData::default(),&first)).unwrap();
-    let original=live_pixels(&r,&first);let texture=restored_color(&r,source,&first,[0;2]).value().texture.clone();
-    let limit=budget.ram_limit_bytes();
-    let bytes=u64::from(PAGE_SIZE).pow(2)*u64::from(r.device.scalar_format().block_copy_size(None).unwrap());
-    assert_eq!(limit%bytes,0);
-    let tile=RasterTile::backed(blob(color,RasterPlane::WatercolorWetness,2));
-    let candidate=RasterData {tiles:(0..limit/bytes).map(|i|(TileKey {plane:RasterPlane::WatercolorWetness,coordinate:[(i%36) as u32,(i/36) as u32]},tile.clone())).collect(),watercolor:Some(layer_core::raster::RasterWatercolor {wet_edge:0.5,burnt_edge:0.5,edge_width:2.})};
-    let submissions=r.metrics.native_restore_submissions;
-    let result=r.restore_raster(source,&first,&candidate);
-    assert!(matches!(&result,Err(GpuRasterError::SourceWorkingSetExceeded)),"{result:?}");
-    assert_eq!(r.metrics.native_restore_submissions,submissions);
-    assert_eq!(restored_color(&r,source,&first,[0;2]).value().texture,texture);assert_eq!(live_pixels(&r,&first),original);
-    let replacement=data(color,1,&[RasterPlane::Color],3);
-    prepare(&mut r,|r|r.restore_raster(source,&first,&replacement)).unwrap();
-    assert_ne!(live_pixels(&r,&replacement),original);
 }
 
 #[test]

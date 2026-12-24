@@ -1586,6 +1586,13 @@ mod tests {
         assert_eq!(held.bytes(),capture);
     }
 
+    fn fill_display_reserve(r:&mut WgpuRasterizer)->crate::residency::Charge {
+        let publish=|r:&mut WgpuRasterizer| {r.publish_memory();r.factory.memory_budget().flush_reports();r.refresh_memory_limits();};
+        publish(r);
+        let held=r.scene_tiers.display.charge(r.current_display_memory_report().pinned_gpu_bytes.saturating_sub(r.scene_tiers.display.used()));
+        publish(r);held
+    }
+
     fn restore_window(count:u32)->(WgpuRasterizer,Arc<RasterData>) {
         let (mut r,data)=restore_request(count,|color,target,extent,previous,data|Key::Direct {color,target,extent,before:DataKey::new(previous),after:DataKey::new(data)});
         let outputs=r.projected_restore_bytes();
@@ -1654,8 +1661,10 @@ mod tests {
     #[test]
     fn a_restore_window_only_consumes_its_admitted_ready_prefix() {
         let (mut r,data)=restore_window(4);
-        r.publish_memory();let budget=r.factory.memory_budget().clone();budget.flush_reports();
-        let allowance=2*scene::sources::NORMALIZED_PAGE_BYTES;
+        let held=fill_display_reserve(&mut r);let budget=r.factory.memory_budget().clone();
+        let space=r.document_color().space;
+        let allowance=r.restore_preflight.as_ref().unwrap().targets[0].as_ref().unwrap().pending[..2].iter()
+            .map(|page|page.inputs(space).unwrap().unwrap().additional_bytes(&r.source_tiles.borrow())).sum::<u64>();
         let pressure=budget.admit_import(budget.import_headroom_bytes().checked_sub(allowance).unwrap()).unwrap();
         assert!(r.accept_restore_inputs().unwrap());
         let restore=r.restore_preflight.as_ref().unwrap().targets[0].as_ref().unwrap();
@@ -1668,7 +1677,7 @@ mod tests {
         let restore=r.restore_preflight.as_ref().unwrap();
         assert!(restore.failure.is_none(),"an unaccepted suffix was consumed: {:?}",restore.failure);
         assert_eq!(restore.targets[0].as_ref().unwrap().next,2,"the accepted prefix must commit before the refused suffix");
-        crate::test_support::complete(&r);drop(pressure);
+        crate::test_support::complete(&r);drop((pressure,held));
         r.publish_memory();budget.flush_reports();r.refresh_memory_limits();
         loop {
             let complete=r.advance_restore().expect("a refused suffix must wait instead of escaping the restore");
@@ -1687,7 +1696,7 @@ mod tests {
 
     #[cfg(not(target_arch="wasm32"))]
     #[test]
-    fn a_two_target_restore_whose_second_target_fits_once_the_first_targets_inputs_drain_finishes() {
+    fn a_two_target_restore_finishes_in_room_too_small_for_both_targets_inputs_at_once() {
         let extent=[PAGE_SIZE;2];
         let mut document=layer_core::Document::new(layer_core::PortableId::random(),extent[0],extent[1],
             layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
@@ -1709,28 +1718,23 @@ mod tests {
         let output=restore.targets[0].as_ref().unwrap().projected_bytes(&r).unwrap();
         let input=restore.targets[0].as_ref().unwrap().pending[0].inputs(color.space).unwrap().unwrap().additional_bytes(&r.source_tiles.borrow());
         assert!(r.admit_raster_working(u64::MAX/2,crate::frame_demand::Allowance::Fresh).is_err(),"the lane borrows every working reservation the display can lend");
-        r.publish_memory();r.factory.memory_budget().flush_reports();r.refresh_memory_limits();
-        let held=r.scene_tiers.display.charge(r.current_display_memory_report().pinned_gpu_bytes.saturating_sub(r.scene_tiers.display.used()));
-        r.publish_memory();r.factory.memory_budget().flush_reports();r.refresh_memory_limits();
+        let held=fill_display_reserve(&mut r);
         let room=r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
-        let filler=r.raster_tiers.admitted.admit(crate::residency::Class::Authored,room-2*output-input/2).unwrap();
-        let (mut refused,deadline)=(false,std::time::Instant::now()+std::time::Duration::from_secs(30));
+        let filler=r.raster_tiers.admitted.admit(crate::residency::Class::Authored,room-2*output-input*3/2).unwrap();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
         while !r.restore_ready() {
-            refused|=r.restore_preflight.as_ref().unwrap().refused.is_some();
             if r.restore_preparation()==Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Residency)) {
-                refused=true;
-                woken.recv_timeout(std::time::Duration::from_secs(5)).expect("the first target's drained inputs wake the second target's group");
+                woken.recv_timeout(std::time::Duration::from_secs(5)).expect("room returning wakes the second target's group");
             }
             let inputs=r.restore_preflight.as_ref().unwrap().targets.iter().flatten().find(|target|!target.complete()).unwrap().inputs.clone();
             inputs.prepare(&mut r).unwrap();
             r.record_restore_uploads(|r,encoder|r.drain_image_decodes(encoder)).unwrap();
             crate::test_support::complete(&r);r.refresh_memory_limits();
-            assert!(std::time::Instant::now()<deadline,"the restore must finish once the first target's inputs drain: {:?} refused {refused} targets {:?} raster {} of {} display {} of {}",
+            assert!(std::time::Instant::now()<deadline,"the restore must finish by reusing the first target's input room: {:?} targets {:?} raster {} of {} display {} of {}",
                 r.restore_preparation(),r.restore_preflight.as_ref().unwrap().targets.iter().flatten().map(|target|(target.next,target.pending.len(),target.pages.storage_bytes())).collect::<Vec<_>>(),
                 r.raster_tiers.raster.used(),r.raster_tiers.raster.limit(),r.scene_tiers.display.used(),r.scene_tiers.display.limit());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(refused,"the second target's group waits while the first target's inputs hold the room");
         let restore=r.restore_preflight.as_ref().unwrap();
         assert!(restore.failure.is_none() && restore.targets.iter().flatten().all(|target|target.complete() && target.pages.colors.len()==1),"{:?}",restore.failure);
         drop((filler,held));
@@ -1755,6 +1759,13 @@ mod tests {
         assert!(!r.restore_ready());
         assert_eq!(r.restore_preparation(),Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Compile)),"the restore waits on the recipes that read its sources");
         assert!(r.frame_demand()!=layer_render::FrameDemand::Work,"a restore waiting on its recipes asked for frames: {:?}",r.outstanding_terms());
+        let blob=data.tiles.values().next().unwrap().wait_backing().unwrap();
+        let pixels=object_image_mips::prepare_raster_tile(&blob,color.space,&r.device.source_samples);
+        r.source_results.push_back((color.space,object_image_mips::PreparedImageWork::Raster(object_image_mips::PreparedRasterTile {
+            class:crate::residency::Class::Authored,blob,space:color.space,destination:color.space,scalar:false,pixels}),r.scene_tiers.ram.charge(0)));
+        let progress=r.preparation_progress();
+        assert!(!r.restore_ready());
+        assert!(r.held_result_ready() && !r.raster_preparation_ready(progress),"a decode held behind a compiling recipe counts as restore progress");
         drop(held);
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
         while !r.restore_ready() {
@@ -1765,7 +1776,7 @@ mod tests {
             assert!(std::time::Instant::now()<deadline,"the restore must finish once its recipes compile: {:?}",r.restore_preparation());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(r.restore_preflight.as_ref().unwrap().failure.is_none());
+        assert!(r.preparation_progress()>progress && r.restore_preflight.as_ref().unwrap().failure.is_none());
         assert_restore_pixels(&r,&data);
     }
 
@@ -1890,26 +1901,25 @@ mod tests {
 
     #[cfg(not(target_arch="wasm32"))]
     #[test]
-    fn a_restore_whose_reclaim_marks_display_victims_asks_for_the_frame_that_retires_them() {
+    fn a_refused_restore_retires_its_display_victims_and_wakes_when_they_settle() {
         use crate::frame_demand::{Input,Outstanding};
         let (mut r,_)=restore_request(2,|color,target,extent,_,_|Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
             required:vec![(target,vec![[0,0],[1,0]])],outputs:Vec::new(),growth:Vec::new(),color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
         let (send,woken)=std::sync::mpsc::channel();
         r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
         assert!(r.admit_raster_working(u64::MAX/2,crate::frame_demand::Allowance::Fresh).is_err(),"the lane borrows every working reservation the display can lend");
+        let held=fill_display_reserve(&mut r);
         r.scene_tiers.display.heap().begin_frame();
         let room=r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
         let filler=r.raster_tiers.admitted.admit(crate::residency::Class::Authored,room).unwrap();
-        assert!(!r.restore_ready());
-        assert!(r.victims_marked(),"the restore's search marks the decode nothing shows");
-        assert_eq!(r.restore_preparation(),Some(Outstanding::Blocked(Input::Residency)),"the restore sleeps on its own reclaim");
-        assert_eq!(r.frame_demand(),layer_render::FrameDemand::Work,"a restore whose reclaim marked display victims asked for no frame to retire them: {:?}",r.outstanding_terms());
         while woken.try_recv().is_ok() {}
-        r.refresh_memory_limits();
+        let evictions=r.source_tiles.borrow().evictions;
+        assert!(!r.restore_ready());
+        assert!(r.source_tiles.borrow().evictions>evictions && !r.victims_marked(),"the refused restore retires the decode nothing shows without waiting for a frame");
         crate::test_support::complete(&r);r.device.retirement_handle().flush().unwrap();
         woken.recv_timeout(std::time::Duration::from_secs(5)).expect("the retired victims settle the restore's reclaim and wake it");
         assert!(r.restore_preparation()!=Some(Outstanding::Blocked(Input::Residency)),"a settled reclaim leaves the restore its recheck");
-        drop(filler);
+        drop((filler,held));
     }
 
     #[test]

@@ -666,6 +666,12 @@ pub(crate) fn wait_until<Done, Pending: fmt::Debug>(message: impl fmt::Display, 
     }
 }
 
+pub(crate) fn layer_tile_bytes(r: &mut WgpuRasterizer, target: SourceTarget, page: [u32; 2]) -> Option<Vec<u8>> {
+    let tile = submit_encoded(r, |r, encoder| query_ready(r, encoder, |r, encoder| r.raw_layer_tile(target, page, crate::residency::Class::Visible,
+        crate::frame_demand::Allowance::Fresh, encoder).map(|tile| tile.map(crate::source_access::Sampled::uncertified))));
+    tile.map(|tile| crate::layer_tests::page_bytes(r, &tile.texture))
+}
+
 pub(crate) fn submit_encoded<T>(r: &mut WgpuRasterizer,
     encode: impl FnOnce(&mut WgpuRasterizer, &mut crate::submission::CommandEncoder) -> T) -> T {
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
