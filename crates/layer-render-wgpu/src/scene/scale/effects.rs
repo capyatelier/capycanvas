@@ -1,8 +1,15 @@
 use super::*;
 
+fn capture_side(level: i32) -> u32 { if level <= 0 { PAGE_SIZE } else { 1 << level } }
+
 fn capture_frame<'a>(packet: FramePacket<'a>, target: &Target, regions: &[DocRect]) -> Result<(FramePacket<'a>, display_mips::Plan, Vec<PixelRect>, [i64; 2]), GpuRasterError> {
-    if target.plan.doc_bounds == DocRect::from(target.plan.bounds) {
-        return Ok((packet, target.plan, regions.iter().map(|region| region.in_frame(packet.document_extent)).collect(), [0; 2]));
+    let canvas = DocRect::from(PixelRect::full(packet.document_extent));
+    let reach = canvas.aligned(capture_side(target.plan.level));
+    let within = reach.intersect(target.plan.doc_bounds);
+    if within.min == target.plan.doc_bounds.min && regions.iter().all(|region| region.intersect(within) == *region) {
+        let covered = if target.plan.level > 0 { canvas } else { reach };
+        let plan = display_mips::Plan { bounds: reach.local(within), ..target.plan };
+        return Ok((packet, plan, regions.iter().map(|region| covered.local(*region)).collect(), [0; 2]));
     }
     let origin = target.plan.doc_bounds.min;
     let size = target.plan.doc_bounds.size()?;
@@ -147,8 +154,7 @@ impl Evaluator<'_> {
         let target = match output { Some(target) => target, None => self.target()? };
         let handle = *handles.last().unwrap();
         if !self.packet.scene.effect(handle).unwrap().program.fusion_boundary() {
-            let side = if target.plan.level <= 0 { PAGE_SIZE } else { 1 << target.plan.level as u32 };
-            let bounds = self.region.aligned(side).intersect(target.plan.doc_bounds);
+            let bounds = self.region.aligned(capture_side(target.plan.level)).intersect(target.plan.doc_bounds);
             self.capture_native_jobs(handle, &target, bounds)?;
         } else {
             if self.cache.exact_tile.is_none() {
