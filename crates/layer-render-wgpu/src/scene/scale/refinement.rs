@@ -305,7 +305,7 @@ impl Cache {
             let half=halves.contains(&cell.expression);
             let region=cell.plan().bounds;
             if index>=flying && (self.refused(r,region) || half && pivot.is_none()) {continue;}
-            if index>=flying && !half && let Some(wait)=self.pairing.awaits(region) {exact.blocks.push((cell,wait));continue;}
+            if index>=flying && !half && self.awaits_pair(region) {continue;}
             let allowance=if !owed && self.cell_allowance(r,region)==Allowance::Spent || half && pivot!=Some(Allowance::Fresh) {Allowance::Spent}else {Allowance::Fresh};
             if index>=flying && let Some(closed)=pass.closed.as_ref().filter(|closed|closed.applies(class(region),allowance)) {
                 match self.flight(region,closed) {

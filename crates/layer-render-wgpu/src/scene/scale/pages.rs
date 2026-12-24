@@ -1843,11 +1843,12 @@ impl Cell {
     }
 }
 #[derive(Default)]
-pub(super) struct Pairing {held:Vec<PixelRect>,live:Vec<(PixelRect,Option<crate::frame_demand::UnitWait>)>}
+pub(super) struct Pairing {held:Vec<PixelRect>,live:Vec<Awaited>}
+struct Awaited {area:PixelRect,wait:Option<crate::frame_demand::UnitWait>,waits:Vec<super::super::object_cache::ObjectWait>}
 impl Pairing {
-    pub(super) fn awaits(&self,region:PixelRect)->Option<Option<crate::frame_demand::UnitWait>> {
+    fn awaits(&self,region:PixelRect)->Option<&Awaited> {
         if self.held.contains(&region) {return None;}
-        self.live.iter().find(|(cell,_)|cell.intersect(region)==region).map(|(_,wait)|wait.clone())
+        self.live.iter().find(|cell|cell.area.intersect(region)==region)
     }
 }
 pub(super) type PlacedSource = (SourceTarget, SourceFrame, [u32; 2]);
@@ -2629,8 +2630,13 @@ impl Cache {
     pub(super) fn pairing(&self)->Pairing {
         let held=self.paired.iter().map(|pair|pair.region).collect();
         let live=self.cells().map_or_else(Vec::new,|(_,cells,_)|cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level)).filter(|(cell,_)|cell.live())
-            .map(|(cell,coordinate)|(bounds(coordinate,self.plan.level,self.plan.extent),cell.wait.clone())).collect());
+            .map(|(cell,coordinate)|Awaited {area:bounds(coordinate,self.plan.level,self.plan.extent),wait:cell.wait.clone(),waits:cell.waits.clone()}).collect());
         Pairing {held,live}
+    }
+    pub(super) fn awaits_pair(&self,region:PixelRect)->bool {
+        let Some(pair)=self.pairing.awaits(region) else {return false;};
+        self.block(region,pair.wait.clone());self.sleep(region,pair.waits.clone());
+        true
     }
     #[cfg(test)]
     pub(crate) fn overview_paired_count(&self)->usize {
@@ -5352,6 +5358,28 @@ mod stage2_tests {
         commit_page(&mut r,&mut store,&p32,Accuracy::Exact);
         assert!(store.get_with_accuracy(&p16,area,0,Accuracy::Exact,Class::Visible,false).is_none(),
             "stale working-format exact retains working-format selection and misses when 32F matches");
+    }
+
+    #[test]
+    fn a_tile_awaiting_its_overview_pair_sleeps_until_the_pair_wakes() {
+        use crate::frame_demand::Outstanding::Runnable;
+        let extent=[1024,512];
+        let document=super::super::tests::document_at(extent);
+        let (mut r,_)=query_tests::settled_view(&document);
+        let mut cache=r.scale_display.take().unwrap();
+        let region=bounds([0,0],cache.plan.level,extent);
+        {let mut cells=query_tests::table(&cache);cells.cells[0].shown=None;cells.cells[0].queue();}
+        let schedule=crate::schedule::Schedule::default();
+        let group=schedule.want(1,1,Class::Visible,true,crate::schedule::Closure {bytes:0,seats:0,seat:0},0);
+        let lease=r.scene_tiers.display.heap().lease(&Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        cache.sleep(region,vec![(lease,schedule.waiter(&group))]);
+        cache.pairing=cache.pairing();
+        query_tests::table(&cache).cells[0].waits.clear();
+        assert_eq!(cache.cells_demand(&r,true),Some(Runnable));
+        assert!(cache.awaits_pair(region));
+        assert_eq!(cache.cells_demand(&r,true),None,"nothing can draw the tile before its pair wakes");
+        drop(group);
+        assert_eq!(cache.cells_demand(&r,true),Some(Runnable));
     }
 
     #[test]
