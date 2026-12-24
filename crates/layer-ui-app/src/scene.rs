@@ -1142,149 +1142,198 @@ pub(crate) fn update_snapshot(
         }
     }
 
+    use layer_ui::gallery::{GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target, ScreenMode};
+
     let next_screen = next.gallery.screen;
-    if state.gallery_screen_last != Some(next_screen) {
-        let motion = CAPY_METRICS.motion.shared_element();
-        let fallback_resolved = state.layout.resolved.is_none().then(|| next.layout_input.resolve(state.last_viewport));
-        let resolved = state.layout.resolved.as_deref().or(fallback_resolved.as_ref());
-        let active = next.gallery.active_drawing.as_ref();
-        let hero_key = active.map(crate::textures::gallery_thumb_key).unwrap_or(0);
-        match (state.gallery_screen_last, next_screen) {
-            (None, layer_ui::gallery::ScreenMode::Canvas) => {
-                state.screen_switch.settle(ctk::ScreenTarget::Primary);
-            }
-            (None, layer_ui::gallery::ScreenMode::Gallery) => {
-                state.screen_switch.settle(ctk::ScreenTarget::Secondary);
-            }
-            (Some(layer_ui::gallery::ScreenMode::Gallery), layer_ui::gallery::ScreenMode::Canvas) => {
+    let motion = CAPY_METRICS.motion.shared_element();
+    let layout_resolved = state.layout.resolved.clone();
+    let fallback_resolved = layout_resolved.is_none().then(|| next.layout_input.resolve(state.last_viewport));
+    let resolved = layout_resolved.as_deref().or(fallback_resolved.as_ref());
+    let stale_snapshot = state.gallery_flight.is_some_and(|a| {
+        a.dispatch_seq.is_some_and(|seq| next.acked_action_seq < seq)
+            || a.serial.is_some_and(|s| next.gallery.flight.as_ref().is_some_and(|f| f.serial < s))
+    });
+
+    if state.gallery_screen_last.is_none() {
+        state.screen_switch.settle(if next_screen == ScreenMode::Canvas { ctk::ScreenTarget::Primary } else { ctk::ScreenTarget::Secondary });
+        if let Some(f) = next.gallery.flight.as_ref() { state.consumed_gallery_flight_serial = state.consumed_gallery_flight_serial.max(f.serial); }
+        state.clear_gallery_flight();
+        state.gallery_screen_last = Some(next_screen);
+        state.pending_full_redraw = true;
+    } else if !stale_snapshot {
+        let published = next.gallery.flight.as_ref().filter(|f| f.serial > state.consumed_gallery_flight_serial);
+        if let Some(active) = state.gallery_flight.as_mut() && active.serial.is_none()
+            && let Some(seq) = active.dispatch_seq && let Some(f) = published.filter(|f| f.dispatch_seq == Some(seq))
+        {
+            active.serial = Some(f.serial);
+        }
+
+        let reverse_open = |state: &mut HostState, consume_serial: Option<u64>| {
+            if let Some(serial) = consume_serial { state.consumed_gallery_flight_serial = state.consumed_gallery_flight_serial.max(serial); }
+            let key = state.gallery_flight.and_then(|f| f.key).map_or(0, layer_ui::gallery::DrawingKey::get);
+            let canvas = state.gallery_flight.map_or_else(|| Rect::from_size(state.last_viewport), |f| f.canvas_bounds.hero_rect(f.presented.is_some()));
+            if let Some(a) = state.gallery_flight.as_mut() { (a.serial, a.dispatch_seq, a.direction, a.phase) = (None, None, Dir::Close, Phase::Adopted); }
+            let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, key, false, true);
+            state.screen_switch.begin_close(key, canvas, tile_rect, reduced_motion, now_ns, motion);
+            state.pending_full_redraw = true;
+        };
+
+        match (state.gallery_screen_last.unwrap(), next_screen) {
+            (ScreenMode::Gallery, ScreenMode::Canvas) => {
                 components.clear_retired(&ComponentKey::Popups);
-                let flown_key = state.gallery_open.take().map_or(hero_key, |open| crate::textures::gallery_thumb_key(&open.target));
-                state.last_gallery_hero_key = hero_key;
-                let has_open_tab = |snap: &layer_ui::UiSnapshot, active_ref: &layer_ui::gallery::GalleryRef| {
-                    snap.gallery.items.iter().any(|item| {
-                        matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active_ref && d.open_tab.is_some())
-                    })
+                let open_flight = published.filter(|f| f.direction == Dir::Open && f.phase == Phase::Adopted);
+                let prev = state.gallery_flight;
+                let matched_open = prev.is_some_and(|p| p.direction == Dir::Open && open_flight.is_some_and(|f| p.serial == Some(f.serial)));
+                let key_val = open_flight.and_then(|f| f.target.key()).or_else(|| prev.filter(|p| p.direction == Dir::Open).and_then(|p| p.key));
+                let hero_key = key_val.map_or(0, layer_ui::gallery::DrawingKey::get);
+                let first_slot = open_flight.is_some_and(|f| matches!(f.target, Target::FirstSlot(_)));
+                let has_open_tab = |snap: &layer_ui::UiSnapshot, key: layer_ui::gallery::DrawingKey| {
+                    snap.gallery.items.iter().any(|item| matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if d.open_tab.is_some() && snap.gallery.key_for(&d.id) == Some(key)))
                 };
-                let already_open = active.is_some_and(|active_ref| {
-                    has_open_tab(&next, active_ref)
-                        && state.snapshot.as_deref().is_some_and(|prev| has_open_tab(prev, active_ref))
-                });
-                let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
-                let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
-                let reversing_same = hero_key != 0
-                    && state.screen_switch.has_layout_motion()
-                    && state.screen_switch.hero_key() == Some(flown_key);
-                if hero_key == 0 {
-                    state.transition_hero_presented = None;
-                    state.transition_hero_whole = None;
-                } else if !reversing_same {
-                    state.transition_hero_presented = None;
-                    state.transition_hero_whole = state
-                        .gallery_live_textures
-                        .peek(&hero_key)
-                        .copied()
-                        .or_else(|| state.gallery_thumbs.peek(&hero_key).map(|(_, tex, _)| *tex));
-                } else if state.transition_hero_whole != Some(live_whole_slot)
-                    && state.transition_hero_presented.map(|(tex, _)| tex) != Some(live_presented_slot)
-                {
-                    state.transition_hero_whole = state
-                        .gallery_live_textures
-                        .peek(&flown_key)
-                        .copied()
-                        .or_else(|| state.gallery_thumbs.peek(&flown_key).map(|(_, tex, _)| *tex));
-                }
-                let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
-                let press_scale = components.press_scale_at(&ComponentKey::Gallery, ("gallery-item", hero_key), now_ns);
-                let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true)
-                    .map(|r| r.scale_about_center(press_scale));
-                state.transition_hero_canvas_bounds = Some(bounds);
-                state.transition_hero_doc_aspect = active_document_size(state, Some(&next)).map(|[w, h]| w as f32 / h as f32);
-                if reversing_same && state.screen_switch.target() == ctk::ScreenTarget::Primary {
-                    state.screen_switch.retarget_open_canvas(bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, motion);
+                let already_open = key_val.is_some_and(|k| has_open_tab(&next, k) && state.snapshot.as_deref().is_some_and(|prev| has_open_tab(prev, k)));
+                let reversing = hero_key != 0 && state.screen_switch.has_layout_motion() && state.screen_switch.hero_key() == Some(hero_key);
+                let (presented, whole, retain_gen, pinned_thumb) = if hero_key == 0 {
+                    (None, None, 0, None)
+                } else if (matched_open || reversing) && let Some(p) = prev.filter(|p| p.presented.is_some() || p.whole.is_some()) {
+                    (p.presented, p.whole, p.retain_gen, state.gallery_flight_thumb.clone())
                 } else {
-                    state.screen_switch.begin_open(hero_key, tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), reduced_motion, now_ns, motion);
+                    let presented = (!reversing).then(|| open_flight.and_then(|f| f.presented)).flatten();
+                    let (whole, pinned) = open_flight.and_then(|f| f.whole).map(|w| (Some(w), None))
+                        .unwrap_or_else(|| key_val.map_or((None, None), |k| { let (t, _, p) = crate::gallery::item_picture(state, &next.gallery, k, false); (t, p) }));
+                    (presented, whole, crate::gallery::ActiveGalleryFlight::retain_gen_for(presented.is_some(), whole.is_some(), pinned.is_some(), next.gallery.texture_gen), pinned)
+                };
+                state.gallery_flight = None;
+                let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
+                let doc_aspect = open_flight.and_then(|f| f.canvas_size).or_else(|| active_document_size(state, Some(&next)))
+                    .filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32);
+                state.gallery_flight_thumb = pinned_thumb;
+                state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
+                    serial: open_flight.map(|f| f.serial), dispatch_seq: open_flight.and_then(|f| f.dispatch_seq), first_slot, presented, whole,
+                    canvas_size: open_flight.and_then(|f| f.canvas_size), paper_color: open_flight.and_then(|f| f.paper_color), doc_aspect, retain_gen,
+                    ..crate::gallery::ActiveGalleryFlight::new(Dir::Open, Phase::Adopted, key_val, bounds)
+                });
+                if (reversing || matched_open) && state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Primary {
+                    state.screen_switch.rebind_open(hero_key, bounds.hero_rect(presented.is_some()), now_ns, motion);
+                } else {
+                    let press_scale = components.press_scale_at(&ComponentKey::Gallery, ("gallery-item", hero_key), now_ns);
+                    let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, first_slot, true).map(|r| r.scale_about_center(press_scale));
+                    state.screen_switch.begin_open(hero_key, tile_rect, bounds.hero_rect(presented.is_some()), reduced_motion, now_ns, motion);
                 }
+                if open_flight.is_some_and(|f| f.ready) { state.screen_switch.note_primary_ready(now_ns); }
+                (state.gallery_screen_last, state.pending_full_redraw) = (Some(next_screen), true);
             }
-            (Some(layer_ui::gallery::ScreenMode::Canvas), layer_ui::gallery::ScreenMode::Gallery) => {
+            (ScreenMode::Canvas, ScreenMode::Gallery) => {
                 let departing = state.snapshot.clone().filter(|_| state.closing_document.is_some());
                 let source = departing.as_deref().unwrap_or(&next);
-                let active = source.gallery.active_drawing.as_ref();
-                let hero_key = active.map(crate::textures::gallery_thumb_key).unwrap_or(0);
-                state.last_gallery_hero_key = hero_key;
-                let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
-                let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
-                if hero_key == 0 {
-                    state.transition_hero_presented = None;
-                    state.transition_hero_whole = None;
-                } else {
-                    let has_live_presented =
-                        state.transition_hero_presented.map(|(tex, _)| tex) == Some(live_presented_slot);
-                    let has_live_whole = state.transition_hero_whole == Some(live_whole_slot);
-                    if !has_live_presented && !has_live_whole {
-                        state.transition_hero_presented = None;
-                        state.transition_hero_whole = state
-                            .gallery_live_textures
-                            .peek(&hero_key)
-                            .copied()
-                            .or_else(|| state.gallery_thumbs.peek(&hero_key).map(|(_, tex, _)| *tex));
-                    }
+                let close_flight = published.filter(|f| f.direction == Dir::Close && f.phase == Phase::Adopted);
+                let matched_close = state.gallery_flight.is_some_and(|p| p.direction == Dir::Close && close_flight.is_some_and(|f| p.serial == Some(f.serial)));
+                let key_val = close_flight.and_then(|f| f.target.key());
+                let hero_key = key_val.map_or(0, layer_ui::gallery::DrawingKey::get);
+                let clean_fallback = !state.snapshot.as_deref().unwrap_or(&next).document.document_file.modified && !source.document.document_file.modified;
+                let (presented, mut whole, capture_pending) = close_flight.map_or((None, None, false), |f| (f.presented, f.whole, f.capture_pending));
+                let mut pinned_thumb = None;
+                if presented.is_none() && whole.is_none() && let Some(k) = key_val {
+                    (whole, pinned_thumb) = resolve_close_fallback(state, &next.gallery, k, clean_fallback);
                 }
-                let at_slot_zero = active.is_some_and(|active_ref| {
-                    matches!(next.gallery.items.first(), Some(layer_ui::gallery::GalleryItem::Drawing(d)) if &d.id == active_ref)
-                });
-                if at_slot_zero && state.gallery_scroll.offset_y() > 0.0 {
+                let retain_gen = crate::gallery::ActiveGalleryFlight::retain_gen_for(presented.is_some(), whole.is_some(), pinned_thumb.is_some(), next.gallery.texture_gen);
+                if key_val.is_some_and(|k| next.gallery.items.first().and_then(|i| next.gallery.item_key(i)) == Some(k)) && state.gallery_scroll.offset_y() > 0.0 {
                     state.gallery_scroll.sync_offset(0.0, None);
                 }
                 let bounds = gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, true);
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
-                state.transition_hero_canvas_bounds = Some(bounds);
-                state.transition_hero_doc_aspect = active_document_size(state, Some(source)).map(|[w, h]| w as f32 / h as f32);
+                let doc_aspect = close_flight.and_then(|f| f.canvas_size).or_else(|| active_document_size(state, Some(source)))
+                    .filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32);
+                state.gallery_flight_thumb = pinned_thumb;
+                state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
+                    serial: close_flight.map(|f| f.serial), dispatch_seq: close_flight.and_then(|f| f.dispatch_seq), presented, whole, capture_pending, clean_fallback,
+                    canvas_size: close_flight.and_then(|f| f.canvas_size), paper_color: close_flight.and_then(|f| f.paper_color), doc_aspect, retain_gen,
+                    ..crate::gallery::ActiveGalleryFlight::new(Dir::Close, Phase::Adopted, key_val, bounds)
+                });
                 let close_reduced = reduced_motion || std::mem::take(&mut state.next_close_reduced);
-                state.screen_switch.begin_close(hero_key, bounds.hero_rect(state.transition_hero_presented.is_some()), tile_rect, close_reduced, now_ns, motion);
-                if state.transition_hero_pending {
-                    state.screen_switch.await_close_hero();
+                if matched_close && state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Secondary {
+                    state.screen_switch.retarget(tile_rect, bounds.hero_rect(presented.is_some()), now_ns, motion);
+                } else {
+                    state.screen_switch.begin_close(hero_key, bounds.hero_rect(presented.is_some()), tile_rect, close_reduced, now_ns, motion);
+                    if capture_pending { state.screen_switch.await_close_hero(); }
+                }
+                (state.gallery_screen_last, state.pending_full_redraw) = (Some(next_screen), true);
+            }
+            (ScreenMode::Canvas, ScreenMode::Canvas) => {
+                let adopted = published.filter(|f| f.direction == Dir::Open && f.phase == Phase::Adopted);
+                let pending_close = state.gallery_flight.is_some_and(|a| a.direction == Dir::Close && a.phase == Phase::Pending);
+                let superseded = state.screen_switch.is_animating() && state.screen_switch.target() == ctk::ScreenTarget::Primary
+                    && adopted.is_some_and(|f| state.gallery_flight.is_some_and(|a| a.serial.is_some_and(|s| f.serial > s)));
+                if pending_close || superseded {
+                    if let Some(f) = adopted.filter(|_| superseded) { state.consumed_gallery_flight_serial = state.consumed_gallery_flight_serial.max(f.serial); }
+                    state.screen_switch.settle(ctk::ScreenTarget::Primary);
+                    state.clear_gallery_flight();
+                    state.pending_full_redraw = true;
+                } else if state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Primary {
+                    let ready = adopted.is_some_and(|f| state.gallery_flight.is_some_and(|a| a.serial == Some(f.serial)) && f.ready);
+                    if ready { state.screen_switch.note_primary_ready(now_ns); }
+                    if ready || state.snapshot.as_deref().is_some_and(|prev| prev.camera != next.camera) {
+                        let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, true);
+                        let has_presented = state.gallery_flight.is_some_and(|f| f.presented.is_some());
+                        if let Some(flight) = state.gallery_flight.as_mut() { flight.canvas_bounds = bounds; }
+                        state.screen_switch.retarget_open_canvas(bounds.hero_rect(has_presented), now_ns, motion);
+                        state.pending_full_redraw = true;
+                    }
                 }
             }
-            _ => {}
+            (ScreenMode::Gallery, ScreenMode::Gallery) => {
+                if let Some(active) = state.gallery_flight.filter(|a| a.direction == Dir::Open && a.phase == Phase::Pending) {
+                    match published.filter(|f| f.direction == Dir::Open && active.serial.is_some_and(|s| f.serial >= s)) {
+                        Some(f) if f.phase == Phase::Pending => if let Some(a) = state.gallery_flight.as_mut() {
+                            (a.serial, a.paper_color) = (Some(f.serial), f.paper_color.or(a.paper_color));
+                            if let Some(new_key) = f.target.key() && a.key != Some(new_key) {
+                                a.key = Some(new_key);
+                                state.screen_switch.rebind_open(new_key.get(), a.canvas_bounds.hero_rect(a.presented.is_some()), now_ns, motion);
+                                state.pending_full_redraw = true;
+                            }
+                        },
+                        Some(f) if matches!(f.phase, Phase::Refused | Phase::Failed) => reverse_open(state, Some(f.serial)),
+                        Some(_) => {}
+                        None => reverse_open(state, None),
+                    }
+                } else if state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Secondary {
+                    let (mut redraw, mut hero_ready, mut resolve_empty) = (false, false, None);
+                    if let Some(f) = published.filter(|f| f.direction == Dir::Close && f.phase == Phase::Adopted)
+                        && let Some(active) = state.gallery_flight.as_mut().filter(|a| a.serial == Some(f.serial) && a.direction == Dir::Close)
+                    {
+                        active.paper_color = f.paper_color.or(active.paper_color);
+                        if let Some(tex) = f.whole && active.whole != Some(tex) {
+                            (active.whole, state.gallery_flight_thumb, redraw) = (Some(tex), None, true);
+                            if active.presented.is_none() { active.retain_gen = next.gallery.texture_gen; }
+                        }
+                        if active.capture_pending && !f.capture_pending {
+                            (active.capture_pending, hero_ready, redraw) = (false, true, true);
+                            if active.presented.is_none() && active.whole.is_none() && active.clean_fallback { resolve_empty = active.key; }
+                        }
+                    }
+                    if let Some(k) = resolve_empty {
+                        let (tex, thumb) = resolve_close_fallback(state, &next.gallery, k, true);
+                        if let Some(t) = thumb { state.gallery_flight_thumb = Some(t); }
+                        if let Some(a) = state.gallery_flight.as_mut() {
+                            if tex.is_some() { a.whole = tex; }
+                            a.retain_gen = crate::gallery::ActiveGalleryFlight::retain_gen_for(false, a.whole.is_some(), state.gallery_flight_thumb.is_some(), next.gallery.texture_gen);
+                        }
+                    }
+                    if hero_ready { state.screen_switch.note_close_hero_ready(now_ns); }
+                    state.pending_full_redraw |= redraw;
+                    if let Some(hero_key) = state.screen_switch.hero_key().filter(|&k| k != 0)
+                        && state.snapshot.as_deref().is_some_and(|prev| prev.gallery.items != next.gallery.items)
+                        && let Some(active) = state.gallery_flight
+                    {
+                        if next.gallery.items.first().and_then(|i| next.gallery.item_key(i)).map(layer_ui::gallery::DrawingKey::get) == Some(hero_key) && state.gallery_scroll.offset_y() > 0.0 {
+                            state.gallery_scroll.sync_offset(0.0, None);
+                        }
+                        let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
+                        state.screen_switch.retarget(tile_rect, active.canvas_bounds.hero_rect(active.presented.is_some()), now_ns, motion);
+                        state.pending_full_redraw = true;
+                    }
+                }
+            }
         }
-        state.gallery_screen_last = Some(next_screen);
-        state.pending_full_redraw = true;
-    } else if next_screen == layer_ui::gallery::ScreenMode::Canvas && state.screen_switch.has_layout_motion()
-        && state.screen_switch.target() == ctk::ScreenTarget::Primary && state.snapshot.as_deref().is_some_and(|prev| prev.camera != next.camera)
-    {
-        let bounds = gallery_canvas_bounds(state, Some(&next), state.layout.resolved.as_deref(), state.last_viewport, state.last_scale, true);
-        state.transition_hero_canvas_bounds = Some(bounds);
-        state.screen_switch.retarget_open_canvas(bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, CAPY_METRICS.motion.shared_element());
-        state.pending_full_redraw = true;
-    } else if next_screen == layer_ui::gallery::ScreenMode::Gallery
-        && state.screen_switch.has_layout_motion()
-        && state.screen_switch.target() == ctk::ScreenTarget::Secondary
-        && state.last_gallery_hero_key != 0
-        && state.snapshot.as_deref().is_some_and(|prev| prev.gallery.items != next.gallery.items)
-        && let Some(bounds) = state.transition_hero_canvas_bounds
-    {
-        let hero_key = state.last_gallery_hero_key;
-        let at_slot_zero = matches!(
-            next.gallery.items.first(),
-            Some(item) if item.picture().is_some_and(|(id, _)| crate::textures::gallery_thumb_key(id) == hero_key)
-        );
-        if at_slot_zero && state.gallery_scroll.offset_y() > 0.0 {
-            state.gallery_scroll.sync_offset(0.0, None);
-        }
-        let tile_rect = gallery_tile_paper_rect(state, Some(&next), state.layout.resolved.as_deref(), state.last_viewport, hero_key, false, false);
-        state.screen_switch.retarget(tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, CAPY_METRICS.motion.shared_element());
-        state.pending_full_redraw = true;
-    }
-    if let Some(open) = state.gallery_open.take_if(|open| {
-        next.acked_action_seq >= open.ack_floor
-            && next_screen == layer_ui::gallery::ScreenMode::Gallery
-            && next.gallery.opening.as_ref() != Some(&open.target)
-    }) {
-        let key = crate::textures::gallery_thumb_key(&open.target);
-        let canvas = state.transition_hero_canvas_bounds.map_or_else(|| Rect::from_size(state.last_viewport), |b| b.hero_rect(state.transition_hero_presented.is_some()));
-        let tile_rect = gallery_tile_paper_rect(state, Some(&next), state.layout.resolved.as_deref(), state.last_viewport, key, false, true);
-        state.screen_switch.begin_close(key, canvas, tile_rect, reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
-        state.pending_full_redraw = true;
     }
 
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
@@ -1321,17 +1370,18 @@ pub(crate) fn build_scene_inner(
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
     let motion_tokens = CAPY_METRICS.motion.shared_element();
     if viewport != prev_viewport && state.screen_switch.has_layout_motion() {
-        let hero_key = state.last_gallery_hero_key;
-        let use_live = snapshot.as_deref().is_some_and(|s| state.gallery_open.as_ref().is_none_or(|o| s.gallery.active_drawing.as_ref() == Some(&o.target)));
+        let hero_key = state.screen_switch.hero_key().unwrap_or(0);
+        let use_live = snapshot.as_deref().is_some_and(|s| state.pending_open().is_none_or(|o| s.gallery.active_key() == o.key));
         let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, use_live);
-        let fallback_slot_zero = snapshot.as_deref().is_some_and(|s| s.gallery.active_drawing.is_none());
+        let fallback_slot_zero = state.gallery_flight.is_some_and(|f| f.first_slot);
         let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, hero_key, fallback_slot_zero, false);
-        state.transition_hero_canvas_bounds = Some(bounds);
-        state.screen_switch.retarget(tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, motion_tokens);
+        let has_presented = state.gallery_flight.is_some_and(|f| f.presented.is_some());
+        if let Some(flight) = state.gallery_flight.as_mut() { flight.canvas_bounds = bounds; }
+        state.screen_switch.retarget(tile_rect, bounds.hero_rect(has_presented), now_ns, motion_tokens);
     }
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
     if !switch_sample.active {
-        state.transition_hero_doc_aspect = None;
+        state.settle_gallery_flight();
     }
     if !switch_sample.active && let Some(closing) = state.closing_document.take() {
         state.snapshot = Some(closing.latest);
@@ -1362,7 +1412,7 @@ pub(crate) fn build_scene_inner(
     );
     let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
     let transition_backdrop = if switch_sample.active
-        && (switch_sample.target == ctk::ScreenTarget::Secondary || state.gallery_open.is_some())
+        && (switch_sample.target == ctk::ScreenTarget::Secondary || state.pending_open().is_some())
         && captured_owner != Some(ComponentKey::Gallery)
     {
         ctk::Presence::Live
@@ -1384,27 +1434,18 @@ pub(crate) fn build_scene_inner(
     let hero_progress = switch_sample.hero_progress;
     let hero_doc_aspect = active_document_size(state, snapshot.as_deref())
         .map(|[w, h]| w as f32 / h as f32)
-        .or(state.transition_hero_doc_aspect);
+        .or_else(|| state.gallery_flight.and_then(|f| f.doc_aspect));
     let hero_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.hero_opacity);
     let hero_backing = switch_sample.hide_live_canvas.then(|| {
-        snapshot
-            .as_deref()
-            .filter(|_| state.gallery_open.is_none())
-            .and_then(|s| s.gallery.active_paper_color)
+        state.gallery_flight.and_then(|f| f.paper_color)
+            .or_else(|| snapshot.as_deref().filter(|_| state.pending_open().is_none()).and_then(|s| s.gallery.active_paper_color))
             .map_or(theme.gallery_tokens().preview_paper, ctk_scene::Color)
     });
     let gallery_hidden_hero_index = if switch_sample.active && switch_sample.hides_tile && hero_frame.is_some() {
-        snapshot.as_deref().and_then(|snap| {
-            snap.gallery
-                .items
-                .iter()
-                .position(|item| item.picture().is_some_and(|(id, _)| switch_sample.hero_key == Some(crate::textures::gallery_thumb_key(id))))
-                .or_else(|| {
-                    let active = snap.gallery.active_drawing.as_ref()?;
-                    snap.gallery.items.iter().position(|item| {
-                        matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active)
-                    })
-                })
+        switch_sample.hero_key.filter(|&key| key != 0).and_then(|hero_key| {
+            snapshot.as_deref()?.gallery.items.iter().position(|item| {
+                snapshot.as_deref().and_then(|s| s.gallery.item_key(item)).map(layer_ui::gallery::DrawingKey::get) == Some(hero_key)
+            })
         })
     } else {
         None
@@ -1536,11 +1577,11 @@ pub(crate) fn build_scene_inner(
     let on_gallery = snapshot.as_deref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Gallery);
     let on_canvas = snapshot.as_deref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas);
     let reveal_uncovers_rails = is_phone && theme.uses_glass() && !reduced
-        && state.transition_hero_presented.is_none()
+        && state.gallery_flight.is_none_or(|f| f.presented.is_none())
         && switch_sample.target == ctk::ScreenTarget::Primary && switch_sample.show_primary
         && !switch_sample.has_layout_motion() && !switch_sample.awaits_primary && !switch_sample.hide_live_canvas
         && switch_sample.hero_opacity <= POLICY_RAIL_REVEAL_HERO_OPACITY;
-    let rail_covering = on_gallery || state.gallery_open.is_some() || (switch_sample.active && !reveal_uncovers_rails)
+    let rail_covering = on_gallery || state.pending_open().is_some() || (switch_sample.active && !reveal_uncovers_rails)
         || launch.is_some() || (theme.uses_glass() && !state.glass_ready);
     let rail_ready = on_canvas && !rail_covering && switch_sample.target == ctk::ScreenTarget::Primary;
     motion_settled |= state.phone.rail_reveal.sync(rail_covering, rail_ready, now_ns, reduced || !is_phone, CAPY_METRICS.motion.popup());
@@ -1834,14 +1875,14 @@ pub(crate) fn build_scene_inner(
             (
                 hero_progress.to_bits(),
                 hero_doc_aspect.map(f32::to_bits),
-                state.transition_hero_presented.map(|(t, p)| (t, p.map(f32::to_bits))),
-                state.transition_hero_whole,
+                state.gallery_flight.and_then(|f| f.presented).map(|(t, p)| (t, p.map(f32::to_bits))),
+                state.gallery_flight.and_then(|f| f.whole),
                 state.navigator_generation,
                 state.navigator_handoff,
-                state.transition_hero_canvas_bounds.map(|b| (
-                    b.clip_rect.to_array().map(f32::to_bits),
-                    b.paper_rect.map(|r| r.to_array().map(f32::to_bits)),
-                    b.rotated_paper.map(|(r, a)| (r.to_array().map(f32::to_bits), a.to_bits())),
+                state.gallery_flight.map(|f| (
+                    f.canvas_bounds.clip_rect.to_array().map(f32::to_bits),
+                    f.canvas_bounds.paper_rect.map(|r| r.to_array().map(f32::to_bits)),
+                    f.canvas_bounds.rotated_paper.map(|(r, a)| (r.to_array().map(f32::to_bits), a.to_bits())),
                 )),
             ),
         ),
@@ -1921,7 +1962,7 @@ pub(crate) fn build_scene_inner(
     let canvas_interactive = snapshot.as_deref().is_some_and(|snap| {
         !state.workspace_close_recovery_open && snap.command_search.is_none()
             && layer_ui::pending_close_confirm(&snap.host.requests).is_none()
-            && !crate::overlays::modal_open(snap) && !zen_hidden && state.gallery_open.is_none()
+            && !crate::overlays::modal_open(snap) && !zen_hidden && state.pending_open().is_none()
     });
     let policy = components.gesture_policy();
     scene.hit_regions.8 = if canvas_interactive
@@ -2025,13 +2066,19 @@ pub(crate) fn build_scene_inner(
     scene.hit_regions.9 = presented_content_dismissal.map(Box::new);
     let sheet_extent = resolved_owned.as_deref().and_then(|r| r.phone.as_ref())
         .and_then(|phone| state.phone.sheet.built_extent(phone, state.phone.keyboard_focused, now_ns));
+    let gallery_texture_gen = snapshot.as_deref().map(|s| s.gallery.texture_gen).into_iter()
+        .chain(state.gallery_flight.map(|f| f.retain_gen))
+        .chain(state.closing_document.as_ref().map(|c| c.shown.gallery.texture_gen.min(c.latest.gallery.texture_gen)))
+        .filter(|&g| g != 0)
+        .min()
+        .unwrap_or(0);
     state.layout = Arc::new(crate::host::LayoutTree {
         theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, usable_viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None,
-        semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal,
+        semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal, gallery_texture_gen,
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(
@@ -2069,18 +2116,28 @@ pub(crate) fn build_scene_inner(
     }
 }
 
+fn resolve_close_fallback(state: &HostState, gallery: &layer_ui::gallery::GalleryView, key: layer_ui::gallery::DrawingKey, clean: bool) -> (Option<u64>, Option<layer_ui::gallery::GalleryThumb>) {
+    if let Some(live) = gallery.live_texture(key).or_else(|| gallery.borrowed_whole(key)) { return (Some(live), None); }
+    if !clean { return (None, None); }
+    let (tex, _, thumb) = crate::gallery::item_picture(state, gallery, key, false);
+    (tex, thumb)
+}
+
 pub(crate) fn active_document_size(state: &HostState, snap: Option<&UiSnapshot>) -> Option<[u32; 2]> {
-    let size = match &state.gallery_open {
+    let size = match state.pending_open() {
         Some(open) => open.canvas_size,
         None => {
             let s = snap?;
-            s.gallery.active_canvas_size.or_else(|| {
-                let active = s.gallery.active_drawing.as_ref()?;
-                s.gallery.items.iter().find_map(|item| match item {
-                    layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active => d.canvas_size,
-                    _ => None,
+            s.gallery
+                .active_canvas_size
+                .or_else(|| s.gallery.flight.as_ref().and_then(|f| f.canvas_size))
+                .or_else(|| {
+                    let active = s.gallery.active_key()?;
+                    s.gallery.items.iter().find_map(|item| match item {
+                        layer_ui::gallery::GalleryItem::Drawing(d) if s.gallery.key_for(&d.id) == Some(active) => d.canvas_size,
+                        _ => None,
+                    })
                 })
-            })
         }
     };
     size.filter(|&[w, h]| w > 0 && h > 0)
@@ -2180,13 +2237,21 @@ pub(crate) fn gallery_tile_paper_rect(
     }
     let snap = snap?;
     let slot_index = (hero_key != 0)
-        .then(|| snap.gallery.items.iter().position(|item| item.picture().is_some_and(|(id, _)| crate::textures::gallery_thumb_key(id) == hero_key)))
+        .then(|| {
+            snap.gallery.items.iter().position(|item| {
+                snap.gallery.item_key(item).map(layer_ui::gallery::DrawingKey::get) == Some(hero_key)
+            })
+        })
         .flatten()
         .or(fallback_slot_zero.then_some(0))?;
     let spec = gallery_layout(state, snap, resolved, viewport, snap.gallery.items.len().max(slot_index + 1));
     let slot_size = snap.gallery.items.get(slot_index).and_then(|item| item.picture()?.1).filter(|&[w, h]| w > 0 && h > 0);
     let aspect = active_document_size(state, Some(snap)).or(slot_size).map(|[w, h]| w as f32 / h as f32);
-    Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect))
+    let rect = spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect);
+    if !fallback_slot_zero && !spec.scroll_viewport.is_empty() && rect.intersect(spec.scroll_viewport).is_empty() {
+        return None;
+    }
+    Some(rect)
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {

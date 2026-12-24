@@ -545,7 +545,7 @@ fn pending_tiles_list_until_their_saved_drawing_supersedes_them() {
     let caps = GalleryCapabilities::default();
     let mut state = GalleryState { listed: true, ..Default::default() };
 
-    let pending_id = GalleryRef::pending(FolderId::primary(), 7);
+    let pending_id = GalleryRef::pending(FolderId::primary(), DrawingKey::new(7).unwrap());
     assert!(pending_id.is_pending());
     state.pending_drawings.push(GalleryDrawing {
         id: pending_id.clone(),

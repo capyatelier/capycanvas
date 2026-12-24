@@ -39,6 +39,8 @@ pub use trash::{
 use crate::{ContextMenu, ContextMenuItem, FluentArgs, Localizer, MessageId, Platform, UiAction};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
 pub const GALLERY_FOLDER_NAME: &str = "Capy Canvas";
 pub const SIDEBAR_WIDTH: f32 = 248.0;
@@ -120,12 +122,48 @@ pub struct GalleryRef {
     pub entry: GalleryEntryId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DrawingKey(NonZeroU64);
+
+impl DrawingKey {
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) { Some(value) => Some(Self(value)), None => None }
+    }
+    pub const fn get(self) -> u64 { self.0.get() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GalleryFlightDirection { Open, Close }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GalleryFlightPhase { Pending, Adopted, Refused, Failed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GalleryFlightTarget { Card(DrawingKey), FirstSlot(DrawingKey), Missing, LiveCanvas }
+
+impl GalleryFlightTarget {
+    pub const fn key(self) -> Option<DrawingKey> {
+        match self { Self::Card(k) | Self::FirstSlot(k) => Some(k), Self::Missing | Self::LiveCanvas => None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GalleryFlight {
+    pub serial: u64, pub dispatch_seq: Option<u64>, pub direction: GalleryFlightDirection,
+    pub target: GalleryFlightTarget, pub phase: GalleryFlightPhase,
+    pub presented: Option<(u64, [f32; 4])>, pub whole: Option<u64>, pub capture_pending: bool,
+    pub canvas_size: Option<[u32; 2]>, pub paper_color: Option<[f32; 4]>, pub instance: Option<u64>, pub ready: bool,
+}
+
+impl GalleryFlight {
+    pub const fn new(serial: u64, dispatch_seq: Option<u64>, direction: GalleryFlightDirection, target: GalleryFlightTarget, phase: GalleryFlightPhase) -> Self {
+        Self { serial, dispatch_seq, direction, target, phase, presented: None, whole: None, capture_pending: false, canvas_size: None, paper_color: None, instance: None, ready: false }
+    }
+}
+
 impl GalleryRef {
-    pub fn pending(folder: FolderId, tab_id: u64) -> Self {
-        Self {
-            folder,
-            entry: GalleryEntryId(format!(".pending-{tab_id}.capy")),
-        }
+    pub fn pending(folder: FolderId, key: DrawingKey) -> Self {
+        Self { folder, entry: GalleryEntryId(format!(".pending-{}.capy", key.get())) }
     }
 
     pub fn is_pending(&self) -> bool {
@@ -883,10 +921,28 @@ pub struct GalleryView {
     pub active_canvas_size: Option<[u32; 2]>,
     pub active_paper_color: Option<[f32; 4]>,
     pub opening: Option<GalleryRef>,
+    #[serde(skip)]
+    pub ref_keys: Arc<BTreeMap<GalleryRef, DrawingKey>>,
+    #[serde(skip)]
+    pub live_textures: BTreeMap<DrawingKey, u64>,
+    #[serde(skip)]
+    pub flight: Option<GalleryFlight>,
+    #[serde(skip)]
+    pub texture_gen: u64,
     pub files: GalleryFiles,
 }
 
 impl GalleryView {
+    pub fn key_for(&self, id: &GalleryRef) -> Option<DrawingKey> { self.ref_keys.get(id).copied() }
+    pub fn active_key(&self) -> Option<DrawingKey> { self.active_drawing.as_ref().and_then(|id| self.key_for(id)) }
+    pub fn item_key(&self, item: &GalleryItem) -> Option<DrawingKey> {
+        match item { GalleryItem::Drawing(d) => self.key_for(&d.id), GalleryItem::Importable(f) => self.key_for(&f.id), GalleryItem::Stack(_) => None }
+    }
+    pub fn live_texture(&self, key: DrawingKey) -> Option<u64> { self.live_textures.get(&key).copied() }
+    pub fn borrowed_whole(&self, key: DrawingKey) -> Option<u64> {
+        self.flight.as_ref().filter(|f| f.direction == GalleryFlightDirection::Close && f.target.key() == Some(key)).and_then(|f| f.whole)
+    }
+
     pub fn title(&self) -> &str {
         self.path.last().map_or("", |segment| segment.label.as_str())
     }
@@ -2227,6 +2283,10 @@ impl GalleryState {
             active_canvas_size: None,
             active_paper_color: None,
             opening: None,
+            ref_keys: Arc::new(BTreeMap::new()),
+            live_textures: BTreeMap::new(),
+            flight: None,
+            texture_gen: 0,
             files: self.files,
         }
     }

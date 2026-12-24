@@ -59,6 +59,9 @@ impl<L> InputLayouts<L> {
     }
 
     pub fn presented_seq(&self) -> u64 { self.presented }
+    pub fn retained(&self) -> impl Iterator<Item = &Arc<L>> {
+        self.submitted.iter().map(|(_, layout)| layout).chain(self.captures.iter().flatten().map(|(_, layout)| layout))
+    }
     pub fn presented(&self) -> Option<&Arc<L>> { if self.presented == 0 { None } else { self.at(self.presented) } }
     pub fn captured(&self) -> Option<&Arc<L>> {
         ContactLane::PRIORITY

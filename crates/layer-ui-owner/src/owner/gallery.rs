@@ -18,9 +18,12 @@ use layer_host::gallery::{
     ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile, ThumbImage, ThumbMeta, cloud_state_allows_read, premultiply_rgba,
 };
 use layer_render_wgpu::snapshot::SnapshotGpu;
+#[cfg(test)]
+use layer_ui::gallery::GalleryEntryId;
 use layer_ui::gallery::{
-    CloudState, DocumentOrigin, FolderId, GalleryAccessState, GalleryAction, GalleryCapabilities,
-    GalleryDrawing, GalleryEntryId, GalleryImportBatchResult, GalleryImportFileKind, GalleryImportable,
+    CloudState, DocumentOrigin, DrawingKey, FolderId, GalleryAccessState, GalleryAction, GalleryCapabilities,
+    GalleryDrawing, GalleryFlight, GalleryFlightDirection, GalleryFlightPhase, GalleryFlightTarget,
+    GalleryImportBatchResult, GalleryImportFileKind, GalleryImportable,
     GalleryImportFileOutcome, GalleryImportProgressState, GalleryImportSummaryState,
     GalleryLeaveAction, GalleryRef, GalleryRoute, GallerySaveSchedule, GallerySaveTrigger,
     GalleryState, GalleryThumb, GalleryView, GalleryWriteDisposition, MAX_SEEN_IMPORT_REPORTS_BYTES,
@@ -33,7 +36,7 @@ use layer_ui::{
     GallerySaveToken, Localizer, MessageId, UiAction, UiChange,
 };
 use layer_ui_app::TextureNamespace;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -173,6 +176,7 @@ pub(crate) enum GalleryDone {
     },
     Saved {
         write_id: u64,
+        key: DrawingKey,
         tab_id: u64,
         identity: DocumentIdentity,
         checkpoint: u64,
@@ -184,17 +188,19 @@ pub(crate) enum GalleryDone {
         preview_thumb: Option<GalleryDecodedThumb>,
     },
     Opened {
+        ticket: OpenTicket,
         target: GalleryRef,
         reload_tab: Option<(u64, DocumentIdentity)>,
         open_report: bool,
-        result: Result<Box<OpenedGalleryDrawing>, String>,
+        result: Result<Box<OpenedGalleryDrawing>, Option<String>>,
     },
     OpenChecked {
+        ticket: OpenTicket,
         target: GalleryRef,
         tab_id: u64,
         tab_identity: DocumentIdentity,
         open_report: bool,
-        action: OpenConflictAction,
+        action: Option<OpenConflictAction>,
     },
     Mutated {
         result: Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>,
@@ -204,8 +210,9 @@ pub(crate) enum GalleryDone {
     },
     ImportChosen(Result<FileChoice, ServiceError>, MessageId),
     ListedFileOpened {
+        ticket: OpenTicket,
         file: GalleryImportable,
-        result: Result<FileHandle, String>,
+        result: Result<FileHandle, Option<String>>,
     },
     ImportStep {
         batch_id: u64,
@@ -429,6 +436,7 @@ impl DocumentIdentity {
 }
 
 struct CapturedGalleryWrite {
+    key: DrawingKey,
     tab_id: u64,
     identity: DocumentIdentity,
     capture: layer_core::authored::ArtworkCapture,
@@ -450,11 +458,18 @@ struct CapturedGalleryWrite {
 
 struct LeavingTile {
     modified_ms: u64,
-    original_saved: Option<(GalleryRef, u64)>,
+    original_saved_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenTicket {
+    serial: u64,
+    private: bool,
+}
+
+type HeldOpen = (OpenTicket, GalleryRef, Option<(u64, DocumentIdentity)>, bool);
+
 enum HeldRead {
-    Open { target: GalleryRef, open_report: bool },
     Duplicate { targets: Vec<GalleryRef>, dest_folder: FolderId },
     Share(Vec<GalleryRef>),
 }
@@ -462,13 +477,13 @@ enum HeldRead {
 impl HeldRead {
     fn targets(&self) -> &[GalleryRef] {
         match self {
-            Self::Open { target, .. } => std::slice::from_ref(target),
             Self::Duplicate { targets, .. } | Self::Share(targets) => targets,
         }
     }
 }
 
 struct InFlightWrite {
+    key: DrawingKey,
     identity: DocumentIdentity,
     target: Option<GalleryRef>,
     original_name: String,
@@ -492,11 +507,12 @@ enum GalleryTabTarget {
 }
 
 struct GalleryTab {
+    key: DrawingKey,
     identity: DocumentIdentity,
     last_revision: u64,
     target: GalleryTabTarget,
     schedule: GallerySaveSchedule,
-    live_key: Option<u64>,
+    live_texture: Option<(u64, u64)>,
     psd_first_save_source: Option<String>,
     pending_psd_first_save_notice: bool,
     pending_psd_mark_seen: bool,
@@ -504,17 +520,19 @@ struct GalleryTab {
 
 impl GalleryTab {
     fn pending(
+        key: DrawingKey,
         identity: DocumentIdentity,
         last_revision: u64,
         stack: Option<String>,
         schedule: GallerySaveSchedule,
     ) -> Self {
         Self {
+            key,
             identity,
             last_revision,
             target: GalleryTabTarget::Pending { stack },
             schedule,
-            live_key: None,
+            live_texture: None,
             psd_first_save_source: None,
             pending_psd_first_save_notice: false,
             pending_psd_mark_seen: false,
@@ -522,6 +540,7 @@ impl GalleryTab {
     }
 
     fn saved(
+        key: DrawingKey,
         identity: DocumentIdentity,
         last_revision: u64,
         id: GalleryRef,
@@ -529,11 +548,12 @@ impl GalleryTab {
         schedule: GallerySaveSchedule,
     ) -> Self {
         Self {
+            key,
             identity,
             last_revision,
             target: GalleryTabTarget::Saved { id, saved_meta },
             schedule,
-            live_key: None,
+            live_texture: None,
             psd_first_save_source: None,
             pending_psd_first_save_notice: false,
             pending_psd_mark_seen: false,
@@ -581,19 +601,47 @@ impl GalleryTab {
         }
     }
 
-    fn tile_ref(&self, tab_id: u64, save_folder: &FolderId) -> GalleryRef {
+    fn tile_ref(&self, save_folder: &FolderId) -> GalleryRef {
         match &self.target {
             GalleryTabTarget::Saved { id, .. } => id.clone(),
-            GalleryTabTarget::Pending { .. } => GalleryRef::pending(save_folder.clone(), tab_id),
+            GalleryTabTarget::Pending { .. } => GalleryRef::pending(save_folder.clone(), self.key),
         }
     }
+}
 
-    fn live_key_mut(&mut self) -> &mut Option<u64> {
-        &mut self.live_key
+struct GallerySlotPool {
+    next: u64,
+    generation: u64,
+    free: Vec<u64>,
+    retired: VecDeque<(u64, u64)>,
+}
+
+impl GallerySlotPool {
+    fn new() -> Self { Self { next: 1, generation: 1, free: Vec::new(), retired: VecDeque::new() } }
+
+    fn alloc(&mut self) -> u64 {
+        let slot = self.free.pop().unwrap_or_else(|| {
+            let slot = self.next;
+            self.next = self.next.checked_add(1).filter(|&n| n < (1 << 24)).unwrap_or(1);
+            slot
+        });
+        TextureNamespace::GalleryLive.texture(slot)
     }
 
-    fn take_live_key(&mut self) -> Option<u64> {
-        self.live_key.take()
+    fn retire(&mut self, id: u64) {
+        self.generation += 1;
+        self.retired.push_back((self.generation, id));
+    }
+
+    fn reclaim(&mut self, before_gen: u64, host: &crate::capy_app::SharedHostTextures) -> bool {
+        let (base, mut changed) = (TextureNamespace::GalleryLive.texture_base(), false);
+        while self.retired.front().is_some_and(|&(g, _)| g <= before_gen) {
+            let (_, id) = self.retired.pop_front().unwrap();
+            host.remove_extra(id);
+            self.free.push(id - base);
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -606,7 +654,7 @@ enum Launch {
 enum ImportFinish {
     Summary,
     Quiet,
-    Open { tile: Option<GalleryRef> },
+    Open(Option<(OpenTicket, GalleryRef)>),
 }
 
 struct ActiveGalleryImport {
@@ -643,13 +691,18 @@ pub(super) struct OwnerGallery {
     pub(super) state: GalleryState,
     capabilities: GalleryCapabilities,
     tabs: HashMap<u64, GalleryTab>,
-    live_slots: HashMap<PortableId, u64>,
-    next_live_slot: u64,
+    next_key: u64,
+    ref_keys: Arc<BTreeMap<GalleryRef, DrawingKey>>,
+    pub(super) pending_new: Option<(Option<String>, DrawingKey)>,
+    slots: GallerySlotPool,
+    next_flight_serial: u64,
+    flight: Option<GalleryFlight>,
+    private_open: Option<u64>,
+    opening_target: Option<GalleryRef>,
+    held_open: Option<HeldOpen>,
     in_flight_writes: HashMap<u64, InFlightWrite>,
     next_write_id: u64,
     departed_size: Option<DepartedCanvasSize>,
-    closing_hero: Option<(u64, PortableId)>,
-    opening: Option<GalleryRef>,
     held_reads: Vec<HeldRead>,
     wanted_thumbs: HashMap<u64, u64>,
     pending_thumbs: VecDeque<GalleryThumb>,
@@ -667,9 +720,7 @@ pub(super) struct OwnerGallery {
     next_poll_ns: u64,
     launch: Launch,
     canvas_idle: bool,
-    canvas_reveal: bool,
     glass_ready: bool,
-    pub(super) pending_new_stack: Option<Option<String>>,
     device_name: String,
     snapshot_gpu: Option<SnapshotGpu>,
     seen_import_reports: SeenImportReports,
@@ -718,13 +769,18 @@ impl OwnerGallery {
             state,
             capabilities,
             tabs: HashMap::new(),
-            live_slots: HashMap::new(),
-            next_live_slot: 1,
+            next_key: 1,
+            ref_keys: Arc::new(BTreeMap::new()),
+            pending_new: None,
+            slots: GallerySlotPool::new(),
+            next_flight_serial: 1,
+            flight: None,
+            private_open: None,
+            opening_target: None,
+            held_open: None,
             in_flight_writes: HashMap::new(),
             next_write_id: 1,
             departed_size: None,
-            closing_hero: None,
-            opening: None,
             held_reads: Vec::new(),
             wanted_thumbs: HashMap::new(),
             pending_thumbs: VecDeque::new(),
@@ -742,9 +798,7 @@ impl OwnerGallery {
             next_poll_ns: 0,
             launch: Launch::Waiting,
             canvas_idle: false,
-            canvas_reveal: false,
             glass_ready: true,
-            pending_new_stack: None,
             device_name: resolve_device_name(),
             snapshot_gpu: None,
             seen_import_reports: SeenImportReports::default(),
@@ -791,13 +845,101 @@ impl OwnerGallery {
         self.launch = Launch::Decided;
     }
 
-    fn live_texture_id(&mut self, document_id: PortableId) -> u64 {
-        let slot = *self.live_slots.entry(document_id).or_insert_with(|| {
-            let next = self.next_live_slot;
-            self.next_live_slot = self.next_live_slot.wrapping_add(1).max(1);
-            next
-        });
-        TextureNamespace::GalleryLive.texture(slot)
+    fn alloc_drawing_key(&mut self) -> DrawingKey {
+        let raw = self.next_key;
+        self.next_key = raw.checked_add(1).expect("DrawingKey exhausted");
+        DrawingKey::new(raw).expect("nonzero DrawingKey")
+    }
+
+    fn next_flight_serial(&mut self) -> u64 {
+        let serial = self.next_flight_serial;
+        self.next_flight_serial = serial.checked_add(1).expect("flight serial exhausted");
+        serial
+    }
+
+    fn bind_ref(&mut self, reference: GalleryRef, key: DrawingKey) {
+        if self.ref_keys.get(&reference) != Some(&key) { Arc::make_mut(&mut self.ref_keys).insert(reference, key); }
+    }
+
+    fn ensure_ref_key(&mut self, reference: &GalleryRef) -> DrawingKey {
+        if let Some(&key) = self.ref_keys.get(reference) { return key; }
+        let key = self.alloc_drawing_key();
+        Arc::make_mut(&mut self.ref_keys).insert(reference.clone(), key);
+        key
+    }
+
+    fn rebind_ref(&mut self, old: &GalleryRef, new: GalleryRef, key: DrawingKey) {
+        if self.ref_keys.get(old) == Some(&key) && old != &new {
+            let map = Arc::make_mut(&mut self.ref_keys);
+            map.remove(old);
+            map.insert(new, key);
+        } else {
+            self.bind_ref(new, key);
+        }
+    }
+
+    fn sync_ref_keys(&mut self) {
+        let folder = self.state.save_folder_id();
+        let listed: Vec<GalleryRef> = self.state.drawings.iter().map(|d| d.id.clone())
+            .chain(self.state.pending_drawings.iter().map(|d| d.id.clone()))
+            .chain(self.state.importables.iter().map(|f| f.id.clone())).collect();
+        for reference in &listed {
+            if !self.ref_keys.contains_key(reference) {
+                let key = self.alloc_drawing_key();
+                Arc::make_mut(&mut self.ref_keys).insert(reference.clone(), key);
+            }
+        }
+        let live: HashSet<GalleryRef> = listed.into_iter()
+            .chain(self.tabs.values().map(|t| t.tile_ref(&folder)))
+            .chain(self.pending_new.as_ref().map(|(_, k)| GalleryRef::pending(folder.clone(), *k)))
+            .chain(self.in_flight_writes.values().flat_map(|w| {
+                w.target.clone().into_iter()
+                    .chain(std::iter::once(GalleryRef::pending(folder.clone(), w.key)))
+                    .chain(w.pending_closing.as_ref().and_then(|c| c.existing_ref.clone()))
+            }))
+            .chain(self.opening_target.clone())
+            .chain(self.held_open.as_ref().map(|(_, r, ..)| r.clone()))
+            .chain(self.held_reads.iter().flat_map(|h| h.targets().iter().cloned())).collect();
+        let flight_key = self.flight.as_ref().and_then(|f| f.target.key());
+        if self.ref_keys.iter().any(|(r, k)| !live.contains(r) && Some(*k) != flight_key) {
+            Arc::make_mut(&mut self.ref_keys).retain(|r, k| live.contains(r) || Some(*k) == flight_key);
+        }
+    }
+
+    fn texture_in_use(&self, id: u64) -> bool {
+        self.tabs.values().any(|t| t.live_texture.is_some_and(|(tex, _)| tex == id))
+            || self.flight.as_ref().is_some_and(|f| f.presented.is_some_and(|(p, _)| p == id) || f.whole == Some(id))
+    }
+
+    fn retire_unused_texture(&mut self, id: u64) {
+        if !self.texture_in_use(id) { self.slots.retire(id); }
+    }
+
+    fn set_flight(&mut self, next: Option<GalleryFlight>) {
+        (self.private_open, self.opening_target, self.held_open) = (None, None, None);
+        if let Some(prev) = std::mem::replace(&mut self.flight, next) {
+            let p = prev.presented.map(|(id, _)| id);
+            if let Some(id) = p { self.retire_unused_texture(id); }
+            if let Some(id) = prev.whole && Some(id) != p { self.retire_unused_texture(id); }
+        }
+    }
+    fn begin_opening(&mut self, key: DrawingKey, target: GalleryRef, canvas_size: Option<[u32; 2]>, dispatch_seq: Option<u64>) -> OpenTicket {
+        let serial = self.next_flight_serial();
+        self.set_flight(Some(GalleryFlight { canvas_size, ..GalleryFlight::new(serial, dispatch_seq, GalleryFlightDirection::Open, GalleryFlightTarget::Card(key), GalleryFlightPhase::Pending) }));
+        self.opening_target = Some(target);
+        OpenTicket { serial, private: false }
+    }
+    fn begin_private_opening(&mut self) -> OpenTicket {
+        let serial = self.next_flight_serial();
+        self.private_open = Some(serial);
+        if self.held_open.as_ref().is_some_and(|(t, ..)| t.private) { self.held_open = None; }
+        OpenTicket { serial, private: true }
+    }
+
+    fn matches_opening(&self, ticket: OpenTicket) -> bool {
+        if ticket.private { self.private_open == Some(ticket.serial) } else {
+            self.flight.as_ref().is_some_and(|f| f.serial == ticket.serial && f.direction == GalleryFlightDirection::Open && f.phase == GalleryFlightPhase::Pending)
+        }
     }
 
     pub(super) fn has_pending_flush_writes(&self) -> bool {
@@ -823,19 +965,16 @@ impl OwnerGallery {
     }
 
     fn hold_read(&mut self, read: HeldRead) {
-        if let HeldRead::Open { target, .. } = &read {
-            self.opening = Some(target.clone());
-            self.held_reads.retain(|held| !matches!(held, HeldRead::Open { .. }));
-        }
         self.held_reads.push(read);
     }
 
-    fn open_lane_after_writes(&mut self, target: &GalleryRef, open_report: bool) -> Option<JobLane> {
-        if self.writes_to(target) {
-            self.hold_read(HeldRead::Open { target: target.clone(), open_report });
-            return None;
-        }
-        self.open_lane.clone().or_else(|| self.lane.clone())
+    fn open_lane_after_writes(&mut self, ticket: OpenTicket, target: &GalleryRef, reload_tab: Option<(u64, DocumentIdentity)>, open_report: bool) -> Result<JobLane, bool> {
+        if self.writes_to(target) { self.held_open = Some((ticket, target.clone(), reload_tab, open_report)); return Err(true); }
+        self.open_lane.clone().or_else(|| self.lane.clone()).ok_or(false)
+    }
+
+    fn take_written_open(&mut self) -> Option<HeldOpen> {
+        self.held_open.as_ref().is_some_and(|(_, target, ..)| !self.writes_to(target)).then(|| self.held_open.take()).flatten()
     }
 
     fn take_written_reads(&mut self) -> Vec<HeldRead> {
@@ -864,18 +1003,7 @@ impl OwnerGallery {
     }
 
     fn tab_for_ref(&self, target: &GalleryRef) -> Option<u64> {
-        if let Some(tab_id) = self
-            .tabs
-            .iter()
-            .find_map(|(&tab_id, tab)| (tab.saved_ref() == Some(target)).then_some(tab_id))
-        {
-            return Some(tab_id);
-        }
-        self.state
-            .pending_drawings
-            .iter()
-            .find(|d| &d.id == target)
-            .and_then(|d| d.open_tab)
+        self.tabs.iter().find_map(|(&tab_id, tab)| (tab.saved_ref() == Some(target)).then_some(tab_id))
     }
 
     fn ensure_tab_mut(
@@ -887,14 +1015,18 @@ impl OwnerGallery {
         modified: bool,
         now_ms: u64,
     ) -> &mut GalleryTab {
-        self.tabs.entry(tab_id).or_insert_with(|| {
+        if !self.tabs.contains_key(&tab_id) {
+            let key = self.alloc_drawing_key();
+            let save_folder = self.state.save_folder_id();
+            self.bind_ref(GalleryRef::pending(save_folder, key), key);
             let schedule = if modified {
                 GallerySaveSchedule::for_new_created(checkpoint, now_ms)
             } else {
                 GallerySaveSchedule::for_staged_blank(checkpoint)
             };
-            GalleryTab::pending(identity, revision, None, schedule)
-        })
+            self.tabs.insert(tab_id, GalleryTab::pending(key, identity, revision, None, schedule));
+        }
+        self.tabs.get_mut(&tab_id).unwrap()
     }
 
     fn refresh_list(&mut self) {
@@ -1073,17 +1205,15 @@ impl OwnerGallery {
                 layer_ui::gallery::GalleryItem::Importable(_) => {}
             }
         }
-        view.opening = self.opening.clone();
+        for item in &view.items { if let Some((id, _)) = item.picture() { self.ensure_ref_key(id); } }
+        view.opening = self.opening_target.clone();
+        view.ref_keys = Arc::clone(&self.ref_keys);
+        view.live_textures = self.tabs.values().filter_map(|tab| tab.live_texture.map(|(tex, _)| (tab.key, tex))).collect();
+        view.flight = self.flight.clone();
+        view.texture_gen = self.slots.generation;
         if can_return {
-            view.active_drawing = self.tabs.get(&active_tab).and_then(|tab| match &tab.target {
-                GalleryTabTarget::Saved { id, .. } => Some(id.clone()),
-                GalleryTabTarget::Pending { .. } => self
-                    .state
-                    .pending_drawings
-                    .iter()
-                    .find(|d| d.open_tab == Some(active_tab))
-                    .map(|d| d.id.clone()),
-            });
+            let folder = self.state.save_folder_id();
+            view.active_drawing = self.tabs.get(&active_tab).map(|tab| tab.tile_ref(&folder));
             view.active_canvas_size = Some(active_canvas_size);
             view.active_paper_color = active_paper_color;
         }
@@ -1103,15 +1233,6 @@ pub(super) fn active_document_paper_color(doc: &layer_core::Document) -> Option<
         .encoded_in(layer_core::color::RgbSpace::Srgb)
         .ok()?;
     Some(rgba.map(|c| c.clamp(0.0, 1.0)))
-}
-
-fn pending_tab_id_from_ref(target: &GalleryRef) -> Option<u64> {
-    target
-        .entry
-        .0
-        .strip_prefix(".pending-")
-        .and_then(|s| s.strip_suffix(".capy"))
-        .and_then(|s| s.parse::<u64>().ok())
 }
 
 fn resolve_device_name() -> String {
@@ -1266,9 +1387,13 @@ impl OwnerRuntime {
         let startup_identity = DocumentIdentity::of_session(&self.session);
         let startup_rev = self.session.engine().document().revision;
         let startup_cp = self.session.document_checkpoint();
+        let startup_key = self.gallery.alloc_drawing_key();
+        let save_folder = self.gallery.state.save_folder_id();
+        self.gallery.bind_ref(GalleryRef::pending(save_folder, startup_key), startup_key);
         self.set_gallery_tab(
             startup_tab,
             GalleryTab::pending(
+                startup_key,
                 startup_identity,
                 startup_rev,
                 None,
@@ -1301,9 +1426,6 @@ impl OwnerRuntime {
             return;
         }
         self.gallery.settle_launch();
-        if screen == ScreenMode::Canvas {
-            self.gallery.closing_hero = None;
-        }
         self.gallery.state.screen = screen;
         self.remember_last_view();
     }
@@ -1405,8 +1527,10 @@ impl OwnerRuntime {
                 } else {
                     GallerySaveSchedule::for_opened(cp)
                 };
+                let target = GalleryRef { folder, entry };
+                let key = self.gallery.ensure_ref_key(&target);
                 let mut tab =
-                    GalleryTab::saved(identity, rev, GalleryRef { folder, entry }, None, schedule);
+                    GalleryTab::saved(key, identity, rev, target, None, schedule);
                 tab.psd_first_save_source = pending_import_source;
                 self.set_gallery_tab(tab_id, tab);
             }
@@ -1419,7 +1543,10 @@ impl OwnerRuntime {
                 } else {
                     GallerySaveSchedule::for_staged_blank(cp)
                 };
-                let mut tab = GalleryTab::pending(identity, rev, None, schedule);
+                let key = self.gallery.alloc_drawing_key();
+                let save_folder = self.gallery.state.save_folder_id();
+                self.gallery.bind_ref(GalleryRef::pending(save_folder, key), key);
+                let mut tab = GalleryTab::pending(key, identity, rev, None, schedule);
                 tab.psd_first_save_source = pending_import_source;
                 tab.pending_psd_mark_seen = pending_import_mark_seen;
                 self.set_gallery_tab(tab_id, tab);
@@ -1444,11 +1571,7 @@ impl OwnerRuntime {
         {
             return;
         }
-        let stack = self
-            .gallery
-            .pending_new_stack
-            .as_ref()
-            .and_then(|s| s.clone());
+        let Some((stack, key)) = self.gallery.pending_new.clone() else { return };
         self.gallery
             .state
             .pending_drawings
@@ -1459,9 +1582,11 @@ impl OwnerRuntime {
             .unwrap_or_else(|| self.gallery_next_untitled_name(stack.as_deref(), None));
         let canvas_size = order.map(|o| o.setup.extent());
         let save_folder = self.gallery.state.save_folder_id();
+        let pending_ref = GalleryRef::pending(save_folder.clone(), key);
+        self.gallery.bind_ref(pending_ref.clone(), key);
         let modified_ms = self.next_leaving_modified_ms(wall_now_ms());
         let drawing = GalleryDrawing {
-            id: GalleryRef::pending(save_folder.clone(), 0),
+            id: pending_ref,
             name,
             stack,
             canvas_size,
@@ -1492,7 +1617,7 @@ impl OwnerRuntime {
             .state
             .pending_drawings
             .retain(|d| d.open_tab.is_some() || d.importing);
-        let stack = self.gallery.pending_new_stack.take().flatten();
+        let (stack, key) = self.gallery.pending_new.take().unwrap_or_else(|| (None, self.gallery.alloc_drawing_key()));
         if self.session.state().document_file.unsaved_name.is_none() {
             let name = self.gallery_next_untitled_name(stack.as_deref(), Some(tab_id));
             self.session.name_new_drawing(&name);
@@ -1502,30 +1627,69 @@ impl OwnerRuntime {
         let cp = self.session.document_checkpoint();
         let leaving_ms = self.next_leaving_modified_ms(wall_now_ms());
         let idle_now_ms = self.monotonic_ms();
+        let save_folder = self.gallery.state.save_folder_id();
+        self.gallery.bind_ref(GalleryRef::pending(save_folder, key), key);
         self.set_gallery_tab(
             tab_id,
             GalleryTab::pending(
+                key,
                 identity,
                 rev,
                 stack,
                 GallerySaveSchedule::for_new_created(cp, idle_now_ms),
             ),
         );
-        self.clear_gallery_hero_textures();
         self.ensure_pending_gallery_tile(tab_id, leaving_ms);
-        self.show_opened_drawing();
+        self.enter_gallery_canvas(None, None, GalleryFlightTarget::FirstSlot(key));
+    }
+
+    fn finish_gallery_open(&mut self, ticket: Option<OpenTicket>, dispatch_seq: Option<u64>, target: Option<GalleryFlightTarget>, phase: GalleryFlightPhase) {
+        if let Some(ticket) = ticket {
+            if !self.gallery.matches_opening(ticket) { return; }
+            if ticket.private {
+                self.gallery.private_open = None;
+                if self.gallery.held_open.as_ref().is_some_and(|(t, ..)| *t == ticket) { self.gallery.held_open = None; }
+            } else {
+                (self.gallery.opening_target, self.gallery.held_open) = (None, None);
+                if let Some(f) = self.gallery.flight.as_mut() {
+                    (f.phase, f.capture_pending, f.instance, f.ready) = (phase, false, None, false);
+                    if let Some(target) = target { f.target = target; }
+                }
+            }
+            self.publish_gallery_snapshot();
+        } else if dispatch_seq.is_some() && self.gallery.flight.as_ref().is_none_or(|f| f.phase != GalleryFlightPhase::Pending) {
+            let serial = self.gallery.next_flight_serial();
+            self.gallery.set_flight(Some(GalleryFlight::new(serial, dispatch_seq, GalleryFlightDirection::Open, target.unwrap_or(GalleryFlightTarget::Missing), phase)));
+            self.publish_gallery_snapshot();
+        }
+    }
+
+    fn enter_gallery_canvas(&mut self, ticket: Option<OpenTicket>, dispatch_seq: Option<u64>, target: GalleryFlightTarget) {
+        if !self.gallery.is_enabled() { return; }
+        let (serial, dispatch_seq) = match ticket {
+            Some(ticket) => {
+                if !self.gallery.matches_opening(ticket) { return; }
+                if ticket.private { self.gallery.private_open = None; (self.gallery.next_flight_serial(), None) }
+                else { (ticket.serial, self.gallery.flight.as_ref().and_then(|f| f.dispatch_seq)) }
+            }
+            None => (self.gallery.next_flight_serial(), dispatch_seq),
+        };
+        let doc = self.session.engine().document();
+        let ready = self.awaiting_document_frame.is_none() && self.session.engine().backend().drawing_complete();
+        self.gallery.set_flight(Some(GalleryFlight {
+            canvas_size: Some(doc.composition().size), paper_color: active_document_paper_color(doc), instance: Some(doc.owner), ready,
+            ..GalleryFlight::new(serial, dispatch_seq, GalleryFlightDirection::Open, target, GalleryFlightPhase::Adopted)
+        }));
+        (self.gallery.canvas_idle, self.gallery.state.select_mode, self.gallery.state.rename) = (false, false, None);
+        self.gallery.state.clear_selection();
+        self.show_screen(ScreenMode::Canvas);
+        self.publish_gallery_transition_now();
+        self.maybe_reveal_gallery_canvas();
     }
 
     pub(super) fn show_opened_drawing(&mut self) {
-        if !self.gallery.is_enabled() {
-            return;
-        }
-        self.gallery.canvas_idle = false;
-        self.gallery.state.select_mode = false;
-        self.gallery.state.clear_selection();
-        self.gallery.state.rename = None;
-        self.show_screen(ScreenMode::Canvas);
-        self.publish_gallery_transition_now();
+        let target = self.gallery.tabs.get(&self.drawing_tabs.selected()).map_or(GalleryFlightTarget::Missing, |t| GalleryFlightTarget::Card(t.key));
+        self.enter_gallery_canvas(None, None, target);
     }
 
     pub(super) fn on_pending_import_adopted_gallery(&mut self, psd_source_name: Option<String>) {
@@ -1538,7 +1702,7 @@ impl OwnerRuntime {
         }
         self.session.set_pending_import(true);
         self.gallery.state.creating_new = false;
-        self.gallery.pending_new_stack = None;
+        self.drop_pending_new_reservation();
         self.gallery
             .state
             .pending_drawings
@@ -1550,7 +1714,11 @@ impl OwnerRuntime {
         let cp = self.session.document_checkpoint();
         self.session
             .set_pending_import_metadata(psd_source_name.clone(), has_report);
+        let key = self.gallery.alloc_drawing_key();
+        let save_folder = self.gallery.state.save_folder_id();
+        self.gallery.bind_ref(GalleryRef::pending(save_folder, key), key);
         let mut tab = GalleryTab::pending(
+            key,
             identity,
             rev,
             None,
@@ -1559,23 +1727,36 @@ impl OwnerRuntime {
         tab.psd_first_save_source = psd_source_name;
         tab.pending_psd_mark_seen = has_report;
         self.set_gallery_tab(tab_id, tab);
-        self.show_opened_drawing();
+        self.enter_gallery_canvas(None, None, GalleryFlightTarget::Card(key));
         self.checkpoint_recovery_soon();
+    }
+
+    fn reserve_pending_new(&mut self, stack: Option<String>) {
+        self.drop_pending_new_reservation();
+        let key = self.gallery.alloc_drawing_key();
+        self.gallery.pending_new = Some((stack, key));
+    }
+
+    fn drop_pending_new_reservation(&mut self) {
+        if let Some((_, key)) = self.gallery.pending_new.take() {
+            let pending = GalleryRef::pending(self.gallery.state.save_folder_id(), key);
+            if self.gallery.ref_keys.contains_key(&pending) { Arc::make_mut(&mut self.gallery.ref_keys).remove(&pending); }
+        }
     }
 
     pub(super) fn note_gallery_session_state(&mut self) {
         if !self.gallery.is_enabled() {
             return;
         }
-        let creating = self.gallery.pending_new_stack.is_some()
+        let creating = self.gallery.pending_new.is_some()
             && self.session.new_drawing_view().is_none()
             && self.requests.busy();
         self.gallery.state.creating_new = creating;
-        if self.gallery.pending_new_stack.is_some()
+        if self.gallery.pending_new.is_some()
             && self.session.new_drawing_view().is_none()
             && !self.requests.busy()
         {
-            self.gallery.pending_new_stack = None;
+            self.drop_pending_new_reservation();
         }
         if self.session.engine().has_active_stroke() {
             let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SnapScreenSwitch, Delivery::Inline));
@@ -1589,7 +1770,7 @@ impl OwnerRuntime {
         let rev = self.session.engine().document().revision;
         let modified = self.session.state().document_file.modified;
         let now_ms = self.monotonic_ms();
-        let (was_untouched, rev_changed) = {
+        let (was_untouched, rev_changed, key, stale_live) = {
             let tab = self.ensure_gallery_tab_mut(tab_id, identity, cp, rev, modified, now_ms);
             if !modified && tab.schedule.is_staged_untouched() {
                 return;
@@ -1598,8 +1779,12 @@ impl OwnerRuntime {
             let rev_changed = tab.last_revision != rev;
             tab.last_revision = rev;
             tab.schedule.note_edit(cp, now_ms);
-            (was_untouched, rev_changed)
+            let stale_live = rev_changed.then(|| tab.live_texture.take_if(|(_, cap_rev)| *cap_rev != rev)).flatten().map(|(id, _)| id);
+            (was_untouched, rev_changed, tab.key, stale_live)
         };
+        if let Some(old_id) = stale_live {
+            self.gallery.retire_unused_texture(old_id);
+        }
         if rev_changed
             && cp == self.session.saved_checkpoint()
             && self.session.has_unsaved_gallery_edits()
@@ -1608,8 +1793,7 @@ impl OwnerRuntime {
             tab.schedule.note_raster_edit(cp, now_ms);
         }
         if was_untouched && modified {
-            self.gallery.canvas_idle = false;
-            self.show_screen(ScreenMode::Canvas);
+            self.enter_gallery_canvas(None, None, GalleryFlightTarget::Card(key));
         }
     }
 
@@ -1623,14 +1807,9 @@ impl OwnerRuntime {
         if self.gallery.is_enabled() {
             self.refresh_gallery_snapshot_gpu();
             if self.gallery.state.screen == ScreenMode::Canvas {
-                self.reveal_gallery_canvas();
+                self.maybe_reveal_gallery_canvas();
             }
         }
-    }
-
-    fn reveal_gallery_canvas(&mut self) {
-        self.gallery.canvas_reveal = true;
-        self.maybe_reveal_gallery_canvas();
     }
 
     pub(super) fn maybe_reveal_gallery_canvas(&mut self) {
@@ -1638,9 +1817,17 @@ impl OwnerRuntime {
         if std::mem::replace(&mut self.gallery.glass_ready, glass_ready) != glass_ready {
             let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::GlassReady(glass_ready), Delivery::Inline));
         }
-        if self.gallery.canvas_reveal && self.awaiting_document_frame.is_none() && self.session.engine().backend().drawing_complete() {
-            self.gallery.canvas_reveal = false;
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+        let instance = self.session.engine().document().owner;
+        if self.awaiting_document_frame.is_none()
+            && self.session.engine().backend().drawing_complete()
+            && let Some(flight) = self.gallery.flight.as_mut()
+            && flight.direction == GalleryFlightDirection::Open
+            && flight.phase == GalleryFlightPhase::Adopted
+            && !flight.ready
+            && flight.instance == Some(instance)
+        {
+            flight.ready = true;
+            self.publish_gallery_transition_now();
         }
     }
 
@@ -1656,13 +1843,15 @@ impl OwnerRuntime {
     pub(super) fn service_gallery_requests(&mut self) -> Result<u32, String> {
         let mut actions = Vec::new();
         let mut regions = 0;
-        while let Some((id, action)) = self
+        while let Some((id, action, dispatch_seq)) = self
             .session
             .state()
             .requests
             .iter()
             .find_map(|req| match &req.kind {
-                layer_ui::HostRequestKind::Gallery { action } => Some((req.id, action.clone())),
+                layer_ui::HostRequestKind::Gallery { action, dispatch_seq } => {
+                    Some((req.id, action.clone(), *dispatch_seq))
+                }
                 _ => None,
             })
         {
@@ -1670,11 +1859,11 @@ impl OwnerRuntime {
                 .session
                 .dispatch(UiAction::CompleteRequest { id, error: None })?
                 .regions;
-            actions.push(action);
+            actions.push((action, dispatch_seq));
         }
         let acted = !actions.is_empty();
-        for action in actions {
-            self.handle_gallery_action(action);
+        for (action, dispatch_seq) in actions {
+            self.handle_gallery_action(action, dispatch_seq);
         }
         if acted {
             self.remember_last_view();
@@ -1682,20 +1871,16 @@ impl OwnerRuntime {
         Ok(regions)
     }
 
-    pub(super) fn handle_gallery_action(&mut self, action: GalleryAction) {
+    pub(super) fn handle_gallery_action(&mut self, action: GalleryAction, dispatch_seq: Option<u64>) {
         if !self.gallery.is_enabled() {
             return;
         }
         match action {
-            GalleryAction::OpenScreen => self.open_gallery_screen(),
+            GalleryAction::OpenScreen => self.open_gallery_screen(dispatch_seq),
             GalleryAction::ReturnToCanvas => {
                 if self.gallery.can_return_to_canvas(self.drawing_tabs.order().len()) {
-                    self.gallery.state.rename = None;
-                    self.gallery.state.select_mode = false;
-                    self.gallery.state.clear_selection();
-                    self.show_screen(ScreenMode::Canvas);
-                    self.publish_gallery_snapshot();
-                    self.reveal_gallery_canvas();
+                    let target = self.gallery.tabs.get(&self.drawing_tabs.selected()).map_or(GalleryFlightTarget::Missing, |t| GalleryFlightTarget::Card(t.key));
+                    self.enter_gallery_canvas(None, dispatch_seq, target);
                 }
             }
             GalleryAction::SaveActive => {
@@ -1738,10 +1923,10 @@ impl OwnerRuntime {
                     }
                 }
             }
-            GalleryAction::OpenDrawing { target } => self.open_gallery_drawing_with_report(target, false),
+            GalleryAction::OpenDrawing { target } => self.open_gallery_drawing_with_report(target, false, dispatch_seq),
             GalleryAction::OpenImportReport { target } => {
                 self.gallery.state.import_summary = self.gallery.queued_import_summaries.pop_front();
-                self.open_gallery_drawing_with_report(target, true);
+                self.open_gallery_drawing_with_report(target, true, dispatch_seq);
             }
             GalleryAction::CancelImport => {
                 if let Some(active) = &self.gallery.active_import {
@@ -1765,7 +1950,7 @@ impl OwnerRuntime {
             }
             GalleryAction::ImportSummaryOpenDrawing { target, open_report } => {
                 self.gallery.state.import_summary = self.gallery.queued_import_summaries.pop_front();
-                self.open_gallery_drawing_with_report(target, open_report);
+                self.open_gallery_drawing_with_report(target, open_report, dispatch_seq);
             }
             GalleryAction::ImportSummaryClose => {
                 self.gallery.state.import_summary = self.gallery.queued_import_summaries.pop_front();
@@ -1943,7 +2128,7 @@ impl OwnerRuntime {
                     GalleryRoute::Stack { name } => Some(name.clone()),
                     _ => None,
                 };
-                self.gallery.pending_new_stack = Some(stack);
+                self.reserve_pending_new(stack);
                 self.gallery.state.rename = None;
                 self.gallery.state.select_mode = false;
                 self.gallery.state.clear_selection();
@@ -1962,7 +2147,7 @@ impl OwnerRuntime {
                     _ => None,
                 };
                 let name = self.gallery_next_untitled_name(stack.as_deref(), None);
-                self.gallery.pending_new_stack = Some(stack);
+                self.reserve_pending_new(stack);
                 self.gallery.state.rename = None;
                 self.gallery.state.select_mode = false;
                 self.gallery.state.clear_selection();
@@ -1975,7 +2160,7 @@ impl OwnerRuntime {
                         self.flush_batch_snapshot();
                     }
                     Err(error) => {
-                        self.gallery.pending_new_stack = None;
+                        self.drop_pending_new_reservation();
                         self.surface_host_error(error);
                     }
                 }
@@ -1998,8 +2183,11 @@ impl OwnerRuntime {
             }
             GalleryAction::ConfirmImportFile { id, target } => {
                 if self.gallery.state.take_import_file_prompt(id, Some(&target)).is_some() {
+                    self.import_listed_gallery_file(target, dispatch_seq);
                     self.publish_gallery_snapshot();
-                    self.import_listed_gallery_file(target);
+                } else {
+                    let target_key = self.gallery.ref_keys.get(&target).copied().map(GalleryFlightTarget::Card);
+                    self.finish_gallery_open(None, dispatch_seq, target_key, GalleryFlightPhase::Refused);
                 }
             }
             GalleryAction::CancelImportFile { id } => {
@@ -2192,76 +2380,39 @@ impl OwnerRuntime {
             {
                 let original_ms = existing.modified_ms;
                 existing.modified_ms = leaving_ms;
-                return Some(LeavingTile {
-                    modified_ms: leaving_ms,
-                    original_saved: Some((id, original_ms)),
-                });
+                return Some(LeavingTile { modified_ms: leaving_ms, original_saved_ms: Some(original_ms) });
             }
-            return Some(LeavingTile {
-                modified_ms: leaving_ms,
-                original_saved: Some((id, leaving_ms)),
-            });
+            return Some(LeavingTile { modified_ms: leaving_ms, original_saved_ms: Some(leaving_ms) });
         }
         self.ensure_pending_gallery_tile(tab_id, leaving_ms);
-        Some(LeavingTile {
-            modified_ms: leaving_ms,
-            original_saved: None,
-        })
+        Some(LeavingTile { modified_ms: leaving_ms, original_saved_ms: None })
     }
 
-    fn clear_gallery_hero_textures(&mut self) {
-        self.gallery.closing_hero = None;
-        let presented_id = TextureNamespace::TransitionHero.texture(0);
-        let whole_id = TextureNamespace::TransitionHero.texture(1);
-        self.host_textures.remove_extra(presented_id);
-        self.host_textures.remove_extra(whole_id);
-        let _ = self.ui_tx.send(UiMsg::App(
-            CapyUiEvent::TransitionHeroPresented(None),
-            Delivery::BeforeRender,
-        ));
-        let _ = self.ui_tx.send(UiMsg::App(
-            CapyUiEvent::TransitionHeroWhole(None),
-            Delivery::BeforeRender,
-        ));
-        let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
-    }
-
-    fn install_presented_gallery_hero(&mut self, tab_id: u64) {
-        let document = self.session.engine().document().scene().artwork().id;
-        let copy = self.session.engine().backend().copy_presented_paper(document);
-        let _ = self.ui_tx.send(UiMsg::App(
-            CapyUiEvent::TransitionHeroPending(copy.is_none()),
-            Delivery::Inline,
-        ));
-        let Some(copy) = copy else {
-            self.clear_gallery_hero_textures();
-            return;
-        };
-        let presented_id = TextureNamespace::TransitionHero.texture(0);
-        let whole_id = TextureNamespace::TransitionHero.texture(1);
-        self.host_textures.set_extra(presented_id, copy.texture.clone());
-        let _ = self.ui_tx.send(UiMsg::App(
-            CapyUiEvent::TransitionHeroPresented(Some((presented_id, copy.placement))),
-            Delivery::BeforeRender,
-        ));
-        if copy.matches_document {
-            let save_folder = self.gallery.state.save_folder_id();
-            let entry_key = self
-                .gallery
-                .tabs
-                .get(&tab_id)
-                .filter(|tab| tab.document_id() == document)
-                .map(|tab| layer_ui_app::gallery_thumb_key(&tab.tile_ref(tab_id, &save_folder)))
-                .unwrap_or(0);
-            self.apply_gallery_whole_texture(tab_id, document, entry_key, copy.texture);
-        } else {
-            self.host_textures.remove_extra(whole_id);
-            let _ = self.ui_tx.send(UiMsg::App(
-                CapyUiEvent::TransitionHeroWhole(None),
-                Delivery::BeforeRender,
-            ));
-            let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+    fn begin_gallery_close_flight(&mut self, tab_id: u64, target: GalleryFlightTarget, dispatch_seq: Option<u64>) -> u64 {
+        let serial = self.gallery.next_flight_serial();
+        let doc = self.session.engine().document();
+        let (document, canvas_size, paper_color) = (doc.scene().artwork().id, Some(doc.composition().size), active_document_paper_color(doc));
+        let (mut presented, mut whole, mut capture_pending, mut changed) = (None, None, false, false);
+        if let GalleryFlightTarget::Card(key) = target {
+            let copy = self.session.engine().backend().copy_presented_paper(document);
+            capture_pending = copy.is_none();
+            if let Some(copy) = copy {
+                let tex_id = self.gallery.slots.alloc();
+                self.host_textures.set_extra(tex_id, copy.texture);
+                presented = Some((tex_id, copy.placement));
+                if copy.matches_document {
+                    whole = Some(tex_id);
+                    self.assign_tab_live_texture(tab_id, document, key, tex_id);
+                }
+                changed = true;
+            }
         }
+        self.gallery.set_flight(Some(GalleryFlight {
+            serial, dispatch_seq, direction: GalleryFlightDirection::Close, target, phase: GalleryFlightPhase::Adopted,
+            presented, whole, capture_pending, canvas_size, paper_color, instance: None, ready: false,
+        }));
+        if changed { let _ = self.comp_tx.send(CompMsg::HostTexturesChanged); }
+        serial
     }
 
     fn return_to_drawing_folder(&mut self) {
@@ -2270,7 +2421,7 @@ impl OwnerRuntime {
         }
     }
 
-    fn open_gallery_screen(&mut self) {
+    fn open_gallery_screen(&mut self, dispatch_seq: Option<u64>) {
         let discarded = self.session.discard_filter_trial();
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
@@ -2282,85 +2433,70 @@ impl OwnerRuntime {
         self.gallery.state.select_mode = false;
         self.gallery.state.clear_selection();
         let tab_id = self.drawing_tabs.selected();
-        if self.session.state().document_file.origin.is_gallery() {
+        let (target, save_leaving) = if self.session.state().document_file.origin.is_gallery() {
             self.note_gallery_session_state();
             let identity = DocumentIdentity::of_session(&self.session);
             let rev = self.session.engine().document().revision;
             let cp = self.session.document_checkpoint();
             let idle_now_ms = self.monotonic_ms();
             let wall_ms = wall_now_ms();
-            let action = self
-                .ensure_gallery_tab_mut(tab_id, identity, cp, rev, false, idle_now_ms)
-                .schedule
-                .leave_action(cp, idle_now_ms);
+            let (action, key) = {
+                let tab = self.ensure_gallery_tab_mut(tab_id, identity, cp, rev, false, idle_now_ms);
+                (tab.schedule.leave_action(cp, idle_now_ms), tab.key)
+            };
             match action {
                 GalleryLeaveAction::DiscardBlankTab => {
                     if self.drawing_tabs.order().len() > 1 {
                         let _ = self.close_active_tab_inner(true, super::CanvasSwitchIntent::SurfaceOnly);
-                        self.clear_gallery_tab_state(tab_id);
                     } else {
                         self.gallery.canvas_idle = true;
                         self.reset_navigator_host(true);
                         let _ = self.session.renderer_mut().set_navigator(None);
-                        self.clear_gallery_tab_state(tab_id);
                         self.drawing_tabs.startup_replaceable = true;
                     }
-                    self.clear_gallery_hero_textures();
-                    self.show_screen(ScreenMode::Gallery);
-                    self.publish_gallery_transition_now();
-                    self.gallery.refresh_list();
-                    self.checkpoint_recovery_soon();
-                    return;
+                    self.clear_gallery_tab_state(tab_id);
+                    (GalleryFlightTarget::Missing, None)
                 }
-                GalleryLeaveAction::KeepTabAndSave => {
-                    let leaving_ms = self.next_leaving_modified_ms(wall_ms);
-                    let leaving_tile = self.prepare_leaving_gallery_tile(tab_id, leaving_ms);
-                    self.install_presented_gallery_hero(tab_id);
-                    self.show_screen(ScreenMode::Gallery);
-                    self.publish_gallery_transition_now();
-                    self.capture_gallery_live_artwork(tab_id);
-                    self.start_gallery_save_tab_with_leaving(
-                        tab_id,
-                        GallerySaveTrigger::LeaveToGallery,
-                        leaving_tile,
-                    );
-                }
+                GalleryLeaveAction::KeepTabAndSave => (
+                    GalleryFlightTarget::Card(key),
+                    Some(self.prepare_leaving_gallery_tile(tab_id, self.next_leaving_modified_ms(wall_ms))),
+                ),
                 GalleryLeaveAction::KeepTabWaitInFlight => {
-                    let leaving_ms = self.next_leaving_modified_ms(wall_ms);
-                    let leaving_tile = self.prepare_leaving_gallery_tile(tab_id, leaving_ms);
+                    let tile = self.prepare_leaving_gallery_tile(tab_id, self.next_leaving_modified_ms(wall_ms));
                     if let Some(in_flight) = self.gallery.active_write_for_document_mut(identity) {
-                        in_flight.leaving_tile = leaving_tile;
+                        in_flight.leaving_tile = tile;
                     }
-                    self.install_presented_gallery_hero(tab_id);
-                    self.show_screen(ScreenMode::Gallery);
-                    self.publish_gallery_transition_now();
-                    self.capture_gallery_live_artwork(tab_id);
+                    (GalleryFlightTarget::Card(key), None)
                 }
                 GalleryLeaveAction::KeepTabClean => {
                     self.ensure_pending_gallery_tile(tab_id, wall_ms);
-                    self.install_presented_gallery_hero(tab_id);
-                    self.show_screen(ScreenMode::Gallery);
-                    self.publish_gallery_transition_now();
-                    self.capture_gallery_live_artwork(tab_id);
+                    (GalleryFlightTarget::Card(key), None)
                 }
             }
         } else {
-            self.clear_gallery_hero_textures();
-            self.show_screen(ScreenMode::Gallery);
-            self.publish_gallery_transition_now();
+            (GalleryFlightTarget::Missing, None)
+        };
+        let serial = self.begin_gallery_close_flight(tab_id, target, dispatch_seq);
+        self.show_screen(ScreenMode::Gallery);
+        self.publish_gallery_transition_now();
+        if let GalleryFlightTarget::Card(key) = target { self.capture_gallery_live_artwork(tab_id, serial, key); }
+        if let Some(leaving_tile) = save_leaving {
+            self.start_gallery_save_tab_with_leaving(tab_id, GallerySaveTrigger::LeaveToGallery, leaving_tile);
         }
         self.gallery.refresh_list();
         self.checkpoint_recovery_soon();
     }
 
     fn ensure_pending_gallery_tile(&mut self, tab_id: u64, now_ms: u64) {
-        let Some(tab) = self.gallery.tabs.get(&tab_id) else {
+        let Some((key, stack)) = self
+            .gallery
+            .tabs
+            .get(&tab_id)
+            .filter(|tab| tab.saved_ref().is_none())
+            .map(|tab| (tab.key, tab.pending_stack().map(str::to_owned)))
+        else {
             return;
         };
-        if tab.saved_ref().is_some() {
-            return;
-        }
-        let stack = tab.pending_stack().map(str::to_owned);
         let name = if let Some(existing) = self
             .drawing_tabs
             .session_for(&self.session, tab_id)
@@ -2386,7 +2522,8 @@ impl OwnerRuntime {
                 )
             });
         let save_folder = self.gallery.state.save_folder_id();
-        let pending_ref = GalleryRef::pending(save_folder.clone(), tab_id);
+        let pending_ref = GalleryRef::pending(save_folder.clone(), key);
+        self.gallery.bind_ref(pending_ref.clone(), key);
         let drawing = GalleryDrawing {
             id: pending_ref,
             name,
@@ -2410,133 +2547,89 @@ impl OwnerRuntime {
         self.gallery.state.pending_drawings.push(drawing);
     }
 
-    fn capture_gallery_live_artwork(&mut self, tab_id: u64) {
+    fn capture_gallery_live_artwork(&mut self, tab_id: u64, flight_serial: u64, key: DrawingKey) {
         let document_id = self.session.engine().document().scene().artwork().id;
-        let save_folder = self.gallery.state.save_folder_id();
-        let entry_key = self
-            .gallery
-            .tabs
-            .get(&tab_id)
-            .filter(|tab| tab.document_id() == document_id)
-            .map(|tab| layer_ui_app::gallery_thumb_key(&tab.tile_ref(tab_id, &save_folder)))
-            .unwrap_or(0);
         let owner = self.gallery.owner.clone();
         self.session
             .engine()
             .backend()
             .capture_artwork(Box::new(move |texture| {
                 owner.send(OwnerMsg::GalleryArtworkCaptured {
+                    flight_serial,
+                    key,
                     tab_id,
                     document_id,
-                    entry_key,
                     texture,
                 });
             }));
     }
 
-    pub(super) fn on_gallery_artwork_captured(
-        &mut self,
-        tab_id: u64,
-        document_id: PortableId,
-        entry_key: u64,
-        texture: Option<wgpu::Texture>,
-    ) {
-        if let Some(texture) = texture {
-            self.apply_gallery_whole_texture(tab_id, document_id, entry_key, texture);
-        } else if self.gallery.closing_hero == Some((tab_id, document_id)) {
-            self.gallery.closing_hero = None;
+    fn assign_tab_live_texture(&mut self, tab_id: u64, document_id: PortableId, key: DrawingKey, tex_id: u64) -> bool {
+        let Some(rev) = self.drawing_tabs.order().contains(&tab_id).then(|| {
+            self.drawing_tabs.session_for(&self.session, tab_id).map(|s| s.engine().document().revision)
+        }).flatten() else { return false; };
+        let matches = self.gallery.tabs.get(&tab_id).is_some_and(|tab| tab.document_id() == document_id && tab.key == key);
+        if !matches { return false; }
+        if let Some((old_id, _)) = self.gallery.tabs.get_mut(&tab_id).and_then(|t| t.live_texture.replace((tex_id, rev)))
+            && old_id != tex_id
+        {
+            self.gallery.retire_unused_texture(old_id);
         }
-        let _ = self.ui_tx.send(UiMsg::App(
-            CapyUiEvent::TransitionHeroPending(false),
-            Delivery::Inline,
-        ));
+        true
     }
 
-    fn apply_gallery_whole_texture(
+    pub(super) fn on_gallery_artwork_captured(
         &mut self,
+        flight_serial: u64,
+        key: DrawingKey,
         tab_id: u64,
         document_id: PortableId,
-        entry_key: u64,
-        texture: wgpu::Texture,
+        texture: Option<wgpu::Texture>,
     ) {
-        let mut updated = false;
-        let matches_active = self.drawing_tabs.selected() == tab_id
-            && self.session.engine().document().scene().artwork().id == document_id;
-        let matches_closing = self.gallery.closing_hero == Some((tab_id, document_id))
-            && self.gallery.state.screen == ScreenMode::Gallery;
-        if matches_active || matches_closing {
-            if matches_closing {
-                self.gallery.closing_hero = None;
-            }
-            let whole_id = TextureNamespace::TransitionHero.texture(1);
-            self.host_textures.set_extra(whole_id, texture.clone());
-            let _ = self.ui_tx.send(UiMsg::App(
-                CapyUiEvent::TransitionHeroWhole(Some(whole_id)),
-                Delivery::BeforeRender,
-            ));
-            updated = true;
+        let matches_flight = self.gallery.flight.as_ref().is_some_and(|f| {
+            f.serial == flight_serial
+                && f.target.key() == Some(key)
+                && f.direction == GalleryFlightDirection::Close
+                && f.phase == GalleryFlightPhase::Adopted
+        });
+        if !matches_flight { return; }
+        let mut publish = false;
+        if let Some(texture) = texture {
+            let tex_id = self.gallery.slots.alloc();
+            self.host_textures.set_extra(tex_id, texture);
+            let old = self.gallery.flight.as_mut().and_then(|f| {
+                f.capture_pending = false;
+                f.whole.replace(tex_id)
+            });
+            if let Some(old) = old && old != tex_id { self.gallery.retire_unused_texture(old); }
+            self.assign_tab_live_texture(tab_id, document_id, key, tex_id);
+            let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+            publish = true;
+        } else if let Some(f) = self.gallery.flight.as_mut() && f.capture_pending {
+            f.capture_pending = false;
+            publish = true;
         }
-        let matches_tab = entry_key != 0
-            && self.drawing_tabs.order().contains(&tab_id)
-            && self
-                .gallery
-                .tabs
-                .get(&tab_id)
-                .is_some_and(|tab| tab.document_id() == document_id);
-        if matches_tab {
-            let live_id = self.gallery.live_texture_id(document_id);
-            let save_folder = self.gallery.state.save_folder_id();
-            let (target_key, old_key) = {
-                let tab = self.gallery.tabs.get_mut(&tab_id).unwrap();
-                let current_key =
-                    layer_ui_app::gallery_thumb_key(&tab.tile_ref(tab_id, &save_folder));
-                let target_key = if current_key != 0 { current_key } else { entry_key };
-                let old_key = tab.live_key_mut().replace(target_key);
-                (target_key, old_key)
-            };
-            if let Some(old_key) = old_key
-                && old_key != target_key
-                && !self
-                    .gallery
-                    .tabs
-                    .values()
-                    .any(|tab| tab.live_key == Some(old_key))
-            {
-                let _ = self.ui_tx.send(UiMsg::App(
-                    CapyUiEvent::GalleryLiveTexture { key: old_key, texture: None },
-                    Delivery::BeforeRender,
-                ));
-            }
-            self.host_textures.set_extra(live_id, texture);
-            let _ = self.ui_tx.send(UiMsg::App(
-                CapyUiEvent::GalleryLiveTexture {
-                    key: target_key,
-                    texture: Some(live_id),
-                },
-                Delivery::BeforeRender,
-            ));
-            updated = true;
-        }
-        if updated {
+        if publish { self.publish_gallery_transition_now(); }
+    }
+
+    pub(super) fn reclaim_gallery_host_textures(&mut self, before_gen: u64) {
+        if self.gallery.slots.reclaim(before_gen, &self.host_textures) {
             let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
         }
     }
 
-    fn set_gallery_tab(&mut self, tab_id: u64, tab: GalleryTab) {
-        let next_doc = tab.document_id();
-        let next_key = tab.live_key;
-        if let Some(old) = self.gallery.tabs.insert(tab_id, tab)
-            && (old.document_id() != next_doc || old.live_key != next_key)
-        {
-            self.release_tab_live_texture(old.document_id(), old.live_key);
+    fn replace_gallery_tab(&mut self, tab_id: u64, next: Option<GalleryTab>) {
+        let old = match next {
+            Some(tab) => self.gallery.tabs.insert(tab_id, tab),
+            None => self.gallery.tabs.remove(&tab_id),
+        };
+        if let Some((live_id, _)) = old.and_then(|t| t.live_texture) {
+            self.gallery.retire_unused_texture(live_id);
         }
     }
 
-    fn remove_gallery_tab(&mut self, tab_id: u64) {
-        if let Some(old) = self.gallery.tabs.remove(&tab_id) {
-            self.release_tab_live_texture(old.document_id(), old.live_key);
-        }
-    }
+    fn set_gallery_tab(&mut self, tab_id: u64, tab: GalleryTab) { self.replace_gallery_tab(tab_id, Some(tab)); }
+    fn remove_gallery_tab(&mut self, tab_id: u64) { self.replace_gallery_tab(tab_id, None); }
 
     fn ensure_gallery_tab_mut(
         &mut self,
@@ -2557,32 +2650,6 @@ impl OwnerRuntime {
         }
         self.gallery
             .ensure_tab_mut(tab_id, identity, checkpoint, revision, modified, now_ms)
-    }
-
-    fn release_tab_live_texture(&mut self, document_id: PortableId, live_key: Option<u64>) {
-        let mut changed = false;
-        let doc_still_open = self
-            .gallery
-            .tabs
-            .values()
-            .any(|tab| tab.document_id() == document_id);
-        if !doc_still_open && let Some(slot) = self.gallery.live_slots.remove(&document_id) {
-            self.host_textures
-                .remove_extra(TextureNamespace::GalleryLive.texture(slot));
-            changed = true;
-        }
-        if let Some(key) = live_key
-            && !self.gallery.tabs.values().any(|tab| tab.live_key == Some(key))
-        {
-            let _ = self.ui_tx.send(UiMsg::App(
-                CapyUiEvent::GalleryLiveTexture { key, texture: None },
-                Delivery::BeforeRender,
-            ));
-            changed = true;
-        }
-        if changed {
-            let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
-        }
     }
 
     pub(super) fn clear_gallery_tab_state(&mut self, tab_id: u64) {
@@ -2695,7 +2762,16 @@ impl OwnerRuntime {
             .unsaved_name
             .clone()
             .unwrap_or_else(|| self.gallery_next_untitled_name(stack.as_deref(), Some(tab_id)));
+        let key = self
+            .gallery
+            .tabs
+            .get(&tab_id)
+            .filter(|tab| tab.identity == identity)
+            .map(|tab| tab.key)
+            .or_else(|| existing_ref.as_ref().and_then(|id| self.gallery.ref_keys.get(id).copied()))
+            .ok_or_else(|| self.localization.text(MessageId::COMMON_ACTION_FAILED).to_string())?;
         Ok(CapturedGalleryWrite {
+            key,
             tab_id,
             identity,
             capture,
@@ -2731,6 +2807,7 @@ impl OwnerRuntime {
         let lane = Arc::clone(lane);
         let write_id = self.gallery.alloc_write_id();
         let CapturedGalleryWrite {
+            key,
             tab_id,
             identity,
             mut capture,
@@ -2765,6 +2842,7 @@ impl OwnerRuntime {
         self.gallery.in_flight_writes.insert(
             write_id,
             InFlightWrite {
+                key,
                 identity,
                 target: existing_ref.clone(),
                 original_name,
@@ -2835,6 +2913,7 @@ impl OwnerRuntime {
                 };
                 owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Saved {
                     write_id,
+                    key,
                     tab_id,
                     identity,
                     checkpoint: cp,
@@ -3013,12 +3092,14 @@ impl OwnerRuntime {
         }
         self.return_to_drawing_folder();
         let keep_recovery = self.begin_closing_gallery_tab(closing_tab);
+        let key = self.gallery.tabs.get(&closing_tab).map(|tab| tab.key);
         self.preserve_departing_gallery_size(closing_tab);
-        let closing_doc_id = self.session.engine().document().scene().artwork().id;
-        self.install_presented_gallery_hero(closing_tab);
-        self.capture_gallery_live_artwork(closing_tab);
+        let target = key.map_or(GalleryFlightTarget::Missing, GalleryFlightTarget::Card);
+        let serial = self.begin_gallery_close_flight(closing_tab, target, None);
+        if let GalleryFlightTarget::Card(key) = target {
+            self.capture_gallery_live_artwork(closing_tab, serial, key);
+        }
         self.clear_gallery_tab_state(closing_tab);
-        self.gallery.closing_hero = Some((closing_tab, closing_doc_id));
         self.retire_last_gallery_tab_to_idle(closing_tab, keep_recovery);
         true
     }
@@ -3029,11 +3110,9 @@ impl OwnerRuntime {
                 match self.session.discard_closed_document(doc) {
                     Ok(change) => self.batch_regions |= change.regions,
                     Err(error) => {
-                        self.gallery.closing_hero = None;
-                        let _ = self.ui_tx.send(UiMsg::App(
-                            CapyUiEvent::TransitionHeroPending(false),
-                            Delivery::Inline,
-                        ));
+                        if let Some(flight) = self.gallery.flight.as_mut() {
+                            flight.capture_pending = false;
+                        }
                         self.publish_document_close_reset();
                         self.surface_host_error(error);
                         return;
@@ -3053,11 +3132,9 @@ impl OwnerRuntime {
                 self.checkpoint_recovery_soon();
             }
             Err(error) => {
-                self.gallery.closing_hero = None;
-                let _ = self.ui_tx.send(UiMsg::App(
-                    CapyUiEvent::TransitionHeroPending(false),
-                    Delivery::Inline,
-                ));
+                if let Some(flight) = self.gallery.flight.as_mut() {
+                    flight.capture_pending = false;
+                }
                 self.publish_document_close_reset();
                 self.surface_host_error(error);
             }
@@ -3310,7 +3387,6 @@ impl OwnerRuntime {
 
     fn set_importing_gallery_tile(
         &mut self,
-        batch_id: u64,
         name: String,
         stack: Option<String>,
         save_folder: FolderId,
@@ -3323,10 +3399,9 @@ impl OwnerRuntime {
             .pending_drawings
             .retain(|d| !d.importing);
         let modified_ms = self.next_leaving_modified_ms(wall_now_ms());
-        let id = GalleryRef {
-            folder: save_folder.clone(),
-            entry: GalleryEntryId(format!(".pending-import-{batch_id}.capy")),
-        };
+        let key = self.gallery.alloc_drawing_key();
+        let id = GalleryRef::pending(save_folder.clone(), key);
+        self.gallery.bind_ref(id.clone(), key);
         self.gallery.state.pending_drawings.push(GalleryDrawing {
             id,
             name,
@@ -3381,7 +3456,8 @@ impl OwnerRuntime {
         });
     }
 
-    fn upsert_gallery_drawing(&mut self, drawing: GalleryDrawing) {
+    fn upsert_gallery_drawing(&mut self, mut drawing: GalleryDrawing) {
+        self.gallery.ensure_ref_key(&drawing.id);
         if let Some(existing) = self
             .gallery
             .state
@@ -3389,6 +3465,8 @@ impl OwnerRuntime {
             .iter_mut()
             .find(|existing| existing.id == drawing.id)
         {
+            if drawing.open_tab.is_none() { drawing.open_tab = existing.open_tab; }
+            drawing.cloud = existing.cloud;
             *existing = drawing;
         } else {
             self.gallery.state.drawings.push(drawing);
@@ -3496,11 +3574,11 @@ impl OwnerRuntime {
     }
 
     pub(super) fn import_opened_pictures(&mut self, pictures: Vec<(FileHandle, Option<GalleryImportFileKind>)>) {
-        let finish = if pictures.len() == 1 { ImportFinish::Open { tile: None } } else { ImportFinish::Summary };
+        let finish = if pictures.len() == 1 { ImportFinish::Open(None) } else { ImportFinish::Summary };
         if finish == ImportFinish::Summary && self.gallery.state.screen == ScreenMode::Canvas {
-            self.open_gallery_screen();
+            self.open_gallery_screen(None);
         }
-        self.handle_gallery_action(GalleryAction::SelectLocation { folder: None });
+        self.handle_gallery_action(GalleryAction::SelectLocation { folder: None }, None);
         let save_folder = self.gallery.state.save_folder_id();
         self.import_gallery_files_into(pictures, save_folder, None, finish);
     }
@@ -3546,15 +3624,18 @@ impl OwnerRuntime {
         self.import_gallery_files_into(files, primary, None, ImportFinish::Quiet);
     }
 
-    fn import_listed_gallery_file(&mut self, target: GalleryRef) {
+    fn import_listed_gallery_file(&mut self, target: GalleryRef, dispatch_seq: Option<u64>) {
+        let target_key = self.gallery.ref_keys.get(&target).copied().map(GalleryFlightTarget::Card);
         let Some(file) = self.gallery.state.importables.iter().find(|file| file.id == target).cloned() else {
+            self.finish_gallery_open(None, dispatch_seq, target_key, GalleryFlightPhase::Refused);
             return;
         };
-        let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
+        let (Some(lane), Some(backend)) = (self.gallery.lane.clone(), self.gallery.backend.clone()) else {
+            self.finish_gallery_open(None, dispatch_seq, target_key, GalleryFlightPhase::Failed);
             return;
         };
-        self.gallery.opening = Some(target.clone());
-        let backend = Arc::clone(backend);
+        let key = self.gallery.ensure_ref_key(&file.id);
+        let ticket = self.begin_gallery_opening(key, file.id.clone(), file.preview_size, dispatch_seq);
         let owner = self.gallery.owner.clone();
         let failed = self.localization.text(MessageId::COMMON_ACTION_FAILED).to_string();
         let platform_handle = self.services.gallery_file_handle();
@@ -3566,14 +3647,13 @@ impl OwnerRuntime {
             },
             move |outcome| {
                 let result = match outcome {
-                    Outcome::Done(result) => result,
-                    Outcome::Cancelled => return,
-                    Outcome::Failed(reason) => Err(reason),
+                    Outcome::Done(Ok(handle)) => Ok(handle),
+                    Outcome::Done(Err(reason)) | Outcome::Failed(reason) => Err(Some(reason)),
+                    Outcome::Cancelled => Err(None),
                 };
-                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ListedFileOpened { file, result })));
+                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ListedFileOpened { ticket, file, result })));
             },
         );
-        self.publish_gallery_snapshot();
     }
 
     fn finish_active_gallery_import(&mut self, batch_id: u64) -> Option<ActiveGalleryImport> {
@@ -3605,22 +3685,12 @@ impl OwnerRuntime {
 
     fn start_queued_gallery_import(&mut self, queued: QueuedGalleryImport) {
         self.refresh_gallery_snapshot_gpu();
-        let Some(lane) = self
-            .gallery
-            .import_lane
-            .as_ref()
-            .or(self.gallery.lane.as_ref())
-            .cloned()
-        else {
-            return;
-        };
-        let Some(backend) = self.gallery.backend.as_ref().map(Arc::clone) else {
-            return;
-        };
         let QueuedGalleryImport { files, stack, save_folder, finish } = queued;
-        if files.is_empty() {
+        let (lane, backend) = (self.gallery.import_lane.as_ref().or(self.gallery.lane.as_ref()).cloned(), self.gallery.backend.as_ref().map(Arc::clone));
+        let Some((lane, backend)) = lane.zip(backend).filter(|_| !files.is_empty()) else {
+            if let ImportFinish::Open(Some((ticket, _))) = finish { self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed); }
             return;
-        }
+        };
         let owner = self.gallery.owner.clone();
         let decoder = super::requests::open_photo_decoder(self.services.as_ref());
         let mut policy = self.session.state().settings.photo_open;
@@ -3651,7 +3721,7 @@ impl OwnerRuntime {
             current_name: first_name.clone(),
             quiet,
         });
-        self.set_importing_gallery_tile(batch_id, first_name, stack.clone(), save_folder.clone());
+        self.set_importing_gallery_tile(first_name, stack.clone(), save_folder.clone());
         self.publish_gallery_snapshot();
 
         if total == 1 {
@@ -3828,137 +3898,123 @@ impl OwnerRuntime {
         );
     }
 
-    fn open_gallery_drawing_with_report(&mut self, target: GalleryRef, open_report: bool) {
-        if target.is_pending() {
-            let tab_id = self
-                .gallery
-                .tab_for_ref(&target)
-                .or_else(|| pending_tab_id_from_ref(&target).filter(|id| self.drawing_tabs.order().contains(id)));
-            if let Some(tab_id) = tab_id {
-                self.gallery.canvas_idle = false;
-                if tab_id != self.drawing_tabs.selected()
-                    && let Err(error) = self.select_drawing_tab(&tab_id.to_string())
-                {
-                    self.report_tab_switch_failure(error);
-                    return;
+    fn open_gallery_drawing_with_report(&mut self, target: GalleryRef, open_report: bool, dispatch_seq: Option<u64>) {
+        self.open_gallery_drawing_with_flight(target, open_report, None, dispatch_seq);
+    }
+
+    fn select_verified_gallery_tab(&mut self, tab_id: u64, identity: DocumentIdentity) -> bool {
+        if !self.drawing_tabs.order().contains(&tab_id)
+            || self.drawing_tabs.session_for(&self.session, tab_id).is_none_or(|s| DocumentIdentity::of_session(s) != identity)
+        {
+            return false;
+        }
+        if tab_id != self.drawing_tabs.selected() && let Err(error) = self.select_drawing_tab(&tab_id.to_string()) {
+            self.report_tab_switch_failure(error);
+            return false;
+        }
+        self.drawing_tabs.selected() == tab_id && DocumentIdentity::of_session(&self.session) == identity
+    }
+
+    fn activate_gallery_tab(&mut self, ticket: Option<OpenTicket>, dispatch_seq: Option<u64>, tab_id: u64, key: DrawingKey, identity: DocumentIdentity, open_report: bool) -> bool {
+        if !self.select_verified_gallery_tab(tab_id, identity) { return false; }
+        self.maybe_open_gallery_import_report(open_report);
+        self.enter_gallery_canvas(ticket, dispatch_seq, GalleryFlightTarget::Card(key));
+        self.publish_gallery_snapshot();
+        true
+    }
+
+    fn begin_gallery_opening(&mut self, key: DrawingKey, target: GalleryRef, canvas_size: Option<[u32; 2]>, dispatch_seq: Option<u64>) -> OpenTicket {
+        let ticket = self.gallery.begin_opening(key, target, canvas_size, dispatch_seq);
+        self.show_screen(ScreenMode::Gallery);
+        ticket
+    }
+
+    fn acquire_open_lane(&mut self, ticket: OpenTicket, target: &GalleryRef, reload_tab: Option<(u64, DocumentIdentity)>, open_report: bool) -> Option<(JobLane, Arc<dyn GalleryBackend>)> {
+        match (self.gallery.open_lane_after_writes(ticket, target, reload_tab, open_report), self.gallery.backend.as_ref().map(Arc::clone)) {
+            (Ok(lane), Some(backend)) => Some((lane, backend)),
+            (Err(true), _) => { self.publish_gallery_snapshot(); None }
+            _ => { self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed); None }
+        }
+    }
+
+    fn rebind_import_open_key(&mut self, tile: GalleryRef, target: &GalleryRef) -> DrawingKey {
+        let key = self.gallery.flight.as_ref().and_then(|f| f.target.key()).unwrap_or_else(|| self.gallery.ensure_ref_key(target));
+        if tile != *target { let source_key = self.gallery.alloc_drawing_key(); self.gallery.bind_ref(tile, source_key); }
+        self.gallery.bind_ref(target.clone(), key);
+        key
+    }
+
+    fn open_gallery_drawing_with_flight(&mut self, target: GalleryRef, open_report: bool, flight: Option<OpenTicket>, dispatch_seq: Option<u64>) {
+        if let Some(ticket) = flight && !self.gallery.matches_opening(ticket) { return; }
+        if flight.is_none() && target.is_pending() {
+            let save_folder = self.gallery.state.save_folder_id();
+            let found = self.gallery.tabs.iter().find_map(|(&id, tab)| {
+                let folder = tab.saved_ref().map_or(&save_folder, |r| &r.folder);
+                (GalleryRef::pending(folder.clone(), tab.key) == target).then_some((id, tab.key, tab.identity))
+            });
+            if let Some((tab_id, key, identity)) = found {
+                if !self.activate_gallery_tab(None, dispatch_seq, tab_id, key, identity, open_report) {
+                    self.finish_gallery_open(None, dispatch_seq, Some(GalleryFlightTarget::Card(key)), GalleryFlightPhase::Refused);
                 }
-                self.maybe_open_gallery_import_report(open_report);
-                self.show_screen(ScreenMode::Canvas);
-                self.publish_gallery_transition_now();
-                self.publish_gallery_snapshot();
-                self.reveal_gallery_canvas();
+            } else {
+                self.finish_gallery_open(None, dispatch_seq, None, GalleryFlightPhase::Refused);
             }
             return;
         }
         if let Some(drawing) = self.gallery.state.drawings.iter().find(|d| d.id == target) {
-            if drawing.deleted_ms.is_some() || drawing.importing {
+            let target_key = self.gallery.ref_keys.get(&target).copied().map(GalleryFlightTarget::Card);
+            if drawing.deleted_ms.is_some() || drawing.importing || (flight.is_none() && matches!(drawing.cloud, CloudState::Evicted | CloudState::Downloading { .. })) {
+                if flight.is_none() && drawing.cloud == CloudState::Evicted && let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) {
+                    let (backend, target, owner) = (Arc::clone(backend), target.clone(), self.gallery.owner.clone());
+                    lane.request_async(|| false, move || async move { backend.start_download(&target).await.map_err(|e| e.to_string()) },
+                        move |outcome| if let Outcome::Done(result) = outcome { owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::PlatformOp(result)))); });
+                }
+                self.finish_gallery_open(flight, dispatch_seq, target_key, GalleryFlightPhase::Refused);
                 return;
             }
-            match drawing.cloud {
-                CloudState::Evicted => {
-                    if let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) {
-                        let backend = Arc::clone(backend);
-                        let target = target.clone();
-                        let owner = self.gallery.owner.clone();
-                        lane.request_async(
-                            || false,
-                            move || async move {
-                                backend.start_download(&target).await.map_err(|e| e.to_string())
-                            },
-                            move |outcome| {
-                                if let Outcome::Done(result) = outcome {
-                                    owner.send(OwnerMsg::Gallery(GalleryReply(
-                                        GalleryDone::PlatformOp(result),
-                                    )));
-                                }
-                            },
-                        );
-                    }
-                    return;
-                }
-                CloudState::Downloading { .. } => return,
-                _ => {}
-            }
+        }
+        let canvas_size = self.gallery.state.drawings.iter().find(|d| d.id == target).and_then(|d| d.canvas_size);
+        let key = self.gallery.ensure_ref_key(&target);
+        if let Some(ticket) = flight && !ticket.private {
+            if let Some(f) = self.gallery.flight.as_mut() { f.target = GalleryFlightTarget::Card(key); }
+            self.gallery.opening_target = Some(target.clone());
         }
         if let Some(tab_id) = self.gallery.tab_for_ref(&target)
-            && let Some((tab_identity, dirty, expected_fp)) = self
-                .drawing_tabs
-                .session_for(&self.session, tab_id)
-                .map(|session| {
-                    let cp = session.document_checkpoint();
-                    let is_dirty = session.state().document_file.modified
-                        || self
-                            .gallery
-                            .tabs
-                            .get(&tab_id)
-                            .is_some_and(|tab| tab.schedule.is_dirty(cp));
-                    (DocumentIdentity::of_session(session), is_dirty, session.destination_fingerprint().cloned())
-                })
+            && let Some((tab_identity, saved_meta, schedule_dirty)) = self.gallery.tabs.get(&tab_id).and_then(|tab| {
+                let s = self.drawing_tabs.session_for(&self.session, tab_id)?;
+                (DocumentIdentity::of_session(s) == tab.identity).then(|| (tab.identity, tab.saved_meta(), tab.schedule.is_dirty(s.document_checkpoint())))
+            })
         {
-            let current_meta = self
-                .gallery
-                .state
-                .drawings
-                .iter()
-                .find(|d| d.id == target)
-                .map(|d| (d.modified_ms, d.bytes));
-            let saved_meta = self.gallery.tabs.get(&tab_id).and_then(GalleryTab::saved_meta);
-            let unchanged = match (current_meta, saved_meta) {
-                (Some(current), Some(saved)) => current == saved,
-                (Some(_), None) | (None, _) => false,
-            };
-            if dirty || unchanged {
-                if tab_id != self.drawing_tabs.selected()
-                    && let Err(error) = self.select_drawing_tab(&tab_id.to_string())
-                {
-                    self.report_tab_switch_failure(error);
-                    return;
+            let (dirty, expected_fp) = self.drawing_tabs.session_for(&self.session, tab_id).map_or((false, None), |s| {
+                (s.state().document_file.modified || schedule_dirty, s.destination_fingerprint().cloned())
+            });
+            let current_meta = self.gallery.state.drawings.iter().find(|d| d.id == target).map(|d| (d.modified_ms, d.bytes));
+            if dirty || matches!((current_meta, saved_meta), (Some(c), Some(s)) if c == s) {
+                if !self.activate_gallery_tab(flight, dispatch_seq, tab_id, key, tab_identity, open_report) {
+                    self.finish_gallery_open(flight, dispatch_seq, Some(GalleryFlightTarget::Card(key)), GalleryFlightPhase::Refused);
                 }
-                self.gallery.canvas_idle = false;
-                self.maybe_open_gallery_import_report(open_report);
-                self.show_screen(ScreenMode::Canvas);
-                self.publish_gallery_transition_now();
+                return;
+            }
+            let ticket = flight.unwrap_or_else(|| self.begin_gallery_opening(key, target.clone(), canvas_size, dispatch_seq));
+            if let Some((lane, backend)) = self.acquire_open_lane(ticket, &target, None, open_report) {
+                let (owner, target_clone) = (self.gallery.owner.clone(), target.clone());
+                lane.request_async(|| false, move || async move {
+                    let observed = backend.observe_file(&target_clone, expected_fp.as_ref()).await;
+                    resolve_open_conflict(dirty, expected_fp.as_ref(), &observed)
+                }, move |outcome| {
+                    let action = match outcome { Outcome::Done(action) => Some(action), Outcome::Cancelled | Outcome::Failed(_) => None };
+                    owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::OpenChecked { ticket, target, tab_id, tab_identity, open_report, action })));
+                });
                 self.publish_gallery_snapshot();
-                self.reveal_gallery_canvas();
-                return;
             }
-            let Some(lane) = self.gallery.open_lane_after_writes(&target, open_report) else {
-                return;
-            };
-            if let Some(backend) = &self.gallery.backend {
-                let backend = Arc::clone(backend);
-                let owner = self.gallery.owner.clone();
-                let target_clone = target.clone();
-                self.gallery.opening = Some(target.clone());
-                lane.request_async(
-                    || false,
-                    move || async move {
-                        let observed = backend.observe_file(&target_clone, expected_fp.as_ref()).await;
-                        resolve_open_conflict(dirty, expected_fp.as_ref(), &observed)
-                    },
-                    move |outcome| {
-                        if let Outcome::Done(action) = outcome {
-                            owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::OpenChecked {
-                                target,
-                                tab_id,
-                                tab_identity,
-                                open_report,
-                                action,
-                            })));
-                        }
-                    },
-                );
-                return;
-            }
+            return;
         }
-        self.spawn_gallery_open(target, None, open_report);
+        let ticket = flight.unwrap_or_else(|| self.begin_gallery_opening(key, target.clone(), canvas_size, dispatch_seq));
+        self.spawn_gallery_open(ticket, target, None, open_report);
     }
 
-    fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<(u64, DocumentIdentity)>, open_report: bool) {
-        let (Some(lane), Some(backend)) = (self.gallery.open_lane_after_writes(&target, open_report), &self.gallery.backend) else {
-            return;
-        };
-        let backend = Arc::clone(backend);
+    fn spawn_gallery_open(&mut self, ticket: OpenTicket, target: GalleryRef, reload_tab: Option<(u64, DocumentIdentity)>, open_report: bool) {
+        let Some((lane, backend)) = self.acquire_open_lane(ticket, &target, reload_tab, open_report) else { return };
         let owner = self.gallery.owner.clone();
         let decoder = super::requests::open_photo_decoder(self.services.as_ref());
         let policy = self.session.state().settings.photo_open;
@@ -3966,54 +4022,37 @@ impl OwnerRuntime {
         let worker = self.gallery.import_worker.clone();
         let platform_handle = self.services.gallery_file_handle();
         let yielder = lane.turn_yielder();
-        self.gallery.opening = Some(target.clone());
+        let fallback_target = target.clone();
         lane.request_async(
             || false,
             move || async move {
                 read_gallery_drawing(backend.as_ref(), target, worker.as_ref(), platform_handle, decoder, policy, &localization, yielder).await
             },
             move |outcome| {
-                match outcome {
-                    Outcome::Done(Ok((target, document, location, fingerprint, modified_ms, bytes))) => {
-                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
-                            target,
-                            reload_tab,
-                            open_report,
-                            result: Ok(Box::new(OpenedGalleryDrawing {
-                                document,
-                                location,
-                                fingerprint,
-                                modified_ms,
-                                bytes,
-                            })),
-                        })));
-                    }
-                    Outcome::Done(Err(error)) => {
-                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
-                            target: GalleryRef {
-                                folder: FolderId::primary(),
-                                entry: GalleryEntryId("unknown".into()),
-                            },
-                            reload_tab,
-                            open_report,
-                            result: Err(error),
-                        })));
-                    }
-                    Outcome::Failed(error) => {
-                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
-                            target: GalleryRef {
-                                folder: FolderId::primary(),
-                                entry: GalleryEntryId("unknown".into()),
-                            },
-                            reload_tab,
-                            open_report,
-                            result: Err(error),
-                        })));
-                    }
-                    Outcome::Cancelled => {}
-                }
+                let (target, result) = match outcome {
+                    Outcome::Done(Ok((target, document, location, fingerprint, modified_ms, bytes))) => (
+                        target,
+                        Ok(Box::new(OpenedGalleryDrawing {
+                            document,
+                            location,
+                            fingerprint,
+                            modified_ms,
+                            bytes,
+                        })),
+                    ),
+                    Outcome::Done(Err(error)) | Outcome::Failed(error) => (fallback_target, Err(Some(error))),
+                    Outcome::Cancelled => (fallback_target, Err(None)),
+                };
+                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
+                    ticket,
+                    target,
+                    reload_tab,
+                    open_report,
+                    result,
+                })));
             },
         );
+        self.publish_gallery_snapshot();
     }
 
     fn run_gallery_mutation(
@@ -4487,49 +4526,32 @@ impl OwnerRuntime {
         if remaps.is_empty() {
             return;
         }
+        for (old, new) in remaps {
+            if let Some(&key) = self.gallery.ref_keys.get(old) {
+                self.gallery.rebind_ref(old, new.clone(), key);
+            }
+        }
+        for drawing in &mut self.gallery.state.drawings {
+            if remap_ref(&mut drawing.id, remaps) {
+                drawing.name = layer_ui::gallery::capy_file_stem(drawing.id.entry.file_name()).to_owned();
+                drawing.stack = drawing.id.entry.0.rsplit_once('/').map(|(dir, _)| dir.to_owned());
+                drawing.on_this_device = drawing.id.folder == FolderId::fallback();
+            }
+        }
+        for file in &mut self.gallery.state.importables {
+            if remap_ref(&mut file.id, remaps) {
+                file.stack = file.id.entry.0.rsplit_once('/').map(|(dir, _)| dir.to_owned());
+            }
+        }
         let backend = self.gallery.backend.clone();
         let tab_ids: Vec<u64> = self.gallery.tabs.keys().copied().collect();
         for tab_id in tab_ids {
-            let Some((updated_ref, old_key, new_key, live_doc)) = ({
-                let Some(tab) = self.gallery.tabs.get_mut(&tab_id) else {
-                    continue;
-                };
-                let doc_id = tab.document_id();
-                let Some(reference) = tab.saved_ref_mut() else {
-                    continue;
-                };
-                let old_key = layer_ui_app::gallery_thumb_key(reference);
-                if !remap_ref(reference, remaps) {
-                    continue;
-                }
-                let updated_ref = reference.clone();
-                let new_key = layer_ui_app::gallery_thumb_key(&updated_ref);
-                let live_doc = if let Some(live_key) = tab.live_key_mut()
-                    && *live_key == old_key
-                {
-                    *live_key = new_key;
-                    Some(doc_id)
-                } else {
-                    None
-                };
-                Some((updated_ref, old_key, new_key, live_doc))
-            }) else {
+            let Some(updated_ref) = self.gallery.tabs.get_mut(&tab_id)
+                .and_then(GalleryTab::saved_ref_mut)
+                .and_then(|r| remap_ref(r, remaps).then(|| r.clone()))
+            else {
                 continue;
             };
-            if let Some(doc_id) = live_doc {
-                let live_id = self.gallery.live_texture_id(doc_id);
-                let _ = self.ui_tx.send(UiMsg::App(
-                    CapyUiEvent::GalleryLiveTexture { key: old_key, texture: None },
-                    Delivery::BeforeRender,
-                ));
-                let _ = self.ui_tx.send(UiMsg::App(
-                    CapyUiEvent::GalleryLiveTexture {
-                        key: new_key,
-                        texture: Some(live_id),
-                    },
-                    Delivery::BeforeRender,
-                ));
-            }
             let location = backend
                 .as_ref()
                 .and_then(|backend| backend.open_path(&updated_ref))
@@ -4562,9 +4584,6 @@ impl OwnerRuntime {
     }
 
     pub(super) fn on_gallery(&mut self, GalleryReply(done): GalleryReply) {
-        if matches!(done, GalleryDone::Opened { .. } | GalleryDone::OpenChecked { .. }) {
-            self.gallery.opening = None;
-        }
         match done {
             GalleryDone::Listed(Ok(listing)) => {
                 let first_listing = !self.gallery.state.listed;
@@ -4611,6 +4630,7 @@ impl OwnerRuntime {
                     }
                 }
                 self.gallery.state.importables = listing.importables;
+                self.gallery.sync_ref_keys();
                 for (id, (modified_ms, bytes)) in std::mem::take(&mut self.gallery.state.unavailable_thumbs) {
                     let thumb = GalleryThumb { id, modified_ms, bytes };
                     let (key, stamp) = thumb_key(&thumb);
@@ -4621,7 +4641,7 @@ impl OwnerRuntime {
                 self.fill_gallery_thumbs();
                 for write in self.gallery.in_flight_writes.values() {
                     if let Some(lt) = &write.leaving_tile
-                        && let Some((orig_id, _)) = &lt.original_saved
+                        && let Some(orig_id) = &write.target
                         && let Some(existing) = self
                             .gallery
                             .state
@@ -4687,8 +4707,11 @@ impl OwnerRuntime {
                 }
             }
             GalleryDone::ThumbnailDecoded { thumb, bound, result } => self.finish_gallery_thumb(thumb, bound, result),
+            GalleryDone::Saved { write_id, key, identity, .. }
+                if !self.gallery.in_flight_writes.get(&write_id).is_some_and(|w| w.key == key && w.identity == identity) => {}
             GalleryDone::Saved {
                 write_id,
+                key,
                 tab_id,
                 identity,
                 checkpoint: saved_cp,
@@ -4699,17 +4722,20 @@ impl OwnerRuntime {
                 result,
                 preview_thumb,
             } => {
-                let in_flight = self.gallery.in_flight_writes.remove(&write_id);
-                let (original_name, leaving_tile, held_recovery, mut pending_closing) = match in_flight {
-                    Some(w) => (Some(w.original_name), w.leaving_tile, w.held_recovery, w.pending_closing),
-                    None => (None, None, None, None),
-                };
+                let in_flight = self.gallery.in_flight_writes.remove(&write_id).unwrap();
+                let (original_name, write_target, leaving_tile, held_recovery, mut pending_closing) =
+                    (in_flight.original_name, in_flight.target, in_flight.leaving_tile, in_flight.held_recovery, in_flight.pending_closing);
                 let succeeded = result.is_ok();
                 let matches_live_tab = self.drawing_tabs.order().contains(&tab_id)
                     && self
                         .drawing_tabs
                         .session_for(&self.session, tab_id)
-                        .is_some_and(|session| DocumentIdentity::of_session(session) == identity);
+                        .is_some_and(|session| DocumentIdentity::of_session(session) == identity)
+                    && self
+                        .gallery
+                        .tabs
+                        .get(&tab_id)
+                        .is_some_and(|tab| tab.key == key && tab.identity == identity);
                 let mut follow_up_target: Option<(
                     GalleryRef,
                     DestinationFingerprint,
@@ -4719,22 +4745,27 @@ impl OwnerRuntime {
                     Ok((mut saved, token)) => {
                         if let Some(ref lt) = leaving_tile {
                             saved.modified_ms = saved.modified_ms.max(lt.modified_ms);
-                            if let Some((ref orig_id, orig_ms)) = lt.original_saved
-                                && *orig_id != saved.id
-                                && let Some(orig) = self
-                                    .gallery
-                                    .state
-                                    .drawings
-                                    .iter_mut()
-                                    .find(|d| d.id == *orig_id && d.deleted_ms.is_none())
+                        }
+                        Arc::make_mut(&mut self.gallery.ref_keys).retain(|r, k| !(*k == key && r.is_pending()));
+                        if let Some(orig_id) = write_target.filter(|orig| *orig != saved.id) {
+                            if let Some(orig) = self
+                                .gallery
+                                .state
+                                .drawings
+                                .iter_mut()
+                                .find(|d| d.id == orig_id && d.deleted_ms.is_none())
                             {
-                                orig.modified_ms = orig_ms.min(saved.modified_ms.saturating_sub(1));
+                                if let Some(orig_ms) = leaving_tile.as_ref().and_then(|lt| lt.original_saved_ms) {
+                                    orig.modified_ms = orig_ms.min(saved.modified_ms.saturating_sub(1));
+                                }
                                 if matches_live_tab && orig.open_tab == Some(tab_id) {
                                     orig.open_tab = None;
                                 }
                             }
+                            let orig_key = self.gallery.alloc_drawing_key();
+                            self.gallery.bind_ref(orig_id, orig_key);
                         }
-                        let key = layer_ui_app::gallery_thumb_key(&saved.id);
+                        self.gallery.bind_ref(saved.id.clone(), key);
                         let saved_stack = saved
                             .id
                             .entry
@@ -4744,42 +4775,29 @@ impl OwnerRuntime {
                         if self.gallery.departed_size.as_ref().is_some_and(|departed| departed.id == saved.id) {
                             self.gallery.departed_size = None;
                         }
-                        if let Some(existing) = self
-                            .gallery
-                            .state
-                            .drawings
-                            .iter_mut()
-                            .find(|d| d.id == saved.id)
-                        {
-                            existing.name = saved.name.clone();
-                            existing.stack = saved_stack;
-                            existing.canvas_size = Some(canvas_size);
-                            existing.modified_ms = saved.modified_ms;
-                            existing.bytes = saved.bytes;
-                            existing.on_this_device = saved.id.folder == FolderId::fallback();
-                            existing.has_import_report = has_import_report;
-                            existing.has_import_notes = has_import_notes;
-                            existing.importing = false;
-                            if matches_live_tab {
-                                existing.open_tab = Some(tab_id);
-                            }
-                        } else {
-                            self.gallery.state.drawings.push(GalleryDrawing {
-                                id: saved.id.clone(),
-                                name: saved.name.clone(),
-                                stack: saved_stack,
-                                canvas_size: Some(canvas_size),
-                                modified_ms: saved.modified_ms,
-                                bytes: saved.bytes,
-                                cloud: CloudState::Local,
-                                on_this_device: saved.id.folder == FolderId::fallback(),
-                                open_tab: matches_live_tab.then_some(tab_id),
-                                deleted_ms: None,
-                                original_stack: None,
-                                has_import_report,
-                                has_import_notes,
-                                importing: false,
-                            });
+                        self.upsert_gallery_drawing(GalleryDrawing {
+                            id: saved.id.clone(),
+                            name: saved.name.clone(),
+                            stack: saved_stack,
+                            canvas_size: Some(canvas_size),
+                            modified_ms: saved.modified_ms,
+                            bytes: saved.bytes,
+                            cloud: CloudState::Local,
+                            on_this_device: saved.id.folder == FolderId::fallback(),
+                            open_tab: matches_live_tab.then_some(tab_id),
+                            deleted_ms: None,
+                            original_stack: None,
+                            has_import_report,
+                            has_import_notes,
+                            importing: false,
+                        });
+                        if let Some(thumb) = preview_thumb {
+                            self.upload_gallery_decoded_thumb(
+                                &saved.id,
+                                saved.modified_ms,
+                                saved.bytes,
+                                thumb,
+                            );
                         }
                         if let Some(doc_id) = mark_seen_doc {
                             self.mark_import_report_seen(doc_id);
@@ -4793,58 +4811,26 @@ impl OwnerRuntime {
                                 Some((saved.id.clone(), saved.fingerprint.clone(), location.clone()));
                         }
                         if matches_live_tab {
-                            if let Some(thumb) = preview_thumb {
-                                self.upload_gallery_decoded_thumb(
-                                    &saved.id,
-                                    saved.modified_ms,
-                                    saved.bytes,
-                                    thumb,
-                                );
-                            }
                             self.gallery
                                 .state
                                 .pending_drawings
                                 .retain(|d| d.open_tab != Some(tab_id));
-                            let session_rev = self
-                                .drawing_tabs
-                                .session_for(&self.session, tab_id)
-                                .map_or(0, |s| s.engine().document().revision);
-                            let existing_live = self
-                                .gallery
-                                .tabs
-                                .get_mut(&tab_id)
-                                .filter(|tab| tab.identity == identity)
-                                .and_then(GalleryTab::take_live_key);
-                            let first_save_source = if let Some(tab) = self
-                                .gallery
-                                .tabs
-                                .get_mut(&tab_id)
-                                .filter(|tab| tab.identity == identity)
-                            {
-                                tab.target = GalleryTabTarget::Saved {
-                                    id: saved.id.clone(),
-                                    saved_meta: Some((saved.modified_ms, saved.bytes)),
-                                };
-                                tab.pending_psd_mark_seen = false;
-                                if tab.pending_psd_first_save_notice {
-                                    tab.pending_psd_first_save_notice = false;
-                                    tab.psd_first_save_source.take()
-                                } else {
-                                    None
-                                }
+                            let tab = self.gallery.tabs.get_mut(&tab_id).unwrap();
+                            let stale_live = tab.live_texture.take_if(|(_, cap_rev)| in_flight.revision > *cap_rev).map(|(id, _)| id);
+                            tab.target = GalleryTabTarget::Saved {
+                                id: saved.id.clone(),
+                                saved_meta: Some((saved.modified_ms, saved.bytes)),
+                            };
+                            tab.pending_psd_mark_seen = false;
+                            let first_save_source = if tab.pending_psd_first_save_notice {
+                                tab.pending_psd_first_save_notice = false;
+                                tab.psd_first_save_source.take()
                             } else {
-                                self.set_gallery_tab(
-                                    tab_id,
-                                    GalleryTab::saved(
-                                        identity,
-                                        session_rev,
-                                        saved.id.clone(),
-                                        Some((saved.modified_ms, saved.bytes)),
-                                        GallerySaveSchedule::for_opened(saved_cp),
-                                    ),
-                                );
                                 None
                             };
+                            if let Some(old_id) = stale_live {
+                                self.gallery.retire_unused_texture(old_id);
+                            }
                             let origin = DocumentOrigin::Gallery {
                                 folder: saved.id.folder.clone(),
                                 entry: saved.id.entry.clone(),
@@ -4882,29 +4868,10 @@ impl OwnerRuntime {
                             {
                                 self.checkpoint_recovery_soon();
                             }
-                            if let Some(old_key) = existing_live {
-                                let doc_id = self.gallery.tabs.get_mut(&tab_id).map(|tab| {
-                                    *tab.live_key_mut() = Some(key);
-                                    tab.document_id()
-                                });
-                                if old_key != key
-                                    && let Some(doc_id) = doc_id
-                                {
-                                    let live_id = self.gallery.live_texture_id(doc_id);
-                                    let _ = self.ui_tx.send(UiMsg::App(
-                                        CapyUiEvent::GalleryLiveTexture { key: old_key, texture: None },
-                                        Delivery::BeforeRender,
-                                    ));
-                                    let _ = self.ui_tx.send(UiMsg::App(
-                                        CapyUiEvent::GalleryLiveTexture { key, texture: Some(live_id) },
-                                        Delivery::BeforeRender,
-                                    ));
-                                }
-                            }
                         }
                         if let Some(copy_name) = saved.conflict_copy {
                             let mut args = FluentArgs::new();
-                            args.set("name", original_name.as_deref().unwrap_or(saved.name.as_str()));
+                            args.set("name", original_name.as_str());
                             args.set("copy", copy_name.as_str());
                             let message = self
                                 .localization
@@ -4914,14 +4881,8 @@ impl OwnerRuntime {
                         self.gallery.refresh_list();
                     }
                     Err(error) => {
-                        if matches_live_tab
-                            && let Some(tab) = self
-                                .gallery
-                                .tabs
-                                .get_mut(&tab_id)
-                                .filter(|tab| tab.identity == identity)
-                        {
-                            tab.pending_psd_first_save_notice = false;
+                        if matches_live_tab {
+                            self.gallery.tabs.get_mut(&tab_id).unwrap().pending_psd_first_save_notice = false;
                         }
                         if pending_closing.is_none() {
                             if let Some(access) = error.access_state() {
@@ -4951,7 +4912,7 @@ impl OwnerRuntime {
                     }
                     let follow_up_leaving = leaving_tile.map(|lt| LeavingTile {
                         modified_ms: lt.modified_ms,
-                        original_saved: None,
+                        original_saved_ms: None,
                     });
                     if !self.spawn_captured_gallery_write(*follow_up, true, follow_up_leaving, held_recovery)
                         && held_recovery.is_some()
@@ -4981,9 +4942,15 @@ impl OwnerRuntime {
                         self.start_gallery_save_tab(tab_id, trigger);
                     }
                 }
+                if let Some((ticket, target, reload_tab, open_report)) = self.gallery.take_written_open() {
+                    if reload_tab.is_some() {
+                        if self.gallery.matches_opening(ticket) { self.spawn_gallery_open(ticket, target, reload_tab, open_report); }
+                    } else {
+                        self.open_gallery_drawing_with_flight(target, open_report, Some(ticket), None);
+                    }
+                }
                 for read in self.gallery.take_written_reads() {
                     match read {
-                        HeldRead::Open { target, open_report } => self.open_gallery_drawing_with_report(target, open_report),
                         HeldRead::Duplicate { targets, dest_folder } => self.duplicate_gallery_into(targets, dest_folder),
                         HeldRead::Share(targets) => self.share_gallery_targets(targets),
                     }
@@ -4992,7 +4959,9 @@ impl OwnerRuntime {
                 self.drain_queued_requests();
                 self.settle_background();
             }
-            GalleryDone::Opened { target, reload_tab, open_report, result } => match result {
+            GalleryDone::Opened { ticket, .. } | GalleryDone::OpenChecked { ticket, .. }
+                if !self.gallery.matches_opening(ticket) => {}
+            GalleryDone::Opened { ticket, target, reload_tab, open_report, result } => match result {
                 Ok(opened) => {
                     let OpenedGalleryDrawing {
                         document,
@@ -5002,39 +4971,19 @@ impl OwnerRuntime {
                         bytes,
                     } = *opened;
                     let adopted = if let Some((tab_id, tab_identity)) = reload_tab {
-                        let matches = self
-                            .drawing_tabs
-                            .session_for(&self.session, tab_id)
-                            .is_some_and(|session| DocumentIdentity::of_session(session) == tab_identity);
-                        if !matches {
-                            self.publish_gallery_snapshot();
-                            return;
-                        }
-                        if tab_id != self.drawing_tabs.selected()
-                            && let Err(error) = self.select_drawing_tab(&tab_id.to_string())
-                        {
-                            self.report_tab_switch_failure(error);
-                            self.publish_gallery_snapshot();
-                            return;
-                        }
-                        let tab_dirty = self.session.state().document_file.modified
-                            || self.gallery.tabs.get(&tab_id).is_some_and(|tab| {
-                                tab.schedule.is_dirty(self.session.document_checkpoint())
-                            });
-                        if self.drawing_tabs.selected() != tab_id
-                            || DocumentIdentity::of_session(&self.session) != tab_identity
-                            || self.session.state().document_file.busy
-                            || tab_dirty
-                        {
-                            self.publish_gallery_snapshot();
+                        let clean_idle = self.select_verified_gallery_tab(tab_id, tab_identity)
+                            && !self.session.state().document_file.busy
+                            && !self.session.state().document_file.modified
+                            && !self.gallery.tabs.get(&tab_id).is_some_and(|t| t.schedule.is_dirty(self.session.document_checkpoint()));
+                        if !clean_idle {
+                            self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Refused);
                             return;
                         }
                         let replaced = self.adopt_project(document, Some(location.clone()), true);
                         self.drawing_tabs.startup_replaceable = false;
                         replaced.map(|_| self.drawing_tabs.selected())
                     } else {
-                        self.adopt_project(document, Some(location.clone()), false)
-                            .map(|_| self.drawing_tabs.selected())
+                        self.adopt_project(document, Some(location.clone()), false).map(|_| self.drawing_tabs.selected())
                     };
                     match adopted {
                         Ok(tab_id) => {
@@ -5052,9 +5001,11 @@ impl OwnerRuntime {
                             let identity = DocumentIdentity::of_session(&self.session);
                             let rev = self.session.engine().document().revision;
                             let cp = self.session.document_checkpoint();
+                            let key = self.gallery.ensure_ref_key(&target);
                             self.set_gallery_tab(
                                 tab_id,
                                 GalleryTab::saved(
+                                    key,
                                     identity,
                                     rev,
                                     target.clone(),
@@ -5062,57 +5013,35 @@ impl OwnerRuntime {
                                     GallerySaveSchedule::for_opened(cp),
                                 ),
                             );
-                            self.gallery.canvas_idle = false;
-                            self.gallery.state.rename = None;
-                            self.gallery.state.select_mode = false;
-                            self.gallery.state.clear_selection();
                             self.maybe_open_gallery_import_report(open_report);
-                            self.show_screen(ScreenMode::Canvas);
-                            self.publish_gallery_transition_now();
+                            self.enter_gallery_canvas(Some(ticket), None, GalleryFlightTarget::Card(key));
                             self.publish_gallery_snapshot();
                             self.checkpoint_recovery_soon();
-                            self.reveal_gallery_canvas();
                         }
-                        Err(error) => self.surface_host_error(error),
+                        Err(error) => {
+                            self.surface_host_error(error);
+                            self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed);
+                        }
                     }
                 }
-                Err(error) => self.surface_host_error(error),
+                Err(error) => {
+                    if let Some(error) = error { self.surface_host_error(error); }
+                    self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed);
+                }
             },
-            GalleryDone::OpenChecked { target, tab_id, tab_identity, open_report, action } => match action {
-                OpenConflictAction::UseOpenTab | OpenConflictAction::KeepLocalDirty => {
-                    if !self
-                        .drawing_tabs
-                        .session_for(&self.session, tab_id)
-                        .is_some_and(|session| DocumentIdentity::of_session(session) == tab_identity)
-                    {
-                        self.publish_gallery_snapshot();
-                        return;
+            GalleryDone::OpenChecked { ticket, target, tab_id, tab_identity, open_report, action } => match action {
+                Some(OpenConflictAction::UseOpenTab | OpenConflictAction::KeepLocalDirty) => {
+                    let key = self.gallery.ensure_ref_key(&target);
+                    if !self.activate_gallery_tab(Some(ticket), None, tab_id, key, tab_identity, open_report) {
+                        self.finish_gallery_open(Some(ticket), None, Some(GalleryFlightTarget::Card(key)), GalleryFlightPhase::Refused);
                     }
-                    if tab_id != self.drawing_tabs.selected()
-                        && let Err(error) = self.select_drawing_tab(&tab_id.to_string())
-                    {
-                        self.report_tab_switch_failure(error);
-                        self.publish_gallery_snapshot();
-                        return;
-                    }
-                    if self.drawing_tabs.selected() != tab_id {
-                        self.publish_gallery_snapshot();
-                        return;
-                    }
-                    self.gallery.canvas_idle = false;
-                    self.maybe_open_gallery_import_report(open_report);
-                    self.show_screen(ScreenMode::Canvas);
-                    self.publish_gallery_transition_now();
-                    self.publish_gallery_snapshot();
-                    self.reveal_gallery_canvas();
                 }
-                OpenConflictAction::ReloadRemoteDropUndo => {
-                    self.spawn_gallery_open(target, Some((tab_id, tab_identity)), open_report);
-                }
-                OpenConflictAction::DeferOffline => {
+                Some(OpenConflictAction::ReloadRemoteDropUndo) => self.spawn_gallery_open(ticket, target, Some((tab_id, tab_identity)), open_report),
+                Some(OpenConflictAction::DeferOffline) => {
                     self.gallery.state.banner = Some(GalleryAccessState::Unreachable);
-                    self.publish_gallery_snapshot();
+                    self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Refused);
                 }
+                None => self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed),
             },
             GalleryDone::Mutated {
                 result,
@@ -5163,16 +5092,19 @@ impl OwnerRuntime {
                 }
                 self.publish_gallery_snapshot();
             }
-            GalleryDone::ListedFileOpened { file, result } => match result {
+            GalleryDone::ListedFileOpened { ticket, file, result } => match result {
                 Ok(handle) => {
-                    let finish = ImportFinish::Open { tile: Some(file.id.clone()) };
+                    if !self.gallery.matches_opening(ticket) {
+                        return;
+                    }
+                    let finish = ImportFinish::Open(Some((ticket, file.id.clone())));
                     self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack, finish);
                 }
-                Err(error) => {
-                    self.gallery.opening.take_if(|opening| *opening == file.id);
-                    self.notify_service_failure(MessageId::GALLERY_ERROR_IMPORT, error);
-                    self.publish_gallery_snapshot();
+                Err(error) if self.gallery.matches_opening(ticket) => {
+                    if let Some(error) = error { self.notify_service_failure(MessageId::GALLERY_ERROR_IMPORT, error); }
+                    self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed);
                 }
+                Err(_) => {}
             },
             GalleryDone::ImportChosen(choice, failure) => match choice {
                 Ok(FileChoice::Selected(files)) => self.import_gallery_files(files),
@@ -5224,7 +5156,7 @@ impl OwnerRuntime {
                             progress.total = total;
                             progress.current_name = next_name.clone();
                         }
-                        self.set_importing_gallery_tile(batch_id, next_name, stack, save_folder);
+                        self.set_importing_gallery_tile(next_name, stack, save_folder);
                     } else {
                         if let Some(progress) = self.gallery.state.import_progress.as_mut() {
                             progress.completed = completed;
@@ -5240,8 +5172,8 @@ impl OwnerRuntime {
             }
             GalleryDone::SingleImported { batch_id, result } => {
                 let finish = self.finish_active_gallery_import(batch_id).map(|import| import.finish);
-                let tile = match &finish {
-                    Some(ImportFinish::Open { tile: Some(tile) }) => self.gallery.opening.take_if(|opening| opening == tile),
+                let open_flight = match &finish {
+                    Some(ImportFinish::Open(opening)) => opening.clone(),
                     _ => None,
                 };
                 match *result {
@@ -5262,6 +5194,13 @@ impl OwnerRuntime {
                                 saved.bytes,
                                 thumb,
                             );
+                        }
+                        if let Some((ticket, _)) = &open_flight
+                            && !self.gallery.matches_opening(*ticket)
+                        {
+                            self.gallery.refresh_list();
+                            self.start_next_queued_gallery_import();
+                            return;
                         }
                         let saved_stack = saved
                             .id
@@ -5290,9 +5229,14 @@ impl OwnerRuntime {
                                 let identity = DocumentIdentity::of_session(&self.session);
                                 let rev = self.session.engine().document().revision;
                                 let cp = self.session.document_checkpoint();
+                                let (ticket_opt, key) = match open_flight {
+                                    Some((ticket, tile)) => (Some(ticket), self.rebind_import_open_key(tile, &saved.id)),
+                                    None => (None, self.gallery.ensure_ref_key(&saved.id)),
+                                };
                                 self.set_gallery_tab(
                                     tab_id,
                                     GalleryTab::saved(
+                                        key,
                                         identity,
                                         rev,
                                         saved.id.clone(),
@@ -5321,20 +5265,17 @@ impl OwnerRuntime {
                                     has_import_notes,
                                     importing: false,
                                 });
-                                self.gallery.canvas_idle = false;
-                                self.gallery.state.rename = None;
-                                self.gallery.state.select_mode = false;
-                                self.gallery.state.clear_selection();
-                                self.show_screen(ScreenMode::Canvas);
-                                self.publish_gallery_transition_now();
+                                self.enter_gallery_canvas(ticket_opt, None, GalleryFlightTarget::Card(key));
                                 self.publish_gallery_snapshot();
                                 self.gallery.refresh_list();
                                 self.checkpoint_recovery_soon();
-                                self.reveal_gallery_canvas();
                             }
                             Err(error) => {
                                 self.gallery.refresh_list();
                                 self.surface_host_error(error);
+                                if let Some((ticket, _)) = open_flight {
+                                    self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed);
+                                }
                             }
                         }
                     }
@@ -5347,26 +5288,26 @@ impl OwnerRuntime {
                                 thumb,
                             );
                         }
-                        let target = drawing.id.clone();
+                        let (had_flight, target) = (open_flight.is_some(), drawing.id.clone());
+                        let matched = open_flight.filter(|(ticket, _)| self.gallery.matches_opening(*ticket));
+                        if let Some((_, tile)) = &matched { self.rebind_import_open_key(tile.clone(), &target); }
                         self.upsert_gallery_drawing(drawing);
                         self.gallery.refresh_list();
-                        if matches!(finish, Some(ImportFinish::Open { .. })) {
-                            self.open_gallery_drawing_with_report(target, false);
-                            if let (Some(reading), Some(tile)) = (self.gallery.opening.as_mut(), tile) {
-                                *reading = tile;
-                            }
+                        if let Some((ticket, _)) = matched {
+                            self.spawn_gallery_open(ticket, target, None, false);
+                        } else if !had_flight && matches!(finish, Some(ImportFinish::Open(_))) {
+                            let ticket = self.gallery.begin_private_opening();
+                            self.open_gallery_drawing_with_flight(target, false, Some(ticket), None);
                         }
                         self.publish_gallery_snapshot();
                     }
-                    SingleGalleryImportResult::Cancelled => {
-                        self.publish_gallery_snapshot();
-                    }
-                    SingleGalleryImportResult::Failed { reason, access_banner } => {
-                        if let Some(access) = access_banner {
-                            self.gallery.state.banner = Some(access);
+                    outcome @ (SingleGalleryImportResult::Cancelled | SingleGalleryImportResult::Failed { .. }) => {
+                        if let SingleGalleryImportResult::Failed { reason, access_banner } = outcome {
+                            if let Some(access) = access_banner { self.gallery.state.banner = Some(access); }
+                            self.session.notify_window(reason);
                         }
-                        self.session.notify_window(reason);
-                        self.publish_gallery_snapshot();
+                        if let Some((ticket, _)) = open_flight { self.finish_gallery_open(Some(ticket), None, None, GalleryFlightPhase::Failed); }
+                        else { self.publish_gallery_snapshot(); }
                     }
                 }
                 self.start_next_queued_gallery_import();
@@ -9580,11 +9521,9 @@ mod tests {
             owner.runtime().gallery.owner.clone(),
             None,
         );
-        let tex_a1 = g.live_texture_id(doc_a);
-        let tex_a2 = g.live_texture_id(doc_a);
-        let tex_b = g.live_texture_id(doc_b);
-        assert_eq!(tex_a1, tex_a2);
-        assert_ne!(tex_a1, tex_b, "distinct documents must never share a live texture id");
+        let tex_a1 = g.slots.alloc();
+        let tex_b = g.slots.alloc();
+        assert_ne!(tex_a1, tex_b, "overlapping live captures must never share a host texture slot");
         assert_ne!(tex_a1, TextureNamespace::TransitionHero.texture(0));
         assert_ne!(tex_b, TextureNamespace::TransitionHero.texture(0));
 
@@ -9603,7 +9542,6 @@ mod tests {
             !owner.runtime().gallery.tabs.contains_key(&tab_id),
             "replacing a tab with another document must remove the previous GalleryTab"
         );
-        assert!(!owner.runtime().gallery.live_slots.contains_key(&doc_a));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9642,8 +9580,11 @@ mod tests {
     struct ControlledWriteState {
         hold_writes: bool,
         held_writes: Vec<std::task::Waker>,
+        hold_reads: bool,
+        held_reads: Vec<std::task::Waker>,
         writes_started: usize,
         writes_finished: usize,
+        reads_finished: usize,
         fail_on_write: Option<(usize, String)>,
         panic_on_write: Option<usize>,
         before_staged_rename: Option<Box<dyn FnMut() + Send>>,
@@ -9666,8 +9607,11 @@ mod tests {
                 state: std::sync::Mutex::new(ControlledWriteState {
                     hold_writes: false,
                     held_writes: Vec::new(),
+                    hold_reads: false,
+                    held_reads: Vec::new(),
                     writes_started: 0,
                     writes_finished: 0,
+                    reads_finished: 0,
                     fail_on_write: None,
                     panic_on_write: None,
                     before_staged_rename: None,
@@ -9710,6 +9654,24 @@ mod tests {
             state.held_writes.drain(..).for_each(std::task::Waker::wake);
         }
 
+        fn set_hold_reads(&self, hold: bool) {
+            let mut state = self.state.lock().unwrap();
+            state.hold_reads = hold;
+            state.held_reads.drain(..).for_each(std::task::Waker::wake);
+        }
+
+        async fn read_released(&self) {
+            std::future::poll_fn(|cx| {
+                let mut state = self.state.lock().unwrap();
+                if !state.hold_reads {
+                    return std::task::Poll::Ready(());
+                }
+                state.held_reads.push(cx.waker().clone());
+                std::task::Poll::Pending
+            })
+            .await;
+        }
+
         fn fail_write_number(&self, write_number: usize, message: impl Into<String>) {
             self.state.lock().unwrap().fail_on_write = Some((write_number, message.into()));
         }
@@ -9724,6 +9686,10 @@ mod tests {
 
         fn writes_finished(&self) -> usize {
             self.state.lock().unwrap().writes_finished
+        }
+
+        fn reads_finished(&self) -> usize {
+            self.state.lock().unwrap().reads_finished
         }
 
         async fn released(&self) {
@@ -9786,7 +9752,19 @@ mod tests {
             &'a self,
             id: &'a GalleryRef,
         ) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
-            self.inner.open_file(id)
+            Box::pin(async move {
+                self.read_released().await;
+                let res = self.inner.open_file(id).await;
+                self.state.lock().unwrap().reads_finished += 1;
+                res
+            })
+        }
+
+        fn open_import_file<'a>(
+            &'a self,
+            id: &'a GalleryRef,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+            self.inner.open_import_file(id)
         }
 
         fn observe_file<'a>(
@@ -10308,6 +10286,12 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| selected(owner, &gamma)), "a cold open must not wait for a save of another drawing");
         assert_eq!((backend.writes_finished(), layers(&owner)), (finished, 2), "the save is still running when the other drawing opens");
 
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha.clone() } });
+        for _ in 0..20 {
+            owner.turn();
+        }
+        assert!(owner.runtime().gallery.tab_for_ref(&alpha).is_none(), "re-requesting alpha while its save runs still waits for its saved bytes");
+
         backend.set_hold_writes(false);
         assert!(settle_until(&mut owner, |owner| selected(owner, &alpha) && owner.runtime().gallery.in_flight_writes.is_empty()));
         assert_eq!(layers(&owner), 3, "the drawing opened after its save sees the saved layer");
@@ -10767,16 +10751,20 @@ mod tests {
         while !sequence.contains(&"released") && std::time::Instant::now() < deadline {
             owner.turn();
             while let Ok(msg) = owner.ui.try_recv() {
-                sequence.push(match msg {
-                    UiMsg::App(CapyUiEvent::TransitionHeroPending(true), Delivery::Inline) => "pending",
-                    UiMsg::App(CapyUiEvent::TransitionHeroPending(false), Delivery::Inline) => "released",
-                    UiMsg::Snapshot(snap) if snap.gallery.screen == ScreenMode::Gallery && !sequence.contains(&"gallery") => "gallery",
-                    _ => continue,
-                });
+                if let UiMsg::Snapshot(snap) = msg
+                    && snap.gallery.screen == ScreenMode::Gallery
+                    && let Some(flight) = snap.gallery.flight.as_ref()
+                {
+                    if flight.capture_pending && !sequence.contains(&"pending") {
+                        sequence.push("pending");
+                    } else if !flight.capture_pending && sequence.contains(&"pending") && !sequence.contains(&"released") {
+                        sequence.push("released");
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(sequence, ["pending", "gallery", "released"]);
+        assert_eq!(sequence, ["pending", "released"]);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10796,16 +10784,10 @@ mod tests {
         host.set_accessibility_active(true);
         let forward = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, now_ns: u64| {
             while let Ok(msg) = owner.ui.try_recv() {
-                match msg {
-                    UiMsg::Snapshot(snap) => {
-                        let mut snap = (*snap).clone();
-                        snap.launch = layer_ui::LaunchView::SETTLED;
-                        host.update_snapshot(Arc::new(snap), now_ns);
-                    }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPending(pending), _) => { host.set_transition_hero_pending(pending, now_ns); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(presented), _) => { host.set_transition_hero_presented(presented); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(whole), _) => { host.set_transition_hero_whole(whole); }
-                    _ => {}
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut snap = (*snap).clone();
+                    snap.launch = layer_ui::LaunchView::SETTLED;
+                    host.update_snapshot(Arc::new(snap), now_ns);
                 }
             }
         };
@@ -10929,18 +10911,11 @@ mod tests {
         };
         let forward_msgs = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, now_ns: u64, on_snap: &mut dyn FnMut(&layer_ui::UiSnapshot)| {
             while let Ok(msg) = owner.ui.try_recv() {
-                match msg {
-                    UiMsg::Snapshot(snap) => {
-                        let mut snap = (*snap).clone();
-                        snap.launch = layer_ui::LaunchView::SETTLED;
-                        on_snap(&snap);
-                        host.update_snapshot(Arc::new(snap), now_ns);
-                    }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPending(pending), _) => { host.set_transition_hero_pending(pending, now_ns); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(presented), _) => { host.set_transition_hero_presented(presented); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(whole), _) => { host.set_transition_hero_whole(whole); }
-                    UiMsg::App(CapyUiEvent::GalleryLiveTexture { key, texture }, _) => { host.set_gallery_live_texture(key, texture); }
-                    _ => {}
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut snap = (*snap).clone();
+                    snap.launch = layer_ui::LaunchView::SETTLED;
+                    on_snap(&snap);
+                    host.update_snapshot(Arc::new(snap), now_ns);
                 }
             }
         };
@@ -11004,8 +10979,6 @@ mod tests {
             let mut now_ns = 1_000_000_000u64;
             host.update_snapshot(Arc::new(canvas), now_ns);
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
-            let key1 = layer_ui_app::gallery_thumb_key(&saved_ref1);
-            host.set_gallery_live_texture(key1, Some(layer_ui_app::TextureNamespace::GalleryLive.texture(1)));
 
             owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
             let mut seen_gallery = false;
@@ -11344,7 +11317,6 @@ mod tests {
         layer_ui_kit::CapyTheme::install_ui_font();
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let vp = [1280.0_f32, 800.0_f32];
-        let whole_slot = layer_ui_app::TextureNamespace::TransitionHero.texture(1);
 
         let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
             .expect("physical GPU required");
@@ -11466,9 +11438,12 @@ mod tests {
             owner.set_artwork_capture_texture(capture);
             let closed_tab = owner.runtime().drawing_tabs.selected();
             let closed_doc = owner.session().engine().document().scene().artwork().id;
+            let closed_key = owner.runtime().gallery.tabs.get(&closed_tab).map(|t| t.key).expect("closing key");
             owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
 
             let mut sequence = Vec::new();
+            let mut whole_slot = None;
+            let mut closed_serial = 0u64;
             let mut painted_hero_image = false;
             let mut settled = false;
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -11476,33 +11451,27 @@ mod tests {
                 now_ns += 16_000_000;
                 owner.turn();
                 while let Ok(msg) = owner.ui.try_recv() {
-                    match msg {
-                        UiMsg::Snapshot(snap) => {
-                            let mut snap = (*snap).clone();
-                            snap.launch = layer_ui::LaunchView::SETTLED;
-                            if snap.gallery.screen == ScreenMode::Gallery && !sequence.contains(&"gallery") {
-                                sequence.push("gallery");
+                    if let UiMsg::Snapshot(snap) = msg {
+                        let mut snap = (*snap).clone();
+                        snap.launch = layer_ui::LaunchView::SETTLED;
+                        if snap.gallery.screen == ScreenMode::Gallery
+                            && let Some(flight) = snap.gallery.flight.as_ref()
+                        {
+                            closed_serial = flight.serial;
+                            if flight.capture_pending && !sequence.contains(&"pending") {
+                                sequence.push("pending");
                             }
-                            host.update_snapshot(Arc::new(snap), now_ns);
-                        }
-                        UiMsg::App(CapyUiEvent::TransitionHeroPending(true), _) => {
-                            sequence.push("pending");
-                            host.set_transition_hero_pending(true, now_ns);
-                        }
-                        UiMsg::App(CapyUiEvent::TransitionHeroPending(false), _) => {
-                            sequence.push("released");
-                            host.set_transition_hero_pending(false, now_ns);
-                        }
-                        UiMsg::App(CapyUiEvent::TransitionHeroPresented(presented), _) => {
-                            host.set_transition_hero_presented(presented);
-                        }
-                        UiMsg::App(CapyUiEvent::TransitionHeroWhole(whole), _) => {
-                            if whole == Some(whole_slot) {
-                                sequence.push("whole");
+                            if let Some(w) = flight.whole {
+                                whole_slot = Some(w);
+                                if !sequence.contains(&"whole") {
+                                    sequence.push("whole");
+                                }
                             }
-                            host.set_transition_hero_whole(whole);
+                            if !flight.capture_pending && sequence.contains(&"pending") && !sequence.contains(&"released") {
+                                sequence.push("released");
+                            }
                         }
-                        _ => {}
+                        host.update_snapshot(Arc::new(snap), now_ns);
                     }
                 }
                 let built = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -11510,17 +11479,20 @@ mod tests {
                     settled = true;
                     break;
                 }
-                if built.scene.display_list.commands.iter().any(|cmd| {
-                    matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == whole_slot)
-                }) {
+                if let Some(slot) = whole_slot
+                    && built.scene.display_list.commands.iter().any(|cmd| {
+                        matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == slot)
+                    })
+                {
                     painted_hero_image = true;
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(settled, "{tag}: last-tab close must settle on gallery without hanging");
             if has_capture {
-                assert_eq!(sequence, ["pending", "gallery", "whole", "released"]);
+                assert_eq!(sequence, ["pending", "whole", "released"]);
                 assert!(painted_hero_image, "{tag}: closing flight must paint captured artwork image in hero");
+                let whole_slot = whole_slot.expect("whole slot published in flight");
                 let uploaded = owner
                     .runtime()
                     .host_textures
@@ -11535,20 +11507,25 @@ mod tests {
                     o.runtime().gallery.state.screen == ScreenMode::Canvas
                         && o.session().engine().document().scene().artwork().id != closed_doc
                 }));
-                while owner.ui.try_recv().is_ok() {}
+                let flight_key = |f: Option<&layer_ui::gallery::GalleryFlight>| {
+                    f.map(|f| (f.serial, f.direction, f.target, f.phase, f.presented, f.whole, f.capture_pending))
+                };
+                let flight_before = flight_key(owner.runtime().gallery.flight.as_ref());
                 owner.send(OwnerMsg::GalleryArtworkCaptured {
+                    flight_serial: closed_serial,
+                    key: closed_key,
                     tab_id: closed_tab,
                     document_id: closed_doc,
-                    entry_key: 0,
                     texture: Some(ink_texture.clone()),
                 });
                 owner.turn();
-                assert!(
-                    !owner.ui_messages().iter().any(|m| matches!(m, UiMsg::App(CapyUiEvent::TransitionHeroWhole(Some(_)), _))),
+                assert_eq!(
+                    flight_key(owner.runtime().gallery.flight.as_ref()),
+                    flight_before,
                     "{tag}: stale late capture after opening another drawing must not install hero artwork"
                 );
             } else {
-                assert_eq!(sequence, ["pending", "gallery", "released"]);
+                assert_eq!(sequence, ["pending", "released"]);
                 assert!(!painted_hero_image, "{tag}: no-copy fallback settles cleanly with paper backing");
             }
             drop(owner);
@@ -11685,24 +11662,18 @@ mod tests {
             now_ns += 16_000_000;
             owner.turn();
             while let Ok(msg) = owner.ui.try_recv() {
-                match msg {
-                    UiMsg::Snapshot(snap) => {
-                        let mut snap = (*snap).clone();
-                        snap.launch = layer_ui::LaunchView::SETTLED;
-                        if snap.gallery.screen == ScreenMode::Gallery {
-                            first_close_slot.get_or_insert_with(|| slot_of(&snap, &old_ref));
-                            assert_eq!(
-                                slot_of(&snap, &old_ref),
-                                Some(0),
-                                "dirty closed Old drawing must occupy slot 0 before and after save"
-                            );
-                        }
-                        host.update_snapshot(Arc::new(snap), now_ns);
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut snap = (*snap).clone();
+                    snap.launch = layer_ui::LaunchView::SETTLED;
+                    if snap.gallery.screen == ScreenMode::Gallery {
+                        first_close_slot.get_or_insert_with(|| slot_of(&snap, &old_ref));
+                        assert_eq!(
+                            slot_of(&snap, &old_ref),
+                            Some(0),
+                            "dirty closed Old drawing must occupy slot 0 before and after save"
+                        );
                     }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPending(p), _) => { host.set_transition_hero_pending(p, now_ns); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(p), _) => { host.set_transition_hero_presented(p); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(w), _) => { host.set_transition_hero_whole(w); }
-                    _ => {}
+                    host.update_snapshot(Arc::new(snap), now_ns);
                 }
             }
             if !released_mid_flight && now_ns >= 1_160_000_000 {
@@ -11764,21 +11735,15 @@ mod tests {
             now2 += 16_000_000;
             owner.turn();
             while let Ok(msg) = owner.ui.try_recv() {
-                match msg {
-                    UiMsg::Snapshot(snap) => {
-                        let mut snap = (*snap).clone();
-                        snap.launch = layer_ui::LaunchView::SETTLED;
-                        if snap.gallery.screen == ScreenMode::Gallery && first_gallery_snap.is_none() {
-                            first_gallery_snap = Some(snap.clone());
-                        }
-                        if !reordered_sent {
-                            host2.update_snapshot(Arc::new(snap), now2);
-                        }
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut snap = (*snap).clone();
+                    snap.launch = layer_ui::LaunchView::SETTLED;
+                    if snap.gallery.screen == ScreenMode::Gallery && first_gallery_snap.is_none() {
+                        first_gallery_snap = Some(snap.clone());
                     }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPending(p), _) => { host2.set_transition_hero_pending(p, now2); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(p), _) => { host2.set_transition_hero_presented(p); }
-                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(w), _) => { host2.set_transition_hero_whole(w); }
-                    _ => {}
+                    if !reordered_sent {
+                        host2.update_snapshot(Arc::new(snap), now2);
+                    }
                 }
             }
             if !reordered_sent && now2 >= 2_380_000_000 && let Some(base_gallery) = &first_gallery_snap {
@@ -11857,56 +11822,55 @@ mod tests {
             owner.runtime().gallery.state.screen == ScreenMode::Gallery
         }));
 
-        let mut cleared_presented = false;
-        let mut cleared_whole = false;
-        let mut emitted_live_crop = false;
         let mut gallery_snap = None;
         while let Ok(msg) = owner.ui.try_recv() {
-            match msg {
-                UiMsg::App(CapyUiEvent::TransitionHeroPresented(None), _) => {
-                    cleared_presented = true;
-                }
-                UiMsg::App(CapyUiEvent::TransitionHeroWhole(None), _) => {
-                    cleared_whole = true;
-                }
-                UiMsg::App(CapyUiEvent::GalleryLiveTexture { texture: Some(_), .. }, _) => {
-                    emitted_live_crop = true;
-                }
-                UiMsg::Snapshot(snap) => {
-                    gallery_snap = Some(snap);
-                }
-                _ => {}
+            if let UiMsg::Snapshot(snap) = msg && snap.gallery.screen == ScreenMode::Gallery {
+                gallery_snap = Some(snap);
             }
         }
-        assert!(cleared_presented, "leaving without retained presented copy must clear stale presented hero");
-        assert!(cleared_whole, "leaving without whole capture must clear stale whole hero");
-        assert!(!emitted_live_crop, "leaving while zoomed must never assign a cropped texture to GalleryLiveTexture");
+        let first_gallery_snap = gallery_snap.expect("gallery snapshot after leaving");
+        let flight = first_gallery_snap.gallery.flight.as_ref().expect("close flight");
+        assert!(flight.presented.is_none(), "leaving without retained presented copy must clear stale presented hero");
+        assert!(flight.whole.is_none(), "leaving without whole capture must clear stale whole hero");
+        assert!(first_gallery_snap.gallery.live_textures.is_empty(), "leaving while zoomed must never assign a cropped texture to live_textures");
 
-        let gallery_snap = gallery_snap.expect("gallery snapshot after leaving");
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.flight.as_ref().is_some_and(|f| !f.capture_pending)
+        }));
+        let mut ready_gallery_snap = first_gallery_snap.clone();
+        while let Ok(msg) = owner.ui.try_recv() {
+            if let UiMsg::Snapshot(snap) = msg && snap.gallery.screen == ScreenMode::Gallery {
+                ready_gallery_snap = snap;
+            }
+        }
+        assert!(ready_gallery_snap.gallery.flight.as_ref().is_some_and(|f| f.presented.is_none() && !f.capture_pending));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
 
         #[inline(never)]
         fn assert_frame_zero_bounds(
             canvas_snap: Arc<layer_ui::UiSnapshot>,
-            gallery_snap: Arc<layer_ui::UiSnapshot>,
+            first_gallery_snap: Arc<layer_ui::UiSnapshot>,
+            ready_gallery_snap: Arc<layer_ui::UiSnapshot>,
         ) {
             let mut canvas_snap = (*canvas_snap).clone();
             canvas_snap.launch = layer_ui::LaunchView::SETTLED;
-            let mut gallery_snap = (*gallery_snap).clone();
-            gallery_snap.launch = layer_ui::LaunchView::SETTLED;
+            let mut first_gallery_snap = (*first_gallery_snap).clone();
+            first_gallery_snap.launch = layer_ui::LaunchView::SETTLED;
+            let mut ready_gallery_snap = (*ready_gallery_snap).clone();
+            ready_gallery_snap.launch = layer_ui::LaunchView::SETTLED;
             let mut host = Box::new(layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk));
             host.update_snapshot(Arc::new(canvas_snap), 0);
             let _ = host.build_scene([1280.0, 800.0], 1.0, Some(true), 1_000_000_000);
-            host.set_transition_hero_presented(None);
-            host.set_transition_hero_whole(None);
 
-            let paper = gallery_snap.gallery.active_paper_color.expect("active drawing paper colour");
+            let paper = ready_gallery_snap.gallery.active_paper_color.expect("active drawing paper colour");
             let expected_extent = ctk_scene::Rect::from_size([1280.0, 800.0]);
 
             let close_start = 2_000_000_000u64;
-            host.update_snapshot(Arc::new(gallery_snap), close_start);
-            let frame0 = host.build_scene([1280.0, 800.0], 1.0, Some(true), close_start);
+            host.update_snapshot(Arc::new(first_gallery_snap), close_start);
+            let _ = host.build_scene([1280.0, 800.0], 1.0, Some(true), close_start);
+            host.update_snapshot(Arc::new(ready_gallery_snap), close_start + 16_000_000);
+            let frame0 = host.build_scene([1280.0, 800.0], 1.0, Some(true), close_start + 16_000_000);
             let hero_bg = frame0
                 .scene
                 .display_list
@@ -11926,7 +11890,7 @@ mod tests {
                 "frame 0 hero at 400% zoom must cover the picture's visible window extent {expected_extent:?}, got {hero_bg:?}"
             );
         }
-        assert_frame_zero_bounds(canvas_snap, gallery_snap);
+        assert_frame_zero_bounds(canvas_snap, first_gallery_snap, ready_gallery_snap);
     }
 
     #[test]
@@ -12052,10 +12016,10 @@ mod tests {
         for _ in 0..8 {
             owner.turn();
         }
-        let before = owner.ui_messages();
+        let _ = owner.ui_messages();
         assert!(
-            !before.iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
-            "CanvasReady must wait while drawing_presented is false"
+            owner.runtime().gallery.flight.as_ref().is_some_and(|f| !f.ready),
+            "open flight must stay unready while drawing_presented is false"
         );
         assert!(owner.runtime().awaiting_document_frame.is_some());
 
@@ -12065,8 +12029,8 @@ mod tests {
         }
         assert!(owner.runtime().awaiting_document_frame.is_none());
         assert!(
-            !owner.ui_messages().iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
-            "CanvasReady must wait while visible tiles are still rendering"
+            owner.runtime().gallery.flight.as_ref().is_some_and(|f| !f.ready),
+            "open flight must stay unready while visible tiles are still rendering"
         );
 
         owner.set_hold_whole(false);
@@ -12074,8 +12038,8 @@ mod tests {
             owner.turn();
         }
         assert!(
-            owner.ui_messages().iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
-            "CanvasReady must fire once every visible tile is presented"
+            owner.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready),
+            "open flight must become ready once every visible tile is presented"
         );
 
         drop(owner);
@@ -13736,9 +13700,12 @@ mod tests {
         let mut missing_frames: Vec<(usize, Vec<String>, bool)> = Vec::new();
         let mut final_missing = Vec::new();
         let mut quiet_gallery = 0usize;
+        let mut held_frames = 0usize;
         for frame_idx in 0..160 {
+            let holding = owner.runtime().gallery.flight.as_ref().is_some_and(|flight| flight.capture_pending);
             let (painted, animating, uploads, _) = step(&mut owner, &mut app, &mut sink, &mut textures, &mut now_ns);
-            let missing = missing_in(&painted, &textures);
+            held_frames += usize::from(holding);
+            let missing = if holding { Vec::new() } else { missing_in(&painted, &textures) };
             if !missing.is_empty() {
                 missing_frames.push((frame_idx, missing.clone(), animating));
             }
@@ -13761,7 +13728,7 @@ mod tests {
         assert!(
             missing_frames.is_empty(),
             "neighbouring cards lost thumbnails during return from untouched New drawing: \
-             released_on_canvas={released_on_canvas}/3 frames_sampled={frames_sampled} \
+             released_on_canvas={released_on_canvas}/3 frames_sampled={frames_sampled} held_frames={held_frames} \
              missing_frame_count={} first_missing={:?} last_missing={:?} final_missing={final_missing:?}",
             missing_frames.len(),
             missing_frames.first(),
@@ -19103,7 +19070,7 @@ mod tests {
             settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas),
             "OpenDrawing({doc_a_ref:?}) failed: screen={:?} opening={:?} writes={} host_error={:?}",
             owner.runtime().gallery.state.screen,
-            owner.runtime().gallery.opening,
+            owner.runtime().gallery.opening_target,
             owner.runtime().gallery.in_flight_writes.len(),
             owner.session().state().host_error,
         );
@@ -19408,8 +19375,8 @@ mod tests {
         assert!(settle_until(&mut owner, |o| !o.runtime().gallery.listing_in_flight));
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
-        assert!(settle_until(&mut owner, |o| o.runtime().gallery.opening.as_ref() == Some(&alpha_ref)));
-        assert!(settle_until(&mut owner, |o| o.runtime().gallery.opening.is_none()));
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.opening_target.as_ref() == Some(&alpha_ref)));
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.opening_target.is_none()));
         owner.settle(32);
 
         assert_eq!(owner.runtime().drawing_tabs.selected(), tab_outside, "refused reload must keep outside tab selected");
@@ -19452,6 +19419,2326 @@ mod tests {
         assert_eq!(DocumentIdentity::of_session(owner.session()), outside_identity);
         assert_eq!(owner.session().engine().document().artwork.paint.iter().count(), 3);
 
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_hero_external_and_gallery_leaves_never_overwrite_tapped_open_or_skip_own_readiness() {
+        use ctk_runtime::platform::HostTextureSource;
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("wrong-hero-regression");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let services = ctk_headless::HeadlessServices::default();
+        let mut owner = OwnerFixture::with_gallery_and_platform(
+            [1280, 800],
+            roots.clone(),
+            backend.clone(),
+            Arc::new(services.clone()),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let ext_path = dir.join("ExternalA.capy");
+        let ext_doc = layer_core::Document::new(
+            PortableId::random(),
+            640,
+            480,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let ext_capture = layer_core::Editor::new(ext_doc).capture(1, Default::default()).unwrap();
+        let ext_prepared = PreparedPackage::prepare(&ext_capture, None, &AtomicBool::new(false)).unwrap();
+        let mut ext_bytes = Vec::new();
+        ext_prepared.write(&mut ext_bytes, &AtomicBool::new(false)).unwrap();
+        std::fs::write(&ext_path, &ext_bytes).unwrap();
+
+        let gallery_a = create_saved_drawing(&mut owner, "GalleryA");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 3));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty() && !o.session().state().document_file.modified
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&gallery_a).is_none()));
+
+        let gallery_b = create_saved_drawing(&mut owner, "GalleryB");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.tab_for_ref(&gallery_b).is_none()
+                && o.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        let vp = [1280.0_f32, 800.0];
+        let mut host = Box::new(layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk));
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        let pump_host = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, now_ns: u64| -> Option<Arc<layer_ui::UiSnapshot>> {
+            let mut last = None;
+            while let Ok(msg) = owner.ui.try_recv() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut snap = (*snap).clone();
+                    snap.launch = layer_ui::LaunchView::SETTLED;
+                    let arc = Arc::new(snap);
+                    host.update_snapshot(Arc::clone(&arc), now_ns);
+                    last = Some(arc);
+                }
+            }
+            last
+        };
+        let scene_images = |built: &layer_ui_app::BuiltScene| -> Vec<u64> {
+            built
+                .scene
+                .display_list
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::Image { texture_id, .. } => Some(*texture_id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let tap_card = |owner: &mut OwnerFixture,
+                        host: &mut layer_ui_app::WorkspaceHost,
+                        snap: &layer_ui::UiSnapshot,
+                        target: &GalleryRef,
+                        now_ns: &mut u64| {
+            let idx = snap
+                .gallery
+                .items
+                .iter()
+                .position(|item| matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if d.id == *target))
+                .expect("target card present in gallery");
+            let author = format!("gallery-item-{idx}");
+            let tree = host.build_accessibility_tree();
+            let (_, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some(author.as_str()))
+                .expect("target card a11y node");
+            let bounds = node.bounds().expect("target card bounds");
+            let pos = [
+                (bounds.x0 + bounds.x1) as f32 * 0.5,
+                bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35,
+            ];
+            while host.peek_action_seq() <= snap.acked_action_seq {
+                host.next_action_seq();
+            }
+            let dispatch_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
+                let mut sent = false;
+                for op in ops {
+                    if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                        let seq = host.next_action_seq();
+                        host.bind_gallery_dispatch_seq(&action, seq);
+                        owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                        sent = true;
+                    }
+                }
+                sent
+            };
+            *now_ns += 16_000_000;
+            let down = host.dispatch_pointer(ctk::PointerEvent::mouse(
+                ctk::MouseButton::Primary,
+                ctk::PointerPhase::Down,
+                pos,
+                vp,
+                *now_ns,
+            ));
+            let mut dispatched = dispatch_ops(owner, host, down.ops, *now_ns);
+            *now_ns += 16_000_000;
+            let up = host.dispatch_pointer(ctk::PointerEvent::mouse(
+                ctk::MouseButton::Primary,
+                ctk::PointerPhase::Up,
+                pos,
+                vp,
+                *now_ns,
+            ));
+            dispatched |= dispatch_ops(owner, host, up.ops, *now_ns);
+            assert!(dispatched, "tapping card must dispatch OpenDrawing");
+        };
+
+        let b_thumb_tex = 0xB000_0001u64;
+        let install_b_thumb = |host: &mut layer_ui_app::WorkspaceHost, snap: &layer_ui::UiSnapshot| {
+            let b_draw = snap
+                .gallery
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    layer_ui::gallery::GalleryItem::Drawing(d) if d.id == gallery_b => Some(d),
+                    _ => None,
+                })
+                .expect("GalleryB in snapshot");
+            let key = layer_ui_app::gallery_thumb_key(&gallery_b);
+            let stamp = ctk::hash_key((b_draw.modified_ms, b_draw.bytes));
+            host.set_gallery_thumb(key, stamp, b_thumb_tex, b_draw.canvas_size.unwrap_or([800, 600]));
+        };
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let a_tex = rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("wrong-hero-a-capture"),
+            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        open_with_file_open(&mut owner, &services, &ext_path);
+        assert_eq!(owner.session().state().document_file.origin, DocumentOrigin::External);
+        let ext_instance = owner.session().engine().document().owner;
+        owner.set_artwork_capture_texture(Some(a_tex.clone()));
+        let _ = pump_host(&mut owner, &mut host, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+        let before_textures: std::collections::HashSet<u64> =
+            owner.runtime().host_textures.latest().into_iter().map(|t| t.id).collect();
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        for _ in 0..20 {
+            owner.turn();
+        }
+        let gallery_snap = pump_host(&mut owner, &mut host, now_ns).expect("external leave gallery snapshot");
+        let ext_flight = gallery_snap.gallery.flight.as_ref().expect("external leave flight");
+        assert!(ext_flight.presented.is_none(), "external leave must not capture presented copy");
+        assert!(ext_flight.whole.is_none(), "external leave must not capture whole artwork");
+        assert!(!ext_flight.capture_pending, "external leave must not wait on capture");
+        assert!(gallery_snap.gallery.live_textures.is_empty(), "external leave must install zero live textures");
+        let after_textures: std::collections::HashSet<u64> =
+            owner.runtime().host_textures.latest().into_iter().map(|t| t.id).collect();
+        assert_eq!(after_textures, before_textures, "external leave must upload zero hero/live textures");
+
+        let b_key = gallery_snap.gallery.key_for(&gallery_b).expect("GalleryB key");
+        install_b_thumb(&mut host, &gallery_snap);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(host.is_gallery_settled());
+
+        let deliver_stale_ready = |host: &mut layer_ui_app::WorkspaceHost, base_snap: &Arc<layer_ui::UiSnapshot>, serial: u64, key: layer_ui::gallery::DrawingKey, instance: u64, now_ns: u64| {
+            let mut fake = (**base_snap).clone();
+            let g = Arc::make_mut(&mut fake.gallery);
+            g.screen = ScreenMode::Canvas;
+            g.flight = Some(layer_ui::gallery::GalleryFlight {
+                serial,
+                dispatch_seq: None,
+                direction: layer_ui::gallery::GalleryFlightDirection::Open,
+                target: layer_ui::gallery::GalleryFlightTarget::Card(key),
+                phase: layer_ui::gallery::GalleryFlightPhase::Adopted,
+                presented: None,
+                whole: None,
+                capture_pending: false,
+                canvas_size: Some([800, 600]),
+                paper_color: None,
+                instance: Some(instance),
+                ready: true,
+            });
+            host.update_snapshot(Arc::new(fake), now_ns);
+        };
+
+        owner.set_hold_presented(true);
+        backend.set_hold_reads(true);
+        tap_card(&mut owner, &mut host, &gallery_snap, &gallery_b, &mut now_ns);
+        assert_eq!(host.gallery_transition_key(), Some(b_key.get()), "begin_open immediately owns B key");
+        let opening_frame = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(scene_images(&opening_frame).contains(&b_thumb_tex), "begin_open hero must paint B picture");
+
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.flight.as_ref().is_some_and(|f| {
+                f.direction == layer_ui::gallery::GalleryFlightDirection::Open && f.target.key() == Some(b_key)
+            })
+        }));
+        let b_open_serial = owner.runtime().gallery.flight.as_ref().unwrap().serial;
+        now_ns += 16_000_000;
+        let held_snap = pump_host(&mut owner, &mut host, now_ns).expect("held open snapshot");
+        let held_frame = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert_eq!(host.gallery_transition_key(), Some(b_key.get()), "held open keeps B key");
+        assert!(scene_images(&held_frame).contains(&b_thumb_tex), "held open keeps B picture");
+
+        let ext_serial = ext_flight.serial;
+        let stale_key = gallery_snap.gallery.key_for(&gallery_a).expect("GalleryA key");
+        let mut pre_ack = (*gallery_snap).clone();
+        pre_ack.acked_action_seq = held_snap.acked_action_seq.saturating_sub(1);
+        deliver_stale_ready(&mut host, &Arc::new(pre_ack), ext_serial, stale_key, ext_instance, now_ns);
+        now_ns += 600_000_000;
+        let still_waiting = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(still_waiting.animating && still_waiting.hides_live_canvas, "stale pre-ack readiness must not reveal canvas");
+        assert!(scene_images(&still_waiting).contains(&b_thumb_tex), "B picture stays visible while awaiting own readiness");
+
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&gallery_b) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        let b_canvas_serial = owner.runtime().gallery.flight.as_ref().expect("B open flight").serial;
+        assert_eq!(b_canvas_serial, b_open_serial);
+        assert!(!owner.runtime().gallery.flight.as_ref().unwrap().ready, "B waits while presented frame is held");
+        now_ns += 16_000_000;
+        let adopted_snap = pump_host(&mut owner, &mut host, now_ns).expect("adopted B snapshot");
+        let adopted_frame = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert_eq!(host.gallery_transition_key(), Some(b_key.get()), "B keeps tapped key through adoption");
+        assert!(scene_images(&adopted_frame).contains(&b_thumb_tex), "B keeps tapped picture through adoption");
+        deliver_stale_ready(&mut host, &adopted_snap, ext_serial, stale_key, ext_instance, now_ns);
+        now_ns += 400_000_000;
+        let awaiting_b = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(awaiting_b.animating, "B must wait for its own readiness");
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
+        now_ns += 16_000_000;
+        let _ = pump_host(&mut owner, &mut host, now_ns);
+        now_ns += 1_000_000_000;
+        let settled_b = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(!settled_b.animating && !host.is_gallery_visible(), "B settles after own readiness");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&gallery_b).is_none()));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: gallery_a.clone() } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&gallery_a) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        let a_tab = owner.runtime().drawing_tabs.selected();
+        let a_doc_id = owner.session().engine().document().scene().artwork().id;
+        let a_instance = owner.session().engine().document().owner;
+        let a_key = owner.runtime().gallery.tabs.get(&a_tab).unwrap().key;
+        now_ns += 16_000_000;
+        let _ = pump_host(&mut owner, &mut host, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+        owner.set_artwork_capture_texture(Some(a_tex.clone()));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.flight.as_ref().is_some_and(|f| !f.capture_pending)
+        }));
+        let a_close_flight = owner.runtime().gallery.flight.clone().expect("Gallery A close flight");
+        let a_close_serial = a_close_flight.serial;
+        let a_whole_id = a_close_flight.whole.expect("Gallery A whole capture");
+        let a_live_before = owner.runtime().gallery.tabs.get(&a_tab).unwrap().live_texture;
+        now_ns += 16_000_000;
+        let gallery_snap2 = pump_host(&mut owner, &mut host, now_ns).expect("Gallery A leave snapshot");
+        install_b_thumb(&mut host, &gallery_snap2);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(host.is_gallery_settled());
+
+        owner.set_hold_presented(true);
+        backend.set_hold_reads(true);
+        tap_card(&mut owner, &mut host, &gallery_snap2, &gallery_b, &mut now_ns);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.flight.as_ref().is_some_and(|f| {
+                f.direction == layer_ui::gallery::GalleryFlightDirection::Open && f.target.key() == Some(b_key)
+            })
+        }));
+        let b_open_serial2 = owner.runtime().gallery.flight.as_ref().unwrap().serial;
+        let b_flight_before = owner.runtime().gallery.flight.clone();
+
+        owner.send(OwnerMsg::GalleryArtworkCaptured {
+            flight_serial: a_close_serial,
+            key: a_key,
+            tab_id: a_tab,
+            document_id: a_doc_id,
+            texture: Some(a_tex.clone()),
+        });
+        owner.send(OwnerMsg::GalleryArtworkCaptured {
+            flight_serial: a_close_serial,
+            key: a_key,
+            tab_id: a_tab,
+            document_id: a_doc_id,
+            texture: None,
+        });
+        owner.send(OwnerMsg::GalleryArtworkCaptured {
+            flight_serial: b_open_serial2,
+            key: a_key,
+            tab_id: a_tab,
+            document_id: a_doc_id,
+            texture: Some(a_tex),
+        });
+        for _ in 0..10 {
+            owner.turn();
+        }
+        assert_eq!(
+            owner.runtime().gallery.flight,
+            b_flight_before,
+            "late Gallery A image and empty reply must not overwrite B opening flight"
+        );
+        assert_eq!(
+            owner.runtime().gallery.tabs.get(&a_tab).unwrap().live_texture,
+            a_live_before,
+            "superseded late capture must not replace tab live texture"
+        );
+        now_ns += 16_000_000;
+        let _ = pump_host(&mut owner, &mut host, now_ns);
+        let after_late = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert_eq!(host.gallery_transition_key(), Some(b_key.get()), "late Gallery A reply must not change B key");
+        assert!(scene_images(&after_late).contains(&b_thumb_tex), "late Gallery A reply must not overwrite B picture");
+        let hero_tex = after_late.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::Image { texture_id, rect, .. } => Some((*texture_id, rect.width * rect.height)),
+            _ => None,
+        }).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(id, _)| id);
+        assert_eq!(hero_tex, Some(b_thumb_tex), "Gallery A whole texture must not replace B hero (a_whole_id={a_whole_id})");
+
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&gallery_b) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        let b_canvas_serial2 = owner.runtime().gallery.flight.as_ref().expect("B second open flight").serial;
+        assert_eq!(b_canvas_serial2, b_open_serial2);
+        now_ns += 16_000_000;
+        let adopted_snap2 = pump_host(&mut owner, &mut host, now_ns).expect("B second adopted snapshot");
+        let adopted2 = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert_eq!(host.gallery_transition_key(), Some(b_key.get()), "B keeps tapped key through second adoption");
+        assert!(scene_images(&adopted2).contains(&b_thumb_tex), "B keeps tapped picture through second adoption");
+        deliver_stale_ready(&mut host, &adopted_snap2, a_close_serial, a_key, a_instance, now_ns);
+        now_ns += 400_000_000;
+        let awaiting_b2 = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(awaiting_b2.animating, "B waits for its own readiness after Gallery A leave");
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
+        now_ns += 16_000_000;
+        let _ = pump_host(&mut owner, &mut host, now_ns);
+        now_ns += 1_000_000_000;
+        let settled_b2 = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(!settled_b2.animating && !host.is_gallery_visible(), "B settles cleanly after own readiness");
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_photo_import_enters_canvas_once_and_settles_with_delayed_frame() {
+        let (dir, services, mut owner) = file_open_owner("web-import-single-serial", true);
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        host.note_glass_ready(true, now_ns);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(host.is_gallery_settled());
+
+        owner.set_hold_presented(true);
+        services.answer(FileChoice::Selected(vec![FileHandle::local(dir.join("Sunset.png"))]));
+        let replaced = owner.session().engine().document().owner;
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.session().engine().document().owner != replaced
+                && o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && !o.host_requests_busy()
+        }));
+        let mut canvas_serials = Vec::new();
+        for msg in owner.ui_messages() {
+            match msg {
+                UiMsg::Snapshot(snap) => {
+                    if snap.gallery.screen == ScreenMode::Canvas
+                        && let Some(f) = snap.gallery.flight.as_ref()
+                        && canvas_serials.last() != Some(&f.serial)
+                    {
+                        canvas_serials.push(f.serial);
+                    }
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    now_ns += 16_000_000;
+                    host.update_snapshot(Arc::new(s), now_ns);
+                    let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+                }
+                UiMsg::App(CapyUiEvent::GlassReady(ready), _) => {
+                    host.note_glass_ready(ready, now_ns);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(canvas_serials.len(), 1, "web photo import must enter Canvas with one flight serial, got {canvas_serials:?}");
+        now_ns += 500_000_000;
+        let waiting = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(waiting.animating, "opening waits while first document frame is held");
+
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
+        for msg in owner.ui_messages() {
+            match msg {
+                UiMsg::Snapshot(snap) => {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    now_ns += 16_000_000;
+                    host.update_snapshot(Arc::new(s), now_ns);
+                }
+                UiMsg::App(CapyUiEvent::GlassReady(ready), _) => {
+                    host.note_glass_ready(ready, now_ns);
+                }
+                _ => {}
+            }
+        }
+        host.note_glass_ready(true, now_ns);
+        now_ns += 1_000_000_000;
+        let settled = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(
+            !settled.hides_live_canvas && !host.is_gallery_visible() && host.gallery_transition_key().is_none(),
+            "web photo import must settle without hanging: hides={} visible={} key={:?}",
+            settled.hides_live_canvas,
+            host.is_gallery_visible(),
+            host.gallery_transition_key(),
+        );
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_held_open_cannot_replace_newer_return_to_canvas() {
+        let (dir, roots) = temp_roots("stale-held-open-vs-return");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let seed = |owner: &mut OwnerFixture, name: &str| {
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+            assert!(settle_until(owner, |o| o.session().new_drawing_view().is_some()));
+            let id = owner.session().new_drawing_view().unwrap().id;
+            owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Name { text: name.into() } });
+            owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
+            assert!(settle_until(owner, |o| o.session().state().document_file.unsaved_name.as_deref() == Some(name)));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            assert!(settle_until(owner, |o| {
+                o.runtime().gallery.in_flight_writes.is_empty()
+                    && o.runtime().gallery.state.drawings.iter().any(|d| d.name == name)
+            }));
+            owner_drawing_ref(owner, name)
+        };
+        let ref_a = seed(&mut owner, "Alpha");
+        let ref_b = seed(&mut owner, "Beta");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: ref_b.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_b) == Some(o.runtime().drawing_tabs.selected())));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_b).is_none()));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: ref_a.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_a) == Some(o.runtime().drawing_tabs.selected())));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+
+        let reads_before = backend.reads_finished();
+        backend.set_hold_reads(true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: ref_b.clone() } });
+        let key_b = owner.runtime().gallery.ref_keys.get(&ref_b).copied().expect("Beta key");
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.flight.as_ref().is_some_and(|f| f.target.key() == Some(key_b))
+        }));
+        let b_serial = owner.runtime().gallery.flight.as_ref().expect("B open flight").serial;
+        let b_ticket = OpenTicket { serial: b_serial, private: false };
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ReturnToCanvas });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |_| backend.reads_finished() > reads_before));
+        let b_doc = layer_core::Document::new(
+            PortableId::random(),
+            400,
+            300,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
+            ticket: b_ticket,
+            target: ref_b.clone(),
+            reload_tab: None,
+            open_report: false,
+            result: Ok(Box::new(OpenedGalleryDrawing {
+                document: b_doc,
+                location: gallery_file_location(&primary.join("Beta.capy"), &ref_b),
+                fingerprint: None,
+                modified_ms: 1,
+                bytes: 1,
+            })),
+        })));
+        owner.deliver();
+
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Canvas);
+        assert_eq!(
+            owner.runtime().gallery.tab_for_ref(&ref_a),
+            Some(owner.runtime().drawing_tabs.selected()),
+            "ReturnToCanvas(A) must keep A active when held Opened(B) completes"
+        );
+        assert!(owner.runtime().gallery.tab_for_ref(&ref_b).is_none(), "stale held Opened(B) must not adopt B");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_ack_return_to_a_never_consumes_b_tap_or_releases_b_with_a_readiness() {
+        let (dir, roots) = temp_roots("pre-ack-return-a-vs-tap-b");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let seed = |owner: &mut OwnerFixture, name: &str| {
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+            assert!(settle_until(owner, |o| o.session().new_drawing_view().is_some()));
+            let id = owner.session().new_drawing_view().unwrap().id;
+            owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Name { text: name.into() } });
+            owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
+            assert!(settle_until(owner, |o| o.session().state().document_file.unsaved_name.as_deref() == Some(name)));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            assert!(settle_until(owner, |o| {
+                o.runtime().gallery.in_flight_writes.is_empty()
+                    && o.runtime().gallery.state.drawings.iter().any(|d| d.name == name)
+            }));
+            owner_drawing_ref(owner, name)
+        };
+        let ref_a = seed(&mut owner, "Alpha");
+        let ref_b = seed(&mut owner, "Beta");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: ref_b.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_b) == Some(o.runtime().drawing_tabs.selected())));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_b).is_none()));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: ref_a.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_a) == Some(o.runtime().drawing_tabs.selected())));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.flight.as_ref().is_none_or(|f| !f.capture_pending)
+        }));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        let mut gallery_snap = None;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                let arc = Arc::new(s);
+                host.update_snapshot(arc.clone(), now_ns);
+                gallery_snap = Some(arc);
+            }
+        }
+        host.note_glass_ready(true, now_ns);
+        let gallery_snap = gallery_snap.expect("gallery snapshot");
+        let key_b = gallery_snap.gallery.key_for(&ref_b).expect("Beta key");
+        let b_draw = gallery_snap.gallery.items.iter().find_map(|item| match item {
+            layer_ui::gallery::GalleryItem::Drawing(d) if d.id == ref_b => Some(d),
+            _ => None,
+        }).expect("Beta item");
+        let b_thumb = 0xB000_0002u64;
+        host.set_gallery_thumb(layer_ui_app::gallery_thumb_key(&ref_b), ctk::hash_key((b_draw.modified_ms, b_draw.bytes)), b_thumb, [800, 600]);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(host.is_gallery_settled());
+
+        while host.peek_action_seq() <= gallery_snap.acked_action_seq {
+            host.next_action_seq();
+        }
+        let return_seq = host.next_action_seq();
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
+            seq: return_seq,
+            accepted_ns: now_ns,
+            palm_guarded: false,
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)
+        }));
+        let pre_ack_a = owner.ui_messages().into_iter().filter_map(|m| match m {
+            UiMsg::Snapshot(s) => Some(s),
+            _ => None,
+        }).last().expect("fast-path ReturnToCanvas snapshot");
+        assert_eq!(pre_ack_a.acked_action_seq, return_seq, "fast path must publish initiating action sequence");
+
+        owner.set_hold_presented(true);
+        backend.set_hold_reads(true);
+        let b_idx = gallery_snap.gallery.items.iter().position(|item| {
+            matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if d.id == ref_b)
+        }).expect("Beta card index");
+        let author = format!("gallery-item-{b_idx}");
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("Beta card node");
+        let bounds = node.bounds().expect("Beta bounds");
+        let pos = [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35];
+        now_ns += 16_000_000;
+        let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
+        for op in down.ops {
+            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                let seq = host.next_action_seq();
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+            }
+        }
+        now_ns += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
+        for op in up.ops {
+            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                let seq = host.next_action_seq();
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+            }
+        }
+        assert_eq!(host.gallery_transition_key(), Some(key_b.get()));
+
+        now_ns += 16_000_000;
+        host.update_snapshot(pre_ack_a, now_ns);
+        now_ns += 600_000_000;
+        let still_b = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(still_b.animating && still_b.hides_live_canvas, "pre-ack Canvas(A, ready=true) must not release B");
+        assert_eq!(host.gallery_transition_key(), Some(key_b.get()), "pre-ack Canvas(A) must not steal B key");
+        assert!(still_b.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == b_thumb)));
+
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_b) == Some(o.runtime().drawing_tabs.selected())));
+        now_ns += 16_000_000;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg { host.update_snapshot(snap, now_ns); }
+        }
+        now_ns += 400_000_000;
+        let waiting_b = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(waiting_b.animating && waiting_b.hides_live_canvas, "adopted B must still wait for its own readiness");
+
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
+        now_ns += 16_000_000;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        now_ns += 1_000_000_000;
+        let settled_b = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(!settled_b.animating && !host.is_gallery_visible(), "B settles cleanly once B is ready");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_listed_image_in_all_transfers_key_to_copy_and_rekeys_source() {
+        let (dir, roots) = temp_roots("import-all-distinct-keys");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        std::fs::write(primary.join("Sky.png"), Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().as_ref()).unwrap();
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ShowFiles { files: layer_ui::gallery::GalleryFiles::All } });
+        let sky_png = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Sky.png").unwrap() };
+        let sky_capy = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Sky.capy").unwrap() };
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.key_for(&sky_png).is_some()));
+        let key_before = owner.runtime().snapshot.gallery.key_for(&sky_png).expect("Sky.png initial key");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: sky_png.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.import_file_prompt.is_some()));
+        let confirm = owner.runtime().snapshot.gallery.import_file_prompt.as_ref().unwrap().confirm.clone();
+        owner.dispatch(UiAction::Gallery { action: confirm });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&sky_capy) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.in_flight_writes.is_empty()
+                && !o.runtime().gallery.listing_in_flight
+                && o.runtime().snapshot.gallery.items.iter().any(|i| matches!(i, layer_ui::gallery::GalleryItem::Drawing(d) if d.id == sky_capy))
+                && o.runtime().snapshot.gallery.items.iter().any(|i| matches!(i, layer_ui::gallery::GalleryItem::Importable(f) if f.id == sky_png))
+        }));
+        let view = &owner.runtime().snapshot.gallery;
+        let capy_key = view.key_for(&sky_capy).expect("Sky.capy key");
+        let png_key = view.key_for(&sky_png).expect("Sky.png key");
+        assert_eq!(capy_key, key_before, "opening key must transfer to imported Sky.capy");
+        assert_ne!(png_key, capy_key, "surviving Sky.png must be rekeyed so both cards never share a key");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_copy_saved_before_leaving_gets_distinct_key_from_original() {
+        let (dir, roots) = temp_roots("conflict-copy-save-before-leave");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let saved_path = primary.join("Harbour.capy");
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+        assert!(settle_until(&mut owner, |o| o.session().new_drawing_view().is_some()));
+        let id = owner.session().new_drawing_view().unwrap().id;
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Name { text: "Harbour".into() } });
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.unsaved_name.as_deref() == Some("Harbour")));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && saved_path.exists()));
+
+        let orig_ref = owner_drawing_ref(&owner, "Harbour");
+        let orig_key = owner.runtime().snapshot.gallery.key_for(&orig_ref).expect("Harbour key");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: orig_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+
+        let mut external_bytes = std::fs::read(&saved_path).unwrap();
+        external_bytes.extend_from_slice(b"external-conflict");
+        std::fs::write(&saved_path, external_bytes).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::SaveActive });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().gallery.state.drawings.len() >= 2
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && !o.runtime().gallery.listing_in_flight
+                && o.runtime().snapshot.gallery.items.len() >= 2
+        }));
+        let view = &owner.runtime().snapshot.gallery;
+        let copy_ref = view.items.iter().find_map(|item| match item {
+            layer_ui::gallery::GalleryItem::Drawing(d) if d.id != orig_ref => Some(d.id.clone()),
+            _ => None,
+        }).expect("conflict copy row");
+        assert_eq!(view.key_for(&copy_ref), Some(orig_key), "edited conflict copy keeps the open drawing key");
+        assert_ne!(view.key_for(&orig_ref), Some(orig_key), "surviving original gets a distinct key on save-before-leave conflict");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retired_gallery_host_texture_stays_alive_until_presented_generation_passes() {
+        let (dir, roots) = temp_roots("retired-tex-gen");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).expect("GPU");
+        let mk_tex = |label| rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        let tab_id = owner.runtime().drawing_tabs.selected();
+        let doc_id = owner.session().engine().document().scene().artwork().id;
+        let key = owner.runtime().gallery.tabs.get(&tab_id).unwrap().key;
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(s) = msg { host.update_snapshot(s, now_ns); }
+        }
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented_retaining(1, 1);
+
+        owner.set_artwork_capture_texture(Some(mk_tex("h1")));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.flight.as_ref().is_some_and(|f| f.whole.is_some())
+        }));
+        let snap1 = owner.ui_messages().into_iter().filter_map(|m| match m { UiMsg::Snapshot(s) => Some(s), _ => None }).last().unwrap();
+        let h1 = snap1.gallery.flight.as_ref().unwrap().whole.unwrap();
+        let g1 = snap1.gallery.texture_gen;
+        let close_serial = snap1.gallery.flight.as_ref().unwrap().serial;
+
+        owner.send(OwnerMsg::GalleryArtworkCaptured {
+            flight_serial: close_serial,
+            key,
+            tab_id,
+            document_id: doc_id,
+            texture: Some(mk_tex("h2")),
+        });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().and_then(|f| f.whole) != Some(h1)));
+        let snap2 = owner.ui_messages().into_iter().filter_map(|m| match m { UiMsg::Snapshot(s) => Some(s), _ => None }).last().unwrap();
+        let g2 = snap2.gallery.texture_gen;
+        assert!(g2 > g1, "retiring H1 must advance texture_gen ({g1} -> {g2})");
+
+        use ctk_runtime::platform::HostTextureSource;
+        let has_tex = |o: &OwnerFixture, id: u64| o.runtime().host_textures.latest().iter().any(|t| t.id == id);
+        if let Some(early_gen) = host.gallery_texture_retention_gen() {
+            owner.send(OwnerMsg::ReleaseGalleryTexturesBefore(early_gen));
+            owner.turn();
+        }
+        assert!(has_tex(&owner, h1), "earlier scene presentation computed before H1 was submitted must not free H1");
+
+        now_ns += 16_000_000;
+        host.update_snapshot(snap1, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        host.record_submitted_scene(2);
+        now_ns += 16_000_000;
+        host.update_snapshot(snap2, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        host.record_submitted_scene(3);
+
+        host.ack_scene_presented_retaining(3, 2);
+        let retain_gen = host.gallery_texture_retention_gen().expect("retained gen");
+        assert_eq!(retain_gen, g1, "retained outgoing scene seq 2 must hold generation at g1");
+        owner.send(OwnerMsg::ReleaseGalleryTexturesBefore(retain_gen));
+        owner.turn();
+        assert!(has_tex(&owner, h1), "H1 must stay alive while scene 2 is retained");
+
+        host.ack_scene_presented_retaining(3, 3);
+        let released_gen = host.gallery_texture_retention_gen().expect("released gen");
+        assert_eq!(released_gen, g2);
+        owner.send(OwnerMsg::ReleaseGalleryTexturesBefore(released_gen));
+        assert!(settle_until(&mut owner, |o| !has_tex(o, h1)), "H1 must reclaim once presented generation reaches g2");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renamed_drawing_keeps_valid_key_before_relist_completes() {
+        let (dir, roots) = temp_roots("rename-keeps-key-before-relist");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+        assert!(settle_until(&mut owner, |o| o.session().new_drawing_view().is_some()));
+        let id = owner.session().new_drawing_view().unwrap().id;
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Name { text: "Alpha".into() } });
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.unsaved_name.as_deref() == Some("Alpha")));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty()
+                && !o.runtime().gallery.listing_in_flight
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.name == "Alpha")
+        }));
+        let old_ref = owner_drawing_ref(&owner, "Alpha");
+        let key = owner.runtime().snapshot.gallery.key_for(&old_ref).expect("Alpha key");
+
+        let _ = owner.ui_messages();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::BeginRename { target: RenameTarget::Drawing(old_ref.clone()) } });
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.rename.is_some()));
+        let rename_id = owner.runtime().snapshot.gallery.rename.as_ref().unwrap().id;
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { id: rename_id, text: "Renamed".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename { id: rename_id } });
+        let mut saw_renamed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !saw_renamed {
+            owner.turn();
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    for item in &snap.gallery.items {
+                        assert!(
+                            snap.gallery.item_key(item).is_some(),
+                            "every published snapshot during rename must bind its visible rows: {item:?}"
+                        );
+                    }
+                    if let Some(renamed_item) = snap.gallery.items.iter().find(|i| {
+                        matches!(i, layer_ui::gallery::GalleryItem::Drawing(d) if d.name == "Renamed")
+                    }) {
+                        assert_eq!(snap.gallery.item_key(renamed_item), Some(key), "renamed row keeps original key");
+                        saw_renamed = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_renamed, "renamed row must publish with its rebound key");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_open_across_conflict_copy_resolves_post_save_key_without_aliasing() {
+        let (dir, roots) = temp_roots("held-open-conflict-no-alias");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let saved_path = primary.join("Alpha.capy");
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Alpha", Some([600, 400]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && saved_path.exists()));
+
+        let alpha_ref = owner_drawing_ref(&owner, "Alpha");
+        let key_k = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("Alpha initial key");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+
+        write_capy(&saved_path, [320, 240], true);
+        std::fs::File::options().write(true).open(&saved_path).unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+
+        backend.set_hold_writes(true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.canvas_idle
+                && o.runtime().gallery.in_flight_writes.len() == 1
+        }));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.held_open.is_some()));
+
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&alpha_ref) == Some(o.runtime().drawing_tabs.selected())
+        }));
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && !o.runtime().gallery.listing_in_flight
+                && o.runtime().snapshot.gallery.items.len() >= 2
+        }));
+        let view = &owner.runtime().snapshot.gallery;
+        let copy_ref = view.items.iter().find_map(|item| match item {
+            layer_ui::gallery::GalleryItem::Drawing(d) if d.id != alpha_ref => Some(d.id.clone()),
+            _ => None,
+        }).expect("conflict copy row");
+        let copy_key = view.key_for(&copy_ref).expect("copy key");
+        let alpha_key = view.key_for(&alpha_ref).expect("alpha key");
+        assert_eq!(copy_key, key_k, "conflict copy keeps original open key K");
+        assert_ne!(alpha_key, key_k, "reopened Alpha must keep its fresh post-save key and never alias K");
+        let keys: Vec<_> = view.items.iter().filter_map(|i| view.item_key(i)).collect();
+        let unique: HashSet<_> = keys.iter().copied().collect();
+        assert_eq!(keys.len(), unique.len(), "every visible Gallery row must have a distinct key: {keys:?}");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_ack_return_to_a_then_failed_b_read_reverses_to_gallery_without_stranding() {
+        let (dir, roots) = temp_roots("pre-ack-return-a-failed-b");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let seed = |owner: &mut OwnerFixture, name: &str| {
+            create_named_drawing(owner, name, Some([600, 400]));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            assert!(settle_until(owner, |o| {
+                o.runtime().gallery.in_flight_writes.is_empty()
+                    && o.runtime().gallery.state.drawings.iter().any(|d| d.name == name)
+            }));
+            owner_drawing_ref(owner, name)
+        };
+        let ref_a = seed(&mut owner, "Alpha");
+        let ref_b = seed(&mut owner, "Beta");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: ref_b.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_b) == Some(o.runtime().drawing_tabs.selected())));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_b).is_none()));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: ref_a.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.tab_for_ref(&ref_a) == Some(o.runtime().drawing_tabs.selected())));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.flight.as_ref().is_none_or(|f| !f.capture_pending)
+        }));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        let mut gallery_snap = None;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                let arc = Arc::new(s);
+                host.update_snapshot(arc.clone(), now_ns);
+                gallery_snap = Some(arc);
+            }
+        }
+        host.note_glass_ready(true, now_ns);
+        let gallery_snap = gallery_snap.expect("gallery snapshot");
+        let key_b = gallery_snap.gallery.key_for(&ref_b).expect("Beta key");
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(host.is_gallery_settled());
+
+        while host.peek_action_seq() <= gallery_snap.acked_action_seq {
+            host.next_action_seq();
+        }
+        let return_seq = host.next_action_seq();
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
+            seq: return_seq,
+            accepted_ns: now_ns,
+            palm_guarded: false,
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)
+        }));
+        let pre_ack_a = owner.ui_messages().into_iter().filter_map(|m| match m {
+            UiMsg::Snapshot(s) => Some(s),
+            _ => None,
+        }).last().expect("ReturnToCanvas snapshot");
+
+        backend.set_hold_reads(true);
+        let b_idx = gallery_snap.gallery.items.iter().position(|item| {
+            matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if d.id == ref_b)
+        }).expect("Beta index");
+        let author = format!("gallery-item-{b_idx}");
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("Beta card node");
+        let bounds = node.bounds().expect("Beta bounds");
+        let pos = [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35];
+        now_ns += 16_000_000;
+        let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
+        for op in down.ops {
+            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                let seq = host.next_action_seq();
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+            }
+        }
+        now_ns += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
+        for op in up.ops {
+            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                let seq = host.next_action_seq();
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false });
+            }
+        }
+        assert_eq!(host.gallery_transition_key(), Some(key_b.get()));
+
+        now_ns += 16_000_000;
+        host.update_snapshot(pre_ack_a, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.flight.as_ref().is_some_and(|f| f.target.key() == Some(key_b))
+        }));
+        now_ns += 16_000_000;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+        std::fs::remove_file(primary.join("Beta.capy")).unwrap();
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.flight.as_ref().is_some_and(|f| f.phase == GalleryFlightPhase::Failed)
+        }));
+        now_ns += 16_000_000;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        now_ns += 1_000_000_000;
+        let settled = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(
+            host.is_gallery_settled() && !settled.animating && host.gallery_transition_key().is_none(),
+            "failed B read after ReturnToCanvas(A) must reverse cleanly to Gallery without stranding"
+        );
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_pins_source_thumbnail_through_key_transfer_and_grid_fadeout() {
+        let (dir, roots) = temp_roots("import-pins-source-thumb");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        std::fs::write(primary.join("Sky.png"), Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().as_ref()).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        let send_ui = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, action: UiAction, now_ns: u64| {
+            let seq = host.next_action_seq();
+            owner.send(OwnerMsg::DispatchAsync {
+                action,
+                seq,
+                accepted_ns: now_ns,
+                palm_guarded: false,
+            });
+        };
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        send_ui(&mut owner, &mut host, UiAction::Gallery { action: GalleryAction::ShowFiles { files: layer_ui::gallery::GalleryFiles::All } }, now_ns);
+        let sky_png = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Sky.png").unwrap() };
+        let sky_capy = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Sky.capy").unwrap() };
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.key_for(&sky_png).is_some()));
+
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        host.note_glass_ready(true, now_ns);
+        now_ns += 1_000_000_000;
+        let built0 = host.build_scene(vp, 1.0, Some(true), now_ns);
+        let png_thumb_req = built0.panels.gallery_thumbs.iter().find(|t| t.id == sky_png).cloned().expect("Sky.png thumb request");
+        owner.send(OwnerMsg::RequestGalleryThumbs(built0.panels.gallery_thumbs.clone()));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.uploaded_thumbs.contains_key(&layer_ui_app::gallery_thumb_key(&sky_png))
+        }));
+        let png_tex_id = owner.runtime().gallery.uploaded_thumbs[&layer_ui_app::gallery_thumb_key(&sky_png)].texture_id;
+        let _ = owner.compositor_messages();
+        host.set_gallery_thumb(
+            layer_ui_app::gallery_thumb_key(&sky_png),
+            ctk::hash_key((png_thumb_req.modified_ms, png_thumb_req.bytes)),
+            png_tex_id,
+            [40, 20],
+        );
+
+        let key_before = host.snapshot().unwrap().gallery.key_for(&sky_png).expect("Sky.png key");
+        send_ui(&mut owner, &mut host, UiAction::Gallery { action: GalleryAction::ImportFile { target: sky_png.clone() } }, now_ns);
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.import_file_prompt.is_some()));
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+        backend.set_hold_reads(true);
+        now_ns += 16_000_000;
+        let confirm_out = host.key_press(
+            &ctk::text_edit::KeyPress {
+                keysym: ctk::text_edit::KEYSYM_RETURN,
+                utf8: String::new(),
+                modifiers: ctk::KeyModifiers::default(),
+            },
+            ctk::KeyPhase::Down(None),
+            now_ns,
+        );
+        let mut sent_confirm = false;
+        for op in confirm_out.ops {
+            if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) = op {
+                send_ui(&mut owner, &mut host, action, now_ns);
+                sent_confirm = true;
+            }
+        }
+        assert!(sent_confirm, "pressing Enter on import prompt must emit ConfirmImportFile");
+        assert_eq!(host.gallery_transition_key(), Some(key_before.get()));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().snapshot.gallery.key_for(&sky_capy) == Some(key_before)
+                && o.runtime().snapshot.gallery.key_for(&sky_png) != Some(key_before)
+        }));
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        let mut mid = host.build_scene(vp, 1.0, Some(true), now_ns);
+        for _ in 0..40 {
+            now_ns += 16_000_000;
+            mid = host.build_scene(vp, 1.0, Some(true), now_ns);
+        }
+        assert!(
+            mid.panels.gallery_thumbs.is_empty(),
+            "grid faded out during held read: thumbs={:?} visible={} tkey={:?} tthumb={:?} flight={:?} ack={}",
+            mid.panels.gallery_thumbs,
+            host.is_gallery_visible(),
+            host.gallery_transition_key(),
+            host.gallery_transition_thumb(),
+            owner.runtime().snapshot.gallery.flight,
+            owner.runtime().snapshot.acked_action_seq,
+        );
+        assert!(
+            mid.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == png_tex_id)),
+            "hero still paints Sky.png texture during held Sky.capy read"
+        );
+        let mut thumbs = mid.panels.gallery_thumbs;
+        if let Some(hero) = host.gallery_transition_thumb() && !thumbs.contains(hero) {
+            thumbs = std::iter::once(hero).chain(thumbs.iter()).cloned().collect();
+        }
+        assert!(thumbs.iter().any(|t| t.id == sky_png), "source Sky.png thumb must stay pinned across key transfer");
+        owner.send(OwnerMsg::RequestGalleryThumbs(thumbs));
+        owner.deliver();
+        let released: Vec<u64> = owner.compositor_messages().into_iter().filter_map(|m| match m {
+            CompMsg::ReleaseTexture { texture_id } => Some(texture_id),
+            _ => None,
+        }).collect();
+        assert!(!released.contains(&png_tex_id), "still-painted Sky.png hero texture must never be released: {released:?}");
+        backend.set_hold_reads(false);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_tab_back_scrub_after_reopen_keeps_artwork_and_cancel_returns_to_canvas() {
+        let (dir, roots) = temp_roots("same-tab-back-scrub-artwork");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).expect("GPU");
+        let live_tex = rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("live-a"),
+            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        create_named_drawing(&mut owner, "Alpha", Some([600, 400]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.set_artwork_capture_texture(Some(live_tex));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.in_flight_writes.is_empty()
+                && !o.runtime().snapshot.gallery.live_textures.is_empty()
+        }));
+        let alpha_ref = owner_drawing_ref(&owner, "Alpha");
+        let alpha_key = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("Alpha key");
+        let a_live_id = owner.runtime().snapshot.gallery.live_texture(alpha_key).expect("Alpha live texture");
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        let drain = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, now_ns: u64| {
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    host.update_snapshot(Arc::new(s), now_ns);
+                }
+            }
+        };
+        drain(&mut owner, &mut host, now_ns);
+        host.note_glass_ready(true, now_ns);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(host.is_gallery_settled());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)
+        }));
+        now_ns += 16_000_000;
+        drain(&mut owner, &mut host, now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        now_ns += 1_000_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        now_ns += 1_000_000_000;
+        let settled = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(!settled.hides_live_canvas && !host.is_gallery_visible() && host.gallery_transition_key().is_none());
+
+        now_ns += 16_000_000;
+        assert!(host.handle_back_gesture(layer_ui_app::BackGesture::Started, now_ns).consumed);
+        now_ns += 16_000_000;
+        assert!(host.handle_back_gesture(layer_ui_app::BackGesture::Progress(0.4), now_ns).consumed);
+        let scrubbed = host.build_scene(vp, 1.0, Some(true), now_ns);
+        let paints_a = scrubbed.scene.display_list.commands.iter().any(|c| {
+            matches!(c, ctk_scene::DrawCmd::Image { rect, texture_id, .. } if *texture_id == a_live_id && rect.width > 400.0)
+        });
+        assert!(
+            paints_a || !scrubbed.hides_live_canvas,
+            "same-tab Back scrub after settle must paint verified A hero artwork or keep live canvas visible"
+        );
+        assert!(paints_a, "same-tab Back scrub with verified live A must paint A hero texture {a_live_id}");
+
+        now_ns += 16_000_000;
+        assert!(host.handle_back_gesture(layer_ui_app::BackGesture::Cancelled, now_ns).consumed);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+        now_ns += 1_000_000_000;
+        let cancelled = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(!cancelled.hides_live_canvas && !host.is_gallery_visible());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_and_relist_keeps_live_capture_over_stale_disk_thumbnail() {
+        let (dir, roots) = temp_roots("failed-save-keeps-live-capture");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "RedBlue", Some([600, 400]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.name == "RedBlue")
+        }));
+        let rb_ref = owner_drawing_ref(&owner, "RedBlue");
+        let saved_row = owner.runtime().gallery.state.drawings.iter().find(|d| d.id == rb_ref).unwrap().clone();
+        let red_disk_tex = 0xD15C_0001u64;
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: rb_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).expect("GPU");
+        let blue_tex = rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("blue-live"),
+            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        backend.set_hold_writes(true);
+        backend.fail_write_number(2, "simulated write failure");
+        owner.set_artwork_capture_texture(Some(blue_tex));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && !o.runtime().snapshot.gallery.live_textures.is_empty()
+        }));
+        let key = owner.runtime().snapshot.gallery.key_for(&rb_ref).expect("RedBlue key");
+        let blue_live_id = owner.runtime().snapshot.gallery.live_texture(key).expect("blue live texture");
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        host.set_gallery_thumb(
+            layer_ui_app::gallery_thumb_key(&rb_ref),
+            ctk::hash_key((saved_row.modified_ms, saved_row.bytes)),
+            red_disk_tex,
+            [600, 400],
+        );
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        now_ns += 1_000_000_000;
+        let before_fail = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(before_fail.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == blue_live_id)));
+        assert!(!before_fail.panels.gallery_thumbs.iter().any(|t| t.id == rb_ref), "live edits must suppress disk thumb demand");
+
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty()));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RetryFolder });
+        assert!(settle_until(&mut owner, |o| !o.runtime().gallery.listing_in_flight));
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        now_ns += 16_000_000;
+        let after_fail = host.build_scene(vp, 1.0, Some(true), now_ns);
+        let imgs: Vec<u64> = after_fail.scene.display_list.commands.iter().filter_map(|c| match c {
+            ctk_scene::DrawCmd::Image { texture_id, .. } => Some(*texture_id),
+            _ => None,
+        }).collect();
+        assert!(imgs.contains(&blue_live_id), "failed save + relist must keep blue live edits painted, got {imgs:?}");
+        assert!(!imgs.contains(&red_disk_tex), "failed save + relist must never replace blue live edits with stale red disk pixels");
+        assert!(!after_fail.panels.gallery_thumbs.iter().any(|t| t.id == rb_ref), "failed save + relist must not request stale disk thumb while dirty live edits remain");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_shared_photo_onto_painted_outside_canvas_stays_on_canvas_while_read_holds() {
+        let (dir, roots) = temp_roots("shared-photo-outside-canvas");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let (primary, shared) = (dir.join("documents"), dir.join("shared"));
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let outside_path = shared.join("Outside.capy");
+        write_capy(&outside_path, [400, 300], true);
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        let sky_path = shared.join("Sky.png");
+        std::fs::write(&sky_path, Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().as_ref()).unwrap();
+
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        rest_in_gallery(&mut owner);
+        owner.send(OwnerMsg::OpenFiles(vec![FileHandle::local(outside_path)]));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && !o.session().state().document_file.origin.is_gallery()
+                && o.runtime().awaiting_document_frame.is_none()
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.modified));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        let mut now_ns = 1_000_000_000u64;
+        let _ = owner.ui_messages();
+        let mut settled = owner.runtime().snapshot.clone();
+        settled.launch = layer_ui::LaunchView::SETTLED;
+        host.update_snapshot(Arc::new(settled), now_ns);
+        host.note_glass_ready(true, now_ns);
+        let before = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(!before.hides_live_canvas && !host.is_gallery_visible());
+
+        backend.set_hold_reads(true);
+        owner.send(OwnerMsg::OpenFiles(vec![FileHandle::local(sky_path)]));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.private_open.is_some()
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.id.entry.0 == "Sky.capy")
+        }));
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                assert_eq!(snap.gallery.screen, ScreenMode::Canvas, "single shared photo from painted canvas must never flash Gallery");
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                now_ns += 16_000_000;
+                host.update_snapshot(Arc::new(s), now_ns);
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                assert!(!built.hides_live_canvas && !host.is_gallery_visible(), "painted outside canvas must stay visible while Sky.capy read holds");
+            }
+        }
+
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |o| shows_imported_picture(o, &primary)));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_reopen_through_real_tile_tap_continues_at_full_size_without_flying_twice() {
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("conflict-reopen-no-double-fly");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let saved_path = primary.join("Alpha.capy");
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Alpha", Some([600, 400]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && saved_path.exists()));
+
+        let alpha_ref = owner_drawing_ref(&owner, "Alpha");
+        let key_k = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("Alpha initial key");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+
+        write_capy(&saved_path, [600, 400], true);
+        std::fs::File::options().write(true).open(&saved_path).unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+
+        backend.set_hold_writes(true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.canvas_idle
+                && o.runtime().gallery.in_flight_writes.len() == 1
+        }));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        let drain = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, now_ns: u64| {
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    host.update_snapshot(Arc::new(s), now_ns);
+                }
+            }
+        };
+        drain(&mut owner, &mut host, now_ns);
+        host.note_glass_ready(true, now_ns);
+        for _ in 0..40 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(host.is_gallery_settled());
+
+        let snap = host.snapshot().unwrap().clone();
+        let idx = snap.gallery.items.iter().position(|item| matches!(item, GalleryItem::Drawing(d) if d.id == alpha_ref)).expect("Alpha card");
+        let author = format!("gallery-item-{idx}");
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("Alpha a11y node");
+        let bounds = node.bounds().expect("Alpha bounds");
+        let tile_w = (bounds.x1 - bounds.x0) as f32;
+        let pos = [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35];
+        while host.peek_action_seq() <= snap.acked_action_seq {
+            host.next_action_seq();
+        }
+        let send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
+            let mut sent = false;
+            for op in ops {
+                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                    let seq = host.next_action_seq();
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                    sent = true;
+                }
+            }
+            sent
+        };
+        now_ns += 16_000_000;
+        let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
+        let mut dispatched = send_ops(&mut owner, &mut host, down.ops, now_ns);
+        now_ns += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
+        dispatched |= send_ops(&mut owner, &mut host, up.ops, now_ns);
+        assert!(dispatched, "real tile tap must dispatch OpenDrawing");
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.held_open.is_some()));
+        drain(&mut owner, &mut host, now_ns);
+
+        let hero_w = |built: &layer_ui_app::BuiltScene| {
+            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, .. } | ctk_scene::DrawCmd::Image { rect, .. }
+                    if rect.width > tile_w * 0.8 && rect.width < vp[0] - 20.0 && rect.height > 120.0 => Some(rect.width),
+                _ => None,
+            }).fold(0.0_f32, f32::max)
+        };
+        let mut full_w = 0.0_f32;
+        for _ in 0..45 {
+            now_ns += 16_000_000;
+            let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+            full_w = full_w.max(hero_w(&built));
+        }
+        assert!(full_w > tile_w + 150.0, "opening must reach full canvas width before releasing write: full_w={full_w} tile_w={tile_w}");
+
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&alpha_ref) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        let key_k2 = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("post-conflict Alpha key");
+        assert_ne!(key_k2, key_k, "reopened Alpha must get fresh key K2");
+
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                now_ns += 16_000_000;
+                host.update_snapshot(Arc::new(s), now_ns);
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                if built.hides_live_canvas {
+                    let w = hero_w(&built);
+                    assert!(
+                        w >= full_w - 4.0,
+                        "conflict reopen must stay at full size without flying twice from the grid: w={w} full_w={full_w} tile_w={tile_w}"
+                    );
+                }
+            }
+        }
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_tab_switch_reverses_gallery_open_cleanly_while_outside_save_is_held() {
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("refused-tab-switch-reverses");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let services = ctk_headless::HeadlessServices::default();
+        let mut owner = OwnerFixture::with_gallery_and_platform(
+            [1280, 800],
+            roots,
+            backend,
+            Arc::new(services.clone()),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let alpha_ref = create_saved_drawing(&mut owner, "Alpha");
+        let ext_path = dir.join("Outside.capy");
+        write_capy(&ext_path, [640, 480], false);
+        open_with_file_open(&mut owner, &services, &ext_path);
+        assert_eq!(owner.session().state().document_file.origin, DocumentOrigin::External);
+
+        owner.hold_lane("capy-file-requests", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.busy), "outside save is in flight");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        let drain = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, at: u64| {
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    host.update_snapshot(Arc::new(s), at);
+                }
+            }
+        };
+        drain(&mut owner, &mut host, now_ns);
+        host.note_glass_ready(true, now_ns);
+        for _ in 0..40 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(host.is_gallery_settled());
+
+        let snap = host.snapshot().unwrap().clone();
+        let idx = snap.gallery.items.iter().position(|item| matches!(item, GalleryItem::Drawing(d) if d.id == alpha_ref)).expect("Alpha card");
+        let author = format!("gallery-item-{idx}");
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("Alpha a11y node");
+        let bounds = node.bounds().expect("Alpha bounds");
+        let pos = [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35];
+        while host.peek_action_seq() <= snap.acked_action_seq {
+            host.next_action_seq();
+        }
+        let mut dispatched_seq = None;
+        let mut send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
+            for op in ops {
+                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                    let seq = host.next_action_seq();
+                    host.bind_gallery_dispatch_seq(&action, seq);
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                    dispatched_seq = Some(seq);
+                }
+            }
+        };
+        now_ns += 16_000_000;
+        let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
+        send_ops(&mut owner, &mut host, down.ops, now_ns);
+        now_ns += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
+        send_ops(&mut owner, &mut host, up.ops, now_ns);
+        let seq = dispatched_seq.expect("tapping parked Alpha must dispatch OpenDrawing");
+        let opening = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(opening.animating && !host.is_gallery_settled(), "tap starts speculative open");
+
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.acked_action_seq >= seq));
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery, "refused tab switch keeps owner on Gallery");
+        assert_eq!(
+            owner.runtime().gallery.flight.as_ref().map(|f| (f.dispatch_seq, f.phase)),
+            Some((Some(seq), GalleryFlightPhase::Refused)),
+            "refused tab switch must publish Refused flight phase for the dispatched request"
+        );
+
+        now_ns += 16_000_000;
+        drain(&mut owner, &mut host, now_ns);
+        let mut last = host.build_scene(vp, 1.0, Some(true), now_ns);
+        for _ in 0..80 {
+            now_ns += 16_000_000;
+            last = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(
+            host.is_gallery_settled() && host.is_gallery_visible() && !last.animating && host.gallery_transition_key().is_none(),
+            "refused open must reverse and settle cleanly on Gallery instead of staying endlessly open: settled={} visible={} key={:?} animating={}",
+            host.is_gallery_settled(),
+            host.is_gallery_visible(),
+            host.gallery_transition_key(),
+            last.animating
+        );
+
+        owner.hold_lane("capy-file-requests", false);
+        assert!(settle_until(&mut owner, |o| !o.session().state().document_file.busy));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_canvas_open_retires_superseded_held_hero_and_settles_live_without_input() {
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("newer-canvas-open-retires-held-hero");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let services = ctk_headless::HeadlessServices::default();
+        let mut owner = OwnerFixture::with_gallery_and_platform(
+            [1280, 800],
+            roots,
+            backend.clone(),
+            Arc::new(services),
+        );
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let ext_c = dir.join("ExternalC.capy");
+        write_capy(&ext_c, [800, 600], false);
+        let gallery_b = create_saved_drawing(&mut owner, "GalleryB");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.tab_for_ref(&gallery_b).is_none()
+                && o.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        let drain = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, at: u64| {
+            let mut last = None;
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    let arc = Arc::new(s);
+                    host.update_snapshot(Arc::clone(&arc), at);
+                    last = Some(arc);
+                }
+            }
+            last
+        };
+        let _ = drain(&mut owner, &mut host, now_ns);
+        host.note_glass_ready(true, now_ns);
+        for _ in 0..40 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(host.is_gallery_settled());
+
+        owner.set_hold_presented(true);
+        let snap = host.snapshot().unwrap().clone();
+        let idx = snap.gallery.items.iter().position(|item| matches!(item, GalleryItem::Drawing(d) if d.id == gallery_b)).expect("GalleryB card");
+        let author = format!("gallery-item-{idx}");
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("GalleryB a11y node");
+        let bounds = node.bounds().expect("GalleryB bounds");
+        let pos = [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35];
+        while host.peek_action_seq() <= snap.acked_action_seq {
+            host.next_action_seq();
+        }
+        let send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
+            for op in ops {
+                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                    let seq = host.next_action_seq();
+                    host.bind_gallery_dispatch_seq(&action, seq);
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                }
+            }
+        };
+        now_ns += 16_000_000;
+        let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
+        send_ops(&mut owner, &mut host, down.ops, now_ns);
+        now_ns += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
+        send_ops(&mut owner, &mut host, up.ops, now_ns);
+
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&gallery_b) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        let b_serial = owner.runtime().gallery.flight.as_ref().expect("B open flight").serial;
+        assert!(!owner.runtime().gallery.flight.as_ref().unwrap().ready, "B first frame is held");
+        now_ns += 16_000_000;
+        let b_snap = drain(&mut owner, &mut host, now_ns).expect("B adopted snapshot");
+        let held_b = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(held_b.hides_live_canvas && held_b.animating, "B hero holds canvas while first frame is pending");
+
+        owner.send(OwnerMsg::OpenFiles(vec![FileHandle::local(ext_c)]));
+        assert!(settle_until(&mut owner, |o| {
+            o.session().state().document_file.origin == DocumentOrigin::External
+                && o.runtime().gallery.flight.as_ref().is_some_and(|f| f.serial > b_serial)
+        }));
+        now_ns += 16_000_000;
+        let _ = drain(&mut owner, &mut host, now_ns);
+
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
+        now_ns += 16_000_000;
+        let c_snap = drain(&mut owner, &mut host, now_ns).expect("C ready snapshot");
+
+        let mut last = host.build_scene(vp, 1.0, Some(true), now_ns);
+        for _ in 0..80 {
+            now_ns += 16_000_000;
+            last = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if !last.hides_live_canvas && !last.animating {
+                break;
+            }
+        }
+        assert!(
+            !last.hides_live_canvas && !last.animating && !host.is_gallery_visible(),
+            "newer Canvas open must retire superseded B hero and settle live without further input"
+        );
+
+        let mut stale_b = (*c_snap).clone();
+        let mut stale_flight = b_snap.gallery.flight.clone().expect("B flight");
+        stale_flight.ready = true;
+        Arc::make_mut(&mut stale_b.gallery).flight = Some(stale_flight);
+        now_ns += 16_000_000;
+        host.update_snapshot(Arc::new(stale_b), now_ns);
+        let after_stale = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(
+            !after_stale.hides_live_canvas && !after_stale.animating && host.gallery_transition_key().is_none(),
+            "stale B reply must stay discarded: hides={} animating={} key={:?}",
+            after_stale.hides_live_canvas,
+            after_stale.animating,
+            host.gallery_transition_key()
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_first_ack_already_naming_copy_key_binds_by_dispatch_seq_without_reversing() {
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("conflict-first-ack-k2");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let saved_path = primary.join("Alpha.capy");
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Alpha", Some([600, 400]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && saved_path.exists()));
+
+        let alpha_ref = owner_drawing_ref(&owner, "Alpha");
+        let key_k1 = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("Alpha initial key K1");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+
+        write_capy(&saved_path, [600, 400], true);
+        std::fs::File::options().write(true).open(&saved_path).unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+
+        backend.set_hold_writes(true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.canvas_idle
+                && o.runtime().gallery.in_flight_writes.len() == 1
+        }));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                host.update_snapshot(Arc::new(s), now_ns);
+            }
+        }
+        host.note_glass_ready(true, now_ns);
+        for _ in 0..40 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(host.is_gallery_settled());
+
+        let snap = host.snapshot().unwrap().clone();
+        let idx = snap.gallery.items.iter().position(|item| matches!(item, GalleryItem::Drawing(d) if d.id == alpha_ref)).expect("Alpha card");
+        let author = format!("gallery-item-{idx}");
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("Alpha a11y node");
+        let bounds = node.bounds().expect("Alpha bounds");
+        let tile_w = (bounds.x1 - bounds.x0) as f32;
+        let pos = [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35];
+        while host.peek_action_seq() <= snap.acked_action_seq {
+            host.next_action_seq();
+        }
+        let mut queued = Vec::new();
+        let mut collect_ops = |host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
+            for op in ops {
+                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                    let seq = host.next_action_seq();
+                    host.bind_gallery_dispatch_seq(&action, seq);
+                    queued.push((action, seq, at));
+                }
+            }
+        };
+        now_ns += 16_000_000;
+        let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
+        collect_ops(&mut host, down.ops, now_ns);
+        now_ns += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
+        collect_ops(&mut host, up.ops, now_ns);
+        assert_eq!(queued.len(), 1, "real tile tap queues one OpenDrawing action");
+        let (_, open_seq, _) = queued[0];
+        assert_eq!(host.gallery_transition_key(), Some(key_k1.get()));
+
+        let hero_w = |built: &layer_ui_app::BuiltScene| {
+            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, .. } | ctk_scene::DrawCmd::Image { rect, .. }
+                    if rect.width > tile_w * 0.8 && rect.width < vp[0] - 20.0 && rect.height > 120.0 => Some(rect.width),
+                _ => None,
+            }).fold(0.0_f32, f32::max)
+        };
+        now_ns += 16_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().snapshot.gallery.key_for(&alpha_ref).is_some_and(|k| k != key_k1)
+        }));
+        let key_k2 = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("post-conflict Alpha key K2");
+        assert_ne!(key_k2, key_k1);
+
+        backend.set_hold_reads(true);
+        for (action, seq, at) in queued {
+            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+        }
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().snapshot.acked_action_seq >= open_seq
+                && o.runtime().gallery.flight.as_ref().is_some_and(|f| {
+                    f.dispatch_seq == Some(open_seq) && f.target.key() == Some(key_k2) && f.phase == GalleryFlightPhase::Pending
+                })
+        }));
+
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                now_ns += 16_000_000;
+                host.update_snapshot(Arc::new(s), now_ns);
+                let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            }
+        }
+        assert_eq!(host.gallery_transition_key(), Some(key_k2.get()), "first ack must rebind hero key from K1 to K2 without reversing");
+        let mut full_w = 0.0_f32;
+        for _ in 0..45 {
+            now_ns += 16_000_000;
+            let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+            full_w = full_w.max(hero_w(&built));
+        }
+        assert!(
+            full_w > tile_w + 150.0 && !host.is_gallery_settled(),
+            "first ack naming K2 must continue opening to full size without reversing to Gallery: full_w={full_w} tile_w={tile_w}"
+        );
+
+        backend.set_hold_reads(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&alpha_ref) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                now_ns += 16_000_000;
+                host.update_snapshot(Arc::new(s), now_ns);
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                if built.hides_live_canvas {
+                    let w = hero_w(&built);
+                    assert!(w >= full_w - 4.0, "adoption after K2 bind must stay at full size without flying twice: w={w} full_w={full_w}");
+                }
+            }
+        }
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_copy_rebind_after_two_frames_keeps_hero_continuous_without_slot_jump() {
+        use layer_ui_app::{AppOutputOp, SessionCommand};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("conflict-copy-rebind-no-jump");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let saved_path = primary.join("Alpha.capy");
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(
+            &primary,
+            &roots.fallback_gallery(),
+            &roots.thumbnails(),
+            true,
+        ));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Alpha", Some([600, 400]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && saved_path.exists()));
+
+        let alpha_ref = owner_drawing_ref(&owner, "Alpha");
+        let key_k1 = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("Alpha initial key");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+
+        write_capy(&saved_path, [600, 400], true);
+        std::fs::File::options().write(true).open(&saved_path).unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(300)).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+
+        backend.set_hold_writes(true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.canvas_idle
+                && o.runtime().gallery.in_flight_writes.len() == 1
+        }));
+
+        let vp = [1280.0_f32, 800.0_f32];
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        let drain = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, at: u64| {
+            for msg in owner.ui_messages() {
+                if let UiMsg::Snapshot(snap) = msg {
+                    let mut s = (*snap).clone();
+                    s.launch = layer_ui::LaunchView::SETTLED;
+                    host.update_snapshot(Arc::new(s), at);
+                }
+            }
+        };
+        drain(&mut owner, &mut host, now_ns);
+        host.note_glass_ready(true, now_ns);
+        for _ in 0..40 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(host.is_gallery_settled());
+
+        let snap = host.snapshot().unwrap().clone();
+        let idx = snap.gallery.items.iter().position(|item| matches!(item, GalleryItem::Drawing(d) if d.id == alpha_ref)).expect("Alpha card");
+        let author = format!("gallery-item-{idx}");
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).expect("Alpha a11y node");
+        let bounds = node.bounds().expect("Alpha bounds");
+        let tile_w = (bounds.x1 - bounds.x0) as f32;
+        let pos = [(bounds.x0 + bounds.x1) as f32 * 0.5, bounds.y0 as f32 + (bounds.y1 - bounds.y0) as f32 * 0.35];
+        while host.peek_action_seq() <= snap.acked_action_seq {
+            host.next_action_seq();
+        }
+        let send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
+            let mut sent = false;
+            for op in ops {
+                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                    let seq = host.next_action_seq();
+                    host.bind_gallery_dispatch_seq(&action, seq);
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, palm_guarded: false });
+                    sent = true;
+                }
+            }
+            sent
+        };
+        now_ns += 16_000_000;
+        let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
+        let mut dispatched = send_ops(&mut owner, &mut host, down.ops, now_ns);
+        now_ns += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
+        dispatched |= send_ops(&mut owner, &mut host, up.ops, now_ns);
+        assert!(dispatched);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.held_open.is_some()));
+        drain(&mut owner, &mut host, now_ns);
+
+        let hero_rect = |built: &layer_ui_app::BuiltScene| {
+            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, .. } | ctk_scene::DrawCmd::Image { rect, .. }
+                    if rect.width > tile_w * 0.8 && rect.width < vp[0] - 20.0 && rect.height > 120.0 => Some(*rect),
+                _ => None,
+            }).max_by(|a, b| a.width.total_cmp(&b.width))
+        };
+        let mut prev_rect = None;
+        for _ in 0..2 {
+            now_ns += 16_000_000;
+            let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+            prev_rect = hero_rect(&built);
+        }
+        let before_rebind = prev_rect.expect("hero rect after two frames");
+
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().gallery.tab_for_ref(&alpha_ref) == Some(o.runtime().drawing_tabs.selected())
+        }));
+        let key_k2 = owner.runtime().snapshot.gallery.key_for(&alpha_ref).expect("post-conflict Alpha key K2");
+        assert_ne!(key_k2, key_k1);
+        let alpha_slot_after = owner.runtime().snapshot.gallery.items.iter()
+            .position(|item| matches!(item, GalleryItem::Drawing(d) if d.id == alpha_ref))
+            .expect("Alpha listed after conflict");
+        assert!(alpha_slot_after >= 1, "older external edit must place conflict copy at slot 0 and Alpha at slot >= 1");
+
+        let mut last_x = before_rebind.x;
+        let mut saw_rebind_frame = false;
+        for msg in owner.ui_messages() {
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                now_ns += 16_000_000;
+                host.update_snapshot(Arc::new(s), now_ns);
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                if built.hides_live_canvas && let Some(rect) = hero_rect(&built) {
+                    let dx = (rect.x - last_x).abs();
+                    assert!(
+                        dx < tile_w * 0.45,
+                        "mid-flight rebind after two frames must preserve takeoff rect without jumping by a slot fraction: prev_x={last_x} x={} dx={dx} tile_w={tile_w}",
+                        rect.x
+                    );
+                    last_x = rect.x;
+                    saw_rebind_frame = true;
+                }
+            }
+        }
+        assert!(saw_rebind_frame, "test must sample the mid-flight hero across the rebind snapshot");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

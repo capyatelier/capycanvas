@@ -244,6 +244,7 @@ pub(crate) struct LayoutTree {
     pub(crate) sheet_outline: Option<(layer_ui::Bounds, Option<layer_ui::Bounds>)>,
     pub(crate) content_dismissal: Option<(u64, ContentDismissalTarget)>,
     pub(crate) sheet_extent: Option<crate::phone::BuiltSheetExtent>,
+    pub(crate) gallery_texture_gen: u64,
 }
 impl Default for LayoutTree {
     fn default() -> Self {
@@ -273,6 +274,7 @@ impl Default for LayoutTree {
             sheet_outline: None,
             content_dismissal: None,
             sheet_extent: None,
+            gallery_texture_gen: 0,
         }
     }
 }
@@ -390,6 +392,7 @@ pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, stat
 }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, u32, CapyTheme);
 
+#[derive(Clone)]
 pub(crate) struct ClosingDocument {
     pub(crate) shown: Arc<UiSnapshot>,
     pub(crate) latest: Arc<UiSnapshot>,
@@ -480,16 +483,11 @@ pub(crate) struct HostState {
     pub(crate) gallery_rename_id: Option<u64>,
     pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
     pub(crate) gallery_thumbs: ctk::AsyncResults<u64, (u64, u64, [u32; 2])>,
-    pub(crate) gallery_live_textures: ctk::AsyncResults<u64, u64>,
-    pub(crate) transition_hero_presented: Option<(u64, [f32; 4])>,
-    pub(crate) transition_hero_whole: Option<u64>,
-    pub(crate) transition_hero_pending: bool,
-    pub(crate) transition_hero_canvas_bounds: Option<layer_ui_kit::components::gallery::CanvasHeroBounds>,
-    pub(crate) transition_hero_doc_aspect: Option<f32>,
+    pub(crate) gallery_flight: Option<crate::gallery::ActiveGalleryFlight>,
+    pub(crate) gallery_flight_thumb: Option<layer_ui::gallery::GalleryThumb>,
+    pub(crate) consumed_gallery_flight_serial: u64,
     pub(crate) glass_still: Option<(u64, Arc<ctk_scene::GlassStill>)>,
-    pub(crate) gallery_open: Option<crate::gallery::GalleryOpen>,
     pub(crate) closing_document: Option<Box<ClosingDocument>>,
-    pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
     pub(crate) has_presented_scene: bool,
     pub(crate) navigator_generation: u64,
@@ -504,12 +502,17 @@ impl DerefMut for HostState { fn deref_mut(&mut self) -> &mut CapyShell { &mut s
 impl AsMut<CapyShell> for HostState { fn as_mut(&mut self) -> &mut CapyShell { &mut self.shell } }
 
 impl HostState {
+    pub(crate) fn clear_gallery_flight(&mut self) { (self.gallery_flight, self.gallery_flight_thumb) = (None, None); }
+    pub(crate) fn settle_gallery_flight(&mut self) {
+        if let Some(serial) = self.gallery_flight.and_then(|f| f.serial) { self.consumed_gallery_flight_serial = self.consumed_gallery_flight_serial.max(serial); }
+        self.clear_gallery_flight();
+    }
+    pub(crate) fn pending_open(&self) -> Option<&crate::gallery::ActiveGalleryFlight> {
+        self.gallery_flight.as_ref().filter(|f| f.direction == layer_ui::gallery::GalleryFlightDirection::Open && f.phase == layer_ui::gallery::GalleryFlightPhase::Pending)
+    }
+
     pub(crate) fn document_stand_in_texture(&self, snapshot: &UiSnapshot) -> Option<u64> {
-        snapshot.gallery.active_drawing.as_ref()
-            .map(crate::textures::gallery_thumb_key)
-            .filter(|&key| key != 0)
-            .and_then(|key| self.gallery_live_textures.get(&key).copied().or_else(|| self.gallery_thumbs.get(&key).map(|(_, tex, _)| *tex)))
-            .or(self.transition_hero_whole)
+        snapshot.gallery.active_key().and_then(|k| crate::gallery::item_picture(self, &snapshot.gallery, k, true).0)
     }
 
     pub(crate) fn file_drop_row(&self, snapshot: &UiSnapshot) -> Option<layer_ui::LayerDropHint> {
@@ -584,16 +587,11 @@ impl HostState {
             gallery_rename_id: None,
             gallery_rename_target: None,
             gallery_thumbs: ctk::AsyncResults::default(),
-            gallery_live_textures: ctk::AsyncResults::default(),
-            transition_hero_presented: None,
-            transition_hero_whole: None,
-            transition_hero_pending: false,
-            transition_hero_canvas_bounds: None,
-            transition_hero_doc_aspect: None,
+            gallery_flight: None,
+            gallery_flight_thumb: None,
+            consumed_gallery_flight_serial: 0,
             glass_still: None,
-            gallery_open: None,
             closing_document: None,
-            last_gallery_hero_key: 0,
             gallery_item_rects: RefCell::new(HashMap::new()),
             has_presented_scene: false,
             navigator_generation: 0,
@@ -1520,75 +1518,37 @@ impl WorkspaceHost {
     }
 
     pub fn set_gallery_thumb(&mut self, key: u64, stamp: u64, tex: u64, size: [u32; 2]) {
-        let mut changed = self.state.gallery_thumbs.insert(key, (stamp, tex, size));
-        let matches_current = self.state.gallery_live_textures.peek(&key).is_some() && self.state.snapshot.as_deref().is_some_and(|snap| {
-            snap.gallery.items.iter().any(|item| match item {
-                layer_ui::gallery::GalleryItem::Drawing(d) => {
-                    crate::textures::gallery_thumb_key(&d.id) == key
-                        && ctk::hash_key((d.modified_ms, d.bytes)) == stamp
-                }
-                _ => false,
-            })
-        });
-        if matches_current {
-            changed |= self.state.gallery_live_textures.remove(&key);
-        }
-        if changed {
+        if self.state.gallery_thumbs.insert(key, (stamp, tex, size)) {
+            if let Some(pinned) = self.state.gallery_flight_thumb.as_ref()
+                && crate::textures::gallery_thumb_key(&pinned.id) == key && ctk::hash_key((pinned.modified_ms, pinned.bytes)) == stamp
+                && let Some(flight) = self.state.gallery_flight.as_mut()
+                && flight.presented.is_none() && flight.whole.is_none()
+            {
+                flight.whole = Some(tex);
+                if flight.doc_aspect.is_none() && size[0] > 0 && size[1] > 0 { flight.doc_aspect = Some(size[0] as f32 / size[1] as f32); }
+                if flight.canvas_size.is_none() { flight.canvas_size = Some(size); }
+            }
             self.state.pending_full_redraw = true;
         }
     }
 
-    pub fn set_gallery_live_texture(&mut self, key: u64, tex: Option<u64>) {
-        let changed = match tex {
-            Some(id) => self.state.gallery_live_textures.insert(key, id),
-            None => self.state.gallery_live_textures.remove(&key),
+    pub fn bind_gallery_dispatch_seq(&mut self, action: &UiAction, seq: u64) {
+        use layer_ui::gallery::{GalleryAction as GA, GalleryFlightDirection as Dir};
+        let dir = match action {
+            UiAction::Gallery { action: GA::OpenDrawing { .. } | GA::ConfirmImportFile { .. } } => Dir::Open,
+            UiAction::Gallery { action: GA::OpenScreen } => Dir::Close,
+            _ => return,
         };
-        if changed {
-            self.state.pending_full_redraw = true;
-        }
+        if let Some(f) = self.state.gallery_flight.as_mut() && f.serial.is_none() && f.direction == dir { f.dispatch_seq = Some(seq); }
     }
 
-    pub fn set_transition_hero_presented(&mut self, presented: Option<(u64, [f32; 4])>) -> bool {
-        let changed = std::mem::replace(&mut self.state.transition_hero_presented, presented) != presented;
-        if changed {
-            self.state.pending_full_redraw = true;
-        }
-        changed
-    }
-
-    pub fn set_transition_hero_whole(&mut self, whole: Option<u64>) -> bool {
-        let changed = std::mem::replace(&mut self.state.transition_hero_whole, whole) != whole;
-        if changed {
-            self.state.pending_full_redraw = true;
-        }
-        changed
-    }
-
-    pub fn set_transition_hero_pending(&mut self, pending: bool, now_ns: u64) -> bool {
-        self.state.transition_hero_pending = pending;
-        if !pending {
-            self.state.screen_switch.note_close_hero_ready(now_ns);
-        }
-        self.state.screen_switch.has_layout_motion()
-    }
-
-    pub fn note_canvas_ready(&mut self, now_ns: u64) -> bool {
-        let was_switching = self.state.screen_switch.has_layout_motion();
-        if was_switching {
-            let bounds = scene::gallery_canvas_bounds(
-                &self.state,
-                self.state.snapshot.as_deref(),
-                self.state.layout.resolved.as_deref(),
-                self.state.last_viewport,
-                self.state.last_scale,
-                true,
-            );
-            let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
-            self.state.screen_switch.retarget_open_canvas(bounds.hero_rect(self.state.transition_hero_presented.is_some()), now_ns, motion);
-            self.state.transition_hero_canvas_bounds = Some(bounds);
-        }
-        self.state.screen_switch.note_primary_ready(now_ns);
-        was_switching
+    pub fn gallery_texture_retention_gen(&self) -> Option<u64> {
+        if self.inputs.presented_seq() == 0 { return None; }
+        self.inputs.retained().map(|l| l.gallery_texture_gen)
+            .chain(self.state.gallery_flight.map(|f| f.retain_gen))
+            .chain(self.state.closing_document.as_ref().map(|c| c.shown.gallery.texture_gen.min(c.latest.gallery.texture_gen)))
+            .filter(|&g| g != 0)
+            .min()
     }
 
     pub fn note_glass_ready(&mut self, ready: bool, now_ns: u64) -> bool {
@@ -1630,6 +1590,7 @@ impl WorkspaceHost {
     pub fn snap_screen_switch_for_input(&mut self) -> bool {
         let snapped = self.state.screen_switch.snap_for_input();
         if snapped {
+            self.state.settle_gallery_flight();
             self.state.pending_full_redraw = true;
         }
         snapped
@@ -1649,8 +1610,12 @@ impl WorkspaceHost {
         self.state.screen_switch.hero_key()
     }
 
+    pub fn gallery_transition_thumb(&self) -> Option<&layer_ui::gallery::GalleryThumb> {
+        self.state.gallery_flight_thumb.as_ref()
+    }
+
     fn gallery_is_screen(&self) -> bool {
-        self.is_gallery_settled() || self.state.gallery_open.is_some()
+        self.is_gallery_settled() || self.state.pending_open().is_some()
     }
 
     fn gallery_edge_back_enabled(&self) -> bool {
@@ -1782,7 +1747,7 @@ impl WorkspaceHost {
     }
 
     fn snap_screen_switch_and_rebuild(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
-        if !self.state.screen_switch.has_layout_motion() || self.state.gallery_open.is_some() {
+        if !self.state.screen_switch.has_layout_motion() || self.state.pending_open().is_some() {
             return None;
         }
         self.state.screen_switch.snap_for_input();
@@ -1825,13 +1790,8 @@ impl WorkspaceHost {
             self.state.last_scale,
             true,
         );
-        let hero_key = self
-            .state
-            .snapshot
-            .as_deref()
-            .and_then(|s| s.gallery.active_drawing.as_ref())
-            .map(crate::textures::gallery_thumb_key)
-            .unwrap_or(self.state.last_gallery_hero_key);
+        let active_key = self.state.snapshot.as_deref().and_then(|s| s.gallery.active_key());
+        let hero_key = active_key.map_or(0, layer_ui::gallery::DrawingKey::get);
         let tile_rect = scene::gallery_tile_paper_rect(
             &self.state,
             self.state.snapshot.as_deref(),
@@ -1848,24 +1808,38 @@ impl WorkspaceHost {
             || self.has_mounted_transient();
         let hero_doc_aspect = crate::scene::active_document_size(&self.state, self.state.snapshot.as_deref())
             .map(|[w, h]| w as f32 / h as f32);
+        let install_scrub_flight = |state: &mut HostState| {
+            let matching = state.gallery_flight.as_ref().filter(|f| f.key == active_key);
+            let (presented, whole, pinned, retain_gen) = match matching {
+                Some(f) if f.presented.is_some() || f.whole.is_some() => (f.presented, f.whole, state.gallery_flight_thumb.clone(), f.retain_gen),
+                _ => active_key.and_then(|k| {
+                    let snap = state.snapshot.as_deref()?;
+                    snap.gallery.live_texture(k).map(|t| (None, Some(t), None, snap.gallery.texture_gen)).or_else(|| {
+                        (!snap.document.document_file.modified).then(|| {
+                            let (tex, _, thumb) = crate::gallery::item_picture(state, &snap.gallery, k, false);
+                            let rgen = if tex.is_some() && thumb.is_none() { snap.gallery.texture_gen } else { 0 };
+                            (None, tex, thumb, rgen)
+                        })
+                    })
+                }).unwrap_or((None, None, None, 0)),
+            };
+            state.gallery_flight_thumb = pinned;
+            state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
+                serial: matching.and_then(|f| f.serial), presented, whole,
+                clean_fallback: state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified),
+                paper_color: state.snapshot.as_deref().and_then(|s| s.gallery.active_paper_color), doc_aspect: hero_doc_aspect, retain_gen,
+                ..crate::gallery::ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Adopted, active_key, bounds)
+            });
+        };
+        let has_presented = self.state.gallery_flight.as_ref().is_some_and(|f| f.key == active_key && f.presented.is_some());
         match gesture {
-            BackGesture::Started => {
+            BackGesture::Started | BackGesture::Progress(_) => {
                 if blocks_gallery_scrub {
                     return UiEventOutcome::default();
                 }
-                self.state.transition_hero_canvas_bounds = Some(bounds);
-                self.state.transition_hero_doc_aspect = hero_doc_aspect;
-                self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, ctk::ScrubSample { progress: 0.0, now_ns }, reduced, motion);
-                self.state.pending_full_redraw = true;
-                UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
-            }
-            BackGesture::Progress(progress) => {
-                if blocks_gallery_scrub {
-                    return UiEventOutcome::default();
-                }
-                self.state.transition_hero_canvas_bounds = Some(bounds);
-                self.state.transition_hero_doc_aspect = hero_doc_aspect;
-                self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, ctk::ScrubSample { progress, now_ns }, reduced, motion);
+                let progress = match gesture { BackGesture::Progress(p) => p, _ => 0.0 };
+                install_scrub_flight(&mut self.state);
+                self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(has_presented), tile_rect, ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -1887,17 +1861,21 @@ impl WorkspaceHost {
                 if self.gallery_is_screen() {
                     return UiEventOutcome::default();
                 }
-                if immediate {
-                    self.state.next_close_reduced = true;
-                    self.state.transition_hero_doc_aspect = hero_doc_aspect;
-                    self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, true, now_ns, motion);
-                } else if self.state.screen_switch.is_scrubbing() {
+                if !immediate && self.state.screen_switch.is_scrubbing() {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
                 } else {
-                    self.state.transition_hero_canvas_bounds = Some(bounds);
-                    self.state.transition_hero_doc_aspect = hero_doc_aspect;
-                    self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, reduced, now_ns, motion);
+                    if immediate { self.state.next_close_reduced = true; }
+                    install_scrub_flight(&mut self.state);
+                    self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(has_presented), tile_rect, reduced || immediate, now_ns, motion);
                 }
+                let dispatch_seq = self.peek_action_seq();
+                let clean_fallback = self.state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified);
+                let paper_color = self.state.snapshot.as_deref().and_then(|s| s.gallery.active_paper_color);
+                let flight = self.state.gallery_flight.get_or_insert(crate::gallery::ActiveGalleryFlight {
+                    clean_fallback, paper_color, doc_aspect: hero_doc_aspect,
+                    ..crate::gallery::ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending, active_key, bounds)
+                });
+                (flight.serial, flight.dispatch_seq, flight.direction, flight.phase) = (None, Some(dispatch_seq), layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome {
                     ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }))],
@@ -2284,7 +2262,7 @@ impl WorkspaceHost {
         let Some((routed, _)) = layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets) else {
             return false;
         };
-        let Some(snap) = self.state.snapshot.as_deref() else {
+        let Some(snap) = layout.snapshot.as_deref() else {
             return false;
         };
         match animating.target() {
@@ -2325,11 +2303,12 @@ impl WorkspaceHost {
                 else {
                     return false;
                 };
-                matches!(
-                    snap.gallery.items.get(index),
-                    Some(layer_ui::gallery::GalleryItem::Drawing(d))
-                        if crate::textures::gallery_thumb_key(&d.id) == leaving_key
-                )
+                snap.gallery
+                    .items
+                    .get(index)
+                    .and_then(|item| snap.gallery.item_key(item))
+                    .map(layer_ui::gallery::DrawingKey::get)
+                    == Some(leaving_key)
             }
         }
     }
@@ -2929,10 +2908,10 @@ impl WorkspaceHost {
         let down = event.phase == PointerPhase::Down;
         let mut reversed_press = false;
         let snapped = if down && self.state.screen_switch.has_layout_motion() {
-            let saved_switch = self.state.screen_switch;
+            let saved = (self.state.screen_switch, self.state.gallery_flight, self.state.gallery_flight_thumb.clone(), self.state.consumed_gallery_flight_serial, self.state.closing_document.clone(), self.state.snapshot.clone());
             let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
-            if self.is_same_target_pointer_reversal(saved_switch, &self.state.layout, event.pos) {
-                self.state.screen_switch = saved_switch;
+            if self.is_same_target_pointer_reversal(saved.0, &self.state.layout, event.pos) {
+                (self.state.screen_switch, self.state.gallery_flight, self.state.gallery_flight_thumb, self.state.consumed_gallery_flight_serial, self.state.closing_document, self.state.snapshot) = saved;
                 self.state.pending_full_redraw = true;
                 reversed_press = true;
                 None
@@ -3214,11 +3193,8 @@ impl WorkspaceHost {
                     })) => {
                         let ack_floor = self.ack_floor(out);
                         if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target, .. } = &action {
-                            let press_scale = self.components.press_scale_at(
-                                &crate::hit::ComponentKey::Gallery,
-                                ("gallery-item", crate::textures::gallery_thumb_key(target)),
-                                now_ns,
-                            );
+                            let item_key = self.state.snapshot.as_deref().and_then(|s| s.gallery.key_for(target)).map_or(0, layer_ui::gallery::DrawingKey::get);
+                            let press_scale = self.components.press_scale_at(&crate::hit::ComponentKey::Gallery, ("gallery-item", item_key), now_ns);
                             crate::gallery::begin_open(&mut self.state, target, ack_floor, now_ns, press_scale);
                         }
                         out.needs_rebuild = true;
@@ -3384,12 +3360,12 @@ impl WorkspaceHost {
     }
     #[cfg(test)]
     pub(crate) fn transition_hero_whole(&self) -> Option<u64> {
-        self.state.transition_hero_whole
+        self.state.gallery_flight.as_ref().and_then(|f| f.whole)
     }
 
     #[cfg(test)]
     pub(crate) fn transition_hero_presented(&self) -> Option<(u64, [f32; 4])> {
-        self.state.transition_hero_presented
+        self.state.gallery_flight.as_ref().and_then(|f| f.presented)
     }
 }
 
@@ -3450,6 +3426,7 @@ mod edge_back_tests {
                 has_import_notes: false,
                 importing: false,
             })],
+            ref_keys: Arc::new([(drawing_id.clone(), layer_ui::gallery::DrawingKey::new(1).unwrap())].into()),
             ..GalleryView::default()
         });
         let mut host = WorkspaceHost::with_platform(Platform::Ios);

@@ -148,12 +148,7 @@ pub enum CapyUiEvent {
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
     ShowDrawings,
     MenuAction(UiAction),
-    GalleryLiveTexture { key: u64, texture: Option<u64> },
     NavigatorReady { generation: u64, ready: bool },
-    TransitionHeroPresented(Option<(u64, [f32; 4])>),
-    TransitionHeroWhole(Option<u64>),
-    TransitionHeroPending(bool),
-    CanvasReady,
     GlassReady(bool),
     UploadsCancelled(Vec<TextureKey>),
     SnapScreenSwitch,
@@ -1087,6 +1082,7 @@ pub struct CapyCtkApp {
     pad_pending_notify: bool,
     tile_image_inflight: std::collections::HashSet<u64>,
     gallery_thumbs: Arc<[layer_ui::gallery::GalleryThumb]>,
+    released_gallery_texture_gen: u64,
     waveform_revision: Option<u64>,
     navigator: Option<(u64, NavigatorOverviewSpec)>,
     filter_preview_demand: FilterPreviewDemand,
@@ -1114,6 +1110,7 @@ impl CapyCtkApp {
             pad_pending_notify: false,
             tile_image_inflight: std::collections::HashSet::new(),
             gallery_thumbs: Arc::default(),
+            released_gallery_texture_gen: 0,
             waveform_revision: None,
             navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
@@ -1189,8 +1186,8 @@ impl CapyCtkApp {
         let dirty = AppDirty { rebuild: out.needs_rebuild, a11y: out.a11y_changed };
         let consumed = out.consumed;
         let ops = out.ops.into_iter().map(|op| op.map_action(|command| CapyAction(match command {
-            SessionCommand::Ui(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns, palm_guarded: false },
-            SessionCommand::PalmGuardedUi(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns, palm_guarded: true },
+            SessionCommand::Ui(action) => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded: false } }
+            SessionCommand::PalmGuardedUi(action) => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded: true } }
             SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq: self.host.next_action_seq(), accepted_ns },
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
             SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
@@ -1550,6 +1547,12 @@ impl CtkApp for CapyCtkApp {
                 let popup_changed = self.host.ack_scene_presented_retaining(scene_seq, retain_from);
                 let scroll_changed = self.host.ack_presented_scrolls(scene_seq, scroll_offsets);
                 let transform_changed = self.host.ack_presented_transforms(scene_seq, transform_offsets);
+                if let Some(before_gen) = self.host.gallery_texture_retention_gen()
+                    && before_gen > self.released_gallery_texture_gen
+                {
+                    self.released_gallery_texture_gen = before_gen;
+                    self.owner.send(OwnerMsg::ReleaseGalleryTexturesBefore(before_gen));
+                }
                 let hover = self.host.presented_hover(
                     pointer.map(|sample| (sample.pos, sample.source, sample.modifiers)),
                     now_ns,
@@ -1612,28 +1615,8 @@ impl CtkApp for CapyCtkApp {
                         let out = self.host.dispatch_menu_action(action, now_ns);
                         return NotifyOutcome::from(self.convert_outcome(out, now_ns));
                     }
-                    CapyUiEvent::GalleryLiveTexture { key, texture } => {
-                        self.host.set_gallery_live_texture(key, texture);
-                        AppDirty::default()
-                    }
                     CapyUiEvent::NavigatorReady { generation, ready } => AppDirty {
                         rebuild: self.host.set_navigator_ready(generation, ready),
-                        ..Default::default()
-                    },
-                    CapyUiEvent::TransitionHeroPresented(presented) => AppDirty {
-                        rebuild: self.host.set_transition_hero_presented(presented),
-                        ..Default::default()
-                    },
-                    CapyUiEvent::TransitionHeroWhole(whole) => AppDirty {
-                        rebuild: self.host.set_transition_hero_whole(whole),
-                        ..Default::default()
-                    },
-                    CapyUiEvent::TransitionHeroPending(pending) => AppDirty {
-                        rebuild: self.host.set_transition_hero_pending(pending, now_ns),
-                        ..Default::default()
-                    },
-                    CapyUiEvent::CanvasReady => AppDirty {
-                        rebuild: self.host.note_canvas_ready(now_ns),
                         ..Default::default()
                     },
                     CapyUiEvent::UploadsCancelled(keys) => {
@@ -1744,11 +1727,8 @@ impl CtkApp for CapyCtkApp {
             }
         }
         let mut thumbs = built.panels.gallery_thumbs;
-        if let Some(key) = self.host.gallery_transition_key() {
-            let is_hero = |thumb: &layer_ui::gallery::GalleryThumb| layer_ui_app::gallery_thumb_key(&thumb.id) == key;
-            if !thumbs.iter().any(is_hero) && let Some(hero) = self.gallery_thumbs.iter().find(|t| is_hero(t)) {
-                thumbs = std::iter::once(hero).chain(thumbs.iter()).cloned().collect();
-            }
+        if let Some(hero) = self.host.gallery_transition_thumb() && !thumbs.contains(hero) {
+            thumbs = std::iter::once(hero).chain(thumbs.iter()).cloned().collect();
         }
         if self.gallery_thumbs != thumbs {
             self.gallery_thumbs = thumbs;
@@ -4777,6 +4757,27 @@ mod tests {
             has_import_notes: false,
             importing: false,
         });
+        let key = layer_ui::gallery::DrawingKey::new(1).unwrap();
+        let mut ref_keys = std::collections::BTreeMap::new();
+        ref_keys.insert(entry.clone(), key);
+        let flight = Some(layer_ui::gallery::GalleryFlight {
+            serial: 1,
+            dispatch_seq: None,
+            direction: if screen == layer_ui::gallery::ScreenMode::Canvas {
+                layer_ui::gallery::GalleryFlightDirection::Open
+            } else {
+                layer_ui::gallery::GalleryFlightDirection::Close
+            },
+            target: layer_ui::gallery::GalleryFlightTarget::Card(key),
+            phase: layer_ui::gallery::GalleryFlightPhase::Adopted,
+            presented: None,
+            whole: None,
+            capture_pending: false,
+            canvas_size: Some([1920, 1080]),
+            paper_color: None,
+            instance: (screen == layer_ui::gallery::ScreenMode::Canvas).then_some(1),
+            ready: false,
+        });
         snap.gallery = Arc::new(layer_ui::gallery::GalleryView {
             screen,
             path: vec![layer_ui::gallery::GalleryPathSegment { label: "Drawings".into(), link: None }],
@@ -4784,6 +4785,8 @@ mod tests {
             active_drawing: Some(entry),
             active_canvas_size: Some([1920, 1080]),
             can_return_to_canvas: true,
+            ref_keys: Arc::new(ref_keys),
+            flight,
             ..Default::default()
         });
 
@@ -4866,15 +4869,26 @@ mod tests {
     fn the_opening_picture_stays_resident_until_the_canvas_takes_over() {
         use layer_ui::gallery::ScreenMode;
         let viewport = [1280.0, 860.0];
-        let (mut app, mut snap) = single_drawing_app(viewport, ScreenMode::Gallery);
+        let (mut app, snap) = single_drawing_app(viewport, ScreenMode::Gallery);
         let grid = app.gallery_thumbs.clone();
         assert_eq!(grid.len(), 1);
-        Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Canvas;
-        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 2_000_000_000 });
+        let mut ready_snap = snap;
+        let g = Arc::make_mut(&mut ready_snap.gallery);
+        g.screen = ScreenMode::Canvas;
+        if let Some(f) = g.flight.as_mut() {
+            f.serial = 2;
+            f.direction = layer_ui::gallery::GalleryFlightDirection::Open;
+            f.instance = Some(1);
+            f.ready = false;
+        }
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(ready_snap.clone()), now_ns: 2_000_000_000 });
         let held = app.build_scene(viewport, 1.0, 3_000_000_000);
         assert!(held.animating);
         assert_eq!(app.gallery_thumbs, grid);
-        app.host.note_canvas_ready(3_000_000_000);
+        if let Some(f) = Arc::make_mut(&mut ready_snap.gallery).flight.as_mut() {
+            f.ready = true;
+        }
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(ready_snap), now_ns: 3_000_000_000 });
         app.build_scene(viewport, 1.0, 4_000_000_000);
         assert!(app.gallery_thumbs.is_empty());
     }
@@ -4885,7 +4899,13 @@ mod tests {
         let (mut app, mut snap) = single_drawing_app(viewport, layer_ui::gallery::ScreenMode::Canvas);
         let close_start = 2_000_000_000u64;
         let close_end = close_start + layer_ui_kit::CAPY_METRICS.motion.shared_element().close.as_nanos() as u64;
-        Arc::make_mut(&mut snap.gallery).screen = layer_ui::gallery::ScreenMode::Gallery;
+        let g = Arc::make_mut(&mut snap.gallery);
+        g.screen = layer_ui::gallery::ScreenMode::Gallery;
+        if let Some(f) = g.flight.as_mut() {
+            f.serial = 2;
+            f.direction = layer_ui::gallery::GalleryFlightDirection::Close;
+            f.instance = None;
+        }
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: close_start });
         let mid = app.build_scene(viewport, 1.0, close_start + 120_000_000);
         assert!(mid.animating);
@@ -4932,7 +4952,7 @@ mod tests {
                     namespace: TextureNamespace::GalleryThumb.id(),
                     id: key_id,
                     sub_id: (1920u64 << 32) | 1080,
-                    revision: 1,
+                    revision: ctk::hash_key((1u64, 1024u64)),
                 },
                 texture_id: thumb_tex,
             });
@@ -4950,8 +4970,15 @@ mod tests {
             let _ = app.notify(AppEvent::AnimationTick);
 
             let t0 = 2_000_000_000u64;
-            Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Canvas;
-            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: t0 });
+            let g = Arc::make_mut(&mut snap.gallery);
+            g.screen = ScreenMode::Canvas;
+            if let Some(f) = g.flight.as_mut() {
+                f.serial = 2;
+                f.direction = layer_ui::gallery::GalleryFlightDirection::Open;
+                f.instance = Some(1);
+                f.ready = false;
+            }
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: t0 });
             let mut pending = std::collections::VecDeque::new();
             let hero_rect = |scene: &ctk_scene::SceneTransaction| {
                 scene
@@ -4974,12 +5001,10 @@ mod tests {
             app.on_scene_submitted(seq);
             pending.push_back(seq);
 
-            let _ = app.notify(AppEvent::Custom {
-                query: CapyUiEvent::CanvasReady,
-                viewport,
-                scale: 1.0,
-                now_ns: t0,
-            });
+            if let Some(f) = Arc::make_mut(&mut snap.gallery).flight.as_mut() {
+                f.ready = true;
+            }
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: t0 });
 
             let first_rect = hero_rect(&first.scene).expect("initial hero rect");
             let mut prev_rect = first_rect;
@@ -5947,6 +5972,7 @@ mod tests {
                 screen: ScreenMode::Gallery,
                 path: vec![GalleryPathSegment { label: "Drawings".into(), link: None }],
                 items: vec![item],
+                ref_keys: Arc::new([(entry.clone(), layer_ui::gallery::DrawingKey::new(1).unwrap())].into()),
                 ..Default::default()
             });
             let expected_item = GalleryItemKey::Drawing { target: entry };
@@ -6509,8 +6535,9 @@ mod tests {
         let gallery = Arc::make_mut(&mut gal_snap.gallery);
         gallery.screen = ScreenMode::Gallery;
         gallery.route = GalleryRoute::Root;
+        let study_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("study.capy".into()) };
         gallery.items = vec![GalleryItem::Drawing(GalleryDrawing {
-            id: GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("study.capy".into()) },
+            id: study_ref.clone(),
             name: "Study".into(),
             stack: None,
             canvas_size: Some([1024, 768]),
@@ -6525,6 +6552,7 @@ mod tests {
             has_import_notes: false,
             importing: false,
         })];
+        gallery.ref_keys = Arc::new([(study_ref, layer_ui::gallery::DrawingKey::new(1).unwrap())].into());
         let (gal_owner, _gal_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let mut gal_app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), gal_owner, Arc::new(CapyChrome::default()));
         let _ = gal_app.notify(AppEvent::Snapshot { snapshot: Arc::new(gal_snap), now_ns: 5_000 });

@@ -569,6 +569,13 @@ impl ScreenSwitch {
         }
     }
 
+    pub fn rebind_open(&mut self, next_key: u64, canvas_rect: Rect, now_ns: u64, motion: SharedElementMotion) {
+        if let SwitchState::Opening { key, .. } = &mut self.state {
+            *key = next_key;
+        }
+        self.retarget_open_canvas(canvas_rect, now_ns, motion);
+    }
+
     pub fn retarget_open_canvas(&mut self, canvas_rect: Rect, now_ns: u64, motion: SharedElementMotion) {
         let now_ns = self.clock.at(now_ns);
         let from = self.sample_at(now_ns, motion).hero_rect;

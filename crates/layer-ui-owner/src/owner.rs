@@ -1758,6 +1758,7 @@ impl OwnerRuntime {
 
     pub(super) fn publish_gallery_transition_now(&mut self) {
         let mut snap = self.snapshot.clone();
+        snap.acked_action_seq = self.sync_acked_seq();
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
         self.sync_window_title();
@@ -1892,7 +1893,7 @@ impl OwnerRuntime {
     fn dispatch_host_requests(&mut self, change: &mut UiChange) {
         if change.regions & layer_ui::regions::HOST == 0 { return; }
         let untitled = self.gallery.is_enabled().then(|| {
-            let stack = self.gallery.pending_new_stack.as_ref().and_then(|s| s.as_deref());
+            let stack = self.gallery.pending_new.as_ref().and_then(|(s, _)| s.as_deref());
             self.gallery_untitled_number(stack, None)
         });
         let creating_order = self
@@ -1908,7 +1909,7 @@ impl OwnerRuntime {
             Err(error) => self.session.raise_request_failure(error),
         }
         if self.gallery.is_enabled() {
-            let creating = self.gallery.pending_new_stack.is_some()
+            let creating = self.gallery.pending_new.is_some()
                 && self.session.new_drawing_view().is_none()
                 && self.requests.busy();
             self.gallery.state.creating_new = creating;
@@ -4277,8 +4278,11 @@ impl OwnerLoopState {
                 *immediate_expedite = true;
             }
             OwnerMsg::GalleryWatched => self.rt.on_gallery_watched(),
-            OwnerMsg::GalleryArtworkCaptured { tab_id, document_id, entry_key, texture } => {
-                self.rt.on_gallery_artwork_captured(tab_id, document_id, entry_key, texture);
+            OwnerMsg::GalleryArtworkCaptured { flight_serial, key, tab_id, document_id, texture } => {
+                self.rt.on_gallery_artwork_captured(flight_serial, key, tab_id, document_id, texture);
+            }
+            OwnerMsg::ReleaseGalleryTexturesBefore(before_gen) => {
+                self.rt.reclaim_gallery_host_textures(before_gen);
             }
             OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
                 &self.rt.comp_tx, request, pixels, self.rt.session.state().document_file.drawing, self.rt.session.engine().has_active_stroke(),
@@ -4528,8 +4532,9 @@ impl OwnerLoopState {
                             }
                             if import {
                                 self.rt.on_pending_import_adopted_gallery(None);
+                            } else {
+                                self.rt.show_opened_drawing();
                             }
-                            self.rt.show_opened_drawing();
                         }
                         psd_change = self.rt.maybe_open_gallery_import_report(false);
                     }

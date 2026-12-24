@@ -877,10 +877,9 @@ fn g24_async_results_reach_the_ui_through_ctk_async_results() {
         assert_eq!(async_result_copy_or_readiness_field(allowed), 0, "{allowed}");
     }
     assert_allowed("G24 untracked async result reads", scan_in(&APP_AND_KIT, untracked_async_result_reads), &[
-        ("layer-ui-app/src/gallery.rs", 3, "canvas size and the open flight's picture, a snapshot declared in the hero frame key"),
-        ("layer-ui-app/src/host.rs", 2, "filter preview demand bookkeeping and the gallery thumb match check"),
+        ("layer-ui-app/src/gallery.rs", 1, "untracked gallery item picture lookup for opening and stand-in snapshots"),
+        ("layer-ui-app/src/host.rs", 1, "filter preview demand bookkeeping"),
         ("layer-ui-app/src/panels/mod.rs", 2, "swatch revision and request bookkeeping"),
-        ("layer-ui-app/src/scene.rs", 6, "the transition hero picture, a snapshot declared in the hero frame key"),
     ]);
     assert_eq!(untracked_async_result_reads("self.state.gallery_thumbs.peek(&key).map(|(_, tex, _)| *tex)"), 1);
     assert_eq!(untracked_async_result_reads("while let Some(next) = chars.peek() {"), 0);

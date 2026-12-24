@@ -4296,7 +4296,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::TextEdit { .. } => return Err("Text editing runs in the focused text field".into()),
             UiAction::DrawingTabOrder { .. } => return Err("The drawing tab order belongs to the document owner".into()),
             UiAction::Gallery { action } => {
-                self.request(HostRequestKind::Gallery { action })?;
+                self.request(HostRequestKind::Gallery { action, dispatch_seq: self.active_dispatch_seq })?;
                 (HOST, false)
             }
             UiAction::GallerySidebar { open } => {
@@ -7131,7 +7131,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((DOCUMENT | HOST | opening.regions, opening.canvas_wake))
             }
             CommandId::SaveDocument if self.state.document_file.origin.is_gallery() => {
-                self.request(HostRequestKind::Gallery { action: GalleryAction::SaveActive })?;
+                self.request(HostRequestKind::Gallery { action: GalleryAction::SaveActive, dispatch_seq: self.active_dispatch_seq })?;
                 Ok((HOST, false))
             }
             CommandId::SaveDocument | CommandId::SaveDocumentAs => {
@@ -7748,7 +7748,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((HOST, false))
             }
             CommandId::Gallery => {
-                self.request(HostRequestKind::Gallery { action: GalleryAction::OpenScreen })?;
+                self.request(HostRequestKind::Gallery { action: GalleryAction::OpenScreen, dispatch_seq: self.active_dispatch_seq })?;
                 Ok((HOST, false))
             }
             CommandId::ShowCanvasActionBar => {
