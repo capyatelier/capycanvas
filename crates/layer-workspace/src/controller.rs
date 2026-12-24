@@ -207,7 +207,7 @@ fn is_workspace_conflict(error: &StoreError) -> bool {
     matches!(error.known, Some(WorkspaceRefusal::ThisWorkspaceChangedWhileTheWindowWasSuspended | WorkspaceRefusal::OwnershipExpiredWhileASaveWasAwaitingConfirmation))
 }
 struct ConflictDecision { id: u64, workspace: String, reason: WorkspaceRefusal }
-struct Contended { workspace: String, holder: Claim, request: String, ignore: bool, expired: bool }
+struct Contended { workspace: String, holder: Claim, request: String, ignore: bool, expired: bool, holder_changed: Option<Task<()>> }
 impl Contended { fn matches(&self, id: &str, owner: &Owner, fence: u64) -> bool { !self.expired && self.workspace == id && self.holder.owner == *owner && self.holder.fence == fence } }
 
 pub struct WorkspaceController<S: WorkspaceStore + 'static> {
@@ -1278,7 +1278,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         if self.contended.take().is_some_and(|c| c.expired) || (!ignore && self.view.owner_lost) { return self.lose_ownership(session, crate::store_rules::owned_elsewhere()); }
         let request = new_id();
         self.manager.store.send_signal(&self.manager.owner, OwnerSignal::Ask { id: workspace.clone(), owner: holder.owner.clone(), fence: holder.fence, request: request.clone() });
-        self.contended = Some(Contended { workspace, holder, request, ignore, expired: false });
+        let (m, id, claim) = (self.manager.clone(), workspace.clone(), holder.clone());
+        let holder_changed = self.spawn(async move { m.store.holder_changed(id, claim).await });
+        self.contended = Some(Contended { workspace, holder, request, ignore, expired: false, holder_changed });
         self.clear_error();
         session.set_workspace_access(WorkspaceAccess::Checking)
     }
@@ -1310,7 +1312,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             }
         }
         if !self.suspended && !self.terminating && self.task.is_none() && self.renew.is_none() && let Some(c) = self.contended.as_mut().filter(|c| !c.expired && now >= c.holder.expires_at_ms) {
-            c.expired = true; let ignore = c.ignore; self.retry_contended(session, ignore, now);
+            (c.expired, c.holder_changed) = (true, None); let ignore = c.ignore; self.retry_contended(session, ignore, now);
         }
         change
     }
@@ -2429,6 +2431,16 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         self.view.selected = None;
                     }
                 }
+            }
+        }
+        if !self.suspended && !self.terminating && self.task.is_none() && self.renew.is_none()
+            && let Some(c) = self.contended.as_mut().filter(|c| !c.expired && now < c.holder.expires_at_ms)
+            && let Some(result) = c.holder_changed.as_mut().and_then(Task::poll)
+        {
+            c.holder_changed = None;
+            match result {
+                Ok(()) => { let ignore = self.contended.take().unwrap().ignore; self.retry_contended(session, ignore, now); }
+                Err(e) => self.set_error(e),
             }
         }
         if self.view.ready

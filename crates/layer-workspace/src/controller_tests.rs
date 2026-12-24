@@ -29,8 +29,15 @@ struct Backend {
     fail_renew: RefCell<Option<ErrorKind>>,
     drop_signals: Cell<bool>,
     signals: RefCell<SignalMap>,
+    live: RefCell<Option<Vec<String>>>,
+    holder_watches: RefCell<Vec<(String, async_channel::Sender<()>)>>,
 }
 impl Backend {
+    fn unlock(&self, owner: &Owner) {
+        if let Some(live) = self.live.borrow_mut().as_mut() { live.retain(|id| *id != owner.id); }
+        self.holder_watches.borrow_mut().retain(|(id, _)| *id != owner.id);
+    }
+    fn watching(&self) -> usize { self.holder_watches.borrow().iter().filter(|(_, watch)| !watch.is_closed()).count() }
     fn broadcast(&self, except: Option<&str>, signal: OwnerSignal) {
         if self.drop_signals.get() { return; }
         let wakes: Vec<_> = {
@@ -64,7 +71,15 @@ impl WorkspaceStore for Store {
     fn send_signal(&self, from: &Owner, signal: OwnerSignal) {
         self.0.broadcast(Some(&from.id), signal);
     }
+    async fn holder_changed(&self, _: String, holder: Claim) -> Result<(), StoreError> {
+        let Some(live) = self.0.live.borrow().clone() else { return std::future::pending().await };
+        let (watch, changed) = async_channel::bounded::<()>(1);
+        if live.contains(&holder.owner.id) { self.0.holder_watches.borrow_mut().push((holder.owner.id, watch)); } else { drop(watch); }
+        let _ = changed.recv().await;
+        Ok(())
+    }
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
+        if let Some(live) = self.0.live.borrow().as_ref() { self.0.database.borrow_mut().release_unlocked(live, self.0.now.get()); }
         let editing = matches!(request, StoreRequest::Editing {..});
         if matches!(request, StoreRequest::UpdateWorkspaceOrder { .. }) {
             let gate = self.0.order_gate.borrow_mut().take();
@@ -4379,6 +4394,139 @@ fn contended_release_during_load_stale_keeping_and_missed_signal_at_expiry() {
     assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable, "missed signal recovers cleanly at observed lease expiry");
 }
 
+fn held_by_live_peer(wake: Arc<dyn Fn() + Send + Sync>) -> (Fixture, String, Owner, WorkspaceController<Store>, layer_host::NativeHost) {
+    let mut a = Fixture::with_wake(Platform::Web, wake);
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let (ws, b_owner) = (a.controller.view.id.clone().unwrap(), Owner::fresh());
+    *a.backend.live.borrow_mut() = Some(vec![a.controller.manager.owner.id.clone(), b_owner.id.clone()]);
+    a.backend.now.set(2_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    a.pump();
+    a.backend.now.set(2_500);
+    let (b, b_host) = new_web_tab(&a.backend, Some(b_owner.clone()), 2_500);
+    assert_eq!(b.manager.current_claim(&ws).map(|c| c.fence), Some(2));
+    a.backend.drop_signals.set(true);
+    (a, ws, b_owner, b, b_host)
+}
+fn resume_contended(a: &mut Fixture, now: u64) {
+    a.backend.now.set(now);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, now).unwrap();
+    a.pump();
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+}
+fn claims_of(backend: &Backend, ws: &str) -> usize { backend.claims.borrow().iter().filter(|id| *id == ws).count() }
+fn quiet() -> Arc<dyn Fn() + Send + Sync> { Arc::new(|| {}) }
+fn writable(a: &Fixture) -> bool { a.host.session.workspace_access() == layer_ui::WorkspaceAccess::Writable }
+
+#[test]
+fn contended_tab_reclaims_once_when_the_holder_lock_vanishes_without_release() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let (mut a, ws, b_owner, b, _b_host) = held_by_live_peer(Arc::new(move || { counter.fetch_add(1, SeqCst); }));
+    let expiry = b.manager.current_claim(&ws).unwrap().expires_at_ms;
+    resume_contended(&mut a, 3_000);
+    assert!(a.controller.view.error.is_none());
+    a.pump();
+    let (claims, woke) = (claims_of(&a.backend, &ws), wakes.load(SeqCst));
+    drop(b);
+    a.backend.unlock(&b_owner);
+    assert!(wakes.load(SeqCst) > woke, "losing the holder lock must wake the contended tab");
+    a.pump();
+    assert!(a.backend.now.get() < expiry);
+    assert_eq!(claims_of(&a.backend, &ws), claims + 1);
+    assert!(writable(&a));
+    assert_eq!(a.controller.manager.current_claim(&ws).map(|c| c.fence), Some(3));
+    assert!(a.controller.view.error.is_none() && a.controller.view.status.is_none());
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()));
+    a.action(serde_json::json!({"type":"invoke","command":"zen_mode"}));
+    a.save();
+    assert!(a.controller.view.error.is_none());
+    assert!(pollster::block_on(a.controller.manager.load(&ws)).unwrap().entity.working.unwrap().zen_mode);
+}
+
+#[test]
+fn holder_gone_before_its_observation_registers_wakes_once_and_ignores_a_late_release() {
+    let (mut a, ws, b_owner, _b, _b_host) = held_by_live_peer(quiet());
+    let (open_load, load_gate) = async_channel::bounded(1);
+    *a.backend.load_gate.borrow_mut() = Some(load_gate);
+    let claims = claims_of(&a.backend, &ws);
+    a.backend.now.set(3_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_000).unwrap();
+    a.controller.tick(&mut a.host.session, 3_000);
+    a.backend.unlock(&b_owner);
+    open_load.try_send(()).unwrap();
+    a.pump();
+    assert!(writable(&a), "a holder that vanished before the observation registered wakes it at once");
+    assert_eq!(claims_of(&a.backend, &ws), claims + 2);
+    a.backend.drop_signals.set(false);
+    a.backend.broadcast(None, OwnerSignal::Released { id: ws.clone(), owner: b_owner.clone(), fence: 2 });
+    a.pump();
+    assert!(writable(&a));
+    assert_eq!(claims_of(&a.backend, &ws), claims + 2, "a delayed Released after the reclaim is stale");
+}
+
+#[test]
+fn keeping_and_suspension_cancel_the_holder_observation() {
+    let (mut a, ws, _, mut b, mut b_host) = held_by_live_peer(quiet());
+    a.backend.drop_signals.set(false);
+    a.backend.now.set(3_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_000).unwrap();
+    for _ in 0..20 {
+        a.controller.tick(&mut a.host.session, 3_000);
+        b.tick(&mut b_host.session, 3_000);
+    }
+    assert_ne!(a.controller.view.id.as_deref(), Some(ws.as_str()), "Keeping falls back");
+    assert_eq!(a.backend.watching(), 0, "Keeping cancels the observation");
+
+    let (mut a, ws, b_owner, _b, _b_host) = held_by_live_peer(quiet());
+    resume_contended(&mut a, 3_000);
+    assert_eq!(a.backend.watching(), 1);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 3_100).unwrap();
+    a.pump();
+    assert_eq!(a.backend.watching(), 0, "suspension cancels the observation");
+    let claims = claims_of(&a.backend, &ws);
+    a.backend.unlock(&b_owner);
+    a.pump();
+    assert_eq!(claims_of(&a.backend, &ws), claims);
+}
+
+#[test]
+fn a_successor_that_wins_the_race_is_observed_afresh() {
+    let (mut a, ws, b_owner, b, _b_host) = held_by_live_peer(quiet());
+    resume_contended(&mut a, 3_000);
+    drop(b);
+    a.backend.unlock(&b_owner);
+    let c_owner = Owner::fresh();
+    a.backend.live.borrow_mut().as_mut().unwrap().push(c_owner.id.clone());
+    let (c, _c_host) = new_web_tab(&a.backend, Some(c_owner.clone()), 3_000);
+    assert_eq!(c.view.id.as_deref(), Some(ws.as_str()));
+    let claims = claims_of(&a.backend, &ws);
+    a.pump();
+    assert_eq!(claims_of(&a.backend, &ws), claims + 1, "the wake revalidates once and contends with the successor");
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+    assert_eq!(a.backend.watching(), 1);
+    a.backend.unlock(&c_owner);
+    a.pump();
+    assert!(writable(&a));
+    assert_eq!(claims_of(&a.backend, &ws), claims + 2);
+}
+
+#[test]
+fn released_and_unlock_together_revalidate_once() {
+    let (mut a, ws, b_owner, b, _b_host) = held_by_live_peer(quiet());
+    resume_contended(&mut a, 3_000);
+    let claims = claims_of(&a.backend, &ws);
+    a.backend.drop_signals.set(false);
+    pollster::block_on(Store(a.backend.clone()).execute(StoreRequest::Release { id: ws.clone(), owner: b_owner.clone(), fence: "2".into() })).unwrap();
+    drop(b);
+    a.backend.unlock(&b_owner);
+    a.pump();
+    assert!(writable(&a));
+    assert_eq!(claims_of(&a.backend, &ws), claims + 1, "Released and unlock together revalidate once");
+}
+
 #[test]
 fn native_shared_worker_delayed_release_and_live_kernel_lock_past_expiry() {
     let dir = crate::test_support::temp_dir("wstabs4-native");
@@ -4422,27 +4570,39 @@ fn native_shared_worker_delayed_release_and_live_kernel_lock_past_expiry() {
     assert!(a.view.error.is_none());
     assert_eq!(host_a.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
 
-    a.input(&mut host_a.session, WorkspaceInput::Suspend, 4_000).unwrap();
-    for _ in 0..80 {
-        a.tick(&mut host_a.session, 4_000);
-        if a.suspend_settled() { break; }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let mut external = SqliteStore::open(&dir.join("workspaces.sqlite3")).unwrap();
-    let ext_owner = Owner::fresh();
-    let StoreResponse::Entity(claimed) = external.handle(StoreRequest::Claim { id: ws.clone(), owner: ext_owner }).unwrap() else { panic!() };
-    let expiry = claimed.claim.unwrap().expires_at_ms;
-
-    a.input(&mut host_a.session, WorkspaceInput::Resume, 4_500).unwrap();
-    for _ in 0..80 {
+    let contend_externally = |a: &mut WorkspaceController<StoreWorker>, host: &mut layer_host::NativeHost, now: u64| {
+        a.input(&mut host.session, WorkspaceInput::Suspend, now).unwrap();
+        for _ in 0..80 {
+            a.tick(&mut host.session, now);
+            if a.suspend_settled() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut external = SqliteStore::open(&dir.join("workspaces.sqlite3")).unwrap();
+        let StoreResponse::Entity(claimed) = external.handle(StoreRequest::Claim { id: ws.clone(), owner: Owner::fresh() }).unwrap() else { panic!() };
+        let expiry = claimed.claim.unwrap().expires_at_ms;
+        a.input(&mut host.session, WorkspaceInput::Resume, now + 500).unwrap();
+        for _ in 0..80 {
+            a.tick(&mut host.session, now + 500);
+            if a.next_tick_ms() == Some(expiry) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(a.view.id.as_deref(), Some(ws.as_str()));
+        assert!(a.view.error.is_none());
+        assert_eq!(host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+        assert_eq!(a.next_tick_ms(), Some(expiry));
+        (external, expiry)
+    };
+    let (external, _) = contend_externally(&mut a, &mut host_a, 4_000);
+    drop(external);
+    for _ in 0..200 {
         a.tick(&mut host_a.session, 4_500);
-        if a.next_tick_ms() == Some(expiry) { break; }
+        if host_a.session.workspace_access() == layer_ui::WorkspaceAccess::Writable { break; }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_eq!(a.view.id.as_deref(), Some(ws.as_str()));
+    assert_eq!(host_a.session.workspace_access(), layer_ui::WorkspaceAccess::Writable, "a vanished native holder wakes the window before its lease expires");
     assert!(a.view.error.is_none());
-    assert_eq!(host_a.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
-    assert_eq!(a.next_tick_ms(), Some(expiry));
+
+    let (external, expiry) = contend_externally(&mut a, &mut host_a, 5_000);
 
     for _ in 0..100 {
         a.tick(&mut host_a.session, expiry + 100);

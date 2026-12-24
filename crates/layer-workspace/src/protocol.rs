@@ -23,6 +23,7 @@ pub trait WorkspaceStore {
     fn watch_signals(&self, _owner: &Owner, _wake: std::sync::Arc<dyn Fn() + Send + Sync>) {}
     fn drain_signals(&self, _owner: &Owner) -> Vec<OwnerSignal> { Vec::new() }
     fn send_signal(&self, _from: &Owner, _signal: OwnerSignal) {}
+    async fn holder_changed(&self, _workspace: String, _holder: Claim) -> Result<(), StoreError> { std::future::pending().await }
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError>;
 }
 

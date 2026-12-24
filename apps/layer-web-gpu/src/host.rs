@@ -101,7 +101,7 @@ impl HostServices for WebHostServices {
     }
 
     fn workspace_store(&self) -> Option<HostStore> {
-        self.client_method("execute").map(HostStore::new)
+        self.client_method("execute").zip(self.client_method("observeOwner")).map(|(execute, observe)| HostStore::new(execute, observe))
     }
 
     fn workspace_import_payload(&self, file: &ctk_runtime::services::FileHandle) -> layer_workspace::ImportPayload {

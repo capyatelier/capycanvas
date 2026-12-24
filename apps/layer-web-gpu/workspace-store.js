@@ -18,7 +18,7 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
   const signalChannel = () => signals ||= typeof BroadcastChannel === "function" ? new BroadcastChannel("capy-workspace-signals") : null;
   async function liveOwners() {
     const at = Date.now(), { held = [], pending = [] } = await navigator.locks.query();
-    return [[...held, ...pending].flatMap(({ name }) => name?.startsWith(ownerLock) ? [name.slice(ownerLock.length)] : []), at];
+    return [[...held, ...pending].flatMap(({ name, mode }) => mode === "exclusive" && name?.startsWith(ownerLock) ? [name.slice(ownerLock.length)] : []), at];
   }
   const error = e => JSON.stringify({ kind: e?.name === "QuotaExceededError" ? "storage_full" :
     e?.name === "VersionError" ? "unsupported_schema" : "unavailable", message: e?.message || String(e) });
@@ -114,6 +114,7 @@ export function createWorkspaceClient(url, { onSettled = () => {}, module, prelo
   return {
     initialize(compiledModule) { module = compiledModule; worker?.postMessage({module}); },
     holdOwner(id) { navigator.locks.request(ownerLock + id, () => new Promise(() => {})).catch(() => {}); },
+    observeOwner(id, signal) { return navigator.locks.request(ownerLock + id, { mode: "shared", signal }, () => {}); },
     execute(request) {
       return new Promise((resolve,reject) => {
         try {

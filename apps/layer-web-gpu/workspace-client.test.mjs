@@ -1,6 +1,37 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {createWorkspaceClient} from './workspace-store.js';
+import {createWorkspaceClient, createWorkspaceStore} from './workspace-store.js';
+
+const fakeIndexedDB=finish=>({
+  open() {
+    const req={};
+    queueMicrotask(() => {
+      req.result={
+        transaction() {
+          const tx={
+            objectStore() {
+              return {
+                get() {
+                  const r={};
+                  queueMicrotask(() => r.onsuccess?.());
+                  return r;
+                },
+                put() {},
+                delete() {},
+              };
+            },
+            abort() { queueMicrotask(() => tx.onabort?.()); },
+          };
+          queueMicrotask(() => queueMicrotask(() => finish(tx)));
+          return tx;
+        },
+        close() {},
+      };
+      req.onsuccess?.();
+    });
+    return req;
+  },
+});
 
 test('storage completion wakes the controller after replies, errors and reconnect', async () => {
   const previous=globalThis.Worker, workers=[];
@@ -124,7 +155,6 @@ test('worker-side readImportPayload rejects oversized File handles before callin
 });
 
 test('createWorkspaceStore broadcasts Released only after release commits and never on abort', async () => {
-  const {createWorkspaceStore}=await import('./workspace-store.js');
   const previousBC=globalThis.BroadcastChannel, previousNav=globalThis.navigator;
   const channels=[];
   class FakeBroadcastChannel {
@@ -137,42 +167,11 @@ test('createWorkspaceStore broadcasts Released only after release commits and ne
     close() { this.closed=true; }
   }
   let mode='commit', finishTx;
-  const fakeIndexedDB={
-    open() {
-      const req={};
-      queueMicrotask(() => {
-        req.result={
-          transaction() {
-            const tx={
-              objectStore() {
-                return {
-                  get() {
-                    const r={};
-                    queueMicrotask(() => r.onsuccess?.());
-                    return r;
-                  },
-                  put() {},
-                  delete() {},
-                };
-              },
-              abort() { queueMicrotask(() => tx.onabort?.()); },
-            };
-            queueMicrotask(() => {
-              queueMicrotask(() => {
-                if (mode === 'abort') tx.onabort?.();
-                else if (mode === 'hold') finishTx=() => tx.oncomplete?.();
-                else tx.oncomplete?.();
-              });
-            });
-            return tx;
-          },
-          close() {},
-        };
-        req.onsuccess?.();
-      });
-      return req;
-    },
-  };
+  const indexedDB=fakeIndexedDB(tx => {
+    if (mode === 'abort') tx.onabort?.();
+    else if (mode === 'hold') finishTx=() => tx.oncomplete?.();
+    else tx.oncomplete?.();
+  });
   globalThis.BroadcastChannel=FakeBroadcastChannel;
   Object.defineProperty(globalThis,'navigator',{value:{locks:{async query(){return {held:[],pending:[]};}}},configurable:true});
   try {
@@ -180,7 +179,7 @@ test('createWorkspaceStore broadcasts Released only after release commits and ne
       response: '{"type":"done"}',
       snapshot: '{}',
       compatibility: compat ? {copies:[],remove:[],marker:'v1'} : undefined,
-    }), {indexedDB: fakeIndexedDB});
+    }), {indexedDB});
     const peerB=new BroadcastChannel('capy-workspace-signals');
     const receivedByB=[];
     peerB.onmessage=ev => receivedByB.push(ev.data);
@@ -205,4 +204,38 @@ test('createWorkspaceStore broadcasts Released only after release commits and ne
     globalThis.BroadcastChannel=previousBC;
     Object.defineProperty(globalThis,'navigator',{value:previousNav,configurable:true});
   }
+});
+
+test('owner observations settle only after the holder releases its lock and stop when aborted', async () => {
+  const client=createWorkspaceClient('workspace-worker.js'), settled=[];
+  let release;
+  const holder=navigator.locks.request('capy-workspace-owner:b',() => new Promise(r => { release=r; }));
+  const observe=(id, signal) => client.observeOwner(id, signal).then(() => settled.push(id));
+  const first=observe('b'), second=observe('b'), abort=new AbortController(), cancelled=observe('b', abort.signal);
+  await observe('gone');
+  assert.deepEqual(settled,['gone'],'An owner that already left settles at once');
+  abort.abort();
+  await assert.rejects(cancelled,{name:'AbortError'});
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(settled,['gone'],'A held owner lock keeps observers waiting');
+  release();
+  await Promise.all([first, second, holder]);
+  assert.deepEqual(settled,['gone','b','b']);
+  assert.deepEqual(await navigator.locks.query(),{held:[],pending:[]},'Observers hold no lock once settled');
+});
+
+test('the reducer sees only exclusive owner locks, held or pending', async () => {
+  const releases=[], hold=(name, mode) => navigator.locks.request(name,{mode},() => new Promise(r => releases.push(r)));
+  const locks=[hold('capy-workspace-owner:b','exclusive'), hold('capy-workspace-owner:b','exclusive'),
+    hold('capy-workspace-owner:b','shared'), hold('capy-workspace-owner:d','shared'), hold('capy-workspace-owner:d','exclusive'), hold('other','exclusive')];
+  let live;
+  const store=createWorkspaceStore((_snap, _req, _pending, _now, owners, _at, compat) => {
+    live=owners;
+    return {response:'{"type":"done"}', compatibility: compat ? {copies:[],remove:[],marker:'v1'} : undefined};
+  }, {indexedDB: fakeIndexedDB(tx => tx.oncomplete?.())});
+  await store.execute('{"type":"list"}');
+  assert.deepEqual(live.sort(),['b','b','d'],'Shared waiters never keep a holder looking alive');
+  while (releases.length) { releases.shift()(); await new Promise(r => setTimeout(r, 0)); }
+  await Promise.all(locks);
+  store.close();
 });

@@ -277,6 +277,14 @@ impl SqliteStore {
         tx.commit()?;
         Ok(result)
     }
+    pub(crate) fn holder_changed(&mut self, id: &str, holder: &Claim) -> Result<bool> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row("SELECT owner,epoch,fence FROM items WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))
+            .optional()?;
+        let watched = (Some(holder.owner.id.clone()), Some(holder.owner.epoch.clone()), holder.fence.to_string());
+        Ok(row != Some(watched) || !self.ownership.locked(id)?)
+    }
     fn read<T>(&mut self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let tx = self.connection.transaction()?;
         let result = read(&tx)?;

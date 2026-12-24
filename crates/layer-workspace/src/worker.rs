@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -10,7 +11,9 @@ enum WorkerRequest {
     Store(Box<StoreRequest>),
     Backup(PathBuf),
     RetireOwner(Owner),
+    WatchHolder(String, Claim),
 }
+const HOLDER_PROBE: Duration = Duration::from_millis(250);
 type Message = (WorkerRequest, async_channel::Sender<Result<StoreResponse>>);
 pub struct StoreReply(async_channel::Receiver<Result<StoreResponse>>);
 
@@ -69,8 +72,29 @@ impl StoreWorker {
             .name("workspace-storage".into())
             .spawn(move || {
                 let mut store = SqliteStore::open(&database);
-                while let Ok((request, reply)) = receiver.recv() {
+                let mut holders: Vec<(String, Claim, async_channel::Sender<Result<StoreResponse>>)> = Vec::new();
+                let mut probe_at = Instant::now();
+                loop {
+                    if !holders.is_empty() && Instant::now() >= probe_at {
+                        holders.retain(|(id, holder, reply)| !reply.is_closed() && match store.as_mut().map_err(|e| e.clone()).and_then(|s| s.holder_changed(id, holder)) {
+                            Ok(false) => true,
+                            changed => { let _ = reply.try_send(changed.map(|_| StoreResponse::Done)); false }
+                        });
+                        probe_at = Instant::now() + HOLDER_PROBE;
+                    }
+                    let message = if holders.is_empty() { receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) }
+                        else { receiver.recv_timeout(probe_at.saturating_duration_since(Instant::now())) };
+                    let (request, reply) = match message {
+                        Ok(message) => message,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     let request = match request {
+                        WorkerRequest::WatchHolder(id, holder) => {
+                            holders.push((id, holder, reply));
+                            probe_at = Instant::now();
+                            continue;
+                        }
                         WorkerRequest::RetireOwner(owner) => {
                             if let Ok(store) = &mut store {
                                 store.retire_owner(&owner);
@@ -316,5 +340,10 @@ impl WorkspaceStore for StoreWorker {
         self.0.signals.lock().ok().and_then(|mut hub| hub.get_mut(&owner.id).map(|s| std::mem::take(&mut s.1))).unwrap_or_default()
     }
     fn send_signal(&self, from: &Owner, signal: OwnerSignal) { broadcast_signal(&self.0.signals, &from.id, signal); }
+    async fn holder_changed(&self, workspace: String, holder: Claim) -> Result<()> {
+        let (sender, receiver) = async_channel::unbounded();
+        let _ = self.0.sender.as_ref().unwrap().send((WorkerRequest::WatchHolder(workspace, holder), sender));
+        StoreReply(receiver).await.map(drop)
+    }
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse> { self.request(request).await }
 }

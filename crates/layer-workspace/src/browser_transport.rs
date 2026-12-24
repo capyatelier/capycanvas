@@ -22,10 +22,14 @@ impl Drop for BrowserSignals {
     }
 }
 fn js_fn(obj: &JsValue, name: &str) -> Option<js_sys::Function> { js_sys::Reflect::get(obj, &name.into()).ok()?.dyn_into().ok() }
+struct AbortOnDrop(web_sys::AbortController);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) { self.0.abort(); }
+}
 #[derive(Clone)]
-pub struct BrowserStore(js_sys::Function, std::rc::Rc<std::cell::RefCell<BrowserSignals>>);
+pub struct BrowserStore(js_sys::Function, std::rc::Rc<std::cell::RefCell<BrowserSignals>>, js_sys::Function);
 impl BrowserStore {
-    pub fn new(execute: js_sys::Function) -> Self { Self(execute, Default::default()) }
+    pub fn new(execute: js_sys::Function, observe_owner: js_sys::Function) -> Self { Self(execute, Default::default(), observe_owner) }
     fn channel(s: &mut BrowserSignals) -> Option<JsValue> {
         if s.channel.is_none() { s.channel = js_sys::Reflect::construct(&js_fn(&js_sys::global(), "BroadcastChannel")?, &js_sys::Array::of1(&"capy-workspace-signals".into())).ok(); }
         s.channel.clone()
@@ -47,6 +51,11 @@ impl WorkspaceStore for BrowserStore {
     fn send_signal(&self, _: &Owner, signal: OwnerSignal) {
         if let Some(ch) = Self::channel(&mut self.1.borrow_mut()) && let Ok(j) = serde_json::to_string(&signal)
             && let Ok(v) = js_sys::JSON::parse(&j) && let Some(f) = js_fn(&ch, "postMessage") { let _ = f.call1(&ch, &v); }
+    }
+    async fn holder_changed(&self, _: String, holder: Claim) -> Result<(), StoreError> {
+        let abort = AbortOnDrop(web_sys::AbortController::new().map_err(store_error)?);
+        let observed = self.2.call2(&JsValue::NULL, &holder.owner.id.as_str().into(), &abort.0.signal()).map_err(store_error)?;
+        wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&observed)).await.map(drop).map_err(store_error)
     }
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
         let payload = match request {

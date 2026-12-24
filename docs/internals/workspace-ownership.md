@@ -22,14 +22,18 @@ Claim/load/list, writes, renewal and maintenance reconcile stale claims before
 making ownership decisions. An unlocked stale claim is cleared immediately,
 even if other clients remain open. A live lock protects its owner through sleep
 or missed heartbeats; the lease-shaped shared API is refreshed as needed, not
-used to steal native ownership.
+used to steal native ownership. While a window waits on another owner's claim,
+the worker checks that row's owner, epoch and fence and its lock every 250 ms,
+and the window tries its claim again when either changes.
 
 Browser leases remain timer-based while their owner is alive. Each document also
-holds a Web Lock named for its owner ID until it closes. Before each transaction
-the storage worker lists held and requested owner locks; a claim made before that
-query whose owner has no lock is cleared. Closing, reloading into a new identity
-or navigating away therefore releases ownership immediately, although `pagehide`
-cannot finish an asynchronous release. Without Web Locks, claims wait for expiry.
+holds an exclusive Web Lock named for its owner ID until it closes. Before each
+transaction the storage worker lists held and requested exclusive owner locks; a
+claim made before that query whose owner has no lock is cleared. Closing,
+reloading into a new identity or navigating away therefore releases ownership
+immediately, although `pagehide` cannot finish an asynchronous release. A tab
+waiting on another tab's claim queues a shared request on that owner's lock and
+tries its claim again when it is granted. Without Web Locks, claims wait for expiry.
 
 New locks are held locally through SQL publication, then installed in the
 worker. Failed claims/creations drop unpublished guards. Normal close flushes

@@ -76,8 +76,7 @@ impl Ownership {
             })
         });
         for (id, _, _, _, until) in rows {
-            let live = self.held.contains_key(&id) || self.try_lock(&id)?.is_none();
-            if !live {
+            if !self.locked(&id)? {
                 tx.execute(
                     "UPDATE items SET owner=NULL,epoch=NULL,lease_until=NULL WHERE id=?1",
                     [&id],
@@ -98,6 +97,9 @@ impl Ownership {
         Ok(())
     }
 
+    pub(super) fn locked(&self, id: &str) -> Result<bool> {
+        Ok(self.held.contains_key(id) || self.try_lock(id)?.is_none())
+    }
     /// A new guard stays local until the SQL commit succeeds; rollback drops it.
     pub(super) fn acquire(&self, id: &str, owner: &Owner) -> Result<Option<File>> {
         if let Some(held) = self.held.get(id) {
