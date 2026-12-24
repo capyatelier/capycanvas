@@ -4330,7 +4330,7 @@ fn review10c_cancelled_swipe_then_fill_shows_fill_immediately_and_pairs_width() 
     let close = layer_ui_kit::CAPY_METRICS.motion.popup().close.as_nanos() as u64;
     let faded = (0..=close / (16 * MS)).map(|_| h.frame()).last().expect("frames after the crossfade");
     assert!(
-        !text_runs(&faded).iter().any(|t| t.contains("Texture strength")),
+        !text_runs(&faded).iter().any(|t| t.contains("Material hardness")),
         "the Brush settings fade out like a menu closes and leave no stale text, got {:?}", text_runs(&faded)
     );
 
@@ -4382,8 +4382,8 @@ fn review10d_cancelled_swipe_then_crop_drops_stale_brush_bar_immediately() {
             h.apply([UiAction::RestoreWorkspace { workspace: Box::new(ws) }]);
             let init = h.frame();
             assert!(
-                text_runs(&init).iter().any(|t| t.contains("Texture strength")),
-                "vp={vp:?} dark={dark}: initial Photo Brush bar draws Texture strength: {:?}",
+                text_runs(&init).iter().any(|t| t.contains("Material hardness")),
+                "vp={vp:?} dark={dark}: initial Photo Brush bar draws Material hardness: {:?}",
                 text_runs(&init),
             );
 
@@ -4418,7 +4418,7 @@ fn review10d_cancelled_swipe_then_crop_drops_stale_brush_bar_immediately() {
             let built_66 = h.host.build_scene(vp, 1.0, Some(dark), h.now);
             let runs_66 = text_runs(&built_66);
             assert!(
-                !runs_66.iter().any(|t| t.contains("Texture strength") || t == "100 %"),
+                !runs_66.iter().any(|t| t.contains("Material hardness") || t == "65 %"),
                 "vp={vp:?} dark={dark} 66ms: stale brush labels must not draw after Crop activates, got {runs_66:?}"
             );
             for a in built_66.actions {
@@ -4434,7 +4434,7 @@ fn review10d_cancelled_swipe_then_crop_drops_stale_brush_bar_immediately() {
                 "vp={vp:?} dark={dark} 68ms: Crop Free bar must be visible, got {runs_68:?}"
             );
             assert!(
-                !runs_68.iter().any(|t| t.contains("Texture strength") || t == "100 %"),
+                !runs_68.iter().any(|t| t.contains("Material hardness") || t == "65 %"),
                 "vp={vp:?} dark={dark} 68ms: stale brush labels must not draw beside Crop Free, got {runs_68:?}"
             );
         }

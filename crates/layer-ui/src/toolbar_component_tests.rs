@@ -229,7 +229,7 @@ fn toolbar_options_follow_tools_and_preserve_completion_actions() {
     invoke(&mut s, CommandId::Brush);
     use layer_core::DefaultBrushPreset as P;
     for (preset, primary) in [
-        (P::Pencil, vec!["size", "flow", "grain_depth", "material_hardness"]),
+        (P::Pencil, vec!["size", "flow", "material_hardness"]),
         (P::GPen, vec!["size", "flow", "smoothing_strength"]),
         (P::BristlePaintbrush, vec!["size", "flow", "bristle_load", "bristle_scale"]),
         (P::WetRound, vec!["size", "flow", "paint", "pull"]),
@@ -374,7 +374,9 @@ fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
         let fields=&s.state().tool_settings;
         let ids=fields.iter().map(|f|f.id).filter(|id| !crate::tool_settings::editor_only(id)).collect::<Vec<_>>();
         let (expected_ids, ungrouped, angle_group) = match preset {
-            P::PointyPencil => (["size","flow","smoothing_strength","grain_depth","angle","material_hardness","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::Pencil => (["size","flow","material_hardness","smoothing_strength","angle","grain_depth","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::PointyPencil => (["size","flow","smoothing_strength","angle","material_hardness","grain_depth","opacity"], 3, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::Chalk | P::Crayon => (["size","flow","grain_depth","smoothing_strength","angle","material_hardness","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
             P::PastelBlock => (["size","flow","grain_depth","angle","smoothing_strength","material_hardness","opacity"], 5, ""),
             _ => (["size","flow","grain_depth","material_hardness","smoothing_strength","angle","opacity"], 5, MessageId::TOOL_SETTING_GROUP_TIP.key()),
         };

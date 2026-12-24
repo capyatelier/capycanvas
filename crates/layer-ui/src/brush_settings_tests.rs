@@ -3391,7 +3391,7 @@ fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
 
     let calligraphy = DefaultBrushPreset::CalligraphyPen as u32;
     s.select_brush(calligraphy).unwrap();
-    assert_eq!(tool_settings::ring_defaults(calligraphy, s.engine.configured_brush(), &s.state.tool_settings), ["angle", "roundness"]);
+    assert_eq!(tool_settings::ring_defaults(calligraphy, s.engine.configured_brush(), &s.state.tool_settings), ["angle", "smoothing_strength"]);
     assert!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER));
 
     for preset in [

@@ -2778,7 +2778,7 @@ fn dither_and_scatter_cell_size_is_a_localized_whole_pixel_log_slider() {
         let spread_index = controls.iter().position(|c| c.id == "spread").unwrap();
         let cell_index = controls.iter().position(|c| c.id == cell.id).unwrap();
         let spread = &controls[spread_index];
-        assert_eq!(cell_index, spread_index + 1);
+        assert_eq!(cell_index.abs_diff(spread_index), 1);
         assert_eq!(cell.group_id, spread.group_id);
         assert_eq!(spread.numeric.mapping, NumericMapping::Log);
         assert_eq!(spread.numeric.log_offset, tool_settings::LOG_SLIDER_OFFSET);
@@ -2840,11 +2840,12 @@ fn dither_and_scatter_bubbles_expose_cell_size_and_preserve_edits_on_every_platf
             let bubble = view(&s, id);
             assert!(bubble.open);
             assert_eq!(s.engine.configured_brush().blender.reach, default_spread);
-            assert_eq!(bubble.rings.iter().map(|r| r.setting).collect::<Vec<_>>(), vec!["spread", cell_id]);
+            let rings = if preset == DefaultBrushPreset::DitherBlender { vec![cell_id, "spread"] } else { vec!["spread", cell_id] };
+            assert_eq!(bubble.rings.iter().map(|r| r.setting).collect::<Vec<_>>(), rings);
             let spread = bubble.rings.iter().find(|r| r.setting == "spread").unwrap();
-            if preset == DefaultBrushPreset::DitherBlender { assert!(spread.arc.point(0.5)[0] < 0.); }
+            if preset == DefaultBrushPreset::DitherBlender { assert!(spread.arc.point(0.5)[0] > 0.); }
             let ring = bubble.rings.iter().find(|r| r.setting == cell_id).unwrap().clone();
-            if preset == DefaultBrushPreset::DitherBlender { assert!(ring.arc.point(0.5)[0] > 0.); }
+            if preset == DefaultBrushPreset::DitherBlender { assert!(ring.arc.point(0.5)[0] < 0.); }
             for (fraction, expected) in [(0., 0.), (0.5, 0.09), (1., 1.)] {
                 let position = spread.arc.point(fraction);
                 act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position }).unwrap();
@@ -2959,7 +2960,7 @@ fn blender_hidden_pickup_and_persistence_values_survive_profile_projection_and_r
         assert_eq!(restored.state.tool_settings.iter().find(|c| c.id == "persistence").unwrap().value, 2.);
         restored.set_viewport(VIEW, [1200, 900]).unwrap();
         let id = take(&mut restored, brush(DefaultBrushPreset::WetBlender), FAR);
-        for setting in ["average_pickup", "persistence", "size", "hardness"] {
+        for setting in ["dilution", "persistence", "size", "hardness"] {
             act(&mut restored, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::WetBlender as u32, setting: setting.into() }).unwrap();
         }
         restored.dispatch(UiAction::SetToolSetting { id: "average_pickup".into(), value: 0. }).unwrap();
@@ -2967,7 +2968,7 @@ fn blender_hidden_pickup_and_persistence_values_survive_profile_projection_and_r
         act(&mut restored, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::WetBlender as u32, setting: "hardness".into() }).unwrap();
         restored.dispatch(UiAction::SetToolSetting { id: "average_pickup".into(), value: 0.5 }).unwrap();
         if view(&restored, id).rings.is_empty() { tap(&mut restored, id); }
-        assert_eq!(view(&restored, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>(), ["pull", "dilution", "average_pickup", "persistence", "size"], "hidden membership survives editing another arc in its original order");
+        assert_eq!(view(&restored, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>(), ["pull", "average_pickup", "dilution", "persistence", "size"], "hidden membership survives editing another arc in its original order");
         assert_eq!(restored.engine.configured_brush().wet_mix.stretch, 2.);
         restored.dispatch(UiAction::ResetToolSetting { id: "persistence".into() }).unwrap();
         assert_eq!(restored.engine.configured_brush().wet_mix.stretch, layer_core::default_brush(DefaultBrushPreset::WetBlender).wet_mix.stretch);

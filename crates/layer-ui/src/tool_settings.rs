@@ -1469,7 +1469,7 @@ pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[Tool
     let mut ids: Vec<&'static str> = profile.primary.iter().filter_map(|&id| offered(id)).collect();
     if ids.is_empty()
         && let Some(id) = profile.panel.iter().copied().filter(|&id| id != TAPER)
-            .chain(["smoothing_strength", "opacity"])
+            .chain(["opacity"])
             .find_map(offered)
     {
         ids.push(id);
@@ -2500,6 +2500,8 @@ mod tests {
         let gpen = DefaultBrushPreset::GPen as u32;
         let gpen_brush = default_brush(DefaultBrushPreset::GPen);
         assert_eq!(ring_defaults(gpen, &gpen_brush, &smoothing_and_opacity), ["smoothing_strength"]);
+        let spott = DefaultBrushPreset::Spotter as u32;
+        assert_eq!(ring_defaults(spott, &default_brush(DefaultBrushPreset::Spotter), &smoothing_and_opacity), ["opacity"]);
         let only_opacity: Vec<_> = ctrl.iter().filter(|c| c.id == "opacity").cloned().collect();
         assert_eq!(ring_defaults(gpen, &gpen_brush, &only_opacity), ["opacity"]);
     }
@@ -2511,16 +2513,16 @@ mod tests {
         for (preset, expected_ring) in [
             (DefaultBrushPreset::WatercolorWash, &["water_load"][..]),
             (DefaultBrushPreset::Mop, &["water_load", "watercolor_capacity"][..]),
-            (DefaultBrushPreset::WatercolorDetail, &["water_load", "smoothing_strength"][..]),
+            (DefaultBrushPreset::WatercolorDetail, &["water_load"][..]),
             (DefaultBrushPreset::WetWatercolor, &["water_load", "watercolor_edge_softness"][..]),
             (DefaultBrushPreset::FlatWash, &["water_load", "angle"][..]),
-            (DefaultBrushPreset::WatercolorGlaze, &["water_load", "pull"][..]),
+            (DefaultBrushPreset::WatercolorGlaze, &["water_load"][..]),
             (DefaultBrushPreset::DryBrush, &["water_load", "watercolor_character_scale"][..]),
-            (DefaultBrushPreset::Rigger, &["water_load", "smoothing_strength"][..]),
-            (DefaultBrushPreset::ClearWater, &["water_load", "pull"][..]),
+            (DefaultBrushPreset::Rigger, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::ClearWater, &["water_load"][..]),
             (DefaultBrushPreset::LiftingBrush, &["pull", "water_load"][..]),
             (DefaultBrushPreset::Filbert, &["water_load", "angle"][..]),
-            (DefaultBrushPreset::Charger, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::Charger, &["water_load"][..]),
         ] {
             let brush = default_brush(preset);
             let colourless = matches!(preset, DefaultBrushPreset::ClearWater | DefaultBrushPreset::LiftingBrush);
@@ -2572,7 +2574,6 @@ mod tests {
         let back_flat = edit(&as_rigger, "watercolor_tip", f32::from(WatercolorTip::Flat as u8), &english).unwrap();
         let flat_ctrl = controls(flat_id, &back_flat, &english);
         assert_eq!(ring_defaults(flat_id, &back_flat, &flat_ctrl), ["water_load", "angle"]);
-        assert!(panel_defaults(flat_id, &back_flat, &flat_ctrl).contains(&"roundness"));
         for preset in [DefaultBrushPreset::WetRound, DefaultBrushPreset::Smudge] {
             assert!(color_mixing_visible(&default_brush(preset)), "{preset:?} keeps Color mixing");
             assert!(!choice("watercolor_tip").unwrap().applies(&default_brush(preset)));

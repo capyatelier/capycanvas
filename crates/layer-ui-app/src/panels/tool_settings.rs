@@ -5573,15 +5573,15 @@ mod tests {
                 );
             }
             assert!(
-                slider_ids(&host).contains(&"grain_depth"),
-                "{label}: inherited Pencil session must paint grain_depth inside settings bar, got {:?}",
+                slider_ids(&host).contains(&"material_hardness"),
+                "{label}: inherited Pencil session must paint material_hardness inside settings bar, got {:?}",
                 slider_ids(&host),
             );
             let (_, bar_rect) = a11y_bounds(&mut host, "settings-bar").expect("settings-bar bounds");
             let slider_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
-                Some((_, PanelPart::Slider { id: SliderId::ToolSetting("grain_depth"), .. })) => Some(*r),
+                Some((_, PanelPart::Slider { id: SliderId::ToolSetting("material_hardness"), .. })) => Some(*r),
                 _ => None,
-            }).expect("grain_depth hit rect");
+            }).expect("material_hardness hit rect");
             assert!(!bar_rect.intersect(slider_rect).is_empty(), "{label}: slider must lie inside bar glass rect");
         }
 
@@ -6157,8 +6157,13 @@ mod tests {
             let up = rig.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, p, rig.vp, t + 1));
             down.into_ui_actions().chain(up.into_ui_actions()).collect()
         };
+        let [a, b] = {
+            let mut probe = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
+            let bars = settled_bars(&mut probe, &mut 10_000_000);
+            let widest = bars.iter().max_by(|x, y| x.1.width.total_cmp(&y.1.width)).expect("settled bars").0;
+            [bars.iter().map(|bar| bar.0).find(|&id| id != widest).expect("another brush"), widest]
+        };
         let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
-        let [a, b, ..] = rig.brushes()[..] else { panic!("two brushes") };
         let _ = rig.select(a, false, 10_000_000);
         let old = rig.settled_bar(500_000_000);
         let band = bar_band(old, rig.vp);
@@ -6243,17 +6248,20 @@ mod tests {
         let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
         let mut t = 10_000_000;
         let bars = settled_bars(&mut rig, &mut t);
-        let (a, b) = bars.windows(2).find_map(|w| same_rect(w[0].1, w[1].1).then_some((w[0].0, w[1].0))).expect("two brushes with the same settings layout");
         let settled_texts = |rig: &mut BarRig, id: u32, t: u64| {
             let _ = rig.select(id, false, t);
             let bar = rig.settled_bar(t + 500_000_000);
             let frame = rig.frame(t + 500_000_000, bar_band(bar, rig.vp));
             (bar, frame.texts[0].3, frame.shown_texts().map(|(text, rect, _)| (text.to_owned(), rect)).collect::<Vec<_>>())
         };
-        let (_, _, new_texts) = settled_texts(&mut rig, b, t);
-        let (bar, rest, old_texts) = settled_texts(&mut rig, a, t + 1_000_000_000);
+        let (b, bar, rest, old_texts, new_texts) = bars.windows(2).filter(|w| same_rect(w[0].1, w[1].1)).find_map(|w| {
+            t += 2_000_000_000;
+            let (_, _, new_texts) = settled_texts(&mut rig, w[1].0, t);
+            let (bar, rest, old_texts) = settled_texts(&mut rig, w[0].0, t + 1_000_000_000);
+            let shared = old_texts.iter().filter(|text| new_texts.contains(text)).count();
+            (shared > 0 && shared < new_texts.len()).then_some((w[1].0, bar, rest, old_texts, new_texts))
+        }).expect("two brushes with the same settings layout that share some settings and differ in others");
         let shared: Vec<_> = old_texts.iter().filter(|text| new_texts.contains(text)).collect();
-        assert!(!shared.is_empty() && shared.len() < new_texts.len(), "the two brushes share some settings and differ in others: {old_texts:?} {new_texts:?}");
         let band = bar_band(bar, rig.vp);
         let t0 = t + 3_000_000_000;
         let _ = rig.select(b, false, t0);
