@@ -116,7 +116,7 @@ pub(crate) struct ResolveParams {
     pub grain_axes: [f32; 4],
     pub grain_edge: [f32; 4],
     pub grain_tone: [f32; 4],
-    pub threshold_color_mode: [f32; 4],
+    pub alpha_threshold_grain_lod: [f32; 4],
     pub flags: [u32; 4],
     pub native_quant: [u32; 4],
     pub dirty_origin_size: [u32; 4],
@@ -269,7 +269,6 @@ pub(crate) fn native_quant_params(
     enabled: bool,
     is_mask: bool,
     color: layer_core::color::DocumentColor,
-    color_mode: layer_core::color::LayerColorMode,
     curve: u32,
 ) -> [u32; 4] {
     if !enabled {
@@ -279,7 +278,7 @@ pub(crate) fn native_quant_params(
         let depth = color.depth.coverage();
         return [depth.maximum(), 1, curve, 2];
     }
-    let desc = layer_core::raster::RasterPlane::Color.descriptor_for(color, color_mode);
+    let desc = layer_core::raster::RasterPlane::Color.descriptor(color);
     let straight = u32::from(desc.alpha == layer_core::color::AlphaAssociation::Straight);
     let [max, scale_or_bits] = crate::native_tiles::depth_quant_words(color.depth);
     [max, scale_or_bits, curve, straight | 2]

@@ -242,37 +242,24 @@ impl BrushRecordInit {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Finish {
-    pub mode: f32,
-    pub threshold: f32,
-    pub alpha_locked: bool,
-    pub luma: [f32; 3],
-}
-impl Default for Finish {
-    fn default() -> Self { Self { mode: 0., threshold: 0.5, alpha_locked: false, luma: [0.2126, 0.7152, 0.0722] } }
-}
-
 struct Params {
     evaporation: f32,
     relift: f32,
     pin: f32,
-    finish: Finish,
+    alpha_locked: bool,
 }
 impl Default for Params {
     fn default() -> Self {
-        Self { evaporation: DEFAULT_EVAPORATION, relift: DEFAULT_RELIFT, pin: DEFAULT_PIN, finish: Finish::default() }
+        Self { evaporation: DEFAULT_EVAPORATION, relift: DEFAULT_RELIFT, pin: DEFAULT_PIN, alpha_locked: false }
     }
 }
 impl Params {
-    fn bytes(&self, extent: [u32; 2], grain: Grain) -> [u8; 96] {
-        let Finish { mode, threshold, alpha_locked, luma: [r, g, b] } = self.finish;
+    fn bytes(&self, extent: [u32; 2], grain: Grain) -> [u8; 64] {
         let words = [self.evaporation, self.relift, self.pin]
             .map(f32::to_bits).into_iter()
-            .chain([0, extent[0], extent[1], 0, 0])
-            .chain(grain.tile.iter().chain(&grain.axes).map(|v| v.to_bits()))
-            .chain([mode, threshold, f32::from(u8::from(alpha_locked)), 0., r, g, b, 0.].map(f32::to_bits));
-        let mut bytes = [0; 96];
+            .chain([u32::from(self.alpha_locked), extent[0], extent[1], 0, 0])
+            .chain(grain.tile.iter().chain(&grain.axes).map(|v| v.to_bits()));
+        let mut bytes = [0; 64];
         for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) { chunk.copy_from_slice(&word.to_le_bytes()); }
         bytes
     }
@@ -573,7 +560,7 @@ impl Pipelines {
     fn with_sources(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, coarse_src: &str, pitch: CellPitch, carry: CarryVariant) -> Self {
         let header = pitch.shader_header();
         let source = crate::compose_wgsl(&[&header, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
-            include_str!("../native_tiles/color_mode.wgsl"), sim, include_str!("ribbon.wgsl")]);
+            sim, include_str!("ribbon.wgsl")]);
         let module = Deferred::wgsl(device, "Watercolor simulation", source);
         let selection_entry = crate::bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None);
         let selection = crate::bindings::layout(device, "Watercolor selection", &[selection_entry]);
@@ -910,7 +897,7 @@ struct BakeRequest<'a> {
     tile: [u32; 2],
     base: Option<&'a wgpu::TextureView>,
     out: &'a wgpu::TextureView,
-    finish: Finish,
+    alpha_locked: bool,
     bounds: crate::PixelRect,
     packed: bool,
 }
@@ -939,7 +926,6 @@ pub(crate) struct WetLayer {
     prep_coarse: Option<[Plane; 2]>,
     prep_slots: [u32; BAKE_BATCH],
     prep_bounds: [crate::PixelRect; BAKE_BATCH],
-    prep_packed: bool,
     reach_slots: wgpu::Buffer,
     tile_flags: wgpu::Buffer,
     reach_ones: wgpu::Buffer,
@@ -986,7 +972,7 @@ pub(crate) struct WetLayer {
     evaporation: f32,
     step_params_dirty: bool,
     step_params: wgpu::Buffer,
-    finished: Option<(Finish, wgpu::Buffer)>,
+    finished: Option<(bool, wgpu::Buffer)>,
     groups: BTreeMap<(Entry, usize, usize, usize), wgpu::BindGroup>,
     pages: BTreeMap<u32, Page>,
 }
@@ -1046,7 +1032,6 @@ impl WetLayer {
             ]),
             prep_slots: [MISSING; BAKE_BATCH],
             prep_bounds: [crate::PixelRect::EMPTY; BAKE_BATCH],
-            prep_packed: false,
             reach_slots: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Watercolor bake batch"), size: REACH_SLOTS_BYTES,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -1444,7 +1429,6 @@ impl WetLayer {
         self.slot_present.resize(capacity as usize, 0);
         self.prep_slots.fill(MISSING);
         self.prep_bounds.fill(crate::PixelRect::EMPTY);
-        self.prep_packed = false;
         self.dryness.resize(capacity as usize);
         self.resident.reserve(&self.device, "Watercolor resident", capacity as usize, DISPATCH_SLOTS);
         self.growing.resize(&self.device, capacity);
@@ -3109,7 +3093,7 @@ impl WetLayer {
         if look == StepLook::default() {
             return self.step_lattice(encoder, uploads, tick);
         }
-        let params = Params { evaporation: self.evaporation, relift: look.rewet_lift * DEFAULT_RELIFT, pin: look.pin, finish: Finish::default() };
+        let params = Params { evaporation: self.evaporation, relift: look.rewet_lift * DEFAULT_RELIFT, pin: look.pin, alpha_locked: false };
         uploads.write(encoder, &self.step_params, &params.bytes(self.extent, self.grain))?;
         self.step_params_dirty = false;
         let result = self.step_lattice(encoder, uploads, tick);
@@ -3125,10 +3109,10 @@ impl WetLayer {
 
     #[cfg(test)]
     pub(crate) fn prepare_reach(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tiles: &[[u32; 2]]) -> Result<(), GpuRasterError> {
-        self.prepare_bake(encoder, uploads, tiles, Finish::default(), |_| crate::PixelRect::full([TILE_PIXELS; 2]))
+        self.prepare_bake(encoder, uploads, tiles, |_| crate::PixelRect::full([TILE_PIXELS; 2]))
     }
 
-    pub(crate) fn prepare_bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tiles: &[[u32; 2]], finish: Finish, region: impl Fn([u32; 2]) -> crate::PixelRect) -> Result<(), GpuRasterError> {
+    pub(crate) fn prepare_bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tiles: &[[u32; 2]], region: impl Fn([u32; 2]) -> crate::PixelRect) -> Result<(), GpuRasterError> {
         self.prepare(encoder, uploads)?;
         let mut seen = BTreeSet::new();
         let slots: Vec<(u32, [u32; 2])> = tiles.iter().filter_map(|&tile| Some((self.slot(tile)?, tile))).filter(|&(slot, _)| seen.insert(slot)).collect();
@@ -3163,7 +3147,7 @@ impl WetLayer {
             });
             layer.bound(Entry::ClearReachDirty, &[list, layer.tile_flags.as_entire_binding()])
         });
-        let packed_prep = self.pitch() == CellPitch::Coarse && finish.mode != 2.0;
+        let packed_prep = self.pitch() == CellPitch::Coarse;
         let bake_prep = if packed_prep {
             self.cached(Entry::BakePrepCoarse, 0, |layer| {
                 let fields = &layer.atlas.fields[layer.parity];
@@ -3212,7 +3196,6 @@ impl WetLayer {
             let mut packed = [0u32; (BAKE_META_SIZE / 4) as usize];
             self.prep_slots.fill(MISSING);
             self.prep_bounds.fill(crate::PixelRect::EMPTY);
-            self.prep_packed = packed_prep;
             for (i, &(slot, tile)) in chunk.iter().enumerate() {
                 self.prep_slots[i] = slot;
                 packed[i * 4] = slot;
@@ -3242,33 +3225,30 @@ impl WetLayer {
     }
 
     #[cfg(test)]
-    pub(crate) fn bake_prepared(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) -> Result<(), GpuRasterError> {
-        self.bake_region(encoder, tile, base, out, finish, crate::PixelRect::full([TILE_PIXELS; 2]))
+    pub(crate) fn bake_prepared(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, alpha_locked: bool) -> Result<(), GpuRasterError> {
+        self.bake_region(encoder, tile, base, out, alpha_locked, crate::PixelRect::full([TILE_PIXELS; 2]))
     }
 
-    pub(crate) fn bake_region(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
-        let packed = self.pitch() == CellPitch::Coarse && finish.mode != 2.0;
-        self.bake_region_with(encoder, BakeRequest { tile, base, out, finish, bounds, packed })
+    pub(crate) fn bake_region(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, alpha_locked: bool, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
+        let packed = self.pitch() == CellPitch::Coarse;
+        self.bake_region_with(encoder, BakeRequest { tile, base, out, alpha_locked, bounds, packed })
     }
 
     #[cfg(test)]
-    pub(crate) fn bake_region_direct(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
-        self.bake_region_with(encoder, BakeRequest { tile, base, out, finish, bounds, packed: false })
+    pub(crate) fn bake_region_direct(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, alpha_locked: bool, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
+        self.bake_region_with(encoder, BakeRequest { tile, base, out, alpha_locked, bounds, packed: false })
     }
 
     fn bake_region_with(&mut self, encoder: &mut CommandEncoder, req: BakeRequest<'_>) -> Result<(), GpuRasterError> {
-        let BakeRequest { tile, base, out, finish, bounds, packed } = req;
+        let BakeRequest { tile, base, out, alpha_locked, bounds, packed } = req;
         if bounds.is_empty() { return Ok(()); }
         let Some(slot) = self.slot(tile) else { return Ok(()) };
         let batch_idx = self.prep_slots.iter().position(|&s| s == slot).ok_or(GpuRasterError::Invariant("a baked tile was not prepared in the current batch"))?;
         if self.prep_bounds[batch_idx] != bounds {
             return Err(GpuRasterError::Invariant("a baked tile bounds mismatch its prepared rectangle"));
         }
-        if packed && !self.prep_packed {
-            return Err(GpuRasterError::Invariant("a packed bake was not prepared in packed mode"));
-        }
-        if self.finished.as_ref().is_none_or(|(finished, _)| *finished != finish) {
-            self.finished = Some((finish, self.params(Params { finish, ..Default::default() })?));
+        if self.finished.as_ref().is_none_or(|(finished, _)| *finished != alpha_locked) {
+            self.finished = Some((alpha_locked, self.params(Params { alpha_locked, ..Default::default() })?));
             self.groups.retain(|&(entry, ..), _| !matches!(entry, Entry::BakeSample | Entry::BakeSamplePacked));
         }
         let (entry, fields) = if packed {
@@ -3324,9 +3304,9 @@ impl WetLayer {
     }
 
     #[cfg(test)]
-    pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) -> Result<(), GpuRasterError> {
-        self.prepare_bake(encoder, uploads, &[tile], finish, |_| crate::PixelRect::full([TILE_PIXELS; 2]))?;
-        self.bake_prepared(encoder, tile, base, out, finish)
+    pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, alpha_locked: bool) -> Result<(), GpuRasterError> {
+        self.prepare_bake(encoder, uploads, &[tile], |_| crate::PixelRect::full([TILE_PIXELS; 2]))?;
+        self.bake_prepared(encoder, tile, base, out, alpha_locked)
     }
 
     #[cfg(test)]

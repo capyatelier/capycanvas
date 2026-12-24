@@ -12,7 +12,7 @@ struct Style {
     transport_a: vec4<f32>,
     transport_b: vec4<f32>,
     unused_brush_material: array<vec4<f32>, 5>,
-    color_mode: vec4<f32>,
+    stable_blender: vec4<f32>,
 }
 
 struct Target {
@@ -69,9 +69,9 @@ fn coverage_at(document_position: vec2<f32>) -> f32 {
     }
     let local = vec2<i32>(floor(relative - vec2<f32>(page_offset) * 256.0));
     let coordinate = clamp(local, vec2<i32>(0), vec2<i32>(255))
-        + select(vec2<i32>(0), vec2<i32>(0, 512), style.color_mode.w == 1.0);
+        + select(vec2<i32>(0), vec2<i32>(0, 512), style.stable_blender.x == 1.0);
     let coverage = load_coverage((page_offset.y + 1) * 3 + page_offset.x + 1, coordinate);
-    if style.color_mode.w > 0.5 {
+    if style.stable_blender.x > 0.5 {
         return select(1.0 - exp(-coverage / 1048576.0), 1.0, coverage >= 16777216.0) * style.canvas_opacity.z;
     }
     return coverage;
@@ -102,5 +102,5 @@ fn fragment_main(@builtin(position) fragment_position: vec4<f32>) -> @location(0
     let straight = working_unassociate(color);
     let darken = clamp((style.edges.x * 0.18 + style.edges.y * 0.62) * band, 0.0, 0.8);
     let edge_color = straight * (1.0 - darken);
-    return layer_color(mix(color, vec4<f32>(mix(straight, edge_color, band) * alpha, alpha), brush_selection_at(world)),WORKING_LUMA,style.color_mode.x,style.color_mode.y);
+    return mix(color, vec4<f32>(mix(straight, edge_color, band) * alpha, alpha), brush_selection_at(world));
 }

@@ -1,4 +1,4 @@
-struct Settings { maximum:u32, scale:u32, curve:u32, flags:u32, region:vec4<u32>, weights:vec4<f32> }
+struct Settings { maximum:u32, scale:u32, curve:u32, flags:u32, region:vec4<u32> }
 struct ChangedCells {side:u32,enabled:u32,padding0:u32,padding1:u32,cells:array<atomic<u32>>}
 var<private> original:vec4<f32>;
 fn comparison_enabled()->bool {return (settings.flags&2u)!=0u;}
@@ -18,12 +18,12 @@ fn store_result(tile:u32,pixel:vec2<u32>, result:vec4<u32>) {
 fn quantize(value:f32)->u32 {
     return quantize_sdr(value,settings.maximum,settings.scale,settings.curve);
 }
-fn encode_pixel(invocation:vec3<u32>) {
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) invocation:vec3<u32>) {
     if any(invocation.xy>=settings.region.zw) {return;}
     let pixel=invocation.xy+settings.region.xy;
     original=load_working(invocation.z,vec2<i32>(pixel));
     var value=publishable(original);
-    MODE_PROJECTION
     FLOAT_PUBLICATION
     let alpha=quantize_coverage(value.a,settings.maximum);
     if alpha==0u {store_result(invocation.z,pixel,vec4(0u));return;}

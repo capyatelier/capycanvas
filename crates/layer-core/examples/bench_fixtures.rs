@@ -106,7 +106,7 @@ fn layer(art: &mut Artwork, ids: &mut Ids, content: OccurrenceContent, name: &st
 }
 fn paint(art: &mut Artwork, ids: &mut Ids, name: &str, blend: LayerBlend, raster: RasterRevision, base: Option<PaintBase>) -> Result<OccurrenceHandle> {
     let domain = art.compositions.get(art.root).ok_or("Missing composition")?.size;
-    let source = art.paint.insert(ids.next(), PaintSource { color_mode: Default::default(), domain, raster, base, operations: Default::default() })?;
+    let source = art.paint.insert(ids.next(), PaintSource { domain, raster, base, operations: Default::default() })?;
     layer(art, ids, OccurrenceContent::Paint(source), name, blend)
 }
 fn group(art: &mut Artwork, ids: &mut Ids, name: &str, blend: LayerBlend, entries: Vec<OccurrenceHandle>) -> Result<OccurrenceHandle> {

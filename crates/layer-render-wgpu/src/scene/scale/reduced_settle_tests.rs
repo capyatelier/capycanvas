@@ -17,7 +17,7 @@ fn photo_document(extent:[u32;2])->layer_core::Document {
     let layer={
         use layer_core::authored::*;
         let artwork=&mut document.artwork;
-        let source=artwork.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:extent,raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
+        let source=artwork.paint.insert(PortableId::random(),PaintSource {domain:extent,raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
         let occurrence=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(source),"Paint")).unwrap();
         let stack=artwork.compositions.get(artwork.root).unwrap().result;
         artwork.stacks.get_mut(stack).unwrap().entries.insert(0,occurrence);

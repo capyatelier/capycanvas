@@ -356,6 +356,7 @@ struct ReducedLayer {
     extent: [u32; 2],
     origin: [u32; 2],
     level: u32,
+    tone: u32,
     image: [(wgpu::Texture, wgpu::TextureView); 2],
     tiles: BTreeMap<[u32; 2], (Option<u64>, u64)>,
     valid: Arc<std::sync::atomic::AtomicBool>,
@@ -425,13 +426,13 @@ impl PreviewPipeline {
             "cropped thumbnail",
         );
         let reduce_layout = crate::bindings::layout(device, "thumbnail page reduction", &[
-            crate::bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, true, NonZeroU64::new(32)),
+            crate::bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, true, NonZeroU64::new(40)),
             crate::bindings::texture(1, wgpu::ShaderStages::COMPUTE, false),
             crate::bindings::storage_texture(2, wgpu::ShaderStages::COMPUTE, wgpu::TextureFormat::Rgba32Float, wgpu::StorageTextureAccess::WriteOnly),
             crate::bindings::storage_texture(3, wgpu::ShaderStages::COMPUTE, wgpu::TextureFormat::Rgba16Float, wgpu::StorageTextureAccess::WriteOnly),
         ]);
         let reduce_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thumbnail page reduction"), source: wgpu::ShaderSource::Wgsl(include_str!("thumbnail_reduce.wgsl").into()),
+            label: Some("thumbnail page reduction"), source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[&working_color::shader(device), include_str!("thumbnail_reduce.wgsl")])),
         });
         let reduce = Deferred::compute_module(device, "thumbnail page reduction", &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("thumbnail page reduction"), bind_group_layouts: &[Some(&reduce_layout)], immediate_size: 0,
@@ -461,8 +462,9 @@ impl PreviewPipeline {
         encoder: &mut crate::submission::CommandEncoder, limit: &mut usize,
     ) -> Result<Option<[(wgpu::Texture, wgpu::TextureView); 2]>, GpuRasterError> {
         let extent = r.document_extent;
+        let tone = r.shown_tone(id);
         self.reduced.retain(|layer| layer.valid.load(std::sync::atomic::Ordering::Acquire));
-        let cached = self.reduced.iter().position(|layer| layer.id == id && layer.extent == extent && layer.origin == origin && layer.level == level);
+        let cached = self.reduced.iter().position(|layer| layer.id == id && layer.extent == extent && layer.origin == origin && layer.level == level && layer.tone == tone);
         let mut layer = match cached {
             Some(index) => self.reduced.remove(index).unwrap(),
             None => {
@@ -474,7 +476,7 @@ impl PreviewPipeline {
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
                 });
                 let view = painted.create_view(&Default::default());
-                ReducedLayer { id, extent, origin, level, tiles: BTreeMap::new(), valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                ReducedLayer { id, extent, origin, level, tone, tiles: BTreeMap::new(), valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     image: [create_color_target(&r.device, [PAGE_SIZE; 2], "reduced layer thumbnail"), (painted, view)] }
             }
         };
@@ -490,12 +492,12 @@ impl PreviewPipeline {
             return Ok(ready);
         }
         let mut write = None;
-        let stride = r.device.limits().min_uniform_buffer_offset_alignment.max(32);
+        let stride = 40u32.next_multiple_of(r.device.limits().min_uniform_buffer_offset_alignment);
         let records = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("thumbnail page reductions"),
             contents: &batch.iter().flat_map(|c| {
                 let mut record = [c[0] * PAGE_SIZE, c[1] * PAGE_SIZE, extent[0], extent[1], (c[0] * PAGE_SIZE - origin[0]) >> level, (c[1] * PAGE_SIZE - origin[1]) >> level,
-                    1 << level, u32::from(!current.contains_key(c))].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+                    1 << level, u32::from(!current.contains_key(c)), tone].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
                 record.resize(stride as usize, 0);
                 record
             }).collect::<Vec<_>>(),
@@ -532,7 +534,7 @@ impl PreviewPipeline {
                 pass.set_pipeline(&self.reduce);
                 for (index, (c, (view, _))) in coordinates.iter().zip(&views).enumerate() {
                     let binding = crate::bindings::group(&r.device, "thumbnail page", &self.reduce_layout, [
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &records, offset: 0, size: NonZeroU64::new(32) }),
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &records, offset: 0, size: NonZeroU64::new(40) }),
                         wgpu::BindingResource::TextureView(view),
                         wgpu::BindingResource::TextureView(&layer.image[0].1),
                         wgpu::BindingResource::TextureView(&layer.image[1].1),
@@ -670,6 +672,7 @@ impl PreviewPipeline {
             record[5] = u32::from(!placed && inverted);
             record[7] = u32::from(reduced.is_some());
             record[8..12].copy_from_slice(&background.map(f32::to_bits));
+            if i > 0 && mask.is_none() && reduced.is_none() { record[8] = (r.shown_tone(id) as f32).to_bits(); }
             if mask.is_none() { record[12..20].copy_from_slice(&r.ui_rendition_parameters().map(f32::to_bits)); }
             for (dst, value) in bytes[i * stride..i * stride + 80]
                 .as_chunks_mut::<4>()
@@ -855,7 +858,7 @@ pub(super) struct BoundsPipeline {
 impl BoundsPipeline {
     fn shader(device: &PipelineDevice) -> String {
         format!("{}\n{}\n{}\n{}\n{}", include_str!("selection_clip.wgsl").replace("@binding(1)", "@binding(3)"),
-            device.float_sampling_wgsl(), include_str!("area_sample.wgsl"), crate::view_color::checker_shader(), include_str!("thumbnails.wgsl"))
+            device.float_sampling_wgsl(), include_str!("area_sample.wgsl"), crate::view_color::checker_shader(), concat!(include_str!("color_tone.wgsl"), include_str!("thumbnails.wgsl")))
     }
     pub fn new(device: &PipelineDevice) -> Arc<Self> {
         device.bounds_pipeline.get_or_init(|| Arc::new(Self::build(device))).clone()

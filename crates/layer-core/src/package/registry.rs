@@ -33,7 +33,7 @@ macro_rules! records {
 records! {
     Composition, "capy.composition/2", Object, false, false, ["size", "result", "color", "blend", "resolution"], [];
     Stack, "capy.stack/1", Object, false, false, ["entries"], [];
-    Occurrence, "capy.occurrence/3", Object, false, false, ["content", "name", "visible", "locked", "alpha_locked", "reference", "opacity", "blend", "attachment", "offset", "mask"], [];
+    Occurrence, "capy.occurrence/3", Object, false, false, ["content", "name", "visible", "locked", "alpha_locked", "reference", "color_reduction", "opacity", "blend", "attachment", "offset", "mask"], [];
     PaintSource, "capy.paint-source/2", Object, false, false, ["domain", "tiles", "material", "base", "color_mode"], [];
     Image, "capy.image/1", Object, false, false, ["extent", "interpretation", "tiles", "resolution"], [];
     ImageObject, "capy.image-object/1", Object, false, false, ["image", "affine", "interpolation"], [];

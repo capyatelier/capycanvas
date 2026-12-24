@@ -219,8 +219,8 @@ impl Scene {
             let page = self.placed_raw_plane(r, packet.scene, target, placement, coordinate, plane, accepted)?;
             let held = self.own(page);
             self.encode_jobs(r, encoder)?;
-            let tile = RasterTile::pending(plane.descriptor_for(r.document_color(), packet.scene.color_mode(target)));
-            inputs.push((self.pool[page].texture.clone(), tile.clone(), packet.scene.color_mode(target)));
+            let tile = RasterTile::pending(plane.descriptor(r.document_color()));
+            inputs.push((self.pool[page].texture.clone(), tile.clone()));
             tiles.push((plane, tile));
             pages.push(held);
         }
@@ -245,7 +245,7 @@ impl Scene {
                 if r.stamp_overlay_touches(target, c) {
                     let base = inputs[0].as_ref().map(|i| &i.view);
                     let page = this.reserve(r)?;
-                    this.resolve_stamp_into(r, target, scene.color_mode(target), c, base, page, 0)?;
+                    this.resolve_stamp_into(r, target, c, base, page, 0)?;
                     return Ok((Some(ColorInput { view: this.pool[page].view.clone(), lease: None }), Some(page)));
                 }
                 return match inputs {
@@ -276,7 +276,7 @@ impl Scene {
         let base = self.mask_input(r,id,source,tile,accepted)?;
         if r.stamp_overlay_touches(id, tile) {
             let page = self.reserve(r)?;
-            if self.resolve_stamp_into(r, id, layer_core::color::LayerColorMode::FullColor, tile, base.as_ref(), page, 0)? {
+            if self.resolve_stamp_into(r, id, tile, base.as_ref(), page, 0)? {
                 return Ok(Some((self.pool[page].view.clone(), Some(page))));
             }
             self.free(page);
@@ -294,7 +294,7 @@ impl Scene {
             if !flow && r.stamp_overlay_touches(target, c) {
                 let base = color.as_ref().map(|i| &i.view);
                 let page = this.reserve(r)?;
-                this.resolve_stamp_into(r, target, scene.color_mode(target), c, base, page, 0)?;
+                this.resolve_stamp_into(r, target, c, base, page, 0)?;
                 return Ok((Some(ColorInput { view: this.pool[page].view.clone(), lease: None }), Some(page)));
             }
             Ok((if flow { overlay } else { color }, None))

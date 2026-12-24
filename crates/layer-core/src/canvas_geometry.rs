@@ -850,14 +850,14 @@ impl Document {
     }
     /// Rebase an untouched photo layer in `candidate` for a base resample that
     /// keeps its interpretation, with `to_local` mapping old to new local
-    /// pixels. `None` for a layer with paint or material, a working-pixel base,
-    /// a reduced color mode or CMYK samples.
+    /// pixels. `None` for a layer with paint or material, a working-pixel base
+    /// or CMYK samples.
     fn retained_resample(&self, candidate: &mut Document, handle: PaintHandle, to_local: Affine64, geometry: &CanvasGeometry) -> Result<Option<RemapSpec>, CanvasGeometryError> {
         let target = SourceTarget::Paint(handle);
         let source = self.artwork.paint.get(handle).ok_or(DocumentError::MissingTarget(target))?;
         let Some(base) = source.base.as_ref() else { return Ok(None) };
         let untouched = raster_data(&source.raster)?.tiles.is_empty() && source.operations.is_empty();
-        if !untouched || base.policy != PaintBasePolicy::SourceProfile || source.color_mode != color::LayerColorMode::FullColor
+        if !untouched || base.policy != PaintBasePolicy::SourceProfile
             || base.image.interpretation.channels == color::source::SourceChannels::Cmyk {
             return Ok(None);
         }

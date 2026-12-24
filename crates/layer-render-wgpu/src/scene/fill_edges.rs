@@ -425,7 +425,7 @@ mod tests {
         let mut document=placement::paint_document(extent,"Fill target");
         let target=placement::target(&document);
         let image=layer_core::color::source::rgba8_source(extent,|x,_|if (252..260).contains(&x) {[24,48,80,192]}else{[0;4]});
-        let reference=placement::append_paint(&mut document,"Reference",layer_core::authored::PaintSource {domain:extent,color_mode:Default::default(),
+        let reference=placement::append_paint(&mut document,"Reference",layer_core::authored::PaintSource {domain:extent,
             raster:Default::default(),base:Some(layer_core::authored::PaintBase::new(image.into())),operations:Default::default()}).1;
         let rectangle=|x0,x1|layer_core::Selection::polygon(vec![layer_core::Point{x:x0,y:0.},layer_core::Point{x:x1,y:0.},
             layer_core::Point{x:x1,y:extent[1] as f32},layer_core::Point{x:x0,y:extent[1] as f32}]).unwrap();
@@ -520,7 +520,7 @@ mod tests {
                     let ink=if index==0 {(220..230).contains(&y)}else{(i64::from(x)+i64::from(y)-480).abs()<8};
                     if ink {[80,24,48,128]}else{[0;4]}
                 });
-                let reference=placement::append_paint(&mut document,"Reference",layer_core::authored::PaintSource {domain:[384;2],color_mode:Default::default(),
+                let reference=placement::append_paint(&mut document,"Reference",layer_core::authored::PaintSource {domain:[384;2],
                     raster:Default::default(),base:Some(layer_core::authored::PaintBase::new(image.into())),operations:Default::default()}).1;
                 let RasterOperationKind::Fill {edges:Some(edges),..}=&mut operation.kind else {unreachable!()};
                 edges.lines.push(layer_core::FillLine {snapshot:document.snapshot(),scope:SceneScope::Raw(reference),fill_above:true});

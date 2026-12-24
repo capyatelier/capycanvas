@@ -1,7 +1,7 @@
 use layer_core::authored::{
     Artwork, Occurrence, OccurrenceContent, PaintSource, PortableId, Stack,
 };
-use layer_core::color::{DocumentColor, LayerColorMode};
+use layer_core::color::DocumentColor;
 use layer_core::raster::{TILE_SIZE, RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
 use layer_core::{Document, LayerBlend};
 use layer_ui::{Camera, CommandId, LayerAction, UiAction};
@@ -50,7 +50,6 @@ fn multilayer_project() -> Document {
             .insert(
                 PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: EXTENT,
                     raster: filled_rect_raster(rect, color),
                     base: None,

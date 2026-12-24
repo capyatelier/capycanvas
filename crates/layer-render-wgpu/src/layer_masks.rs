@@ -595,13 +595,12 @@ impl WgpuRasterizer {
                             || batch.stroke_start
                             || self.frame_pace.allow_stamp_preview())
                     {
-                        let color_mode = scene.color_mode(batch.target);
-                        self.encode_stamp_batch(encoder, batch, packet.dabs, prediction, color_mode, packet.view, false)?;
+                        self.encode_stamp_batch(encoder, batch, packet.dabs, prediction, packet.view, false)?;
                     }
                     if !prediction && batch.stroke_end {
                         let cooperative = packet.commit_rasters
                             && batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
-                        self.begin_stamp_merge(encoder, scene, batch.target, batch.stroke_id, cooperative)?;
+                        self.begin_stamp_merge(encoder, batch.target, batch.stroke_id, cooperative)?;
                     }
                 }
                 continue;

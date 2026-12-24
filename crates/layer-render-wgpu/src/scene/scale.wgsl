@@ -10,6 +10,7 @@ struct Region {
     opacity: vec4<f32>,
     source_origin: vec2<i32>,
     base_origin: vec2<i32>,
+    tone: u32,
 }
 @group(0) @binding(0) var<uniform> region: Region;
 @group(1) @binding(0) var source: texture_2d<f32>;
@@ -32,7 +33,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = min(vec2<u32>(region.side), (remaining + step - 1u) / step);
     let dimensions = textureDimensions(source);
     let base_dimensions = textureDimensions(base);
-    if (region.flags & ~(128u|8u)) == 0u && region.side % 2u == 0u && all(size == vec2(region.side))
+    if (region.flags & ~(128u|8u)) == 0u && region.tone == 0u && region.side % 2u == 0u && all(size == vec2(region.side))
         && all((dimensions & (dimensions - 1u)) == vec2(0u))
         && all((base_dimensions & (base_dimensions - 1u)) == vec2(0u)) {
         var sum = vec4(0.);
@@ -63,9 +64,10 @@ fn reduce(@builtin(global_invocation_id) id: vec3<u32>) {
             if (region.flags & 1u) != 0u {
                 value += textureLoad(base, p, 0) * (1. - value.a);
             }
+            value = color_tone(value, region.tone, WORKING_LUMA);
             if (region.flags & 2u) != 0u { value = working_encode(value); }
             if (region.flags & 128u) != 0u {
-                var pigment = textureLoad(base, p, 0);
+                var pigment = color_tone(textureLoad(base, p, 0), region.tone, WORKING_LUMA);
                 if (region.flags & 2u) != 0u { pigment = working_encode(pigment); }
                 value -= pigment;
             }
@@ -119,7 +121,7 @@ fn reduce_phased(@builtin(global_invocation_id) id: vec3<u32>) {
     let cell = 1u << select(0u, max(max(levels.x, levels.y), max(levels.z, levels.w)), full);
     var sum = vec4(0.);
     var count: f32;
-    if cell == 1u && (region.flags & 2u) == 0u && full && side > 1u && all(page == last) {
+    if cell == 1u && (region.flags & 2u) == 0u && region.tone == 0u && full && side > 1u && all(page == last) {
         let index = u32(page.y * 2 + page.x);
         count = f32(side * side / 4u);
         if (bitcast<u32>(region.paper[index]) & 16u) != 0u {
@@ -138,7 +140,7 @@ fn reduce_phased(@builtin(global_invocation_id) id: vec3<u32>) {
                 let index = u32(at.y * 2 + at.x);
                 let word = bitcast<u32>(region.paper[index]);
                 if (word & 16u) == 0u { continue; }
-                var value = phased_load(index, (local - at * 256 + i32(cell / 2u)) >> vec2(word & 15u));
+                var value = color_tone(phased_load(index, (local - at * 256 + i32(cell / 2u)) >> vec2(word & 15u)), region.tone, WORKING_LUMA);
                 if (region.flags & 2u) != 0u { value = working_encode(value); }
                 sum += value;
             }

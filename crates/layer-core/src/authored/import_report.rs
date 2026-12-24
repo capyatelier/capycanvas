@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     BlendSpace, Document, DocumentError, Edit, LayerBlend,
-    color::{DocumentColor, LayerColorMode},
+    color::DocumentColor,
     package::values::{self as v, DecodeResult},
     raster::RasterRevision,
 };
@@ -1279,7 +1279,6 @@ impl Document {
             ))?;
         let extent = remapped.extent;
         let paint_source = PaintSource {
-            color_mode: LayerColorMode::FullColor,
             domain: extent,
             raster: RasterRevision::default(),
             base: Some(PaintBase::new(remapped)),
@@ -1432,7 +1431,6 @@ mod tests {
             .insert(
                 PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: [32, 24],
                     raster: RasterRevision::default(),
                     base: None,

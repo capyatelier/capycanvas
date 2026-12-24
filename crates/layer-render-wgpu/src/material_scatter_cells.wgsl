@@ -31,7 +31,7 @@ fn scatter_cell_store(id: vec2<u32>) -> ScatterCellOutput {
                 let point = render_target.origin_extent.xy + vec2<f32>(pixel) + 0.5;
                 color = canvas_load(point);
                 if chosen && brush_selection_at(point) > 0.0 { color = scatter_color(color, paint, amount); }
-                color = working_clamp(layer_color(color, WORKING_LUMA, style.color_mode.x, style.color_mode.y));
+                color = working_clamp(color);
             }
             store_dry_color(vec2<u32>(pixel), color);
         }

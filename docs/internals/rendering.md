@@ -667,9 +667,8 @@ commit publication quantizes affected pages into the declared backing depth;
 view transformations do not change those pages.
 
 Native publication batches use the portable downlevel binding budget on every
-host: up to two RGBA tiles or one gray-alpha tile per dispatch. Tracking,
-pipeline indexing and upload batching share those capacities. Higher browser
-device limits do not select a different gray-alpha shader recipe.
+host: up to two RGBA tiles per dispatch. Tracking, pipeline indexing and upload
+batching share that capacity.
 
 Publication rejects NaN RGB and coverage outside [0, 1]. Straight RGB beyond
 the stored format's range, including infinity, saturates to its largest
@@ -924,8 +923,8 @@ pixel converts a dab's color.
 At native resolution, ungrouped uniform deposition checks retained stroke
 coverage before evaluating dabs. Fully covered pixels gain no paint; the coverage
 pass still copies their scalar coverage into its next output. In place, Normal
-strokes and other blend modes on unlocked full-color layers also leave the stored
-color untouched; elsewhere the layer's color mode and alpha lock apply again.
+strokes and other blend modes on layers without alpha lock also leave the stored
+color untouched; elsewhere the alpha lock applies again.
 Stroke starts and bristles retain their ordinary evaluation.
 Brush blend modes call the layer formulas in the same space, so an Overlay brush
 matches an Overlay layer. The brush's blend code carries the space (bit 8), a

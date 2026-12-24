@@ -550,7 +550,8 @@ resources-layer-add-filter = เพิ่มฟิลเตอร์
 resources-layer-color-mode = โหมดสี
 resources-layer-color-full = สีเต็มรูปแบบ
 resources-layer-color-gray = ระดับสีเทา
-resources-layer-color-two-tone = สองโทน (ขาวและดำ)
+resources-layer-color-two-tone = สองโทน
+resources-layer-color-threshold = เกณฑ์สี
 
 resources-filter-brightness-to-opacity = แปลงความสว่างเป็นความทึบ
 resources-filter-paper = กระดาษ

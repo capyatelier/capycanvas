@@ -117,7 +117,7 @@ pub fn photo_layers_project(
         let mut base = PaintBase::new(Arc::new(frame.source).into());
         base.offset = [frame.offset[0] as u32, frame.offset[1] as u32];
         let paint_handle = artwork.paint.insert(PortableId::random(), PaintSource {
-            color_mode: Default::default(), domain: layered.extent, raster: Default::default(), base: Some(base), operations: Default::default(),
+            domain: layered.extent, raster: Default::default(), base: Some(base), operations: Default::default(),
         }).map_err(|error| error.to_string())?;
         let name: Arc<str> = if frame_count == 1 { bound_report_string(&stem).into() } else { bound_report_string(&frame_name(index + 1)).into() };
         let mut occ = Occurrence::new(OccurrenceContent::Paint(paint_handle), name);

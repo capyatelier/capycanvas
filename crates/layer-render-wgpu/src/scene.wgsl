@@ -1,7 +1,8 @@
 // operation_offset.w converts the color a layer draw contributes: 1 encodes
 // linear layer pixels into the Perceptual composite, 2 decodes the composite.
 // 3 keeps a composite's coverage within 0–1 for a layer's pages, and 4 also
-// decodes it.
+// decodes it. Higher values are twice a `color_tone`, which an odd value
+// also encodes.
 fn scene_space(c:vec4<f32>)->vec4<f32> {
     return scene_convert(c,settings.operation_offset.w);
 }

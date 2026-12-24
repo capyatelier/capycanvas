@@ -69,7 +69,7 @@ pub fn crowded_vector(width: u32, height: u32, count: u64, raster_ink: bool) -> 
     let (hatched, edit) = document.create_vector_layer_edit(if raster_ink { "Hatching" } else { "Ink" }, VectorObject::from_records(hatching(extent, count)), None, 0)?;
     document.apply(edit)?;
     let ink = if raster_ink {
-        let source = RecordChange::insert(&document.artwork.paint, PaintSource { color_mode: Default::default(), domain: [width, height], raster: Default::default(), base: None, operations: Default::default() });
+        let source = RecordChange::insert(&document.artwork.paint, PaintSource { domain: [width, height], raster: Default::default(), base: None, operations: Default::default() });
         let occurrence = RecordChange::insert(&document.artwork.occurrences, Occurrence::new(OccurrenceContent::Paint(source.handle), "Ink"));
         let stack = document.composition().result;
         let mut entries = document.artwork.stacks.get(stack).unwrap().clone();

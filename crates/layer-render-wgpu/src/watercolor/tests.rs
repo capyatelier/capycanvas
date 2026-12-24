@@ -1031,20 +1031,20 @@ fn bake_page(h: &Harness, layer: &mut WetLayer, tile: [u32; 2]) -> Vec<[f32; 4]>
     let base = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     upload_page(&h.r, &base, &(0..PAGE_SIZE * PAGE_SIZE).flat_map(|i| base_of(i % PAGE_SIZE, i / PAGE_SIZE)).flat_map(f32::to_le_bytes).collect::<Vec<u8>>());
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, Some(&base.create_view(&Default::default())), &out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, Some(&base.create_view(&Default::default())), &out.create_view(&Default::default()), false).unwrap());
     float_pixels(&h.r, &out)
 }
 
-fn bake_bits(h: &Harness, layer: &mut WetLayer, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: (&wgpu::Texture, &wgpu::TextureView), finish: Finish)
+fn bake_bits(h: &Harness, layer: &mut WetLayer, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: (&wgpu::Texture, &wgpu::TextureView), alpha_locked: bool)
     -> Vec<[u32; 4]> {
     let seed: Vec<u8> = std::iter::repeat_n([0.25f32, 0.5, 0.75, 1.], (PAGE_SIZE * PAGE_SIZE) as usize).flatten().flat_map(f32::to_le_bytes).collect();
     upload_page(&h.r, out.0, &seed);
-    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, base, out.1, finish).unwrap());
+    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, base, out.1, alpha_locked).unwrap());
     float_pixels(&h.r, out.0).into_iter().map(|pixel| pixel.map(f32::to_bits)).collect()
 }
 
 #[test]
-fn an_empty_base_bakes_the_pixels_a_zero_base_bakes_in_every_finish() {
+fn an_empty_base_bakes_the_pixels_a_zero_base_bakes_with_and_without_alpha_lock() {
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0]];
     let mut layer = h.layer(&tiles);
@@ -1056,18 +1056,14 @@ fn an_empty_base_bakes_the_pixels_a_zero_base_bakes_in_every_finish() {
     let populated = populated.create_view(&Default::default());
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     let view = out.create_view(&Default::default());
-    let luma = [0.2126, 0.7152, 0.0722];
-    for finish in [
-        Finish { mode: 0., threshold: 0.5, alpha_locked: false, luma }, Finish { mode: 1., threshold: 0.5, alpha_locked: false, luma },
-        Finish { mode: 2., threshold: 0.4, alpha_locked: false, luma }, Finish { mode: 0., threshold: 0.5, alpha_locked: true, luma },
-    ] {
+    for alpha_locked in [false, true] {
         for tile in tiles {
-            let over = bake_bits(&h, &mut layer, tile, Some(&populated), (&out, &view), finish);
-            let empty = bake_bits(&h, &mut layer, tile, None, (&out, &view), finish);
-            assert!(over != empty, "tile {tile:?} in finish {finish:?} shows its populated base");
-            assert!(empty == bake_bits(&h, &mut layer, tile, Some(&zero), (&out, &view), finish), "tile {tile:?} in finish {finish:?}");
+            let over = bake_bits(&h, &mut layer, tile, Some(&populated), (&out, &view), alpha_locked);
+            let empty = bake_bits(&h, &mut layer, tile, None, (&out, &view), alpha_locked);
+            assert!(over != empty, "tile {tile:?} with alpha lock {alpha_locked} shows its populated base");
+            assert!(empty == bake_bits(&h, &mut layer, tile, Some(&zero), (&out, &view), alpha_locked), "tile {tile:?} with alpha lock {alpha_locked}");
             for [x, y] in [[9, 2], [1, 5], [10, 17], [17, 6]] {
-                assert_eq!(empty[y * PAGE_SIZE as usize + x], [0; 4], "unpainted pixel ({x}, {y}) of tile {tile:?} in finish {finish:?} is +0");
+                assert_eq!(empty[y * PAGE_SIZE as usize + x], [0; 4], "unpainted pixel ({x}, {y}) of tile {tile:?} with alpha lock {alpha_locked} is +0");
             }
         }
     }
@@ -1082,7 +1078,7 @@ fn a_frames_steps_their_growth_and_its_bakes_share_one_compute_pass() {
     let pages: Vec<_> = (0..5).map(|_| page_texture(&h.r, wgpu::TextureFormat::Rgba32Float).create_view(&Default::default())).collect();
     let passes = h.run_with_uploads(|encoder, uploads| {
         for serial in 0..2 { layer.step(encoder, uploads, tick(serial)).unwrap(); }
-        for (tile, out) in tiles.iter().zip(&pages[1..]) { layer.bake(encoder, uploads, *tile, Some(&pages[0]), out, Finish::default()).unwrap(); }
+        for (tile, out) in tiles.iter().zip(&pages[1..]) { layer.bake(encoder, uploads, *tile, Some(&pages[0]), out, false).unwrap(); }
         encoder.pass_count()
     });
     assert_eq!(passes, 1, "two steps, a growth and four bakes");
@@ -1698,7 +1694,7 @@ fn pigment_in_half_a_paper_cell_has_twice_the_optical_density() {
     h.r.queue.write_texture(slot_copy(layer.dry_cov_texture(), layer.slot([0, 0]).unwrap(), CellPitch::Fine), &coverage,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 8), rows_per_image: None }, SLOT_EXTENT);
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
     let pixels = float_pixels(&h.r, &out);
     let density = |x: usize| -(1. - pixels[128 * PAGE_SIZE as usize + x][3]).ln();
     assert!(density(160) > 0.03);
@@ -1728,7 +1724,7 @@ fn a_round_wash_fades_at_lift_without_a_second_patch_of_ink() {
     h.run_with_uploads(|enc, uploads| {
         layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
         layer.inject_stroke(enc, uploads, 0, &dabs, false, false).unwrap();
-        layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap();
+        layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap();
     });
     let pixels = float_pixels(&h.r, &out);
     let peak = |x: usize| pixels.as_chunks::<{ PAGE_SIZE as usize }>().0.iter().map(|row| row[x][3]).fold(0., f32::max);
@@ -1757,7 +1753,7 @@ fn a_held_lift_pools_within_the_pinned_film_on_dry_paper_and_floods_a_wash() {
         });
         let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         let density = |layer: &mut WetLayer| {
-            h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+            h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
             float_pixels(&h.r, &out).iter().map(|p| -(1. - p[3]).ln()).fold(0., f32::max)
         };
         let held = density(&mut layer);
@@ -1801,7 +1797,7 @@ fn a_six_pixel_diagonal_leaves_ink_between_cell_centres() {
             layer.inject_stroke(enc, uploads, 0, &dabs, false, false).unwrap();
         });
         let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-        h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+        h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
         let pixels = float_pixels(&h.r, &out);
         for x in 99..142 {
             let y = 80 + (x - 96) / 2;
@@ -1824,7 +1820,7 @@ fn thin_keep_preserves_single_cell_line_and_achromatic_granulation() {
         }
     });
     let out = page_texture(&flat.r, wgpu::TextureFormat::Rgba32Float);
-    flat.run_with_uploads(|encoder, uploads| line.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+    flat.run_with_uploads(|encoder, uploads| line.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
     let flat_pixels = float_pixels(&flat.r, &out);
     assert!(flat_pixels[128 * PAGE_SIZE as usize + 129][3] > 0.1, "thin_keep keeps 1-cell line visible where blur^4 vanishes: {:?}", flat_pixels[128 * PAGE_SIZE as usize + 129]);
     assert_eq!(flat_pixels[128 * PAGE_SIZE as usize + 116][3], 0., "outside thin_keep reach stays transparent");
@@ -1839,7 +1835,7 @@ fn thin_keep_preserves_single_cell_line_and_achromatic_granulation() {
         }
     });
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
     let pixels = float_pixels(&h.r, &out);
     let high_px = pixels[128 * PAGE_SIZE as usize + 128];
     let low_px = pixels[128 * PAGE_SIZE as usize + 130];
@@ -2015,7 +2011,7 @@ fn document_corner_and_partial_last_tile_edge_pad_to_unit_reach() {
     }
     let bake_clear = |layer: &mut WetLayer, tile: [u32; 2]| {
         let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &out.create_view(&Default::default()), false).unwrap());
         float_pixels(&h.r, &out)
     };
     let top_left = bake_clear(&mut layer, [0, 0]);
@@ -2060,7 +2056,7 @@ fn paper_height_interpolates_by_geometry_alone_in_granulation() {
         }
     });
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
     let pixels = float_pixels(&h.r, &out);
     let codes = h.link_codes(&layer, [0, 0]);
     let paper = h.paper_pixels(&layer, [0, 0]);
@@ -2295,7 +2291,7 @@ fn inject_steps_growth_and_bakes_share_one_compute_pass() {
         for serial in 0..2 { layer.step(encoder, uploads, tick(serial)).unwrap(); }
         layer.prepare_reach(encoder, uploads, &tiles).unwrap();
         for (tile, out) in tiles.iter().zip(&pages[1..]) {
-            layer.bake_prepared(encoder, *tile, Some(&pages[0]), out, Finish::default()).unwrap();
+            layer.bake_prepared(encoder, *tile, Some(&pages[0]), out, false).unwrap();
         }
         encoder.pass_count()
     });
@@ -2342,7 +2338,7 @@ fn resident_and_absent_neighbour_granulation_match_on_half_quantized_paper() {
     });
     let bake = |layer: &mut WetLayer| {
         let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
         float_pixels(&h.r, &out)
     };
     let before = bake(&mut layer);
@@ -2390,21 +2386,21 @@ fn post_step_reach_fast_path_matches_full_water_extent_read() {
     h.run_with_uploads(|encoder, uploads| inject_simple(&mut layer, encoder, uploads, &dabs).unwrap());
     assert!(layer.reach_needs_water);
     let injected_out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &injected_out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &injected_out.create_view(&Default::default()), false).unwrap());
     let injected_px = float_pixels(&h.r, &injected_out);
     assert!(injected_px.iter().any(|p| p[3] > 0.1), "pre-step bake reads water extent from state_in");
 
     h.steps(&mut layer, 0..1, Look::default());
     assert!(!layer.reach_needs_water);
     let fast_out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &fast_out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &fast_out.create_view(&Default::default()), false).unwrap());
 
     let mut full = layer.clone();
     full.reach_needs_water = true;
     full.reach_reset = true;
     full.topology_changed = true;
     let full_out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|encoder, uploads| full.bake(encoder, uploads, [0, 0], None, &full_out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|encoder, uploads| full.bake(encoder, uploads, [0, 0], None, &full_out.create_view(&Default::default()), false).unwrap());
     assert_eq!(float_pixels(&h.r, &fast_out), float_pixels(&h.r, &full_out), "post-step dep.w reach fast path must match full water+deposit read bit for bit");
 }
 
@@ -2494,7 +2490,7 @@ fn reach_cache_skips_unchanged_tiles_and_invalidates_across_border() {
     let view = out.create_view(&Default::default());
     h.run_with_uploads(|encoder, uploads| {
         layer.prepare_reach(encoder, uploads, &tiles).unwrap();
-        layer.bake_prepared(encoder, [0, 0], None, &view, Finish::default()).unwrap();
+        layer.bake_prepared(encoder, [0, 0], None, &view, false).unwrap();
     });
     let slot0 = layer.slot([0, 0]).unwrap();
     let slot1 = layer.slot([1, 0]).unwrap();
@@ -2533,14 +2529,14 @@ fn reach_cache_skips_unchanged_tiles_and_invalidates_across_border() {
 
     h.run_with_uploads(|encoder, uploads| {
         layer.prepare_reach(encoder, uploads, &[[0, 0]]).unwrap();
-        layer.bake_prepared(encoder, [0, 0], None, &view, Finish::default()).unwrap();
+        layer.bake_prepared(encoder, [0, 0], None, &view, false).unwrap();
     });
     let baked_cached = float_pixels(&h.r, &out);
     let mut forced = layer.clone();
     forced.reach_reset = true;
     forced.topology_changed = true;
     let forced_out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|encoder, uploads| forced.bake(encoder, uploads, [0, 0], None, &forced_out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|encoder, uploads| forced.bake(encoder, uploads, [0, 0], None, &forced_out.create_view(&Default::default()), false).unwrap());
     assert_eq!(baked_cached, float_pixels(&h.r, &forced_out), "border-invalidated reach matches forced recomputation bit for bit");
 }
 
@@ -2568,7 +2564,7 @@ fn sub_threshold_rim_transfer_forwards_drift_and_schedules_neighbour_within_stal
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     let out_view = out.create_view(&Default::default());
     let bake_transparent = |layer: &mut WetLayer, tile: [u32; 2]| {
-        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &out_view, Finish::default()).unwrap());
+        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &out_view, false).unwrap());
         float_pixels(&h.r, &out)
     };
     let cases = [
@@ -2600,7 +2596,7 @@ fn sub_threshold_rim_transfer_forwards_drift_and_schedules_neighbour_within_stal
         let target = crate::layer_tests::placement::target(&doc);
         let mut wet = super::Wet::default();
         let charge = h.r.raster_tiers.paint.charge(0);
-        wet.create(target, layer, super::wet::WashState::new(super::wet::Context { paper: None, selection: None, alpha_locked: false }, false), charge);
+        wet.create(target, layer, super::wet::WashState::new(super::wet::Context { paper: None, selection: None, alpha_locked: false }), charge);
         for &tile in &tiles {
             wet.wrote(target, tile);
         }
@@ -2623,7 +2619,7 @@ fn opposing_channel_stripe_change_bound_covers_baked_transparent_delta() {
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     let out_view = out.create_view(&Default::default());
     let bake_transparent = |layer: &mut WetLayer| {
-        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out_view, Finish::default()).unwrap());
+        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, [0, 0], None, &out_view, false).unwrap());
         float_pixels(&h.r, &out)
     };
     let before = bake_transparent(&mut layer);
@@ -3226,7 +3222,7 @@ fn coarse_turn_across_tile_corner_is_slot_permutation_invariant_and_swirls() {
         let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         let view = out.create_view(&Default::default());
         let baked: Vec<Vec<u8>> = tiles_a.iter().map(|&tile| {
-            h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &view, Finish::default()).unwrap());
+            h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &view, false).unwrap());
             h.read_region(out.as_image_copy(), wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 })
         }).collect();
         (baked, u_after_turn)
@@ -3441,7 +3437,7 @@ fn coarse_carry_inject_step_and_bake_share_one_compute_pass() {
         layer.step(encoder, uploads, tick(0)).unwrap();
         layer.prepare_reach(encoder, uploads, &tiles).unwrap();
         for (tile, view) in tiles.iter().zip(&pages) {
-            layer.bake_prepared(encoder, *tile, None, view, Finish::default()).unwrap();
+            layer.bake_prepared(encoder, *tile, None, view, false).unwrap();
         }
         encoder.pass_count()
     });
@@ -3845,7 +3841,7 @@ fn carry_and_step_sum_per_tile_bake_bounds_and_forward_combined_bound() {
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     let out_view = out.create_view(&Default::default());
     let bake_tile = |layer: &mut WetLayer, tile: [u32; 2]| {
-        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &out_view, Finish::default()).unwrap());
+        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &out_view, false).unwrap());
         float_pixels(&h.r, &out)
     };
     let before = bake_tile(&mut layer, [0, 0]);
@@ -4446,7 +4442,7 @@ fn activity_bound_covers_baked_pixel_change_on_alternating_east_population_fixtu
     let bake_empty = |layer: &mut WetLayer| -> Vec<[f32; 4]> {
         let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         h.run_with_uploads(|encoder, uploads| {
-            layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap();
+            layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap();
         });
         float_pixels(&h.r, &out)
     };
@@ -4770,8 +4766,8 @@ fn stirring_a_512px_wet_ring_keeps_the_interior_dry() {
     let out_interior = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     let out_ring = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     h.run_with_uploads(|encoder, uploads| {
-        layer.bake(encoder, uploads, [3, 3], None, &out_interior.create_view(&Default::default()), Finish::default()).unwrap();
-        layer.bake(encoder, uploads, [4, 3], None, &out_ring.create_view(&Default::default()), Finish::default()).unwrap();
+        layer.bake(encoder, uploads, [3, 3], None, &out_interior.create_view(&Default::default()), false).unwrap();
+        layer.bake(encoder, uploads, [4, 3], None, &out_ring.create_view(&Default::default()), false).unwrap();
     });
     let px_interior = float_pixels(&h.r, &out_interior);
     let mut center_max_alpha = 0.0f32;
@@ -5123,7 +5119,7 @@ fn blue_crossing_wet_red_in_short_brush_intervals_keeps_its_colour_and_load() {
     let view = out.create_view(&Default::default());
     let mut tail = Vec::new();
     for x in 3..6 {
-        h.run_with_uploads(|e, u| layer.bake(e, u, [x, 1], None, &view, Finish::default()).unwrap());
+        h.run_with_uploads(|e, u| layer.bake(e, u, [x, 1], None, &view, false).unwrap());
         let pixels = float_pixels(&h.r, &out);
         for col in (32..224).step_by(32) {
             let code = |c: usize| {
@@ -5681,7 +5677,7 @@ fn dry_brush_skips_paper_valleys_wider_than_a_simulation_cell() {
         layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
     });
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+    h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap());
     let pixels = float_pixels(&h.r, &out);
     let row = &pixels[130 * PAGE_SIZE as usize + 90..130 * PAGE_SIZE as usize + 170];
     assert!(row.windows(5).any(|span| span.iter().all(|p| p[3] > 0.1)), "missing painted paper ridge");
@@ -5716,7 +5712,7 @@ fn dry_brush_holes_follow_the_height_of_the_paper_shoulder() {
         let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         h.run_with_uploads(|enc, uploads| {
             layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
-            layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap();
+            layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), false).unwrap();
         });
         if pressure < 0.25 {
             let coverage = h.read_region(slot_copy(layer.dry_cov_texture(), layer.slot([0, 0]).unwrap(), CellPitch::Fine), SLOT_EXTENT);
@@ -6553,7 +6549,7 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
     let hv = Harness::new(false);
     let bake_clear = |l: &mut WetLayer, rect: crate::PixelRect| {
         let out = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
-        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], Finish::default(), |_| rect).unwrap(); l.bake_region(e, [0, 0], None, &out.create_view(&Default::default()), Finish::default(), rect).unwrap(); });
+        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], |_| rect).unwrap(); l.bake_region(e, [0, 0], None, &out.create_view(&Default::default()), false, rect).unwrap(); });
         float_pixels(&hv.r, &out)
     };
     let mut seam = hv.layer_at_pitch(pitch, &[[0, 0]], [512, 512]);
@@ -6598,8 +6594,8 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
             let full = crate::PixelRect::full([PAGE_SIZE; 2]);
             h.run_with_uploads(|e, u| {
                 dilute.prepare(e, u).unwrap();
-                dilute.prepare_bake(e, u, &[[0, 0]], Finish::default(), |_| full).unwrap();
-                dilute.bake_region(e, [0, 0], None, &dout.create_view(&Default::default()), Finish::default(), full).unwrap();
+                dilute.prepare_bake(e, u, &[[0, 0]], |_| full).unwrap();
+                dilute.bake_region(e, [0, 0], None, &dout.create_view(&Default::default()), false, full).unwrap();
             });
             let dpx = float_pixels(&h.r, &dout);
             let row = (16 * cell_px + cell_px / 2) as usize * PAGE_SIZE as usize;
@@ -6624,8 +6620,7 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
         let mut l = hv.layer_at_pitch(p, &[[0, 0]], [256, 256]);
         let out = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
         let full = crate::PixelRect::full([PAGE_SIZE; 2]);
-        let lock = Finish { alpha_locked: true, ..Finish::default() };
-        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], lock, |_| full).unwrap(); l.bake_region(e, [0, 0], Some(&base_view), &out.create_view(&Default::default()), lock, full).unwrap(); });
+        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], |_| full).unwrap(); l.bake_region(e, [0, 0], Some(&base_view), &out.create_view(&Default::default()), true, full).unwrap(); });
         let px = float_pixels(&hv.r, &out)[0][0];
         if p == CellPitch::Coarse {
             assert_eq!(px.to_bits(), 0.42f32.to_bits(), "Coarse alpha-lock unit-t bypass");
@@ -6673,16 +6668,16 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
 }
 
 #[test]
-fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_selection_and_binary() {
+fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_and_selection() {
     let pitch = CellPitch::Coarse;
     let h = Harness::new(false);
-    let compare = |l: &mut WetLayer, tile: [u32; 2], finish: Finish, rect: crate::PixelRect| {
+    let compare = |l: &mut WetLayer, tile: [u32; 2], rect: crate::PixelRect| {
         let out_p = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         let out_d = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         h.run_with_uploads(|e, u| {
-            l.prepare_bake(e, u, &[tile], finish, |_| rect).unwrap();
-            l.bake_region(e, tile, None, &out_p.create_view(&Default::default()), finish, rect).unwrap();
-            l.bake_region_direct(e, tile, None, &out_d.create_view(&Default::default()), finish, rect).unwrap();
+            l.prepare_bake(e, u, &[tile], |_| rect).unwrap();
+            l.bake_region(e, tile, None, &out_p.create_view(&Default::default()), false, rect).unwrap();
+            l.bake_region_direct(e, tile, None, &out_d.create_view(&Default::default()), false, rect).unwrap();
         });
         let packed = float_pixels(&h.r, &out_p);
         let direct = float_pixels(&h.r, &out_d);
@@ -6721,7 +6716,7 @@ fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_s
     h.set_tile(&phases, [0, 0], |[x, y]| Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.05, 0.2, 0.4, 0.12], word: words[(y * 32 + x) as usize] });
     write_dry(&phases, [0, 0], &dry);
     h.run_with_uploads(|e, u| phases.prepare(e, u).unwrap());
-    let (_, _, phase_diff) = compare(&mut phases, [0, 0], Finish::default(), full);
+    let (_, _, phase_diff) = compare(&mut phases, [0, 0], full);
     assert!(phase_diff.0 < 1e-5, "4-phase RGBA8Unorm subcell recovery matches direct taps: worst={phase_diff:?}");
 
     let mut ramp = h.layer_at_pitch(pitch, &[[0, 0], [1, 0], [1, 1]], [512, 512]);
@@ -6753,11 +6748,11 @@ fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_s
     write_dry(&ramp, [1, 1], &dry_se);
     h.run_with_uploads(|e, u| ramp.prepare(e, u).unwrap());
     for tile in [[0, 0], [1, 0], [1, 1]] {
-        let (_, _, diff) = compare(&mut ramp, tile, Finish::default(), full);
+        let (_, _, diff) = compare(&mut ramp, tile, full);
         assert!(diff.0 < 0.005, "tile {tile:?} faint ramp + dilute seam + absent-south neighbour worst={diff:?}");
     }
     let partial_rect = crate::PixelRect::new(16, 16, 96, 80);
-    let (p_rect, d_rect, rect_diff) = compare(&mut ramp, [0, 0], Finish::default(), partial_rect);
+    let (p_rect, d_rect, rect_diff) = compare(&mut ramp, [0, 0], partial_rect);
     assert!(rect_diff.0 < 0.005, "partial dirty rect worst={rect_diff:?}");
     assert!(p_rect.iter().zip(&d_rect).enumerate().all(|(i, (a, b))| {
         let (x, y) = (i as u32 % PAGE_SIZE, i as u32 / PAGE_SIZE);
@@ -6774,7 +6769,7 @@ fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_s
     h.set_tile(&corner, [0, 0], |_| Cell { state: [1.1, 0.5, 0.2, 0.7], pops: [0.; 4], deposit: [0.3, 0.2, 0.4, 0.5], word: u32::MAX });
     write_dry(&corner, [0, 0], &cdry);
     h.run_with_uploads(|e, u| corner.prepare(e, u).unwrap());
-    let (cp, cd, corner_diff) = compare(&mut corner, [0, 0], Finish::default(), full);
+    let (cp, cd, corner_diff) = compare(&mut corner, [0, 0], full);
     assert!(corner_diff.0 < 0.005, "partial-extent canvas corner worst={corner_diff:?}");
     assert_eq!(cp[103 * PAGE_SIZE as usize + 101], [0.; 4]);
     assert_eq!(cd[103 * PAGE_SIZE as usize + 101], [0.; 4]);
@@ -6786,34 +6781,14 @@ fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_s
     let sbytes: Vec<u8> = [0u32, 0, 256, 256, 0, 2, 0, 0].into_iter().flat_map(u32::to_le_bytes).chain(mask).collect();
     let sel = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &sbytes, usage: wgpu::BufferUsages::STORAGE });
     phases.select(Some(&sel));
-    let (sp, sd, sel_diff) = compare(&mut phases, [0, 0], Finish::default(), full);
+    let (sp, sd, sel_diff) = compare(&mut phases, [0, 0], full);
     assert!(sel_diff.0 < 1e-5, "partial selection hole/island worst={sel_diff:?}");
     assert_eq!(sp[64 * PAGE_SIZE as usize + 64][3], 0.0, "single-pixel selection hole stays clear");
     assert!(sp[83 * PAGE_SIZE as usize + 83][3] > 0.0 && sd[83 * PAGE_SIZE as usize + 83][3] > 0.0, "single-pixel selection island paints");
 
-    let binary = Finish { mode: 2.0, threshold: 0.5, ..Finish::default() };
-    let (bp, bd, bin_diff) = compare(&mut ramp, [0, 0], binary, full);
-    assert_eq!(bin_diff.0, 0.0, "binary output uses direct path with zero cutoff flips: {bin_diff:?}");
-    assert_eq!(bp.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
-        bd.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>());
-    let mut bin_only = h.layer_at_pitch(pitch, &[[0, 0]], [256, 256]);
-    h.set_tile(&bin_only, [0, 0], |[x, y]| Cell {
-        state: [if x < 16 { 0.8 } else { 0.0 }, 0.3, 0.1, 0.5], pops: [0.; 4],
-        deposit: [0.2, 0.1, 0.3, if y < 16 { 0.2 } else { 0.0 }], word: u32::MAX,
-    });
-    h.run_with_uploads(|e, u| bin_only.prepare(e, u).unwrap());
-    let (bop, bod, bo_diff) = compare(&mut bin_only, [0, 0], binary, full);
-    assert_eq!(bo_diff.0, 0.0, "fresh binary 8px layer matches direct bake bit-for-bit: {bo_diff:?}");
-    assert!(bop.iter().any(|p| p[3] > 0.5), "binary 8px layer paints opaque pixels");
-    assert_eq!(bop.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
-        bod.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>());
-    assert!(bin_only.groups.keys().any(|&(e, ..)| e == Entry::BakePrep), "binary 8px uses direct BakePrep");
-    assert!(!bin_only.groups.keys().any(|&(e, ..)| matches!(e, Entry::BakePrepCoarse | Entry::BakeSubcells | Entry::BakeSamplePacked)),
-        "binary 8px skips BakePrepCoarse, BakeSubcells, and BakeSamplePacked");
-
     h.add(&mut ramp, &[[0, 1]]);
     h.run_with_uploads(|e, u| ramp.prepare(e, u).unwrap());
-    let (np, nd, new_diff) = compare(&mut ramp, [0, 1], Finish::default(), full);
+    let (np, nd, new_diff) = compare(&mut ramp, [0, 1], full);
     assert!(new_diff.0 < 0.005, "newly admitted empty tile [0, 1] seam/corner matches direct: worst={new_diff:?}");
     assert!(np[0..PAGE_SIZE as usize].iter().chain(nd[0..PAGE_SIZE as usize].iter()).any(|p| p[3] > 0.01));
 }
@@ -8121,13 +8096,13 @@ fn assert_post_tick_and_bake_bit_exact(h: &Harness, a: &mut WetLayer, b: &mut We
     let out_a = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     let out_b = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     h.run_with_uploads(|enc, u| {
-        a.prepare_bake(enc, u, tiles, Finish::default(), |_| full).unwrap();
-        b.prepare_bake(enc, u, tiles, Finish::default(), |_| full).unwrap();
+        a.prepare_bake(enc, u, tiles, |_| full).unwrap();
+        b.prepare_bake(enc, u, tiles, |_| full).unwrap();
     });
     for &t in tiles {
         h.run(|enc| {
-            a.bake_region(enc, t, None, &out_a.create_view(&Default::default()), Finish::default(), full).unwrap();
-            b.bake_region(enc, t, None, &out_b.create_view(&Default::default()), Finish::default(), full).unwrap();
+            a.bake_region(enc, t, None, &out_a.create_view(&Default::default()), false, full).unwrap();
+            b.bake_region(enc, t, None, &out_b.create_view(&Default::default()), false, full).unwrap();
         });
         let pa: Vec<[u32; 4]> = float_pixels(&h.r, &out_a).into_iter().map(|p| p.map(f32::to_bits)).collect();
         let pb: Vec<[u32; 4]> = float_pixels(&h.r, &out_b).into_iter().map(|p| p.map(f32::to_bits)).collect();
@@ -9758,8 +9733,8 @@ fn assert_carry_pipelines_bit_exact(
         tiles.iter().map(|&tile| {
             let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
             h.run_with_uploads(|encoder, uploads| {
-                layer.prepare_bake(encoder, uploads, &[tile], Finish::default(), |_| rect).unwrap();
-                layer.bake_region(encoder, tile, None, &out.create_view(&Default::default()), Finish::default(), rect).unwrap();
+                layer.prepare_bake(encoder, uploads, &[tile], |_| rect).unwrap();
+                layer.bake_region(encoder, tile, None, &out.create_view(&Default::default()), false, rect).unwrap();
             });
             float_pixels(&h.r, &out)
         }).collect()
@@ -10085,7 +10060,7 @@ fn dried_neutral_grey_wash_bakes_achromatic_at_both_pitches() {
         let bake_clean = |layer: &mut WetLayer, tile: [u32; 2]| {
             let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
             h.run_with_uploads(|encoder, uploads| {
-                layer.bake(encoder, uploads, tile, None, &out.create_view(&Default::default()), Finish::default()).unwrap();
+                layer.bake(encoder, uploads, tile, None, &out.create_view(&Default::default()), false).unwrap();
             });
             float_pixels(&h.r, &out)
         };
@@ -10097,8 +10072,8 @@ fn dried_neutral_grey_wash_bakes_achromatic_at_both_pitches() {
             let direct: Vec<_> = tiles.iter().map(|&tile| {
                 let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
                 h.run_with_uploads(|encoder, uploads| {
-                    layer.prepare_bake(encoder, uploads, &[tile], Finish::default(), |_| full).unwrap();
-                    layer.bake_region_direct(encoder, tile, None, &out.create_view(&Default::default()), Finish::default(), full).unwrap();
+                    layer.prepare_bake(encoder, uploads, &[tile], |_| full).unwrap();
+                    layer.bake_region_direct(encoder, tile, None, &out.create_view(&Default::default()), false, full).unwrap();
                 });
                 float_pixels(&h.r, &out)
             }).collect();
@@ -10259,11 +10234,10 @@ fn branchless_unpack_and_settle_match_branching_form_bit_for_bit() {
     let sim = include_str!("sim.wgsl");
 
     let shader = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         CellPitch::Fine.shader_header(),
         include_str!("../paper_sample.wgsl"),
         include_str!("../selection_clip.wgsl"),
-        include_str!("../native_tiles/color_mode.wgsl"),
         sim,
         r#"
 fn old_pack_uf16_up(v: f32) -> u32 {

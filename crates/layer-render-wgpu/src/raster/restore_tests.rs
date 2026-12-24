@@ -257,7 +257,7 @@ fn a_single_bake_page_keeps_more_than_sixty_four_distinct_shifted_sources() {
     for seed in 0..20 {
         let image=layer_core::color::source::rgba8_source([272;2],|x,y|codes(seed,x,y));
         let paint=document.artwork.paint.insert(PortableId::random(),PaintSource {domain:[272;2],base:Some(PaintBase::new(image.into())),
-            color_mode:Default::default(),raster:Default::default(),operations:Default::default()}).unwrap();
+            raster:Default::default(),operations:Default::default()}).unwrap();
         let mut occurrence=Occurrence::new(OccurrenceContent::Paint(paint),"Source");occurrence.offset=[-255;2];
         entries.push(document.artwork.occurrences.insert(PortableId::random(),occurrence).unwrap());
     }

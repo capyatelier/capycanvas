@@ -300,7 +300,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         use layer_core::{Edit,authored::{Occurrence,OccurrenceContent,PaintSource,RecordChange}};
         let (parent,stack,index,offset)=self.new_layer_insertion(crate::session::art_layers::NewPlacement::Below)?;
         let doc=self.engine.document();let mut entries=doc.artwork.stacks.get(stack).unwrap().clone();
-        let paint=RecordChange::insert(&doc.artwork.paint,PaintSource {color_mode:Default::default(),domain:doc.composition().size,raster,base:None,operations:Default::default()});
+        let paint=RecordChange::insert(&doc.artwork.paint,PaintSource {domain:doc.composition().size,raster,base:None,operations:Default::default()});
         let target=SourceTarget::Paint(paint.handle);
         let mut occurrence=Occurrence::new(OccurrenceContent::Paint(paint.handle),self.localization().text(MessageId::DOCUMENTS_FLATS_NAME));
         occurrence.offset=offset;

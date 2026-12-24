@@ -519,7 +519,7 @@ mod tests {
         use crate::raster::{RasterTile,RasterData,RasterRevision,TileKey,RasterPlane};
         let mut reference=Artwork::new([16,16]).unwrap();let source=rgba8_source([2,1],|_,_|[17,29,81,255]);
         let tile=source.tiles[&[0,0]].clone();let key=TileKey {plane:RasterPlane::Color,coordinate:[0,0]};
-        let paint=reference.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:[16,16],raster:RasterRevision::backed(RasterData {tiles:[(key,RasterTile::backed_shared(tile.clone()))].into(),watercolor:None}),base:None,operations:Default::default()}).unwrap();
+        let paint=reference.paint.insert(PortableId::random(),PaintSource {domain:[16,16],raster:RasterRevision::backed(RasterData {tiles:[(key,RasterTile::backed_shared(tile.clone()))].into(),watercolor:None}),base:None,operations:Default::default()}).unwrap();
         let profile=crate::authored::Resource::<[u8]>::new(Arc::from([1,2,3]));
         reference.outputs.get_mut(reference.default_output).unwrap().proof=Some(crate::color::ProofRecipe::new("Proof".into(),ColorProfile::Icc(profile.clone())));
         let decoded=Arc::new(crate::raster::TileBlob::from_package(tile.resource_id(),tile.descriptor,tile.compressed_on_worker().map(|range| range.into_arc()).unwrap()).unwrap());
@@ -541,7 +541,7 @@ mod tests {
         for _ in 0..1025 {let object=artwork.objects.insert(PortableId::random(),ImageObject::new(image.clone())).unwrap();let occurrence=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(object),"Image")).unwrap();artwork.stacks.get_mut(stack).unwrap().entries.push(occurrence);}
         for offset in [[0,0],[11,13]] {
             let base=PaintBase {image:image.clone(),offset,policy:PaintBasePolicy::SourceProfile};
-            let paint=artwork.paint.insert(PortableId::random(),PaintSource { color_mode:Default::default(),domain:[1024;2],base:Some(base),raster:Default::default(),operations:Arc::default()}).unwrap();
+            let paint=artwork.paint.insert(PortableId::random(),PaintSource { domain:[1024;2],base:Some(base),raster:Default::default(),operations:Arc::default()}).unwrap();
             let occurrence=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(paint),"Paint")).unwrap();
             artwork.stacks.get_mut(stack).unwrap().entries.push(occurrence);
         }
@@ -554,7 +554,7 @@ mod tests {
         let OccurrenceContent::Objects(handle)=doc.scene().occurrence(layer).unwrap().content else {unreachable!()};
         let invalid=Occurrence::new(OccurrenceContent::Objects(handle),"Duplicate owner");let before=doc.clone();
         assert!(doc.apply(Edit::Occurrence(RecordChange::insert(&doc.artwork.occurrences,invalid))).is_err());assert_eq!(doc,before);
-        let paint=PaintSource { color_mode:Default::default(),domain:[10,10],base:Some(PaintBase {image,offset:[4,0],policy:PaintBasePolicy::SourceProfile}),raster:Default::default(),operations:Arc::default()};
+        let paint=PaintSource { domain:[10,10],base:Some(PaintBase {image,offset:[4,0],policy:PaintBasePolicy::SourceProfile}),raster:Default::default(),operations:Arc::default()};
         assert!(doc.apply(Edit::Paint(RecordChange::insert(&doc.artwork.paint,paint))).is_err());assert_eq!(doc,before);
         let mut occurrence=doc.scene().occurrence(layer).unwrap().clone();occurrence.offset=[i64::MAX,0];
         assert!(doc.apply(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences,layer,Some(occurrence)).unwrap())).is_err());assert_eq!(doc,before);
@@ -600,7 +600,7 @@ mod tests {
     fn retained_tile_identity_rejects_new_payload_before_editor_commit() {
         let mut doc=document();let first=image();
         let (layer,edit)=doc.create_object_layer_edit("Original",ImageObject::new(first.clone()),None,0).unwrap();doc.apply(edit).unwrap();
-        let paint=RecordChange::insert(&doc.artwork.paint,PaintSource {color_mode:Default::default(),domain:[1024;2],base:None,raster:Default::default(),operations:Default::default()});
+        let paint=RecordChange::insert(&doc.artwork.paint,PaintSource {domain:[1024;2],base:None,raster:Default::default(),operations:Default::default()});
         let target=crate::SourceTarget::Paint(paint.handle);doc.apply(Edit::Paint(paint)).unwrap();
         let mut editor=crate::Editor::new(doc);editor.perform(editor.document().delete_layers_edit(&[layer]).unwrap()).unwrap();
 

@@ -550,7 +550,8 @@ resources-layer-add-filter = Добавить фильтр
 resources-layer-color-mode = Цветовой режим
 resources-layer-color-full = Полный цвет
 resources-layer-color-gray = Оттенки серого
-resources-layer-color-two-tone = Два тона (чёрный и белый)
+resources-layer-color-two-tone = Два тона
+resources-layer-color-threshold = Порог цвета
 
 resources-filter-brightness-to-opacity = Яркость в непрозрачность
 resources-filter-paper = Бумага

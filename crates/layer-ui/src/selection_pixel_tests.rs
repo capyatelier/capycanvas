@@ -157,9 +157,7 @@ mod selection_pixel_checks {
         s.dispatch(UiAction::Layer { action: LayerAction::Select { id: crate::session::occurrence_token(id), mask: false } }).unwrap();
         s.dispatch(UiAction::Layer { action: LayerAction::Blend { id: crate::session::occurrence_token(id), value: 2 } }).unwrap();
         s.set_layer_opacity(Some(crate::session::occurrence_token(id)), 0.5).unwrap();
-        s.dispatch(UiAction::Layer { action: LayerAction::ColorMode { id: crate::session::occurrence_token(id), epoch: s.state.document_file.epoch, mode: layer_core::color::LayerColorMode::Grayscale } }).unwrap();
-        submitted(&mut s);
-        assert_eq!(paint(s.engine.document(),id).color_mode, layer_core::color::LayerColorMode::Grayscale);
+        s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: crate::session::occurrence_token(id), key: "color_mode".into(), value: layer_core::EffectValue::Choice(1) } }).unwrap();
         submitted(&mut s);
         let edited = s.engine.document().scene().occurrence(id).unwrap().clone();
         let edited_paint=paint(s.engine.document(),id).clone();
@@ -180,8 +178,8 @@ mod selection_pixel_checks {
         let expected=edited.clone();
         let mut expected_paint=edited_paint.clone();expected_paint.raster=Default::default();expected_paint.operations=Arc::default();
         assert_eq!(paint(s.engine.document(),id),&expected_paint);
-        assert_eq!(paint(s.engine.document(),id).color_mode, layer_core::color::LayerColorMode::Grayscale, "the layer keeps its color mode");
-        assert_eq!(reverted, expected, "only the paint edits go; offset, mask, opacity and blend stay");
+        assert_eq!(reverted, expected, "only the paint edits go; offset, mask, opacity, blend and color mode stay");
+        assert_eq!(reverted.color_reduction, Some(layer_core::color::ColorReduction::Grayscale));
         assert!(Arc::ptr_eq(paint(s.engine.document(),id).base.as_ref().unwrap().image.storage(), &source), "the original is shared, not copied");
         assert_eq!(reason(&s).as_deref(), Some("This photo has no edits"));
         assert_eq!(

@@ -21,6 +21,7 @@ struct Overview {
     source: Weak<SourceImage>,
     offset: [u32; 2],
     extent: [u32; 2],
+    tone: u32,
     pixels: wgpu::Buffer,
     contributions: wgpu::Buffer,
     tiles: BTreeMap<[u32; 2], Contribution>,
@@ -35,6 +36,7 @@ struct Prepared {
     source: Weak<SourceImage>,
     offset: [u32; 2],
     extent: [u32; 2],
+    tone: u32,
     pixels: wgpu::Buffer,
     remaining: VecDeque<[u32; 2]>,
     valid: Arc<std::sync::atomic::AtomicBool>,
@@ -95,7 +97,7 @@ impl SourceThumbnails {
         });
         let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("photo overview integration"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("source_thumbnails.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[&working_color::shader(d), include_str!("source_thumbnails.wgsl")])),
         });
         let pipeline = |entry| {
             Deferred::compute_module(d, entry, &pipeline_layout, &shader, entry)
@@ -192,7 +194,7 @@ impl SourceThumbnails {
         // The layer's finite local backing, including original pixels beyond
         // the canvas. Placement changes only the display pass.
         let extent = r.target_extent(layer);
-        let overview = self.overview(r, &base, extent, encoder, &mut tile_limit)?;
+        let overview = self.overview(r, &base, extent, r.shown_tone(layer), encoder, &mut tile_limit)?;
         let result=if overview.remaining.is_empty() {self.prepare_paint(r,layer,&overview,encoder,tile_limit)}else {Ok(false)};
         self.retain(overview);result
     }
@@ -207,6 +209,7 @@ impl SourceThumbnails {
         r: &mut WgpuRasterizer,
         base: &layer_core::authored::PaintBase,
         extent: [u32; 2],
+        tone: u32,
         encoder: &mut crate::submission::CommandEncoder,
         tile_limit: &mut usize,
     ) -> Result<Overview, GpuRasterError> {
@@ -217,7 +220,7 @@ impl SourceThumbnails {
         let cached = self
             .cache
             .iter()
-            .position(|c| c.source.ptr_eq(&weak) && c.offset == base.offset && c.extent == extent);
+            .position(|c| c.source.ptr_eq(&weak) && c.offset == base.offset && c.extent == extent && c.tone == tone);
         let mut overview = if let Some(index) = cached {
             self.cache.remove(index).unwrap()
         } else {
@@ -233,6 +236,7 @@ impl SourceThumbnails {
                 source: weak,
                 offset: base.offset,
                 extent,
+                tone,
                 pixels,
                 contributions,
                 remaining: tiles.keys().copied().collect(),
@@ -259,7 +263,7 @@ impl SourceThumbnails {
                 self.integrate(
                     r,
                     encoder,
-                    overview.extent,
+                    (overview.extent, overview.tone),
                     coordinate,
                     &tile.view,
                     false,
@@ -289,7 +293,7 @@ impl SourceThumbnails {
         self.prepared.retain(|p| p.revision == r.artwork_revision && p.source.strong_count() > 0
             && p.valid.load(std::sync::atomic::Ordering::Acquire) && p.lease.as_ref().is_none_or(|lease| !lease.cancelled()));
         let cached = self.prepared.iter().position(|p| p.layer == layer
-            && p.source.ptr_eq(&overview.source) && p.offset == overview.offset && p.extent == overview.extent);
+            && p.source.ptr_eq(&overview.source) && p.offset == overview.offset && p.extent == overview.extent && p.tone == overview.tone);
         let write = crate::submission::CacheWrite::new();
         let mut prepared = if let Some(index) = cached {
             self.prepared.remove(index).unwrap()
@@ -297,7 +301,7 @@ impl SourceThumbnails {
             let pixels = overview_buffer(&r.device);
             encoder.copy_buffer_to_buffer(&overview.pixels, 0, &pixels, 0, OVERVIEW_BYTES);
             let coordinates = r.authored_color_coordinates(layer);
-            Prepared { layer, revision: r.artwork_revision, source: overview.source.clone(), offset: overview.offset, extent: overview.extent,
+            Prepared { layer, revision: r.artwork_revision, source: overview.source.clone(), offset: overview.offset, extent: overview.extent, tone: overview.tone,
                 pixels, remaining: coordinates.into_iter().filter(|c| !page_rect(*c)
                     .intersect(PixelRect::full(overview.extent)).is_empty()).collect(), valid: write.validity(), lease: Some(r.wet.lease([layer])) }
         };
@@ -312,7 +316,7 @@ impl SourceThumbnails {
             self.integrate(
                 r,
                 encoder,
-                overview.extent,
+                (overview.extent, overview.tone),
                 coordinate,
                 &tile.view,
                 true,
@@ -385,7 +389,7 @@ impl SourceThumbnails {
         &self,
         r: &mut WgpuRasterizer,
         encoder: &mut crate::submission::CommandEncoder,
-        extent: [u32; 2],
+        (extent, tone): ([u32; 2], u32),
         coordinate: [u32; 2],
         pixels: &wgpu::TextureView,
         difference: bool,
@@ -404,7 +408,7 @@ impl SourceThumbnails {
             contribution.bounds[3],
             u32::from(difference),
             contribution.offset,
-            0,
+            tone,
             0,
         ];
         let mut bytes = [0; 48];

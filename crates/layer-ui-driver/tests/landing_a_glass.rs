@@ -226,7 +226,6 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
     let paint = art.paint.insert(
         layer_core::PortableId::random(),
         layer_core::PaintSource {
-            color_mode: layer_core::color::LayerColorMode::FullColor,
             domain: small,
             raster: Default::default(),
             base: Some(layer_core::PaintBase::new(white_src.into())),

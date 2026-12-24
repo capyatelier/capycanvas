@@ -1,10 +1,10 @@
 {
   "history": [
-    "60e4522fe5affb9c0a347270bf0393fbb01b75080d1a6641a5d2bbb60d2ac27e",
-    "6d482d53926a6467b2d2a451367b4222a108dcf4ef0f021a8c73390c428a4299",
-    "4e0c3c337a858746506735ec3ed3f30999aecad110cb15c555eece9c2d9249c0",
-    "9de5b92f8354479f1f589a756cf14d0473e8713b405db1137043970d89092189",
-    "720fc58af74d0a2f168d22cca221e92b66a036f216d375537ca3964470e11b13"
+    "8a7b728356ff725656b5c10b8d5c4db886e3efe030d55bd7509d5220d1aee4d7",
+    "e4fb3db92bac8490c21d74536b39d07600f97f157c024063c0204855562e608b",
+    "a6e15868d2daa93d58038c5edb5d4705a7583dc35b6e637dd179a7457bc0eea8",
+    "c93642fa2f9cd900cc1791986f823e71c8052e0889d23edcbb376b067230dc75",
+    "4923ed48e4ad368fd60a5131b9c8ae9b807f5eb297be64500be600102c850a25"
   ],
   "metadata": {
     "metadata": {
@@ -297,7 +297,6 @@
                   "ref": "92d19f31cfe5435ca9e90feece3dde4a"
                 }
               },
-              "color_mode": "full_color",
               "domain": {
                 "size": [
                   19,

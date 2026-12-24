@@ -81,5 +81,5 @@ fn painted_at(uv: vec2<f32>) -> vec4<f32> {
         let gray = select(raw.r, 1.-raw.r, record.options.y == 1u);
         return vec4<f32>(gray, gray, gray, 1.);
     }
-    return hdr_map_sdr(raw,record.rendition,record.highlight);
+    return hdr_map_sdr(color_tone(raw,u32(record.color.x),HDR_WORKING_LUMA),record.rendition,record.highlight);
 }

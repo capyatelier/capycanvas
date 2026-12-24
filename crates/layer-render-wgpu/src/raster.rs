@@ -268,9 +268,7 @@ impl TileCapture<'_> {
             CaptureSource::Texture(t) => t,
             CaptureSource::Packed(buffer) => {
                 let size = d.byte_len([PAGE_SIZE; 2]);
-                if !(d.channels == 1 && d.encoding == TransferEncoding::Linear && d.alpha == AlphaAssociation::None
-                    || d.channels == 2 && d.alpha == AlphaAssociation::Straight && d.bytes_per_pixel().is_some()
-                        && (d.encoding == TransferEncoding::Profile || d.sample == layer_core::color::SampleType::Float && d.encoding == TransferEncoding::Linear))
+                if !(d.channels == 1 && d.encoding == TransferEncoding::Linear && d.alpha == AlphaAssociation::None)
                     || size.is_none_or(|n| n as u64 != buffer.size())
                     || !buffer.usage().contains(wgpu::BufferUsages::COPY_SRC)
                 {
@@ -936,7 +934,7 @@ impl WgpuRasterizer {
         let _trace = crate::performance_trace::Span::new(c"capy.restore");
         let index = self.paint_layers.iter().position(|l| l.id == target);
         let mask = index.is_none();
-        data.validate_storage_index(self.target_extent(target), mask, self.document_color())
+        data.validate_index(self.target_extent(target), mask, self.document_color())
             .map_err(GpuRasterError::Effect)?;
         // Stage GPU pages before publishing the revision. Keep only one decoded
         // tile on the CPU, rather than a second full decoded document. A failed

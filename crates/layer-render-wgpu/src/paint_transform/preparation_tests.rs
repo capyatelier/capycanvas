@@ -52,7 +52,7 @@ fn preview_pixels(r: &mut WgpuRasterizer, state: &mut ImageTransformState, previ
     [1, 3, 6].into_iter().map(|level| {
         let target = display_mips::Plan::window(extent, level, PixelRect::full(extent));
         let output = create_target(&r.device, target.size, wgpu::TextureFormat::Rgba32Float, "transform preview from a reduced input");
-        let display = pixel_transform::DisplayLevel { side: 1 << level, opacity: 1., extent, backdrop: [0.; 4], encode: false };
+        let display = pixel_transform::DisplayLevel { side: 1 << level, opacity: 1., extent, backdrop: [0.; 4], encode: false, tone: 0 };
         let mut shared = SharedMesh::default();
         let region = crate::test_support::submit_encoded(r, |r, encoder|
             state.prepare_region(r, encoder, preview.transaction, preview.moving, &preview.targets[0], layer_extent, placement, &output.1, display, target, target.doc_bounds, 0, &mut shared)).unwrap();
@@ -95,7 +95,7 @@ fn cropped_against_full_extent(extent: [u32; 2], pages: &[[u32; 2]], offset: [i6
     let windows = [input.image.plan.bounds, input.kept.as_ref().map_or(PixelRect::EMPTY, |kept| kept.plan.bounds)];
     assert_eq!(predicted, windows, "preparation reserves the windows it allocates");
     let full = PixelRect::full([layer_extent[0] + input.phase[0], layer_extent[1] + input.phase[1]]);
-    let mut reference = snapshot::DisplayInputs::new(&r, input.level, layer_extent, input.phase,
+    let mut reference = snapshot::DisplayInputs::new(&r, input.level, layer_extent, input.phase, input.tone,
         [full, if input.kept.is_some() { full } else { PixelRect::EMPTY }]);
     reference.pending = Some(state.display_windows(selection.as_ref(), layer_extent, input.phase).0);
     state.reduced = Some(reference);

@@ -83,8 +83,8 @@ map, never the previous result. Completing the stroke makes the layer current;
 leaving Liquify adds no separate bake.
 
 **Continuation rule.** At a Liquify dab, shared Rust compares the target's
-current `PaintSource` record, meaning its pixel version, base image, color mode,
-domain and operations, with the records that carry a session map: the live
+current `PaintSource` record, meaning its pixel version, base image, domain
+and operations, with the records that carry a session map: the live
 session's last record and every undo step that stores map tiles. The pixel
 version alone is not enough: replacing a photo layer's base image keeps its
 pixel version (`rasterized_source` in `crates/layer-ui/src/source_edit.rs`). A

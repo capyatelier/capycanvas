@@ -1,5 +1,5 @@
 use crate::package::session_store::tests::SavedSession;
-use crate::{authored::*, color::{ColorProfile, RgbColor, RgbSpace, ProofRecipe, hdr::SdrRendition},
+use crate::{authored::*, color::{ColorProfile, ColorReduction, RgbColor, RgbSpace, ProofRecipe, TwoTone, TwoToneColors, hdr::SdrRendition},
     raster::{RasterData, RasterPlane, RasterRevision, RasterTile, RasterWatercolor, TileBlob, TileKey, TILE_SIZE},
     BlendSpace, Document, DocumentNames, Edit, Editor, EffectInstance, EffectValue, ImageResolution,
     LayerBlend, Lut3d, PhotoMetadata, Point,
@@ -31,11 +31,11 @@ fn fixture()->Editor {
     let paint=art.paint.iter().next().unwrap().0;
     let ink=initial.working.occurrence.unwrap();
     let original=crate::color::source::rgba8_source([19,11],|x,y|[x as u8,y as u8,73,255]);
-    *art.paint.get_mut(paint).unwrap()=PaintSource {color_mode:Default::default(),domain:[19,11],raster:raster(RasterPlane::Color,23,true),base:Some(PaintBase::new(Image::new(original))),operations:Arc::default()};
+    *art.paint.get_mut(paint).unwrap()=PaintSource {domain:[19,11],raster:raster(RasterPlane::Color,23,true),base:Some(PaintBase::new(Image::new(original))),operations:Arc::default()};
     let coverage=art.coverage.insert(PortableId::random(),CoverageSource {domain:[19,11],raster:raster(RasterPlane::Mask,127,false),
         default_coverage:0.375,operations:Arc::default()}).unwrap();
     *art.occurrences.get_mut(ink).unwrap()=Occurrence {content:OccurrenceContent::Paint(paint),name:"Ink 色".into(),visible:false,
-        opacity:0.625,blend:LayerBlend::Multiply,locked:true,alpha_locked:true,reference:true,attachment:Attachment::None,
+        opacity:0.625,blend:LayerBlend::Multiply,locked:true,alpha_locked:true,reference:true,color_reduction:Some(ColorReduction::Grayscale),attachment:Attachment::None,
         offset:[2,-3],
         mask:Some(MaskUse {source:coverage,enabled:false,linked:false,inverted:true,offset:[3,1]})};
     let saved=art.selections.insert(PortableId::random(),SavedSelection {selection:pixels(),}).unwrap();
@@ -89,7 +89,7 @@ fn perform_all(editor:&mut Editor) {
     change!(stacks,Stack,stack,Stack {entries});
     let mut occurrence=editor.document().artwork.occurrences.get(ink).unwrap().clone();occurrence.name="Renamed 🖌".into();occurrence.opacity=0.375;
     change!(occurrences,Occurrence,ink,occurrence);
-    change!(paint,Paint,paint,PaintSource {color_mode:Default::default(),domain:[19,11],raster:raster(RasterPlane::Color,37,true),
+    change!(paint,Paint,paint,PaintSource {domain:[19,11],raster:raster(RasterPlane::Color,37,true),
         base:Some(PaintBase::new(Image::new(crate::color::source::rgba8_source([19,11],|x,y|[y as u8,x as u8,97,255])))),operations:Arc::default()});
     change!(coverage,Coverage,coverage,CoverageSource {domain:[19,11],raster:raster(RasterPlane::Mask,79,false),default_coverage:0.625,operations:Arc::default()});
     let mut program=crate::effect_catalog::custom_program("color_lookup");
@@ -242,22 +242,17 @@ fn replayed_history_matches_validated_apply() {
 }
 
 #[test]
-fn paint_color_modes_and_sample_descriptors_survive_private_history() {
-    use crate::color::LayerColorMode::{FullColor,Grayscale,TwoTone};
+fn color_reductions_survive_private_history() {
     let mut original=Editor::new(Document::new(PortableId::random(),19,11,DocumentNames {paint:"Paint".into(),paper:"Paper".into()}));
-    let crate::SourceTarget::Paint(handle)=original.document().working.target.unwrap() else {panic!("paint")};
-    let id=original.document().artwork.paint.id(handle).unwrap();
-    for mode in [Grayscale,TwoTone,FullColor] {
-        let art=&original.document().artwork;let mut paint=art.paint.get(handle).unwrap().clone();paint.color_mode=mode;
-        let descriptor=RasterPlane::Color.descriptor_for(original.document().composition().color,mode);
-        let tile=TileBlob::encode(descriptor,&vec![255;descriptor.byte_len([TILE_SIZE;2]).unwrap()]).unwrap();
-        paint.raster=RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},RasterTile::backed(tile))].into(),watercolor:None});
-        original.perform(Edit::Paint(RecordChange::replace(&art.paint,handle,Some(paint)).unwrap())).unwrap();
+    let handle=original.document().working.occurrence.unwrap();
+    for reduction in [Some(ColorReduction::Grayscale),Some(ColorReduction::TwoTone(TwoTone {threshold:0.3,alpha_threshold:0.,colors:TwoToneColors::White})),None] {
+        let art=&original.document().artwork;let occurrence=crate::Occurrence {color_reduction:reduction,..art.occurrences.get(handle).unwrap().clone()};
+        original.perform(Edit::Occurrence(RecordChange::replace(&art.occurrences,handle,Some(occurrence)).unwrap())).unwrap();
     }
     assert!(original.undo().unwrap());let mut restored=reopen(&original);
     for redo in [false,false,true,true,true,false,true] {
         assert_eq!(if redo {original.redo()}else{original.undo()}.unwrap(),if redo {restored.redo()}else{restored.undo()}.unwrap());
-        assert_editor(&original,&restored);assert_eq!(restored.document().artwork.paint.resolve(id),Some(handle));
+        assert_editor(&original,&restored);
     }
 }
 
@@ -355,7 +350,7 @@ fn captured_output_phases_remain_reversible_across_session_history() {
     let effect=application.handle;let mut occurrence=Occurrence::new(OccurrenceContent::Effect(effect),"Motion blur");occurrence.attachment=Attachment::Effect;
     let occurrence=crate::RecordChange::insert(&art.occurrences,occurrence);
     let mut scratch=art.occurrences.clone();scratch.change(occurrence.handle,occurrence.id,occurrence.value.clone()).unwrap();
-    let paint=crate::RecordChange::insert(&art.paint,PaintSource {color_mode:Default::default(),domain:[32,32],base:None,raster:Default::default(),operations:Default::default()});
+    let paint=crate::RecordChange::insert(&art.paint,PaintSource {domain:[32,32],base:None,raster:Default::default(),operations:Default::default()});
     let base=crate::RecordChange::insert(&scratch,Occurrence::new(OccurrenceContent::Paint(paint.handle),"Base"));
     let mut placed=art.occurrences.get(owner).unwrap().clone();placed.attachment=Attachment::Clip;
     let mut entries=art.stacks.get(stack).unwrap().clone();entries.entries.insert(0,occurrence.handle);entries.entries.insert(2,base.handle);

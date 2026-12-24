@@ -468,12 +468,10 @@
         assert_eq!(reads.load(Ordering::Relaxed),0,"encoded bounds precede transport payload reads");
     }
     fn copy_fixture(source: &Path, destination: &Path) {
-        fs::create_dir_all(destination).unwrap(); fs::copy(source.join("head.json"), destination.join("head.json")).unwrap();
-        for name in ["generations", "resources"] {
-            fs::create_dir_all(destination.join(name)).unwrap();
-            for entry in fs::read_dir(source.join(name)).unwrap() {
-                let entry = entry.unwrap(); fs::copy(entry.path(), destination.join(name).join(entry.file_name())).unwrap();
-            }
+        fs::create_dir_all(destination).unwrap();
+        for entry in fs::read_dir(source).unwrap().map(|entry| entry.unwrap().path()) {
+            let copy = destination.join(entry.file_name().unwrap());
+            if entry.is_dir() { copy_fixture(&entry, &copy); } else { fs::copy(entry, copy).unwrap(); }
         }
     }
     fn session_history(path: &Path) -> serde_json::Value {
@@ -911,6 +909,32 @@
             if length != 0 { assert_eq!(&*resource.read_chunk(length - 1024, 1024, &cancel).unwrap(), chunk.as_slice()); }
             checkpoint(&mut store, &self::capture(2), &cancel).unwrap();
             if length > PACK_BYTES { assert_eq!(fs::metadata(&owner.path).unwrap().len(), length); }
+        }
+    }
+    #[test]
+    fn v1_1_3_color_modes_convert_in_every_undo_step() {
+        use crate::color::{ColorReduction,TwoTone};
+        let directory=Directory::new();let cancel=AtomicBool::new(false);
+        copy_fixture(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/package/codec/fixtures/v1.1.3-color-mode-session"),&directory.0);
+        let steps=[
+            (Some(ColorReduction::TwoTone(TwoTone::default())),[0,0,0,255]),
+            (Some(ColorReduction::Grayscale),[100,100,100,200]),
+            (None,[200,80,20,255]),
+        ];
+        for _ in 0..2 {
+            let mut store=SessionStore::open(&directory.0).wait().unwrap();
+            let mut restored=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+            let check=|editor:&Editor,(reduction,pixel):&(Option<ColorReduction>,[u8;4])| {
+                let document=editor.document();let occurrence=document.working.occurrence.unwrap();
+                assert_eq!(document.scene().occurrence(occurrence).unwrap().color_reduction,*reduction);
+                let data=document.scene().raster(document.working.target.unwrap()).unwrap().wait_data().unwrap();
+                assert_eq!(data.tiles.values().next().unwrap().wait_backing().unwrap().decode_on_worker().unwrap(),pixel.repeat(65536));
+            };
+            check(&restored.editor,&steps[0]);
+            for step in &steps[1..] {assert!(restored.editor.undo().unwrap());check(&restored.editor,step);}
+            for step in steps[..2].iter().rev() {assert!(restored.editor.redo().unwrap());check(&restored.editor,step);}
+            let capture=restored.editor.capture_session(restored.editor.capture(2,Default::default()).unwrap()).unwrap();
+            checkpoint(&mut store,&captured(&capture,restored.metadata),&cancel).unwrap();
         }
     }
     #[test]

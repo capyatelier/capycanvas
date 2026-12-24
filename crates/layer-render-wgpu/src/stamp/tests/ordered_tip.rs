@@ -19,7 +19,7 @@ pub(super) fn close(a: f32, b: f32) {
 pub(super) fn sample(style: DabStyle, dabs: &[Dab], texture: Option<(&AssetId, u32, &[u8])>) -> Vec<[f32; 4]> {
     let extent = [64, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
     if let Some((id, side, bytes)) = texture {
         renderer.prepare_asset(id, HostImage {
@@ -169,7 +169,7 @@ fn ordered_preview_preserves_the_grown_rim() {
 fn filtered_analytic_slots_follow_the_tip_support() {
     let extent = [1024, 1024];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
     let mut dab = make_dab([512., 512.], 200., [1.; 4], 1., 0.75);
     dab.rotation = [std::f32::consts::FRAC_1_SQRT_2; 2];
@@ -201,7 +201,7 @@ fn wet_reversal_substep_draws_its_whole_scaled_extent() {
     let mid = layer_render::stamp_expand_wet_dabs(&style, &[first, last], &mut None)[1];
     assert_eq!(mid.rotation, [0., 0.5]);
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
     let batch = make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent);
     submit_settled(&mut renderer, FramePacket { dabs: &[mid], dab_batches: &[batch], ..packet(doc.scene(), extent) });
@@ -215,7 +215,7 @@ fn wet_reversal_substep_draws_its_whole_scaled_extent() {
 fn ordered_rim_pages_are_prepared_for_the_merge() {
     let extent = [512, 256];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
     let dab = make_dab([214., 128.], 40., [1.; 4], 1., 0.5);
     let style = ordered(BrushAccumulation::Flow);

@@ -67,7 +67,7 @@ pub(crate) struct Capture {
 impl Capture {
     pub fn new(source:SceneSnapshot,versions:raster::contents::Versions,preview:layer_render::TransformTarget,moving:bool,
         mesh:Option<paint_transform::mesh::PlacedMesh>)->Self {
-        let context=recipe(&(source.view().composition().color,source.view().color_mode(preview.target)));
+        let context=recipe(&source.view().composition().color);
         let definition=ContentVersion::derive(context,&[transform_version(&preview,moving)]);
         let authored=ContentVersion::derive(context,&[transform_version(&preview,false)]);
         let cut=ContentVersion::derive(context,&[cut_version(&preview,moving)]);
@@ -87,7 +87,6 @@ impl Capture {
     pub fn matches_context(&self,scene:SceneView<'_>)->bool {
         self.source.view().composition().color==scene.composition().color
             && self.source.view().target_extent(self.preview.target)==scene.target_extent(self.preview.target)
-            && self.source.view().color_mode(self.preview.target)==scene.color_mode(self.preview.target)
     }
     fn authored_content(&self,pigment_only:bool)->ContentVersion {
         let plane=source_plane(self.preview.target);let mut inputs=vec![self.authored.clone(),self.versions.root(plane)];
@@ -523,7 +522,7 @@ impl Prepared {
     }
     fn source_version(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],request:&Request,pigment_only:bool)->Result<(ContentVersion,PixelRect),GpuRasterError> {
         let (region,input_level,global)=(request.region(),request.input_level,request.global);
-        let s=&self.snapshot;let scene=s.scene.view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(id,frame,extent,scene.color_mode(id)));
+        let s=&self.snapshot;let scene=s.scene.view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(id,frame,extent));
         if let SourceTarget::Coverage(coverage)=id && let Some((use_,source))=scene.source_owner(id).and_then(|owner|scene.mask(owner)).filter(|(use_,_)|use_.source==coverage) {
             name.add(&(use_.inverted,source.default_coverage.to_bits()));
         }
@@ -572,7 +571,7 @@ impl Prepared {
         if !source_chunk {name.add(&self.selected_placement(node)?);}
         match node.as_ref() {
             E::Color(color)=>name.add(&(0,color)),
-            E::Source {id,frame,extent,outside,pigment_only}=>{name.add(&(1,outside,pigment_only));let frame=if source_chunk {SourceFrame {phase:frame.phase,shift:[0;2]}}else {*frame};let (version,local)=self.source_version(*id,frame,*extent,request,*pigment_only)?;inputs.push(version);read=Some((*id,local));},
+            E::Source {id,frame,extent,outside,pigment_only,tone}=>{name.add(&(1,outside,pigment_only,tone));let frame=if source_chunk {SourceFrame {phase:frame.phase,shift:[0;2]}}else {*frame};let (version,local)=self.source_version(*id,frame,*extent,request,*pigment_only)?;inputs.push(version);read=Some((*id,local));},
             E::Objects {content,preview}=>{
                 let owner=content.owner();name.add(&(2,owner,preview,scene.visible(owner)));
                 let keys=if global {content.keys().to_vec()}else {content.query_at(region,input_level)};
@@ -632,10 +631,10 @@ impl Prepared {
         let mut child=|node:&graph::Node,inputs:&mut Vec<ContentVersion>|->Result<(),GpuRasterError> {let child=input(node)?;read_together(&mut reads,&child.reads);inputs.push(child.version);Ok(())};
         match node.as_ref() {
             E::Color(color)=>name.add(&(0,color)),
-            E::Source {id,outside,pigment_only,..}=>{
+            E::Source {id,outside,pigment_only,tone,..}=>{
                 reads=Arc::from([*id]);
                 let watercolor=s.watercolor.get(id).copied().filter(|_|!*pigment_only);
-                name.add(&(1,id,outside,pigment_only,scene.color_mode(*id)));name.watercolor(watercolor);
+                name.add(&(1,id,outside,pigment_only,tone));name.watercolor(watercolor);
                 if let Some(capture)=s.captures.get(id) {inputs.push(capture.authored_content(*pigment_only));}else {
                     let versions=self.source_versions(*id)?;inputs.push(versions.root(source_plane(*id)));
                     if watercolor.is_some() {inputs.push(versions.root(RasterPlane::WatercolorWetness));}
@@ -751,7 +750,7 @@ fn preview_version(packet:FramePacket<'_>,batch:&DabBatch,captured:Option<&Conte
 }
 fn paint_definition(source:&layer_core::authored::PaintSource)->Result<ContentVersion,GpuRasterError> {
     let data=source.raster.try_data().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?;
-    let mut inputs=[RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness].map(|plane|data.tiles.content(plane).root_version()).to_vec();let mut name=Recipe::new();name.add(&(source.domain,source.color_mode));
+    let mut inputs=[RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness].map(|plane|data.tiles.content(plane).root_version()).to_vec();let mut name=Recipe::new();name.add(&source.domain);
     if let Some(style)=data.watercolor {name.floats([style.wet_edge,style.burnt_edge,style.edge_width]);}
     if let Some(base)=&source.base {let mut base_name=Recipe::new();base_name.add(&base.offset);base_name.tag(&base.policy);inputs.push(ContentVersion::derive(base_name.0,&[base.image.content_version()]));}
     Ok(ContentVersion::derive(name.0,&inputs))
@@ -971,7 +970,7 @@ impl PreviewDeclaration {
             }).transpose()?;
             let mut target_inputs=IdMap::default();
             if let Some(input)=inputs.get(&target) {target_inputs.insert(target,input.clone());}
-            let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color,packet.scene.color_mode(target)));context.tag(&packet.blend_space);
+            let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color));context.tag(&packet.blend_space);
             declarations.insert(target,Self {source:packet.scene.snapshot(),target,versions:target_versions,inputs:target_inputs,commands,fill:target_fill,quality,seed_inputs:IdMap::default(),reservoir_seed:None,selection:None,context:context.0,accepted:Arc::default(),reservoir_inputs:Arc::default(),memo:Arc::default(),
                 stamps:target_stamps.map(|stamps|(stamps,layer_core::raster::ContentName::fresh().stamp())),incomplete:Arc::default()});
         }
@@ -1256,7 +1255,7 @@ fn operation_version(operation:&layer_core::RasterOperation,captured:Option<&Inp
         name.floats([texture.strength]);name.add(&texture.paper.is_some());if let Some(paper)=&texture.paper {name.add(&(paper.surface.mapping.0.map(f64::to_bits),paper.target_offset));inputs.push(texture_version(&paper.surface.texture)?);}Ok(())
     };
     match &operation.kind {
-        O::ColorMode(mode)=>name.add(mode),O::ApplyMask|O::Coverage=>{},O::Erase {alpha_locked}=>name.add(alpha_locked),
+        O::ApplyMask|O::Coverage=>{},O::Erase {alpha_locked}=>name.add(alpha_locked),
         O::Transform(transform)=>{
             let preview=layer_render::TransformTarget {target:SourceTarget::Coverage(coverage.target),selection:None,transform:transform.clone()};inputs.push(transform_version(&preview,false));
         },
@@ -1305,7 +1304,7 @@ pub(super) mod tests {
         document.artwork.paint.get_mut(handle).unwrap().raster=RasterRevision::backed(data);
     }
     fn source(target:SourceTarget)->graph::Node {
-        Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent:[1024,512],outside:0,pigment_only:false})
+        Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent:[1024,512],outside:0,pigment_only:false,tone:0})
     }
     fn prepared(document:&Document)->Prepared {Prepared::from_scene(packet(document.scene(),document.composition().size),Declared::default()).unwrap()}
     fn version(prepared:&Prepared,node:&graph::Node)->ContentVersion {prepared.expected(node,PixelRect::new(0,0,256,256).into(),0,0).unwrap()}
@@ -1532,7 +1531,7 @@ pub(super) mod tests {
     fn authored_witness_ignores_camera_quality_and_source_realization_but_tracks_edit_and_undo() {
         let (mut document,target)=document();let mut data=RasterData::default();let key=TileKey {plane:RasterPlane::Color,coordinate:[0;2]};data.tiles.insert(key,tile());install(&mut document,target,data.clone());
         let before=prepared(&document);let root=source(target);let witness=before.authored_revision(&root).unwrap();
-        let coarse=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame {phase:[31,7],shift:[-31,-7]},extent:[1024,512],outside:0,pigment_only:false});
+        let coarse=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame {phase:[31,7],shift:[-31,-7]},extent:[1024,512],outside:0,pigment_only:false,tone:0});
         before.expected(&root,PixelRect::new(0,0,256,256).into(),0,0).unwrap();
         before.expected(&coarse,PixelRect::new(0,0,512,512).into(),3,2).unwrap();
         assert_eq!(witness,before.authored_revision(&coarse).unwrap());
@@ -1548,7 +1547,7 @@ pub(super) mod tests {
         for phase in [[17,0],[0,29],[17,29]] {
             let (mut document,target)=document();let mut data=RasterData::default();
             let at=if phase[0]!=0 {[0,1]}else {[1,0]};let key=TileKey {plane:RasterPlane::Color,coordinate:at};data.tiles.insert(key,tile());install(&mut document,target,data.clone());
-            let node=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],phase),extent:[1024,512],outside:0,pigment_only:false});
+            let node=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],phase),extent:[1024,512],outside:0,pigment_only:false,tone:0});
             let region=PixelRect::new(256,256,512,512).into();let before=prepared(&document);
             let chunk=before.expected_source(&node,region,1,0).unwrap();let display_node=source(target);let display=before.expected(&display_node,region,1,0).unwrap();
             data.tiles.insert(key,tile());install(&mut document,target,data);let after=prepared(&document);

@@ -358,7 +358,12 @@ fn intern_artwork(art:&mut Artwork,state:&StateRecord,objects:&[ObjectVersion],d
                     *art.$store.get_mut(h).ok_or("Missing session record")?=value;}};
             }
             match object["type"].as_str().and_then(registry::descriptor).map(|record|record.kind) {
-                Some(RecordKind::Composition)=>reuse!(compositions),Some(RecordKind::Stack)=>reuse!(stacks),Some(RecordKind::Occurrence)=>reuse!(occurrences),
+                Some(RecordKind::Composition)=>reuse!(compositions),Some(RecordKind::Stack)=>reuse!(stacks),Some(RecordKind::Occurrence)=>{
+                    let handle=art.occurrences.resolve(id).ok_or("Missing interned session record")?;
+                    let reduction=art.occurrences.get(handle).and_then(|occurrence|occurrence.color_reduction);
+                    reuse!(occurrences);
+                    art.occurrences.get_mut(handle).ok_or("Missing session record")?.color_reduction=reduction;
+                },
                 Some(RecordKind::PaintSource)=>reuse!(paint),Some(RecordKind::CoverageSource)=>reuse!(coverage),Some(RecordKind::Effect)=>reuse!(effects),
                 Some(RecordKind::ImageObject)=>reuse!(objects),Some(RecordKind::VectorObject)=>reuse!(vectors),Some(RecordKind::Image)=>{},
                 Some(RecordKind::Selection)=>reuse!(selections),Some(RecordKind::Guides)=>reuse!(guides),Some(RecordKind::Output)=>reuse!(outputs),Some(RecordKind::ImportReport)=>reuse!(import_reports),Some(RecordKind::ImportNote)=>reuse!(import_notes),_=>return Err("Unsupported interned session record".into()),
@@ -587,11 +592,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     undo.extend(entries(&record.undo,&documents,1,record.current.checkpoint)?);redo.extend(entries(&record.redo,&documents,1+record.undo.len(),record.current.checkpoint)?);
     let mut document=documents.remove(0);document.revision=record.checkpoint.artwork_generation;document.next_stroke_id=record.next_stroke_id;
     let mut editor=Editor {document,undo,redo,checkpoint:record.checkpoint.edit_checkpoint,next_checkpoint:record.next_checkpoint,ledger:Default::default(),memory_dirty:false,amends:Vec::new(),refreshes:Vec::new()};
-    let mut accounting=crate::history_budget::Accounting::new(editor.document());let mut retained=0usize;
-    for entry in editor.undo.iter().rev().chain(editor.redo.iter().rev()) {
-        retained=retained.saturating_add(accounting.charge(entry));
-        if retained>crate::history_budget::byte_budget(&budget) {return Err("Session history exceeds the Undo/Redo memory limit".into());}
-    }
+    editor.trim_history(crate::history_budget::byte_budget(&budget));
     editor.document.memory=crate::DocumentMemory::new(budget,cache.admission.clone());
     editor.report_memory();
     Ok(OpenSession {editor,metadata:SessionMetadata {value:record.metadata,profiles}})

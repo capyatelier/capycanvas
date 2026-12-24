@@ -105,7 +105,7 @@ pub(crate) fn liquify_writes<T>(run:impl FnOnce()->T)->(T,Vec<LiquifyWrite>) {
 }
 pub(crate) type Composed=(wgpu::Texture,[u32;4]);
 std::thread_local! {static COMPOSITIONS:std::cell::RefCell<Option<Vec<Composed>>>=const {std::cell::RefCell::new(None)};}
-pub(crate) fn record_composition(output:&wgpu::TextureView,values:&[u32;20]) {
+pub(crate) fn record_composition(output:&wgpu::TextureView,values:&[u32;24]) {
     PassCounts {composed_texels:u64::from(values[2])*u64::from(values[3]),..Default::default()}.record();
     COMPOSITIONS.with(|written|if let Some(written)=written.borrow_mut().as_mut() {written.push((output.texture().clone(),[values[0],values[1],values[2],values[3]]));});
 }
@@ -380,7 +380,7 @@ pub(crate) fn prepare_raster<T>(r:&mut WgpuRasterizer,mut operation:impl FnMut(&
 
 pub(crate) fn add_paint(artwork: &mut layer_core::authored::Artwork, name: impl Into<Arc<str>>, domain: [u32; 2]) -> (OccurrenceHandle, SourceTarget) {
     use layer_core::authored::*;
-    let source = artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(),
+    let source = artwork.paint.insert(PortableId::random(), PaintSource {
         domain, raster: Default::default(), base: None, operations: Arc::default(),
     }).unwrap();
     let occurrence = artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(source), name)).unwrap();
@@ -1061,7 +1061,7 @@ fn mask_coverage(r:&mut WgpuRasterizer,document:&layer_core::Document,owner:Occu
     let mut artwork=document.artwork.clone();
     for handle in scene.children(None) {artwork.occurrences.get_mut(*handle).unwrap().visible=false;}
     let white=depth_source(composition.size,layer_core::color::SampleDepth::U8,composition.color.space,usize::MAX,|_,_|[1.;4]);
-    let paint=artwork.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:composition.size,raster:Default::default(),
+    let paint=artwork.paint.insert(PortableId::random(),PaintSource {domain:composition.size,raster:Default::default(),
         base:Some(PaintBase::new(white.into())),operations:Arc::default()}).unwrap();
     let source=artwork.coverage.insert(PortableId::random(),scene.coverage(mask.source).unwrap().clone()).unwrap();
     let mut opaque=Occurrence::new(OccurrenceContent::Paint(paint),"Coverage");
@@ -1110,7 +1110,7 @@ pub(crate) fn reduced_twin(document:&layer_core::Document,level:u32)->Vec<[f64;4
             OccurrenceContent::Paint(paint)=>{
                 let pixels=reduced(&isolated(&mut exact,document,handle),extent,level);
                 let image=depth_source(size,SampleDepth::F32,color.space,usize::MAX,|x,y|straight_linear(pixels[(y*size[0]+x) as usize],space,color.space));
-                *artwork.paint.get_mut(paint).unwrap()=PaintSource {color_mode:Default::default(),domain:size,raster:Default::default(),
+                *artwork.paint.get_mut(paint).unwrap()=PaintSource {domain:size,raster:Default::default(),
                     base:Some(PaintBase::new(image.into())),operations:Arc::default()};
             }
             OccurrenceContent::Stack(_)=>{}

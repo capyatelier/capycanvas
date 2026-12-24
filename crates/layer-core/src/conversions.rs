@@ -79,20 +79,20 @@ impl Document {
         let scene = self.scene();
         let target = scene.source_target(h).ok_or(ConversionRefusal::NotPaint)?;
         let paint = scene.paint_source(h).ok_or(ConversionRefusal::NotPaint)?;
-        let untouched = paint.operations.is_empty() && paint.color_mode == Default::default()
+        let untouched = paint.operations.is_empty() && scene.color_reduction(target).is_none()
             && matches!(paint.raster.try_data(), Some(Ok(data)) if data.tiles.is_empty() && data.watercolor.is_none());
         if untouched {
             let Some(base) = &paint.base else { return self.object_conversion_edit(h, None).map(ObjectConversion::Ready); };
             return self.object_conversion_edit(h, Some((base.image.clone(), base.offset.map(i64::from)))).map(ObjectConversion::Ready);
         }
-        let scope = SceneScope::Raw(target);
+        let (snapshot, scope) = self.snapshot().shown_pixels(h, target);
         let origin = scene.layer_origin(Some(h));
-        let local = self.scene().with_scope(&scope).with_offset64(origin.map(|v| -(v as f64)));
+        let local = snapshot.view().with_scope(&scope).with_offset64(origin.map(|v| -(v as f64)));
         let support = merge::output_support(local, merge::Reach::Content)?;
         let Some([min, max]) = support.grid() else { return self.object_conversion_edit(h, None).map(ObjectConversion::Ready); };
         let window = [min[0].max(0) as u32, min[1].max(0) as u32, max[0].clamp(0, i64::from(paint.domain[0])) as u32, max[1].clamp(0, i64::from(paint.domain[1])) as u32];
         Ok(ObjectConversion::Capture(ImageCapture {
-            scene: self.snapshot(), scope, offset: Point { x: -origin[0] as f32, y: -origin[1] as f32 }, extent: paint.domain,
+            scene: snapshot, scope, offset: Point { x: -origin[0] as f32, y: -origin[1] as f32 }, extent: paint.domain,
             window: [window[0], window[1], window[2].saturating_sub(window[0]), window[3].saturating_sub(window[1])], trim: Some(target), selection: None,
         }))
     }
@@ -121,6 +121,7 @@ impl Document {
         let object = RecordChange::insert(&self.artwork.objects, object);
         occurrence.content = OccurrenceContent::Objects(object.handle);
         occurrence.alpha_locked = false;
+        occurrence.color_reduction = None;
         edits.push(Edit::ImageObject(object));
         edits.push(Edit::Occurrence(RecordChange::replace(&self.artwork.occurrences, h, Some(occurrence)).map_err(|_| ConversionRefusal::NoLayer)?));
         edits.push(Edit::Paint(RecordChange::remove(&self.artwork.paint, paint).map_err(|_| ConversionRefusal::NoLayer)?));
@@ -163,6 +164,7 @@ impl Document {
         let mut snapshot = candidate.snapshot();
         let raw = Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(owner).ok_or(ConversionRefusal::NoLayer)?;
         raw.visible = true; raw.opacity = 1.; raw.blend = LayerBlend::Normal; raw.mask = None; raw.attachment = Attachment::None;
+        raw.color_reduction = None;
         let scope = SceneScope::Members(candidate.scene().order().iter().copied().filter(|h| *h == owner || *h == inserted.handle).collect::<Vec<_>>().into());
         let origin = offsets::point(self.target_offset(target));
         let extent = self.target_extent(target);
@@ -218,7 +220,7 @@ impl Document {
         };
         if self.exceeds_publication(&operation, extent) { return Err(ConversionRefusal::TooLarge); }
         let paint = RecordChange::insert(&self.artwork.paint,
-            PaintSource { color_mode: Default::default(), domain: extent, raster: Default::default(), base: None, operations: Arc::default() });
+            PaintSource { domain: extent, raster: Default::default(), base: None, operations: Arc::default() });
         let target = SourceTarget::Paint(paint.handle);
         let mut result = occurrence.clone();
         let previous = result.offset;

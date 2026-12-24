@@ -978,7 +978,8 @@ resources-layer-add-filter = Tambahkan filter
 resources-layer-color-mode = Mode warna
 resources-layer-color-full = Warna penuh
 resources-layer-color-gray = Skala abu-abu
-resources-layer-color-two-tone = Dua nada (hitam dan putih)
+resources-layer-color-two-tone = Dua nada
+resources-layer-color-threshold = Ambang warna
 
 resources-filter-brightness-to-opacity = Kecerahan ke opasitas
 resources-filter-paper = Kertas

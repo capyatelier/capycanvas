@@ -550,7 +550,8 @@ resources-layer-add-filter = Adicionar filtro
 resources-layer-color-mode = Modo de cor
 resources-layer-color-full = Todas as cores
 resources-layer-color-gray = Escala de cinza
-resources-layer-color-two-tone = Dois tons (preto e branco)
+resources-layer-color-two-tone = Dois tons
+resources-layer-color-threshold = Limiar de cor
 
 resources-filter-brightness-to-opacity = Brilho para opacidade
 resources-filter-paper = Papel

@@ -48,13 +48,11 @@ struct Params {
     evaporation: f32,
     relift: f32,
     pin: f32,
-    pad0: u32,
+    alpha_locked: u32,
     extent: vec2<u32>,
     pad1: vec2<u32>,
     grain: vec4<f32>,
     axes: vec4<f32>,
-    finish: vec4<f32>,
-    luma: vec4<f32>,
 }
 
 struct Dab {
@@ -3627,10 +3625,9 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
         var under = vec4<f32>(0.0);
         if baked.y != 0u { under = textureLoad(base, pixel, 0); }
         paint = laid(under, t, min(t.r, min(t.g, t.b)));
-        if params.finish.z != 0.0 && (CELL_PX == 4u || any(t != vec3<f32>(1.0))) {
+        if params.alpha_locked != 0u && (CELL_PX == 4u || any(t != vec3<f32>(1.0))) {
             paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a);
         }
-        paint = layer_color(paint, params.luma.rgb, params.finish.x, params.finish.y);
     }
     textureStore(paint_out, pixel, paint);
 }
@@ -3680,10 +3677,9 @@ fn bake_sample_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num
         var under = vec4<f32>(0.0);
         if baked.y != 0u { under = textureLoad(base, pixel, 0); }
         paint = laid(under, t, min(t.r, min(t.g, t.b)));
-        if params.finish.z != 0.0 && any(t != vec3<f32>(1.0)) {
+        if params.alpha_locked != 0u && any(t != vec3<f32>(1.0)) {
             paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a);
         }
-        paint = layer_color(paint, params.luma.rgb, params.finish.x, params.finish.y);
     }
     textureStore(paint_out, pixel, paint);
 }

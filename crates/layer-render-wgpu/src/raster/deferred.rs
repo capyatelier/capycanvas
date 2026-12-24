@@ -247,7 +247,7 @@ mod tests {
     fn capture_fixture_inputs(r:&mut WgpuRasterizer,expected:&[layer_core::raster::ContentVersion],commands:&mut submission::CommandEncoder)->NativeCapture {
         let descriptor=r.document_color().paint_descriptor();
         pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap()
-            .required_pipelines(r.document_color().depth,false))).unwrap();
+            .required_pipelines(r.document_color().depth))).unwrap();
         let receipt=commands.submission();let mut encodings=Vec::new();
         assert_eq!(r.paint_layers[0].pages.len(),expected.len());
         let inputs=r.paint_layers[0].pages.iter_mut().zip(expected).map(|(page,expected)| {
@@ -255,7 +255,7 @@ mod tests {
             let write=page.primary.revise(expected,&receipt).unwrap();
             let texture=write.value().texture.clone();
             encodings.push(write.encoded(tile.content_version()));
-            (texture,tile,layer_core::color::LayerColorMode::FullColor)
+            (texture,tile)
         }).collect();
         let capture=r.encode_private_tiles(inputs,commands).unwrap();
         let actual=commands.submission();
@@ -486,7 +486,7 @@ mod tests {
     fn assert_canonical_names(scalar:bool) {
         use crate::native_tiles::{comparison::CanonicalComparisons,NativeTileEncoder,NativeTileRequest};
         use crate::native_tiles::scalar::{NativeScalarEncoder,NativeScalarRequest};
-        use layer_core::color::{DocumentColor,RgbSpace,SampleDepth,LayerColorMode};
+        use layer_core::color::{DocumentColor,RgbSpace,SampleDepth};
         use layer_core::raster::ContentName;
             for in_place in [false,true] {
                 for changed in [false,true] {
@@ -520,8 +520,8 @@ mod tests {
                         let encoder=NativeTileEncoder::new(&r.device,in_place);
                         pollster::block_on(r.compilation.prepare_all(&encoder.pipelines)).unwrap();
                         let batch=encoder.prepare_compared(&r.device,&[NativeTileRequest {working:&working,canonical:&canonical,
-                            encoded:encoded.as_ref().unwrap().into(),depth:SampleDepth::U8,region:[0,0,256,256],mode:LayerColorMode::FullColor,
-                            space:color.space,transfer:&transfer,alpha:descriptor.alpha}],&mut Default::default(),&[],Some(&comparison)).unwrap();
+                            encoded:encoded.as_ref().unwrap(),depth:SampleDepth::U8,region:[0,0,256,256],
+                            transfer:&transfer,alpha:descriptor.alpha}],&mut Default::default(),&[],Some(&comparison)).unwrap();
                         let mut pass=commands.begin_compute_pass(&Default::default());encoder.encode(&mut pass,&batch);
                     }
                     let source=match (&packed,&encoded) {(Some(buffer),_)=>CaptureSource::Packed(buffer),(_,Some(texture))=>CaptureSource::Texture(texture),_=>unreachable!()};

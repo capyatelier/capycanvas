@@ -7,12 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub(super) fn color_mode_label(mode: layer_core::color::LayerColorMode, localization: &Localizer) -> Arc<str> {
-    use layer_core::color::LayerColorMode::*;
-    localization.text(match mode { FullColor => MessageId::RESOURCES_LAYER_COLOR_FULL, Grayscale => MessageId::RESOURCES_LAYER_COLOR_GRAY, TwoTone => MessageId::RESOURCES_LAYER_COLOR_TWO_TONE })
-}
-
-type PreviewGeometry = ([i64; 2], [u32; 2], Option<(layer_core::authored::CoverageHandle, [i64; 2], [u32; 2], bool)>);
+type PreviewGeometry = ([i64; 2], [u32; 2], Option<(layer_core::authored::CoverageHandle, [i64; 2], [u32; 2], bool)>, Option<layer_core::color::ColorReduction>);
 type GeneratorPreview = (layer_core::authored::EffectApplication, Arc<layer_core::EffectProgram>,
     ([u32; 2], layer_core::BlendSpace, layer_core::color::DocumentColor));
 type PreviewRevision = (Option<std::sync::Weak<layer_core::color::source::SourceImage>>, Option<GeneratorPreview>, PreviewGeometry, Option<layer_core::authored::vector::VectorObject>, u64);
@@ -45,7 +40,7 @@ impl PreviewRevisions {
         };
         let environment = (composition.size, composition.blend, composition.color);
         let geometry = (occurrence.offset, scene.local_extent(handle),
-            occurrence.mask.as_ref().map(|mask| (mask.source, mask.offset, document.artwork.coverage.get(mask.source).unwrap().domain, mask.linked)));
+            occurrence.mask.as_ref().map(|mask| (mask.source, mask.offset, document.artwork.coverage.get(mask.source).unwrap().domain, mask.linked)), occurrence.color_reduction);
         let vector = scene.vector_layer(handle);
         let same = self.occurrences.get(&handle).is_some_and(|(a, c, previous, drawn, _)| {
             let source = match (a, &source) { (Some(a), Some(b)) => a.ptr_eq(b), (None, None) => true, _ => false };
@@ -437,7 +432,6 @@ pub enum LayerAction {
     TogglePassThrough {
         id: u64,
     },
-    ColorMode { id: u64, epoch: u64, mode: layer_core::color::LayerColorMode },
     Blend {
         id: u64,
         value: u32,
@@ -640,7 +634,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn wrap_layer_action(&self, action: LayerAction) -> UiAction {
         match action {
-            LayerAction::ColorMode { .. } | LayerAction::CloseOpacity { .. } | LayerAction::Tool { .. } => UiAction::Layer { action },
+            LayerAction::CloseOpacity { .. } | LayerAction::Tool { .. } => UiAction::Layer { action },
             LayerAction::DeleteSelected
             | LayerAction::Delete { id: 0 }
             | LayerAction::DuplicateSelected
@@ -1033,7 +1027,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if name.trim().is_empty() || name.chars().count() > layer_core::MAX_NAME_CHARS || name.chars().any(char::is_control) {
                 return Err("Use an image name with 1 to 128 characters".into());
             }
-            let paint = RecordChange::insert(&artwork.paint, PaintSource { color_mode: Default::default(), domain: std::array::from_fn(|axis| doc.composition().size[axis].max(source.extent[axis])), raster: Default::default(), base: Some(layer_core::authored::PaintBase::new(Arc::new(source).into())), operations: Arc::default() });
+            let paint = RecordChange::insert(&artwork.paint, PaintSource { domain: std::array::from_fn(|axis| doc.composition().size[axis].max(source.extent[axis])), raster: Default::default(), base: Some(layer_core::authored::PaintBase::new(Arc::new(source).into())), operations: Arc::default() });
             let occurrence = Occurrence::new(OccurrenceContent::Paint(paint.handle), name);
             artwork.paint.change(paint.handle, paint.id, paint.value.clone())?;
             let occurrence = RecordChange::insert(&artwork.occurrences, occurrence);
@@ -1119,15 +1113,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             occurrence.opacity = opacity;
             Some(self.occurrence_change(handle, occurrence))
         }).collect::<Result<_, _>>()?;
-        if !edits.is_empty() {
-            let edit = Edit::Batch(edits);
-            if self.effect_gesture.is_some() {
-                self.engine.preview_edit(edit).map_err(error)?;
-            } else {
-                self.layer_edit(edit)?;
-            }
-        }
+        self.edit_layer_property(edits)?;
         Ok(targets)
+    }
+    fn edit_layer_property(&mut self, edits: Vec<Edit>) -> Result<(), String> {
+        if edits.is_empty() { return Ok(()); }
+        let edit = Edit::Batch(edits);
+        if self.effect_gesture.is_some() { self.engine.preview_edit(edit).map_err(error) } else { self.layer_edit(edit) }
+    }
+    pub(super) fn set_color_reduction(&mut self, handle: OccurrenceHandle, reduction: Option<layer_core::color::ColorReduction>) -> Result<(), String> {
+        let mut layer = self.editable_layer(occurrence_token(handle))?;
+        if layer.color_reduction == reduction { return Ok(()); }
+        layer.color_reduction = reduction;
+        self.edit_layer_property(vec![self.occurrence_change(handle, layer)?])
     }
     pub(super) fn copied_mask_use(&self, handle: OccurrenceHandle) -> Result<layer_core::authored::MaskUse, String> {
         let (snapshot, origin) = self.layer_interaction.clipboard_mask.as_ref().ok_or_else(||
@@ -1184,7 +1182,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let content = OccurrenceContent::Stack(change.handle); edits.push(Edit::Stack(change)); (content, MessageId::DOCUMENTS_GROUP_NAME)
             }
             NewContent::Paint => {
-                let change = RecordChange::insert(&doc.artwork.paint, PaintSource { color_mode: Default::default(), domain: doc.composition().size, raster: Default::default(), base: None, operations: Arc::default() });
+                let change = RecordChange::insert(&doc.artwork.paint, PaintSource { domain: doc.composition().size, raster: Default::default(), base: None, operations: Arc::default() });
                 let content = OccurrenceContent::Paint(change.handle); edits.push(Edit::Paint(change)); (content, MessageId::DOCUMENTS_LAYER_NAME)
             }
             NewContent::Vector => {
@@ -1624,11 +1622,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let group = doc.scene().occurrence(id).ok_or("Unknown group")?;
                 let blend = if group.passes_through() { LayerBlend::Normal } else { LayerBlend::PassThrough };
                 self.layer_edit(doc.group_blend_edit(id, blend).map_err(error)?)?;
-            }
-            LayerAction::ColorMode { id, epoch, mode } => {
-                if epoch != self.state.document_file.epoch { return Ok(()); }
-                self.require_document_idle()?;
-                self.engine.set_layer_color_mode(occurrence_handle(id)?, mode).map_err(error)?;
             }
             LayerAction::Blend { id, value } => {
                 let blend = LayerBlend::from_code(value).ok_or("Unknown blend mode")?;

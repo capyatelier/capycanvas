@@ -652,7 +652,7 @@ fn a_watercolor_dab_reserves_every_tile_its_wash_can_reach() {
     let side = layer_core::MAX_EXTENT / TILE_SIZE;
     let filled = layer_core::ProjectLimits::default().tile_capacity() - document.saved_tiles() - 1;
     let tiles = (0..filled as u32).map(|index| (TileKey { plane: RasterPlane::Color, coordinate: [index % side, index / side] }, tile.clone())).collect();
-    document.artwork.paint.insert(layer_core::authored::PortableId::random(), layer_core::authored::PaintSource { color_mode: Default::default(),
+    document.artwork.paint.insert(layer_core::authored::PortableId::random(), layer_core::authored::PaintSource {
         domain: [layer_core::MAX_EXTENT; 2], raster: RasterRevision::backed(RasterData { tiles, watercolor: None }), base: None, operations: Default::default() }).unwrap();
     let (mut input, mut engine) = engine_with(RecordingRenderer::default(), document, view(512, 512), TRANSFORM);
     engine.set_brush(BrushSnapshot { diameter: 200., hardness: 1., mappings: Arc::from([]), ..default_brush(DefaultBrushPreset::WatercolorWash) }).unwrap();

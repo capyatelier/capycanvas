@@ -277,7 +277,7 @@ fn drawing(depth: SampleDepth, space: BlendSpace) -> Document {
     document
 }
 fn paint(document: &mut Document, name: &str, image: Arc<SourceImage>) -> OccurrenceHandle {
-    let source = document.artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(), domain: EXTENT, base: Some(layer_core::authored::PaintBase::new((image).into())), raster: Default::default(), operations: Arc::default() }).unwrap();
+    let source = document.artwork.paint.insert(PortableId::random(), PaintSource { domain: EXTENT, base: Some(layer_core::authored::PaintBase::new((image).into())), raster: Default::default(), operations: Arc::default() }).unwrap();
     document.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(source), name)).unwrap()
 }
 fn set_entries(document: &mut Document, entries: Vec<OccurrenceHandle>) {

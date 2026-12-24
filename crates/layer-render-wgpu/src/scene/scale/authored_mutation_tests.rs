@@ -1,7 +1,7 @@
 use super::*;
 use layer_core::authored::{Image as AuthoredImage,Output};
 use layer_core::authored::vector::{Anchor,Cap,Fill,FillRule,ItemId,Join,Paint,PaintEntry,PathGeometry,PathItem,Record,Stroke,Style,Subpath,VectorObject,WidthKnot,WidthProfile};
-use layer_core::color::{DocumentColor,PixelDescriptor,RgbColor,RgbSpace};
+use layer_core::color::{ColorReduction,DocumentColor,PixelDescriptor,RgbColor,RgbSpace};
 use layer_core::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,RasterWatercolor,TileBlob,TileKey};
 use layer_core::{BlendSpace,EffectInstance,EffectValue,GradientDefinition,GradientStop,LayerBlend,TextureSource};
 
@@ -51,7 +51,7 @@ fn mask_use(value:&MaskUse,spares:&Spares)->Changes<MaskUse> {
 }
 
 fn occurrence(value:&Occurrence,spares:&Spares)->Changes<Occurrence> {
-    let Occurrence {content,name:_,visible,opacity,blend,locked:_,alpha_locked:_,reference:_,attachment,offset,mask}=value;
+    let Occurrence {content,name:_,visible,opacity,blend,locked:_,alpha_locked:_,reference:_,color_reduction,attachment,offset,mask}=value;
     let mut attached=value.clone();set_attachment(&mut attached,*attachment==Attachment::None);
     let masked=MaskUse {source:spares.coverage,enabled:true,linked:true,inverted:false,offset:[0;2]};
     let mut changes=vec![
@@ -63,6 +63,7 @@ fn occurrence(value:&Occurrence,spares:&Spares)->Changes<Occurrence> {
         ("Occurrence.offset",Occurrence {offset:moved(offset),..value.clone()}),
         ("Occurrence.mask",Occurrence {mask:if mask.is_some() {None}else {Some(masked)},..value.clone()}),
     ];
+    if matches!(content,OccurrenceContent::Paint(_)) {changes.push(("Occurrence.color_reduction",Occurrence {color_reduction:if color_reduction.is_some() {None}else {Some(ColorReduction::Grayscale)},..value.clone()}));}
     if let Some(mask)=mask {changes.extend(within(mask_use(mask,spares),|mask|Occurrence {mask:Some(mask),..value.clone()}));}
     changes
 }
@@ -94,9 +95,9 @@ fn paint_base(value:&PaintBase,spares:&Spares)->Changes<PaintBase> {
 }
 
 fn paint_source(value:&PaintSource,color:DocumentColor,spares:&Spares)->Changes<PaintSource> {
-    let PaintSource {color_mode:_,domain:_,raster:pixels,base,operations:_}=value;
+    let PaintSource {domain:_,raster:pixels,base,operations:_}=value;
     let mut changes=vec![("PaintSource.base",PaintSource {base:if base.is_some() {None}else {Some(PaintBase::new(spares.image.clone()))},..value.clone()})];
-    changes.extend(within(raster(pixels,RasterPlane::Color,RasterPlane::Color.descriptor_for(color,value.color_mode)),|raster|PaintSource {raster,..value.clone()}));
+    changes.extend(within(raster(pixels,RasterPlane::Color,RasterPlane::Color.descriptor(color)),|raster|PaintSource {raster,..value.clone()}));
     if let Some(base)=base {changes.extend(within(paint_base(base,spares),|base|PaintSource {base:Some(base),..value.clone()}));}
     changes
 }
@@ -258,7 +259,7 @@ fn finished(name:&'static str,mut doc:Document)->BaseScene {
     let extent=doc.composition().size;
     let image=AuthoredImage::new(rgba8_source([48;2],|x,y|[(x*5) as u8,200,(y*5) as u8,255]));
     let spares=Spares {
-        paint:doc.artwork.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:extent,raster:Default::default(),
+        paint:doc.artwork.paint.insert(PortableId::random(),PaintSource {domain:extent,raster:Default::default(),
             base:Some(PaintBase::new(rgba8_source(extent,|x,y|[(x^y) as u8,90,200,255]).into())),operations:Arc::default()}).unwrap(),
         coverage:doc.artwork.coverage.insert(PortableId::random(),CoverageSource {domain:extent,raster:Default::default(),default_coverage:0.35,operations:Arc::default()}).unwrap(),
         stack:doc.artwork.stacks.insert(PortableId::random(),Stack::default()).unwrap(),image,

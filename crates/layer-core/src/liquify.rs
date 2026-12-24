@@ -53,7 +53,6 @@ impl State {
 
     pub fn compatible(&self, source: &PaintSource, alpha_locked: bool) -> bool {
         self.alpha_locked == alpha_locked
-            && self.record.color_mode == source.color_mode
             && self.record.domain == source.domain
             && self.record.base == source.base
             && self.record.operations == source.operations

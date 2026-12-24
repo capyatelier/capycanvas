@@ -1471,7 +1471,7 @@ fn multiply_and_edged_analytic_contacts_predict_at_reduced_level_and_preserve_co
 }
 
 fn check_linear_preview_matches_acceptance(
-    mode: layer_core::color::LayerColorMode,
+    reduction: Option<layer_core::color::ColorReduction>,
     base: impl Fn(u32, u32) -> [u8; 4],
     style: layer_render::DabStyle,
     dab: Dab,
@@ -1481,9 +1481,9 @@ fn check_linear_preview_matches_acceptance(
     let view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [0.25, 0., 0., 0.25, 0., 0.] };
     let mut doc = document_at(extent);
     composition_mut(&mut doc).blend = layer_core::BlendSpace::Linear;
-    let paint = paint_mut(&mut doc, 0);
-    paint.color_mode = mode;
-    paint.base = Some(layer_core::authored::PaintBase::new(rgba8_source(extent, base).into()));
+    let occurrence = doc.working.occurrence.unwrap();
+    doc.artwork.occurrences.get_mut(occurrence).unwrap().color_reduction = reduction;
+    paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new(rgba8_source(extent, base).into()));
     let target = source_at(&doc, 0);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let send = |r: &mut WgpuRasterizer, dabs: &[Dab], batches: &[DabBatch]| {
@@ -1544,7 +1544,7 @@ fn checker_difference_keeps_native_preview_matching_acceptance() {
     let checker = |x: u32, y: u32| if (x + y).is_multiple_of(2) { [0, 0, 0, 255] } else { [255, 255, 255, 255] };
     let (style, dab) = checker_case_inputs(BrushBlendMode::Difference, [0.5, 0.5, 0.5, 1.0]);
     let [_, preview_diff, accepted_diff] = check_linear_preview_matches_acceptance(
-        layer_core::color::LayerColorMode::FullColor,
+        None,
         checker,
         style,
         dab,
@@ -1559,7 +1559,7 @@ fn two_tone_multiply_keeps_native_preview_matching_acceptance() {
     let checker = |x: u32, y: u32| if (x + y).is_multiple_of(2) { [0, 0, 0, 255] } else { [255, 255, 255, 255] };
     let (style, dab) = checker_case_inputs(BrushBlendMode::Multiply, [1.0, 1.0, 1.0, 1.0]);
     let [initial_tt, preview_tt, _] = check_linear_preview_matches_acceptance(
-        layer_core::color::LayerColorMode::TwoTone,
+        Some(layer_core::color::ColorReduction::TwoTone(Default::default())),
         checker,
         style,
         dab,
@@ -1589,7 +1589,7 @@ fn sub_block_thin_multiply_span_keeps_native_preview_without_acceptance_jump() {
         ..crate::tests::test_dab([764.5, 512.5], [0., 0., 0., 1.], 1.0)
     };
     let [_, previewed, accepted] = check_linear_preview_matches_acceptance(
-        layer_core::color::LayerColorMode::FullColor,
+        None,
         |_, _| [255, 255, 255, 255],
         style,
         dab,

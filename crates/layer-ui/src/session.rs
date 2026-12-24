@@ -118,6 +118,8 @@ mod vector_paths;
 mod vector_points;
 #[path = "vector_properties.rs"]
 mod vector_properties;
+#[path = "color_reduction.rs"]
+mod color_reduction;
 #[path = "transform_frame.rs"]
 mod transform_frame;
 #[path = "deferred_edits.rs"]
@@ -9313,18 +9315,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn layer_description(
-        doc: &Document,
-        id: layer_core::authored::OccurrenceHandle,
         l: &layer_core::authored::Occurrence,
         localization: &Localizer,
     ) -> String {
         let mut parts = Vec::new();
-        if let Some(paint) = doc
-            .scene()
-            .paint_source(id)
-            .filter(|p| p.color_mode != layer_core::color::LayerColorMode::FullColor)
-        {
-            parts.push(art_layers::color_mode_label(paint.color_mode, localization).to_string());
+        if l.color_reduction.is_some() {
+            parts.push(color_reduction::label(l.color_reduction, localization).to_string());
         }
         if l.blend != layer_core::LayerBlend::Normal {
             parts.push(effects::blend_label(l.blend, localization).to_string());
@@ -9395,7 +9391,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => None,
             }),
             label: l.name.to_string(),
-            description: Self::layer_description(doc, id, l, &self.state.localization),
+            description: Self::layer_description(l, &self.state.localization),
             can_delete,
             swipe_actions: art_layers::swipe_actions(doc, id, l, can_delete, &self.state.localization),
             visible: doc.effective_visibility(id),
@@ -14772,7 +14768,7 @@ mod tests {
         layer(&mut s, LayerAction::Drop { id: 1, target: 2, fraction: 1., surface: LayerDropSurface::Row, });
         assert_eq!(s.state.layers.last().unwrap().id, 2);
         let document = s.engine.document();
-        let paint = layer_core::authored::RecordChange::insert(&document.artwork.paint, layer_core::authored::PaintSource { color_mode: Default::default(),
+        let paint = layer_core::authored::RecordChange::insert(&document.artwork.paint, layer_core::authored::PaintSource {
             domain: document.composition().size, base: None, raster: Default::default(), operations: Default::default(),
         });
         let occurrence = layer_core::authored::RecordChange::insert(&document.artwork.occurrences,

@@ -545,6 +545,7 @@ pub(crate) fn source_region(transform: &layer_core::ImageTransform, region: laye
 pub(crate) struct DisplayInputs {
     pub level: u32,
     pub phase: [u32; 2],
+    pub tone: u32,
     pub image: display_mips::Image,
     pub kept: Option<display_mips::Image>,
     pub sampling: [wgpu::TextureView; 2],
@@ -562,6 +563,7 @@ impl DisplayInputs {
         level: u32,
         extent: [u32; 2],
         phase: [u32; 2],
+        tone: u32,
         windows: [PixelRect; 2],
     ) -> Self {
         let [image, kept] = Self::plans(extent, phase, level, windows)
@@ -570,7 +572,7 @@ impl DisplayInputs {
         let sampling = [image.sampling_view(), kept.as_ref().unwrap_or(&image).sampling_view()];
         Self {
             level,
-            phase,
+            phase, tone,
             image, kept, sampling,
             uniforms: r.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("display resample"),
@@ -582,8 +584,8 @@ impl DisplayInputs {
             pending: None,
         }
     }
-    pub fn new_fine(r:&WgpuRasterizer,extent:[u32;2],phase:[u32;2],windows:[PixelRect;2],capacity:usize,pages:std::collections::VecDeque<PixelRect>)->Result<Self,GpuRasterError> {
-        let mut input=Self::new(r,1,extent,phase,windows);
+    pub fn new_fine(r:&WgpuRasterizer,extent:[u32;2],phase:[u32;2],tone:u32,windows:[PixelRect;2],capacity:usize,pages:std::collections::VecDeque<PixelRect>)->Result<Self,GpuRasterError> {
+        let mut input=Self::new(r,1,extent,phase,tone,windows);
         input.level=0;
         input.fine=Some(super::fine::FineInputs::new(r,capacity,input.kept.is_some(),input.storage_bytes(),pages)?);
         Ok(input)

@@ -204,6 +204,5 @@ fn pointwise_material_result(fragment_position:vec4<f32>)->MaterialOutput {
     if style.color.a>0.5 && !pointwise_aggregate() {
         result=material_alpha_locked(result,dry_original(vec2<i32>(floor(fragment_position.xy))));
     }
-    result.color=layer_color(result.color,WORKING_LUMA,style.color_mode.x,style.color_mode.y);
     return result;
 }

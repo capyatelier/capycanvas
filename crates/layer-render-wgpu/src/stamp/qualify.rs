@@ -6,7 +6,7 @@ use super::pool::{SLOT_SIDE, StorageMode};
 use crate::IdMap;
 use layer_core::{
     BlendSpace, BrushAccumulation, BrushTip, GrainPlacement,
-    color::{LayerColorMode, RgbSpace},
+    color::RgbSpace,
 };
 use layer_render::{Dab, DabMode, DabStyle};
 
@@ -210,12 +210,10 @@ pub(crate) fn static_reduced_plan(
     tip: &TipSource,
     is_mask: bool,
     is_float: bool,
-    color_mode: LayerColorMode,
     grain_depth: f32,
 ) -> Option<ReducedPlan> {
     if !style.is_stamp()
         || is_float
-        || color_mode == LayerColorMode::TwoTone
         || !tip.is_bitmap
         || tip.side == 0
         || tip.rim_max != 0.0
@@ -239,12 +237,10 @@ pub(crate) fn check_batch_cert(
     space: RgbSpace,
     is_mask: bool,
     is_float: bool,
-    color_mode: LayerColorMode,
     relief: f32,
     base_rgb: [f32; 3],
 ) -> Option<ReducedCert> {
     if is_float
-        || color_mode == LayerColorMode::TwoTone
         || !tip.is_bitmap
         || tip.side == 0
         || tip.rim_max != 0.0
@@ -459,7 +455,6 @@ pub(crate) fn try_initial_reduced(
     space: RgbSpace,
     is_mask: bool,
     is_float: bool,
-    color_mode: LayerColorMode,
     grain_depth: f32,
     relief: f32,
     base_rgb: [f32; 3],
@@ -467,7 +462,7 @@ pub(crate) fn try_initial_reduced(
     if style.stamp_wet_mix() {
         return None;
     }
-    let plan = static_reduced_plan(style, tip, is_mask, is_float, color_mode, grain_depth)?;
+    let plan = static_reduced_plan(style, tip, is_mask, is_float, grain_depth)?;
     if !dabs.iter().any(|d| dab_is_fed(style.rendering.accumulation, d)) {
         return None;
     }
@@ -484,7 +479,6 @@ pub(crate) fn try_initial_reduced(
             space,
             is_mask,
             is_float,
-            color_mode,
             relief,
             base_rgb,
         ) {

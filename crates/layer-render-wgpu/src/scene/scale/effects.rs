@@ -88,7 +88,7 @@ impl Evaluator<'_> {
         let effect = self.packet.scene.effect(pending.handles[0]).unwrap();
         let input = self.effect_input(value).and_then(|value| {
             if pending.boundary && Convert::filter_input(self.packet, effect.program.space) == Convert::Decode {
-                self.draw(value, Value::Color([0.; 4]), layer_core::LayerBlend::Normal, 4096, None)
+                self.draw(value, Value::Color([0.; 4]), layer_core::LayerBlend::Normal, 4096, 0, None)
             } else { Ok(value) }
         });
         self.region = pending.region;
@@ -167,7 +167,7 @@ impl Evaluator<'_> {
                     strip.plan.doc_bounds = bounds;
                     self.capture_native_jobs(handle, &Target { view: strip.view.clone(), slot: None, plan: strip.plan }, bounds)?;
                     let [dx, dy, width, height] = paint_transform::texel_rect(target.plan.doc_bounds.local(bounds), side);
-                    let mut values = [0; 20];
+                    let mut values = [0; 24];
                     values[..8].copy_from_slice(&[dx, dy, width, height, size[0], size[1], side, 0]);
                     self.scene.jobs.push(Job::Reduce { output: target.view.clone(), values, size: [width, height], kernel: super::super::Reduction::Pages,format:target.view.texture().format(),
                         sources: [strip.view.clone(), self.r.empty_view.clone(), self.r.empty_view.clone(), self.r.empty_view.clone()] });
@@ -205,6 +205,6 @@ impl Evaluator<'_> {
     fn effect_input(&mut self, value: Value) -> Result<Value, GpuRasterError> {
         let value = self.resample(value, None)?;
         if matches!(&value, Value::Image { opacity: 1., plan, preview: None, encode: false, .. } if *plan == self.working_plan()) { Ok(value) }
-        else { self.draw(value, Value::Color([0.; 4]), layer_core::LayerBlend::Normal, 0, None) }
+        else { self.draw(value, Value::Color([0.; 4]), layer_core::LayerBlend::Normal, 0, 0, None) }
     }
 }

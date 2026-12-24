@@ -11,7 +11,7 @@ use layer_core::{
     RulerGeometry, SavedSelection, Selection, SelectionPixels, SelectionShape, Stack,
     bundled_effect_catalog,
     color::{
-        ColorProfile, DocumentColor, LayerColorMode, RgbColor, RgbSpace, SampleDepth, f16,
+        ColorProfile, ColorReduction, DocumentColor, RgbColor, RgbSpace, SampleDepth, f16,
         source::{SourceBuilder, SourceChannels, SourceImage, SourceInterpretation},
     },
     raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TILE_SIZE, TileBlob, TileKey},
@@ -90,7 +90,7 @@ fn solid_paint_source(
     color: DocumentColor,
     rgba_f32: [f32; 4],
 ) -> PaintSource {
-    let desc = LayerColorMode::FullColor.descriptor(color);
+    let desc = color.paint_descriptor();
     let bpp = desc.bytes_per_pixel().unwrap();
     let tile_sz = TILE_SIZE as usize;
     let mut tile_buf = vec![0u8; tile_sz * tile_sz * bpp];
@@ -134,7 +134,6 @@ fn solid_paint_source(
         RasterTile::backed(blob),
     );
     PaintSource {
-        color_mode: LayerColorMode::FullColor,
         domain,
         raster: RasterRevision::backed(raster),
         base: None,
@@ -991,7 +990,7 @@ fn single_pixel_paint_source(
     color: DocumentColor,
     pixels: &[([u32; 2], [f32; 4])],
 ) -> PaintSource {
-    let desc = LayerColorMode::FullColor.descriptor(color);
+    let desc = color.paint_descriptor();
     let bpp = desc.bytes_per_pixel().unwrap();
     let tile_sz = TILE_SIZE as usize;
     let mut tile_map: BTreeMap<[u32; 2], Vec<u8>> = BTreeMap::new();
@@ -1039,7 +1038,6 @@ fn single_pixel_paint_source(
         );
     }
     PaintSource {
-        color_mode: LayerColorMode::FullColor,
         domain,
         raster: RasterRevision::backed(raster),
         base: None,
@@ -1269,7 +1267,7 @@ fn b5_sparse_large_layers_choose_psb_stream_bands_and_reject_psd_overflow() {
         space: RgbSpace::Srgb,
         depth: SampleDepth::U8,
     };
-    let desc = LayerColorMode::FullColor.descriptor(color);
+    let desc = color.paint_descriptor();
     let tile_sz = TILE_SIZE as usize;
     let mut buf = vec![0u8; tile_sz * tile_sz * 4];
     buf[0..4].copy_from_slice(&[255, 0, 0, 255]);
@@ -1295,7 +1293,6 @@ fn b5_sparse_large_layers_choose_psb_stream_bands_and_reject_psd_overflow() {
             .insert(
                 PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: [30_000, 30_000],
                     raster: RasterRevision::backed(raster),
                     base: None,
@@ -2197,7 +2194,7 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
         .insert(PortableId::random(), guides)
         .unwrap();
 
-    let gray_desc = LayerColorMode::Grayscale.descriptor(color);
+    let descriptor = color.paint_descriptor();
     let mut gray_raster = RasterData::default();
     gray_raster.tiles.insert(
         TileKey {
@@ -2206,8 +2203,8 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
         },
         RasterTile::backed(
             TileBlob::encode(
-                gray_desc,
-                &vec![0u8; gray_desc.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()],
+                descriptor,
+                &vec![0u8; descriptor.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()],
             )
             .unwrap(),
         ),
@@ -2217,7 +2214,6 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
         .insert(
             PortableId::random(),
             PaintSource {
-                color_mode: LayerColorMode::Grayscale,
                 domain: [16, 16],
                 raster: RasterRevision::backed(gray_raster),
                 base: None,
@@ -2226,6 +2222,7 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
         )
         .unwrap();
     let mut gray_occ = Occurrence::new(OccurrenceContent::Paint(gray_ph), "GrayLayer");
+    gray_occ.color_reduction = Some(ColorReduction::Grayscale);
     let cov_h = artwork
         .coverage
         .insert(
@@ -2245,7 +2242,6 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
         .insert(PortableId::random(), gray_occ)
         .unwrap();
 
-    let tt_desc = LayerColorMode::TwoTone.descriptor(color);
     let mut tt_raster = RasterData::default();
     tt_raster.tiles.insert(
         TileKey {
@@ -2253,7 +2249,7 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
             coordinate: [0, 0],
         },
         RasterTile::backed(
-            TileBlob::encode(tt_desc, &vec![0u8; tt_desc.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()]).unwrap(),
+            TileBlob::encode(descriptor, &vec![0u8; descriptor.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()]).unwrap(),
         ),
     );
     let tt_ph = artwork
@@ -2261,7 +2257,6 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
         .insert(
             PortableId::random(),
             PaintSource {
-                color_mode: LayerColorMode::TwoTone,
                 domain: [16, 16],
                 raster: RasterRevision::backed(tt_raster),
                 base: None,
@@ -2269,13 +2264,9 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
             },
         )
         .unwrap();
-    let tt_h = artwork
-        .occurrences
-        .insert(
-            PortableId::random(),
-            Occurrence::new(OccurrenceContent::Paint(tt_ph), "TwoToneLayer"),
-        )
-        .unwrap();
+    let mut tt_occ = Occurrence::new(OccurrenceContent::Paint(tt_ph), "TwoToneLayer");
+    tt_occ.color_reduction = Some(ColorReduction::TwoTone(Default::default()));
+    let tt_h = artwork.occurrences.insert(PortableId::random(), tt_occ).unwrap();
 
     let root_stack = artwork.compositions.get(artwork.root).unwrap().result;
     artwork.stacks.get_mut(root_stack).unwrap().entries = vec![tt_h, gray_h];
@@ -2297,6 +2288,7 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
         .collect();
     assert!(mode_layers.contains(&"GrayLayer"));
     assert!(mode_layers.contains(&"TwoToneLayer"));
+    assert_eq!([gray_h, tt_h].map(|h| analysis.bakes.iter().any(|bake| bake.key == PsdBakeKey::Layer(h))), [true; 2]);
 }
 
 #[test]
@@ -2331,7 +2323,7 @@ fn m15_cancellation_aborts_streaming_encode_and_writer() {
         depth: SampleDepth::U16,
     };
     artwork.compositions.get_mut(artwork.root).unwrap().color = color;
-    let desc = LayerColorMode::FullColor.descriptor(color);
+    let desc = color.paint_descriptor();
     let mut noisy = vec![0u8; desc.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()];
     let mut state = 0x1234_5678_9abc_def0u64;
     for byte in &mut noisy {
@@ -2351,7 +2343,6 @@ fn m15_cancellation_aborts_streaming_encode_and_writer() {
         .insert(
             PortableId::random(),
             PaintSource {
-                color_mode: LayerColorMode::FullColor,
                 domain: [256, 256],
                 raster: RasterRevision::backed(raster),
                 base: None,
@@ -2734,7 +2725,7 @@ fn glow_modes_round_trip_as_photoshop_dodges_with_transparency_shapes_off() {
 
 fn noise_paint_source(domain: [u32; 2], seed: u32) -> PaintSource {
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let desc = LayerColorMode::FullColor.descriptor(color);
+    let desc = color.paint_descriptor();
     let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
     let mut raster = RasterData::default();
     for ty in 0..domain[1].div_ceil(TILE_SIZE) {
@@ -2746,7 +2737,6 @@ fn noise_paint_source(domain: [u32; 2], seed: u32) -> PaintSource {
         }
     }
     PaintSource {
-        color_mode: LayerColorMode::FullColor,
         domain,
         raster: RasterRevision::backed(raster),
         base: None,

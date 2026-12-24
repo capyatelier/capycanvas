@@ -320,7 +320,7 @@ fn layered_photo(extent: [u32; 2], layers: u32) -> Document {
     let paints: Vec<_> = (0..layers).map(|seed| {
         let image = rgba8_source([PAGE_SIZE; 2], |x, y| [(x + seed * 7) as u8, (y + seed * 13) as u8, (seed * 8) as u8, 96 + (x ^ y) as u8 % 128]);
         let base = PaintBase { offset: [seed * 89 % (extent[0] - PAGE_SIZE), seed * 61 % (extent[1] - PAGE_SIZE)], ..PaintBase::new(image.into()) };
-        let paint = doc.artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(), domain: extent, raster: Default::default(), base: Some(base), operations: Arc::default() }).unwrap();
+        let paint = doc.artwork.paint.insert(PortableId::random(), PaintSource { domain: extent, raster: Default::default(), base: Some(base), operations: Arc::default() }).unwrap();
         let mut occurrence = Occurrence::new(OccurrenceContent::Paint(paint), "Paint");
         occurrence.opacity = 0.75;
         doc.artwork.occurrences.insert(PortableId::random(), occurrence).unwrap()

@@ -197,7 +197,7 @@ impl WgpuRasterizer {
 
     pub(crate) fn publish_cold_raster(&mut self, target: SourceTarget, data: &Arc<RasterData>) -> Result<(), GpuRasterError> {
         let mask = !self.paint_layers.iter().any(|l| l.id == target);
-        data.validate_storage_index(self.target_extent(target), mask, self.document_color()).map_err(GpuRasterError::Effect)?;
+        data.validate_index(self.target_extent(target), mask, self.document_color()).map_err(GpuRasterError::Effect)?;
         self.restore_raster(target, &RasterData::default(), &RasterData { watercolor: data.watercolor, tiles: Default::default() })?;
         if let Some(native) = &mut self.native_edit { native.backing.insert(target, data.clone()); }
         Ok(())

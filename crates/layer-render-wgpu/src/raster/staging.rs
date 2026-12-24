@@ -35,7 +35,7 @@ struct FrameRoot {target:SourceTarget,revision:u64,published:Option<usize>,resto
 enum Key {
     Frame {color:layer_core::color::DocumentColor,extent:[u32;2],reset:bool,clear_starts:bool,roots:Vec<FrameRoot>,
         required:Vec<(SourceTarget,Vec<[u32;2]>)>,bases:Vec<(SourceTarget,usize,[u32;2])>,outputs:Vec<(SourceTarget,Output)>,
-        growth:Vec<(SourceTarget,[u32;2])>,color_modes:Vec<SourceTarget>,fresh_starts:Vec<(SourceTarget,[u32;2],layer_core::StrokeId)>,restored:Vec<(SourceTarget,TileKey)>,atlases:u64},
+        growth:Vec<(SourceTarget,[u32;2])>,fresh_starts:Vec<(SourceTarget,[u32;2],layer_core::StrokeId)>,restored:Vec<(SourceTarget,TileKey)>,atlases:u64},
     Originals {originals:Vec<(SourceTarget,Vec<[u32;2]>)>,atlases:u64},
     Direct {color:layer_core::color::DocumentColor,target:SourceTarget,extent:[u32;2],before:DataKey,after:DataKey},
 }
@@ -145,7 +145,7 @@ struct Request {target:SourceTarget,extent:[u32;2],before:RasterData,data:Arc<Ra
 impl TargetRestore {
     fn new(r:&mut WgpuRasterizer,request:Request,commit:Option<&paint_transform::PreparedTransformCommit>,restored:&[(SourceTarget,TileKey)])->Result<Self,GpuRasterError> {
         let Request {target,extent,before,data,required,base,replace}=request;
-        data.validate_storage_index(extent,target.is_coverage(),r.document_color()).map_err(GpuRasterError::Effect)?;
+        data.validate_index(extent,target.is_coverage(),r.document_color()).map_err(GpuRasterError::Effect)?;
         let defaults=super::contents::defaults_for(extent,base.as_ref(),None);
         let (before,selected)=if replace {r.select_restore_data(target,&before,&data,&required)}else {(before,RasterData {watercolor:data.watercolor,
             tiles:required.iter().flat_map(|coordinate|super::contents::planes().map(|plane|TileKey {plane,coordinate:*coordinate})).filter_map(|key|data.tiles.get(&key).map(|tile|(key,tile.clone()))).collect()})};
@@ -447,9 +447,6 @@ impl RestorePreflight {
                 owned(target.target,source.output()) || self.growth_keys().binary_search(&(target.target,source.output().coordinate())).is_ok()))
             && r.unreserved_preview_bytes(self)==0
     }
-    pub(crate) fn reencodes_color(&self,target:SourceTarget)->bool {
-        matches!(&self.key,Key::Frame {color_modes,..} if color_modes.contains(&target))
-    }
     pub(crate) fn dependencies(&self)->&[(SourceTarget,Vec<[u32;2]>)] {
         match &self.key {
             Key::Frame {required,..}=>required,
@@ -576,11 +573,11 @@ impl WgpuRasterizer {
     }
     #[allow(clippy::type_complexity)]
     fn raster_outputs(&self,packet:FramePacket<'_>,plans:&[Vec<BrushTile>])
-        ->(Vec<(SourceTarget,Output)>,Vec<SourceTarget>,Vec<(SourceTarget,[u32;2],layer_core::StrokeId)>,Vec<((SourceTarget,u32),paint_transform::Plan)>) {
+        ->(Vec<(SourceTarget,Output)>,Vec<(SourceTarget,[u32;2],layer_core::StrokeId)>,Vec<((SourceTarget,u32),paint_transform::Plan)>) {
         if packet.dab_batches.is_empty() && self.fill_preview.is_none() {
-            return (self.wet_plan.outputs.iter().map(|&(target,c)|(target,Output::Color(c))).collect(),Vec::new(),Vec::new(),Vec::new());
+            return (self.wet_plan.outputs.iter().map(|&(target,c)|(target,Output::Color(c))).collect(),Vec::new(),Vec::new());
         }
-        let mut outputs=BTreeSet::new();let mut color_modes=BTreeSet::new();let mut fresh_starts=BTreeSet::new();let mut transforms=Vec::new();
+        let mut outputs=BTreeSet::new();let mut fresh_starts=BTreeSet::new();let mut transforms=Vec::new();
         let from_persistent=self.preview_from_persistent(packet.dab_batches);
         let rectangular=from_persistent && !Self::sparse_preview(packet.dab_batches);
         let previews:Vec<_>=packet.dab_batches.iter().zip(plans).map(|(batch,tiles)|Self::preview_pages(packet.dab_batches,batch,tiles,packet.scene.target_extent(batch.target))).collect();
@@ -672,8 +669,7 @@ impl WgpuRasterizer {
                 }
             }
             if let DabBatchKind::RasterOperation(index)=batch.kind && let Some(operation)=packet.scene.operations(target).and_then(|operations|operations.get(index as usize)) {
-                if matches!(operation.kind,layer_core::RasterOperationKind::ColorMode(_)) {color_modes.insert(target);}
-                let masking=matches!(operation.kind,layer_core::RasterOperationKind::ColorMode(_)|layer_core::RasterOperationKind::ApplyMask|layer_core::RasterOperationKind::Erase {..});
+                let masking=matches!(operation.kind,layer_core::RasterOperationKind::ApplyMask|layer_core::RasterOperationKind::Erase {..});
                 if matches!(operation.kind,layer_core::RasterOperationKind::Fill {..}|layer_core::RasterOperationKind::Gradient {..}|layer_core::RasterOperationKind::Figure(_)|layer_core::RasterOperationKind::Bake {..}|layer_core::RasterOperationKind::FrequencyDetail {..})
                     || masking {
                     let content=masking.then(||self.content_pages(packet,target,RasterPlane::Color,&outputs));
@@ -698,7 +694,7 @@ impl WgpuRasterizer {
             outputs.insert((target,Output::Companion(c)));
         }
         outputs.extend(self.wet_plan.outputs.iter().map(|&(target,c)|(target,Output::Color(c))));
-        (outputs.into_iter().collect(),color_modes.into_iter().collect(),fresh_starts.into_iter().collect(),transforms)
+        (outputs.into_iter().collect(),fresh_starts.into_iter().collect(),transforms)
     }
     fn content_pages(&self,packet:FramePacket<'_>,target:SourceTarget,plane:RasterPlane,planned:&BTreeSet<(SourceTarget,Output)>)->BTreeSet<[u32;2]> {
         let data=[packet.scene.raster(target),packet.restore_rasters.iter().find(|(id,_)|*id==target).map(|(_,root)|root)].into_iter().flatten()
@@ -1295,7 +1291,7 @@ impl WgpuRasterizer {
                 restore:packet.restore_rasters.iter().find(|(id,_)|id==target).map(|(_,root)|root.identity()),extent:scene.target_extent(*target)})
         }).collect();
         let bases=retained.iter().filter_map(|(target,scene)|scene.paint_base(*target).map(|base|(*target,Arc::as_ptr(base.image.storage()) as usize,base.offset))).collect();
-        let (outputs,color_modes,fresh_starts,transforms)=self.raster_outputs(packet,plans);
+        let (outputs,fresh_starts,transforms)=self.raster_outputs(packet,plans);
         for (target,output) in outputs.iter().filter(|(_,output)|!output.preview()) {required.entry(*target).or_default().insert(output.coordinate());}
         if self.preview_from_persistent(packet.dab_batches) && !Self::sparse_preview(packet.dab_batches) {
             for batch in packet.dab_batches.iter().filter(|batch|preview_batch(batch) && matches!(batch.target,SourceTarget::Paint(_))) {
@@ -1306,7 +1302,7 @@ impl WgpuRasterizer {
         }
         let clear_starts=packet.dab_batches.iter().zip(plans).any(|(batch,tiles)|self.clears_stroke_starts(batch,tiles,packet.scene.target_extent(batch.target)));
         let key=Key::Frame {color:self.document_color(),extent:packet.document_extent,reset,clear_starts,roots,bases,
-            required:required.iter().map(|(target,coordinates)|(*target,coordinates.iter().copied().collect())).collect(),outputs,color_modes,fresh_starts,
+            required:required.iter().map(|(target,coordinates)|(*target,coordinates.iter().copied().collect())).collect(),outputs,fresh_starts,
             growth:self.wet_plan.writes.iter().flat_map(|(&target,writes)|writes.growth.iter().map(move |&coordinate|(target,coordinate))).collect::<BTreeSet<_>>().into_iter().collect(),
             restored:if self.cancels_transform_preview(packet) {self.transforms.as_ref().unwrap().cancel_restores(self)}else {Vec::new()},atlases:originals.atlases};
         if self.restore_preflight.as_ref().is_some_and(|restore|restore.key==key && !restore.consumed && restore.commit.as_ref().is_none_or(|commit|commit.matches(self,packet))) {
@@ -1512,7 +1508,7 @@ mod tests {
         let data=r.native_backing(target).unwrap().clone();
         let key=|required:Vec<[u32;2]>,growth:Vec<(SourceTarget,[u32;2])>,outputs:Vec<(SourceTarget,Output)>|Key::Frame {
             color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),required:vec![(target,required)],
-            outputs,growth,color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0
+            outputs,growth,fresh_starts:Vec::new(),restored:Vec::new(),atlases:0
         };
         r.replace_restore(key(Vec::new(),Vec::new(),Vec::new()),Vec::new(),Vec::new(),None,Vec::new());
         assert_eq!(resident_pages(&r),vec![resident]);
@@ -1560,7 +1556,7 @@ mod tests {
         let (required,grown)=([0,0],[1,0]);
         let outputs=vec![(target,Output::Color(required)),(target,Output::Color(grown))];
         let key=Key::Frame {color,extent,reset:false,clear_starts:false,roots:vec![FrameRoot {target,revision:root.identity(),published:None,restore:None,extent}],bases:Vec::new(),
-            required:vec![(target,vec![required,grown])],outputs:outputs.clone(),growth:vec![(target,grown)],color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0};
+            required:vec![(target,vec![required,grown])],outputs:outputs.clone(),growth:vec![(target,grown)],fresh_starts:Vec::new(),restored:Vec::new(),atlases:0};
         let mut candidate=RestorePreflight::new(&mut r,key,vec![Request {target,extent,before:RasterData::default(),data:Arc::default(),
             required:[required,grown].into_iter().collect(),base:None,replace:false}],Vec::new(),None,Vec::new());
         assert!(candidate.awaits_capture);
@@ -1711,7 +1707,7 @@ mod tests {
         pollster::block_on(r.compilation.prepare_all(startup::SourceKinds::for_descriptor(warm.descriptor).pipelines(&r.scene_pipelines.source))).unwrap();
         let request=|target,data:Arc<RasterData>|Request {target,extent,before:RasterData::default(),data,required:[[0,0]].into_iter().collect(),base:None,replace:true};
         r.replace_restore(Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
-            required:vec![(first,vec![[0,0]]),(second,vec![[0,0]])],outputs:Vec::new(),growth:Vec::new(),color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0},vec![request(first,data(0)),request(second,data(1))],Vec::new(),None,Vec::new());
+            required:vec![(first,vec![[0,0]]),(second,vec![[0,0]])],outputs:Vec::new(),growth:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0},vec![request(first,data(0)),request(second,data(1))],Vec::new(),None,Vec::new());
         let (send,woken)=std::sync::mpsc::channel();
         r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
         let restore=r.restore_preflight.as_ref().unwrap();
@@ -1783,7 +1779,7 @@ mod tests {
     #[test]
     fn a_restore_reserves_only_the_preview_pages_it_lacks() {
         let (mut r,_)=restore_request(2,|color,target,extent,_,_|Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
-            required:vec![(target,vec![[0,0],[1,0]])],outputs:vec![(target,Output::PreviewColor([0,0]))],growth:Vec::new(),color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
+            required:vec![(target,vec![[0,0],[1,0]])],outputs:vec![(target,Output::PreviewColor([0,0]))],growth:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
         let page=Output::PreviewColor([0,0]).bytes(&r,0);
         assert_eq!(r.unreserved_preview_bytes(r.restore_preflight.as_ref().unwrap()),page);
         r.prepare_preview_outputs(r.preview_level).unwrap();
@@ -1814,7 +1810,7 @@ mod tests {
     #[test]
     fn a_refused_restore_group_holds_none_of_its_outputs_and_finishes_once_room_returns() {
         let (mut r,data)=restore_request(2,|color,target,extent,_,_|Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
-            required:vec![(target,vec![[0,0],[1,0]])],outputs:vec![(target,Output::PreviewColor([0,0]))],growth:Vec::new(),color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
+            required:vec![(target,vec![[0,0],[1,0]])],outputs:vec![(target,Output::PreviewColor([0,0]))],growth:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
         let (send,woken)=std::sync::mpsc::channel();
         r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
         let preview=r.unreserved_preview_bytes(r.restore_preflight.as_ref().unwrap());
@@ -1849,7 +1845,7 @@ mod tests {
     #[test]
     fn a_restore_stages_the_pages_of_the_sources_it_admitted_while_the_rest_wait_for_room() {
         let (mut r,data)=restore_request(4,|color,target,extent,_,_|Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
-            required:vec![(target,(0..4).map(|x|[x,0]).collect())],outputs:Vec::new(),growth:Vec::new(),color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
+            required:vec![(target,(0..4).map(|x|[x,0]).collect())],outputs:Vec::new(),growth:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
         let page=r.projected_restore_bytes()/4;
         assert!(r.admit_raster_working(u64::MAX/2,crate::frame_demand::Allowance::Fresh).is_err(),"the lane borrows every working reservation the display can lend");
         let room=r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
@@ -1878,7 +1874,7 @@ mod tests {
     #[test]
     fn a_restore_refused_room_that_never_returns_ends_once_with_a_memory_refusal() {
         let (mut r,_)=restore_request(2,|color,target,extent,_,_|Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
-            required:vec![(target,vec![[0,0],[1,0]])],outputs:Vec::new(),growth:Vec::new(),color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
+            required:vec![(target,vec![[0,0],[1,0]])],outputs:Vec::new(),growth:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
         r.set_preparation_wake(Arc::new(||{}));
         assert!(r.admit_raster_working(u64::MAX/2,crate::frame_demand::Allowance::Fresh).is_err(),"the lane borrows every working reservation the display can lend");
         let room=r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
@@ -1904,7 +1900,7 @@ mod tests {
     fn a_refused_restore_retires_its_display_victims_and_wakes_when_they_settle() {
         use crate::frame_demand::{Input,Outstanding};
         let (mut r,_)=restore_request(2,|color,target,extent,_,_|Key::Frame {color,extent,reset:false,clear_starts:false,roots:Vec::new(),bases:Vec::new(),
-            required:vec![(target,vec![[0,0],[1,0]])],outputs:Vec::new(),growth:Vec::new(),color_modes:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
+            required:vec![(target,vec![[0,0],[1,0]])],outputs:Vec::new(),growth:Vec::new(),fresh_starts:Vec::new(),restored:Vec::new(),atlases:0});
         let (send,woken)=std::sync::mpsc::channel();
         r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
         assert!(r.admit_raster_working(u64::MAX/2,crate::frame_demand::Allowance::Fresh).is_err(),"the lane borrows every working reservation the display can lend");

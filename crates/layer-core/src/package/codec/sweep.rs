@@ -61,6 +61,12 @@ fn save(directory: &Path, name: &str, artwork: &Artwork) {
     std::fs::write(directory.join(name), serialize(&prepare(artwork, true))).unwrap();
 }
 
+fn reductions() -> [crate::color::ColorReduction; 4] {
+    use crate::color::{ColorReduction::*, TwoTone as Tones, TwoToneColors::*};
+    let tones = |colors| TwoTone(Tones {threshold:0.25, alpha_threshold:0.75, colors});
+    [Grayscale, tones(BlackWhite), tones(Black), tones(White)]
+}
+
 pub(super) fn generate(directory: &Path) {
     let mut filters = Artwork::new([64;2]).unwrap();
     let mut definitions: Vec<_> = crate::bundled_effect_catalog().filters().iter().collect();
@@ -107,6 +113,11 @@ pub(super) fn generate(directory: &Path) {
         let object = layers.objects.insert(PortableId::random(), object).unwrap();
         let source = occurrence(&mut layers, OccurrenceContent::Objects(object), &format!("Source channels and {}", blend.label()));
         layers.occurrences.get_mut(source).unwrap().blend = blend;
+    }
+    for reduction in reductions() {
+        let paint = layers.paint.insert(PortableId::random(), PaintSource {domain:[64;2], raster:Default::default(), base:None, operations:Default::default()}).unwrap();
+        let reduced = occurrence(&mut layers, OccurrenceContent::Paint(paint), "Color reduction");
+        layers.occurrences.get_mut(reduced).unwrap().color_reduction = Some(reduction);
     }
     {
         use crate::authored::vector::*;
@@ -225,7 +236,7 @@ pub(super) fn check(directory: &Path) {
         let values: Vec<_> = source.iter().filter(|record| record["type"] == descriptor.type_id).map(|record| &record["data"]).collect();
         assert!(!values.is_empty(), "missing record kind: {}", descriptor.type_id);
         for field in descriptor.data_fields {
-            if matches!((descriptor.type_id, *field), ("capy.coverage-source/2", "material") | ("capy.lut3d/1", "title")) { continue; }
+            if matches!((descriptor.type_id, *field), ("capy.paint-source/2", "color_mode") | ("capy.coverage-source/2", "material") | ("capy.lut3d/1", "title")) { continue; }
             let present = if (descriptor.type_id, *field) == ("capy.effect/2", "program") {
                 private.iter().any(|record| record["type"] == descriptor.type_id && record["data"].get(*field).is_some())
             } else { values.iter().any(|value| value.get(*field).is_some()) };
@@ -276,10 +287,10 @@ pub(super) fn check(directory: &Path) {
         match record["type"].as_str().unwrap() {
             "capy.occurrence/3" => {
                 add("layer blend", data.get("blend").cloned().unwrap_or_else(|| wire::encode_layer_blend(crate::LayerBlend::Normal)));
+                if let Some(value) = data.get("color_reduction") { add("color reduction", value.clone()); }
                 if let Some(value) = data.get("attachment") { add("attachment", value.clone()); }
             },
             "capy.paint-source/2" => {
-                add("layer color mode", data["color_mode"].clone());
                 if let Some(base) = data.get("base") { add("paint base policy", base.get("policy").cloned().unwrap_or(json!("source_profile"))); }
             },
             "capy.composition/2" => {
@@ -305,7 +316,7 @@ pub(super) fn check(directory: &Path) {
     let require = |label: &str, value: Value| assert!(seen.get(label).is_some_and(|values| values.contains(&value.to_string())), "missing {label}: {value}");
     for blend in crate::LayerBlend::ALL { require("layer blend", wire::encode_layer_blend(blend)); }
     for value in ["clip","effect"] { require("attachment", json!(value)); }
-    for value in [crate::color::LayerColorMode::FullColor,crate::color::LayerColorMode::Grayscale,crate::color::LayerColorMode::TwoTone] { require("layer color mode", serde_json::to_value(value).unwrap()); }
+    for value in reductions() { require("color reduction", serde_json::to_value(value).unwrap()); }
     for space in RgbSpace::ALL { require("composition profile", wire::encode_rgb_space(space)); require("source profile", wire::encode_rgb_space(space)); }
     for depth in [SampleDepth::U8,SampleDepth::U16,SampleDepth::F16,SampleDepth::F32] { require("composition depth", wire::encode_depth(depth)); require("source depth", wire::encode_depth(depth)); }
     for space in crate::BlendSpace::ALL { require("blend space", wire::encode_blend_space(space)); }

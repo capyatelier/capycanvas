@@ -579,7 +579,7 @@ impl PaintTransforms {
                 if !native && capacity.is_some() && state.native_retirement_pending() {continue;}
                 if let Some(level) = level.filter(|_| !native) {
                     if let Some(capacity)=capacity {
-                        let result=state.prepare_fine_input(r,extent,crate::scene::page_phase(scene.target_offset(entry.target)),entry.selection.as_ref(),capacity);
+                        let result=state.prepare_fine_input(r,extent,crate::scene::page_phase(scene.target_offset(entry.target)),crate::color_tone(scene,entry.target),entry.selection.as_ref(),capacity);
                         state.account();
                         result?;
                     } else {
@@ -2417,7 +2417,8 @@ impl ImageTransformState {
         selection: Option<&layer_core::Selection>, layer: Option<(SceneView<'_>, SourceTarget)>, extent: [u32; 2], level: u32,
     ) -> Result<(), GpuRasterError> {
         if !self.reducible() {return Ok(());}
-        if self.reduced.as_ref().is_none_or(|input|input.level>level) {
+        let tone=layer.map_or(0,|(scene,target)|crate::color_tone(scene,target));
+        if self.reduced.as_ref().is_none_or(|input|input.level>level || input.tone!=tone) {
             let phase=layer.map_or([0;2],|(scene,target)|crate::scene::page_phase(scene.target_offset(target)));
             let (pages,windows)=self.display_windows(selection,extent,phase);
             let needed=snapshot::DisplayInputs::plans(extent,phase,level,windows).into_iter().flatten()
@@ -2427,7 +2428,7 @@ impl ImageTransformState {
             let reservation=r.admit_display(None,crate::residency::Class::Visible,extra,crate::frame_demand::Allowance::Fresh)
                 .map_err(crate::frame_demand::Waiting::error)?;
             self.reduced=None;
-            let mut input=snapshot::DisplayInputs::new(r,level,extent,phase,windows);
+            let mut input=snapshot::DisplayInputs::new(r,level,extent,phase,tone,windows);
             input.pending=Some(pages);
             self.reduced=Some(input);
             drop(reservation);
@@ -2475,8 +2476,8 @@ impl ImageTransformState {
             let input=self.reduced.as_mut().unwrap();
             let fine=input.fine.as_mut().unwrap();
             let index=fine.assign(coordinate)?;
-            let kept=input.kept.is_some();
-            if !kept && let Some(tile)=snapshot.original_page(r,coordinate,encoder)?.map(crate::source_access::Sampled::uncertified)
+            let (kept,tone)=(input.kept.is_some(),input.tone);
+            if !kept && tone==0 && let Some(tile)=snapshot.original_page(r,coordinate,encoder)?.map(crate::source_access::Sampled::uncertified)
                 && tile.texture.format()==wgpu::TextureFormat::Rgba32Float {
                 let origin=fine.origin(index,0);
                 encoder.copy_texture_to_texture(tile.texture.as_image_copy(),wgpu::TexelCopyTextureInfo {
@@ -2488,7 +2489,7 @@ impl ImageTransformState {
                 for (part,plane) in std::iter::once((pixel_transform::Part::Selected,0))
                     .chain(kept.then_some((pixel_transform::Part::Kept,1))) {
                     self.color.encode_identity_display_scratch(&r.device,&mut r.uploads,encoder,pixel_transform::IdentityDisplay {
-                        target:&fine.view,source:&source,bounds:snapshot.source_bounds(),coordinate,origin:fine.origin(index,plane),extent,part})?;
+                        target:&fine.view,source:&source,bounds:snapshot.source_bounds(),coordinate,origin:fine.origin(index,plane),extent,part,tone})?;
                 }
             }
             fine.written(index,encoder);
@@ -2496,9 +2497,9 @@ impl ImageTransformState {
         }
         if pending {Err(GpuRasterError::NotReady)} else {Ok(())}
     }
-    fn prepare_fine_input(&mut self,r:&WgpuRasterizer,extent:[u32;2],phase:[u32;2],selection:Option<&layer_core::Selection>,capacity:usize)->Result<(),GpuRasterError> {
+    fn prepare_fine_input(&mut self,r:&WgpuRasterizer,extent:[u32;2],phase:[u32;2],tone:u32,selection:Option<&layer_core::Selection>,capacity:usize)->Result<(),GpuRasterError> {
         let kept=keeps_pixels(selection,self.sources[0].as_ref().unwrap().bounds);
-        if self.reduced.as_ref().is_some_and(|input|input.phase==phase && input.kept.is_some()==kept
+        if self.reduced.as_ref().is_some_and(|input|input.phase==phase && input.tone==tone && input.kept.is_some()==kept
             && input.fine.as_ref().is_some_and(|fine|fine.capacity==capacity)) {return Ok(());}
         self.fine_progress.clear();
         if self.reduced.as_ref().is_some_and(|input|input.fine.is_some()) {
@@ -2506,7 +2507,7 @@ impl ImageTransformState {
             return Err(GpuRasterError::NotReady);
         }
         let (pages,windows)=self.display_windows(selection,extent,phase);
-        let reuse=self.reduced.as_ref().is_some_and(|input|input.level==1 && input.pending.is_none() && input.phase==phase && input.kept.is_some()==kept);
+        let reuse=self.reduced.as_ref().is_some_and(|input|input.level==1 && input.pending.is_none() && input.phase==phase && input.tone==tone && input.kept.is_some()==kept);
         let fine_needed=fine::FineInputs::bytes(capacity,kept);
         let needed=if reuse {fine_needed} else {
             snapshot::DisplayInputs::plans(extent,phase,1,windows).into_iter().flatten()
@@ -2521,7 +2522,7 @@ impl ImageTransformState {
             let input=self.reduced.as_mut().unwrap();
             let mut fine=fine::FineInputs::new(r,capacity,kept,input.storage_bytes(),Default::default())?;
             fine.complete=true;input.level=0;input.fine=Some(fine);
-        } else {self.reduced=Some(snapshot::DisplayInputs::new_fine(r,extent,phase,windows,capacity,pages)?);}
+        } else {self.reduced=Some(snapshot::DisplayInputs::new_fine(r,extent,phase,tone,windows,capacity,pages)?);}
         drop(reservation);
         self.account();
         Ok(())
@@ -2574,8 +2575,8 @@ impl ImageTransformState {
         let phase = reduced.phase;
         let local = page.window_local(PixelRect::new(phase[0], phase[1], u32::MAX, u32::MAX)).intersect(PixelRect::full(extent));
         let image = match page_parts(reduced.kept.is_some(), selection, snapshot.bounds, self.plan.cut, extent, phase, page) {
-            [true, false] => Some(&mut reduced.image),
-            [false, true] => reduced.kept.as_mut(),
+            [true, false] if reduced.tone == 0 => Some(&mut reduced.image),
+            [false, true] if reduced.tone == 0 => reduced.kept.as_mut(),
             _ => None,
         };
         if let Some(image) = image {
@@ -2593,14 +2594,15 @@ impl ImageTransformState {
             if written { image.reduce_scratch(&r.device, pipelines, encoder, [page.min_x() / PAGE_SIZE, page.min_y() / PAGE_SIZE])?; }
             return Ok(());
         }
-        let parts = [(pixel_transform::Part::Selected, &reduced.image), (pixel_transform::Part::Kept, reduced.kept.as_ref().unwrap())]
-            .map(|(part, image)| (part, image.view.clone(), image.plan.bounds));
+        let parts = std::iter::once((pixel_transform::Part::Selected, &reduced.image)).chain(reduced.kept.iter().map(|image| (pixel_transform::Part::Kept, image)))
+            .map(|(part, image)| (part, image.view.clone(), image.plan.bounds)).collect::<Vec<_>>();
         let display = pixel_transform::DisplayLevel {
             side: 1 << level,
             opacity: 1.,
             extent,
             backdrop: [0.; 4],
             encode: false,
+            tone: reduced.tone,
         };
         parts.iter().try_for_each(|(part, view, window)| self.draw_exact(r, encoder, phase, page, (view, *window), display, *part))
     }
@@ -2745,7 +2747,7 @@ mod prepared_region_tests {
         let doc=crate::layer_tests::placement::paint_document([64;2],"Transform");
         let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         r.ensure_document_metadata([64;2],doc.scene()).unwrap();
-        let input=snapshot::DisplayInputs::new(&r,0,[64;2],[0;2],[PixelRect::full([64;2]),PixelRect::EMPTY]);
+        let input=snapshot::DisplayInputs::new(&r,0,[64;2],[0;2],0,[PixelRect::full([64;2]),PixelRect::EMPTY]);
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         {let _pass=encoder.color_pass("prepared transform input",&input.image.view,wgpu::LoadOp::Clear(wgpu::Color {r:1.,g:0.,b:0.,a:1.}));}
         encoder.submit(&r.queue);crate::test_support::complete(&r);
@@ -2762,7 +2764,7 @@ mod prepared_region_tests {
             transform:layer_core::ImageTransform {placement:layer_core::LayerPlacement {mesh:Some(Arc::new(mesh)),..Default::default()},..Default::default()}});
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         let region=transforms.prepare_region(r,&mut encoder,target,layer_core::Affine::IDENTITY,destination,
-            pixel_transform::DisplayLevel {side:1,extent:[64;2],opacity:1.,backdrop:[0.;4],encode:false},
+            pixel_transform::DisplayLevel {side:1,extent:[64;2],opacity:1.,backdrop:[0.;4],encode:false,tone:0},
             display_mips::Plan::at([64;2],0),PixelRect::full([64;2]).into(),0).unwrap();
         assert_eq!(encoder.pass_count(),0);
         r.transforms=Some(transforms);region

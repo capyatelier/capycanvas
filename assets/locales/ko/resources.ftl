@@ -666,7 +666,8 @@ resources-layer-add-filter = 필터 추가
 resources-layer-color-mode = 색상 모드
 resources-layer-color-full = 전체 색상
 resources-layer-color-gray = 회색조
-resources-layer-color-two-tone = 2계조(흑백)
+resources-layer-color-two-tone = 2계조
+resources-layer-color-threshold = 색상 임계값
 
 resources-filter-brightness-to-opacity = 밝기를 불투명도로
 resources-filter-paper = 종이

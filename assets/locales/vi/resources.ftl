@@ -550,7 +550,8 @@ resources-layer-add-filter = Thêm bộ lọc
 resources-layer-color-mode = Chế độ màu
 resources-layer-color-full = Đầy đủ màu
 resources-layer-color-gray = Thang xám
-resources-layer-color-two-tone = Hai tông (đen và trắng)
+resources-layer-color-two-tone = Hai tông
+resources-layer-color-threshold = Ngưỡng màu
 
 resources-filter-brightness-to-opacity = Độ sáng thành độ đục
 resources-filter-paper = Giấy

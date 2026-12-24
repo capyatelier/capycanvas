@@ -11,7 +11,6 @@ const shaderRoot = join(root, 'crates/layer-render-wgpu/src');
 const parts = await Promise.all([
   readFile(join(shaderRoot, 'paper_sample.wgsl'), 'utf8'),
   readFile(join(shaderRoot, 'selection_clip.wgsl'), 'utf8'),
-  readFile(join(shaderRoot, 'native_tiles/color_mode.wgsl'), 'utf8'),
   readFile(join(shaderRoot, 'watercolor/sim.wgsl'), 'utf8'),
   readFile(join(shaderRoot, 'watercolor/ribbon.wgsl'), 'utf8'),
 ]);

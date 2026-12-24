@@ -62,9 +62,8 @@ pub fn layer_has_stored_pixels(rec: &LayerRecord) -> bool {
         .any(|c| c.id >= 0 && c.compression.is_some())
 }
 
-pub fn empty_paint_source(canvas_size: [u32; 2], plan: &PsdColorPlan) -> PaintSource {
+pub fn empty_paint_source(canvas_size: [u32; 2]) -> PaintSource {
     PaintSource {
-        color_mode: plan.layer_color_mode,
         domain: canvas_size,
         raster: RasterRevision::default(),
         base: None,
@@ -106,7 +105,7 @@ pub fn decode_layer_paint_source(
         Ok((w, h)) if w > 0 && h > 0 => (w, h),
         _ => {
             return Ok(DecodedLayerPixels {
-                paint: empty_paint_source(canvas_size, plan),
+                paint: empty_paint_source(canvas_size),
                 offset: [0, 0],
                 had_pixels: false,
                 smart_filter_mask_unavailable,
@@ -152,7 +151,7 @@ pub fn decode_layer_paint_source(
     let offset = [i64::from(rec.rect.left), i64::from(rec.rect.top)];
     if !offsets::admitted(offset) {
         return Ok(DecodedLayerPixels {
-            paint: empty_paint_source(canvas_size, plan),
+            paint: empty_paint_source(canvas_size),
             offset: [0, 0],
             had_pixels: false,
             smart_filter_mask_unavailable,
@@ -173,7 +172,6 @@ pub fn decode_layer_paint_source(
 
     Ok(DecodedLayerPixels {
         paint: PaintSource {
-            color_mode: plan.layer_color_mode,
             domain: [w as u32, h as u32],
             raster,
             base: None,
@@ -276,7 +274,7 @@ fn try_decode_smart_filtered_layer(
     };
     let (uw_unfilt, uh_unfilt) = unfilt_rect.size().unwrap_or((0, 0));
 
-    let descriptor = plan.layer_color_mode.descriptor(plan.document_color);
+    let descriptor = RasterPlane::Color.descriptor(plan.document_color);
     let bpp = descriptor
         .bytes_per_pixel()
         .ok_or_else(|| PsdImportError::DocumentValidation("Invalid pixel descriptor".into()))?;
@@ -448,7 +446,6 @@ fn try_decode_smart_filtered_layer(
 
     Ok(Some(DecodedLayerPixels {
         paint: PaintSource {
-            color_mode: plan.layer_color_mode,
             domain: [uw as u32, uh as u32],
             raster: RasterRevision::backed(raster),
             base: None,
@@ -509,7 +506,7 @@ fn encode_planes_to_raster(
     budget_bytes: u64,
     cancelled: &AtomicBool,
 ) -> Result<RasterRevision, PsdImportError> {
-    let descriptor = plan.layer_color_mode.descriptor(plan.document_color);
+    let descriptor = RasterPlane::Color.descriptor(plan.document_color);
     let bpp = descriptor
         .bytes_per_pixel()
         .ok_or_else(|| PsdImportError::DocumentValidation("Invalid pixel descriptor".into()))?;
@@ -831,8 +828,7 @@ fn convert_row_for_paint(
                     let i = row_start + x;
                     let a = alpha_plane.map_or(255, |p| p[i]);
                     let g = unmatte_u8_val(color_planes[0][i], a);
-                    out[x * 2] = g;
-                    out[x * 2 + 1] = a;
+                    out[x * 4..x * 4 + 4].copy_from_slice(&[g, g, g, a]);
                 }
             }
             16 => {
@@ -840,9 +836,10 @@ fn convert_row_for_paint(
                     let i = (row_start + x) * 2;
                     let a = alpha_plane.map_or(u16::MAX, |p| u16::from_be_bytes([p[i], p[i + 1]]));
                     let g = unmatte_u16_val(u16::from_be_bytes([color_planes[0][i], color_planes[0][i + 1]]), a);
-                    let o = x * 4;
-                    out[o..o + 2].copy_from_slice(&g.to_le_bytes());
-                    out[o + 2..o + 4].copy_from_slice(&a.to_le_bytes());
+                    for (c, v) in [g, g, g, a].into_iter().enumerate() {
+                        let o = x * 8 + c * 2;
+                        out[o..o + 2].copy_from_slice(&v.to_le_bytes());
+                    }
                 }
             }
             32 => {
@@ -855,9 +852,10 @@ fn convert_row_for_paint(
                     let a = alpha_plane.map_or(1.0, read_f).clamp(0.0, 1.0);
                     let g = unmatte_f32_val(read_f(color_planes[0]), a);
                     let g = if g.is_finite() { g } else { 0.0 };
-                    let o = x * 8;
-                    out[o..o + 4].copy_from_slice(&g.to_le_bytes());
-                    out[o + 4..o + 8].copy_from_slice(&a.to_le_bytes());
+                    for (c, v) in [g, g, g, a].into_iter().enumerate() {
+                        let o = x * 16 + c * 4;
+                        out[o..o + 4].copy_from_slice(&v.to_le_bytes());
+                    }
                 }
             }
             other => return Err(PsdImportError::UnsupportedDepth(other)),
@@ -919,34 +917,7 @@ fn convert_row_for_paint(
             decoder
                 .decode_pixels(scratch_in, scratch_lin)
                 .map_err(PsdImportError::UnsupportedColorProfile)?;
-            let weights = target.to_xyz()[1];
-            match plan.document_color.depth {
-                SampleDepth::U8 => {
-                    for (x, px) in scratch_lin.iter().enumerate() {
-                        let lin = f64::from(px[0]) * weights[0]
-                            + f64::from(px[1]) * weights[1]
-                            + f64::from(px[2]) * weights[2];
-                        let enc = (target.encode(lin.max(0.0)).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        let a = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        out[x * 2] = enc;
-                        out[x * 2 + 1] = a;
-                    }
-                }
-                SampleDepth::U16 => {
-                    for (x, px) in scratch_lin.iter().enumerate() {
-                        let lin = f64::from(px[0]) * weights[0]
-                            + f64::from(px[1]) * weights[1]
-                            + f64::from(px[2]) * weights[2];
-                        let enc =
-                            (target.encode(lin.max(0.0)).clamp(0.0, 1.0) * 65535.0).round() as u16;
-                        let a = (px[3].clamp(0.0, 1.0) * 65535.0).round() as u16;
-                        let o = x * 4;
-                        out[o..o + 2].copy_from_slice(&enc.to_le_bytes());
-                        out[o + 2..o + 4].copy_from_slice(&a.to_le_bytes());
-                    }
-                }
-                _ => return Err(PsdImportError::UnsupportedDepth(depth)),
-            }
+            encode_linear_rgba_row(scratch_lin, *target, plan.document_color.depth, out);
         }
         PixelConverter::IccCmykToWorking { decoder, target } => {
             let bps = if depth == 16 { 2 } else { 1 };
@@ -1491,14 +1462,8 @@ pub fn decode_saved_composite(
     let mut builder = SourceBuilder::new([file.header.width, file.header.height], interpretation, max_bytes)
         .map_err(PsdImportError::DocumentValidation)?;
 
-    let paint_bpp = plan
-        .layer_color_mode
-        .descriptor(plan.document_color)
-        .bytes_per_pixel()
-        .unwrap_or(4);
     let rgba_bpp = plan.document_color.depth.bytes() * 4;
-    let mut row_paint = vec![0u8; width * paint_bpp];
-    let mut row_rgba = vec![0u8; width * rgba_bpp];
+    let mut row = vec![0u8; width * rgba_bpp];
     let mut scratch_in = Vec::new();
     let mut scratch_lin = Vec::new();
 
@@ -1513,20 +1478,11 @@ pub fn decode_saved_composite(
             y,
             plan,
             planes.unmatte_white,
-            &mut row_paint,
+            &mut row,
             &mut scratch_in,
             &mut scratch_lin,
         )?;
-        if paint_bpp == rgba_bpp {
-            builder
-                .push_row(&row_paint)
-                .map_err(PsdImportError::DocumentValidation)?;
-        } else {
-            expand_gray_alpha_to_rgba(&row_paint, plan.document_color.depth, width, &mut row_rgba);
-            builder
-                .push_row(&row_rgba)
-                .map_err(PsdImportError::DocumentValidation)?;
-        }
+        builder.push_row(&row).map_err(PsdImportError::DocumentValidation)?;
     }
 
     let image = builder
@@ -1537,19 +1493,6 @@ pub fn decode_saved_composite(
         color: plan.document_color,
         blend: plan.blend_space,
     }))
-}
-
-fn expand_gray_alpha_to_rgba(src: &[u8], depth: SampleDepth, width: usize, dst: &mut [u8]) {
-    let step = depth.bytes();
-    for x in 0..width {
-        let g = &src[x * 2 * step..(x * 2 + 1) * step];
-        let a = &src[(x * 2 + 1) * step..(x * 2 + 2) * step];
-        let o = x * 4 * step;
-        dst[o..o + step].copy_from_slice(g);
-        dst[o + step..o + 2 * step].copy_from_slice(g);
-        dst[o + 2 * step..o + 3 * step].copy_from_slice(g);
-        dst[o + 3 * step..o + 4 * step].copy_from_slice(a);
-    }
 }
 
 pub fn decode_flattened_paint_source(
@@ -1593,7 +1536,6 @@ pub fn decode_flattened_paint_source(
         cancelled,
     )?;
     Ok(PaintSource {
-        color_mode: plan.layer_color_mode,
         domain: [file.header.width, file.header.height],
         raster,
         base: None,
@@ -1675,7 +1617,7 @@ fn pack_rgba8_to_paint_source(
     plan: &PsdColorPlan,
     cancelled: &AtomicBool,
 ) -> Result<PaintSource, PsdImportError> {
-    let descriptor = plan.layer_color_mode.descriptor(plan.document_color);
+    let descriptor = RasterPlane::Color.descriptor(plan.document_color);
     let tiles_x = width.div_ceil(TILE_SIZE as usize);
     let tiles_y = height.div_ceil(TILE_SIZE as usize);
     let mut raster = RasterData::default();
@@ -1715,7 +1657,6 @@ fn pack_rgba8_to_paint_source(
         }
     }
     Ok(PaintSource {
-        color_mode: plan.layer_color_mode,
         domain: [width as u32, height as u32],
         raster: RasterRevision::backed(raster),
         base: None,

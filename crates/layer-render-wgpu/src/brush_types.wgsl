@@ -16,7 +16,7 @@ struct Style {
     contact_c: vec4<f32>,
     bristles: vec4<f32>,
     bristle_streak: vec4<f32>,
-    color_mode: vec4<f32>,
+    stable_blender: vec4<f32>,
     grain_axes: vec4<f32>,
     contact_d: vec4<f32>,
     bristle_clumps: vec4<f32>,

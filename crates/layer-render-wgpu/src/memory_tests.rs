@@ -466,7 +466,7 @@ fn a_private_capture_refused_beside_a_live_stroke_leaves_the_strokes_lane_alone(
     let texture = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
     let tile = layer_core::raster::RasterTile::pending(layer_core::raster::RasterPlane::Color.descriptor(r.document_color()));
     let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
-    let refused = r.encode_private_tiles(vec![(texture, tile, layer_core::color::LayerColorMode::FullColor)], &mut encoder);
+    let refused = r.encode_private_tiles(vec![(texture, tile)], &mut encoder);
     assert!(refused.is_err(), "the private capture finds no room");
     assert!(!r.lane_exhausted() && !r.lane_waits(), "a private capture's miss neither ends nor holds the live stroke's lane");
 }

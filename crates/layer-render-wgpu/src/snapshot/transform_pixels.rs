@@ -48,7 +48,7 @@ impl SnapshotGpu {
         let mut empty = std::collections::BTreeMap::new();
         for &(plane,_) in &placements {
             if plane == RasterPlane::Mask && plan.coverage.and_then(|h| scene.view().coverage(h)).map_or(0., |c| c.default_coverage) != 0. { continue; }
-            let descriptor = plane.descriptor_for(snapshot.color(), scene.view().color_mode(target));
+            let descriptor = plane.descriptor(snapshot.color());
             let tile = layer_core::raster::TileBlob::encode(descriptor, &vec![0; descriptor.byte_len([PAGE_SIZE; 2]).unwrap()])?;
             let bytes = tile.read_compressed().await?;
             empty.insert(plane, tile.content_digest_bytes_on_worker(&bytes)?);

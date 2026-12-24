@@ -420,7 +420,7 @@ mod tests {
         let mut entries = Vec::with_capacity(layer_color::photo::MAX_ANIMATION_FRAMES + 1);
         for i in 0..=layer_color::photo::MAX_ANIMATION_FRAMES {
             let paint = artwork.paint.insert(layer_core::PortableId::random(), layer_core::authored::PaintSource {
-                color_mode: Default::default(), domain: [1, 1], raster: Default::default(),
+                domain: [1, 1], raster: Default::default(),
                 base: Some(layer_core::authored::PaintBase::new(source.clone().into())), operations: Default::default(),
             }).unwrap();
             let occ = artwork.occurrences.insert(layer_core::PortableId::random(),

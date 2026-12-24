@@ -107,7 +107,7 @@ fn recursive_gradual_carries_bytes_across_runs() {
 fn feedback_lift_with_prediction_matches_one_packet() {
     let extent = [64, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
     let dabs = trail();
     let expected = sample(direct(), &dabs, None);
@@ -145,7 +145,7 @@ fn feedback_lift_with_prediction_matches_one_packet() {
 fn feedback_cancel_restores_a_nonempty_target() {
     let extent = [64, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
     let id = target(&doc);
     let base = hit([0., 0., 1.], 0.25, 1.);

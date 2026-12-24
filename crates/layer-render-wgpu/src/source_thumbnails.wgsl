@@ -23,7 +23,7 @@ fn horizontal(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var x = low; x < high; x++) {
             let weight = max(0., min(span.y, f32(x + 1)) - max(span.x, f32(x)));
             let p = vec2<i32>(x, i32(gid.y));
-            let value = textureLoad(pixels, p, 0);
+            let value = color_tone(textureLoad(pixels, p, 0), tile.options.z, WORKING_LUMA);
             sum += value * weight;
         }
     }

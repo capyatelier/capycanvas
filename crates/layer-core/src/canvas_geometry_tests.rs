@@ -1047,10 +1047,9 @@ fn cmyk_source(extent: [u32; 2]) -> color::source::SourceImage {
 fn resampled_photos_fold_into_paint_unless_their_own_samples_can_keep_their_interpretation() {
     let resize = CanvasGeometry::resize([512, 256], [256, 128], Interpolation::Bicubic);
     type PhotoChange = fn(&mut Document);
-    let cases: [(&str, PhotoChange); 3] = [
+    let cases: [(&str, PhotoChange); 2] = [
         ("CMYK", |doc| fixture::paint_mut(doc, "Photo").base = Some(PaintBase::new(Arc::new(cmyk_source([300, 200])).into()))),
         ("working pixels", |doc| fixture::paint_mut(doc, "Photo").base.as_mut().unwrap().policy = PaintBasePolicy::WorkingPixels),
-        ("grayscale layer", |doc| fixture::paint_mut(doc, "Photo").color_mode = color::LayerColorMode::Grayscale),
     ];
     for (what, change) in cases {
         let (mut doc, photo) = with_photo();

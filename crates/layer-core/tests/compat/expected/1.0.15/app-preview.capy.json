@@ -8,7 +8,6 @@
     "objects": [
       {
         "data": {
-          "color_mode": "full_color",
           "domain": {
             "size": [
               768,
@@ -50,7 +49,6 @@
       },
       {
         "data": {
-          "color_mode": "full_color",
           "domain": {
             "size": [
               768,

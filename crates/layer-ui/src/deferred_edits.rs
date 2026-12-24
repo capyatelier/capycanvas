@@ -161,7 +161,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | LayerMaskEnabled | FrequencySeparation | SimplifyPaths | CanvasSize | ImageSize)).then_some(Writes),
         UiAction::Layer { action } => match action {
             LayerAction::DuplicateSelected | LayerAction::Duplicate { .. } => Some(Reads),
-            LayerAction::Flatten | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. } | LayerAction::ColorMode { .. }
+            LayerAction::Flatten | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. }
                 | LayerAction::ApplyMask { .. } | LayerAction::FillSelection | LayerAction::RepairSourceProfile { .. }
                 | LayerAction::DeleteSelected | LayerAction::Delete { .. } => Some(Writes),
             LayerAction::CloseOpacity { .. } | LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
@@ -227,7 +227,7 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
                 vec![handle]
             }
         }
-        UiAction::Layer { action: LayerAction::RasterizeSource { id } | LayerAction::ColorMode { id, .. } | LayerAction::ApplyMask { id }
+        UiAction::Layer { action: LayerAction::RasterizeSource { id } | LayerAction::ApplyMask { id }
             | LayerAction::RepairSourceProfile { id } | LayerAction::Delete { id } } => vec![occurrence_handle(*id).ok()?],
         _ => return None,
     };

@@ -514,10 +514,10 @@ fn canonical_paint(
     color: layer_core::color::DocumentColor,
 ) -> NativePaint {
     use crate::native_tiles::{NativeTileEncoder, NativeTileRequest};
-    use layer_core::color::{SampleDepth, AlphaAssociation, LayerColorMode};
+    use layer_core::color::{SampleDepth, AlphaAssociation};
     let transfer = r.prepare_native_transfer(color.space).unwrap();
     let encoder = NativeTileEncoder::with_device(&r.device);
-    pollster::block_on(r.compilation.prepare_all(encoder.pipelines_for_depth(color.depth,false))).unwrap();
+    pollster::block_on(r.compilation.prepare_all(encoder.pipelines_for_depth(color.depth))).unwrap();
     let format = match color.depth {
         SampleDepth::U8 => wgpu::TextureFormat::Rgba8Uint,
         SampleDepth::U16 | SampleDepth::F16 => wgpu::TextureFormat::Rgba16Uint,
@@ -530,10 +530,8 @@ fn canonical_paint(
             let canonical = crate::test_support::page_texture(r, wgpu::TextureFormat::Rgba32Float);
             let request = NativeTileRequest {
                 working: &working,
-                encoded: (&output).into(),
+                encoded: &output,
                 canonical: &canonical,
-                mode: LayerColorMode::FullColor,
-                space: color.space,
                 transfer: &transfer,
                 depth: color.depth,
                 alpha: AlphaAssociation::Straight,

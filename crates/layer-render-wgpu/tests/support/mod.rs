@@ -165,7 +165,7 @@ pub fn named_occurrence(doc: &Document, name: &str) -> OccurrenceHandle {
 }
 
 pub fn add_paint(doc: &mut Document, name: &str, index: usize) -> OccurrenceHandle {
-    let source = RecordChange::insert(&doc.artwork.paint, PaintSource { color_mode: Default::default(),
+    let source = RecordChange::insert(&doc.artwork.paint, PaintSource {
         domain: doc.composition().size, raster: Default::default(), base: None, operations: Default::default(),
     });
     let occurrence = RecordChange::insert(&doc.artwork.occurrences,

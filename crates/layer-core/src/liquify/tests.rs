@@ -55,7 +55,6 @@ fn source_and_alpha_lock_changes_start_from_current_pixels() {
         assert!(state.compatible(&paint, locked));
         for changed in [
             { let mut changed = paint.clone(); changed.domain[0] += 1; changed },
-            { let mut changed = paint.clone(); changed.color_mode = crate::color::LayerColorMode::Grayscale; changed },
             { let mut changed = paint.clone(); changed.base = Some(PaintBase::new(crate::color::source::rgba8_source([64; 2], |_, _| [1, 2, 3, 255]).into())); changed },
         ] {
             assert!(!state.compatible(&changed, locked));

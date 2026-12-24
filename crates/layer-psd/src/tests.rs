@@ -6,7 +6,7 @@ use crate::{
 use layer_core::{
     Attachment, BlendSpace, LayerBlend, MemoryBudget, OccurrenceContent, ResolutionUnit,
     authored::vector::{PaintEntry, ShapeKind},
-    color::{ColorProfile, LayerColorMode, RgbSpace, SampleDepth},
+    color::{ColorProfile, ColorReduction, RgbSpace, SampleDepth},
     raster::{RasterPlane, TILE_SIZE, TileKey},
 };
 use psd_format::{
@@ -594,10 +594,11 @@ fn depths_16bit_full_range_gray_and_32bit_float_hdr_preserve_values() {
     let OccurrenceContent::Paint(g_ph) = g_occ.content else {
         panic!("expected paint");
     };
-    assert_eq!(
-        out_gray.document.artwork.paint.get(g_ph).unwrap().color_mode,
-        LayerColorMode::Grayscale
-    );
+    assert_eq!(g_occ.color_reduction, Some(ColorReduction::Grayscale));
+    let gray = out_gray.document.artwork.paint.get(g_ph).unwrap().raster.wait_data().unwrap();
+    let tile = gray.tiles.values().next().unwrap().wait_backing().unwrap().decode_on_worker().unwrap();
+    let samples: Vec<u16> = tile[..16].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    assert_eq!(samples, [50000, 50000, 50000, 65535, 10000, 10000, 10000, 32768]);
 
     let hdr_header = Header {
         version: Version::Psd,

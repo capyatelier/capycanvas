@@ -440,7 +440,7 @@ impl CanvasRenderer for Recorder {
             if revision.try_data().is_none() {
                 use layer_core::raster::*;
                 let plane = if target.is_coverage() { RasterPlane::Mask } else { RasterPlane::Color };
-                let descriptor = plane.descriptor_for(self.document_color(), packet.scene.color_mode(target));
+                let descriptor = plane.descriptor(self.document_color());
                 let bytes = vec![if descriptor.sample == layer_core::color::SampleType::Float { 0 } else { 128 }; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
                 let mut data = RasterData::default();
                 let tile = if self.capture_failure.is_some() { RasterTile::pending(descriptor) } else { RasterTile::backed(TileBlob::encode(descriptor, &bytes).unwrap()) };

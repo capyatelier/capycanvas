@@ -23,7 +23,7 @@ fn capture(r:&mut WgpuRasterizer,scene:&mut Scene,cache:&mut Cache,doc:&Document
         let mut e=Evaluator {class:crate::residency::Class::Visible,accepted:&mut accepted,cache,scene,packet:frame,r,encoder:&mut encoder,region:region.into(),declared:region.into(),input:plan,tiled:false,
             unit:&mut unit,previous_motion:None,retained:0,approximate:false,preview:false};
         let value=|image:&Image|Value::Image {view:image.view.clone(),slot:None,opacity:1.,plan:image.plan,preview:None,encode:false};
-        e.draw(value(&images[0]),value(&images[1]),layer_core::LayerBlend::Normal,0,Some(Target {view:root.clone(),slot:Some(Slot::Root),plan})).unwrap();
+        e.draw(value(&images[0]),value(&images[1]),layer_core::LayerBlend::Normal,0,0,Some(Target {view:root.clone(),slot:Some(Slot::Root),plan})).unwrap();
         if !deferred {e.scene.encode_jobs(e.r,e.encoder).unwrap();}
     }
     let count=scene.jobs.len();scene.encode_jobs(r,&mut encoder).unwrap();
@@ -73,7 +73,7 @@ fn root_deferred_rejects_unretained_and_changed_coordinate_inputs() {
         let mut frame=packet(doc.scene(),doc.composition().size);frame.blend_space=doc.composition().blend;
         let mut accepted=crate::scene::sources::AcceptedInputs::default();
         let mut e=Evaluator {class:crate::residency::Class::Visible,accepted:&mut accepted,cache:&mut cache,scene:&mut scene,packet:frame,r:&mut r,encoder:&mut encoder,region:PixelRect::new(0,0,12,12).into(),declared:PixelRect::new(0,0,12,12).into(),input:plan,tiled:false,unit:&mut unit,previous_motion:None,retained:0,approximate:false,preview:false};
-        e.draw(front,back,if case==8 {layer_core::LayerBlend::Multiply}else{layer_core::LayerBlend::Normal},if case==9 {16}else{0},Some(Target {view:root.clone(),slot:Some(Slot::Root),plan})).unwrap();
+        e.draw(front,back,if case==8 {layer_core::LayerBlend::Multiply}else{layer_core::LayerBlend::Normal},if case==9 {16}else{0},0,Some(Target {view:root.clone(),slot:Some(Slot::Root),plan})).unwrap();
         assert_eq!(encoder.pass_count(),0,"case{case} must stage ordinary jobs");assert!(!scene.jobs.is_empty());scene.discard_unencoded_jobs();
     }
 }
@@ -122,12 +122,12 @@ fn root_deferred_flushes_before_placed_root_fallback() {
         let mut e=Evaluator {class:crate::residency::Class::Visible,accepted:&mut accepted,cache:&mut cache,scene:&mut scene,packet:frame,r:&mut r,encoder:&mut encoder,region:PixelRect::new(0,0,12,12).into(),declared:PixelRect::new(0,0,12,12).into(),input:plan,tiled:false,unit:&mut unit,previous_motion:None,retained:0,approximate:false,preview:false};
         let output=Target {view:root.clone(),slot:Some(Slot::Root),plan};
         let value=|image:&Image|Value::Image {view:image.view.clone(),slot:None,opacity:1.,plan:image.plan,preview:None,encode:false};
-        e.draw(value(&images[0]),value(&images[1]),layer_core::LayerBlend::Normal,0,Some(output.clone())).unwrap();
+        e.draw(value(&images[0]),value(&images[1]),layer_core::LayerBlend::Normal,0,0,Some(output.clone())).unwrap();
         assert_eq!(e.encoder.pass_count(),1);assert_eq!(e.scene.jobs.len(),1);
         if !deferred {e.scene.encode_jobs(e.r,e.encoder).unwrap();}
         let mut placed=Placed {slot:None,view:images[0].view.clone(),transform:Default::default(),shift:[0;2],plan,outside:0.,opacity:1.,backdrop:[0.;4],encode:false,clamp_edges:0};
         if direct {placed.backdrop=[0.11,0.22,0.33,1.];e.materialize(Value::Placed(placed),Some(output)).unwrap();}
-        else {e.draw(Value::Placed(placed),Value::Color([0.11,0.22,0.33,1.]),layer_core::LayerBlend::Normal,0,Some(output)).unwrap();}
+        else {e.draw(Value::Placed(placed),Value::Color([0.11,0.22,0.33,1.]),layer_core::LayerBlend::Normal,0,0,Some(output)).unwrap();}
         assert!(!e.scene.jobs.is_empty());
         scene.encode_jobs(&mut r,&mut encoder).unwrap();r.uploads.finish(&encoder);encoder.submit(&r.queue);
         results.push(pixels(&r,cache.texture()));
@@ -151,7 +151,7 @@ fn composition_jobs_preserve_overlapping_writes_without_a_record_batch_cap() {
         let mut e=Evaluator {class:crate::residency::Class::Visible,accepted:&mut accepted,cache:&mut cache,scene:&mut scene,packet:frame,r:&mut r,encoder:&mut encoder,region:region.into(),declared:region.into(),input:plan,tiled:false,unit:&mut unit,previous_motion:None,retained:0,approximate:false,preview:false};
             let value=|image:&Image|Value::Image {view:image.view.clone(),slot:None,opacity:1.,plan:image.plan,preview:None,encode:false};
             let order=if i==33 {[1,0]}else{[0,1]};
-            e.draw(value(&images[order[0]]),value(&images[order[1]]),layer_core::LayerBlend::Normal,0,Some(Target {view:root.clone(),slot:Some(Slot::Root),plan})).unwrap();
+            e.draw(value(&images[order[0]]),value(&images[order[1]]),layer_core::LayerBlend::Normal,0,0,Some(Target {view:root.clone(),slot:Some(Slot::Root),plan})).unwrap();
             if deferred {assert_eq!(e.scene.jobs.len(),i as usize+1);assert_eq!(e.encoder.pass_count(),1);}
             else {e.scene.encode_jobs(e.r,e.encoder).unwrap();}
         }

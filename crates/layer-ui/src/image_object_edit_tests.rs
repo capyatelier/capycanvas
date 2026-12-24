@@ -18,9 +18,8 @@ fn object_only_layer_accepts_local_filters_and_keeps_paint_color_modes_read_only
     assert!(s.state.layer_properties.controls.iter().all(|control|control.key != "color_mode"));
     let before = s.engine.document().clone();
     let checkpoint = s.engine.checkpoint();
-    assert!(s.dispatch(UiAction::Layer { action: LayerAction::ColorMode {
-        id: occurrence_token(owner), epoch: s.state.document_file.epoch,
-        mode: layer_core::color::LayerColorMode::Grayscale,
+    assert!(s.dispatch(UiAction::Effect { action: EffectAction::Set {
+        layer: occurrence_token(owner), key: "color_mode".into(), value: layer_core::EffectValue::Choice(1),
     } }).is_err());
     assert_eq!(s.engine.checkpoint(),checkpoint);
     assert_live_artwork_eq(s.engine.document(),&before);

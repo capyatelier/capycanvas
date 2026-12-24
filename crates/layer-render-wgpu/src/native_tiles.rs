@@ -126,11 +126,6 @@ impl crate::WgpuRasterizer {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum NativeEncoded<'a> { Texture(&'a wgpu::Texture), Buffer(&'a wgpu::Buffer) }
-impl<'a> From<&'a wgpu::Texture> for NativeEncoded<'a> { fn from(value: &'a wgpu::Texture) -> Self { Self::Texture(value) } }
-impl<'a> From<&'a wgpu::Buffer> for NativeEncoded<'a> { fn from(value: &'a wgpu::Buffer) -> Self { Self::Buffer(value) } }
-
 /// A working tile and its two publication candidates. Only `region` is written.
 /// Initialize both destinations from their previous pixels to preserve others.
 /// The canonical working result
@@ -138,9 +133,7 @@ impl<'a> From<&'a wgpu::Buffer> for NativeEncoded<'a> { fn from(value: &'a wgpu:
 /// precision that survived only in a live cache.
 pub struct NativeTileRequest<'a> {
     pub working: &'a wgpu::Texture,
-    pub encoded: NativeEncoded<'a>,
-    pub mode: layer_core::color::LayerColorMode,
-    pub space: layer_core::color::RgbSpace,
+    pub encoded: &'a wgpu::Texture,
     pub canonical: &'a wgpu::Texture,
     pub transfer: &'a NativeTransfer,
     pub depth: SampleDepth,
@@ -151,7 +144,7 @@ pub struct NativeTileRequest<'a> {
 impl NativeTileRequest<'_> {
     pub fn descriptor(&self) -> PixelDescriptor {
         PixelDescriptor {
-            channels: if self.mode == layer_core::color::LayerColorMode::FullColor { 4 } else { 2 },
+            channels: 4,
             bits_per_channel: self.depth.bits(),
             sample: if self.depth.is_float() { layer_core::color::SampleType::Float } else { layer_core::color::SampleType::Unsigned },
             encoding: if self.depth.is_float() { TransferEncoding::Linear } else { TransferEncoding::Profile },
@@ -183,22 +176,19 @@ pub struct NativeTileEncoder {
     layouts: Vec<crate::bindings::Layout>,
     pub(crate) pipelines: Vec<crate::Deferred<wgpu::ComputePipeline>>,
     tiles_per_dispatch: usize,
-    gray_tiles_per_dispatch: usize,
     full_parameters: wgpu::Buffer,
     parameter_stride: u32,
 }
 impl NativeTileEncoder {
-    fn pipeline_index(&self, depth: SampleDepth, mode: layer_core::color::LayerColorMode, tracked: bool, count: usize) -> usize {
-        if mode == layer_core::color::LayerColorMode::FullColor {
-            (depth.bytes().ilog2() as usize * 2 + usize::from(tracked)) * self.tiles_per_dispatch + count - 1
-        } else { 6 * self.tiles_per_dispatch + usize::from(tracked) * self.gray_tiles_per_dispatch + count - 1 }
+    fn pipeline_index(&self, depth: SampleDepth, tracked: bool, count: usize) -> usize {
+        (depth.bytes().ilog2() as usize * 2 + usize::from(tracked)) * self.tiles_per_dispatch + count - 1
     }
-    pub(crate) fn private_pipeline(&self, depth: SampleDepth, mode: layer_core::color::LayerColorMode) -> crate::Deferred<wgpu::ComputePipeline> {
-        self.pipelines[self.pipeline_index(depth, mode, false, 1)].clone()
+    pub(crate) fn private_pipeline(&self, depth: SampleDepth) -> crate::Deferred<wgpu::ComputePipeline> {
+        self.pipelines[self.pipeline_index(depth, false, 1)].clone()
     }
-    pub(crate) fn pipelines_for_depth(&self, depth: SampleDepth, gray:bool) -> impl Iterator<Item = &crate::Deferred<wgpu::ComputePipeline>> {
-        let start = depth.bytes().ilog2() as usize * 2 * self.tiles_per_dispatch;
-        self.pipelines[start..start + 2 * self.tiles_per_dispatch].iter().chain(self.pipelines[6 * self.tiles_per_dispatch..].iter().filter(move |_|gray))
+    pub(crate) fn pipelines_for_depth(&self, depth: SampleDepth) -> &[crate::Deferred<wgpu::ComputePipeline>] {
+        let start = self.pipeline_index(depth, false, 1);
+        &self.pipelines[start..start + 2 * self.tiles_per_dispatch]
     }
     pub(crate) fn new(device: &PipelineDevice, in_place: bool) -> Self {
         assert!(!in_place || device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES));
@@ -206,22 +196,16 @@ impl NativeTileEncoder {
             .min(device.limits().max_sampled_textures_per_shader_stage as usize)
             .min(device.limits().max_storage_textures_per_shader_stage as usize / 2)
             .min(device.limits().max_storage_buffers_per_shader_stage.saturating_sub(2) as usize);
-        let gray_tiles_per_dispatch=tiles_per_dispatch
-            .min(device.limits().max_storage_buffers_per_shader_stage
-                .min(wgpu::Limits::downlevel_defaults().max_storage_buffers_per_shader_stage)
-                .saturating_sub(2) as usize/2);
         assert!(tiles_per_dispatch > 0);
-        assert!(gray_tiles_per_dispatch>0);
         let mut layouts = Vec::new();
         let mut pipelines = Vec::new();
         for (output_format, output_name) in [
-            (Some(wgpu::TextureFormat::Rgba8Uint), "rgba8uint"),
-            (Some(wgpu::TextureFormat::Rgba16Uint), "rgba16uint"),
-            (Some(wgpu::TextureFormat::Rgba32Uint), "rgba32uint"),
-            (None, "gray_alpha"),
+            (wgpu::TextureFormat::Rgba8Uint, "rgba8uint"),
+            (wgpu::TextureFormat::Rgba16Uint, "rgba16uint"),
+            (wgpu::TextureFormat::Rgba32Uint, "rgba32uint"),
         ] {
             for tracked in [false, true] {
-                for count in 1..=if output_format.is_some() {tiles_per_dispatch} else {gray_tiles_per_dispatch} {
+                for count in 1..=tiles_per_dispatch {
                     let (entries,source)=Self::pipeline_source(in_place,tracked,count,output_format,output_name);
                     let layout = crate::bindings::layout(device, "native tile encoder inputs", &entries);
                     let pipeline_layout =
@@ -235,18 +219,10 @@ impl NativeTileEncoder {
                 }
             }
         }
-        let records = std::array::from_fn::<_, 96, _>(|i| {
-            use layer_core::color::{RgbSpace, LayerColorMode};
+        let records = std::array::from_fn::<_, 32, _>(|i| {
             let depth = [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32][i / 2 % 4];
-            let mode = if i < 32 { LayerColorMode::FullColor } else if i < 64 { LayerColorMode::Grayscale } else { LayerColorMode::TwoTone };
-            let space = RgbSpace::ALL[(i % 32) / 8];
-            let weights = space.to_xyz()[1].map(|v| (v as f32).to_bits());
             let [max, scale_or_bits] = depth_quant_words(depth);
-            [max, scale_or_bits,
-                if i < 32 { (i / 8) as u32 } else { match space { RgbSpace::Srgb | RgbSpace::DisplayP3 => 0, RgbSpace::AdobeRgb => 2, RgbSpace::ProPhoto => 3 } },
-                (i % 2) as u32, 0, 0, 256, 256,
-                weights[0], weights[1], weights[2],
-                (match mode { LayerColorMode::FullColor => 0f32, LayerColorMode::Grayscale => 1f32, LayerColorMode::TwoTone => 2f32 }).to_bits()]
+            [max, scale_or_bits, (i / 8) as u32, (i % 2) as u32, 0, 0, 256, 256]
         });
         let compared=records.iter().copied().map(|mut record| {record[3]|=2;record});
         let records=records.iter().copied().chain(compared).collect::<Vec<_>>();
@@ -258,17 +234,16 @@ impl NativeTileEncoder {
             pipelines,
             full_parameters,
             parameter_stride,
-            tiles_per_dispatch, gray_tiles_per_dispatch,
+            tiles_per_dispatch,
         }
     }
-    fn pipeline_source(in_place:bool,tracked:bool,count:usize,output_format:Option<wgpu::TextureFormat>,output_name:&str)
+    fn pipeline_source(in_place:bool,tracked:bool,count:usize,output_format:wgpu::TextureFormat,output_name:&str)
         -> (Vec<wgpu::BindGroupLayoutEntry>,String) {
         let bindings=if in_place {2} else {3};
         let mut entries = Vec::new();
         let mut textures = String::new();
         let mut loads = String::new();
         let mut stores = String::new();
-        let mut packed_stores = String::new();
         for i in 0..count as u32 {
             let base = i * bindings;
             if in_place {
@@ -294,16 +269,9 @@ impl NativeTileEncoder {
                 ));
             }
             let destination = if in_place { "working" } else { "canonical" };
-            if let Some(format) = output_format {
-                entries.push(storage_texture_entry(base + 1, format));
-                textures.push_str(&format!("@group(0) @binding({}) var encoded{i}:texture_storage_2d<{output_name},write>;\n", base + 1));
-                stores.push_str(&format!("case {i}u: {{ textureStore(encoded{i},pixel,result); textureStore({destination}{i},pixel,linear); }}\n"));
-            } else {
-                entries.push(buffer_entry(base + 1, wgpu::BufferBindingType::Storage { read_only: false }, false, 256 * 256 * 2));
-                textures.push_str(&format!("@group(0) @binding({}) var<storage,read_write> encoded{i}:array<u32>;\n", base + 1));
-                stores.push_str(&format!("case {i}u: {{ let index=pixel.y*256u+pixel.x; if settings.maximum==255u {{ let shift=(index%2u)*16u; packed_mask|=65535u<<shift; packed_value|=(result.r|(result.a<<8u))<<shift; }} else if settings.maximum==0u && settings.scale==32u {{ encoded{i}[2u*index]=result.r; encoded{i}[2u*index+1u]=result.a; }} else {{ encoded{i}[index]=result.r|(result.a<<16u); }} textureStore({destination}{i},pixel,linear); }}\n"));
-                packed_stores.push_str(&format!("case {i}u: {{ if packed_mask==0xffffffffu {{ encoded{i}[index]=packed_value; }} else {{ encoded{i}[index]=(encoded{i}[index]&~packed_mask)|packed_value; }} }}\n"));
-            }
+            entries.push(storage_texture_entry(base + 1, output_format));
+            textures.push_str(&format!("@group(0) @binding({}) var encoded{i}:texture_storage_2d<{output_name},write>;\n", base + 1));
+            stores.push_str(&format!("case {i}u: {{ textureStore(encoded{i},pixel,result); textureStore({destination}{i},pixel,linear); }}\n"));
         }
         let shared = count as u32 * bindings;
         for i in 0..if tracked {count as u32} else {0} {
@@ -321,27 +289,19 @@ impl NativeTileEncoder {
                 false,
                 transfer::TABLE_BYTES,
             ),
-            buffer_entry(shared + 1, wgpu::BufferBindingType::Uniform, true, 48),
+            buffer_entry(shared + 1, wgpu::BufferBindingType::Uniform, true, 32),
         ]);
-        let mut body = include_str!("native_tiles/encode.wgsl")
-            .replace("FLOAT_PUBLICATION", if output_format == Some(wgpu::TextureFormat::Rgba8Uint) { "" }
+        let body = include_str!("native_tiles/encode.wgsl")
+            .replace("FLOAT_PUBLICATION", if output_format == wgpu::TextureFormat::Rgba8Uint { "" }
                 else { include_str!("native_tiles/encode_float.wgsl") })
-            .replace("MODE_PROJECTION", if output_format.is_none() { "
-                value=publishable(layer_color(value,settings.weights.rgb,settings.weights.a,select(sdr_decode_component(0.5,settings.curve),0.5,settings.maximum==0u)));
-            " } else { "" })
             .replace("TEXTURES", &textures)
             .replace("LOADS", &loads)
             .replace("STORES", &stores)
             .replace("TRANSFER_BINDING", &shared.to_string())
             .replace("SETTINGS_BINDING", &(shared + 1).to_string());
-        body.push_str(&match output_format {
-            Some(_) => include_str!("native_tiles/encode_main.wgsl").to_string(),
-            None => include_str!("native_tiles/gray_alpha.wgsl").replace("PACKED_STORES", &packed_stores),
-        });
         let source = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             include_str!("sdr_color.wgsl"),
-            include_str!("native_tiles/color_mode.wgsl"),
             include_str!("native_tiles/validity.wgsl"),
             include_str!("native_tiles/decode.wgsl"),
             include_str!("native_tiles/coverage.wgsl"),
@@ -410,12 +370,8 @@ impl NativeTileEncoder {
                     r.region[1],
                     r.region[2],
                     r.region[3],
-                    (r.space.to_xyz()[1][0] as f32).to_bits(),
-                    (r.space.to_xyz()[1][1] as f32).to_bits(),
-                    (r.space.to_xyz()[1][2] as f32).to_bits(),
-                    (match r.mode { layer_core::color::LayerColorMode::FullColor => 0f32, layer_core::color::LayerColorMode::Grayscale => 1f32, layer_core::color::LayerColorMode::TwoTone => 2f32 }).to_bits(),
                 ];
-                for (slot, value) in bytes[i * stride as usize..][..48]
+                for (slot, value) in bytes[i * stride as usize..][..32]
                     .as_chunks_mut::<4>()
                     .0
                     .iter_mut()
@@ -442,10 +398,9 @@ impl NativeTileEncoder {
         while first < requests.len() {
             let r = &requests[first];
             let tracked=changes.get(first).copied().flatten().is_some();
-            let capacity=if r.mode==layer_core::color::LayerColorMode::FullColor {self.tiles_per_dispatch} else {self.gray_tiles_per_dispatch};
             let count = requests[first..]
                 .iter()
-                .take(capacity)
+                .take(self.tiles_per_dispatch)
                 .enumerate()
                 .take_while(|(index,next)| {
                     changes.get(first + index).copied().flatten().is_some() == tracked
@@ -453,16 +408,15 @@ impl NativeTileEncoder {
                         && next.depth == r.depth
                         && next.alpha == r.alpha
                         && next.transfer == r.transfer
-                        && next.mode == r.mode && next.space == r.space
                 })
                 .count();
             let depth = match r.depth { SampleDepth::U8 => 0, SampleDepth::U16 => 1, SampleDepth::F16 => 2, SampleDepth::F32 => 3 };
-            let format = self.pipeline_index(r.depth, r.mode, tracked, count);
+            let format = self.pipeline_index(r.depth, tracked, count);
             let tile_views: Vec<_> = requests[first..first + count]
                 .iter()
                 .map(|r| {
-                    let mut tile = vec![Some(views.get(r.working)), match r.encoded { NativeEncoded::Texture(t) => Some(views.get(t)), NativeEncoded::Buffer(_) => None }];
-                    if !self.in_place { tile.push(Some(views.get(r.canonical))); }
+                    let mut tile = vec![views.get(r.working), views.get(r.encoded)];
+                    if !self.in_place { tile.push(views.get(r.canonical)); }
                     tile
                 })
                 .collect();
@@ -472,7 +426,7 @@ impl NativeTileEncoder {
                 .enumerate()
                 .map(|(i, view)| wgpu::BindGroupEntry {
                     binding: i as u32,
-                    resource: if let Some(view) = view { wgpu::BindingResource::TextureView(view) } else { let NativeEncoded::Buffer(buffer) = requests[first + i / if self.in_place { 2 } else { 3 }].encoded else { unreachable!() }; buffer.as_entire_binding() },
+                    resource: wgpu::BindingResource::TextureView(view),
                 })
                 .collect();
             let shared = count as u32 * if self.in_place { 2 } else { 3 };
@@ -486,7 +440,7 @@ impl NativeTileEncoder {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &parameters,
                         offset: 0,
-                        size: wgpu::BufferSize::new(48),
+                        size: wgpu::BufferSize::new(32),
                     }),
                 },
             ]);
@@ -508,21 +462,15 @@ impl NativeTileEncoder {
                 binding,
                 format,
                 offset: if full {
-                    ((match r.mode {
-                        layer_core::color::LayerColorMode::FullColor => r.transfer.curve * 8,
-                        layer_core::color::LayerColorMode::Grayscale | layer_core::color::LayerColorMode::TwoTone => {
-                            let mode = if r.mode == layer_core::color::LayerColorMode::Grayscale { 1 } else { 2 };
-                            mode * 32 + layer_core::color::RgbSpace::ALL.iter().position(|s| *s == r.space).unwrap() as u32 * 8
-                        }
-                    }) + depth as u32 * 2
+                    (r.transfer.curve * 8 + depth as u32 * 2
                         + u32::from(r.alpha == AlphaAssociation::Straight)
-                        + if comparison.is_some() {96}else {0})
+                        + if comparison.is_some() {32}else {0})
                         * stride
                 } else {
                     first as u32 * stride
                 },
                 groups: [
-                    if r.mode != layer_core::color::LayerColorMode::FullColor && r.depth == SampleDepth::U8 { (r.region[2] + r.region[0] % 2).div_ceil(16) } else { r.region[2].div_ceil(8) },
+                    r.region[2].div_ceil(8),
                     r.region[3].div_ceil(8),
                     count as u32,
                 ],
@@ -646,10 +594,7 @@ fn validate(r: &NativeTileRequest<'_>, in_place: bool) -> Result<(), GpuRasterEr
         } else {
             wgpu::TextureUsages::TEXTURE_BINDING
         })
-        || match r.encoded {
-            NativeEncoded::Texture(t) => r.mode != layer_core::color::LayerColorMode::FullColor || !dimensions(t) || t.format() != format || !t.usage().contains(wgpu::TextureUsages::STORAGE_BINDING),
-            NativeEncoded::Buffer(b) => r.mode == layer_core::color::LayerColorMode::FullColor || b.size() < r.descriptor().byte_len([256; 2]).unwrap() as u64 || !b.usage().contains(wgpu::BufferUsages::STORAGE),
-        }
+        || !dimensions(r.encoded) || r.encoded.format() != format || !r.encoded.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
         || !r
             .canonical
             .usage()

@@ -619,7 +619,7 @@ mod tests {
             Fill, FillRule, ItemId, LiveShape, Paint, PaintEntry, PathItem, Record, ShapeKind,
             Style, VectorObject,
         },
-        color::{LayerColorMode, RgbSpace},
+        color::RgbSpace,
         raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TILE_SIZE, TileBlob, TileKey},
     };
     use layer_psd::{ExportChangeKind, PsdImportLimits, import_psd_bytes};
@@ -627,7 +627,7 @@ mod tests {
     use std::{io::Cursor, sync::atomic::AtomicBool};
 
     fn solid_paint(extent: [u32; 2], color: DocumentColor, rgba: [u8; 4]) -> PaintSource {
-        let desc = LayerColorMode::FullColor.descriptor(color);
+        let desc = color.paint_descriptor();
         let mut buf = vec![0u8; (TILE_SIZE * TILE_SIZE) as usize * 4];
         for y in 0..extent[1] as usize {
             for x in 0..extent[0] as usize {
@@ -645,7 +645,6 @@ mod tests {
         );
         PaintSource {
             domain: extent,
-            color_mode: LayerColorMode::FullColor,
             raster: RasterRevision::backed(raster),
             base: None,
             operations: Arc::default(),
@@ -852,7 +851,7 @@ mod tests {
             comp.color = hdr_color;
             comp.blend = BlendSpace::Linear;
         }
-        let desc = LayerColorMode::FullColor.descriptor(hdr_color);
+        let desc = hdr_color.paint_descriptor();
         let mut buf = vec![0u8; (TILE_SIZE * TILE_SIZE) as usize * 8];
         let r_bits = layer_core::color::f16::from_f32(3.5);
         let g_bits = layer_core::color::f16::from_f32(0.5);
@@ -877,7 +876,6 @@ mod tests {
         );
         let paint = PaintSource {
             domain: [8, 8],
-            color_mode: LayerColorMode::FullColor,
             raster: RasterRevision::backed(raster),
             base: None,
             operations: Arc::default(),
@@ -1323,7 +1321,7 @@ mod tests {
             space: RgbSpace::Srgb,
             depth: SampleDepth::U8,
         };
-        let desc = LayerColorMode::FullColor.descriptor(u8_color);
+        let desc = u8_color.paint_descriptor();
         let mut noisy_buf = vec![0u8; desc.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()];
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         for byte in &mut noisy_buf {
@@ -1344,7 +1342,6 @@ mod tests {
                 PortableId::random(),
                 PaintSource {
                     domain: [256, 256],
-                    color_mode: LayerColorMode::FullColor,
                     raster: RasterRevision::backed(raster),
                     base: None,
                     operations: Arc::default(),
@@ -1376,7 +1373,7 @@ mod tests {
             comp.color = f32_color;
             comp.blend = BlendSpace::Linear;
         }
-        let f32_desc = LayerColorMode::FullColor.descriptor(f32_color);
+        let f32_desc = f32_color.paint_descriptor();
         let mut f32_buf = vec![0u8; f32_desc.byte_len([TILE_SIZE, TILE_SIZE]).unwrap()];
         let alpha = 1e-7f32;
         let straight_r = 0.8f32;
@@ -1401,7 +1398,6 @@ mod tests {
                 PortableId::random(),
                 PaintSource {
                     domain: [8, 8],
-                    color_mode: LayerColorMode::FullColor,
                     raster: RasterRevision::backed(f32_raster),
                     base: None,
                     operations: Arc::default(),

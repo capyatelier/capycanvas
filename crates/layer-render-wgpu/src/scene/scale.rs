@@ -231,17 +231,17 @@ impl RegionRecords {
     pub(super) fn write_words(dst: &mut [u8], values: &[u32]) {
         for (slot, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) { *slot = value.to_le_bytes(); }
     }
-    pub(super) fn reduction_record(float_depth: bool, mut values: [u32; 20]) -> [u32; 20] {
+    pub(super) fn reduction_record(float_depth: bool, mut values: [u32; 24]) -> [u32; 24] {
         if float_depth && values[7] & 128 != 0 { values[7] |= 16; }
         values
     }
-    fn write_reduction(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, values: [u32; 20]) -> Result<(wgpu::BindGroup, u32), GpuRasterError> {
-        let mut bytes = [0; 80];
+    fn write_reduction(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, values: [u32; 24]) -> Result<(wgpu::BindGroup, u32), GpuRasterError> {
+        let mut bytes = [0; 96];
         Self::write_words(&mut bytes, &Self::reduction_record(r.document_color().depth.is_float(), values));
-        self.write_batch(r, encoder, 1, |mapped, _| mapped.slice(..80).copy_from_slice(&bytes))
+        self.write_batch(r, encoder, 1, |mapped, _| mapped.slice(..96).copy_from_slice(&bytes))
     }
     fn reduce(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder,
-        values: [u32; 20], binding: &wgpu::BindGroup, label: &str, format:wgpu::TextureFormat,
+        values: [u32; 24], binding: &wgpu::BindGroup, label: &str, format:wgpu::TextureFormat,
     ) -> Result<(), GpuRasterError> {
         let (records, offset) = self.write_reduction(r, encoder, values)?;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1803,7 +1803,7 @@ impl Cache {
         let [x,y,width,height]=display_mips::texel_rect(region.window_local(output.plan.bounds),self.plan.level);
         #[cfg(test)] crate::test_support::PassCounts {window_reduced_texels:u64::from(width)*u64::from(height),..Default::default()}.record();
         let level=input.plan.level as u32;
-        let mut values=[0;20];
+        let mut values=[0;24];
         values[..8].copy_from_slice(&[x,y,width,height,input.plan.bounds.width(),input.plan.bounds.height(),1<<(self.plan.level - input.plan.level) as u32,(level<<8)|8]);
         values[14]=((input.plan.bounds.min_x()>>level) as f32).to_bits();
         values[15]=((input.plan.bounds.min_y()>>level) as f32).to_bits();
@@ -1836,7 +1836,7 @@ impl Cache {
         let next_end = [region.max_x().div_ceil(2), region.max_y().div_ceil(2)];
         let next_size = [0, 1].map(|i| next_end[i] - next_origin[i]);
         let binding = RegionRecords::binding(r, &input.view, &r.empty_view, &output.view);
-        let mut values = [0; 20];
+        let mut values = [0; 24];
         let (extent_w, extent_h, flags) = if input.plan.level < 0 {
             (input.plan.size[0], input.plan.size[1], 8)
         } else {
@@ -1882,13 +1882,13 @@ impl Placed {
         scene::resample::Resample::values(scene::resample::Request {
             moved: &self.transform, kept: &self.transform,
             clip: layer_core::Affine([scale, 0., 0., scale, -(target.doc_bounds.min[0] as f32), -(target.doc_bounds.min[1] as f32)]), extent: [output.bounds.width(), output.bounds.height()], texels,
-            display: pixel_transform::DisplayLevel { side: display_mips::doc_align(output.level), opacity: self.opacity, extent: output.extent, backdrop: self.backdrop, encode: self.encode },
+            display: pixel_transform::DisplayLevel { side: display_mips::doc_align(output.level), opacity: self.opacity, extent: output.extent, backdrop: self.backdrop, encode: self.encode, tone: 0 },
             target, source: self.plan, origins: [[0; 2]; 2], max_lod: 0, outside: self.outside, keep_source: false, identity: false, mesh_offset: [0.; 2], clamp_edges: self.clamp_edges,
         })
     }
 }
 
-struct TransformSource { id: SourceTarget, placement: layer_core::Affine, opacity: f32, backdrop: [f32; 4], encode: bool }
+struct TransformSource { id: SourceTarget, placement: layer_core::Affine, opacity: f32, backdrop: [f32; 4], encode: bool, tone: u32 }
 
 #[derive(Clone)]
 enum Slot { Root, Cache(scratch::Lease), Scene(scratch::Lease), Scenes([scratch::Lease; 2]), Decoded(super::sources::Lease) }
@@ -2059,7 +2059,7 @@ impl Evaluator<'_> {
             handle, local_plan, &view, &pages, Some(&placement), [0; 2], &BTreeMap::new(), None, self.accepted)?;
         self.unit.updates.push((id, pages.len()));
         let material = Target { view, slot: Some(Slot::Cache(slot)), plan }.value();
-        self.draw(material, value, layer_core::LayerBlend::Normal, 128, None)
+        self.draw(material, value, layer_core::LayerBlend::Normal, 128, 0, None)
     }
     fn vector(&mut self, owner: OccurrenceHandle, moving: Option<&super::vectors::Moving>, output: Option<Target>, append: bool) -> Result<Value, GpuRasterError> {
         let mut target = self.target()?;
@@ -2216,13 +2216,14 @@ impl Evaluator<'_> {
     fn source_pixels(&mut self, id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: f32) -> Result<Value, GpuRasterError> {
         let encode = self.packet.blend_space == layer_core::BlendSpace::Perceptual
             && matches!(id, SourceTarget::Paint(_));
+        let tone = crate::color_tone(self.packet.scene, id);
         let placement=self.accepted.placement(id)?;
         debug_assert_eq!(frame,placement.frame,"accepted source frame differs from its expression");
         if frame!=placement.frame {return Err(GpuRasterError::Invariant("accepted source frame differs from its expression"));}
         let frame=placement.frame;
         let origin = placement.offset;
         if self.r.transforms.as_ref().is_some_and(|t| t.display_source(id)) {
-            return Ok(Value::Transform(TransformSource { id, placement: layer_core::Affine::translation(layer_core::offsets::point(origin)), opacity: 1., backdrop: [0.; 4], encode }));
+            return Ok(Value::Transform(TransformSource { id, placement: layer_core::Affine::translation(layer_core::offsets::point(origin)), opacity: 1., backdrop: [0.; 4], encode, tone }));
         }
         let moving = self.r.moving_layer == self.packet.scene.source_owner(id);
         let level=self.cache.pages.lock().unwrap().expected().map_or_else(||source_level(self.input.level,frame,moving,0),
@@ -2230,43 +2231,9 @@ impl Evaluator<'_> {
         let plan=display_mips::Plan::at(frame.extent(extent),level as i32);
         if self.tiled && self.cache.plan.level == 0 && plan.level == 0 {
             let tile = [self.region.in_frame(self.packet.document_extent).min_x() / PAGE_SIZE, self.region.in_frame(self.packet.document_extent).min_y() / PAGE_SIZE];
-            let slot = if let SourceTarget::Paint(_) = id {
-                let handle = self.packet.scene.source_owner(id).unwrap();
-                if origin == [0; 2] && self.r.watercolor_style(id).is_none() {
-                    let inputs = self.scene.color_inputs(self.r,self.packet.scene,id,tile,self.accepted)?;
-                    if self.r.stamp_overlay_touches(id, tile) {
-                        let page = self.scene.reserve(self.r)?;
-                        let page = self.scene.own(page);
-                        if self.scene.resolve_stamp_into(self.r, id, self.packet.scene.color_mode(id), tile, inputs[0].as_ref().map(|b| &b.view), page.index, 0)? {
-                            let view = self.scene.pool[page.index].view.clone();
-                            let preview = inputs[1].as_ref().map(|preview| preview.view.clone());
-                            return Ok(Value::Image { view, slot: Some(Slot::Scene(page)), opacity: 1., plan: self.working_plan(), preview, encode });
-                        }
-                    }
-                    let (base, preview) = match inputs {
-                        [Some(base), preview] => (base, preview.map(|preview| preview.view)),
-                        [None, Some(preview)] => (preview, None),
-                        [None, None] => return Ok(Value::Color([0.; 4])),
-                    };
-                    return Ok(Value::Image { view: base.view, slot: base.lease.map(Slot::Decoded), opacity: 1., plan: self.working_plan(), preview, encode });
-                }
-                if self.r.watercolor_style(id).is_none() {
-                    let (color, flow) = self.scene.placed_color(self.r, self.packet.scene, id, &placement, tile, self.accepted)?;
-                    let color = self.scene.own(color);
-                    let flow = flow.map(|flow| self.scene.own(flow));
-                    let view = self.scene.pool[color.index].view.clone();
-                    let preview = flow.as_ref().map(|flow| self.scene.pool[flow.index].view.clone());
-                    let slot = match flow {Some(flow) => Slot::Scenes([color, flow]),None => Slot::Scene(color)};
-                    return Ok(Value::Image { view, slot: Some(slot), opacity: 1., plan: self.working_plan(), preview, encode });
-                }
-                self.scene.paint_tile(self.r, self.packet, handle, &placement, tile, self.accepted)?
-            } else {
-                let handle = self.packet.scene.source_owner(id).unwrap();
-                let (mask, source) = self.packet.scene.mask(handle).unwrap();
-                self.scene.mask_at(self.r, mask, source, origin, tile, self.accepted)?
-            };
-            let slot = self.scene.own(slot);
-            return Ok(Target { view: self.scene.pool[slot.index].view.clone(), slot: Some(Slot::Scene(slot)), plan: self.working_plan() }.value().with_encoding(encode));
+            let value = self.tile_pixels(id, &placement, tile, encode)?;
+            if tone == 0 || matches!(value, Value::Color(_)) { return Ok(value); }
+            return self.draw(value, Value::Color([0.; 4]), layer_core::LayerBlend::Normal, 0, tone, None);
         }
         let encode = encode && self.scene.scale_sources.entries[&id].blend_space == layer_core::BlendSpace::Linear;
         let plan_level = plan.level as u32;
@@ -2330,11 +2297,50 @@ impl Evaluator<'_> {
         } else { 0 };
         Ok(Value::Placed(Placed { view,slot,transform, shift: frame.shift, plan, outside, opacity: 1., backdrop: [0.; 4], encode, clamp_edges }))
     }
+    fn tile_pixels(&mut self, id: SourceTarget, placement: &scene::placement::Placement, tile: [u32; 2], encode: bool) -> Result<Value, GpuRasterError> {
+        let slot = if let SourceTarget::Paint(_) = id {
+            let handle = self.packet.scene.source_owner(id).unwrap();
+            if placement.offset == [0; 2] && self.r.watercolor_style(id).is_none() {
+                let inputs = self.scene.color_inputs(self.r,self.packet.scene,id,tile,self.accepted)?;
+                if self.r.stamp_overlay_touches(id, tile) {
+                    let page = self.scene.reserve(self.r)?;
+                    let page = self.scene.own(page);
+                    if self.scene.resolve_stamp_into(self.r, id, tile, inputs[0].as_ref().map(|b| &b.view), page.index, 0)? {
+                        let view = self.scene.pool[page.index].view.clone();
+                        let preview = inputs[1].as_ref().map(|preview| preview.view.clone());
+                        return Ok(Value::Image { view, slot: Some(Slot::Scene(page)), opacity: 1., plan: self.working_plan(), preview, encode });
+                    }
+                }
+                let (base, preview) = match inputs {
+                    [Some(base), preview] => (base, preview.map(|preview| preview.view)),
+                    [None, Some(preview)] => (preview, None),
+                    [None, None] => return Ok(Value::Color([0.; 4])),
+                };
+                return Ok(Value::Image { view: base.view, slot: base.lease.map(Slot::Decoded), opacity: 1., plan: self.working_plan(), preview, encode });
+            }
+            if self.r.watercolor_style(id).is_none() {
+                let (color, flow) = self.scene.placed_color(self.r, self.packet.scene, id, placement, tile, self.accepted)?;
+                let color = self.scene.own(color);
+                let flow = flow.map(|flow| self.scene.own(flow));
+                let view = self.scene.pool[color.index].view.clone();
+                let preview = flow.as_ref().map(|flow| self.scene.pool[flow.index].view.clone());
+                let slot = match flow {Some(flow) => Slot::Scenes([color, flow]),None => Slot::Scene(color)};
+                return Ok(Value::Image { view, slot: Some(slot), opacity: 1., plan: self.working_plan(), preview, encode });
+            }
+            self.scene.paint_tile(self.r, self.packet, handle, placement, tile, self.accepted)?
+        } else {
+            let handle = self.packet.scene.source_owner(id).unwrap();
+            let (mask, source) = self.packet.scene.mask(handle).unwrap();
+            self.scene.mask_at(self.r, mask, source, placement.offset, tile, self.accepted)?
+        };
+        let slot = self.scene.own(slot);
+        Ok(Target { view: self.scene.pool[slot.index].view.clone(), slot: Some(Slot::Scene(slot)), plan: self.working_plan() }.value().with_encoding(encode))
+    }
     fn transform(&mut self, source: TransformSource, output: Option<Target>) -> Result<Value, GpuRasterError> {
         let Target { view, slot, plan } = match output { Some(target) => target, None => self.target()? };
         let side = display_mips::doc_align(self.cache.plan.level);
         let region = self.region;
-        let display = pixel_transform::DisplayLevel { side, extent: self.cache.plan.extent, opacity: source.opacity, backdrop: source.backdrop, encode: source.encode };
+        let display = pixel_transform::DisplayLevel { side, extent: self.cache.plan.extent, opacity: source.opacity, backdrop: source.backdrop, encode: source.encode, tone: source.tone };
         if self.accepted.declaring() { return Ok(Value::Image { view, slot, opacity: 1., plan, preview: None, encode: false }); }
         let fine_budget=self.cache.fine_output_budget(self.r,self.scene,self.retained);
         let mut transforms = self.r.transforms.take().unwrap();
@@ -2358,9 +2364,9 @@ impl Evaluator<'_> {
         if matches!(value,Value::Transform(_) | Value::Placed(_)) { return self.resample(value,output); }
         if !value.needs_encode() && value.preview().is_none() && value.opacity() == 1. && output.as_ref().map_or_else(|| value.slot().is_some(), |target| value.view() == Some(&target.view)) { return Ok(value); }
         let (front, back) = if matches!(value, Value::Color(_)) { (Value::Color([0.; 4]), value) } else { (value, Value::Color([0.; 4])) };
-        self.draw(front, back, layer_core::LayerBlend::Normal, 0, output)
+        self.draw(front, back, layer_core::LayerBlend::Normal, 0, 0, output)
     }
-    fn draw(&mut self, front: Value, back: Value, blend: layer_core::LayerBlend, flags: u32, output: Option<Target>) -> Result<Value, GpuRasterError> {
+    fn draw(&mut self, front: Value, back: Value, blend: layer_core::LayerBlend, flags: u32, tone: u32, output: Option<Target>) -> Result<Value, GpuRasterError> {
         let (front, back) = match (front, back) {
             (Value::Transform(mut source), Value::Color(color)) if blend == layer_core::LayerBlend::Normal && flags == 0 => {
                 let alpha = source.backdrop[3];
@@ -2380,7 +2386,7 @@ impl Evaluator<'_> {
         let back = self.resample(back, None)?;
         let Target { view, slot, plan } = match output { Some(target) => target, None => self.target()? };
         let [x, y, width, height] = self.texels(plan);
-        let mut values = [0; 20];
+        let mut values = [0; 24];
         values[..8].copy_from_slice(&[
             x, y, width, height, 0, 0,
             display_mips::doc_align(self.cache.plan.level), if back.view().is_some() { 2 } else { 0 } | flags,
@@ -2389,6 +2395,7 @@ impl Evaluator<'_> {
         values[12] = if front.view().is_some() { front.opacity() } else { 0. }.to_bits();
         values[13] = (blend_code(blend, &self.r.device, self.packet.blend_space) as f32).to_bits();
         values[14] = back.opacity().to_bits();
+        values[20] = tone;
         values[7] |= if front.preview().is_some() { 256 } else { 0 } | if back.preview().is_some() { 512 } else { 0 };
         values[7] |= if front.needs_encode() { 1024 } else { 0 } | if back.needs_encode() { 2048 } else { 0 }
             | if self.packet.blend_space == layer_core::BlendSpace::Perceptual { 8192 } else { 0 };

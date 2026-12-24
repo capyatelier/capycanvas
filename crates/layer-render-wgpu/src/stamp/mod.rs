@@ -30,7 +30,7 @@ use binning::{
 };
 use layer_core::{
     BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, GrainPlacement, LayerBlend, SecondTipMode,
-    SourceTarget, StrokeId, color::{DocumentColor, LayerColorMode},
+    SourceTarget, StrokeId, color::DocumentColor,
     raster::{ContentName, ContentVersion, RasterData, RasterRevision},
 };
 use layer_render::{
@@ -359,7 +359,6 @@ fn retire_preview_slots(pool: &mut SlotPool, sub: Option<submission::Submission>
 fn is_fast_resolve_style(
     style: &DabStyle,
     is_mask: bool,
-    color_mode: LayerColorMode,
     doc_color: DocumentColor,
     per_stroke_grain: bool,
     apply_edges: bool,
@@ -372,7 +371,6 @@ fn is_fast_resolve_style(
         && !style.stamp_direct_feedback(is_mask)
         && !style.stamp_wet_mix()
         && second_field(style, is_mask).is_none()
-        && color_mode == LayerColorMode::FullColor
         && style.selection.is_none()
         && !apply_edges
         && !per_stroke_grain
@@ -402,7 +400,6 @@ fn choose_preview_display_shift_for(
     edge_radius: u32,
     is_reduced: bool,
     existing_shift: u32,
-    color_mode: LayerColorMode,
     doc_color: DocumentColor,
     allow_display_preview: bool,
 ) -> u32 {
@@ -417,7 +414,6 @@ fn choose_preview_display_shift_for(
     if !is_fast_resolve_style(
         resolve_style,
         is_mask,
-        color_mode,
         doc_color,
         per_stroke_grain,
         false,
@@ -466,7 +462,6 @@ fn choose_preview_display_shift(
     active: &StrokeResources,
     target_storage: StorageMode,
     active_empty: bool,
-    color_mode: LayerColorMode,
     doc_color: DocumentColor,
     allow_display_preview: bool,
 ) -> u32 {
@@ -486,7 +481,6 @@ fn choose_preview_display_shift(
         active.edge_radius,
         active.reduced.is_some(),
         active.display_preview_shift,
-        color_mode,
         doc_color,
         allow_display_preview,
     )
@@ -1360,7 +1354,6 @@ struct MergingStampStroke {
     stroke: StrokeResources,
     pages: Vec<[u32; 2]>,
     next_page: usize,
-    color_mode: LayerColorMode,
     empty_targets: IdMap<[u32; 2], crate::LayerPage>,
     staged_paint: Vec<([u32; 2], bool, resident::Written)>,
     staged_new_paint: Vec<([u32; 2], crate::LayerPage, resident::Written)>,
@@ -2609,7 +2602,6 @@ impl StampEngine {
         transfer: &NativeTransfer,
         native_enabled: bool,
         doc_color: DocumentColor,
-        color_mode: LayerColorMode,
         target: SourceTarget,
         page: [u32; 2],
         base: Option<&wgpu::TextureView>,
@@ -2628,7 +2620,6 @@ impl StampEngine {
             transfer,
             native_enabled,
             doc_color,
-            color_mode,
             page,
             base,
             output,
@@ -2647,7 +2638,6 @@ impl StampEngine {
         transfer: &NativeTransfer,
         native_enabled: bool,
         doc_color: DocumentColor,
-        color_mode: LayerColorMode,
         page: [u32; 2],
         base: Option<&wgpu::TextureView>,
         output: &wgpu::TextureView,
@@ -2695,7 +2685,6 @@ impl StampEngine {
             base.is_some(), region.reduce_perceptual, reduced_cert.is_some_and(|c| c.pitch == 4),
         );
 
-        let [cm_code, cm_thresh, _, _] = crate::layer_color_parameters(color_mode, doc_color);
         let rendering = stroke.style.rendering;
         let constant_color = if stroke.is_mask {
             [stroke.mask_default, 0.0, 0.0, stroke.style.opacity.clamp(0.0, 1.0)]
@@ -2713,7 +2702,6 @@ impl StampEngine {
             native_enabled,
             stroke.is_mask,
             doc_color,
-            color_mode,
             transfer.curve,
         );
         let valid_packed = (region.valid_size[0] & 0xffff) | ((region.valid_size[1] & 0xffff) << 16);
@@ -2727,7 +2715,6 @@ impl StampEngine {
             && is_fast_resolve_style(
                 &stroke.style,
                 mask_out,
-                color_mode,
                 doc_color,
                 per_stroke_grain,
                 apply_edges,
@@ -2794,7 +2781,7 @@ impl StampEngine {
                 rendering.burnt_edge.clamp(0.0, 1.0), rendering.edge_width.clamp(1.0, 16.0),
             ],
             grain_tone: [grain_brightness, grain_contrast, grain_sharp[0] as f32, grain_sharp[1] as f32],
-            threshold_color_mode: [rendering.alpha_threshold.clamp(0.0, 1.0), cm_code, cm_thresh, grain_lod],
+            alpha_threshold_grain_lod: [rendering.alpha_threshold.clamp(0.0, 1.0), grain_lod, 0.0, 0.0],
             flags: [
                 blend_code, mode_flags, conv | (edge_code << 8),
                 u32::from(region.slot_mask) | (grain_mode << 16),
@@ -3637,7 +3624,6 @@ impl WgpuRasterizer {
         &mut self,
         batch: &layer_render::DabBatch,
         dabs: &[Dab],
-        color_mode: LayerColorMode,
         view: layer_render::ViewState,
     ) -> StampPreviewPreflight {
         if self.stamp.merging.is_some() {
@@ -3698,7 +3684,7 @@ impl WgpuRasterizer {
         let (planned_storage, is_reduced) = if self.live_edit_frame.is_none()
             && let Some(cert) = qualify::try_initial_reduced(
                 &batch.style, &active_dabs, &tip, grain_identity, extent, space, is_mask,
-                is_float, color_mode, grain_depth, relief, constant_rgb,
+                is_float, grain_depth, relief, constant_rgb,
             )
         {
             (cert.plan.mode, true)
@@ -3778,7 +3764,6 @@ impl WgpuRasterizer {
             layer_render::stamp_edge_radius(&batch.style),
             is_reduced,
             0,
-            color_mode,
             self.document_color,
             self.live_edit_frame.is_none(),
         );
@@ -3840,17 +3825,16 @@ impl WgpuRasterizer {
         batch: &layer_render::DabBatch,
         dabs: &[Dab],
         preview: bool,
-        color_mode: LayerColorMode,
         view: layer_render::ViewState,
         allow_display_preview: bool,
     ) -> Result<PixelRect, GpuRasterError> {
         let range = &dabs[batch.first_dab as usize..][..batch.dab_count as usize];
         if !range.iter().any(|dab| dab.is_second_tip()) {
-            return self.encode_stamp_primaries(encoder, batch, range, dabs, false, preview, color_mode, view, allow_display_preview);
+            return self.encode_stamp_primaries(encoder, batch, range, dabs, false, preview, view, allow_display_preview);
         }
         let (hits, primaries): (Vec<Dab>, Vec<Dab>) = range.iter().partition(|dab| dab.is_second_tip());
         let opens = second_field(&batch.style, batch.target.is_coverage()).is_some();
-        let damage = self.encode_stamp_primaries(encoder, batch, &primaries, dabs, opens, preview, color_mode, view, allow_display_preview)?;
+        let damage = self.encode_stamp_primaries(encoder, batch, &primaries, dabs, opens, preview, view, allow_display_preview)?;
         Ok(damage.union(self.encode_second_hits(encoder, batch, &hits, dabs, preview)?))
     }
 
@@ -3863,7 +3847,6 @@ impl WgpuRasterizer {
         all_dabs: &[Dab],
         opens: bool,
         preview: bool,
-        color_mode: LayerColorMode,
         view: layer_render::ViewState,
         allow_display_preview: bool,
     ) -> Result<PixelRect, GpuRasterError> {
@@ -3991,7 +3974,6 @@ impl WgpuRasterizer {
                         space,
                         is_mask,
                         is_float,
-                        color_mode,
                         relief,
                         active.constant_rgb,
                     )
@@ -4033,7 +4015,7 @@ impl WgpuRasterizer {
             let rgb = first_fed_rgb(&style, &whole, space).or(active.map(|a| a.constant_rgb)).unwrap_or([0.0; 3]);
             let depth = active.map_or(grain_depth, |a| a.grain_depth);
             let cert = self.live_edit_frame.is_none().then(|| qualify::try_initial_reduced(
-                &style, &whole, &tip, grain_identity, extent, space, is_mask, is_float, color_mode, depth, relief, rgb,
+                &style, &whole, &tip, grain_identity, extent, space, is_mask, is_float, depth, relief, rgb,
             )).flatten();
             match cert {
                 Some(cert) => (cert.plan.mode, Some(cert), false, rgb),
@@ -4143,7 +4125,6 @@ impl WgpuRasterizer {
                 self.stamp.active.as_ref().unwrap(),
                 planned_storage,
                 active_empty,
-                color_mode,
                 self.document_color,
                 allow_display_preview && self.live_edit_frame.is_none(),
             );
@@ -5052,11 +5033,6 @@ impl WgpuRasterizer {
                         self.stamp.active = Some(stroke);
                     } else {
                         let pages = committed.stroke.committed_pages.iter().copied().collect();
-                        let color_mode = self
-                            .settling
-                            .as_ref()
-                            .map(|s| s.frame.scene.view().color_mode(committed.stroke.target))
-                            .unwrap_or(LayerColorMode::FullColor);
                         let mut stroke = committed.stroke;
                         stroke.last_submission = mcp.prev_last_submission;
                         let mut empty_targets = IdMap::default();
@@ -5067,7 +5043,6 @@ impl WgpuRasterizer {
                             stroke,
                             pages,
                             next_page: 0,
-                            color_mode,
                             empty_targets,
                             staged_paint: Vec::new(),
                             staged_new_paint: Vec::new(),
@@ -5105,7 +5080,6 @@ impl WgpuRasterizer {
                                         stroke,
                                         pages,
                                         next_page: 0,
-                                        color_mode: merging.color_mode,
                                         empty_targets: kept_empty,
                                         staged_paint: Vec::new(),
                                         staged_new_paint: Vec::new(),
@@ -5149,7 +5123,6 @@ impl WgpuRasterizer {
     pub(crate) fn begin_stamp_merge(
         &mut self,
         encoder: &mut submission::CommandEncoder,
-        scene: layer_core::authored::SceneView<'_>,
         target: SourceTarget,
         stroke_id: StrokeId,
         cooperative: bool,
@@ -5196,7 +5169,6 @@ impl WgpuRasterizer {
         } else {
             None
         };
-        let color_mode = scene.color_mode(target);
         let mut empty_targets = IdMap::default();
         if !stroke.is_mask
             && let Some(layer_idx) = self.paint_layers.iter().position(|l| l.id == target)
@@ -5234,7 +5206,6 @@ impl WgpuRasterizer {
             stroke,
             pages,
             next_page: 0,
-            color_mode,
             empty_targets,
             staged_paint: Vec::new(),
             staged_new_paint: Vec::new(),
@@ -5306,7 +5277,6 @@ impl WgpuRasterizer {
         let merging = self.stamp.merging.as_ref().unwrap();
         let target = merging.stroke.target;
         let is_mask = merging.stroke.is_mask;
-        let color_mode = merging.color_mode;
         let chunk: Vec<([u32; 2], ContentName)> = merging.pages[merging.next_page..]
             .iter()
             .copied()
@@ -5372,7 +5342,6 @@ impl WgpuRasterizer {
                         &transfer,
                         self.native_edit.is_some(),
                         self.document_color,
-                        color_mode,
                         c,
                         base_view.as_ref(),
                         &out_view,
@@ -5410,7 +5379,6 @@ impl WgpuRasterizer {
                             &transfer,
                             self.native_edit.is_some(),
                             self.document_color,
-                            color_mode,
                             c,
                             None,
                             &out_view,
@@ -5483,7 +5451,6 @@ impl WgpuRasterizer {
                         &transfer,
                         self.native_edit.is_some(),
                         self.document_color,
-                        color_mode,
                         c,
                         Some(&base_view),
                         &out_view,
@@ -5959,7 +5926,7 @@ impl WgpuRasterizer {
                     grain_tile, grain_axes,
                     grain_edge: [grain_depth, r.wet_edge.clamp(0.0, 1.0), 0.0, r.edge_width.clamp(1.0, 16.0)],
                     grain_tone: [gb, gc, g_sharp[0] as f32, g_sharp[1] as f32],
-                    threshold_color_mode: [r.alpha_threshold.clamp(0.0, 1.0), 0.0, 0.0, r_lod],
+                    alpha_threshold_grain_lod: [r.alpha_threshold.clamp(0.0, 1.0), r_lod, 0.0, 0.0],
                     flags: [bcode, mode_flags, 1 | (ecode << 8), 0xffff | (gm << 16)],
                     native_quant: [0; 4], dirty_origin_size: [0, 0, pw, ph],
                     out_origin_reduce: [px * PAGE_SIZE, py * PAGE_SIZE, 0, pw | (ph << 16)],

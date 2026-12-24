@@ -14,7 +14,7 @@ fn cold_image_base_fill_reads_only_prepared_pages() {
         let reference=if same_layer {target}else {
             let image=layer_core::color::source::rgba8_source(extent,|x,_|if (60..68).contains(&x) {[0,0,0,255]}else{[0;4]});
             let (owner,reference)=placement::append_paint(&mut document,"Generated reference benchmark",PaintSource {
-                domain:extent,color_mode:Default::default(),raster:Default::default(),
+                domain:extent,raster:Default::default(),
                 base:Some(PaintBase::new(image.into())),operations:Default::default()});
             document.artwork.occurrences.get_mut(owner).unwrap().reference=true;
             reference
@@ -52,7 +52,7 @@ fn stored_fill_prepares_cold_reference_tiles_beside_its_seed() {
         let image=layer_core::color::source::rgba8_source(extent,|x,_| {
             if (252..260).contains(&x) {[16+index*32,24,40,255]}else{[0;4]}
         });
-        let (_,reference)=placement::append_paint(&mut document,"Reference",PaintSource {domain:extent,color_mode:Default::default(),
+        let (_,reference)=placement::append_paint(&mut document,"Reference",PaintSource {domain:extent,
             raster:Default::default(),base:Some(PaintBase::new(image.clone().into())),operations:Default::default()});
         (reference,image)
     }).collect();
@@ -99,7 +99,7 @@ fn reference_fill(reference:&WgpuRasterizer,extent:[u32;2],cold:bool,preview:boo
     let mut document=paint_document(extent,"Cold reference fill");let target=target(&document);
     let references:Vec<_>=(0..3).map(|index| {
         let image=layer_core::color::source::rgba8_source(extent,|_,y|if (252..260).contains(&y) {[16+index*32,24,40,192]}else{[0;4]});
-        placement::append_paint(&mut document,"Reference",PaintSource {domain:extent,color_mode:Default::default(),raster:Default::default(),
+        placement::append_paint(&mut document,"Reference",PaintSource {domain:extent,raster:Default::default(),
             base:Some(PaintBase::new(image.into())),operations:Default::default()}).1
     }).collect();
     let renderer=crate::test_support::staged_renderer(reference,document.composition().color);
@@ -295,7 +295,7 @@ impl Geometry {
         let target=target(&document);
         let separate=matches!(self.case.border,Border::Below|Border::Above|Border::AboveWhite|Border::WideAboveWhite);
         let reference=if separate {
-            let (_,reference)=placement::append_paint(&mut document,"Reference",PaintSource {domain:self.extent,color_mode:Default::default(),
+            let (_,reference)=placement::append_paint(&mut document,"Reference",PaintSource {domain:self.extent,
                 raster:Default::default(),base:Some(PaintBase::new(self.image(false,1).into())),operations:Default::default()});
             if matches!(self.case.border,Border::Below) {
                 let stack=document.composition().result;document.artwork.stacks.get_mut(stack).unwrap().entries.reverse();
@@ -306,7 +306,7 @@ impl Geometry {
         let mut references=vec![reference];
         if matches!(self.case.border,Border::AboveWhite|Border::WideAboveWhite) {
             let white=depth_source(self.extent,SampleDepth::F32,RgbSpace::Srgb,self.extent[0] as usize*self.extent[1] as usize*16+4096,|_,_|[1.;4]);
-            let (_,background)=placement::append_paint(&mut document,"Opaque white reference",PaintSource {domain:self.extent,color_mode:Default::default(),
+            let (_,background)=placement::append_paint(&mut document,"Opaque white reference",PaintSource {domain:self.extent,
                 raster:Default::default(),base:Some(PaintBase::new(white.into())),operations:Default::default()});
             references.push(background);
         }

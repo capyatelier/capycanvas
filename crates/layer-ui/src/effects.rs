@@ -1078,11 +1078,6 @@ fn property_effect(doc: &Document, handle: OccurrenceHandle) -> Option<layer_cor
     }
     scene.effect(handle)
 }
-const LAYER_COLOR_MODES: [layer_core::color::LayerColorMode; 3] = [
-    layer_core::color::LayerColorMode::FullColor,
-    layer_core::color::LayerColorMode::Grayscale,
-    layer_core::color::LayerColorMode::TwoTone,
-];
 pub(super) fn paper_choice(application: &EffectApplication, papers: &crate::paper_library::PaperLibrary) -> Option<String> {
     paper::choice(application, papers)
 }
@@ -1205,13 +1200,10 @@ pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBeh
     let value = choices.iter().position(|b| *b == layer.blend).unwrap_or_default() as u32;
     controls.push(PropertyControl::new("blend", &l.text(MessageId::RESOURCES_BLEND_MODE), PropertyKind::Choice { options },
         EffectValue::Choice(value), EffectValue::Choice(0)));
-    if let Some(source) = scene.paint_source(handle)
+    if layer.kind() == LayerKind::Paint
         && doc.working.inspect_mask != Some(handle)
         && !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
-        let options = LAYER_COLOR_MODES.iter().map(|mode| art_layers::color_mode_label(*mode, l)).collect();
-        let value = LAYER_COLOR_MODES.iter().position(|mode| *mode == source.color_mode).unwrap() as u32;
-        controls.push(PropertyControl::new("color_mode", &l.text(MessageId::RESOURCES_LAYER_COLOR_MODE), PropertyKind::Choice { options },
-            EffectValue::Choice(value), EffectValue::Choice(0)));
+        controls.extend(color_reduction::controls(layer.color_reduction, l));
     }
     controls.extend(paths.map(|paths| super::vector_properties::controls(paths, l)).unwrap_or_default());
     LayerPropertiesView {
@@ -2417,15 +2409,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     if document.scene().effect(handle).is_none() {
                         let blends = blend_choices(layer);
+                        if layer.kind() == LayerKind::Paint && let Some(reduction) = color_reduction::edited(layer.color_reduction, &key, &value) {
+                            return self.set_color_reduction(handle, reduction);
+                        }
                         return match (key.as_str(), value) {
                             ("opacity", EffectValue::Number(opacity)) => {
                                 self.set_layer_opacity(Some(id), opacity).map(|_| ())
                             }
                             ("blend", EffectValue::Choice(value)) if blends.get(value as usize).is_some() => {
                                 self.layer_action(LayerAction::Blend { id, value: blends[value as usize].code() })
-                            }
-                            ("color_mode", EffectValue::Choice(value)) if LAYER_COLOR_MODES.get(value as usize).is_some() => {
-                                self.layer_action(LayerAction::ColorMode { id, epoch: self.state.document_file.epoch, mode: LAYER_COLOR_MODES[value as usize] })
                             }
                             _ => Err(self.state.localization.text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string()),
                         };

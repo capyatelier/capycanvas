@@ -274,6 +274,9 @@ mod native_alpha_reuse;
 #[path = "native_composite_tests.rs"]
 mod native_composite;
 
+#[path = "color_tone_tests.rs"]
+mod color_tone;
+
 #[path = "native_signed_tests.rs"]
 mod native_signed;
 
@@ -671,7 +674,7 @@ fn copy_paint(doc: &mut Document, index: usize) -> OccurrenceHandle {
     doc.artwork.occurrences.insert(PortableId::random(), occurrence).unwrap()
 }
 pub(super) fn paint_occurrence(doc: &mut Document, name: &str, original: Option<Arc<SourceImage>>) -> OccurrenceHandle {
-    let paint = doc.artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(), domain: doc.composition().size, raster: Default::default(), base: original.map(|source| layer_core::authored::PaintBase::new(source.into())), operations: Arc::default() }).unwrap();
+    let paint = doc.artwork.paint.insert(PortableId::random(), PaintSource { domain: doc.composition().size, raster: Default::default(), base: original.map(|source| layer_core::authored::PaintBase::new(source.into())), operations: Arc::default() }).unwrap();
     doc.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(paint), name)).unwrap()
 }
 fn stack_occurrence(doc: &mut Document, name: &str, entries: Vec<OccurrenceHandle>) -> OccurrenceHandle {
@@ -757,7 +760,7 @@ fn native_material_reduction_preserves_small_hdr_corrections() {
     pollster::block_on(r.compilation.prepare_all([&r.scene_pipelines.scale.full.reduce])).unwrap();
     let mut commands = RegionRecords::new(&r);
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
-    let mut values = [0; 20];
+    let mut values = [0; 24];
     values[..8].copy_from_slice(&[0, 0, 1, 1, 256, 256, 2, 128]);
     commands.reduce(&mut r, &mut encoder, values, &binding, "HDR material correction oracle",wgpu::TextureFormat::Rgba32Float).unwrap();
     r.uploads.finish(&encoder); encoder.submit(&r.queue);
@@ -2663,7 +2666,7 @@ fn analytic_display_resample(transform: layer_core::Projective) {
         let moved=ImageTransform {placement:LayerPlacement::from_projective(transform),..Default::default()};
         let values=crate::scene::resample::Resample::values(crate::scene::resample::Request {moved:&moved,kept:&ImageTransform::default(),
             clip:layer_core::Affine::IDENTITY,extent,texels,
-            display:pixel_transform::DisplayLevel {side:1,extent,opacity:0.65,backdrop:[0.1,0.05,0.15,0.5],encode},
+            display:pixel_transform::DisplayLevel {side:1,extent,opacity:0.65,backdrop:[0.1,0.05,0.15,0.5],encode,tone:0},
             target:plan,source:plan,origins:[[0;2];2],max_lod:0,outside:0.,keep_source:false,identity:false,mesh_offset:[0.;2],clamp_edges:0}).unwrap();
         let uniforms=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:&values,usage:wgpu::BufferUsages::UNIFORM});
         let compute=(transform.0[6..]==[0.,0.,1.]).then(||crate::test_support::page_texture(&r,wgpu::TextureFormat::Rgba32Float));

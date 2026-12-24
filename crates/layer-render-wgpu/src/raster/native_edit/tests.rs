@@ -563,7 +563,7 @@ fn native_gpen_keeps_original_photo_pixels_in_touched_tiles() {
             let r = live.backend_mut();
             let transfer = r.prepare_native_transfer(RgbSpace::Srgb).unwrap();
             r.native_edit = Some(NativeEdit::with_mode(r, transfer, in_place));
-            pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth,true))).unwrap();
+            pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth))).unwrap();
             let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
             brush.color_rgba_linear = [1., 0., 0.7, 1. / 3.];
             live.set_brush(brush).unwrap();
@@ -777,9 +777,8 @@ fn assert_native_bytes(actual:&[u8],expected:&[u8],context:&str) {
 
 #[test]
 fn publication_matches_independent_native_encoding_at_every_depth() {
-    use crate::native_tiles::{NativeTileEncoder,NativeEncoded};
+    use crate::native_tiles::NativeTileEncoder;
     use crate::test_support::{page_texture,upload_page};
-    use layer_core::color::LayerColorMode;
     for depth in [SampleDepth::U8,SampleDepth::U16,SampleDepth::F16,SampleDepth::F32] {
         for space in RgbSpace::ALL {
             let color=DocumentColor {space,depth};
@@ -799,7 +798,7 @@ fn publication_matches_independent_native_encoding_at_every_depth() {
             let independent=NativeTileEncoder::with_device(&r.device);
             pollster::block_on(r.compilation.prepare_all(&independent.pipelines)).unwrap();
             let batch=independent.prepare(&r.device,&[NativeTileRequest {working:&image,canonical:&canonical,
-                encoded:NativeEncoded::Texture(&output),mode:LayerColorMode::FullColor,space,transfer:&transfer,
+                encoded:&output,transfer:&transfer,
                 depth,alpha:color.paint_descriptor().alpha,region:[0,0,256,256]}],&mut Default::default()).unwrap();
             let mut commands=r.device.create_command_encoder(&Default::default());
             {let mut pass=commands.begin_compute_pass(&Default::default());independent.encode(&mut pass,&batch);}
@@ -810,9 +809,9 @@ fn publication_matches_independent_native_encoding_at_every_depth() {
                 upload_page(&r,&image,&pixels);
                 let transfer=r.prepare_native_transfer(space).unwrap();
                 r.native_edit=Some(NativeEdit::with_mode(&r,transfer,in_place));
-                pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth,true))).unwrap();
+                pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth))).unwrap();
                 let tile=RasterTile::pending(color.paint_descriptor());
-                let capture=submit_encoded(&mut r,|r,commands|r.encode_private_tiles(vec![(image.clone(),tile.clone(),LayerColorMode::FullColor)],commands).unwrap());
+                let capture=submit_encoded(&mut r,|r,commands|r.encode_private_tiles(vec![(image.clone(),tile.clone())],commands).unwrap());
                 capture.finish().unwrap();
                 let context=format!("{depth:?} {space:?} in_place={in_place}");
                 assert_native_bytes(&tile.wait_backing().unwrap().decode_on_worker().unwrap(),&expected,&context);
@@ -825,27 +824,26 @@ fn publication_matches_independent_native_encoding_at_every_depth() {
 #[test]
 fn snapshot_capture_keeps_private_samples_and_allocates_only_its_batch() {
     use crate::test_support::page_texture;
-    use layer_core::color::LayerColorMode;
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     r.snapshot_worker = true;
     let transfer = r.prepare_native_transfer(r.document_color().space).unwrap();
     r.native_edit = Some(NativeEdit::with_mode(&r, transfer, false));
-    let pipelines=r.native_edit.as_ref().unwrap().private_pipelines(r.document_color.depth,LayerColorMode::FullColor,
+    let pipelines=r.native_edit.as_ref().unwrap().private_pipelines(r.document_color.depth,
         &[RasterPlane::Color,RasterPlane::WatercolorWetness,RasterPlane::Mask]);
     pollster::block_on(r.compilation.prepare_all(&pipelines)).unwrap();
     let mut inputs = Vec::new();
     for plane in [RasterPlane::Color, RasterPlane::WatercolorWetness, RasterPlane::Mask] {
         let texture = page_texture(&r, if plane == RasterPlane::Color { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::R32Float });
         set_pixel(&r, &texture, if plane == RasterPlane::Color { &[0.01234567, 0.2345678, 0.7890123, 1.] } else { &[0.1234567] });
-        inputs.push((texture, RasterTile::pending(plane.descriptor(r.document_color())), LayerColorMode::FullColor));
+        inputs.push((texture, RasterTile::pending(plane.descriptor(r.document_color()))));
     }
-    let before = inputs.iter().map(|(texture, _, _)| crate::layer_tests::page_bytes(&r, texture)).collect::<Vec<_>>();
+    let before = inputs.iter().map(|(texture, _)| crate::layer_tests::page_bytes(&r, texture)).collect::<Vec<_>>();
     let scratch = |r: &WgpuRasterizer| r.native_edit.as_ref().unwrap().colors.iter().chain(&r.native_edit.as_ref().unwrap().scalars).cloned().collect::<Vec<_>>();
     assert!(scratch(&r).is_empty());
     for repetition in 0..2 {
-        let capture = submit_encoded(&mut r, |r, commands| r.encode_private_tiles(inputs.iter().map(|(texture, tile, mode)| (texture.clone(), RasterTile::pending(tile.descriptor()), *mode)).collect(), commands).unwrap());
+        let capture = submit_encoded(&mut r, |r, commands| r.encode_private_tiles(inputs.iter().map(|(texture, tile)| (texture.clone(), RasterTile::pending(tile.descriptor()))).collect(), commands).unwrap());
         capture.finish().unwrap();
-        for ((texture, _, _), expected) in inputs.iter().zip(&before) { assert_native_bytes(&crate::layer_tests::page_bytes(&r, texture), expected, "private snapshot samples"); }
+        for ((texture, _), expected) in inputs.iter().zip(&before) { assert_native_bytes(&crate::layer_tests::page_bytes(&r, texture), expected, "private snapshot samples"); }
         assert_eq!(scratch(&r).len(), 3, "capture {repetition} needs one color and two scalar candidates");
         assert!(r.native_edit.as_ref().unwrap().promoter.as_ref().unwrap().pipelines.iter().all(|p| !p.ready()), "private snapshots do not compile promotion");
     }
@@ -854,24 +852,23 @@ fn snapshot_capture_keeps_private_samples_and_allocates_only_its_batch() {
 #[test]
 fn late_invalid_color_or_scalar_publishes_defined_values_with_its_siblings() {
     use crate::test_support::page_texture;
-    use layer_core::color::LayerColorMode;
     for depth in [SampleDepth::U8,SampleDepth::U16,SampleDepth::F16,SampleDepth::F32] {
         for in_place in [false,true] {for scalar_failure in [false,true] {
             let color=DocumentColor {space:RgbSpace::DisplayP3,depth};
             let mut r=WgpuRasterizer::new_native_headless(color).unwrap();
             let transfer=r.prepare_native_transfer(color.space).unwrap();
             r.native_edit=Some(NativeEdit::with_mode(&r,transfer,in_place));
-            pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth,true))).unwrap();
+            pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth))).unwrap();
             let mut inputs=(0..17).map(|_|(page_texture(&r,wgpu::TextureFormat::Rgba32Float),
-                RasterTile::pending(color.paint_descriptor()),LayerColorMode::FullColor)).collect::<Vec<_>>();
+                RasterTile::pending(color.paint_descriptor()))).collect::<Vec<_>>();
             set_pixel(&r,&inputs[0].0,&[0.01234567,0.2345678,0.7890123,1.]);
             if scalar_failure {
                 let scalar=page_texture(&r,wgpu::TextureFormat::R32Float);
                 set_pixel(&r,&scalar,&[-0.25]);
-                inputs.push((scalar,RasterTile::pending(color.coverage_descriptor()),LayerColorMode::FullColor));
+                inputs.push((scalar,RasterTile::pending(color.coverage_descriptor())));
             } else {set_pixel(&r,&inputs[16].0,&[f32::NAN,0.,0.,1.]);}
             let bad=inputs.last().unwrap().0.clone();
-            let tickets=inputs.iter().map(|(_,tile,_)|tile.clone()).collect::<Vec<_>>();
+            let tickets=inputs.iter().map(|(_,tile)|tile.clone()).collect::<Vec<_>>();
             let capture=submit_encoded(&mut r,|r,commands|r.encode_private_tiles(inputs,commands).unwrap());
             let context=format!("{depth:?} in_place={in_place} scalar_failure={scalar_failure}");
             capture.finish().unwrap();
@@ -886,13 +883,12 @@ fn late_invalid_color_or_scalar_publishes_defined_values_with_its_siblings() {
 #[test]
 fn mixed_tracking_marks_only_actual_canonical_changes() {
     use crate::test_support::page_texture;
-    use layer_core::color::LayerColorMode;
     for in_place in [false,true] {
         let color=DocumentColor {depth:SampleDepth::U16,..Default::default()};
         let mut r=WgpuRasterizer::new_native_headless(color).unwrap();
         let transfer=r.prepare_native_transfer(color.space).unwrap();
         r.native_edit=Some(NativeEdit::with_mode(&r,transfer,in_place));
-        pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth,true))).unwrap();
+        pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth))).unwrap();
         let pages=(0..2).map(|_|page_texture(&r,wgpu::TextureFormat::Rgba32Float)).collect::<Vec<_>>();
         for page in &pages {set_pixel(&r,page,&[0.01234567,0.2345678,0.7890123,1.]);}
         let side=4u32;
@@ -900,7 +896,7 @@ fn mixed_tracking_marks_only_actual_canonical_changes() {
             size:16+u64::from(256/side).pow(2)*4,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         r.queue.write_buffer(&flags,0,[side,1,0,0].map(u32::to_le_bytes).as_flattened());
         for expected in [1u32,0u32] {
-            let inputs:Vec<_>=pages.iter().map(|page|(page.clone(),RasterTile::pending(color.paint_descriptor()),LayerColorMode::FullColor)).collect();
+            let inputs:Vec<_>=pages.iter().map(|page|(page.clone(),RasterTile::pending(color.paint_descriptor()))).collect();
             let count=inputs.len();
             let mut job=r.native_capture_job(NativeFrame {capture:None,publications:Vec::new(),canonical_pages:Vec::new()},inputs,(0..count).map(|_|None).collect(),vec![None;count],vec![None;count],None).unwrap();
             job.changes=vec![None,Some(flags.clone())];
@@ -963,14 +959,14 @@ fn native_capture_pass_budget_keeps_mixed_plane_jobs_in_one_encoder() {
         let mut layers = restored_fixture(&mut r);
         let transfer = r.prepare_native_transfer(color.space).unwrap();
         r.native_edit = Some(NativeEdit::with_mode(&r, transfer, in_place));
-        pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth,true))).unwrap();
+        pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth))).unwrap();
         rewrite_working(&mut r, &mut layers);
         while !r.raster_ready() { std::thread::yield_now(); }
         reconcile(&mut r, packet(&layers, false), &[]);
         let mut job = r.prepare_native_rasters(layers.scene(), None, None).unwrap().unwrap();
         assert!(job.inputs.len() > MAX_BATCH_TILES);
-        assert!(job.inputs.iter().any(|(t, _, _)| t.format() == wgpu::TextureFormat::Rgba32Float));
-        assert!(job.inputs.iter().any(|(t, _, _)| t.format() == wgpu::TextureFormat::R32Float));
+        assert!(job.inputs.iter().any(|(t, _)| t.format() == wgpu::TextureFormat::Rgba32Float));
+        assert!(job.inputs.iter().any(|(t, _)| t.format() == wgpu::TextureFormat::R32Float));
         let passes = job.pass_count(r.native_edit.as_ref().unwrap());
         let markers = NativeJob::TIMING_PASSES;
         let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
@@ -1339,25 +1335,12 @@ fn native_in_place_runtime_matches_candidate_fallback_for_mixed_planes() {
         for in_place in [false, true] {
             let transfer = r.prepare_native_transfer(color.space).unwrap();
             r.native_edit = Some(NativeEdit::with_mode(&r, transfer, in_place));
-            pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth,true))).unwrap();
+            pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth))).unwrap();
             rewrite_working(&mut r, &mut layers);
             wait_until("the raster must become ready", || r.raster_ready().then_some(()).ok_or(()));
             crate::test_support::submit_ready(&mut r, packet(&layers, false)).unwrap();
             assert_eq!(backing(&paint(&layers).raster), expected);
             assert_eq!(backing(mask_raster(&layers)), mask_expected);
-        }
-    }
-}
-
-#[test]
-fn reduced_color_scaled_previews_support_in_place_and_candidate_conversion() {
-    for mode in [layer_core::color::LayerColorMode::Grayscale, layer_core::color::LayerColorMode::TwoTone] {
-        for in_place in [false, true] {
-            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-            let transfer = r.prepare_native_transfer(r.document_color().space).unwrap();
-            r.native_edit = Some(NativeEdit::with_mode(&r, transfer, in_place));
-            pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color.depth,true))).unwrap();
-            crate::layer_tests::reduced_color_scaled_preview(r, mode);
         }
     }
 }
@@ -1436,92 +1419,6 @@ fn native_gradient_dither_changes_integer_code_boundaries_without_bias() {
         assert!(changed>plain.len()/8);assert!(varied>512);assert!(mean.abs()<0.02);
         assert!(plain.iter().zip(&actual).all(|(a,b)|a.abs_diff(*b)<=1));
     }}}
-}
-
-#[test]
-fn layer_color_modes_convert_originals_constrain_edits_and_survive_history_and_reopen() {
-    use layer_core::color::LayerColorMode;
-    for depth in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32] {
-        for space in RgbSpace::ALL {
-            let mut doc = paint_document([256; 2], "Paint");
-            set_color(&mut doc, DocumentColor { space, depth });
-            paint_mut(&mut doc).base = Some(layer_core::authored::PaintBase::new(layer_core::color::source::rgba8_source([256; 2], |x, _| {
-                if x < 85 { [255, 0, 0, 255] } else if x < 170 { [0, 255, 0, 255] } else { [255, 255, 255, 80] }
-            }).into()));
-            let owner = occurrence_id(&doc);
-            let (_, mut live) = engine(doc);
-            let original = live.backend_mut().readback_srgb_rgba8().unwrap();
-            live.set_layer_color_mode(owner, LayerColorMode::Grayscale).unwrap(); flush(&mut live);
-            let gray = paint(live.document()).raster.clone();
-            assert_eq!(paint(live.document()).color_mode, LayerColorMode::Grayscale);
-            for tile in gray.wait_data().unwrap().tiles.values() { assert_eq!(tile.descriptor().channels, 2); }
-            let gray_pixels = live.backend_mut().readback_srgb_rgba8().unwrap();
-            assert_ne!(gray_pixels, original);
-            for p in gray_pixels.as_chunks::<4>().0 { assert!(p[0].abs_diff(p[1]) <= 1 && p[1].abs_diff(p[2]) <= 1, "{space:?} {depth:?} {p:?}"); }
-            assert!(live.undo().unwrap()); flush(&mut live);
-            assert_eq!(paint(live.document()).color_mode, LayerColorMode::FullColor);
-            assert_eq!(live.backend_mut().readback_srgb_rgba8().unwrap(), original);
-            assert!(live.redo().unwrap()); flush(&mut live);
-            assert_eq!(live.backend_mut().readback_srgb_rgba8().unwrap(), gray_pixels);
-            live.set_layer_color_mode(owner, LayerColorMode::TwoTone).unwrap(); flush(&mut live);
-            let two = paint(live.document()).raster.clone();
-            for bytes in backing(&two).values() {
-                for p in bytes.chunks_exact(2 * depth.bytes()) {
-                    let values = match depth {
-                        SampleDepth::U8 => [p[0] as f32 / 255., p[1] as f32 / 255.],
-                        SampleDepth::U16 => [u16::from_le_bytes(p[..2].try_into().unwrap()) as f32 / 65535., u16::from_le_bytes(p[2..].try_into().unwrap()) as f32 / 65535.],
-                        SampleDepth::F16 | SampleDepth::F32 => { let v = layer_core::color::hdr::decode_samples(depth, p).unwrap(); [v[0], v[3]] },
-                    };
-                    assert!(values.into_iter().all(|v| v == 0. || v == 1.), "{depth:?} {values:?}");
-                }
-            }
-            let mut bytes = Vec::new(); write_capture(&live.capture_artwork(0).unwrap(), &mut bytes).unwrap();
-            let (_, mut reopened) = engine(read_document(bytes));
-            assert_eq!(paint(reopened.document()).color_mode, LayerColorMode::TwoTone);
-            assert_eq!(reopened.backend_mut().readback_srgb_rgba8().unwrap(), live.backend_mut().readback_srgb_rgba8().unwrap());
-            let id = target(reopened.document());
-            reopened.append_raster_operation(id, layer_core::RasterOperation { placement: layer_core::Affine::IDENTITY,
-                coverage: reveal_all([256; 2], [0, 0]), kind: layer_core::RasterOperationKind::Fill { edges: None, underfill: None, texture: Default::default(), color: [0.1, 0.8, 0.2, 0.8], alpha_locked: false } }).unwrap();
-            flush(&mut reopened);
-            let filled = reopened.backend_mut().readback_srgb_rgba8().unwrap();
-            assert!(filled.as_chunks::<4>().0.iter().all(|p| (p[..3] == [0; 3] || p[..3] == [255; 3]) && p[3] == 255));
-            reopened.set_layer_color_mode(occurrence_id(reopened.document()), LayerColorMode::FullColor).unwrap(); flush(&mut reopened);
-            assert_eq!(reopened.backend_mut().readback_srgb_rgba8().unwrap(), filled);
-            for tile in paint(reopened.document()).raster.wait_data().unwrap().tiles.values() { assert_eq!(tile.descriptor().channels, 4); }
-        }
-    }
-}
-
-#[test]
-fn reduced_color_empty_layers_constrain_colored_brush_strokes_and_restore_undo() {
-    use layer_core::color::LayerColorMode;
-    for mode in [LayerColorMode::Grayscale, LayerColorMode::TwoTone] {
-        let doc = paint_document([256; 2], "Paint");
-        let owner = occurrence_id(&doc);
-        let (mut input, mut live) = engine(doc);
-        live.set_layer_color_mode(owner, mode).unwrap();
-        assert!(paint(live.document()).raster.try_data().is_some());
-        assert!(paint(live.document()).operations.is_empty());
-        flush(&mut live);
-        assert_eq!(paint(live.document()).color_mode, mode);
-        assert!(paint(live.document()).raster.wait_data().unwrap().tiles.is_empty());
-        live.set_brush(layer_core::BrushSnapshot { color_rgba_linear: [0.1, 0.8, 0.2, 0.8], ..Default::default() }).unwrap();
-        stroke(&mut live, &mut input, 10, 80.);
-        let painted = backing(&paint(live.document()).raster);
-        assert!(!painted.is_empty());
-        assert!(paint(live.document()).raster.wait_data().unwrap().tiles.values().all(|t| t.descriptor().channels == 2));
-        let pixels = live.backend_mut().readback_srgb_rgba8().unwrap();
-        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
-        for p in pixels.as_chunks::<4>().0 {
-            assert_eq!(p[0], p[1]); assert_eq!(p[1], p[2]);
-            if mode == LayerColorMode::TwoTone { assert!([0, 255].contains(&p[0]) && [0, 255].contains(&p[3])); }
-        }
-        assert!(live.undo().unwrap()); flush(&mut live);
-        assert_eq!(paint(live.document()).color_mode, mode);
-        assert!(paint(live.document()).raster.wait_data().unwrap().tiles.is_empty());
-        assert!(live.redo().unwrap()); flush(&mut live);
-        assert_eq!(backing(&paint(live.document()).raster), painted);
-    }
 }
 
 #[test]

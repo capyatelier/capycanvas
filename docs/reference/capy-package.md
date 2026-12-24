@@ -98,8 +98,8 @@ as unsupported and is preserved; there is no conversion reader.
 | --- | --- |
 | `capy.composition/2` | Required pixel `size:[width,height]` and `result` endpoint; optional `resolution`, `color`, `blend`. The frame has no saved origin. |
 | `capy.stack/1` | `entries`, an ordered array of occurrence references, front to back. |
-| `capy.occurrence/3` | Required `content`; `name`, `visible`, `opacity`, `blend`, `locked`, `alpha_locked`, `reference`, `attachment`, a signed decimal-string integer `offset` for paint, object and stack content, and an optional `mask` with its own integer `offset`, relative to its owner when linked. |
-| `capy.paint-source/2` | Required pixel `domain`; authored `color_mode` (`full_color`, `grayscale`, `two_tone`, default `full_color`), optional `base` image binding, sparse `tiles`, `material`. The binding owns its base offset and color policy. |
+| `capy.occurrence/3` | Required `content`; `name`, `visible`, `opacity`, `blend`, `locked`, `alpha_locked`, `reference`, `attachment`, a signed decimal-string integer `offset` for paint, object and stack content, and an optional `mask` with its own integer `offset`, relative to its owner when linked, and an optional `color_reduction` for paint content. |
+| `capy.paint-source/2` | Required pixel `domain`; optional `base` image binding, sparse `tiles`, `material`. The binding owns its base offset and color policy. |
 | `capy.image/1` | Immutable sample `extent`, `interpretation`, complete `tiles`; optional physical `resolution`. |
 | `capy.image-object/1` | Required immutable `image` reference; optional F64 `affine`, `interpolation`. |
 | `capy.vector-object/1` | Optional `items`, an ordered array of `capy.vector-items/1` resource references whose record streams concatenate front to back; `next_item`, a decimal-string `u64` greater than every item ID in the object, including IDs inside unknown records and Items-class values, required when `items` is present; and optional `slots`, an ordered array of resource or `capy.image/1` references that item records name by index. Absent means none. See [vector records](#vector-records). |
@@ -124,15 +124,23 @@ the mask offset; an unlinked mask omits the owner offset. Effect and selection
 occurrences carry no `offset`, and `alpha_locked` applies only to paint.
 The coverage source has its own paint-target identity.
 
-Paint sources write `color_mode` even at its default. Full color paint tiles use
-four channels; Grayscale and Two-tone paint tiles use two (gray and straight
-alpha), at the composition's depth and transfer. Coverage and watercolor planes
-keep their scalar descriptors. Two-tone commits black or white with binary
-coverage; its color threshold is encoded gray 0.5 for integer documents and
-linear gray 0.5 for floating documents, and its alpha threshold is 0.5.
-Layer filters operate on expanded RGB and may introduce color without changing
-the paint source's mode. A conversion preserves retained original image bytes;
-Discard Paint Edits keeps the layer's color mode.
+Color paint tiles use four channels at the composition's depth and transfer.
+Coverage and watercolor planes keep their scalar descriptors.
+
+`color_reduction` changes how a paint layer looks and never its paint. It is
+`{"kind":"grayscale"}` or
+`{"kind":"two_tone","threshold":0.5,"alpha_threshold":0.5,"colors":"black_white"}`,
+and every `two_tone` field is written. `threshold` is sRGB-encoded gray from 0 to
+1 at every depth; lighter paint shows white. Paint below `alpha_threshold` is
+hidden and the rest is opaque. `colors` is `black_white`, `black` or `white`;
+paint of the other color is hidden. The look applies after the paint is mixed and
+before the layer's mask, attached filters, opacity and blending.
+
+Versions through 1.1.3 wrote `color_mode` (`full_color`, `grayscale`,
+`two_tone`) on paint sources, and stored reduced paint as two-channel gray and
+straight alpha tiles. The reader expands those tiles to four channels and gives
+every occurrence of the source the matching `color_reduction` at its defaults.
+Writers never write `color_mode` or two-channel paint tiles.
 
 Writers omit optional fields equal to their frozen wire defaults. Required
 fields have no omission default. A changed UI default does not change the wire
@@ -148,6 +156,7 @@ The common frozen defaults are:
 | `locked`, `alpha_locked`, `reference`, `inverted` | False. |
 | Occurrence `blend` | `normal`; group pass-through is explicitly `pass_through`. |
 | Occurrence `attachment` | `none`; alternatives are `clip` and `effect`. |
+| Occurrence `color_reduction` | Full color. |
 | Composition `blend` | `linear`. |
 | Composition `color` | Built-in `srgb`, unsigned `u8`. |
 | Physical `resolution` | Unspecified; it is not silently 72 or 300 pixels/inch. |

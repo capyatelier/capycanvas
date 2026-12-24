@@ -303,8 +303,7 @@ impl SnapshotRenderer {
                 required.compute.push(r.transforms.as_ref().unwrap().placement_pipeline(plane != RasterPlane::Color, &placement.transform));
                 if placement.mesh.is_some() {required.render.push(r.transforms.as_ref().unwrap().mesh_pipelines()[0].clone());}
             }
-            required.compute.extend(r.native_edit.as_ref().unwrap().private_pipelines(r.document_color().depth,
-                self.scene.view().color_mode(plan.paint.map(SourceTarget::Paint).unwrap_or(plan.target)), &plan.planes()));
+            required.compute.extend(r.native_edit.as_ref().unwrap().private_pipelines(r.document_color().depth, &plan.planes()));
         } else {
             required.render.push(r.layer_masks.initialize.clone());
             required.compute.extend(r.selection_clip.pipelines().into_iter().cloned());
@@ -428,7 +427,8 @@ impl SnapshotRenderer {
         let source_target = scene.source_target(handle)?;
         if self.offset != layer_core::Point::default() || visible.next().is_some() || !matches!(source_target, SourceTarget::Paint(_)) || occurrence.opacity != 1.
             || scene.parent(handle).is_some() || occurrence.offset != [0; 2] || occurrence.blend != layer_core::LayerBlend::Normal
-            || occurrence.attachment.is_clip() || occurrence.mask.as_ref().is_some_and(|m| m.enabled) || !self.backing[&source_target].tiles.is_empty() { return None; }
+            || occurrence.attachment.is_clip() || occurrence.mask.as_ref().is_some_and(|m| m.enabled) || !self.backing[&source_target].tiles.is_empty()
+            || crate::color_tone(scene, source_target) != 0 { return None; }
         let base = scene.paint_base(source_target)?;
         let source = base.image.storage();
         (base.offset == [0;2] && source.extent == self.extent).then(|| source.clone())

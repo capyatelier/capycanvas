@@ -815,6 +815,7 @@ fn opaque_photo(r: &WgpuRasterizer, frame: &artwork::Frame, extent: [u32; 2]) ->
         || occurrence.attachment.is_clip() || occurrence.blend != layer_core::LayerBlend::Normal
         || source.interpretation.channels != layer_core::color::source::SourceChannels::Rgb
         || base.offset != [0;2] || source.extent[0] < extent[0] || source.extent[1] < extent[1]
+        || crate::color_tone(scene, target) != 0
         || r.native_backing(target).is_some_and(|d| !d.tiles.is_empty())
         || r.paint_layers.iter().any(|l| l.id == target && !l.pages.is_empty()) { return None; }
     Some(target)

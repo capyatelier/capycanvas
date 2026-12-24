@@ -44,7 +44,7 @@ fn layered(selection: Selection, grouped: bool, objects: bool) -> (NativeHost, V
     crate::test_support::active_source_mut(&mut document).base = Some(PaintBase::new(photo([64, 48], |_, _| [220, 30, 10, 255]).into()));
     let paint = document.artwork.paint.insert(PortableId::random(), PaintSource {
         domain: [40, 40], base: Some(PaintBase::new(photo([40, 40], |_, _| [10, 200, 40, 255]).into())),
-        color_mode: Default::default(), raster: Default::default(), operations: Default::default(),
+        raster: Default::default(), operations: Default::default(),
     }).unwrap();
     let mut occurrence = Occurrence::new(OccurrenceContent::Paint(paint), "Green");
     occurrence.offset = [4, -3];

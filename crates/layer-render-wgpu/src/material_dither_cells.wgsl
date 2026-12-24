@@ -37,7 +37,7 @@ fn dither_cell_store(id: vec2<u32>) -> DitherCellOutput {
                         color = vec4<f32>(working_unassociate(paint) * color.a, color.a);
                     }
                 }
-                color = working_clamp(layer_color(color, WORKING_LUMA, style.color_mode.x, style.color_mode.y));
+                color = working_clamp(color);
             }
             store_dry_color(vec2<u32>(pixel), color);
         }

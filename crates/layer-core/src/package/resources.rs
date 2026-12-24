@@ -384,10 +384,10 @@ pub struct ResourceReader<'a> {
     pub(crate) store:Option<&'a super::session_store::StoreResources>,
     pub(crate) trusted_programs: super::TrustedPrograms,
     pub(crate) bytes: BTreeMap<PortableId, Resource<[u8]>>, pub(crate) texts: BTreeMap<PortableId, Resource<str>>,
-    pub(crate) tiles: BTreeMap<PortableId, Arc<TileBlob>>, pub(crate) luts: BTreeMap<PortableId, Arc<Lut3d>>, decoded: u64,
+    pub(crate) tiles: BTreeMap<PortableId, Arc<TileBlob>>, pub(crate) luts: BTreeMap<PortableId, Arc<Lut3d>>, pub(super) decoded: u64,
     verified: bool,
     aliases: BTreeMap<(usize,u64,u64), (PortableId,Value)>,
-    rasters: BTreeMap<PortableId, crate::raster::RasterTile>,
+    pub(super) rasters: BTreeMap<PortableId, crate::raster::RasterTile>,
     pub(crate) selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>,
     pub(crate) images: BTreeMap<PortableId, (Value, crate::authored::Image)>,
     pub(crate) programs: BTreeMap<Vec<u8>, Arc<crate::EffectProgram>>,
@@ -416,8 +416,9 @@ impl<'a> ResourceReader<'a> {
             store:None,trusted_programs:Default::default(),bytes:BTreeMap::new(),texts:BTreeMap::new(),tiles:BTreeMap::new(),luts:BTreeMap::new(),decoded:0,verified:false,aliases:BTreeMap::new(),rasters:BTreeMap::new(),selections:BTreeMap::new(),images:BTreeMap::new(),programs:BTreeMap::new(),vectors:BTreeMap::new(),opaque:BTreeMap::new()}
     }
     pub(crate) async fn prepare_metadata(&mut self)->DecodeResult<()> {
+        let gray=super::legacy_color_mode::has_gray_tiles(self.manifest.objects.values());
         for (&id,record) in &self.manifest.resources {
-            if record.value["type"]=="capy.raster-tile/1" {continue;}
+            if record.value["type"]=="capy.raster-tile/1" && !(gray && super::legacy_color_mode::is_gray_tile(&record.value)) {continue;}
             let Some(bound)=stored_decode_bound(&record.value)? else {continue;};
             if record.bytes>lz4_flex::block::get_maximum_output_size(bound) as u64 {return Err(DecodeError::Unsupported("Resource exceeds encoded size bound".into()));}
             self.prepared_bytes=self.prepared_bytes.checked_add(record.bytes).ok_or("Metadata range size overflow")?;
@@ -471,7 +472,7 @@ impl<'a> ResourceReader<'a> {
             self.aliases.entry((range.member,range.offset,range.length)).or_insert_with(||(id,self.manifest.resources[&id].value.clone()));
         }
     }
-    fn charge(&self, bytes: u64) -> DecodeResult<()> {
+    pub(super) fn charge(&self, bytes: u64) -> DecodeResult<()> {
         let decoded = self.decoded.checked_add(bytes).ok_or("Decoded resource size overflow")?;
         if decoded > self.limits.raster_bytes.saturating_add(self.limits.asset_bytes) { return Err(DecodeError::MemoryBudgetExceeded); }
         if self.admission.as_ref().is_some_and(|admission| !admission.resize(decoded.saturating_add(self.prepared_bytes).max(admission.reserved_bytes()))) { return Err(DecodeError::MemoryBudgetExceeded); }
@@ -522,6 +523,11 @@ impl<'a> ResourceReader<'a> {
         let integrity=EncodedIntegrity::calculate(&bytes,self.cancelled)?;
         if integrity.crc32 != record.crc32 { return Err(self.backing.fail("Resource checksum failed".into()).into()); }
         Ok((bytes.into(),integrity))
+    }
+    pub(super) fn stored_tile(&self, id: PortableId, descriptor: PixelDescriptor) -> DecodeResult<Arc<[u8]>> {
+        let (stored,integrity)=self.stored(id,TileBlob::max_compressed_len(descriptor).ok_or("Invalid tile descriptor")?)?;
+        if self.manifest.resources[&id].value["encoding"]!="capy.deflate-tile/1" {return Ok(stored);}
+        Ok(super::normalize_filtered_tile(descriptor,&stored,integrity.crc32)?)
     }
     pub fn bytes(&mut self, reference: &Value, kind: &str, limit: usize) -> DecodeResult<Resource<[u8]>> {
         let (id,record) = self.record(reference,kind)?;

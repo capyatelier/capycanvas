@@ -964,7 +964,7 @@ fn fit_preview_defers_persistent_color_until_zero_dab_end_across_tiles() {
                 let batches=[persistent,preview];
                 if step==1 {
                     let mut plans=batches.iter().map(|batch|crate::brush_tiles::plan(batch,
-                        &dabs[batch.first_dab as usize..(batch.first_dab+batch.dab_count) as usize],extent,Default::default())).collect::<Vec<_>>();
+                        &dabs[batch.first_dab as usize..(batch.first_dab+batch.dab_count) as usize],extent)).collect::<Vec<_>>();
                     crate::liquify::Liquify::extend_plans(&mut r,FramePacket{view,dabs:&dabs,dab_batches:&batches,
                         ..crate::test_support::packet(doc.scene(),extent)},&mut plans);
                     assert!(plans[1].iter().any(|tile|tile.coordinate==[0,0]),
@@ -1087,7 +1087,7 @@ fn moving_fit_contact(reencode:bool)->Vec<MovingStep> {
         while crate::scene::scale::tests::publication_pending(&r) {r.wait_idle().unwrap();submit(&mut r,idle);}
         assert_eq!(r.preview_level,2,"Fit must use a reduced Liquify preview");
         let predicted_now=page_coordinates(batch_pixel_rect(&batches[1],extent)).collect::<BTreeSet<_>>();
-        let changed=crate::brush_tiles::plan(&batches[0],&dabs[..1],extent,Default::default()).into_iter().map(|tile|tile.coordinate)
+        let changed=crate::brush_tiles::plan(&batches[0],&dabs[..1],extent).into_iter().map(|tile|tile.coordinate)
             .chain(predicted_now.iter().copied()).chain(predicted_before.iter().copied()).collect::<BTreeSet<_>>();
         let footprint=r.liquify.as_ref().unwrap().strokes[&target].dirty().count();
         predicted_before=predicted_now;

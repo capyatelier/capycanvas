@@ -1953,11 +1953,8 @@ fn edit_last_stroke_second_quick_release_settles_after_the_first_without_other_i
             assert_eq!(s.engine.backend().held_publications.len(), 1, "{label}: settle A is held");
             release(&mut s, 72.0, 8);
 
-            let (target, publication) = s.engine.backend_mut().held_publications.pop().unwrap();
-            let descriptor = RasterPlane::Color.descriptor_for(
-                s.engine.document().composition().color,
-                s.engine.document().scene().color_mode(target),
-            );
+            let (_, publication) = s.engine.backend_mut().held_publications.pop().unwrap();
+            let descriptor = RasterPlane::Color.descriptor(s.engine.document().composition().color);
             let mut data = RasterData::default();
             data.tiles.insert(
                 TileKey { plane: RasterPlane::Color, coordinate: [0, 0] },

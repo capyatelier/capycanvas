@@ -98,7 +98,7 @@ impl FilterPreviews {
             if self.analyses.iter().any(|entry|entry.layer()==handle){continue;}
             let mut snapshot=self.program_snapshot.as_ref().unwrap().as_ref().clone();
             let artwork=&mut snapshot.artwork;
-            let paint=artwork.paint.insert(PortableId::random(),PaintSource{color_mode:Default::default(),domain:tiles::EXTENT,raster:Default::default(),
+            let paint=artwork.paint.insert(PortableId::random(),PaintSource{domain:tiles::EXTENT,raster:Default::default(),
                 base:Some(PaintBase::new(tiles::source()?.into())),operations:Arc::default()}).map_err(|e|GpuRasterError::Effect(e.into()))?;
             let layer=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(paint),"")).map_err(|e|GpuRasterError::Effect(e.into()))?;
             let stack=artwork.compositions.get(artwork.root).unwrap().result;

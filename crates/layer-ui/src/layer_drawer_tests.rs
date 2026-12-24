@@ -198,7 +198,7 @@ fn layer_drawer_disclosure_uses_types_and_nonredundant_authored_values() {
     assert_eq!(s.state.layer_properties.disclosure.label, "Layer properties");
     assert_eq!(s.state.layer_properties.disclosure.return_label, "All layers");
     assert!(s.state.layer_properties.disclosure.summary.is_empty());
-    s.dispatch(UiAction::Layer {action:LayerAction::ColorMode {id:1, epoch:s.state.document_file.epoch, mode:layer_core::color::LayerColorMode::Grayscale}}).unwrap();
+    s.dispatch(UiAction::Effect {action:EffectAction::Set {layer:1,key:"color_mode".into(),value:layer_core::EffectValue::Choice(1)}}).unwrap();
     assert!(s.state.layers.iter().find(|l| l.id == 1).unwrap().description.contains("Grayscale"));
     assert!(s.state.layer_properties.disclosure.summary.is_empty());
     s.dispatch(UiAction::Effect {action:EffectAction::Insert {effect:"gaussian_blur".into()}}).unwrap();

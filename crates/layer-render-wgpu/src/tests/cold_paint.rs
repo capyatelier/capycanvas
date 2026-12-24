@@ -1134,7 +1134,6 @@ fn aligned_two_layer_flip_horizontal_and_multi_layer_clear_update_canvas_and_thu
     let mut paints = Vec::new();
     for (name, rect, color) in specs {
         let handle = artwork.paint.insert(PortableId::random(), PaintSource {
-            color_mode: layer_core::color::LayerColorMode::FullColor,
             domain: extent,
             raster: solid_rect(rect, color),
             base: None,

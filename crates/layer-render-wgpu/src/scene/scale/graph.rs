@@ -10,7 +10,7 @@ pub(super) enum Expression {
     Vector { owner: OccurrenceHandle, offset: [u64; 2], moving: Option<Moving> },
     VectorPreview { owner: OccurrenceHandle },
     VectorMotion { owner: OccurrenceHandle },
-    Source { id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: u32, pigment_only: bool },
+    Source { id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: u32, pigment_only: bool, tone: u32 },
     Opacity { input: Node, opacity: u32 },
     Combine { front: Node, back: Node, blend: u32, flags: u32 },
     Effect { input: Node, chain: Vec<(OccurrenceHandle, u64, u32)>, masks: Vec<Option<Node>>, radius: Option<u32> },
@@ -22,7 +22,7 @@ enum Fields<'a> {
     Vector(OccurrenceHandle, &'a [u64; 2], &'a Option<Moving>),
     VectorPreview(OccurrenceHandle),
     VectorMotion(OccurrenceHandle),
-    Source(SourceTarget, SourceFrame, [u32; 2], u32, bool),
+    Source(SourceTarget, SourceFrame, [u32; 2], u32, bool, u32),
     Opacity(u32),
     Combine(u32, u32),
     Effect(&'a [(OccurrenceHandle, u64, u32)], usize, Option<u32>),
@@ -94,7 +94,7 @@ impl Expression {
             Self::Vector { owner, offset, moving } => Fields::Vector(*owner, offset, moving),
             Self::VectorPreview { owner } => Fields::VectorPreview(*owner),
             Self::VectorMotion { owner } => Fields::VectorMotion(*owner),
-            Self::Source { id, frame, extent, outside, pigment_only } => Fields::Source(*id, *frame, *extent, *outside, *pigment_only),
+            Self::Source { id, frame, extent, outside, pigment_only, tone } => Fields::Source(*id, *frame, *extent, *outside, *pigment_only, *tone),
             Self::Opacity { opacity, .. } => Fields::Opacity(*opacity),
             Self::Combine { blend, flags, .. } => Fields::Combine(*blend, *flags),
             Self::Effect { chain, masks, radius, .. } => Fields::Effect(chain, masks.len(), *radius),
@@ -503,7 +503,7 @@ impl Builder<'_> {
         let id = if mask { SourceTarget::Coverage(scene.mask(handle).unwrap().0.source) } else { scene.source_target(handle).unwrap() };
         if self.sources.is_some_and(|sources| !sources.entries.contains_key(&id)) { return Expression::color([0.; 4]); }
         let outside = scene.mask(handle).filter(|_| mask).map_or(0., |(use_, source)| if use_.inverted { 1. - source.default_coverage } else { source.default_coverage });
-        Arc::new(Expression::Source { id, frame: source_frame(self.sources, scene, id), extent: scene.target_extent(id), outside: outside.to_bits(), pigment_only: false })
+        Arc::new(Expression::Source { id, frame: source_frame(self.sources, scene, id), extent: scene.target_extent(id), outside: outside.to_bits(), pigment_only: false, tone: crate::color_tone(scene, id) })
     }
 
 }
@@ -635,7 +635,7 @@ impl Evaluator<'_> {
                 let covered=input.plan.bounds.intersect(image.plan.bounds);
                 let [x,y,width,height]=display_mips::texel_rect(covered.window_local(image.plan.bounds),image.plan.level);
                 let sources=[input.view.clone(),self.r.empty_view.clone(),self.r.empty_view.clone(),self.r.empty_view.clone()];
-                let mut values=[0;20];
+                let mut values=[0;24];
                 values[..8].copy_from_slice(&[x,y,width,height,input.plan.bounds.width(),input.plan.bounds.height(),2,((input.plan.level as u32)<<8)|8]);
                 values[14]=((x*2) as f32).to_bits();values[15]=((y*2) as f32).to_bits();
                 self.scene.jobs.push(Job::Reduce {output:image.view.clone(),sources,values,size:[width,height],kernel:Reduction::Pages,format:image.texture.format()});
@@ -723,7 +723,7 @@ impl Evaluator<'_> {
                 let second=values.pop().unwrap();let first=values.pop().unwrap();
                 let (front,back)=if back_first {(second,first)}else {(first,second)};
                 values.push(if blend==0 && flags==0 && matches!(front,Value::Color(c) if c==[0.;4]) {self.materialize(back,output)?}
-                    else {self.draw(front,back,layer_core::LayerBlend::ALL[blend as usize],flags,output)?});
+                    else {self.draw(front,back,layer_core::LayerBlend::ALL[blend as usize],flags,0,output)?});
             }
             Step::Effect(mut pending)=>{
                 self.effect_operand(&mut pending,values.pop().unwrap())?;

@@ -1489,7 +1489,7 @@ pub(crate) mod tests {
         }));
         let photo=placement::target(&document);
         let paint=layer_core::RecordChange::insert(&document.artwork.paint,layer_core::authored::PaintSource {
-            color_mode:Default::default(),domain:extent,raster:Default::default(),base:None,operations:Arc::default(),
+            domain:extent,raster:Default::default(),base:None,operations:Arc::default(),
         });
         let top_handle=paint.handle;
         let top=SourceTarget::Paint(top_handle);

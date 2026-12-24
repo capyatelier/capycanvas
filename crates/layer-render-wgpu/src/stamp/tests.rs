@@ -4,7 +4,7 @@ use crate::layer_tests::placement::{
 };
 use super::binning::TipMetrics;
 use crate::test_support::{canonical_pixels, complete, packet, submit_ready, submit_settled};
-use layer_core::color::{DocumentColor, LayerColorMode, RgbSpace, SampleDepth};
+use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
 use layer_core::{
     AssetId, BlendSpace, BrushAccumulation, BrushBlendMode, BrushGrain, BrushRendering, BrushTip,
     DefaultBrushPreset, Document, GrainBlendMode, GrainPlacement, Point, Rect, Selection, StrokeId,
@@ -180,10 +180,9 @@ fn make_batch(
     }
 }
 
-fn doc_with_color(extent: [u32; 2], color: DocumentColor, mode: LayerColorMode) -> Document {
+fn doc_with_color(extent: [u32; 2], color: DocumentColor) -> Document {
     let mut doc = paint_document(extent, "stamp-test");
     doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color = color;
-    paint_mut(&mut doc).color_mode = mode;
     doc
 }
 
@@ -321,7 +320,7 @@ fn oracle_stroke_pixel(
 #[test]
 fn prediction_promotion_drops_cleanly_and_same_mode_preview_uses_independent_pool() {
     let extent = [1024, 256];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -405,7 +404,7 @@ fn prediction_promotion_drops_cleanly_and_same_mode_preview_uses_independent_poo
 #[test]
 fn pen_up_admits_all_earlier_slices_in_same_packet() {
     let extent = [512, 256];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -436,7 +435,7 @@ fn pen_up_admits_all_earlier_slices_in_same_packet() {
 #[test]
 fn cooperative_merge_cancellation_and_atomic_publication_error() {
     let extent = [1536, 1536];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -657,7 +656,7 @@ fn cooperative_merge_cancellation_and_atomic_publication_error() {
 fn varying_color_uniform_preserves_opaque_and_near_one_without_epsilon_bias() {
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let style = stamp_style(BrushAccumulation::Uniform, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -700,7 +699,7 @@ fn varying_color_uniform_preserves_opaque_and_near_one_without_epsilon_bias() {
 #[test]
 fn live_stamp_resolves_over_watercolor_wetness_and_matches_merged() {
     let extent = [256, 256];
-    let mut doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let mut doc = doc_with_color(extent, DocumentColor::default());
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
 
@@ -786,7 +785,7 @@ fn alpha_threshold_smooth_with_aa_and_hard_without_aa_on_paint_and_mask() {
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
 
     for is_mask in [false, true] {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let paint_tid = target(&doc);
         let tid = if is_mask {
             let mut mask = reveal_all(extent, [0, 0]);
@@ -931,7 +930,7 @@ fn ordered_grain_sharp_gradation_bleed_and_blend_modes_match_equations() {
 fn grain_repeats_beyond_tile_boundary_and_honors_zero_base_depth_mapped_material() {
     let extent = [256, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
 
@@ -1065,7 +1064,7 @@ fn slot_pool_respects_max_slots_without_overflow_or_leak() {
 #[test]
 fn sparse_diagonal_skips_off_diagonal_pages_and_stamp_frame_skips_legacy_dab_upload() {
     let extent = [768, 768];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -1111,7 +1110,7 @@ mod ordered_edges;
 fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotion() {
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
 
@@ -1391,18 +1390,11 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
 mod ordered_preview;
 
 #[test]
-fn live_resolve_equals_merged_exactly_across_depths_color_modes_and_masks() {
+fn live_resolve_equals_merged_exactly_across_depths_and_masks() {
     let extent = [128, 128];
-    let cases = [
-        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }, LayerColorMode::FullColor),
-        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U16 }, LayerColorMode::FullColor),
-        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 }, LayerColorMode::FullColor),
-        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 }, LayerColorMode::FullColor),
-        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }, LayerColorMode::Grayscale),
-        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }, LayerColorMode::TwoTone),
-    ];
-    for (color, mode) in cases {
-        let doc = doc_with_color(extent, color, mode);
+    for depth in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32] {
+        let color = DocumentColor { space: RgbSpace::Srgb, depth };
+        let doc = doc_with_color(extent, color);
         let tid = target(&doc);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         let style = stamp_style(BrushAccumulation::Flow, 0.7, BlendSpace::Perceptual, BrushBlendMode::Multiply);
@@ -1438,13 +1430,13 @@ fn live_resolve_equals_merged_exactly_across_depths_color_modes_and_masks() {
             },
         );
         let merged = canonical_pixels(&mut r);
-        assert_eq!(live, merged, "{color:?} {mode:?}: live != merged");
+        assert_eq!(live, merged, "{color:?}: live != merged");
     }
 
     for default_cov in [0.0_f32, 0.5, 1.0] {
         for mode in [DabMode::Paint, DabMode::Erase] {
             let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-            let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let mut doc = doc_with_color(extent, color);
             let mut mask = reveal_all(extent, [0, 0]);
             mask.source.default_coverage = default_cov;
             set_mask(&mut doc, mask);
@@ -1546,7 +1538,7 @@ fn request_brush_stamp_serves_moved_stamp_presets() {
 fn pool_exhaustion_after_growth_preserves_previously_accepted_coverage() {
     let extent = [512, 1024];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     r.stamp.pools[StorageMode::Scalar.index()] = Some(SlotPool::with_max_slots(
@@ -1624,7 +1616,7 @@ fn undo_during_pending_gpu_merge_cancels_immediately_and_redo_restores_exact_pix
     let extent = [2048u32, 2048];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     let make_doc = || {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let owner = doc.scene().order()[0];
         let tid = target(&doc);
         doc.working.occurrence = Some(owner);
@@ -1738,7 +1730,7 @@ fn very_low_flow_accumulates_on_paint_erase_and_mask() {
     let low_flow = 1e-6_f32;
     let dabs = vec![make_dab([32.0, 32.0], 16.0, [1.0, 1.0, 1.0, 1.0], low_flow, 1.0); 200];
 
-    let paint_doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let paint_doc = doc_with_color(extent, color);
     let ptid = target(&paint_doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let paint_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -1785,7 +1777,7 @@ fn very_low_flow_accumulates_on_paint_erase_and_mask() {
     let erased_delta = 1.0 - erased[3];
     assert!(erased_delta > 1.5e-4 && erased_delta < 2.5e-4, "erase low flow: {erased:?}");
 
-    let mut mask_doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut mask_doc = doc_with_color(extent, color);
     let paint_tid = target(&mask_doc);
     let mut mask = reveal_all(extent, [0, 0]);
     mask.source.default_coverage = 0.0;
@@ -1820,7 +1812,7 @@ fn very_low_flow_accumulates_on_paint_erase_and_mask() {
 fn tiny_mapped_grain_depth_above_zero_base_is_not_omitted() {
     let extent = [64, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let grain_id = AssetId::from("test:stamp-tiny-grain-zero");
@@ -1883,7 +1875,7 @@ fn alpha_threshold_at_one_keeps_smooth_aa_ramp_on_paint_and_mask() {
     };
 
     for aa in [true, false] {
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let tid = target(&doc);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -1904,7 +1896,7 @@ fn alpha_threshold_at_one_keeps_smooth_aa_ramp_on_paint_and_mask() {
             assert_eq!(mids, 0, "paint threshold=1.0 without AA must stay hard");
         }
 
-        let mut mdoc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut mdoc = doc_with_color(extent, color);
         let ptid = target(&mdoc);
         let mut mask = reveal_all(extent, [0, 0]);
         mask.source.default_coverage = 0.0;
@@ -1941,7 +1933,7 @@ fn alpha_threshold_at_one_keeps_smooth_aa_ramp_on_paint_and_mask() {
 fn promotion_and_same_frame_prediction_pool_exhaustion_rolls_back_cleanly() {
     let extent = [512, 512];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     r.stamp.pools[StorageMode::ColorSdr.index()] = Some(SlotPool::with_max_slots(
@@ -2015,7 +2007,7 @@ fn promotion_and_same_frame_prediction_pool_exhaustion_rolls_back_cleanly() {
 fn discarded_preview_frame_does_not_double_free_or_alias_slots() {
     let extent = [512, 256];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -2100,7 +2092,7 @@ fn serialized_early_undo_during_gpu_merge_hides_immediately_and_preserves_redo_i
     let extent = [2048u32, 2048];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     let make_session = || {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let owner = doc.scene().order()[0];
         let tid = target(&doc);
         doc.working.occurrence = Some(owner);
@@ -2296,7 +2288,6 @@ fn large_photo_ellipse_stamp_stroke_presents_live_and_never_truncates() {
             .insert(
                 PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: extent,
                     raster: Default::default(),
                     base: Some(PaintBase::new(photo.into())),
@@ -2659,7 +2650,7 @@ fn multiply_glaze_overlapping_dabs_darken_per_dab_like_reference() {
             let side = if diameter >= 512.0 { 1280u32 } else { 384u32 };
             let extent = [side, side];
             let center = side as f32 * 0.5;
-            let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let mut doc = doc_with_color(extent, color);
             doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = blend_space;
             let tid = target(&doc);
             let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
@@ -2751,7 +2742,7 @@ fn multiply_glaze_overlapping_dabs_darken_per_dab_like_reference() {
     }
 
     let extent = [256u32, 256];
-    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut doc = doc_with_color(extent, color);
     doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
@@ -2796,7 +2787,7 @@ fn multiply_glaze_overlapping_dabs_darken_per_dab_like_reference() {
 fn discarded_stamp_pen_up_and_merge_chunk_preserve_all_pages() {
     let extent = [3072u32, 1536];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let style = stamp_style(BrushAccumulation::Flow, 0.9, BlendSpace::Linear, BrushBlendMode::Normal);
     let dabs: Vec<Dab> = (0..6)
@@ -2927,7 +2918,7 @@ fn discarded_stamp_pen_up_and_merge_chunk_preserve_all_pages() {
     assert_eq!(actual, expected);
 
     let small_extent = [512u32, 256];
-    let small_doc = doc_with_color(small_extent, color, LayerColorMode::FullColor);
+    let small_doc = doc_with_color(small_extent, color);
     let small_tid = target(&small_doc);
     let small_dabs = [dabs[0], dabs[1]];
     let mut r_small_ref = WgpuRasterizer::new_native_headless(color).unwrap();
@@ -3016,14 +3007,13 @@ fn randomized_stamp_sequence_matches_from_scratch_replay() {
     let extent = [1024u32, 512];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     let make_two_layer_doc = || {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let paint2 = doc
             .artwork
             .paint
             .insert(
                 PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: extent,
                     raster: Default::default(),
                     base: None,
@@ -3473,7 +3463,6 @@ fn per_frame_stamp_display_work_is_bounded_by_frame_damage() {
             .insert(
                 PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: extent,
                     raster: Default::default(),
                     base: Some(PaintBase::new(photo.into())),
@@ -3964,7 +3953,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         space: RgbSpace::Srgb,
         depth: SampleDepth::F32,
     };
-    let doc = doc_with_color([128, 128], color, LayerColorMode::FullColor);
+    let doc = doc_with_color([128, 128], color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let grain_id = AssetId::from("test:m2-grain-tex");
@@ -4397,7 +4386,7 @@ fn fused_reduced_stamp_resolve_matches_settled_display_across_levels_and_formats
                         ("after_edges", DabMode::Paint, BrushBlendMode::Normal, 0.6, 0.5, true),
                     ] {
                         let color = DocumentColor { space: RgbSpace::Srgb, depth };
-                        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+                        let mut doc = doc_with_color(extent, color);
                         doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = blend_space;
                         let tid = target(&doc);
                         let mut view = crate::test_support::view([
@@ -4526,7 +4515,7 @@ fn scattered_stamp_dabs_bound_reduction_reads_to_dirty_slots_and_match_settled()
     let extent = [1024u32, 1024];
     let zoom = 0.45f32;
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut doc = doc_with_color(extent, color);
     doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
     let tid = target(&doc);
     let mut view = crate::test_support::view([
@@ -4620,7 +4609,7 @@ fn scattered_stamp_dabs_bound_reduction_reads_to_dirty_slots_and_match_settled()
 fn empty_layer_stamp_merge_skips_companions_and_multiply_over_base_uses_fast_resolve() {
     let extent = [1536u32, 1536];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut doc = doc_with_color(extent, color);
     doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
     let tid = target(&doc);
     let mut view = crate::test_support::view([768, 768]);
@@ -4739,7 +4728,6 @@ fn empty_layer_stamp_merge_skips_companions_and_multiply_over_base_uses_fast_res
             &transfer,
             r.native_edit.is_some(),
             color,
-            LayerColorMode::FullColor,
             tid,
             [0, 0],
             Some(&r.empty_view),
@@ -4786,7 +4774,7 @@ fn m2_tip_reduced_qualification_parity_and_canonical_promotion() {
         space: RgbSpace::Srgb,
         depth: SampleDepth::U8,
     };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
 
@@ -5138,7 +5126,7 @@ fn back_to_back_stroke_after_pen_up_and_undo_bounds_merge_chunks() {
     };
 
     let make_engine = || {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let owner = doc.scene().order()[0];
         let tid = target(&doc);
         doc.working.occurrence = Some(owner);
@@ -5313,7 +5301,7 @@ fn back_to_back_stroke_after_pen_up_and_undo_bounds_merge_chunks() {
 fn tip_reduced_fused_display_matches_settled_near_slot_edges() {
     let extent = [512u32, 512];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let side = 64u32;
     let smooth_tip_id = AssetId::from("test:m2-fused-smooth-tip");
@@ -5576,7 +5564,7 @@ fn navigator_shows_full_stamp_stroke_after_commit() {
 fn m2_review_reduced_gate_regressions() {
     let extent = [512, 512];
     let u8_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let doc = doc_with_color(extent, u8_color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, u8_color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(u8_color).unwrap();
 
@@ -5772,7 +5760,7 @@ fn m2_review_reduced_gate_regressions() {
     assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
 
     let large_extent = [2048, 2048];
-    let large_doc = doc_with_color(large_extent, u8_color, LayerColorMode::FullColor);
+    let large_doc = doc_with_color(large_extent, u8_color);
     let large_tid = target(&large_doc);
     let sharp_tip_id = AssetId::from("test:m2-review-sharp-interior");
     let mut sharp_bytes = vec![0u8; (side * side) as usize];
@@ -5814,22 +5802,8 @@ fn m2_review_reduced_gate_regressions() {
     .unwrap();
     assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
 
-    let twotone_doc = doc_with_color(extent, u8_color, LayerColorMode::TwoTone);
-    let twotone_tid = target(&twotone_doc);
-    submit_ready(
-        &mut r,
-        FramePacket {
-            reset_layers: true,
-            dabs: &[commit_dab],
-            dab_batches: &[make_batch(twotone_tid, 8, DabBatchKind::Persistent, true, false, 0, 1, base_style.clone(), extent)],
-            ..packet(twotone_doc.scene(), extent)
-        },
-    )
-    .unwrap();
-    assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
-
     let f32_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let f32_doc = doc_with_color(extent, f32_color, LayerColorMode::FullColor);
+    let f32_doc = doc_with_color(extent, f32_color);
     let f32_tid = target(&f32_doc);
     let mut r_f32 = WgpuRasterizer::new_native_headless(f32_color).unwrap();
     r_f32
@@ -5855,7 +5829,7 @@ fn m2_review_reduced_gate_regressions() {
 fn m2_review_grain_and_moving_grain_regressions() {
     let extent = [256, 256];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
 
@@ -6154,7 +6128,7 @@ fn m2_recheck_gate_grain_and_preview_regressions() {
         space: RgbSpace::Srgb,
         depth: SampleDepth::U8,
     };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let mut sid = 9600u64;
@@ -6542,7 +6516,7 @@ fn m3_two_deep_gpu_queue_live_composition_undo_cancel_and_zero_leaked_slots() {
     };
 
     let make_engine = || {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let owner = doc.scene().order()[0];
         let tid = target(&doc);
         doc.working.occurrence = Some(owner);
@@ -6669,7 +6643,7 @@ fn m3_two_deep_gpu_queue_live_composition_undo_cancel_and_zero_leaked_slots() {
 
     use layer_ui::{CommandId, Platform, PreferenceAction, PreferenceId, PreferenceValue, UiAction, UiSession};
     let make_session = || {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let owner = doc.scene().order()[0];
         let tid = target(&doc);
         doc.working.occurrence = Some(owner);
@@ -6866,7 +6840,7 @@ fn m3_settle_pending_chains_native_capture_on_final_merge_chunk() {
         surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
     };
 
-    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut doc = doc_with_color(extent, color);
     let owner = doc.scene().order()[0];
     let tid = target(&doc);
     doc.working.occurrence = Some(owner);
@@ -6938,8 +6912,8 @@ fn m3_settle_pending_chains_native_capture_on_final_merge_chunk() {
 fn m3_blocker4_preflight_filters_off_canvas_dabs_and_classifies_promotion() {
     let extent = [1024u32, 1024];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
-    let doc_ref = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
+    let doc_ref = doc_with_color(extent, color);
     let tid = target(&doc);
     let tid_ref = target(&doc_ref);
 
@@ -7048,14 +7022,13 @@ fn serialized_undo_undo_redo_layer_switch_and_clipped_s2_match_serial() {
 
     let make_session = || {
         use layer_core::authored::{Occurrence, OccurrenceContent, PaintSource, RecordChange};
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let paint2 = doc
             .artwork
             .paint
             .insert(
                 layer_core::PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: extent,
                     raster: Default::default(),
                     base: None,
@@ -7280,7 +7253,7 @@ fn m3_blocker7_continuous_painting_checkpoints_succeed_and_restore_last_settled_
     };
 
     let make_engine = || {
-        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut doc = doc_with_color(extent, color);
         let owner = doc.scene().order()[0];
         let tid = target(&doc);
         doc.working.occurrence = Some(owner);
@@ -7501,7 +7474,7 @@ fn device_loss_cancels_merging_and_pending_publications_and_reclaims_all_slots()
         surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0],
     };
 
-    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut doc = doc_with_color(extent, color);
     let owner = doc.scene().order()[0];
     let tid = target(&doc);
     doc.working.occurrence = Some(owner);
@@ -7580,7 +7553,7 @@ fn m3_recheck_a_shared_tip_local_matches_rim_across_scalar_and_color_kernels() {
     let second_color = make_dab([12.0, 12.0], 8.0, [0.1, 0.7, 0.4, 1.0], 1.0, 1.0);
 
     let run = |blend_mode: BrushBlendMode, dabs: &[Dab]| -> [f32; 4] {
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let tid = target(&doc);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, blend_mode);
@@ -7623,8 +7596,8 @@ fn addendum4_zero_copy_display_preview_combines_with_native_and_preserves_settle
             (BrushAccumulation::Flow, false),
             (BrushAccumulation::Flow, true),
         ] {
-            let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
-            let doc_ref = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let doc = doc_with_color(extent, color);
+            let doc_ref = doc_with_color(extent, color);
             let tid = target(&doc);
             let tid_ref = target(&doc_ref);
             let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
@@ -7753,8 +7726,8 @@ fn addendum4_zero_copy_display_preview_combines_with_native_and_preserves_settle
             }
         }
 
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
-        let doc_ref = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
+        let doc_ref = doc_with_color(extent, color);
         let tid = target(&doc);
         let tid_ref = target(&doc_ref);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
@@ -7827,7 +7800,7 @@ fn addendum4_zero_copy_display_preview_combines_with_native_and_preserves_settle
 fn addendum5_prediction_never_mutates_committed_grain_binding() {
         let extent = [256, 256];
         let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let tid = target(&doc);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         let grain_id = AssetId::from("test:addendum5-per-stroke-grain");
@@ -7910,7 +7883,7 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
         let full_view = crate::test_support::view(extent);
 
         for view in [fit_view, full_view] {
-            let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let doc = doc_with_color(extent, color);
             let tid = target(&doc);
             let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
             let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -8034,7 +8007,7 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
         ]);
         fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
 
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let tid = target(&doc);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         let selection_a = Arc::new(
@@ -8123,7 +8096,7 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
         assert!(pixel_at(&settled, extent[0], 200, 260)[3] > 0.9);
         assert_eq!(pixel_at(&settled, extent[0], 200, 720)[3], 0.0);
 
-        let doc2 = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc2 = doc_with_color(extent, color);
         let tid2 = target(&doc2);
         let mut r2 = WgpuRasterizer::new_native_headless(color).unwrap();
         let mut style2 = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -8166,7 +8139,7 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
         let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
 
         let make_session = || {
-            let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let mut doc = doc_with_color(extent, color);
             let owner = doc.scene().order()[0];
             let tid = target(&doc);
             doc.working.occurrence = Some(owner);
@@ -8327,7 +8300,7 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
         assert_eq!(test_s.engine().redo_len(), 0);
         assert!(test_s.capture_session().is_ok());
 
-        let discard_doc = doc_with_color([256, 256], color, LayerColorMode::FullColor);
+        let discard_doc = doc_with_color([256, 256], color);
         let discard_tid = target(&discard_doc);
         let mut r_discard = WgpuRasterizer::new_native_headless(color).unwrap();
         submit_settled(&mut r_discard, packet(discard_doc.scene(), [256, 256]));
@@ -8356,7 +8329,7 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
 fn prediction_scratch_charges_renderer_budget_and_drops_under_tight_headroom() {
     let extent = [256u32, 256];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     submit_settled(&mut r, packet(doc.scene(), extent));
@@ -8503,7 +8476,7 @@ fn prediction_scratch_keeps_retired_growth_charge_until_gpu_completion_and_yield
 fn real_pool_growth_releases_idle_prediction_scratch_within_budget() {
     let extent = [640u32, 512];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     submit_settled(&mut r, packet(doc.scene(), extent));
@@ -8580,7 +8553,6 @@ fn real_pool_growth_releases_idle_prediction_scratch_within_budget() {
         &grow_batch,
         &extra_real,
         false,
-        LayerColorMode::FullColor,
         crate::test_support::view(extent),
         false,
     )
@@ -9304,7 +9276,7 @@ fn cancelling_active_stamp_stroke_while_previous_compresses_preserves_previous_p
 fn multi_tip_stamp_and_preview_match_and_use_each_tip_image() {
     let extent = [256, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let side = 64u32;
@@ -9458,7 +9430,7 @@ fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
     let paper_a = AssetId::from(layer_core::paper::paper_asset_id("burlap").as_str());
     let paper_b = AssetId::from(layer_core::paper::paper_asset_id("cracked_earth").as_str());
 
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let paper_binding = doc.paper_binding(tid);
 
@@ -9690,7 +9662,7 @@ fn paintbrush_preview_strip_matches_downsampled_canvas_stroke() {
         let bw = pad_w / tip_scale;
         let bh = pad_h / tip_scale;
         let extent = [bw.ceil() as u32, bh.ceil() as u32];
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let tid = target(&doc);
 
         let paper_tex = layer_core::paper::built_in_paper(paper_name).unwrap().texture.clone().unwrap();
@@ -10386,7 +10358,7 @@ fn a_one_pixel_aliased_line_is_solid_and_unbroken() {
 fn a_sub_pixel_stamp_with_a_tiny_flow_still_marks_float_artwork() {
     let extent = [64, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     let dab = make_dab([32.5, 32.5], 0.025, [0.0, 0.0, 0.0, 1.0], 0.0001, 1.0);
@@ -11441,7 +11413,7 @@ fn wet_stamp_prepares_f32_pipeline_for_faint_8bit_dab() {
 
     let extent = [128u32, 128u32];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let reference = WgpuRasterizer::new_native_headless(color).unwrap();
     let mut r = crate::test_support::staged_renderer(&reference, color);
@@ -11476,7 +11448,7 @@ fn wet_stamp_16bit_preserves_untouched_pixels_and_uses_f32_storage() {
 
     let extent = [128u32, 128u32];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U16 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
 
@@ -12253,7 +12225,7 @@ fn second_tip_expected(mode: layer_core::SecondTipMode, p: f32, s: f32, k: f32) 
 fn second_tip_off_and_dropped_hits_leave_pixels_unchanged() {
     use layer_core::SecondTipMode::*;
     let extent = [256, 128];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let primaries: Vec<Dab> = (0..40).map(|i| make_dab([20.0 + 5.0 * i as f32, 64.0], 14.0, [0.2, 0.5, 0.8, 1.0], 0.7, 0.6)).collect();
     let hits: Vec<Dab> = (0..20).map(|i| second_hit(24.0 + 10.0 * i as f32, 64.0, 18.0)).collect();
     let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
@@ -12276,7 +12248,7 @@ fn second_tip_multiply_and_linear_height_match_their_equations_on_scalar_and_col
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     for (mode, p, byte, k) in [(Multiply, 0.8, 64u8, 0.5), (Multiply, 0.6, 200, 1.0), (LinearHeight, 0.25, 102, 1.0), (LinearHeight, 0.7, 128, 0.6)] {
         for varied in [false, true] {
-            let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let doc = doc_with_color(extent, color);
             let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
             let tip = second_tip_image(&mut r, "test:second-flat", |_| byte);
             let style = second_tip_style(mode, k, tip);
@@ -12304,7 +12276,7 @@ fn second_tip_multiply_and_linear_height_match_their_equations_on_scalar_and_col
 #[test]
 fn second_tip_hits_give_the_same_pixels_however_batches_split_them() {
     let extent = [256, 128];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let primaries: Vec<Dab> = (0..44).map(|i| make_dab([20.0 + 5.0 * i as f32, 64.0 + (i % 3) as f32], 14.0, [0.8, 0.3, 0.1, 1.0], 0.5, 0.7)).collect();
     let hits: Vec<Dab> = (0..22).map(|i| second_hit(22.0 + 10.0 * i as f32, 62.0 + (i % 4) as f32, 16.0)).collect();
     for mode in [layer_core::SecondTipMode::Multiply, layer_core::SecondTipMode::LinearHeight] {
@@ -12335,7 +12307,7 @@ fn second_tip_hits_give_the_same_pixels_however_batches_split_them() {
 #[test]
 fn second_tip_prediction_withdraws_to_the_committed_field() {
     let extent = [256, 128];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
     let tip = second_tip_image(&mut r, "test:second-solid", |_| 255);
@@ -12374,7 +12346,7 @@ fn second_tip_stroke_across_slot_and_page_seams_is_seamless() {
     let extent = [640, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     for (mode, k) in [(Multiply, 0.75), (LinearHeight, 0.9)] {
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         let tip = second_tip_image(&mut r, "test:second-half", |_| 128);
         let style = second_tip_style(mode, k, tip);
@@ -12466,7 +12438,7 @@ fn wet_strokes_and_strips_ignore_second_tip_hits_in_their_packet() {
 fn a_turned_square_second_tip_reaches_its_corners() {
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let tip = second_tip_image(&mut r, "test:second-square", |_| 255);
     let style = second_tip_style(layer_core::SecondTipMode::Multiply, 1.0, tip);
@@ -12494,7 +12466,7 @@ fn second_tip_map(r: &mut WgpuRasterizer, name: &'static str, value: impl Fn(f32
 fn lit_pixels(mode: layer_core::SecondTipMode, strength: f32, varied: bool, map: impl Fn(f32, f32) -> u8, hits: &[Dab]) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut primaries = vec![make_dab([64.0, 64.0], 44.0, [0.3, 0.45, 0.6, 1.0], 1.0, 1.0)];
     if varied {
         primaries.push(make_dab([64.0, 64.0], 44.0, [0.5, 0.35, 0.25, 1.0], 1.0, 1.0));
@@ -12589,7 +12561,7 @@ fn second_tip_lightness_keeps_the_strongest_tone_and_the_later_of_equals() {
 #[test]
 fn a_cold_renderer_prepares_a_never_used_built_in_second_tip_before_the_first_stroke() {
     let extent = [128, 128];
-    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, DocumentColor::default());
     let leaf = AssetId::from(layer_core::LEAF_TIP_ASSET);
     let style = second_tip_style(layer_core::SecondTipMode::Multiply, 1.0, BrushTip::Mask(leaf.clone()));
     let dabs = vec![make_dab([64.0, 64.0], 40.0, [0.2, 0.4, 0.6, 1.0], 1.0, 1.0), second_hit(64.0, 64.0, 30.0)];
@@ -12608,7 +12580,7 @@ fn second_tip_preview_pad_shades_tone_relief_and_gloss_like_the_canvas() {
     use layer_core::SecondTipMode::*;
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let ink = [0.3, 0.45, 0.6, 1.0];
     let unshaded: Vec<f32> = ink[..3].iter().map(|&c| (RgbSpace::Srgb.encode(f64::from(c)) * 255.0) as f32).collect();
     let pad_matches_canvas = |mode: layer_core::SecondTipMode, name: &str, map: fn(f32, f32) -> u8| {
@@ -13562,7 +13534,7 @@ fn direct_feedback_seeds_backdrop_honors_lock_selection_and_separate_fixed_grain
         s
     };
     let run = |style: DabStyle, grain_asset: Option<(&AssetId, &[u8])>| -> Vec<[f32; 4]> {
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         if let Some((id, bytes)) = grain_asset {
             r.prepare_asset(id, HostImage { width: 16, height: 16, stride: 16, format: PixelFormat::R8Unorm, bytes }).unwrap();
@@ -13632,7 +13604,7 @@ fn ordered_modes_gamma_burn_and_separate_direct_edges() {
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     let one = |w: f32, rgb: [f32; 3]| make_dab([32.5; 2], 16.0, [rgb[0], rgb[1], rgb[2], 1.0], w, 1.0);
     let run = |mut style: DabStyle, back: Option<Dab>, paint: Dab, grain: Option<(&AssetId, &[u8])>| -> [f32; 4] {
-        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc = doc_with_color(extent, color);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         if let Some((id, bytes)) = grain {
             r.prepare_asset(id, HostImage { width: 16, height: 16, stride: 16, format: PixelFormat::R8Unorm, bytes }).unwrap();
@@ -13724,7 +13696,6 @@ fn ordered_modes_gamma_burn_and_separate_direct_edges() {
 #[test]
 fn ordered_fast_resolve_gates_match_semantics() {
     let doc_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let full = LayerColorMode::FullColor;
     let base = || {
         let mut s = ordered_tip::ordered(BrushAccumulation::Flow);
         s.rendering.blend_mode = BrushBlendMode::Normal;
@@ -13737,7 +13708,7 @@ fn ordered_fast_resolve_gates_match_semantics() {
     };
     let fast = |s: &DabStyle, has_base: Option<bool>| {
         let code = resolve_blend_code(s, doc_color);
-        is_fast_resolve_style(s, false, full, doc_color, false, false, has_base, code)
+        is_fast_resolve_style(s, false, doc_color, false, false, has_base, code)
     };
     assert!(fast(&base(), Some(true)));
     assert!(fast(&base(), Some(false)));
@@ -13787,7 +13758,7 @@ fn ordered_fast_resolve_gates_match_semantics() {
 fn packed_feedback_prepares_both_outputs_and_admits_one_large_preview() {
     let extent = [1024, 1024];
     let color = DocumentColor::default();
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     r.document_extent = extent;
     let mut style = ordered_tip::ordered(BrushAccumulation::Gradual);
@@ -13815,9 +13786,9 @@ fn packed_feedback_prepares_both_outputs_and_admits_one_large_preview() {
     let dab = make_dab([512.; 2], 306., [1.; 4], 1., 0.75);
     let view = packet(doc.scene(), extent).view;
     let mut batch = make_batch(target(&doc), 1, DabBatchKind::Preview, true, false, 0, 1, style, extent);
-    assert_eq!(r.preflight_stamp_preview(&batch, &[dab], LayerColorMode::FullColor, view), StampPreviewPreflight::Ready);
+    assert_eq!(r.preflight_stamp_preview(&batch, &[dab], view), StampPreviewPreflight::Ready);
     batch.dab_count = 2;
-    assert_eq!(r.preflight_stamp_preview(&batch, &[dab; 2], LayerColorMode::FullColor, view), StampPreviewPreflight::Refused);
+    assert_eq!(r.preflight_stamp_preview(&batch, &[dab; 2], view), StampPreviewPreflight::Refused);
 }
 
 #[test]
@@ -13910,7 +13881,7 @@ fn ordered_styles_never_require_general_resolve() {
                                                     let doc_color = DocumentColor { space: RgbSpace::Srgb, depth };
                                                     let code = resolve_blend_code(&style, doc_color);
                                                     let per_stroke = style.grain.as_ref().is_some_and(|g| g.placement == GrainPlacement::PerStroke);
-                                                    let fast = is_fast_resolve_style(&style, is_mask, LayerColorMode::FullColor, doc_color, per_stroke, false, Some(true), code);
+                                                    let fast = is_fast_resolve_style(&style, is_mask, doc_color, per_stroke, false, Some(true), code);
                                                     if fast {
                                                         for half in [false, true] {
                                                             assert!(prepared.contains(&p.color_resolve(m, half, pipelines::ResolveRoute::Fast).identity()));

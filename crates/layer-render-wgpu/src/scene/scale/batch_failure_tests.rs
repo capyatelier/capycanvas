@@ -151,7 +151,7 @@ fn reduce_job(r: &WgpuRasterizer, input: &wgpu::TextureView, output: &Image, ext
     let (valid, side) = (if derived { PixelRect::full(extent) } else { page_rect(tile).intersect(PixelRect::full(extent)) }, 1u32 << level);
     let size = [valid.width().div_ceil(side), valid.height().div_ceil(side)];
     let origin = if derived { [0, 0] } else { [tile[0] * (PAGE_SIZE >> level), tile[1] * (PAGE_SIZE >> level)] };
-    let mut values = [0u32; 20];
+    let mut values = [0u32; 24];
     values[..8].copy_from_slice(&[origin[0], origin[1], size[0], size[1], valid.width(), valid.height(),
         if derived { 2 } else { side }, if derived { (1 << 8) | 8 } else { 0 }]);
     Job::Reduce { output: output.view.clone(), sources: [input.clone(), r.empty_view.clone(), r.empty_view.clone(), r.empty_view.clone()],
@@ -355,7 +355,7 @@ fn projection_batch_overlap_and_geometry_sentinels_across_growth() {
     assert_eq!(crate::layer_tests::page_bytes(&r, &proj_b.texture), crate::layer_tests::page_bytes(&r, &proj_o.texture));
 
     let [out_a, out_b] = [Image::with_format(&r, display_mips::Plan::at([PAGE_SIZE; 2], 0), format), Image::with_format(&r, display_mips::Plan::at([PAGE_SIZE; 2], 0), format)];
-    let mut vals = [0u32; 20]; vals[..8].copy_from_slice(&[0, 0, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, 1, 0]);
+    let mut vals = [0u32; 24]; vals[..8].copy_from_slice(&[0, 0, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, 1, 0]);
     let [ka, kb] = [[0, 0], [1, 0]].map(|c| cache.page_key(root.clone(), page_rect(c)));
     { let mut s = cache.pages.lock().unwrap(); let _ = s.claim(&r, ka.clone(), u64::MAX, pages::WindowId::default(), Class::Visible).unwrap(); let _ = s.claim(&r, kb.clone(), u64::MAX, pages::WindowId::default(), Class::Visible).unwrap(); }
     cache.pixels.ensure_root(&r, display_mips::Plan::at(extent, 0), format, "root", tier.charge(0));

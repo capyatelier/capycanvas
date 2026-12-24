@@ -18,7 +18,7 @@ fn display_main(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation
     let inside=all(world<transform.display.zw);
     var value=vec4(0.);
     if inside && all(first+local.xy/side<end) {value=display_pixel(world);}
-    display_pixels[local.y*16u+local.x]=select(vec4(-1.),value,inside);
+    display_pixels[local.y*16u+local.x]=select(vec4(-1.),color_tone(value,u32(transform.w.w),WORKING_LUMA),inside);
     workgroupBarrier();
     let texel=first+local.xy/side;
     if any(local.xy%side!=vec2(0u)) || any(texel>=end) {return;}

@@ -634,13 +634,11 @@ fn encode_coverage(
     plan: &PsdColorPlan,
     cancelled: &AtomicBool,
 ) -> Result<PaintSource, PsdImportError> {
-    let descriptor = plan.layer_color_mode.descriptor(plan.document_color);
+    let descriptor = RasterPlane::Color.descriptor(plan.document_color);
     let bpp = descriptor
         .bytes_per_pixel()
         .ok_or_else(|| PsdImportError::DocumentValidation("Invalid pixel descriptor".into()))?;
-    let channels = usize::from(descriptor.channels);
     let depth = plan.document_color.depth;
-    let encoded: Vec<f64> = (0..channels - 1).map(|c| f64::from(color.rgba[c.min(2)])).collect();
     let sample = |value: f64, linear: bool, out: &mut Vec<u8>| match depth {
         SampleDepth::U8 => out.push((value.clamp(0.0, 1.0) * 255.0).round() as u8),
         SampleDepth::U16 => out.extend_from_slice(&((value.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes()),
@@ -653,8 +651,8 @@ fn encode_coverage(
         .map(|a| {
             let mut px = Vec::with_capacity(bpp);
             if a > 0 {
-                for &c in &encoded {
-                    sample(c, true, &mut px);
+                for &c in &color.rgba[..3] {
+                    sample(f64::from(c), true, &mut px);
                 }
                 sample(f64::from(a) / 255.0, false, &mut px);
             } else {
@@ -696,7 +694,6 @@ fn encode_coverage(
         }
     }
     Ok(PaintSource {
-        color_mode: plan.layer_color_mode,
         domain: [plane.width as u32, plane.height as u32],
         raster: RasterRevision::backed(raster),
         base: None,

@@ -132,13 +132,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         while let Some(h)=ancestor {members.push(h);ancestor=scene.parent(h);}
         for &h in &members {
             let o=Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(h).ok_or("Missing capture occurrence")?;
-            o.visible=true;o.opacity=1.;o.blend=layer_core::LayerBlend::Normal;o.attachment=layer_core::Attachment::None;
+            o.visible=true;o.opacity=1.;o.blend=layer_core::LayerBlend::Normal;o.attachment=layer_core::Attachment::None;o.color_reduction=None;
             if h!=source_id {o.mask=None;}
         }
-        let paint=RecordChange::insert(&doc.artwork.paint,PaintSource { color_mode: Default::default(),domain:extent,raster:Default::default(),base:None,operations:Arc::default()});
+        let paint=RecordChange::insert(&doc.artwork.paint,PaintSource { domain:extent,raster:Default::default(),base:None,operations:Arc::default()});
         let target=SourceTarget::Paint(paint.handle);
         let mut copy=Occurrence::new(OccurrenceContent::Paint(paint.handle),format!("{} copy",source.name));
-        copy.opacity=source.opacity;copy.visible=source.visible;copy.blend=source.blend;
+        copy.opacity=source.opacity;copy.visible=source.visible;copy.blend=source.blend;copy.color_reduction=source.color_reduction;
         copy.offset=layer_core::offsets::exact(origin).and_then(|origin|layer_core::offsets::checked_sub(origin,parent_origin)).ok_or("The copied pixels exceed the editor's range")?;
         let occurrence=RecordChange::insert(&doc.artwork.occurrences,copy);let id=occurrence.handle;
         stack.entries.insert(index,id);

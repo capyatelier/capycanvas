@@ -99,7 +99,7 @@ impl Canvas {
         let SourceTarget::Paint(paint) = document.working.target.unwrap() else { unreachable!() };
         document.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new(Arc::new(builder.finish()?).into()));
         for _ in 0..31 {
-            let source = document.artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(),
+            let source = document.artwork.paint.insert(PortableId::random(), PaintSource {
                 domain: extent, raster: Default::default(), base: None, operations: Default::default(),
             })?;
             let occurrence = document.artwork.occurrences.insert(PortableId::random(),

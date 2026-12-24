@@ -956,11 +956,8 @@ fn async_stamp_publication_between_frames_refreshes_document_and_advances_state_
     let active_id = s.state.layers.iter().find(|l| l.selected).unwrap().id;
     let paint_rev_before = s.state.layers.iter().find(|l| l.id == active_id).unwrap().paint_revision;
 
-    let (target, pub_rev) = s.renderer_mut().held_publications.pop().unwrap();
-    let descriptor = RasterPlane::Color.descriptor_for(
-        s.engine.document().composition().color,
-        s.engine.document().scene().color_mode(target),
-    );
+    let (_, pub_rev) = s.renderer_mut().held_publications.pop().unwrap();
+    let descriptor = RasterPlane::Color.descriptor(s.engine.document().composition().color);
     let bytes = vec![128; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
     let mut data = RasterData::default();
     data.tiles.insert(

@@ -25,6 +25,7 @@ pub(super) struct Source {
     raster: u64,
     pub(super) watercolor: Option<WatercolorLayerStyle>,
     raw_material: bool,
+    tone: u32,
     source: Option<Arc<layer_core::color::source::SourceImage>>,
     base: Option<([u32; 2], layer_core::authored::PaintBasePolicy)>,
     mask: Option<metadata::MaskMetadata>,
@@ -33,8 +34,8 @@ pub(super) struct Source {
 }
 
 impl Source {
-    fn node(id:SourceTarget,extent:[u32;2],phase:[u32;2],pigment_only:bool)->graph::Node {
-        Arc::new(graph::Expression::Source {id,frame:SourceFrame::at([0;2],phase),extent,outside:0f32.to_bits(),pigment_only})
+    fn node(id:SourceTarget,extent:[u32;2],phase:[u32;2],pigment_only:bool,tone:u32)->graph::Node {
+        Arc::new(graph::Expression::Source {id,frame:SourceFrame::at([0;2],phase),extent,outside:0f32.to_bits(),pigment_only,tone})
     }
     pub(super) fn levels_extent(&self) -> [u32; 2] { [self.extent[0] + self.phase[0], self.extent[1] + self.phase[1]] }
     /// The pixels of the levels that texels of `level` average: those in the
@@ -111,22 +112,24 @@ impl Sources {
         let blend_space = if is_mask || r.moving_layer == Some(handle) || raw_material {
             layer_core::BlendSpace::Linear
         } else { packet.blend_space };
+        let tone = crate::color_tone(scene, id);
         let origin = scene.target_offset(id);
         let settled = if raw_material { [0; 2] } else { crate::scene::page_phase(origin) };
         let window = |phase: [u32; 2]| Some(std::array::from_fn(|i| (i64::from(packet.document_extent[i]) - origin[i] + i64::from(phase[i])).clamp(0, i64::from(u32::MAX)) as u32));
         let moving = r.moving_layer.is_some_and(|layer| std::iter::successors(Some(handle), |h| scene.parent(*h)).any(|h| h == layer));
         let source = self.entries.entry(id).or_insert_with(|| Source {
-            extent, phase: settled, window: window(settled), updates: 0, blend_space, raster: 0, watercolor, raw_material, source: None, base: None, mask: None,
-            node: Source::node(id, extent, settled, pigment_only), damage: Damage::EMPTY,
+            extent, phase: settled, window: window(settled), updates: 0, blend_space, raster: 0, watercolor, raw_material, tone, source: None, base: None, mask: None,
+            node: Source::node(id, extent, settled, pigment_only, tone), damage: Damage::EMPTY,
         });
         let (phase, window) = if raw_material { ([0; 2], None) } else if moving { (source.phase, None) } else { (settled, window(settled)) };
         let was_pigment_only = !is_mask && (source.watercolor.is_none() || source.raw_material);
-        if source.extent!=extent || source.phase!=phase || was_pigment_only!=pigment_only {
-            source.node=Source::node(id,extent,phase,pigment_only);
+        if source.extent!=extent || source.phase!=phase || was_pigment_only!=pigment_only || source.tone!=tone {
+            source.node=Source::node(id,extent,phase,pigment_only,tone);
         }
         source.extent=extent;source.phase=phase;source.window=window;
         source.watercolor = watercolor;
         source.raw_material = raw_material;
+        source.tone = tone;
         source.blend_space = blend_space;
         source.source = image;
         source.base = base;
@@ -757,7 +760,7 @@ impl Scene {
         let bounds=input.plan.bounds;
         let [x,y,width,height]=paint_transform::texel_rect(region.window_local(image.plan.bounds),1<<plan_level);
         let sources=[input.view.clone(),r.empty_view.clone(),r.empty_view.clone(),r.empty_view.clone()];
-        let mut values=[0;20];
+        let mut values=[0;24];
         values[..8].copy_from_slice(&[x,y,width,height,valid[0].min(bounds.max_x()).saturating_sub(bounds.min_x()),
             valid[1].min(bounds.max_y()).saturating_sub(bounds.min_y()),1<<(plan_level-input_level),(input_level<<8)|8]);
         values[14]=((bounds.min_x() as f32-image.plan.bounds.min_x() as f32)/(1<<input_level) as f32).to_bits();
@@ -782,7 +785,7 @@ impl Scene {
     )->bool {
         let Some(source)=self.scale_sources.entries.get(&id) else {return false;};
         let Some(paint)=scene.source_owner(id).and_then(|owner|scene.paint_source(owner)) else {return false;};
-        if source.blend_space!=layer_core::BlendSpace::Linear || source.extent!=extent || source.raster!=paint.raster.identity()
+        if source.blend_space!=layer_core::BlendSpace::Linear || source.tone!=0 || source.extent!=extent || source.raster!=paint.raster.identity()
             || self.scale_pages.lock().unwrap().expected().is_none_or(|frame|frame.preview_for(id).is_some() || frame.capture_for(id).is_some())
             || (source.watercolor.is_some() && !source.raw_material) || source.phase!=crate::scene::page_phase(scene.target_offset(id))
             || source.base!=paint.base.as_ref().map(|base|(base.offset,base.policy))
@@ -820,12 +823,13 @@ impl Scene {
         let phase = geometry.frame.phase;
         let extent = if placement.is_some() { packet.document_extent } else { self.scale_sources.entries[&id].valid_extent(level) };
         let blend_space = if placement.is_some() { packet.blend_space } else { self.scale_sources.entries[&id].blend_space };
+        let tone = crate::color_tone(packet.scene, id);
         let phased = geometry.packet(packet);
         let mut changed = PixelRect::EMPTY;
         for &tile in missing {
             if placement.is_none() && phase != [0; 2] && r.watercolor_style(id).is_none()
                 && !r.has_stamp_overlay(id)
-                && let Some((region, reads)) = self.reduce_shifted_page(r, packet.scene, id, plan, output, tile, phase, shift, extent, blend_space, stale.get(&tile).copied(), accepted)? {
+                && let Some((region, reads)) = self.reduce_shifted_page(r, packet.scene, id, plan, output, tile, phase, shift, extent, blend_space, tone, stale.get(&tile).copied(), accepted)? {
                 changed = changed.union(region);
                 r.metrics.display_reduction_reads += reads;
                 continue;
@@ -849,7 +853,8 @@ impl Scene {
             let high = [(part.max_x() - valid.min_x()).div_ceil(side), (part.max_y() - valid.min_y()).div_ceil(side)];
             let size = [high[0] - low[0], high[1] - low[1]];
             let origin = output_origin(tile, shift, plan);
-            if placement.is_none()
+            if tone == 0
+                && placement.is_none()
                 && phase == [0; 2]
                 && !wet_nearby
                 && stamp_touches
@@ -879,7 +884,6 @@ impl Scene {
                 if self.resolve_stamp_region_into(
                     r,
                     id,
-                    packet.scene.color_mode(id),
                     tile,
                     base.as_ref().map(|b| &b.view),
                     output,
@@ -940,7 +944,7 @@ impl Scene {
             };
             changed=changed.union(PixelRect::new(valid.min_x()+low[0]*side,valid.min_y()+low[1]*side,
                 (valid.min_x()+high[0]*side).min(valid.max_x()),(valid.min_y()+high[1]*side).min(valid.max_y())));
-            let mut values = [0; 20];
+            let mut values = [0; 24];
             values[..8].copy_from_slice(&[
                 origin[0]+low[0],
                 origin[1]+low[1],
@@ -953,6 +957,7 @@ impl Scene {
                     | if placement.is_some() { 128 } else { 0 }
                     | if blend_space == layer_core::BlendSpace::Perceptual { 2 } else { 0 },
             ]);
+            values[20] = tone;
             if low!=[0;2] {
                 values[7]|=8;
                 values[14]=((origin[0]*values[6]) as f32).to_bits();
@@ -984,7 +989,7 @@ impl Scene {
     #[expect(clippy::too_many_arguments, reason = "A shifted reduction keeps its plan, output, phase, frame and stale part explicit")]
     fn reduce_shifted_page(
         &mut self, r: &WgpuRasterizer, scene: SceneView<'_>, id: SourceTarget, plan: display_mips::Plan, output: &wgpu::TextureView,
-        tile: [u32; 2], phase: [u32; 2], shift: [i64; 2], extent: [u32; 2], blend_space: layer_core::BlendSpace, stale: Option<PixelRect>,
+        tile: [u32; 2], phase: [u32; 2], shift: [i64; 2], extent: [u32; 2], blend_space: layer_core::BlendSpace, tone: u32, stale: Option<PixelRect>,
      accepted:&mut crate::scene::sources::AcceptedInputs) -> Result<Option<(PixelRect, u64)>, GpuRasterError> {
         let side = 1u32 << plan.level;
         let valid = page_rect(tile).intersect(PixelRect::full(extent));
@@ -1030,9 +1035,10 @@ impl Scene {
             reads += (0..4).filter(|&page| levels[page].is_some()).map(|page| x[&cell][page % 2] * y[&cell][page / 2]).sum::<u64>();
         }}
         let origin = output_origin(tile, shift, plan);
-        let mut values = [0; 20];
+        let mut values = [0; 24];
         values[..8].copy_from_slice(&[origin[0], origin[1], count[0], count[1], size[0], size[1], side,
             if blend_space == layer_core::BlendSpace::Perceptual { 2 } else { 0 }]);
+        values[20] = tone;
         for (word,level) in values[8..12].iter_mut().zip(levels) { *word=level.map_or(0,|level|level|16); }
         values[12..16].copy_from_slice(&[phase[0], phase[1], low[0] | low[1] << 16, high[0] | high[1] << 16]);
         let views: [&wgpu::TextureView; 4] = std::array::from_fn(|i| inputs[i].as_ref().map_or(&r.empty_view, |input| &input.source));
@@ -1068,7 +1074,7 @@ impl Scene {
             changed = changed.union(valid);
             let size = [valid.width(), valid.height()].map(|n| n.div_ceil(1 << level));
             let origin = output_origin(tile, shift, plan);
-            let mut values = [0; 20];
+            let mut values = [0; 24];
             values[..8].copy_from_slice(&[
                 origin[0], origin[1], size[0], size[1], valid.width(), valid.height(), 1 << level,
                 match (&source, scratch) { (None, _) => 4, (Some(_), Some(_)) => 0, (Some(_), None) => 32 | if mask.inverted { 64 } else { 0 } },

@@ -94,7 +94,7 @@ fn fixture(color: DocumentColor) -> Document {
     });
     artwork.paint.get_mut(ink_source).unwrap().raster = root;
     let occurrence = artwork.occurrences.get_mut(ink).unwrap(); occurrence.mask=Some(mask); occurrence.opacity=0.75;
-    let base_source = artwork.paint.insert(PortableId::random(), PaintSource { color_mode:Default::default(),domain:[512,256],raster:Default::default(),base:Some(PaintBase {image:rasterized.clone().into(),offset:[0;2],policy:PaintBasePolicy::WorkingPixels}),operations:Default::default()}).unwrap();
+    let base_source = artwork.paint.insert(PortableId::random(), PaintSource { domain:[512,256],raster:Default::default(),base:Some(PaintBase {image:rasterized.clone().into(),offset:[0;2],policy:PaintBasePolicy::WorkingPixels}),operations:Default::default()}).unwrap();
     let base = artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(base_source),"Rasterized full image")).unwrap();
     let mut original = rasterized.as_ref().clone();
     original.interpretation.profile = ColorProfile::Icc(
@@ -102,7 +102,7 @@ fn fixture(color: DocumentColor) -> Document {
             .unwrap()
             .into(),
     );
-    let original_source=artwork.paint.insert(PortableId::random(),PaintSource { color_mode:Default::default(),domain:[512,256],raster:Default::default(),base:Some(PaintBase::new(Arc::new(original).into())),operations:Default::default()}).unwrap();
+    let original_source=artwork.paint.insert(PortableId::random(),PaintSource { domain:[512,256],raster:Default::default(),base:Some(PaintBase::new(Arc::new(original).into())),operations:Default::default()}).unwrap();
     let original=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(original_source),"Independent original")).unwrap();
     let mut entries=vec![ink,base,original];
     use layer_core::{EffectInstance, EffectValue, GradientStop, color::RgbColor};
@@ -634,7 +634,7 @@ fn conversion_uses_unplaced_source_domain_outside_the_composition() {
     let color=document.composition().color;
     let coordinate=[2,0];
     let blob=Arc::new(TileBlob::encode(color.paint_descriptor(),&samples(SampleDepth::U8,4)).unwrap());
-    let handle=document.artwork.paint.insert(PortableId::random(),PaintSource { color_mode:Default::default(),
+    let handle=document.artwork.paint.insert(PortableId::random(),PaintSource {
         domain:[768,256], base:None, operations:Default::default(),
         raster:RasterRevision::backed(RasterData {watercolor:None,tiles:[(TileKey {plane:RasterPlane::Color,coordinate},RasterTile::backed_shared(blob))].into()}),
     }).unwrap();
@@ -651,21 +651,25 @@ fn conversion_uses_unplaced_source_domain_outside_the_composition() {
 }
 
 #[test]
-fn fixed_reduced_color_layers_preserve_modes_and_alpha_through_document_depth_changes() {
+fn reduced_layers_keep_their_look_and_alpha_through_document_depth_changes() {
     let bytes: Arc<[u8]> = Arc::from(include_bytes!("../../../layer-core/src/package/codec/fixtures/layer-color-modes.capy").as_slice());
     let source = layer_core::package::ImmutableBacking::new(Arc::new(bytes)).unwrap();
     let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } = layer_core::package::codec::open(source, Default::default(), &std::sync::atomic::AtomicBool::new(false)).unwrap() else { panic!("editable fixture") };
     let doc = Document::from_artwork(artwork).unwrap();
+    let looks: Vec<_> = doc.artwork.occurrences.iter().map(|(_, _, layer)| layer.color_reduction).collect();
+    assert_eq!(looks.iter().flatten().count(), 2);
     for depth in [SampleDepth::U8, SampleDepth::F16, SampleDepth::F32] {
         let prepared = prepare_document_color(&doc, DocumentColorChange::Depth { depth, dither: OutputDither::None }, LIMIT, || false).unwrap();
         let mut edited = doc.clone(); edited.apply(edit(&doc, &prepared)).unwrap();
-        for ((_, _, before), (_, _, after)) in doc.artwork.paint.iter().zip(edited.artwork.paint.iter()) {
-            assert_eq!(before.color_mode, after.color_mode);
-            let tile = after.raster.wait_data().unwrap().tiles[&key(RasterPlane::Color)].wait_backing().unwrap();
-            assert_eq!(tile.descriptor.channels, 2); assert_eq!(tile.descriptor.depth(), depth);
+        assert_eq!(edited.artwork.occurrences.iter().map(|(_, _, layer)| layer.color_reduction).collect::<Vec<_>>(), looks);
+        for (_, _, source) in edited.artwork.paint.iter() {
+            let tile = source.raster.wait_data().unwrap().tiles[&key(RasterPlane::Color)].wait_backing().unwrap();
+            assert_eq!(tile.descriptor, edited.composition().color.paint_descriptor());
             let data = tile.decode_on_worker().unwrap();
-            if depth == SampleDepth::U8 { assert_eq!(&data[..2], if after.color_mode == LayerColorMode::TwoTone { &[255,255] } else { &[64,128] }); }
-            else { let values = hdr::decode_samples(depth, &data[..2 * depth.bytes()]).unwrap(); assert_eq!(values[0], values[1]); assert!((values[3] - if after.color_mode == LayerColorMode::TwoTone { 1. } else { 32768. / 65535. }).abs() < 0.001); }
+            let pixel: [f32; 4] = if depth == SampleDepth::U8 { std::array::from_fn(|c| f32::from(data[c]) / 255.) }
+                else { hdr::decode_samples(depth, &data[..4 * depth.bytes()]).unwrap()[..4].try_into().unwrap() };
+            assert_eq!([pixel[1], pixel[2]], [pixel[0]; 2]);
+            assert!([1., 128. / 255.].iter().any(|alpha| (pixel[3] - alpha).abs() < 0.003), "{pixel:?}");
         }
     }
 }
@@ -678,7 +682,7 @@ fn working_base_conversion_preserves_shared_object_image_and_base_dither_phase()
     let occurrence=document.artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(object),"Object")).unwrap();
     let stack=document.composition().result;
     document.artwork.stacks.get_mut(stack).unwrap().entries.push(occurrence);
-    let shifted=PaintSource { color_mode:Default::default(),domain:[544,272],raster:Default::default(),base:Some(PaintBase {image:shared.clone(),offset:[17,9],policy:PaintBasePolicy::WorkingPixels}),operations:Default::default()};
+    let shifted=PaintSource { domain:[544,272],raster:Default::default(),base:Some(PaintBase {image:shared.clone(),offset:[17,9],policy:PaintBasePolicy::WorkingPixels}),operations:Default::default()};
     let shifted=document.artwork.paint.insert(PortableId::random(),shifted).unwrap();
     let occurrence=document.artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(shifted),"Shifted base")).unwrap();
     document.artwork.stacks.get_mut(stack).unwrap().entries.push(occurrence);

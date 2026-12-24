@@ -226,10 +226,7 @@ mod tests {
         let before = RasterRevision::pending();
         let pub1 = RasterRevision::pending();
         let tile = layer_core::raster::RasterTile::pending(
-            layer_core::raster::RasterPlane::Color.descriptor_for(
-                layer_core::color::DocumentColor::default(),
-                layer_core::color::LayerColorMode::FullColor,
-            ),
+            layer_core::raster::RasterPlane::Color.descriptor(layer_core::color::DocumentColor::default()),
         );
         let mut tiles = std::collections::BTreeMap::new();
         tiles.insert(

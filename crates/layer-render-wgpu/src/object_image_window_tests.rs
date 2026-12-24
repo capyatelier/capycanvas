@@ -1169,7 +1169,7 @@ fn deferred_window_color_preparation_preserves_the_submitted_dab() {
     Arc::make_mut(&mut photo.source).interpretation.profile = ColorProfile::Builtin(RgbSpace::AdobeRgb);
     let mut doc = photo_document(std::slice::from_ref(&photo), extent);
     let paint = doc.artwork.paint.insert(PortableId::random(), PaintSource {
-        domain: extent, color_mode: Default::default(), base: None,
+        domain: extent, base: None,
         raster: Default::default(), operations: Default::default(),
     }).unwrap();
     let owner = doc.artwork.occurrences.insert(PortableId::random(),

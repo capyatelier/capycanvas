@@ -1155,7 +1155,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             .insert(
                 PortableId::random(),
                 layer_core::authored::PaintSource {
-                    color_mode: layer_core::color::LayerColorMode::FullColor,
                     domain: remapped.extent,
                     raster: layer_core::raster::RasterRevision::default(),
                     base: Some(layer_core::authored::PaintBase::new(remapped)),

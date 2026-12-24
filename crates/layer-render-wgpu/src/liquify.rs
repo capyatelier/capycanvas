@@ -778,7 +778,7 @@ impl Liquify {
                 .or_else(|| r.artwork_frame.as_ref().and_then(|f| match batch.target {
                     SourceTarget::Paint(handle) => f.scene.view().paint(handle).cloned().map(Arc::new), _ => None,
                 })).unwrap_or_else(|| Arc::new(layer_core::authored::PaintSource {
-                    color_mode: Default::default(), domain: context.target_extent, raster: Default::default(), base: None, operations: Arc::default(),
+                    domain: context.target_extent, raster: Default::default(), base: None, operations: Arc::default(),
                 }));
             let mut original_scene=context.source.snapshot();
             let SourceTarget::Paint(handle)=batch.target else {return Err(GpuRasterError::MissingPaintLayer(batch.target));};

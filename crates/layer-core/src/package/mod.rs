@@ -6,6 +6,7 @@ pub(crate) mod lease;
 pub use lease::PackageLease;
 pub use lease::normalize_filtered_tile;
 mod json;
+mod legacy_color_mode;
 pub use backing::{ByteRange, ByteSource, ImmutableBacking, RangeState, MAX_RANGE_BYTES};
 pub use json::{parse_json, references, remap_references};
 

@@ -206,13 +206,9 @@ pub fn estimate_import_bytes(file: &PsdFile, stored: SampleDepth, decodes_merged
         32 => 4,
         _ => 4,
     };
-    let output_channels: u64 = match file.header.color_mode {
-        psd_format::ColorMode::Grayscale => 2,
-        _ => 4,
-    };
     let source_color_channels = u64::from(file.header.color_mode.color_channels().unwrap_or(3));
     let out_bps = source_bps.max(stored.bytes() as u64);
-    let bpp = out_bps.saturating_mul(output_channels);
+    let bpp = out_bps.saturating_mul(4);
     let coverage_bps = (stored.coverage().bytes() as u64).max(if file.header.depth <= 8 { 1 } else { 2 });
     let mut retained = head_retained_bytes(&file.color_mode_data, &file.resources);
     let mut peak_scratch = 0u64;

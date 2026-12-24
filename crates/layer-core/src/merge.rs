@@ -491,7 +491,7 @@ impl Document {
         }
         let paint = RecordChange::insert(
             &self.artwork.paint,
-            PaintSource { color_mode:Default::default(), domain: extent, raster: Default::default(), base: None, operations: Arc::default() },
+            PaintSource { domain: extent, raster: Default::default(), base: None, operations: Arc::default() },
         );
         let target = SourceTarget::Paint(paint.handle);
         let mut result = Occurrence::new(

@@ -175,9 +175,9 @@ impl SceneView<'_> {
     }
     pub fn same_occurrence(self,other:SceneView<'_>,h:OccurrenceHandle,values:bool)->bool {
         let (Some(a),Some(b))=(self.occurrence(h),other.occurrence(h)) else{return false;};
-        if a.content!=b.content||a.visible!=b.visible||a.opacity!=b.opacity||a.blend!=b.blend||a.attachment!=b.attachment||a.offset!=b.offset||a.mask!=b.mask||self.parent(h)!=other.parent(h){return false;}
+        if a.content!=b.content||a.visible!=b.visible||a.opacity!=b.opacity||a.blend!=b.blend||a.color_reduction!=b.color_reduction||a.attachment!=b.attachment||a.offset!=b.offset||a.mask!=b.mask||self.parent(h)!=other.parent(h){return false;}
         if let Some(target)=self.source_target(h) {
-            if self.color_mode(target)!=other.color_mode(target)||self.raster(target)!=other.raster(target)||self.operations(target)!=other.operations(target)||self.target_extent(target)!=other.target_extent(target){return false;}
+            if self.raster(target)!=other.raster(target)||self.operations(target)!=other.operations(target)||self.target_extent(target)!=other.target_extent(target){return false;}
             if self.paint_base(target)!=other.paint_base(target) {return false;}
             if match (self.original(target),other.original(target)){(Some(a),Some(b))=>!Arc::ptr_eq(a,b),(None,None)=>false,_=>true}{return false;}
         }

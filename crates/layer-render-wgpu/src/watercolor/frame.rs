@@ -1,6 +1,6 @@
 use super::wet::{painting, preview_batch_support, simulated, tile_grid, Context, Op, Plan, StrokeRecord, Watermark, Writes, PAGE_BYTES};
 use super::timeline::MAX_STEPS_PER_FRAME;
-use super::{Finish, WetLayer};
+use super::WetLayer;
 use crate::{frame_demand, paper, prepared_raster_output, source_access, submission::{CommandEncoder, WashClock, WashMark}, GpuRasterError, PixelRect, RasterOutput, WgpuRasterizer, PAGE_SIZE};
 use layer_core::{raster::{RasterPlane, TileKey, MAX_PUBLICATION_BYTES}, ProjectLimits, SceneView, SourceTarget, StrokeId};
 use layer_render::{DabBatch, DabBatchKind, DabStyle, FramePacket};
@@ -237,7 +237,7 @@ impl WgpuRasterizer {
         let mut roots = source_access::pending_roots(scene);
         for &target in held.keys() { roots.entry(target).or_insert(scene); }
         let captured = self.native_output_keys(&roots, reached.iter().copied());
-        let bytes = self.native_output_bytes(&roots, &captured).map_or(0, |(bytes, _)| MAX_PUBLICATION_BYTES.saturating_sub(bytes));
+        let bytes = self.native_output_bytes(&captured).map_or(0, |(bytes, _)| MAX_PUBLICATION_BYTES.saturating_sub(bytes));
         Room { tiles: ProjectLimits::default().tile_capacity().saturating_sub(used), bytes, durable, captured }
     }
 
@@ -361,7 +361,7 @@ impl WgpuRasterizer {
             let mut growth: Vec<_> = current.filter(|_| packet.commit_rasters).into_iter().flat_map(|wet| wet.requested()).filter(|tile| !held.contains(tile)).collect();
             if !growth.is_empty() {
                 let room = room.get_or_insert_with(|| self.growth_room(packet, &holding));
-                growth.retain(|&tile| room.admits(target, tile, self.native_key_bytes(packet.scene, target, TileKey { plane: RasterPlane::Color, coordinate: tile })));
+                growth.retain(|&tile| room.admits(target, tile, self.native_key_bytes(TileKey { plane: RasterPlane::Color, coordinate: tile })));
             }
             let capture = pending.get(&target).filter(|_| packet.commit_rasters).and_then(|scene| scene.raster(target)).filter(|root| !self.wet.flushed(target, root)).cloned();
             let reset = self.resets(packet) && current.is_some();
@@ -481,8 +481,7 @@ impl WgpuRasterizer {
         }).transpose()?;
         layer.select(selection.as_ref().and_then(|clip| clip.buffer.as_ref()));
         let charge = self.raster_tiers.paint.charge(0);
-        let binary = scene.color_mode(batch.target) == layer_core::color::LayerColorMode::TwoTone;
-        self.wet.create(batch.target, layer, super::wet::WashState::new(Context::of(&batch.style), binary), charge).state.selection = selection;
+        self.wet.create(batch.target, layer, super::wet::WashState::new(Context::of(&batch.style)), charge).state.selection = selection;
         Ok(())
     }
 
@@ -750,8 +749,6 @@ impl WgpuRasterizer {
             && self.wet.target(target).is_some_and(|wet| wet.layer.slot(tile).is_some() && !wet.current(tile)
                 && (flush || wet.fresh.contains(&tile) || wet.due(tile, 0, frame).is_some()))).collect();
         if ready.is_empty() { return Ok(()); }
-        let [mode, threshold, ..] = crate::layer_color_parameters(scene.color_mode(target), self.document_color);
-        let finish = Finish { mode, threshold, alpha_locked, luma: self.document_color.space.to_xyz()[1].map(|v| v as f32) };
         let layer = self.paint_layers.iter().position(|layer| layer.id == target);
         let receipt = encoder.submission();
         for chunk in ready.chunks(super::BAKE_BATCH) {
@@ -765,7 +762,7 @@ impl WgpuRasterizer {
                 let wet = self.wet.target(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
                 let base = wet.state.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
                 let previous = wet.state.written.get(&tile).copied().unwrap_or_default();
-                let same_base = previous.baked.is_some_and(|(name, old_finish)| old_finish == finish && intent.version().matches(&name.into()) == Some(true))
+                let same_base = previous.baked.is_some_and(|(name, locked)| locked == alpha_locked && intent.version().matches(&name.into()) == Some(true))
                     || base.is_none() && intent.version().matches(&crate::raster::contents::empty_page(wet.layer.extent(), RasterPlane::Color, tile)) == Some(true);
                 let bounds = if complete && same_base { previous.bake_region(tile) } else { PixelRect::full([PAGE_SIZE; 2]) };
                 planned.push((tile, intent, bounds));
@@ -773,7 +770,7 @@ impl WgpuRasterizer {
             let active: Vec<[u32; 2]> = planned.iter().filter(|(_, _, bounds)| !bounds.is_empty()).map(|&(tile, _, _)| tile).collect();
             if !active.is_empty() {
                 let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
-                wet.layer.prepare_bake(encoder, &mut self.uploads, &active, finish, |tile| {
+                wet.layer.prepare_bake(encoder, &mut self.uploads, &active, |tile| {
                     planned.iter().find_map(|&(t, _, bounds)| (t == tile).then_some(bounds)).unwrap_or_default()
                 })?;
             }
@@ -788,9 +785,9 @@ impl WgpuRasterizer {
                     self.wet.wrote(target, tile);
                     continue;
                 }
-                wet.layer.bake_region(encoder, tile, base.map(|base| &base.view), &write.value().view, finish, bounds)?;
+                wet.layer.bake_region(encoder, tile, base.map(|base| &base.view), &write.value().view, alpha_locked, bounds)?;
                 let name = layer_core::raster::ContentName::fresh();
-                wet.state.written.entry(tile).or_default().baked = Some((name, finish));
+                wet.state.written.entry(tile).or_default().baked = Some((name, alpha_locked));
                 let written = write.encoded(name).certified(crate::resident::Delta::InPlace(bounds))
                     .publish(&receipt);
                 self.record_raster_write(target, written)?;

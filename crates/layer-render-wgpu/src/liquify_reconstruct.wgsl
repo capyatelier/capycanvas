@@ -144,7 +144,6 @@ fn reconstruct(@builtin(global_invocation_id) invocation: vec3<u32>) {
             if color.a > 0. { color = vec4(color.rgb / color.a * original.a, original.a); }
             else { color = original; }
         }
-        color = layer_color(color, WORKING_LUMA, style.color_mode.x, style.color_mode.y);
         color = working_clamp(color);
     }
     textureStore(output_color, pixel, color);

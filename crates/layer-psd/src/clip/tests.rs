@@ -223,7 +223,7 @@ struct TestLayer {
     frame_mipmap: i64,
     has_3d: bool,
     pose_3d: bool,
-    expression_color: Option<[i64; 3]>,
+    color_reduction: Option<[i64; 3]>,
     animation_uuid: Option<&'static str>,
     timeline_mipmap: i64,
     timeline_offset_x: i64,
@@ -263,7 +263,7 @@ impl TestLayer {
             frame_mipmap: 0,
             has_3d: false,
             pose_3d: false,
-            expression_color: None,
+            color_reduction: None,
             animation_uuid: None,
             timeline_mipmap: 0,
             timeline_offset_x: 0,
@@ -310,7 +310,7 @@ impl TestLayer {
             if self.has_3d { SqlValue::Blob(vec![1, 2]) } else { SqlValue::Null },
         ]
         .into_iter()
-        .chain((0..3).map(|i| self.expression_color.map_or(SqlValue::Null, |color| SqlValue::Int(color[i]))))
+        .chain((0..3).map(|i| self.color_reduction.map_or(SqlValue::Null, |color| SqlValue::Int(color[i]))))
         .chain([
             SqlValue::Int(i64::from(self.animation_uuid.is_some())),
             self.animation_uuid.map_or(SqlValue::Null, |uuid| SqlValue::Text(uuid.into())),
@@ -1579,11 +1579,11 @@ fn gray_and_single_plane_raster_layers_open_with_their_pixels() {
     gray.next = 3;
     let mut ink = TestLayer::base(3, "Ink");
     ink.render_mipmap = 11;
-    ink.expression_color = Some([1, 1, 0]);
+    ink.color_reduction = Some([1, 1, 0]);
     ink.next = 4;
     let mut both = TestLayer::base(4, "Black and white");
     both.render_mipmap = 12;
-    both.expression_color = Some([1, 1, 1]);
+    both.color_reduction = Some([1, 1, 1]);
     b.layers = vec![root, gray, ink, both];
 
     let outcome = import_psd_bytes(&b.build(), "gray.clip", &PsdImportLimits::default(), &cancel).unwrap();

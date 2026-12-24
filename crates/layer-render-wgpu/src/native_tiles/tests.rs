@@ -8,9 +8,9 @@ impl NativeTileEncoder { pub(crate) fn with_device(device: &PipelineDevice) -> S
 #[test]
 fn encoder_bindings_follow_tile_count_and_optional_tracking() {
     for in_place in [false,true] {for tracked in [false,true] {
-        for (format,name) in [(Some(wgpu::TextureFormat::Rgba8Uint),"rgba8uint"),
-            (Some(wgpu::TextureFormat::Rgba16Uint),"rgba16uint"),
-            (Some(wgpu::TextureFormat::Rgba32Uint),"rgba32uint"),(None,"gray_alpha")] {
+        for (format,name) in [(wgpu::TextureFormat::Rgba8Uint,"rgba8uint"),
+            (wgpu::TextureFormat::Rgba16Uint,"rgba16uint"),
+            (wgpu::TextureFormat::Rgba32Uint,"rgba32uint")] {
             for count in [1,2] {
                 let (entries,source)=NativeTileEncoder::pipeline_source(in_place,tracked,count,format,name);
                 let module=naga::front::wgsl::parse_str(&source).unwrap();
@@ -18,7 +18,7 @@ fn encoder_bindings_follow_tile_count_and_optional_tracking() {
                 let mut reachable = module.clone();
                 naga::compact::compact(&mut reachable, naga::compact::KeepUnused::No);
                 assert_eq!(reachable.functions.iter().any(|(_, function)| function.name.as_deref() == Some("half_bits")),
-                    format != Some(wgpu::TextureFormat::Rgba8Uint), "{name}/{in_place}/{tracked}/{count}");
+                    format != wgpu::TextureFormat::Rgba8Uint, "{name}/{in_place}/{tracked}/{count}");
                 let flags=module.global_variables.iter().filter(|(_,v)|v.name.as_deref().is_some_and(|n|n.starts_with("changes"))).count();
                 assert_eq!(flags,if tracked {count} else {0});
                 let mut bindings:Vec<_>=entries.iter().map(|entry|entry.binding).collect();bindings.sort();
@@ -178,12 +178,11 @@ fn native_writeback_codes_boundaries_and_partial_tiles_with_and_without_in_place
 }
 
 #[test]
-fn four_and_eight_storage_buffer_devices_batch_rgba_and_bound_gray_native_writes() {
+fn four_and_eight_storage_buffer_devices_batch_native_writes() {
     for storage_buffers in [4, 8] { portable_native_writes(storage_buffers); }
 }
 
 fn portable_native_writes(storage_buffers: u32) {
-    use layer_core::color::LayerColorMode;
     let instance = WgpuRasterizer::headless_instance();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default()
@@ -201,117 +200,23 @@ fn portable_native_writes(storage_buffers: u32) {
     let working: Vec<_> = (0..2).map(|_| texture(&r, wgpu::TextureFormat::Rgba32Float)).collect();
     let canonical: Vec<_> = (0..2).map(|_| texture(&r, wgpu::TextureFormat::Rgba32Float)).collect();
     let rgba: Vec<_> = (0..2).map(|_| texture(&r, wgpu::TextureFormat::Rgba8Uint)).collect();
-    let gray: Vec<_> = (0..2).map(|_| r.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("limited-device native gray bytes"), size: 256 * 256 * 2,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
-    })).collect();
     let transfer = r.prepare_native_transfer(RgbSpace::Srgb).unwrap();
     let pixels = vec![[0.3, 0.3, 0.3, 0.5]; 256 * 256];
     for in_place in [false, true] {
         let encoder = if in_place { NativeTileEncoder::new(&r.device, true) } else { NativeTileEncoder::with_device(&r.device) };
         pollster::block_on(r.compilation.prepare_all(&encoder.pipelines)).unwrap();
-        for mode in [LayerColorMode::FullColor, LayerColorMode::Grayscale, LayerColorMode::TwoTone] {
-            for image in &working { upload(&r, image, &working_bytes(&pixels)); }
-            let requests: Vec<_> = (0..2).map(|i| NativeTileRequest {
-                working: &working[i], canonical: if in_place { &working[i] } else { &canonical[i] },
-                encoded: if mode == LayerColorMode::FullColor { (&rgba[i]).into() } else { (&gray[i]).into() },
-                mode, space: RgbSpace::Srgb, transfer: &transfer, depth: SampleDepth::U8,
-                alpha: AlphaAssociation::Straight, region: [0, 0, 256, 256],
-            }).collect();
-            let batch = encoder.prepare(&r.device, &requests, &mut Default::default()).unwrap();
-            assert_eq!(batch.jobs.len(), if mode == LayerColorMode::FullColor { 1 } else { 2 },
-                "{storage_buffers}-buffer device {mode:?} in_place={in_place}");
-            submit(&r, &encoder, &[batch]);
-            for i in 0..2 {
-                if mode == LayerColorMode::FullColor {
-                    assert_pixels(&page_bytes(&r, &rgba[i]), &pixels, SampleDepth::U8, RgbSpace::Srgb, AlphaAssociation::Straight, [0, 0, 256, 256], 0,
-                        &format!("{storage_buffers}-buffer device in_place={in_place}"));
-                } else {
-                    let actual = pollster::block_on(crate::local_tone::read_buffer_async(&r.device, &r.queue, &gray[i])).unwrap();
-                    let expected = if mode == LayerColorMode::TwoTone { [255, 255] }
-                        else { let rgba = reference(pixels[0], SampleDepth::U8, RgbSpace::Srgb, AlphaAssociation::Straight); [rgba[0] as u8, rgba[3] as u8] };
-                    let differing = actual.as_chunks::<2>().0.iter().filter(|pixel| **pixel != expected).count();
-                    assert_eq!(differing, 0, "{storage_buffers}-buffer device {mode:?} in_place={in_place} native bytes expected={expected:?}");
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn gray_alpha_packed_writes_preserve_unedited_half_words() {
-    use layer_core::{color::LayerColorMode, raster::RasterTile};
-    use crate::raster::{CaptureSource, TileCapture};
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let working = texture(&r, wgpu::TextureFormat::Rgba32Float);
-    let candidate = texture(&r, wgpu::TextureFormat::Rgba32Float);
-    let transfer = r.prepare_native_transfer(RgbSpace::Srgb).unwrap();
-    let output = r.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("gray alpha partial words"), size: 256 * 256 * 2,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let pixels = (0..65536).map(|i| {
-        let value = (i % 256) as f32 / 255.; [value; 4]
-    }).collect::<Vec<_>>();
-    for in_place in [false, true] {
-        let encoder = if in_place { NativeTileEncoder::new(&r.device, true) } else { NativeTileEncoder::with_device(&r.device) };
-        pollster::block_on(r.compilation.prepare_all(&encoder.pipelines)).unwrap();
-        for mode in [LayerColorMode::Grayscale, LayerColorMode::TwoTone] {
-            for region in [[0, 0, 256, 256], [1, 7, 253, 243], [3, 255, 1, 1], [255, 0, 1, 256], [17, 31, 0, 71]] {
-                upload(&r, &working, &working_bytes(&pixels));
-                r.queue.write_buffer(&output, 0, &vec![0xa5; output.size() as usize]);
-                let request = NativeTileRequest {
-                    working: &working, canonical: if in_place { &working } else { &candidate }, encoded: (&output).into(),
-                    mode, space: RgbSpace::Srgb, transfer: &transfer, depth: SampleDepth::U8, alpha: AlphaAssociation::Straight, region,
-                };
-                let descriptor = request.descriptor();
-                let batch = encoder.prepare(&r.device, &[request], &mut Default::default()).unwrap();
-                submit(&r, &encoder, &[batch]);
-                let tile = RasterTile::pending(descriptor);
-                r.capture_tiles(&[TileCapture { source: CaptureSource::Packed(&output), tile: tile.clone() }]).unwrap().finish().unwrap();
-                let bytes = tile.wait_backing().unwrap().decode_on_worker().unwrap();
-                for (i, code) in bytes.as_chunks::<2>().0.iter().enumerate() {
-                    let x = i as u32 % 256; let y = i as u32 / 256;
-                    if x >= region[0] && x < region[0] + region[2] && y >= region[1] && y < region[1] + region[3] {
-                        let alpha = if mode == LayerColorMode::TwoTone { if pixels[i][3] >= 0.5 { 255 } else { 0 } } else { (i % 256) as u8 };
-                        assert_eq!(code[1], alpha, "{mode:?} {region:?} pixel {i}");
-                        assert_eq!(code[0], if alpha == 0 { 0 } else { 255 });
-                    } else { assert_eq!(*code, [0xa5; 2], "{mode:?} {region:?} untouched {i}"); }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn reduced_color_writeback_stores_invalid_pixels_as_defined_coverage() {
-    use layer_core::color::LayerColorMode;
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let encoder = NativeTileEncoder::with_device(&r.device);
-    pollster::block_on(r.compilation.prepare_all(&encoder.pipelines)).unwrap();
-    let working = texture(&r, wgpu::TextureFormat::Rgba32Float);
-    let candidate = texture(&r, wgpu::TextureFormat::Rgba32Float);
-    let transfer = r.prepare_native_transfer(RgbSpace::Srgb).unwrap();
-    for mode in [LayerColorMode::Grayscale, LayerColorMode::TwoTone] {
-        for depth in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32] {
-            let output = r.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("invalid reduced color pixels"), size: mode.descriptor(layer_core::color::DocumentColor { depth, ..Default::default() }).byte_len([256; 2]).unwrap() as u64,
-                usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
-            });
-            for (pixel, alpha) in [([f32::NAN, 0., 0., 1.], 1.), ([f32::INFINITY, 0., 0., 1.], 1.), ([f32::NEG_INFINITY, 1., 0., 0.5], 0.5),
-                ([f32::INFINITY, f32::NEG_INFINITY, 0., 1.], 1.), ([0., 0., 0., -0.1], 0.), ([0., 0., 0., 1.1], 1.), ([0., 0., 0., f32::NAN], 0.)] {
-                upload(&r, &working, &working_bytes(&vec![pixel; 65536]));
-                let request = NativeTileRequest { working: &working, canonical: &candidate, encoded: (&output).into(), mode, space: RgbSpace::Srgb,
-                    transfer: &transfer, depth, alpha: AlphaAssociation::Straight, region: [0, 0, 256, 256] };
-                let batch = encoder.prepare(&r.device, &[request], &mut Default::default()).unwrap();
-                submit(&r, &encoder, &[batch]);
-                let stored = page_bytes(&r, &candidate);
-                let stored = stored.as_chunks::<4>().0;
-                assert!(stored.iter().all(|v| f32::from_le_bytes(*v).is_finite()), "{mode:?} {depth:?} {pixel:?} saturates");
-                let coverage = f32::from_le_bytes(stored[3]);
-                assert!((0. ..=1.).contains(&coverage) && (alpha == 0.5 || coverage == alpha), "{mode:?} {depth:?} {pixel:?} coverage {coverage}");
-            }
+        for image in &working { upload(&r, image, &working_bytes(&pixels)); }
+        let requests: Vec<_> = (0..2).map(|i| NativeTileRequest {
+            working: &working[i], canonical: if in_place { &working[i] } else { &canonical[i] },
+            encoded: &rgba[i], transfer: &transfer, depth: SampleDepth::U8,
+            alpha: AlphaAssociation::Straight, region: [0, 0, 256, 256],
+        }).collect();
+        let batch = encoder.prepare(&r.device, &requests, &mut Default::default()).unwrap();
+        assert_eq!(batch.jobs.len(), 1, "{storage_buffers}-buffer device in_place={in_place}");
+        submit(&r, &encoder, &[batch]);
+        for image in &rgba {
+            assert_pixels(&page_bytes(&r, image), &pixels, SampleDepth::U8, RgbSpace::Srgb, AlphaAssociation::Straight, [0, 0, 256, 256], 0,
+                &format!("{storage_buffers}-buffer device in_place={in_place}"));
         }
     }
 }
@@ -319,11 +224,11 @@ fn reduced_color_writeback_stores_invalid_pixels_as_defined_coverage() {
 fn before_endpoint_encoder(r: &WgpuRasterizer, in_place: bool) -> NativeTileEncoder {
     let mut encoder = NativeTileEncoder::new(&r.device, in_place);
     let mut index = 0;
-    for (format, name) in [(Some(wgpu::TextureFormat::Rgba8Uint), "rgba8uint"),
-        (Some(wgpu::TextureFormat::Rgba16Uint), "rgba16uint"),
-        (Some(wgpu::TextureFormat::Rgba32Uint), "rgba32uint"), (None, "gray_alpha")] {
+    for (format, name) in [(wgpu::TextureFormat::Rgba8Uint, "rgba8uint"),
+        (wgpu::TextureFormat::Rgba16Uint, "rgba16uint"),
+        (wgpu::TextureFormat::Rgba32Uint, "rgba32uint")] {
         for tracked in [false, true] {
-            for count in 1..=if format.is_some() {encoder.tiles_per_dispatch} else {encoder.gray_tiles_per_dispatch} {
+            for count in 1..=encoder.tiles_per_dispatch {
                 let (_, source) = NativeTileEncoder::pipeline_source(in_place, tracked, count, format, name);
                 let source = source.replace("\r\n", "\n");
                 let endpoints = "    if value == 0.0 {\n        return 0u;\n    }\n    if value == 1.0 {\n        return maximum;\n    }\n";
@@ -429,10 +334,10 @@ fn writeback_corpus(in_place: bool) {
                     let batch = encoder
                         .prepare(
                             &r.device,
-                            &[NativeTileRequest { mode: Default::default(), space,
+                            &[NativeTileRequest {
                                 working: &working,
                                 canonical: &canonical,
-                                encoded: encoded.into(),
+                                encoded,
                                 transfer,
                                 depth,
                                 alpha,
@@ -447,8 +352,8 @@ fn writeback_corpus(in_place: bool) {
                         upload(&r, &working, &bytes);
                         upload(&r, &canonical, &bytes);
                         upload(&r, encoded, &seed);
-                        let batch = baseline.prepare(&r.device, &[NativeTileRequest { mode: Default::default(), space,
-                            working: &working, canonical: &canonical, encoded: encoded.into(), transfer,
+                        let batch = baseline.prepare(&r.device, &[NativeTileRequest {
+                            working: &working, canonical: &canonical, encoded, transfer,
                             depth, alpha, region }], &mut Default::default()).unwrap();
                         submit(&r, &baseline, &[batch]);
                         let before_native = page_bytes(&r, encoded);
@@ -595,7 +500,7 @@ fn restored_native_pages_reproduce_their_canonical_writeback_bit_for_bit() {
                 for association in [AlphaAssociation::Straight, AlphaAssociation::PremultipliedLinear] {
                     if depth.is_float() && association != AlphaAssociation::Straight { continue; }
                     let case = format!("{space:?} {depth:?} {association:?}");
-                    let request = NativeTileRequest { mode: Default::default(), space, working: &working, encoded: (&encoded).into(),
+                    let request = NativeTileRequest { working: &working, encoded: &encoded,
                         canonical: &canonical, transfer: &transfer, depth, alpha: association, region: [0, 0, 256, 256] };
                     let descriptor = request.descriptor();
                     let batch = encoder.prepare(&r.device, &[request], &mut Default::default()).unwrap();
@@ -642,48 +547,6 @@ fn restored_native_pages_reproduce_their_canonical_writeback_bit_for_bit() {
 }
 
 #[test]
-fn half_gray_alpha_publication_saturates_and_matches_canonical_pixels() {
-    use layer_core::{color::{DocumentColor,LayerColorMode,f16},raster::RasterTile};
-    use crate::raster::{CaptureSource,TileCapture};
-    let mut r=WgpuRasterizer::new_native_headless(DocumentColor {depth:SampleDepth::F16,..Default::default()}).unwrap();
-    let working=texture(&r,wgpu::TextureFormat::Rgba32Float);
-    let candidate=texture(&r,wgpu::TextureFormat::Rgba32Float);
-    let transfer=r.prepare_native_transfer(RgbSpace::Srgb).unwrap();
-    let output=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("half gray alpha saturation"),size:256*256*4,
-        usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
-    let pixels:Vec<_>=(0..65536).map(|i| {
-        let alpha=[1.,0.37,1./65536.,1./16777216.,1./67108864.,0.,-0.][i%7];
-        let rgb=if i/7%2==0 {65536.*alpha} else {-65536.*alpha};
-        [rgb,rgb,rgb,alpha]
-    }).collect();
-    for in_place in [false,true] {
-        upload(&r,&working,&working_bytes(&pixels));
-        let canonical=if in_place {&working} else {&candidate};
-        let encoder=NativeTileEncoder::new(&r.device, in_place);
-        pollster::block_on(r.compilation.prepare_all(&encoder.pipelines)).unwrap();
-        let request=NativeTileRequest {working:&working,canonical,encoded:(&output).into(),mode:LayerColorMode::Grayscale,
-            space:RgbSpace::Srgb,transfer:&transfer,depth:SampleDepth::F16,alpha:AlphaAssociation::Straight,region:[0,0,256,256]};
-        let tile=RasterTile::pending(request.descriptor());
-        let batch=encoder.prepare(&r.device,&[request], &mut Default::default()).unwrap();
-        submit(&r, &encoder, &[batch]);
-        r.capture_tiles(&[TileCapture {source:CaptureSource::Packed(&output),tile:tile.clone()}]).unwrap().finish().unwrap();
-        let bytes=tile.wait_backing().unwrap().decode_on_worker().unwrap();
-        let cache=page_bytes(&r,canonical);
-        for (i,((encoded,linear),pixel)) in bytes.as_chunks::<4>().0.iter().zip(cache.as_chunks::<16>().0.iter()).zip(&pixels).enumerate() {
-            let alpha=f16::from_f32(pixel[3]);
-            let expected=if alpha.to_bits()&32767==0 {[0u16;2]} else {[f16::from_f32(if pixel[0]>0. {65504.} else {-65504.}).to_bits(),alpha.to_bits()]};
-            let actual:[u16;2]=std::array::from_fn(|c|u16::from_le_bytes(encoded[c*2..c*2+2].try_into().unwrap()));
-            assert_eq!(actual,expected,"gray pixel{i} in_place={in_place}");
-            for c in 0..4 {
-                let actual=f32::from_le_bytes(linear[c*4..c*4+4].try_into().unwrap());
-                let expected=if c==3 {f16::from_bits(expected[1]).to_f32()} else {f16::from_bits(expected[0]).to_f32()*f16::from_bits(expected[1]).to_f32()};
-                assert_eq!(actual,expected,"gray canonical pixel{i} channel{c} in_place={in_place}");
-            }
-        }
-    }
-}
-
-#[test]
 fn hdr_half_publication_preserves_finite_codes_subnormals_and_canonical_cache() {
     use layer_core::color::{DocumentColor, f16};
     let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 }).unwrap();
@@ -700,7 +563,7 @@ fn hdr_half_publication_preserves_finite_codes_subnormals_and_canonical_cache() 
             [v*alpha, -v*alpha, 4.*alpha, alpha]
         }).collect();
         upload(&r, &working, &working_bytes(&pixels));
-        let request = NativeTileRequest { mode: Default::default(), space: RgbSpace::Srgb, working: &working, encoded: (&output).into(), canonical: &canonical, transfer: &transfer,
+        let request = NativeTileRequest { working: &working, encoded: &output, canonical: &canonical, transfer: &transfer,
             depth: SampleDepth::F16, alpha: AlphaAssociation::Straight, region: [0,0,256,256] };
         let batch=encoder.prepare(&r.device, &[request], &mut Default::default()).unwrap();
         submit(&r, &encoder, &[batch]);
@@ -722,7 +585,7 @@ fn hdr_half_publication_preserves_finite_codes_subnormals_and_canonical_cache() 
     }
     for (pixel, expected) in [([f32::NAN,0.,0.,1.], [0,0,0,0x3c00]), ([1.,0.,0.,-0.1], [0;4]), ([1.,0.,0.,1.1], [0x3c00,0,0,0x3c00])] {
         upload(&r,&working,&working_bytes(&vec![pixel;65536]));
-        let batch=encoder.prepare(&r.device,&[NativeTileRequest { mode: Default::default(), space: RgbSpace::Srgb, working:&working, encoded: (&output).into(), canonical:&canonical, transfer:&transfer,
+        let batch=encoder.prepare(&r.device,&[NativeTileRequest { working:&working, encoded: &output, canonical:&canonical, transfer:&transfer,
             depth:SampleDepth::F16,alpha:AlphaAssociation::Straight,region:[0,0,256,256] }], &mut Default::default()).unwrap();
         submit(&r, &encoder, &[batch]);
         let stored = page_bytes(&r, &output);
@@ -748,8 +611,8 @@ fn half_publication_saturates_finite_rgb_and_reconstructs_quantized_alpha() {
         pollster::block_on(r.compilation.prepare_all(&encoder.pipelines)).unwrap();
         let canonical=if in_place {working.clone()} else {texture(&r,wgpu::TextureFormat::Rgba32Float)};
         upload(&r,&working,&working_bytes(&pixels));
-        let batch=encoder.prepare(&r.device,&[NativeTileRequest {mode:Default::default(),space:RgbSpace::Srgb,
-            working:&working,canonical:&canonical,encoded:(&output).into(),transfer:&transfer,depth:SampleDepth::F16,
+        let batch=encoder.prepare(&r.device,&[NativeTileRequest {
+            working:&working,canonical:&canonical,encoded: &output,transfer:&transfer,depth:SampleDepth::F16,
             alpha:AlphaAssociation::Straight,region:[0,0,256,256]}], &mut Default::default()).unwrap();
         submit(&r, &encoder, &[batch]);
         let bytes=page_bytes(&r,&output);let cache=page_bytes(&r,&canonical);
@@ -786,7 +649,7 @@ fn float32_publication_retains_precision_range_and_saturates_overflow() {
             [1.0000001*a, -100000.125*a, 1e30*a, a]
         }).collect();
         upload(&r, &working, &working_bytes(&pixels));
-        let batch = encoder.prepare(&r.device, &[NativeTileRequest { mode: Default::default(), space: RgbSpace::Srgb, working: &working, encoded: (&output).into(), canonical: &canonical, transfer: &transfer,
+        let batch = encoder.prepare(&r.device, &[NativeTileRequest { working: &working, encoded: &output, canonical: &canonical, transfer: &transfer,
             depth: SampleDepth::F32, alpha: AlphaAssociation::Straight, region }], &mut Default::default()).unwrap();
         submit(&r, &encoder, &[batch]);
         let actual = page_bytes(&r, &output);
@@ -799,7 +662,7 @@ fn float32_publication_retains_precision_range_and_saturates_overflow() {
     }
     for pixel in [[f32::MAX,f32::NEG_INFINITY,f32::INFINITY,0.125],[f32::INFINITY,0.,0.,1.]] {
         upload(&r, &working, &working_bytes(&vec![pixel;65536]));
-        let batch = encoder.prepare(&r.device, &[NativeTileRequest { mode: Default::default(), space: RgbSpace::Srgb, working: &working, encoded: (&output).into(), canonical: &canonical, transfer: &transfer,
+        let batch = encoder.prepare(&r.device, &[NativeTileRequest { working: &working, encoded: &output, canonical: &canonical, transfer: &transfer,
             depth: SampleDepth::F32, alpha: AlphaAssociation::Straight, region: [0,0,256,256] }], &mut Default::default()).unwrap();
         submit(&r, &encoder, &[batch]);
         let stored = page_bytes(&r, &output);
@@ -810,7 +673,7 @@ fn float32_publication_retains_precision_range_and_saturates_overflow() {
     }
     for pixel in [[f32::NAN,0.,0.,1.],[0.,0.,0.,1.1]] {
         upload(&r, &working, &working_bytes(&vec![pixel;65536]));
-        let batch = encoder.prepare(&r.device, &[NativeTileRequest { mode: Default::default(), space: RgbSpace::Srgb, working: &working, encoded: (&output).into(), canonical: &canonical, transfer: &transfer,
+        let batch = encoder.prepare(&r.device, &[NativeTileRequest { working: &working, encoded: &output, canonical: &canonical, transfer: &transfer,
             depth: SampleDepth::F32, alpha: AlphaAssociation::Straight, region: [0,0,256,256] }], &mut Default::default()).unwrap();
         submit(&r, &encoder, &[batch]);
         assert_eq!(&page_bytes(&r, &output)[..16], working_bytes(&[[0., 0., 0., 1.]]), "{pixel:?}");
@@ -820,10 +683,9 @@ fn float32_publication_retains_precision_range_and_saturates_overflow() {
 #[test]
 fn writeback_shaders_validate_for_every_format_tile_count_and_mode() {
     let formats = [
-        (Some(wgpu::TextureFormat::Rgba8Uint), "rgba8uint"),
-        (Some(wgpu::TextureFormat::Rgba16Uint), "rgba16uint"),
-        (Some(wgpu::TextureFormat::Rgba32Uint), "rgba32uint"),
-        (None, "gray_alpha"),
+        (wgpu::TextureFormat::Rgba8Uint, "rgba8uint"),
+        (wgpu::TextureFormat::Rgba16Uint, "rgba16uint"),
+        (wgpu::TextureFormat::Rgba32Uint, "rgba32uint"),
     ];
     for in_place in [false, true] {
         for (format, name) in formats {

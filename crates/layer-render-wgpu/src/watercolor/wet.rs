@@ -592,7 +592,7 @@ struct Sample { ticket: u64, session: u64, paper: u64, epoch: u64, steps: u64, t
 pub(crate) struct Written {
     pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64>, native_contact: bool,
     support: Option<crate::PixelRect>,
-    pub(super) baked: Option<(layer_core::raster::ContentName, super::Finish)>,
+    pub(super) baked: Option<(layer_core::raster::ContentName, bool)>,
 }
 
 impl Written {
@@ -623,7 +623,6 @@ pub(crate) struct WashState {
     forced_progress: f64,
     forced_paper_at: u64,
     pub selection: Option<Arc<crate::selection_clip::SelectionClip>>,
-    pub binary: bool,
     pub(crate) momentum: bool,
     clear_coarse_on_resume: bool,
     requests: BTreeSet<[u32; 2]>,
@@ -635,8 +634,8 @@ pub(crate) struct WashState {
 }
 
 impl WashState {
-    pub(super) fn new(context: Context, binary: bool) -> Self {
-        Self { context, binary, bases: BTreeMap::new(), stroke: StrokeId(0), projection: 0, written: BTreeMap::new(),
+    pub(super) fn new(context: Context) -> Self {
+        Self { context, bases: BTreeMap::new(), stroke: StrokeId(0), projection: 0, written: BTreeMap::new(),
                 inked: 0, forced_progress: 0.0, forced_paper_at: 0, selection: None, momentum: true, clear_coarse_on_resume: false, requests: BTreeSet::new(),
                 epoch: 0, dry_since: None, samples: VecDeque::new(), stepped: 0, observed: 0 }
     }
@@ -744,7 +743,6 @@ impl WetTarget {
     pub(crate) fn current(&self, tile: [u32; 2]) -> bool { self.state.written.get(&tile).is_some_and(|written| written.projection == self.state.projection) }
     pub(crate) fn due(&self, tile: [u32; 2], ahead: u64, frame: u64) -> Option<f32> {
         let written = self.state.written.get(&tile).copied().unwrap_or_default();
-        if self.state.binary { return (ahead > 0 || written.projection != self.state.projection).then_some(f32::INFINITY); }
         let steps = self.state.stepped + ahead;
         if steps <= written.since { return None; }
         let Some(peak) = written.peak else { return Some(f32::INFINITY) };
@@ -2451,7 +2449,7 @@ mod rewind_tests {
         let charge = tier.charge(layer.bytes());
         let context = Context { paper: None, selection: None, alpha_locked: false };
         wet.begin();
-        let wash = wet.create(target, layer, WashState::new(context, false), charge);
+        let wash = wet.create(target, layer, WashState::new(context), charge);
         for &tile in &tiles {
             let page = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
             wash.state.bases.insert(tile, Some(WetBase { view: page.create_view(&Default::default()), charge: Arc::new(tier.charge(PAGE_BYTES)) }));

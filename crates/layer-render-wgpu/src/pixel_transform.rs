@@ -40,6 +40,7 @@ pub(super) struct IdentityDisplay<'a> {
     pub origin:[u32;2],
     pub extent:[u32;2],
     pub part:Part,
+    pub tone:u32,
 }
 
 pub(super) struct TiledTransformRecord<'a> {
@@ -56,7 +57,8 @@ pub(super) struct TiledTransformRecord<'a> {
 /// pixels within `extent`, times `opacity`, over the premultiplied
 /// `backdrop`. `side` divides 16. With `encode`, the display holds a
 /// Perceptual composite: the mean is encoded before it lies over the
-/// backdrop, which is encoded already.
+/// backdrop, which is encoded already. `tone` is the `color_tone` each layer
+/// pixel is shown in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DisplayLevel {
     pub side: u32,
@@ -64,6 +66,7 @@ pub(super) struct DisplayLevel {
     pub extent: [u32; 2],
     pub backdrop: [f32; 4],
     pub encode: bool,
+    pub tone: u32,
 }
 /// One region drawn into a shared attachment by `encode_batch`.
 pub(super) struct BatchDraw<'a> {
@@ -463,14 +466,14 @@ impl PixelTransform {
     pub(super) fn encode_identity_display_scratch(&mut self, device:&PipelineDevice, uploads:&mut Uploads,
         encoder:&mut crate::submission::CommandEncoder, request:IdentityDisplay<'_>,
     )->Result<(),GpuRasterError> {
-        let IdentityDisplay {target,source,bounds,coordinate,origin,extent,part}=request;
+        let IdentityDisplay {target,source,bounds,coordinate,origin,extent,part,tone}=request;
         let previous=self.next_record;
         self.next_record=0;
         let record=TiledTransformRecord {source_size:[super::PAGE_SIZE;2],
             origin:std::array::from_fn(|i|i64::from(coordinate[i]*super::PAGE_SIZE)-i64::from(origin[i])),
             sources:std::slice::from_ref(&coordinate),texels:[origin[0],origin[1],super::PAGE_SIZE,super::PAGE_SIZE],unmoved:true,clear:false};
         let prepared=self.prepare_tiled(device,uploads,encoder,bounds,0.,&ImageTransform::default(),1,
-            std::slice::from_ref(&record),Some((DisplayLevel {side:1,opacity:1.,extent,backdrop:[0.;4],encode:false},part)));
+            std::slice::from_ref(&record),Some((DisplayLevel {side:1,opacity:1.,extent,backdrop:[0.;4],encode:false,tone},part)));
         self.next_record=previous;
         let offset=prepared.map_err(GpuRasterError::InvalidTransform)?;
         self.encode_display(device,encoder,target,1,offset,&[BatchDraw {source,job:0,scissor:record.texels}]);
@@ -556,11 +559,12 @@ fn region_record(
         extent: [0; 2],
         backdrop: [0.; 4],
         encode: false,
+        tone: 0,
     });
     let [r, g, b, a] = level.backdrop;
     let flags = if level.encode { flags + ENCODED } else { flags };
     [
-        x[0], x[1], x[2], taps as f32, y[0], y[1], y[2], 0., w[0], w[1], w[2], 0., target[0], target[1],
+        x[0], x[1], x[2], taps as f32, y[0], y[1], y[2], 0., w[0], w[1], w[2], level.tone as f32, target[0], target[1],
         flags, background, level.side as f32, level.opacity, level.extent[0] as f32,
         level.extent[1] as f32, texels[0], texels[1], texels[2], texels[3], r, g, b, a,
     ]

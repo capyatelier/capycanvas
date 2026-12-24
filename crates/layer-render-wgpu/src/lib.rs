@@ -3211,9 +3211,7 @@ impl WgpuRasterizer {
                     || source.iter().all(|d|d.color_rgba_linear[..3]==source[0].color_rgba_linear[..3]));
                 record.material_b[..3].copy_from_slice(&source[0].color_rgba_linear[..3]);
             }
-            record.color_mode = layer_color_parameters(packet.scene.color_mode(batch.target), self.document_color());
-            record.color_mode[3] = if ordered_dither(&batch.style) { 1. } else if stable_blender(&batch.style) { 2. } else { 0. };
-            record.color_mode[2] = f32::from(batch.style.blend_space == layer_core::BlendSpace::Perceptual);
+            record.stable_blender[0] = if ordered_dither(&batch.style) { 1. } else if stable_blender(&batch.style) { 2. } else { 0. };
             let offset = index * self.style_stride as usize;
             let bytes = style_bytes(&record);
             let destination = &mut self.style_upload[offset..offset + bytes.len()];
@@ -3226,8 +3224,7 @@ impl WgpuRasterizer {
             let record_index = packet.dab_batches.len() + index;
             self.layer_style_records.insert(handle, record_index as u32);
             let watercolor = scene.source_target(handle).and_then(|target| self.watercolor_style(target));
-            let mut record = StyleGpu::layer(packet.document_extent, watercolor);
-            record.color_mode = layer_color_parameters(scene.source_target(handle).map_or(Default::default(), |target| scene.color_mode(target)), self.document_color());
+            let record = StyleGpu::layer(packet.document_extent, watercolor);
             let offset = record_index * self.style_stride as usize;
             let bytes = style_bytes(&record);
             let destination = &mut self.style_upload[offset..offset + bytes.len()];
@@ -4888,8 +4885,7 @@ impl WgpuRasterizer {
         let mut required = compile::Needs::default();
         self.transforms.as_ref().unwrap().require_frame(self, packet, preview, &mut required);
         if let Some(native)=&self.native_edit {
-            let gray=packet.scene.targets().any(|t|packet.scene.color_mode(t)!=layer_core::color::LayerColorMode::FullColor);
-            required.compute.extend(native.required_pipelines(self.document_color.depth,gray).cloned());
+            required.compute.extend(native.required_pipelines(self.document_color.depth).cloned());
         }
         if packet.scene.targets().any(SourceTarget::is_coverage) {
             required.render.push(self.layer_masks.initialize.clone());
@@ -5347,10 +5343,9 @@ impl WgpuRasterizer {
         let live_preview_preflight = match self.live_edit_frame {
             Some(live) if live.mode == layer_render::LiveEditFrameMode::Preview => {
                 stamp_previews.first().map(|batch| {
-                    let color_mode = packet.scene.color_mode(batch.target);
                     (
                         live,
-                        self.preflight_stamp_preview(batch, packet.dabs, color_mode, requested_view),
+                        self.preflight_stamp_preview(batch, packet.dabs, requested_view),
                     )
                 })
             }
@@ -5471,17 +5466,16 @@ impl WgpuRasterizer {
             && packet.dab_batches.iter().filter(|b|preview_batch(b) && has_brush_work(b))
                 .all(|b|b.style.opacity==1. && dry_material::contribution_preview_eligible(&b.style) && b.style.mode==DabMode::Paint
                     && b.style.blend_space==packet.blend_space
-                    && packet.scene.color_mode(b.target)==layer_core::color::LayerColorMode::FullColor);
+                    && packet.scene.color_reduction(b.target).is_none());
         if preview_contribution {new_preview_requires_base=false;}
         let preview_eligible = new_preview_from_persistent
             && packet.dab_batches.iter().filter(|b| preview_batch(b) && has_brush_work(b)).all(|b| {
-                if b.style.execution == BrushExecution::Liquify {
+                packet.scene.color_reduction(b.target).is_none() && if b.style.execution == BrushExecution::Liquify {
                     b.style.deform.mode != LiquifyMode::Crystals
                 } else {
                     dry_material::contribution_preview_eligible(&b.style)
                         || (dry_material::full_color_reduced_preview_eligible(&b.style)
-                            && b.style.blend_space == packet.blend_space
-                            && packet.scene.color_mode(b.target) == layer_core::color::LayerColorMode::FullColor)
+                            && b.style.blend_space == packet.blend_space)
                 }
             });
         let preview_level_cap = packet.dab_batches.iter()
@@ -5704,8 +5698,7 @@ impl WgpuRasterizer {
             }
             if batch.style.is_stamp() {
                 if batch.dab_count > 0 {
-                    let color_mode = packet.scene.color_mode(batch.target);
-                    let d = self.encode_stamp_batch(&mut encoder, batch, packet.dabs, false, color_mode, requested_view, false)?;
+                    let d = self.encode_stamp_batch(&mut encoder, batch, packet.dabs, false, requested_view, false)?;
                     if !d.is_empty() {
                         stamp_extra_damage.push((batch.target, d));
                         dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, d, packet.document_extent));
@@ -5717,7 +5710,7 @@ impl WgpuRasterizer {
                 if batch.stroke_end {
                     let cooperative = packet.commit_rasters
                         && packet.dab_batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
-                    let merged = self.begin_stamp_merge(&mut encoder, packet.scene, batch.target, batch.stroke_id, cooperative)?;
+                    let merged = self.begin_stamp_merge(&mut encoder, batch.target, batch.stroke_id, cooperative)?;
                     if !merged.is_empty() {
                         stamp_extra_damage.push((batch.target, merged));
                         dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, merged, packet.document_extent));
@@ -5836,9 +5829,8 @@ impl WgpuRasterizer {
                     let (mut rendered_any, mut had_fed, mut deferred) = (false, false, false);
                     for batch in &stamp_previews {
                         had_fed |= stamp::batch_has_fed_dabs(batch, packet.dabs);
-                        let color_mode = packet.scene.color_mode(batch.target);
                         match self.encode_stamp_batch(
-                            &mut encoder, batch, packet.dabs, true, color_mode, requested_view, false,
+                            &mut encoder, batch, packet.dabs, true, requested_view, false,
                         ) {
                             Ok(d) if !d.is_empty() => {
                                 rendered_any = true;
@@ -5963,13 +5955,11 @@ impl WgpuRasterizer {
                     .filter(|other| other.target == batch.target && other.stroke_id == batch.stroke_id)
                     .count()
                     == 1;
-                let color_mode = packet.scene.color_mode(batch.target);
                 let d = self.encode_stamp_batch(
                     &mut encoder,
                     batch,
                     packet.dabs,
                     true,
-                    color_mode,
                     requested_view,
                     allow_display_preview,
                 )?;
@@ -6436,16 +6426,28 @@ struct StyleGpu {
     contact_c: [f32; 4],
     bristles: [f32; 4],
     bristle_streak: [f32; 4],
-    color_mode: [f32; 4],
+    stable_blender: [f32; 4],
     grain_axes: [f32; 4],
     contact_d: [f32; 4],
     bristle_clumps: [f32; 4],
 }
 
-fn layer_color_parameters(mode: layer_core::color::LayerColorMode, color: layer_core::color::DocumentColor) -> [f32; 4] {
-    use layer_core::color::LayerColorMode::*;
-    [match mode { FullColor => 0., Grayscale => 1., TwoTone => 2. },
-        if color.depth.is_float() { 0.5 } else { color.space.decode(0.5) as f32 }, 0., 0.]
+impl WgpuRasterizer {
+    fn shown_tone(&self, target: SourceTarget) -> u32 {
+        self.artwork_frame.as_ref().map_or(0, |frame| color_tone(frame.scene.view(), target))
+    }
+}
+fn color_tone(scene: SceneView<'_>, target: SourceTarget) -> u32 {
+    use layer_core::color::{ColorReduction::*, TwoToneColors::*};
+    let thousandths = |value: f32| (value.clamp(0., 1.) * 1000.).round() as u32;
+    match scene.color_reduction(target) {
+        None => 0,
+        Some(Grayscale) => 1 << 20,
+        Some(TwoTone(tone)) => {
+            let kind = match tone.colors { BlackWhite => 2, Black => 3, White => 4 };
+            kind << 20 | thousandths(tone.threshold) << 10 | thousandths(tone.alpha_threshold)
+        }
+    }
 }
 
 #[repr(C)]
@@ -6494,7 +6496,7 @@ impl StyleGpu {
             contact_c: [0.0; 4],
             bristles: [0.0; 4],
             bristle_streak: [0.0; 4],
-            color_mode: [0.0; 4],
+            stable_blender: [0.0; 4],
             grain_axes: [0.0; 4],
             contact_d: [0.0; 4],
             bristle_clumps: [0.0; 4],
@@ -7603,7 +7605,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             crate::test_support::add_paint(&mut artwork, format!("Layer {id}"), [4096, 4096]);
         }
         let unused=layer_core::raster::RasterRevision::pending();unused.publish(Err("unused library source failed".into())).unwrap();
-        artwork.paint.insert(layer_core::authored::PortableId::random(),layer_core::authored::PaintSource { color_mode: Default::default(),domain:[4096;2],raster:unused,base: None,operations:Arc::default()}).unwrap();
+        artwork.paint.insert(layer_core::authored::PortableId::random(),layer_core::authored::PaintSource { domain:[4096;2],raster:unused,base: None,operations:Arc::default()}).unwrap();
         let index = Arc::new(layer_core::authored::SceneIndex::build(&artwork).unwrap());
         let idle = renderer.raster_tiers.paint.used();
         renderer

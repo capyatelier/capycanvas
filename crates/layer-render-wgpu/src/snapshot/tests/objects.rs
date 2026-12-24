@@ -174,7 +174,7 @@ fn deferred_capture_finishes_two_bands_at_the_drained_working_floor() {
         let first=paint_id(&doc);
         for layer in 0..layers.max(1) {
             let paint=if layer==0 {first} else {
-                let paint=doc.artwork.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:extent,raster:Default::default(),base:None,operations:Default::default()}).unwrap();
+                let paint=doc.artwork.paint.insert(PortableId::random(),PaintSource {domain:extent,raster:Default::default(),base:None,operations:Default::default()}).unwrap();
                 let owner=doc.artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(paint),format!("Paint {layer}"))).unwrap();
                 doc.artwork.stacks.get_mut(stack).unwrap().entries.insert(0,owner);paint
             };

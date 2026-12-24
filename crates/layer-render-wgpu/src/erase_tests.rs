@@ -311,7 +311,7 @@ fn a_settled_watercolor_layer_saves_reopens_and_survives_undo_and_redo() {
         paint_mut(&mut layer).operations = Arc::new(operations);
         paint_mut(&mut layer).raster = RasterRevision::pending();
         frame(&mut r, layer.scene(), &[], &commands, &[]);
-        let index = paint(&layer).raster.wait_data().unwrap().validate_storage_index(EXTENT, false, layer.composition().color);
+        let index = paint(&layer).raster.wait_data().unwrap().validate_index(EXTENT, false, layer.composition().color);
         assert_eq!(index, Ok(()), "{name}");
         paint_mut(&mut layer).operations = Arc::default();
         frame(&mut r, layer.scene(), &[], &[], &[]);
@@ -503,7 +503,7 @@ fn bakes_freeze_mask_versions_and_keep_live_mask_pages_unchanged() {
             kind: RasterOperationKind::Bake { scene, scope: SceneScope::Members(Arc::from([owner])), offset: Point::default() },
         };
         let damage = operation.bounds(EXTENT);
-        let (handle, target) = placement::append_paint(&mut document, name, layer_core::PaintSource { color_mode: Default::default(),
+        let (handle, target) = placement::append_paint(&mut document, name, layer_core::PaintSource {
             domain: EXTENT, raster: RasterRevision::pending(), base: None, operations: Arc::new(vec![operation]),
         });
         outputs.push((handle, target));

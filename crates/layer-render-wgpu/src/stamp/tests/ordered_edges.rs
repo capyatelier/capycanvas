@@ -9,7 +9,7 @@ fn one(weight: f32, color: [f32; 3]) -> Dab {
 fn layer(mut style: DabStyle, backdrop: Dab, paint: Dab) -> [f32; 4] {
     let extent = [64, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc = doc_with_color(extent, color);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     style.blend_space = BlendSpace::Linear;
     let base = stamp_style(BrushAccumulation::Flow, 1., BlendSpace::Linear, BrushBlendMode::Normal);
@@ -265,7 +265,6 @@ fn simple_ordered_keeps_fast_resolve_and_display_shift() {
     let mut view = crate::test_support::view([512, 512]);
     view.document_to_surface = [0.5, 0., 0., 0.5, 0., 0.];
     let doc_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
-    let full = LayerColorMode::FullColor;
     let mut s = ordered(BrushAccumulation::Flow);
     s.rendering.blend_mode = BrushBlendMode::Normal;
     s.rendering.alpha_threshold = 0.;
@@ -277,9 +276,9 @@ fn simple_ordered_keeps_fast_resolve_and_display_shift() {
     assert!(s.ordered_stamp && !s.stamp_direct_feedback(false));
     let check = |s: &DabStyle| {
         let code = resolve_blend_code(s, doc_color);
-        let fast = is_fast_resolve_style(s, false, full, doc_color, false, false, Some(true), code);
+        let fast = is_fast_resolve_style(s, false, doc_color, false, false, Some(true), code);
         let shift = choose_preview_display_shift_for(view, s, s, &[], [1024; 2],
-            StorageMode::Scalar, false, 0., 0, false, 0, full, doc_color, true);
+            StorageMode::Scalar, false, 0., 0, false, 0, doc_color, true);
         (fast, shift)
     };
     let mut control = s.clone();

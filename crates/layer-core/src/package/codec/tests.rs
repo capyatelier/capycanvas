@@ -65,7 +65,7 @@ fn fixture(depth: SampleDepth) -> Artwork {
     let tile=TileBlob::encode(interpretation.descriptor(),&source_bytes).unwrap();
     let original=Arc::new(SourceImage {extent:[256;2],resolution:Some(crate::ImageResolution::ppi(300)),
         tiles:[([0,0],Arc::new(tile))].into(),interpretation});
-    let source=PaintSource {color_mode:Default::default(),domain:[256;2],raster,base:Some(PaintBase::new(Image::with_id(identity(70),original))),operations:Default::default()};
+    let source=PaintSource {domain:[256;2],raster,base:Some(PaintBase::new(Image::with_id(identity(70),original))),operations:Default::default()};
     let first=artwork.paint.insert(identity(10),source.clone()).unwrap();
     let second=artwork.paint.insert(identity(11),source).unwrap();
     let selection=Selection::pixels(Arc::new(SelectionPixels::bytes([5,2],[0,0,5,2],vec![0xff804020,0x7f,0x804020ff,1]).unwrap()));
@@ -112,7 +112,7 @@ fn rewrite_with(bytes: &[u8], added: Vec<(String,Vec<u8>)>, change: impl FnOnce(
 }
 
 #[test]
-fn object_layer_fixtures_reopen_and_save_byte_for_byte() {
+fn object_layer_fixtures_reopen_and_save_the_same_records() {
     for fixed in [include_bytes!("fixtures/shared-image-objects.capy").as_slice(), include_bytes!("fixtures/vector-objects.capy"),
         include_bytes!("../../../tests/fixtures/shared-image-f64-builtin.capy"),
         include_bytes!("../../../tests/fixtures/shared-image-f64-icc.capy"),
@@ -123,7 +123,8 @@ fn object_layer_fixtures_reopen_and_save_byte_for_byte() {
         let capture=editor.capture(0,Default::default()).unwrap();
         let mut saved=Vec::new();
         PreparedPackage::prepare(&capture,None,&AtomicBool::new(false)).unwrap().write(&mut saved,&AtomicBool::new(false)).unwrap();
-        assert!(saved==fixed);
+        let without_color_modes=|bytes:&[u8]|rewrite(bytes,|manifest|for object in manifest["objects"].as_array_mut().unwrap() {object["data"].as_object_mut().unwrap().remove("color_mode");});
+        assert!(rewrite(&saved,|_|{})==without_color_modes(fixed));
     }
     let fixed=include_bytes!("fixtures/unsupported-pass-through.capy");
     let OpenOutcome::Preserved {source,reason,..}=open(backing(fixed.to_vec()),Default::default(),&AtomicBool::new(false)).unwrap() else {panic!("pass-through stays preserved")};
@@ -307,6 +308,7 @@ fn unsupported_known_fields_future_objects_and_shared_sources_preserve_original_
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().push(json!({"id":identity(999),"type":"future.paint/1","data":{}}))),
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["id"]==json!(identity(20))).unwrap()["data"]["future_behavior"]=json!(true)),
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["type"]=="capy.paint-source/2").unwrap()["data"]["color_mode"]=json!("future_color")),
+        rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["id"]==json!(identity(20))).unwrap()["data"]["color_reduction"]=json!({"kind":"future_color"})),
         rewrite(&bytes,|manifest|manifest["objects"].as_array_mut().unwrap().iter_mut().find(|record|record["id"]==json!(identity(21))).unwrap()["data"]["content"]["paint"]=resources::reference(identity(10)))];
     for bytes in variants {
         let source=backing(bytes.clone());

@@ -104,6 +104,16 @@ pub struct SceneSnapshot {
     pub offset:[f64;2],
     pub memory:Option<crate::DocumentMemory>,
 }
+impl SceneSnapshot {
+    pub fn shown_pixels(self: &Arc<Self>, h: OccurrenceHandle, target: SourceTarget) -> (Arc<Self>, SceneScope) {
+        if self.view().color_reduction(target).is_none() { return (self.clone(), SceneScope::Raw(target)); }
+        let mut shown = self.clone();
+        if let Some(o) = Arc::make_mut(&mut shown).artwork.occurrences.get_mut(h) {
+            *o = Occurrence { color_reduction: o.color_reduction, offset: o.offset, ..Occurrence::new(o.content.clone(), o.name.clone()) };
+        }
+        (shown, SceneScope::Members(vec![h].into()))
+    }
+}
 impl PartialEq for SceneSnapshot {
     fn eq(&self, other:&Self)->bool { self.artwork==other.artwork && self.index==other.index && self.owner==other.owner && self.revision==other.revision && self.context==other.context && self.scope==other.scope && self.offset==other.offset }
 }
@@ -273,8 +283,9 @@ impl<'a> SceneView<'a> {
     #[inline]
     pub fn operations(self,t:SourceTarget)->Option<&'a [crate::RasterOperation]>{match t{SourceTarget::Paint(h)=>Some(&self.paint(h)?.operations),SourceTarget::Coverage(h)=>Some(&self.coverage(h)?.operations),SourceTarget::Selection(_)=>None}}
     #[inline]
-    pub fn color_mode(self, target: SourceTarget) -> crate::color::LayerColorMode {
-        if let SourceTarget::Paint(handle) = target { self.paint(handle).map(|p| p.color_mode).unwrap_or_default() } else { Default::default() }
+    pub fn color_reduction(self, target: SourceTarget) -> Option<crate::color::ColorReduction> {
+        if !matches!(target, SourceTarget::Paint(_)) || matches!(self.scope, Some(SceneScope::Raw(_))) { return None; }
+        self.source_owner(target).and_then(|h| self.occurrence(h)).and_then(|o| o.color_reduction)
     }
     pub fn target_extent(self,t:SourceTarget)->[u32;2]{match t{SourceTarget::Paint(h)=>self.paint(h).map(|p|p.domain),SourceTarget::Coverage(h)=>self.coverage(h).map(|p|p.domain),SourceTarget::Selection(_)=>None}.unwrap_or(self.composition().size)}
     #[inline]
@@ -426,7 +437,7 @@ mod tests {
     #[test]
     fn unplaced_occurrences_retain_sources_without_entering_the_evaluation_index() {
         let mut artwork=Artwork::new([16,16]).unwrap();
-        let paint=artwork.paint.insert(PortableId::random(),PaintSource { color_mode:Default::default(),domain:[16,16],raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
+        let paint=artwork.paint.insert(PortableId::random(),PaintSource { domain:[16,16],raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
         let occurrence=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(paint),"Retained content")).unwrap();
         let index=Arc::new(SceneIndex::build(&artwork).unwrap());let scene=SceneView::new(&artwork,&index);
         assert!(scene.targets().any(|t|t==SourceTarget::Paint(paint)));

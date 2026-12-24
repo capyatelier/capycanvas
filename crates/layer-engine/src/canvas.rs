@@ -1574,29 +1574,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .map(std::borrow::Cow::Borrowed)
     }
 
-    pub fn set_layer_color_mode(&mut self, owner: layer_core::OccurrenceHandle, mode: layer_core::color::LayerColorMode) -> Result<(), DocumentError> {
-        self.flush_pending_edits()?;
-        if self.has_active_stroke() { return Err(DocumentError::InvalidLayerOperation("Finish the stroke first")); }
-        let doc = self.document();
-        let Some(layer_core::OccurrenceContent::Paint(handle)) = doc.scene().occurrence(owner).map(|o| &o.content) else {
-            return Err(DocumentError::InvalidLayerOperation("Select a paint layer"));
-        };
-        if doc.is_locked(owner) { return Err(DocumentError::InvalidLayerOperation("Select an unlocked paint layer")); }
-        let source = doc.artwork.paint.get(*handle).unwrap();
-        if source.color_mode == mode { return Ok(()); }
-        if source.base.is_none() && source.raster.is_empty() && source.operations.is_empty() {
-            let mut source = source.clone(); source.color_mode = mode;
-            let change = layer_core::RecordChange::replace(&doc.artwork.paint, *handle, Some(source)).map_err(DocumentError::InvalidLayerOperation)?;
-            return self.apply_edit(layer_core::Edit::Paint(change));
-        }
-        let operation = layer_core::RasterOperation {
-            placement: layer_core::Affine::IDENTITY,
-            coverage: layer_core::CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(), source.domain, [0; 2]),
-            kind: layer_core::RasterOperationKind::ColorMode(mode),
-        };
-        self.append_operations(Vec::new(), vec![(SourceTarget::Paint(*handle), operation)], None, false, None, None)
-    }
-
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
     fn append_operations(
         &mut self,
@@ -1675,7 +1652,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 SourceTarget::Paint(handle) => {
                     let mut source = document.artwork.paint.get(handle).unwrap().clone();
                     source.raster = raster;
-                    if let Some(mode) = operations.iter().rev().find_map(|op| if let layer_core::RasterOperationKind::ColorMode(mode) = op.kind { Some(mode) } else { None }) { source.color_mode = mode; }
                     source.operations = Arc::new(operations);
                     edits.push(Edit::Paint(layer_core::RecordChange::replace(&document.artwork.paint, handle, Some(source)).map_err(DocumentError::InvalidLayerOperation)?));
                 }
@@ -6160,7 +6136,7 @@ mod tests {
             Edit::Stack(layer_core::RecordChange::replace(&document.artwork.stacks, stack, Some(entries)).unwrap())])
     }
     fn empty_paint(document: &Document) -> layer_core::authored::PaintSource {
-        layer_core::authored::PaintSource { color_mode:Default::default(), domain:document.composition().size, raster:Default::default(), base:None, operations:Arc::default() }
+        layer_core::authored::PaintSource { domain:document.composition().size, raster:Default::default(), base:None, operations:Arc::default() }
     }
     fn mask_edit(engine: &mut CanvasEngine<RecordingRenderer>, offset: [i64; 2]) -> Edit {
         let mut candidate = engine.document().clone();
@@ -14844,10 +14820,7 @@ mod tests {
         engine.render_frame().unwrap();
         let pub3 = engine.stamp_journal.head().unwrap().publication.clone().unwrap();
         let pending_tile = layer_core::raster::RasterTile::pending(
-            layer_core::raster::RasterPlane::Color.descriptor_for(
-                engine.document().composition().color,
-                layer_core::color::LayerColorMode::FullColor,
-            ),
+            layer_core::raster::RasterPlane::Color.descriptor(engine.document().composition().color),
         );
         let mut tiles = std::collections::BTreeMap::new();
         tiles.insert(
@@ -14994,7 +14967,7 @@ mod tests {
                                 color: layer_core::color::DocumentColor| {
             let tile = layer_core::raster::RasterTile::pending(
                 layer_core::raster::RasterPlane::Color
-                    .descriptor_for(color, layer_core::color::LayerColorMode::FullColor),
+                    .descriptor(color),
             );
             let mut tiles = std::collections::BTreeMap::new();
             tiles.insert(
@@ -15450,7 +15423,6 @@ mod tests {
     #[test]
     fn liquify_dabs_match_document_space_translation_across_layer_offsets() {
         use layer_core::authored::{Artwork, Occurrence, OccurrenceContent, PaintSource, PortableId};
-        use layer_core::color::LayerColorMode;
         #[derive(Default)]
         struct Capture {
             inner: RecordingRenderer,
@@ -15483,7 +15455,7 @@ mod tests {
             let mut targets = Vec::new();
             for (n, offset) in offsets.into_iter().enumerate() {
                 let paint = art.paint.insert(PortableId::random(), PaintSource {
-                    color_mode: LayerColorMode::FullColor, domain: [640, 480], raster: Default::default(), base: None, operations: Arc::default(),
+                    domain: [640, 480], raster: Default::default(), base: None, operations: Arc::default(),
                 }).unwrap();
                 let mut occ = Occurrence::new(OccurrenceContent::Paint(paint), format!("Paint {n}"));
                 occ.offset = offset;

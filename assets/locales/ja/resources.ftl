@@ -666,7 +666,8 @@ resources-layer-add-filter = フィルターを追加
 resources-layer-color-mode = カラーモード
 resources-layer-color-full = フルカラー
 resources-layer-color-gray = グレースケール
-resources-layer-color-two-tone = 2階調（白黒）
+resources-layer-color-two-tone = 2階調
+resources-layer-color-threshold = カラーしきい値
 
 resources-filter-brightness-to-opacity = 明るさを不透明度に
 resources-filter-paper = 用紙

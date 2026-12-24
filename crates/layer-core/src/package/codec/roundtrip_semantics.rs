@@ -24,7 +24,7 @@ fn native(color: DocumentColor) -> Artwork {
         .paint
         .insert(
             identity(10),
-            PaintSource { color_mode: Default::default(),
+            PaintSource {
                 domain: [512, 256],
                 base: None,
                 operations: Arc::default(),
@@ -221,7 +221,7 @@ fn float_artwork(depth: SampleDepth, samples: &[u8]) -> Artwork {
         .paint
         .insert(
             identity(10),
-            PaintSource { color_mode: Default::default(),
+            PaintSource {
                 domain: [256; 2],
                 base: None,
                 operations: Arc::default(),
@@ -329,7 +329,7 @@ fn source_fixture() -> Artwork {
             .paint
             .insert(
                 identity(10 + n),
-                PaintSource { color_mode: Default::default(),
+                PaintSource {
                     domain: [512, 259],
                     base: Some(PaintBase::new(original.clone())),
                     raster: Default::default(),

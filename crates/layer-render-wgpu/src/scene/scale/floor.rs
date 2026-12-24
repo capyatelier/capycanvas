@@ -114,7 +114,7 @@ impl Floor {
             let mut scene = r.scene.take().ok_or(GpuRasterError::NotReady)?;
             let mut commands = scene.scale_commands.take().unwrap_or_else(|| RegionRecords::charged(r, &scene.tiers.gpu));
             commands.begin();
-            let mut values = [0; 20];
+            let mut values = [0; 24];
             values[..8].copy_from_slice(&[0, 0, plan.size[0], plan.size[1], input.plan.bounds.width(), input.plan.bounds.height(),
                 1 << (plan.level - input.plan.level) as u32, ((input.plan.level as u32) << 8) | 8]);
             values[14] = (display_mips::doc_to_texel_floor(input.plan.bounds.min_x(), input.plan.level) as f32).to_bits();

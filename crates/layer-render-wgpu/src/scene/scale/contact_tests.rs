@@ -2163,23 +2163,19 @@ fn stroked_over_a_layer(extent:[u32;2],painted:bool)->layer_core::Document {
 }
 const RECORD_ROW_SIZES:[f32;1]=[2000.];
 const FRAME_ROW_SIZES:[(f32,usize);1]=[(600.,4)];
-fn grayed_copy(doc:&layer_core::Document)->layer_core::Document {
-    let mut doc=doc.clone();
-    let paint=primary_paint(&doc);doc.artwork.paint.get_mut(paint).unwrap().color_mode=layer_core::color::LayerColorMode::Grayscale;doc.revision+=1;doc
-}
 fn celled(preset:DefaultBrushPreset,cell_size:u32)->layer_render::DabStyle {
     let style=crate::layer_tests::preset_style(preset);
     layer_render::DabStyle {blender:layer_core::BrushBlender {cell_size:cell_size as f32,..style.blender},..style}
 }
-fn sized_writers()->Vec<(String,layer_render::DabStyle,bool,usize,bool)> {
+fn sized_writers()->Vec<(String,layer_render::DabStyle,bool,usize)> {
     use DefaultBrushPreset::*;
     let style=crate::layer_tests::preset_style;
-    let mut writers=vec![("a Pencil".to_string(),style(Pencil),true,1,false),("a Pencil stored write-only".into(),style(Pencil),false,1,false),
-        ("a smudge".into(),style(Smudge),true,0,false),("wet paint".into(),style(WetRound),true,0,false),("a wet-edged brush".into(),wet_edged_brush(),true,0,false),
-        ("a clone stamp".into(),clone_stamp(),true,1,true),("a Liquify push".into(),style(LiquifyPush),true,0,true),("a Liquify twirl".into(),style(LiquifyTwirl),true,0,true)];
+    let mut writers=vec![("a Pencil".to_string(),style(Pencil),true,1),("a Pencil stored write-only".into(),style(Pencil),false,1),
+        ("a smudge".into(),style(Smudge),true,0),("wet paint".into(),style(WetRound),true,0),("a wet-edged brush".into(),wet_edged_brush(),true,0),
+        ("a clone stamp".into(),clone_stamp(),true,1),("a Liquify push".into(),style(LiquifyPush),true,0),("a Liquify twirl".into(),style(LiquifyTwirl),true,0)];
     for cell_size in [1,4,layer_core::BLENDER_CELL_SIZE_LIMIT] {
-        writers.push((format!("a Dither blender with {cell_size} px cells"),celled(DitherBlender,cell_size),true,0,true));
-        writers.push((format!("a Scatter blender with {cell_size} px cells"),celled(ScatterBlender,cell_size),true,0,true));
+        writers.push((format!("a Dither blender with {cell_size} px cells"),celled(DitherBlender,cell_size),true,0));
+        writers.push((format!("a Scatter blender with {cell_size} px cells"),celled(ScatterBlender,cell_size),true,0));
     }
     writers
 }
@@ -2345,11 +2341,11 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
     let erasing=layer_render::DabStyle {mode:layer_render::DabMode::Erase,..style(Pencil)};
     let mut multiply=style(Pencil);
     multiply.rendering.blend_mode=layer_core::BrushBlendMode::Multiply;
-    let colored=[("a Pencil",style(Pencil),true,1),("an alpha-locked Pencil",locked,true,1),("an ink pen",style(GPen),true,1),
+    let rows=[("a Pencil",style(Pencil),true,1),("an alpha-locked Pencil",locked,true,1),("an ink pen",style(GPen),true,1),
         ("an eraser",erasing,true,1),("a textured flat",style(TexturedFlat),true,1),("a multiply pencil",multiply,true,1),
         ("a Pencil stored write-only",style(Pencil),false,1),("an ink pen stored write-only",style(GPen),false,1),("a smudge",style(Smudge),true,0),("wet paint",style(WetRound),true,0),
-        ("a wet-edged brush",wet_edged_brush(),true,0)];
-    let grayed=[("a Dither blender",style(DitherBlender),true,0),("a Dither blender without cells",celled(DitherBlender,1),true,0),("a Scatter blender",style(ScatterBlender),true,0),
+        ("a wet-edged brush",wet_edged_brush(),true,0),
+        ("a Dither blender",style(DitherBlender),true,0),("a Dither blender without cells",celled(DitherBlender,1),true,0),("a Scatter blender",style(ScatterBlender),true,0),
         ("a clone stamp",clone_stamp(),true,1),("a clone stamp stored write-only",clone_stamp(),false,1),("a Liquify push",style(LiquifyPush),true,0),
         ("a smudge under a tip",style(Smudge),true,1),("a smudge under two tips",style(Smudge),true,2),("a soft blender under a tip",style(SoftBlender),true,1),
         ("a Dither blender under a tip",style(DitherBlender),true,1),("a Dither blender without cells under a tip",celled(DitherBlender,1),true,1),("a Scatter blender under a tip",style(ScatterBlender),true,1),
@@ -2360,13 +2356,13 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
         ("wet paint under a tip",style(WetRound),true,1),("wet paint under two tips",style(WetRound),true,2),("loaded oil under a tip",style(LoadedOil),true,1),
         ("a palette knife under two tips",style(PaletteKnife),true,2),("a wet blender under a tip",style(WetBlender),true,1),
         ("a color mixer under two tips",style(ColorMixer),true,2),("a mixing brush under a tip",style(MixingBrush),true,1)];
-    for (gray,(label,style,in_place,tips)) in colored.into_iter().map(|row|(false,row)).chain(grayed.into_iter().map(|row|(true,row))) {
-        Written {label:label.into(),doc:if gray {grayed_copy(&doc)}else {doc.clone()},style,in_place,tips,radius:4.5,at:[300.;2]}.is_bounded_by_its_page_records();
+    for (label,style,in_place,tips) in rows {
+        Written {label:label.into(),doc:doc.clone(),style,in_place,tips,radius:4.5,at:[300.;2]}.is_bounded_by_its_page_records();
     }
     for size in RECORD_ROW_SIZES {
         let doc=sized_drawing(size);
-        for (label,style,in_place,tips,gray) in sized_writers() {
-            Written {label:format!("{label} of {size} px"),doc:if gray {grayed_copy(&doc)}else {doc.clone()},style,in_place,tips,radius:size/2.,at:[480.+swept_reach(size),300.+swept_reach(size)]}
+        for (label,style,in_place,tips) in sized_writers() {
+            Written {label:format!("{label} of {size} px"),doc:doc.clone(),style,in_place,tips,radius:size/2.,at:[480.+swept_reach(size),300.+swept_reach(size)]}
                 .is_bounded_by_its_page_records();
         }
     }
@@ -2375,7 +2371,7 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
 #[test]
 fn each_page_record_bounds_what_its_frame_wrote_at_every_brush_size() {
     use DefaultBrushPreset::*;
-    let extent=[768,512];let doc=grayed_copy(&stroked_over_a_layer(extent,true));let target=doc.active_target().unwrap();
+    let extent=[768,512];let doc=stroked_over_a_layer(extent,true);let target=doc.active_target().unwrap();
     let style=crate::layer_tests::preset_style;
     let page=u64::from(PAGE_SIZE).pow(2);
     let read=|r:&WgpuRasterizer,preview:bool|page_reads(r,target,preview).remove(&[1,1]).expect("the stroke's page is stored");
@@ -2447,7 +2443,7 @@ fn patches_bit_for_bit_for_each_kind_of_page_record(paper:bool) {
     ].map(|stroked|Stroked {display,..stroked}));
     for (size,frames) in FRAME_ROW_SIZES {
         let doc=over_paper(sized_drawing(size),paper);
-        patches_bit_for_bit(sized_writers().into_iter().map(|(label,style,in_place,tips,_)|Stroked {style,in_place,radius:size/2.,shift:[swept_reach(size);2],frames,display,
+        patches_bit_for_bit(sized_writers().into_iter().map(|(label,style,in_place,tips)|Stroked {style,in_place,radius:size/2.,shift:[swept_reach(size);2],frames,display,
             ..Stroked::new(format!("{label} of {size} px shown as {display:?}"),&doc,Pencil,tips)}));
     }
 }

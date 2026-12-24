@@ -3802,7 +3802,7 @@ fn multi_layer_liquify_push_export_matches_individual_layers() {
     use ctk_headless::{HeadlessEvent, PenPhase, PenTool, PresentationMode};
     use ctk_runtime::services::FileChoice;
     use layer_core::authored::{Artwork, Occurrence, OccurrenceContent, PaintSource, PortableId};
-    use layer_core::color::{DocumentColor, LayerColorMode};
+    use layer_core::color::DocumentColor;
     use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TILE_SIZE, TileBlob, TileKey};
     use layer_core::{DefaultBrushPreset, Document, LayerBlend};
     use layer_ui::LayerAction;
@@ -3861,7 +3861,6 @@ fn multi_layer_liquify_push_export_matches_individual_layers() {
             let paint = art.paint.insert(
                 PortableId::random(),
                 PaintSource {
-                    color_mode: LayerColorMode::FullColor,
                     domain: EXTENT,
                     raster: make_raster(n),
                     base: None,
@@ -6953,7 +6952,7 @@ fn color_mixing_bar_side_panel_and_editor_journey() {
 fn solid_composed_doc(rgba: [u8; 4]) -> layer_core::Document {
     use layer_core::authored::{Artwork, Occurrence, OccurrenceContent, PaintBase, PaintSource, PortableId};
     use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
-    use layer_core::color::{LayerColorMode, SampleDepth};
+    use layer_core::color::SampleDepth;
     let extent = [512, 512];
     let mut builder = SourceBuilder::new(
         extent,
@@ -6975,7 +6974,6 @@ fn solid_composed_doc(rgba: [u8; 4]) -> layer_core::Document {
     let paint = art.paint.insert(
         PortableId::random(),
         PaintSource {
-            color_mode: LayerColorMode::FullColor,
             domain: extent,
             raster: Default::default(),
             base: Some(PaintBase::new(src.into())),

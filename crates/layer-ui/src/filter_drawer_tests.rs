@@ -633,6 +633,46 @@ fn layer_color_mode_is_a_paint_property_and_undoable() {
 }
 
 #[test]
+fn two_tone_settings_edit_the_shown_layer_and_leave_its_paint() {
+    use layer_core::color::{ColorReduction, TwoTone, TwoToneColors};
+    use layer_core::EffectValue::{Choice, Number};
+    let mut s = session(Platform::Gtk);
+    let layer = s.engine.document().working.occurrence.unwrap();
+    let paint = s.engine.document().scene().paint_source(layer).unwrap().clone();
+    let set = |key: &str, value| EffectAction::Set { layer: 1, key: key.into(), value };
+    let shown = |s: &UiSession<Recorder>| s.engine.document().scene().occurrence(layer).unwrap().color_reduction;
+    let settings = |s: &UiSession<Recorder>| s.state.layer_properties.controls.iter().map(|c| c.key.to_string())
+        .filter(|key| ["color_threshold", "alpha_threshold", "two_tone_colors"].contains(&key.as_str())).collect::<Vec<_>>();
+    let thumbnail = |s: &UiSession<Recorder>| s.state.layers.iter().find(|l| l.id == 1).unwrap().paint_revision;
+    assert!(settings(&s).is_empty());
+    let first_thumbnail = thumbnail(&s);
+    s.dispatch(UiAction::Effect { action: set("color_mode", Choice(2)) }).unwrap(); s.frame(1, 1).unwrap();
+    assert_eq!(shown(&s), Some(ColorReduction::TwoTone(TwoTone::default())));
+    assert_eq!(settings(&s), ["color_threshold", "alpha_threshold", "two_tone_colors"]);
+    assert_ne!(thumbnail(&s), first_thumbnail);
+    s.dispatch(UiAction::Effect { action: set("two_tone_colors", Choice(1)) }).unwrap();
+    s.dispatch(UiAction::Effect { action: set("alpha_threshold", Number(0.25)) }).unwrap();
+    let before = shown(&s);
+    for (phase, value) in [(ContactPhase::Down, 0.3), (ContactPhase::Move, 0.6), (ContactPhase::Up, 0.7)] {
+        s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action: Box::new(set("color_threshold", Number(value))) } }).unwrap();
+    }
+    let edited = ColorReduction::TwoTone(TwoTone { threshold: 0.7, alpha_threshold: 0.25, colors: TwoToneColors::Black });
+    assert_eq!(shown(&s), Some(edited));
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(shown(&s), before);
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!(shown(&s), Some(edited));
+    assert!(s.dispatch(UiAction::Effect { action: set("color_threshold", Number(1.5)) }).is_err());
+    assert_eq!(shown(&s), Some(edited));
+    s.dispatch(UiAction::Effect { action: set("color_mode", Choice(1)) }).unwrap();
+    assert_eq!(shown(&s), Some(ColorReduction::Grayscale));
+    assert!(settings(&s).is_empty());
+    s.dispatch(UiAction::Effect { action: set("color_mode", Choice(0)) }).unwrap();
+    assert_eq!(shown(&s), None);
+    assert_eq!(s.engine.document().scene().paint_source(layer).unwrap(), &paint);
+}
+
+#[test]
 fn a_captured_color_mode_action_cannot_change_a_locked_empty_layer() {
     let mut s = session(Platform::Gtk);
     let action = UiAction::Effect { action: EffectAction::Set { layer: 1, key: "color_mode".into(), value: layer_core::EffectValue::Choice(1) } };

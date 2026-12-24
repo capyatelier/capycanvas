@@ -167,7 +167,6 @@ fn make_artwork(extent: [u32; 2], pixel: impl Fn(u32, u32) -> [u8; 4]) -> (Artwo
         .insert(
             PortableId::random(),
             PaintSource {
-                color_mode: layer_core::color::LayerColorMode::FullColor,
                 domain: extent,
                 raster: Default::default(),
                 base: Some(PaintBase::new(src.into())),

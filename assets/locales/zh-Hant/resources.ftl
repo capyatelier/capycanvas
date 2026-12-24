@@ -666,7 +666,8 @@ resources-layer-add-filter = 新增濾鏡
 resources-layer-color-mode = 色彩模式
 resources-layer-color-full = 全彩
 resources-layer-color-gray = 灰階
-resources-layer-color-two-tone = 雙色（黑白）
+resources-layer-color-two-tone = 雙色
+resources-layer-color-threshold = 顏色閾值
 
 resources-filter-brightness-to-opacity = 亮度轉不透明度
 resources-filter-paper = 紙張

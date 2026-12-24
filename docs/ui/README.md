@@ -193,9 +193,10 @@ automatic adjustment and sampling share one toolbar. Levels and Curves offer
 black, neutral and white points through one sampling menu; White Balance uses the
 same sampling icon for its neutral point.
 Properties offers **Color mode** after opacity and blending for paint content: Full color,
-Grayscale, and Two-tone (black & white). Changes convert existing paint and
-constrain later painting. Undo restores the previous pixels and mode; returning
-to Full color keeps the converted pixels. Reduced modes appear in the layer
+Grayscale, and Two-tone (black & white). Two-tone adds **Color threshold**,
+**Alpha threshold** and **Colors** (Black & white, Black or White). The mode only
+changes how the layer looks: returning to Full color shows the original paint.
+Reduced modes appear in the layer
 subtitle. Image objects, masks, selections and effect layers do not offer this control.
 
 Properties gives the layer name its own heading, with the smaller, muted

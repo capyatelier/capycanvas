@@ -490,7 +490,7 @@ impl Cache {
 impl Scene {
     fn fold_over(&mut self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,root:&pages::Held,[above,below]:&[Option<pages::Held>;2])->Result<(),GpuRasterError> {
         let over=|front:Option<&wgpu::TextureView>,back:Option<&wgpu::TextureView>,output:&wgpu::TextureView| {
-            let mut values=[0;20];
+            let mut values=[0;24];
             values[..8].copy_from_slice(&[0,0,root.plan.size[0],root.plan.size[1],0,0,1,if back.is_some() {2}else {0}]);
             values[12]=(if front.is_some() {1f32}else {0.}).to_bits();
             values[14]=1f32.to_bits();

@@ -68,6 +68,7 @@ pub struct Occurrence {
     pub locked: bool,
     pub alpha_locked: bool,
     pub reference: bool,
+    pub color_reduction: Option<crate::color::ColorReduction>,
     pub attachment: Attachment,
     pub offset: [i64; 2],
     pub mask: Option<MaskUse>,
@@ -75,13 +76,12 @@ pub struct Occurrence {
 impl Occurrence {
     pub fn new(content: OccurrenceContent, name: impl Into<Arc<str>>) -> Self {
         Self { content, name: name.into(), visible: true, opacity: 1., blend: LayerBlend::Normal,
-            locked:false, alpha_locked:false, reference:false, attachment:Attachment::None,
+            locked:false, alpha_locked:false, reference:false, color_reduction:None, attachment:Attachment::None,
             offset:[0;2], mask:None }
     }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintSource {
-    pub color_mode: crate::color::LayerColorMode,
     pub domain: [u32; 2],
     pub raster: RasterRevision,
     pub base: Option<PaintBase>,

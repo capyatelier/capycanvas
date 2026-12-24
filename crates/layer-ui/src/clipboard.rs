@@ -195,7 +195,7 @@ impl ClipboardCapture {
             let old = view.occurrence(id).ok_or("Missing copied layer")?.clone();
             let parent = view.layer_origin(view.parent(id));
             let offset = layer_core::offsets::checked_sub(self.origin, parent).ok_or("The copied pixels exceed the editor's range")?;
-            let paint = PaintSource { color_mode: view.paint_source(id).map_or(Default::default(), |paint| paint.color_mode), domain: source.extent,
+            let paint = PaintSource { domain: source.extent,
                 raster: Default::default(), base: Some(PaintBase { image: source.clone().into(), offset: [0; 2], policy: PaintBasePolicy::WorkingPixels }),
                 operations: Arc::default() };
             let handle = match old.content {
@@ -477,7 +477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let canvas = self.engine.document().composition().size;
         let coverage = selection.filter(|s| !selects_everything(s, canvas)).map(Arc::new);
         self.require_raster_snapshot()?;
-        let scene = self.engine.scene_snapshot();
+        let mut scene = self.engine.scene_snapshot();
         let document = self.engine.document();
         let active = document.working.occurrence;
         let (scope, name, original, policy) = if merged {
@@ -507,10 +507,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             let target = document.scene().source_target(active).ok_or_else(no_paint)?;
             let offset = document.layer_offset(active);
             let base = paint.base.as_ref().filter(|base| coverage.is_none() && base.offset == [0; 2]
-                && !source_edit::baked(paint) && occurrence.mask.is_none()
+                && !source_edit::baked(paint) && occurrence.mask.is_none() && occurrence.color_reduction.is_none()
                 && offset == [0; 2]
                 && base.image.extent == document.composition().size);
-            (SceneScope::Raw(target), occurrence.name.to_string(), base.map(|base| base.image.storage().clone()),
+            let scope;
+            (scene, scope) = scene.shown_pixels(active, target);
+            (scope, occurrence.name.to_string(), base.map(|base| base.image.storage().clone()),
                 base.map_or(PaintBasePolicy::WorkingPixels, |base| base.policy))
         };
         self.files.cut = cut.then(|| PendingCut {
@@ -695,7 +697,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             layer_conversions::conversion_refusal_text(reason.into(), self.localization()).to_string())?;
         let offset = layer_core::offsets::exact(origin).and_then(|at| layer_core::offsets::checked_sub(at, document.scene().layer_origin(document.scene().parent(id))))
             .ok_or("The copied pixels exceed the editor's range")?;
-        let paint = RecordChange::insert(&document.artwork.paint, PaintSource { color_mode: Default::default(), domain: extent,
+        let paint = RecordChange::insert(&document.artwork.paint, PaintSource { domain: extent,
             raster: Default::default(), base: None, operations: Arc::default() });
         let target = SourceTarget::Paint(paint.handle);
         occurrence.content = OccurrenceContent::Paint(paint.handle); occurrence.offset = offset;
@@ -863,7 +865,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let extent = source.image.extent;
             let mut artwork = layer_core::Artwork::new(extent).map_err(error)?;
             artwork.compositions.get_mut(artwork.root).unwrap().color = color;
-            let paint = RecordChange::insert(&artwork.paint, PaintSource { color_mode: Default::default(), domain: extent,
+            let paint = RecordChange::insert(&artwork.paint, PaintSource { domain: extent,
                 raster: Default::default(), base: Some(source), operations: Arc::default() });
             artwork.paint.change(paint.handle, paint.id, paint.value.clone())?;
             let occurrence = RecordChange::insert(&artwork.occurrences, Occurrence::new(OccurrenceContent::Paint(paint.handle), String::new()));
@@ -912,7 +914,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let domain = std::array::from_fn(|i| document.composition().size[i].max(extent[i]));
             source.validate(domain, document.composition().color)?;
             let at = position(self, extent);
-            let paint = RecordChange::insert(&artwork.paint, PaintSource { color_mode: Default::default(),
+            let paint = RecordChange::insert(&artwork.paint, PaintSource {
                 domain, raster: Default::default(), base: Some(source), operations: Arc::default(),
             });
             artwork.paint.change(paint.handle, paint.id, paint.value.clone())?;

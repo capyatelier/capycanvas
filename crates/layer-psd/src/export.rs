@@ -12,7 +12,7 @@ use layer_core::{
     OccurrenceContent, OccurrenceHandle, Point, ResolutionUnit, RulerGeometry, SceneIndex,
     SceneView,
     color::{
-        ColorProfile, LayerColorMode, RgbSpace, SampleDepth, f16,
+        ColorProfile, RgbSpace, SampleDepth, f16,
         source::{SourceChannels, SourceImage},
     },
     raster::{RasterPlane, TILE_SIZE, TileBlob},
@@ -847,7 +847,6 @@ impl ExportCtx<'_> {
         encode_paint_tiles(
             data.as_ref(),
             paint.domain,
-            paint.color_mode,
             self.doc_depth,
             self.psd_depth,
             self.scene.layer_origin(Some(h)),
@@ -1324,7 +1323,6 @@ fn clamp_i32(v: i64) -> Result<i32, PsdExportError> {
 fn encode_paint_tiles(
     data: &layer_core::raster::RasterData,
     domain: [u32; 2],
-    color_mode: LayerColorMode,
     doc_depth: SampleDepth,
     psd_depth: u16,
     layer_offset: [i64; 2],
@@ -1333,12 +1331,7 @@ fn encode_paint_tiles(
     tracker: &mut MemoryTracker,
     cancelled: &AtomicBool,
 ) -> Result<(Rect, Vec<ChannelData>), PsdExportError> {
-    let src_channels: usize = match color_mode {
-        LayerColorMode::FullColor => 4,
-        LayerColorMode::Grayscale | LayerColorMode::TwoTone => 2,
-    };
-    let src_bps = doc_depth.bytes();
-    let src_bpp = src_channels * src_bps;
+    let src_bpp = 4 * doc_depth.bytes();
     let tile_sz = TILE_SIZE as usize;
 
     let mut min_x = u32::MAX;
@@ -1369,7 +1362,7 @@ fn encode_paint_tiles(
         for ly in 0..tile_h {
             for lx in 0..tile_w {
                 let off = (ly * tile_sz + lx) * src_bpp;
-                if !pixel_alpha_is_zero(&raw[off..off + src_bpp], src_channels, doc_depth) {
+                if !pixel_alpha_is_zero(&raw[off..off + src_bpp], 4, doc_depth) {
                     tile_has_any = true;
                     let gx = x0 + lx as u32;
                     let gy = y0 + ly as u32;
@@ -1455,9 +1448,9 @@ fn encode_paint_tiles(
                         let gx = (x0 + lx as u32 - min_x) as usize;
                         let src_off = (ly * tile_sz + lx) * src_bpp;
                         let dst_idx = gy * w + gx;
-                        write_rgba_pixel_to_planes(
+                        write_source_pixel_to_planes(
                             &raw[src_off..src_off + src_bpp],
-                            src_channels,
+                            SourceChannels::Rgba,
                             doc_depth,
                             psd_depth,
                             dst_idx,
@@ -2624,22 +2617,6 @@ fn read_source_alpha(px: &[u8], channels: usize, depth: SampleDepth) -> f32 {
             if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
         }
     }
-}
-
-fn write_rgba_pixel_to_planes(
-    px: &[u8],
-    src_channels: usize,
-    src_depth: SampleDepth,
-    psd_depth: u16,
-    dst_idx: usize,
-    planes: &mut [Vec<u8>; 4],
-) {
-    let ch_kind = if src_channels == 2 {
-        SourceChannels::GrayAlpha
-    } else {
-        SourceChannels::Rgba
-    };
-    write_source_pixel_to_planes(px, ch_kind, src_depth, psd_depth, dst_idx, planes);
 }
 
 fn write_source_pixel_to_planes(

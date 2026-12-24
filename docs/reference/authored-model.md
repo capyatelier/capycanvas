@@ -124,10 +124,10 @@ shared session or workspace owners.
 | `Occurrence.locked`, `alpha_locked` | Editing locks, initially false. | Derive ancestor locks; valid undo restores records without changing source sample identity. |
 | `Occurrence.reference` | Authored reference designation, initially false. | Preserve independently of visibility and rebuild reference scopes after grouping or reorder. |
 | `Occurrence.mask` | Optional `MaskUse` in the occurrence's mask slot. | Source edits differ from use enablement, linkage, inversion and offset edits. |
+| `Occurrence.color_reduction` | How paint content looks: full color (absent, default), Grayscale, or Two-tone with a color threshold, an alpha threshold and the colors to show. | Changes never touch the paint. Every renderer path applies it to the mixed paint before pixels are averaged for display. |
 | `PaintSource.domain` | Explicit local pixel domain. | Canvas shrink does not shrink the source; domains and occurrence offsets remain independent. |
 | `PaintSource.raster` | Immutable sparse revision, initially empty, with color and material planes. | Preserve tile codes and unchanged compressed bytes; missing overrides reveal the imported base. |
 | `PaintSource.base` | Optional immutable image binding, absent for new paint. | Retain the shared image ID, nonnegative integer paint-local offset and `SourceProfile` or `WorkingPixels` policy. The entire image rectangle must fit the paint domain. Shared color-job capture omits source-profile paint bindings; adoption restores them by paint ID and interns matching image, raster tile and proof profile owners before validation. Source job preview and adoption use the same strict resource pool for returned immutable samples. |
-| `PaintSource.color_mode` | Full color (default), Grayscale, or Two-tone. | Store full color as RGB + alpha and reduced modes as gray + alpha at the document precision. Changes convert existing pixels in one undo step; subsequent edits obey the selected mode. |
 | `PaintSource.operations` | Accepted transient raster commands and immutable inputs. | Package preparation refuses unfinished commands; represented pending revision promises may be retained. |
 
 Composition frame, source domain and occurrence offset are independent. Source

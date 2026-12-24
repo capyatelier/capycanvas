@@ -86,6 +86,7 @@ pub(crate) struct Accounting<'a> {
     pub(crate) walked: usize,
 }
 impl<'a> Accounting<'a> {
+    #[cfg(test)]
     pub fn new(document: &Document) -> Self {
         Self::seed(document,false,None)
     }

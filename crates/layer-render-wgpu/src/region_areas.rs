@@ -81,9 +81,9 @@ impl AreasJob {
             {
                 let native=r.native_edit.as_ref().unwrap();
                 let ready=regions.raw.prepare(&r.compilation,startup::BRUSH)
-                    & r.compilation.require(native.required_pipelines(r.document_color.depth,false),startup::BRUSH);
+                    & r.compilation.require(native.required_pipelines(r.document_color.depth),startup::BRUSH);
                 if !regions.flood.prepare_areas(&r.compilation,startup::BRUSH) || !ready {
-                    regions.compiling=Some(RegionRequests::recipes(regions.raw.pipelines().chain(native.required_pipelines(r.document_color.depth,false)).chain(regions.flood.area_pipelines())));
+                    regions.compiling=Some(RegionRequests::recipes(regions.raw.pipelines().chain(native.required_pipelines(r.document_color.depth)).chain(regions.flood.area_pipelines())));
                     return Err(GpuRasterError::NotReady);
                 }
             }
@@ -140,7 +140,7 @@ impl AreasJob {
                     regions.flood.colour_area_tokens(&r.device,encoder,core,window,page,&texture.create_view(&Default::default()));
                     let tile=RasterTile::pending(r.document_color().paint_descriptor());
                     self.data.tiles.insert(TileKey {plane:RasterPlane::Color,coordinate:page.map(|n|n/PAGE_SIZE)},tile.clone());
-                    inputs.push((texture,tile,layer_core::color::LayerColorMode::FullColor));
+                    inputs.push((texture,tile));
                 }
                 let capture=r.encode_private_tiles(inputs,encoder)?;
                 if let Some(existing)=&mut self.capture {existing.append(capture);}else{self.capture=Some(capture);}

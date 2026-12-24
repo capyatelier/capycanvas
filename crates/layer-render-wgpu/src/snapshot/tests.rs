@@ -257,7 +257,7 @@ fn layered_painting(extent: [u32; 2], layers: u32, mixed: bool) -> Document {
             continue;
         }
         let paint = if layer == 0 { bottom } else {
-            let paint = document.artwork.paint.insert(PortableId::random(), PaintSource {color_mode:Default::default(),domain:extent,raster:Default::default(),base:None,operations:Default::default()}).unwrap();
+            let paint = document.artwork.paint.insert(PortableId::random(), PaintSource {domain:extent,raster:Default::default(),base:None,operations:Default::default()}).unwrap();
             let occurrence = document.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(paint), format!("Paint {layer}"))).unwrap();
             document.artwork.stacks.get_mut(stack).unwrap().entries.insert(0, occurrence);
             paint
@@ -1589,7 +1589,7 @@ fn sparse_transform_capture_keeps_filter_edges_and_watercolor_metadata_without_e
         snapshot.offset = layer_core::offsets::point(entry.origin.map(|v| -v));
         snapshot.renderer.ensure_document_metadata(entry.extent, snapshot.scene.view().with_scope(&snapshot.scope).with_offset(snapshot.offset)).unwrap();
         assert_eq!(snapshot.raw_plan.as_ref().unwrap().planes(), [RasterPlane::Color]);
-        assert_eq!(snapshot.renderer.native_edit.as_ref().unwrap().private_pipelines(color.depth, Default::default(), &snapshot.raw_plan.as_ref().unwrap().planes()).len(), 1);
+        assert_eq!(snapshot.renderer.native_edit.as_ref().unwrap().private_pipelines(color.depth, &snapshot.raw_plan.as_ref().unwrap().planes()).len(), 1);
         let coordinates = snapshot.raw_coordinates().unwrap();
         assert!(coordinates.len() < page_coordinates(PixelRect::full(entry.extent)).count() / 2, "{interpolation:?}: {coordinates:?}");
         let mut transformed = document.clone();
@@ -1644,7 +1644,7 @@ fn default_one_masks_keep_zero_tiles_and_skip_no_authored_coverage() {
     snapshot.renderer.ensure_document_metadata(entry.extent, snapshot.scene.view().with_scope(&snapshot.scope).with_offset(snapshot.offset)).unwrap();
     assert_eq!(snapshot.raw_plan.as_ref().unwrap().planes(), [RasterPlane::Mask]);
     assert_eq!(snapshot.raw_coordinates().unwrap().len(), page_coordinates(PixelRect::full(entry.extent)).count());
-    assert_eq!(snapshot.renderer.native_edit.as_ref().unwrap().private_pipelines(document.composition().color.depth, Default::default(), &snapshot.raw_plan.as_ref().unwrap().planes()).len(), 1);
+    assert_eq!(snapshot.renderer.native_edit.as_ref().unwrap().private_pipelines(document.composition().color.depth, &snapshot.raw_plan.as_ref().unwrap().planes()).len(), 1);
     let placements=snapshot.raw_plan.as_ref().unwrap().sources.clone();
     for coordinate in [[0, 0], [2, 1]] {
         let mut accepted=None;

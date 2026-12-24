@@ -68,7 +68,6 @@ struct DocumentKey {
     transform: bool,
     mesh: bool,
     watercolor: bool,
-    gray: bool,
     blend_space: layer_core::BlendSpace,
     chains: Vec<(Vec<Arc<layer_core::EffectProgram>>, effects::Execution, bool, bool)>,
 }
@@ -91,7 +90,6 @@ impl DocumentKey {
             operations: scene.order().iter().any(|&h| scene.mask(h).is_some()) || operations().next().is_some(),
             transform: operations().any(|op| matches!(op.kind, layer_core::RasterOperationKind::Transform(_))),
             mesh: operations().any(|op| matches!(&op.kind, layer_core::RasterOperationKind::Transform(t) if t.placement.mesh.is_some())),
-            gray: scene.targets().any(|t|scene.color_mode(t)!=layer_core::color::LayerColorMode::FullColor),
             watercolor: has_watercolor(scene),
             blend_space: document.composition().blend,
             chains: scene::effect_chains(scene,scene::EffectPreparation::Display).into_iter().map(|(handles, execution)| {
@@ -135,7 +133,7 @@ impl SourceKinds {
                 let data = raster.try_data();
                 if matches!(data, Some(Err(_))) { continue; }
                 let plane=if target.is_coverage() {layer_core::raster::RasterPlane::Mask} else {layer_core::raster::RasterPlane::Color};
-                kinds.include(Self::for_descriptor(plane.descriptor_for(scene.composition().color,scene.color_mode(target))));
+                kinds.include(Self::for_descriptor(plane.descriptor(scene.composition().color)));
                 if let Some(Ok(data)) = data {
                     for plane in [layer_core::raster::RasterPlane::Color,layer_core::raster::RasterPlane::Mask,layer_core::raster::RasterPlane::WatercolorWetness] {
                         let low=layer_core::raster::TileKey {plane,coordinate:[0;2]};
@@ -684,9 +682,7 @@ impl WgpuRasterizer {
         eraser.stroke(self, erasing, reach, mask, true);
         let mut current = Needs::default();
         if let Some(native) = &self.native_edit {
-            let gray = document.scene().targets().any(|target|
-                document.scene().color_mode(target) != layer_core::color::LayerColorMode::FullColor);
-            current.compute.extend(native.required_pipelines(document.composition().color.depth, gray).cloned());
+            current.compute.extend(native.required_pipelines(document.composition().color.depth).cloned());
         }
         for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {
             needs.style_helpers(self, style, mask, true);
@@ -1515,12 +1511,8 @@ mod tests {
         assert!(!key.matches(&doc));
     }
     #[test]
-    fn shader_document_tracks_publication_modes_and_reference_axes() {
+    fn shader_document_tracks_reference_axes() {
         let mut doc=Document::new(layer_core::authored::PortableId::random(),128,128,layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
-        let key=ShaderDocument::new(&doc);
-        let target=doc.scene().targets().find_map(|t|if let SourceTarget::Paint(h)=t {Some(h)}else{None}).unwrap();
-        doc.artwork.paint.get_mut(target).unwrap().color_mode=layer_core::color::LayerColorMode::Grayscale;doc.revision+=1;
-        assert!(!key.matches(&doc));
         crate::artwork_sample_tests::insert_effect(&mut doc,layer_core::EffectInstance::new(crate::tests::fixture("gaussian_blur").program()),0);
         let handle=doc.scene().children(None)[0];let effect=doc.scene().effect_handle(handle).unwrap();
         let key=ShaderDocument::new(&doc);
@@ -1756,7 +1748,7 @@ mod gpu_tests {
                 .native_edit
                 .as_ref()
                 .unwrap()
-                .required_pipelines(document.composition().color.depth,false)
+                .required_pipelines(document.composition().color.depth)
                 .all(|p| p.ready())
         );
         for coverage in [false, true] {

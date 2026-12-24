@@ -52,7 +52,7 @@ fn photo_layers(extent:[u32;2],layers:usize)->Artwork {
     for _ in 0..layers {
         let image=Image::new(Arc::new(SourceImage {extent,resolution:None,interpretation:interpretation.clone(),
             tiles:(0..extent[1]/TILE_SIZE).flat_map(|y|(0..extent[0]/TILE_SIZE).map(move |x|[x,y])).map(|coordinate|(coordinate,tile.clone())).collect()}));
-        let source=artwork.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:extent,base:Some(PaintBase::new(image)),raster:Default::default(),operations:Default::default()}).unwrap();
+        let source=artwork.paint.insert(PortableId::random(),PaintSource {domain:extent,base:Some(PaintBase::new(image)),raster:Default::default(),operations:Default::default()}).unwrap();
         let occurrence=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(source),"Photo")).unwrap();
         let stack=artwork.compositions.get(artwork.root).unwrap().result;
         artwork.stacks.get_mut(stack).unwrap().entries.push(occurrence);

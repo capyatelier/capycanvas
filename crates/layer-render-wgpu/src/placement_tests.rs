@@ -421,7 +421,7 @@ fn wet_edge_full_coverage_stays_finite_at_clamped_edge_width() {
         crate::test_support::wait_until("the prediction's pipelines must compile", || {
             r.poll_startup().unwrap();
             r.poll_pending(view).unwrap();
-            match r.preflight_stamp_preview(&preview, &[ink], layer_core::color::LayerColorMode::FullColor, view) {
+            match r.preflight_stamp_preview(&preview, &[ink], view) {
                 crate::stamp::StampPreviewPreflight::Ready => Ok(()),
                 pending => Err(pending),
             }

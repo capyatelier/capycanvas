@@ -1575,7 +1575,8 @@ fn import_parsed_file_with_clip_extras(
             .paint
             .insert(PortableId::random(), paint)
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
-        let occ = Occurrence::new(OccurrenceContent::Paint(paint_handle), "Background");
+        let mut occ = Occurrence::new(OccurrenceContent::Paint(paint_handle), "Background");
+        occ.color_reduction = color_plan.color_reduction();
         let occ_handle = artwork
             .occurrences
             .insert(PortableId::random(), occ)
@@ -2434,6 +2435,7 @@ impl TreeBuildContext<'_> {
         let effects = self.draw_and_report_layer_effects(rec, layer_idx, occ_id, &name, hidden, effects_info)?;
 
         let mut occ = Occurrence::new(OccurrenceContent::Paint(paint_handle), truncate_name(&name));
+        occ.color_reduction = self.color_plan.color_reduction();
         occ.visible = !hidden;
         occ.opacity = opacity;
         occ.blend = blend;
@@ -2597,6 +2599,7 @@ impl TreeBuildContext<'_> {
                 let is_fill_generator = matches!(content, OccurrenceContent::Effect(_));
                 let effect_name = format!("{name} {label}");
                 let mut occ = Occurrence::new(content, truncate_name(&effect_name));
+                occ.color_reduction = self.color_plan.color_reduction().filter(|_| !is_fill_generator);
                 occ.visible = !hidden;
                 occ.opacity = if inside_source { effect.opacity } else { effect.opacity * source_opacity };
                 occ.blend = effect.blend;

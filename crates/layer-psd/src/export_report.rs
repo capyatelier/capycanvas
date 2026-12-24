@@ -2,7 +2,7 @@ use crate::adjustments::{ExportCloseMatch, ExportEffectClassification, classify_
 use layer_core::{
     Artwork, BlendSpace, CoverageHandle, OccurrenceContent, OccurrenceHandle, PortableId, Reach,
     RulerGeometry, SceneIndex, SceneView, StackHandle,
-    color::{LayerColorMode, SampleDepth},
+    color::SampleDepth,
     output_support,
     raster::{RasterPlane, TILE_SIZE},
 };
@@ -1093,10 +1093,7 @@ impl<'a> Analyzer<'a> {
                             layer_name: layer_name.clone(),
                         });
                     }
-                    if matches!(
-                        paint.color_mode,
-                        LayerColorMode::Grayscale | LayerColorMode::TwoTone
-                    ) {
+                    if occ.color_reduction.is_some() {
                         self.items.push(ExportChangeItem {
                             kind: ExportChangeKind::LayerColorModeToRgb,
                             layer_id,
@@ -1154,10 +1151,7 @@ impl<'a> Analyzer<'a> {
                         layer_name: Some(occ.name.to_string()),
                     });
                 }
-                if matches!(
-                    paint.color_mode,
-                    LayerColorMode::Grayscale | LayerColorMode::TwoTone
-                ) {
+                if occ.color_reduction.is_some() {
                     self.items.push(ExportChangeItem {
                         kind: ExportChangeKind::LayerColorModeToRgb,
                         layer_id: self.layer_id(h),
@@ -1165,6 +1159,7 @@ impl<'a> Analyzer<'a> {
                     });
                 }
                 let direct = !has_watercolor
+                    && occ.color_reduction.is_none()
                     && paint.base.is_none()
                     && paint.operations.is_empty()
                     && matches!(paint.raster.try_data(), Some(Ok(_)));

@@ -8,7 +8,7 @@ use layer_color::{
 use layer_core::{
     BlendSpace,
     color::{
-        ColorProfile, ConversionOptions, DocumentColor, LayerColorMode, ProfileChannels,
+        ColorProfile, ColorReduction, ConversionOptions, DocumentColor, ProfileChannels,
         RenderingIntent, RgbColor, RgbSpace, SampleDepth, lab, rgb,
         source::{SourceChannels, SourceInterpretation},
     },
@@ -53,7 +53,6 @@ pub enum PixelConverter {
 pub struct PsdColorPlan {
     pub document_color: DocumentColor,
     pub blend_space: BlendSpace,
-    pub layer_color_mode: LayerColorMode,
     pub source_mode: ColorMode,
     pub source_depth: u16,
     pub conversion_report: Option<(String, String)>,
@@ -66,6 +65,10 @@ pub struct PsdColorPlan {
 }
 
 impl PsdColorPlan {
+    pub fn color_reduction(&self) -> Option<ColorReduction> {
+        (self.source_mode == ColorMode::Grayscale).then_some(ColorReduction::Grayscale)
+    }
+
     pub fn from_header_and_icc(
         header: &Header,
         icc_bytes: Option<&[u8]>,
@@ -89,7 +92,6 @@ impl PsdColorPlan {
                         depth: SampleDepth::U8,
                     },
                     blend_space: BlendSpace::Perceptual,
-                    layer_color_mode: LayerColorMode::FullColor,
                     source_mode: header.color_mode,
                     source_depth: header.depth,
                     conversion_report: None,
@@ -123,7 +125,6 @@ impl PsdColorPlan {
                     depth: sample_depth,
                 },
                 blend_space,
-                layer_color_mode: LayerColorMode::FullColor,
                 source_mode: ColorMode::Rgb,
                 source_depth: depth,
                 conversion_report: None,
@@ -171,7 +172,6 @@ impl PsdColorPlan {
                     depth: sample_depth,
                 },
                 blend_space,
-                layer_color_mode: LayerColorMode::FullColor,
                 source_mode: ColorMode::Rgb,
                 source_depth: depth,
                 conversion_report: converted.then(|| (description.clone(), target.name().into())),
@@ -205,7 +205,6 @@ impl PsdColorPlan {
                     depth: sample_depth,
                 },
                 blend_space,
-                layer_color_mode: LayerColorMode::FullColor,
                 source_mode: ColorMode::Rgb,
                 source_depth: depth,
                 conversion_report: None,
@@ -232,7 +231,6 @@ impl PsdColorPlan {
                 depth: converted_depth(sample_depth, target),
             },
             blend_space,
-            layer_color_mode: LayerColorMode::FullColor,
             source_mode: ColorMode::Rgb,
             source_depth: depth,
             conversion_report: Some((description, target.name().into())),
@@ -260,7 +258,6 @@ impl PsdColorPlan {
                     depth: sample_depth,
                 },
                 blend_space,
-                layer_color_mode: LayerColorMode::Grayscale,
                 source_mode: ColorMode::Grayscale,
                 source_depth: depth,
                 conversion_report: None,
@@ -300,7 +297,6 @@ impl PsdColorPlan {
                     depth: sample_depth,
                 },
                 blend_space,
-                layer_color_mode: LayerColorMode::Grayscale,
                 source_mode: ColorMode::Grayscale,
                 source_depth: depth,
                 conversion_report: None,
@@ -322,7 +318,6 @@ impl PsdColorPlan {
                     depth: sample_depth,
                 },
                 blend_space,
-                layer_color_mode: LayerColorMode::Grayscale,
                 source_mode: ColorMode::Grayscale,
                 source_depth: depth,
                 conversion_report: None,
@@ -349,7 +344,6 @@ impl PsdColorPlan {
                 depth: sample_depth,
             },
             blend_space,
-            layer_color_mode: LayerColorMode::Grayscale,
             source_mode: ColorMode::Grayscale,
             source_depth: depth,
             conversion_report: Some((description, target.name().into())),
@@ -408,7 +402,6 @@ impl PsdColorPlan {
                 depth: converted_depth(sample_depth, target),
             },
             blend_space: BlendSpace::Perceptual,
-            layer_color_mode: LayerColorMode::FullColor,
             source_mode: ColorMode::Cmyk,
             source_depth: depth,
             conversion_report: Some((description, target.name().into())),
@@ -435,7 +428,6 @@ impl PsdColorPlan {
                 depth: converted_depth(sample_depth, target),
             },
             blend_space: BlendSpace::Perceptual,
-            layer_color_mode: LayerColorMode::FullColor,
             source_mode: ColorMode::Lab,
             source_depth: depth,
             conversion_report: Some(("Lab".into(), target.name().into())),

@@ -1330,7 +1330,7 @@ fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet
     let (mut worker, commands, _chrome, _reply) = channels(Default::default());
     let mut document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
     let refreshed = document.working.target.unwrap();
-    let source = document.artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(), domain: document.composition().size,
+    let source = document.artwork.paint.insert(PortableId::random(), PaintSource { domain: document.composition().size,
         base: None, raster: Default::default(), operations: Default::default() }).unwrap();
     let occurrence = document.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(source), "Ink")).unwrap();
     document.artwork.stacks.get_mut(document.composition().result).unwrap().entries.insert(0, occurrence);

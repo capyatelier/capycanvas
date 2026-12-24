@@ -107,7 +107,7 @@ mod tests {
         let image=Image::new(layer_core::color::source::rgba8_source([8;2],|_,_|[255;4]));
         let handles=(0..1024).map(|_|artwork.objects.insert(PortableId::random(),ImageObject::new(image.clone())).unwrap()).collect::<Vec<_>>();
         let owners=handles.iter().map(|&handle|artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(handle),"Image")).unwrap()).collect::<Vec<_>>();
-        let paint=artwork.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:[256;2],raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
+        let paint=artwork.paint.insert(PortableId::random(),PaintSource {domain:[256;2],raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
         let ink=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(paint),"Ink")).unwrap();
         let stack=artwork.compositions.get(artwork.root).unwrap().result;
         artwork.stacks.get_mut(stack).unwrap().entries=owners;artwork.stacks.get_mut(stack).unwrap().entries.push(ink);

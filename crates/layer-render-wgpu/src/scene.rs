@@ -33,6 +33,7 @@ fn normal_paint(scene: SceneView<'_>, index: OccurrenceHandle) -> bool {
     let layer = scene.occurrence(index).unwrap();
     let mask = scene.mask(index).filter(|(mask, _)| mask.enabled);
     layer.kind() == LayerKind::Paint && layer.blend == layer_core::LayerBlend::Normal
+        && scene.source_target(index).is_some_and(|target| crate::color_tone(scene, target) == 0)
         && world_offset(scene, index, false) == [0; 2]
         && mask.is_none_or(|(mask, _)| scene.target_offset(SourceTarget::Coverage(mask.source)) == [0; 2])
 }
@@ -52,7 +53,7 @@ pub(super) fn same_metadata(r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
                 && packet.scene.effect(*h).is_none_or(|_|effects::Gpu::effect_time(r,scene,*h,old.time).to_bits()
                     ==effects::Gpu::effect_time(r,packet.scene,*h,packet.time_seconds).to_bits())
                 && scene.paint_source(*h).zip(packet.scene.paint_source(*h)).is_none_or(|(old,new)|
-                    old.color_mode==new.color_mode && old.domain==new.domain && old.operations==new.operations))
+                    old.domain==new.domain && old.operations==new.operations))
     })
 }
 mod stack;
@@ -181,7 +182,7 @@ enum Job {
     Placement(Box<placement::PlacementJob>),
     Compose {
         format: wgpu::TextureFormat,
-        values: [u32; 20],
+        values: [u32; 24],
         output: wgpu::TextureView,
         sources: [wgpu::TextureView; 4],
         _leases: Vec<sources::Lease>,
@@ -192,7 +193,7 @@ enum Job {
         source: wgpu::TextureView, origin: [i64; 2], target: wgpu::TextureView, target_origin: [i64; 2],
         side: f32, size: [u32; 2], inverse: layer_core::authored::Affine64,
     },
-    Reduce { output: wgpu::TextureView, sources: [wgpu::TextureView; 4], values: [u32; 20], size: [u32; 2], kernel: Reduction, format: wgpu::TextureFormat },
+    Reduce { output: wgpu::TextureView, sources: [wgpu::TextureView; 4], values: [u32; 24], size: [u32; 2], kernel: Reduction, format: wgpu::TextureFormat },
     DecodedTile(std::sync::Arc<sources::PendingTile>),
     Effect {
         target: wgpu::TextureView,
@@ -403,6 +404,7 @@ pub(super) enum Convert {
     Decode,
     Store,
     DecodeStore,
+    Tone { tone: u32, encode: bool },
 }
 impl Convert {
     fn code(self) -> f32 {
@@ -412,6 +414,7 @@ impl Convert {
             Self::Decode => 2.,
             Self::Store => 3.,
             Self::DecodeStore => 4.,
+            Self::Tone { tone, encode } => (tone << 1 | u32::from(encode)) as f32,
         }
     }
     /// How the composite of `packet` becomes pixels a layer's pages store:
@@ -423,6 +426,12 @@ impl Convert {
     /// How a layer's own pixels enter the composite of `packet`.
     pub(super) fn layers(packet: FramePacket<'_>) -> Self {
         if packet.blend_space == layer_core::BlendSpace::Perceptual { Self::Encode } else { Self::None }
+    }
+    fn shown(packet: FramePacket<'_>, target: SourceTarget) -> Self {
+        match crate::color_tone(packet.scene, target) {
+            0 => Self::layers(packet),
+            tone => Self::Tone { tone, encode: packet.blend_space == layer_core::BlendSpace::Perceptual },
+        }
     }
     /// How the composite of `packet` becomes linear pixels.
     pub(super) fn linear(packet: FramePacket<'_>) -> Self {
@@ -1213,7 +1222,7 @@ impl Scene {
             let page = if direct { out } else { self.reserve(r)? };
             let _page = (page != out).then(|| self.own(page));
             let convert_mode = u32::from(page == out && convert == Convert::Encode);
-            self.resolve_stamp_into(r, target, packet.scene.color_mode(target), c, base.as_ref(), page, convert_mode)?;
+            self.resolve_stamp_into(r, target, c, base.as_ref(), page, convert_mode)?;
             if page != out {
                 self.draw(r, out, self.pool[page].view.clone(), None, rect, [1., 1., 0., 0.], true, convert);
                 self.free(page);
@@ -1248,7 +1257,6 @@ impl Scene {
         &mut self,
         r: &WgpuRasterizer,
         target: SourceTarget,
-        color_mode: layer_core::color::LayerColorMode,
         c: [u32; 2],
         base: Option<&wgpu::TextureView>,
         page: usize,
@@ -1258,7 +1266,6 @@ impl Scene {
         self.resolve_stamp_region_into(
             r,
             target,
-            color_mode,
             c,
             base,
             &output,
@@ -1272,7 +1279,6 @@ impl Scene {
         &mut self,
         r: &WgpuRasterizer,
         target: SourceTarget,
-        color_mode: layer_core::color::LayerColorMode,
         c: [u32; 2],
         base: Option<&wgpu::TextureView>,
         output: &wgpu::TextureView,
@@ -1288,7 +1294,6 @@ impl Scene {
             &transfer,
             r.native_edit.is_some(),
             r.document_color(),
-            color_mode,
             target,
             c,
             base,
@@ -1323,7 +1328,7 @@ impl Scene {
                 let base = base.map(|read| self.read_input(read).take(&mut self.complete));
                 let page = self.reserve(r)?;
                 composed.push(self.own(page));
-                self.resolve_stamp_into(r, target, packet.scene.color_mode(target), c, base.as_ref(), page, 0)?;
+                self.resolve_stamp_into(r, target, c, base.as_ref(), page, 0)?;
                 views.push(self.pool[page].view.clone());
                 continue;
             }
@@ -1641,7 +1646,7 @@ impl Scene {
             && matches!(data[8] as u32, 13 | 15 | 19) && data[7] == 0.
         {
             if matches!(data[8] as u32,13|19) && data[31]==0. && data[16..20]==[0.;4]
-                && matches!(convert,Convert::Encode | Convert::Decode) {
+                && matches!(convert,Convert::Encode | Convert::Decode | Convert::Tone { .. }) {
                 data[31]=convert.code();
             } else {data[7] = convert.code();}
             return Ok(tile);
@@ -1749,9 +1754,10 @@ impl Scene {
         } else if packet.scene.vector_layer(index).is_some() {
             self.vector_tile(r, packet, index, tile)?
         } else {
-            let placement=accepted.placement(packet.scene.source_target(index).unwrap_or_default())?;
+            let target = packet.scene.source_target(index).unwrap_or_default();
+            let placement=accepted.placement(target)?;
             let out = self.paint_tile(r, packet, index, &placement, tile, accepted)?;
-            self.converted(r, out, Convert::layers(packet))?
+            self.converted(r, out, Convert::shown(packet, target))?
         }))();
         let mut waiting=false;
         let mut out=match output {
@@ -2062,7 +2068,7 @@ impl Scene {
             let out=output.index;
             self.jobs.push(Job::Clear(self.pool[out].view.clone(),wgpu::Color::TRANSPARENT));
             match op.kind {
-                RasterOperationKind::ColorMode(_) | RasterOperationKind::Transform(_) | RasterOperationKind::Bake { .. } | RasterOperationKind::FrequencyDetail { .. }
+                RasterOperationKind::Transform(_) | RasterOperationKind::Bake { .. } | RasterOperationKind::FrequencyDetail { .. }
                     | RasterOperationKind::Coverage => {
                     unreachable!("transforms, bakes and mask coverage run before page operations")
                 }
@@ -3416,7 +3422,7 @@ pub(crate) fn settles(kind: &RasterOperationKind, damage: PixelRect, extent: [u3
     }
 }
 pub(crate) fn reads_coverage_pages(kind: &RasterOperationKind) -> bool {
-    !matches!(kind, RasterOperationKind::ColorMode(_) | RasterOperationKind::Erase { alpha_locked: true } | RasterOperationKind::Bake { .. }
+    !matches!(kind, RasterOperationKind::Erase { alpha_locked: true } | RasterOperationKind::Bake { .. }
         | RasterOperationKind::FrequencyDetail { .. } | RasterOperationKind::Transform(_) | RasterOperationKind::Coverage)
 }
 pub(super) fn operation_pipeline(kind: &RasterOperationKind) -> Option<usize> {
@@ -3800,10 +3806,13 @@ mod shader_tests {
                     if code==2. {return working_decode(c);}
                     if code==3. {return working_clamp(c);}
                     if code==4. {return working_clamp(working_decode(c));}
+                    let gray=vec4(vec3(dot(c.rgb,WORKING_LUMA)),c.a);
+                    if code==2097152. {return gray;}
+                    if code==2097153. {return working_encode(gray);}
                     return c;
                 }
                 @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id:vec3<u32>) {
-                    let codes=array<f32,9>(0.,1.,2.,3.,4.,5.,-1.,bitcast<f32>(0x7fc00000u),6.);
+                    let codes=array<f32,9>(0.,1.,2.,3.,4.,2097152.,-1.,bitcast<f32>(0x7fc00000u),2097153.);
                     let color=vec4<f32>(1.4,-.2,.7,f32(id.x)/4.);
                     textureStore(output,vec2<i32>(id.xy),scene_convert(color,codes[id.y]));
                     textureStore(output,vec2<i32>(i32(id.x),i32(id.y)+16),expected(color,codes[id.y]));

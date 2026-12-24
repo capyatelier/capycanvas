@@ -1,10 +1,10 @@
 {
   "history": [
-    "f51fb8a35ced4ba82046216c028d5f078d2c14a80b44ea3950fc5bc39074445f",
-    "992d91b02b02e8b0d7748fec1d72f67007c3c51a73326540e58bb42ae4b07b29",
-    "eb4e60d4b7a2df0a3d85ba8ade621649f40d17d11f2abc50ee781c9a782653ab",
-    "8c35ba2b1bf693c1fbb9faf3f477102705801bfed6e7d94546722fa1f508727e",
-    "4aab5725a3c97d161cb49f548437f74d262de503261951d0087861454796e862"
+    "d5cfc63c22c47918d39fa8c41b4882f448f3d877ee16945fa2a36ef7ef50f8c4",
+    "72641c100045ae8a646b0dd81d84da0d053db92d5a61ce423bf4947725a71c17",
+    "d5ebdecb53fe27d3b24b21fcadd55da25518817fd8e658fe421059f775f835cf",
+    "14c844da1bd7dd212c993499f911d305f9614ec85587f83ae71034e0ad3331e3",
+    "bddf3c6fb1728a620401abc16e7d1356c3ac5ad1d7898e0171297611c1c4db39"
   ],
   "metadata": {
     "metadata": {
@@ -297,7 +297,6 @@
                   "ref": "8a93ab9ce11646e58a49cd428ec87735"
                 }
               },
-              "color_mode": "full_color",
               "domain": {
                 "size": [
                   19,

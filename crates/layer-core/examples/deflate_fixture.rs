@@ -29,7 +29,7 @@ fn artwork() -> Result<Artwork> {
     let stack = artwork.compositions.get(artwork.root).ok_or("root")?.result;
     let samples: Vec<u8> = (0..256u32 * 256).flat_map(|i| { let (x, y) = (i % 256, i / 256); [x * 257 + y, y * 131 + x * 7, (x ^ y) * 251, 40000 + x * 99].into_iter().flat_map(|v| (v as u16).to_le_bytes()) }).collect();
     let tile = TileBlob::encode(color.paint_descriptor(), &samples)?;
-    let paint = artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(), domain: [300, 200],
+    let paint = artwork.paint.insert(PortableId::random(), PaintSource { domain: [300, 200],
         raster: RasterRevision::backed(RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(tile))].into(), watercolor: None }),
         base: None, operations: Default::default() })?;
     let interpretation = SourceInterpretation { channels: SourceChannels::Rgb, depth: SampleDepth::U8, profile: Default::default(), profile_assumed: false };

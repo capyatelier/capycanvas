@@ -1,6 +1,6 @@
-use super::{effect_records, selection_records, manifest::Manifest, resources::{ResourceInventory, ResourceReader, reference, reference_id}, values::{self as v, DecodeError, DecodeResult}};
+use super::{effect_records, legacy_color_mode, selection_records, manifest::Manifest, resources::{ResourceInventory, ResourceReader, reference, reference_id}, values::{self as v, DecodeError, DecodeResult}};
 use super::RASTER_TILE_SIZE as TILE_SIZE;
-use crate::{authored::*, color::{DocumentColor, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
+use crate::{authored::*, color::{ColorReduction, DocumentColor, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
     raster::{RasterData, RasterRevision, RasterPlane, RasterWatercolor, TileKey},
     BlendSpace, LayerBlend, PhotoMetadata, RulerGeometry};
 use serde_json::{Map, Value, json};
@@ -49,6 +49,21 @@ fn dimension(value:&Value,reader:&ResourceReader<'_>)->DecodeResult<[u32;2]> {
 }
 fn plane_name(plane:RasterPlane)->&'static str {match plane {RasterPlane::Color=>"color",RasterPlane::Mask=>"mask",RasterPlane::WatercolorWetness=>"watercolor_wetness"}}
 fn parse_plane(value:&Value)->DecodeResult<RasterPlane> {Ok(match v::string(value)? {"color"=>RasterPlane::Color,"mask"=>RasterPlane::Mask,"watercolor_wetness"=>RasterPlane::WatercolorWetness,name=>return Err(DecodeError::Unsupported(format!("Unknown tile plane {name}")))})}
+fn decode_color_reduction(value:&Value)->DecodeResult<ColorReduction> {
+    let data=fields(value,&["kind","threshold","alpha_threshold","colors"])?;let default=TwoTone::default();
+    let reduction=match v::string(v::required(data,"kind")?)? {
+        "grayscale" if data.len()==1=>ColorReduction::Grayscale,
+        "two_tone"=>ColorReduction::TwoTone(TwoTone {
+            threshold:float_field(data,"threshold",default.threshold)?,alpha_threshold:float_field(data,"alpha_threshold",default.alpha_threshold)?,
+            colors:match data.get("colors").map(v::string).transpose()? {
+                None|Some("black_white")=>TwoToneColors::BlackWhite,Some("black")=>TwoToneColors::Black,Some("white")=>TwoToneColors::White,
+                Some(name)=>return Err(DecodeError::Unsupported(format!("Unknown Two-tone colors {name}"))),
+            },
+        }),
+        name=>return Err(DecodeError::Unsupported(format!("Unknown color reduction {name}"))),
+    };
+    reduction.validate()?;Ok(reduction)
+}
 fn coordinate(value:&Value)->DecodeResult<[u32;2]> {let pair=v::array(value,2)?; Ok([v::u32_value(&pair[0])?,v::u32_value(&pair[1])?])}
 fn material(value:&Value)->DecodeResult<Option<RasterWatercolor>> {
     let data=fields(value,&["watercolor"])?;
@@ -58,8 +73,8 @@ fn material(value:&Value)->DecodeResult<Option<RasterWatercolor>> {
         if !(1. ..=16.).contains(&material.edge_width) {return Err(DecodeError::Unsupported("Watercolor edge width exceeds evaluator range".into()));}
         Ok(material)}).transpose()
 }
-fn encode_raster(raster:&RasterRevision, domain:[u32;2], mask:bool,color:DocumentColor,mode:crate::color::LayerColorMode,resources:&mut ResourceInventory,cancel:&AtomicBool)->Result<Map<String,Value>,String> {
-    let raster=raster.wait_data_cancellable(cancel)?; raster.validate_index_mode(domain,mask,color,mode)?;
+fn encode_raster(raster:&RasterRevision, domain:[u32;2], mask:bool,color:DocumentColor,resources:&mut ResourceInventory,cancel:&AtomicBool)->Result<Map<String,Value>,String> {
+    let raster=raster.wait_data_cancellable(cancel)?; raster.validate_index(domain,mask,color)?;
     let RasterData {tiles:raster_tiles,watercolor}=raster.as_ref();
     let mut data=Map::new();
     if !raster_tiles.is_empty() {
@@ -67,7 +82,7 @@ fn encode_raster(raster:&RasterRevision, domain:[u32;2], mask:bool,color:Documen
         for (key,tile) in raster_tiles {
             if cancel.load(Ordering::Relaxed) {return Err("Package operation cancelled".into());}
             let backing=tile.wait_backing_cancellable(cancel)?;
-            if backing.descriptor!=key.plane.descriptor_for(color,mode) {return Err("Wrong raster tile interpretation".into());}
+            if backing.descriptor!=key.plane.descriptor(color) {return Err("Wrong raster tile interpretation".into());}
             tiles.push(json!({"coordinate":key.coordinate,"plane":plane_name(key.plane),"resource":resources.tile(backing)?}));
         }
         data.insert("tiles".into(),Value::Array(tiles));
@@ -77,7 +92,7 @@ fn encode_raster(raster:&RasterRevision, domain:[u32;2], mask:bool,color:Documen
     }
     data.insert("domain".into(),v::encode_domain(domain)?); Ok(data)
 }
-fn decode_raster(data:&Map<String,Value>,domain:[u32;2],mask:bool,color:DocumentColor,mode:crate::color::LayerColorMode,reader:&mut ResourceReader<'_>)->DecodeResult<RasterRevision> {
+fn decode_raster(data:&Map<String,Value>,domain:[u32;2],mask:bool,color:DocumentColor,gray:bool,reader:&mut ResourceReader<'_>)->DecodeResult<RasterRevision> {
     let mut raster=RasterData {tiles:Default::default(),watercolor:data.get("material").map(material).transpose()?.flatten()};
     if let Some(tiles)=data.get("tiles") {
         let tiles=list(tiles)?;
@@ -86,10 +101,10 @@ fn decode_raster(data:&Map<String,Value>,domain:[u32;2],mask:bool,color:Document
             let key=TileKey {coordinate:coordinate(v::required(tile,"coordinate")?)?,plane:parse_plane(v::required(tile,"plane")?)?};
             if raster.tiles.contains_key(&key) || key.coordinate[0]>=domain[0].div_ceil(TILE_SIZE) || key.coordinate[1]>=domain[1].div_ceil(TILE_SIZE) || mask!=(key.plane==RasterPlane::Mask) {return Err("Invalid raster tile index".into());}
             let resource=v::required(tile,"resource")?;
-            raster.tiles.insert(key,reader.raster_tile(resource)?);
+            raster.tiles.insert(key,if gray && key.plane==RasterPlane::Color {reader.expanded_gray_tile(resource,color)?}else {reader.raster_tile(resource)?});
         }
     }
-    raster.validate_mode(domain,mask,color,mode)?; Ok(RasterRevision::backed(raster))
+    raster.validate(domain,mask,color)?; Ok(RasterRevision::backed(raster))
 }
 fn encode_image_samples(source:&SourceImage,resources:&mut ResourceInventory)->Result<Value,String> {
     source.validate()?;
@@ -186,8 +201,7 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
         },
         crate::Edit::Paint(change)=>{let identity=change.id;let paint=change.value.as_ref().ok_or("Cannot encode removed record")?;
             if !paint.operations.is_empty() {return Err("Wait for the current edit before transferring".into());}
-            let mut data=encode_raster(&paint.raster,paint.domain,false,canvas.color,paint.color_mode,resources,cancel)?;
-        data.insert("color_mode".into(),serde_json::to_value(paint.color_mode).map_err(|e|e.to_string())?);
+            let mut data=encode_raster(&paint.raster,paint.domain,false,canvas.color,resources,cancel)?;
         if let Some(base)=&paint.base {
             base.validate(paint.domain,canvas.color).map_err(|e|e.to_string())?;
             let mut binding=json!({"image":encode_image(&base.image,resources)?});
@@ -199,7 +213,7 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
         },
         crate::Edit::Coverage(change)=>{let identity=change.id;let coverage=change.value.as_ref().ok_or("Cannot encode removed record")?;
             if !coverage.operations.is_empty() {return Err("Wait for the current edit before transferring".into());}
-            let mut data=encode_raster(&coverage.raster,coverage.domain,true,canvas.color,Default::default(),resources,cancel)?;
+            let mut data=encode_raster(&coverage.raster,coverage.domain,true,canvas.color,resources,cancel)?;
         if !(0. ..=1.).contains(&coverage.default_coverage) {return Err("Invalid default coverage".into());}
         set_float(&mut data,"default_coverage",coverage.default_coverage,1.)?;
         Ok(record(identity,"capy.coverage-source/2",Value::Object(data)))
@@ -252,6 +266,10 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
         match occurrence.attachment {Attachment::None=>{},Attachment::Clip=>{data.insert("attachment".into(),json!("clip"));},Attachment::Effect=>{data.insert("attachment".into(),json!("effect"));}}
         set_float(&mut data,"opacity",occurrence.opacity,1.)?;
         if occurrence.blend!=LayerBlend::Normal {data.insert("blend".into(),v::encode_layer_blend(occurrence.blend));}
+        if let Some(reduction)=occurrence.color_reduction {
+            if !matches!(occurrence.content,OccurrenceContent::Paint(_)) {return Err("Only paint layers have a color mode".into());}
+            reduction.validate()?;data.insert("color_reduction".into(),serde_json::to_value(reduction).map_err(|e|e.to_string())?);
+        }
         if !occurrence.positioned() && occurrence.offset!=[0;2] {return Err("Effects and selections have no layer offset".into());}
         if occurrence.alpha_locked && !matches!(occurrence.content,OccurrenceContent::Paint(_)) {return Err("Only paint layers lock transparency".into());}
         if occurrence.offset!=[0;2] {data.insert("offset".into(),encode_offset(occurrence.offset));}
@@ -403,11 +421,8 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
     let canvas=art.compositions.get(art.root).ok_or("Missing root composition")?.clone();
     for (identity,kind,value) in &known {match *kind {
         "capy.paint-source/2"=> {let data=record_fields(kind,value)?;let domain=dimension(v::required(data,"domain")?,reader)?;
-            let color_mode=match data.get("color_mode").map(v::string).transpose()?.unwrap_or("full_color") {
-                "full_color"=>crate::color::LayerColorMode::FullColor,"grayscale"=>crate::color::LayerColorMode::Grayscale,"two_tone"=>crate::color::LayerColorMode::TwoTone,
-                name=>return Err(DecodeError::Unsupported(format!("Unknown paint color mode {name}"))),
-            };
-            let raster=decode_raster(data,domain,false,canvas.color,color_mode,reader)?;
+            let gray=legacy_color_mode::reduction(&objects[identity])?.is_some();
+            let raster=decode_raster(data,domain,false,canvas.color,gray,reader)?;
             let base=data.get("base").map(|value| {
                 let data=fields(value,&["image","offset","policy"])?;
                 let policy=match data.get("policy").map(v::string).transpose()?.unwrap_or("source_profile") {
@@ -417,7 +432,7 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
                 let base=PaintBase {image:image_reference(v::required(data,"image")?,reader)?,offset:data.get("offset").map(coordinate).transpose()?.unwrap_or([0;2]),policy};
                 base.validate(domain,canvas.color)?;Ok::<_,DecodeError>(base)
             }).transpose()?;
-            art.paint.install(art.paint.allocated(*identity).unwrap(),PaintSource {color_mode,domain,raster,base,operations:Arc::default()})?;},
+            art.paint.install(art.paint.allocated(*identity).unwrap(),PaintSource {domain,raster,base,operations:Arc::default()})?;},
         "capy.image/1"=>{decode_image(*identity,value,reader)?;},
         "capy.image-object/1"=>{let data=record_fields(kind,value)?;
             let object=decode_image_object(data,reader)?;
@@ -442,7 +457,7 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
                 art.vectors.install(art.vectors.allocated(*identity).unwrap(),object)?;
             }},
         "capy.coverage-source/2"=> {let data=record_fields(kind,value)?;let domain=dimension(v::required(data,"domain")?,reader)?;
-            let raster=decode_raster(data,domain,true,canvas.color,Default::default(),reader)?;
+            let raster=decode_raster(data,domain,true,canvas.color,false,reader)?;
             let default_coverage=float_field(data,"default_coverage",1.)?;if !(0. ..=1.).contains(&default_coverage) {return Err("Invalid default coverage".into());}
             art.coverage.install(art.coverage.allocated(*identity).unwrap(),CoverageSource {domain,raster,default_coverage,operations:Arc::default()})?;},
         "capy.selection/1"=> {let selection=selection_records::decode_selection(value,reader)?;
@@ -482,7 +497,12 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
                 Ok::<_,DecodeError>(MaskUse {source:handle(&art.coverage,v::required(data,"source")?)?,enabled:bool_field(data,"enabled",true)?,linked:bool_field(data,"linked",true)?,
                     inverted:bool_field(data,"inverted",false)?,offset:data.get("offset").map(decode_offset).transpose()?.unwrap_or_default()})}).transpose()?;
             let attachment=match data.get("attachment").map(v::string).transpose()? {None|Some("none")=>Attachment::None,Some("clip")=>Attachment::Clip,Some("effect")=>Attachment::Effect,Some(name)=>return Err(DecodeError::Unsupported(format!("Unknown occurrence attachment {name}")))};
-            let occurrence=Occurrence {content,name:name(data)?,visible:bool_field(data,"visible",true)?,opacity,blend,locked:bool_field(data,"locked",false)?,alpha_locked:bool_field(data,"alpha_locked",false)?,reference:bool_field(data,"reference",false)?,attachment,offset,mask};
+            let color_reduction=match (data.get("color_reduction"),&content) {
+                (Some(reduction),OccurrenceContent::Paint(_))=>Some(decode_color_reduction(reduction)?),
+                (None,OccurrenceContent::Paint(_))=>legacy_color_mode::reduction(&objects[&reference_id(value)?])?,
+                (Some(_),_)=>return Err(DecodeError::Unsupported("Inapplicable occurrence fields".into())),_=>None,
+            };
+            let occurrence=Occurrence {content,name:name(data)?,visible:bool_field(data,"visible",true)?,opacity,blend,color_reduction,locked:bool_field(data,"locked",false)?,alpha_locked:bool_field(data,"alpha_locked",false)?,reference:bool_field(data,"reference",false)?,attachment,offset,mask};
             if !occurrence.positioned() && data.contains_key("offset") || occurrence.alpha_locked && !matches!(occurrence.content,OccurrenceContent::Paint(_)) {return Err(DecodeError::Unsupported("Inapplicable occurrence fields".into()));}
             art.occurrences.install(art.occurrences.allocated(*identity).unwrap(),occurrence)?;
         },_=>{}
@@ -608,7 +628,7 @@ mod tests {
             raster.tiles.insert(TileKey {plane,coordinate:[0,0]},RasterTile::backed(crate::raster::TileBlob::encode(descriptor,&bytes).unwrap()));
         }
         let original=crate::color::source::rgba8_source([37,29],|x,y|[x as u8,y as u8,71,0]);
-        let paint=art.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:[37,29],raster:RasterRevision::backed(raster),base:Some(PaintBase::new(Image::new(original))),operations:Arc::default()}).unwrap();
+        let paint=art.paint.insert(PortableId::random(),PaintSource {domain:[37,29],raster:RasterRevision::backed(raster),base:Some(PaintBase::new(Image::new(original))),operations:Arc::default()}).unwrap();
         let coverage=art.coverage.insert(PortableId::random(),CoverageSource {domain:[37,29],raster:RasterRevision::default(),default_coverage:0.25,operations:Arc::default()}).unwrap();
         let mut occurrence=Occurrence::new(OccurrenceContent::Paint(paint),"Paint");occurrence.visible=false;occurrence.opacity=0.625;occurrence.offset=[-1300,7];occurrence.alpha_locked=true;occurrence.blend=LayerBlend::Multiply;
         occurrence.mask=Some(MaskUse {source:coverage,enabled:false,linked:false,inverted:true,offset:[1,2]});
@@ -617,7 +637,7 @@ mod tests {
         let mut group=Occurrence::new(OccurrenceContent::Stack(inner),"Group");group.blend=LayerBlend::PassThrough;
         let group=art.occurrences.insert(PortableId::random(),group).unwrap();
         let stack=art.compositions.get(art.root).unwrap().result;art.stacks.get_mut(stack).unwrap().entries.push(group);
-        art.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:[3,5],raster:RasterRevision::default(),base:None,operations:Arc::default()}).unwrap();
+        art.paint.insert(PortableId::random(),PaintSource {domain:[3,5],raster:RasterRevision::default(),base:None,operations:Arc::default()}).unwrap();
         art.selections.insert(PortableId::random(),SavedSelection {selection:crate::Selection::full(),}).unwrap();
         art.selections.insert(PortableId::random(),SavedSelection {selection:crate::Selection::empty(),}).unwrap();
         art.guides.insert(PortableId::random(),Guides {rulers:vec![(PortableId::random(),RulerGeometry::Parallel {start:Point {x:1.,y:2.},end:Point {x:3.,y:4.}})]}).unwrap();
@@ -687,7 +707,7 @@ mod tests {
         }
         let stack=art.compositions.get(art.root).unwrap().result;
         for child in &children {let occurrence=art.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(*child),"Photo")).unwrap();art.stacks.get_mut(stack).unwrap().entries.push(occurrence);}
-        let paint=art.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:[37,29],base:Some(PaintBase {image:image.clone(),offset:[3,5],policy:PaintBasePolicy::SourceProfile}),raster:Default::default(),operations:Arc::default()}).unwrap();
+        let paint=art.paint.insert(PortableId::random(),PaintSource {domain:[37,29],base:Some(PaintBase {image:image.clone(),offset:[3,5],policy:PaintBasePolicy::SourceProfile}),raster:Default::default(),operations:Arc::default()}).unwrap();
         let (manifest,backing)=captured(&art);assert_eq!(manifest.objects.values().filter(|r|r["type"]=="capy.image/1").count(),1);
         assert_eq!(manifest.objects[&art.occurrences.iter().next().unwrap().1]["type"],"capy.occurrence/3");
         let restored=reopen(&manifest,&backing).unwrap();let restored_image=&restored.paint.get(restored.paint.resolve(art.paint.id(paint).unwrap()).unwrap()).unwrap().base.as_ref().unwrap().image;

@@ -995,8 +995,9 @@ impl StoreResources {
     pub(crate) fn verify_opaque(&self,id:PortableId) {if !self.loaded.contains_key(&id) {self.opaque.lock().unwrap().insert(id);}}
     async fn prepare(&mut self,metadata:&serde_json::Value,budget:&crate::MemoryBudget,cancelled:&AtomicBool)->Result<(),super::session::OpenFailure> {
         let mut pending=Vec::new();let mut total=0u64;
+        let gray=super::legacy_color_mode::has_gray_tiles(metadata["objects"].as_array().into_iter().flatten().map(|object|&object["record"]));
         for record in metadata["resources"].as_array().ok_or("Missing stored resource records")? {
-            if record["type"]=="capy.raster-tile/1" && record["encoding"]=="capy.lz4-tile/1" {continue;}
+            if record["type"]=="capy.raster-tile/1" && record["encoding"]=="capy.lz4-tile/1" && !(gray && super::legacy_color_mode::is_gray_tile(record)) {continue;}
             if super::resources::stored_decode_bound(record)?.is_none() {continue;}
             let id:PortableId=record["id"].as_str().ok_or("Missing stored resource identity")?.parse().map_err(str::to_string)?;
             let location=self.locations.get(&id).ok_or("Missing stored resource location")?;

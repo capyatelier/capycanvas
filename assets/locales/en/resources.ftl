@@ -550,7 +550,8 @@ resources-layer-add-filter = Add Filter
 resources-layer-color-mode = Color mode
 resources-layer-color-full = Full color
 resources-layer-color-gray = Grayscale
-resources-layer-color-two-tone = Two-tone (black & white)
+resources-layer-color-two-tone = Two-tone
+resources-layer-color-threshold = Color threshold
 
 resources-filter-brightness-to-opacity = Brightness to Opacity
 resources-filter-paper = Paper

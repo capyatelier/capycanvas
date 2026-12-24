@@ -1,7 +1,6 @@
 use super::*;
-use crate::layer_tests::placement::{occurrence_id, paint, paint_document, paint_mut};
+use crate::layer_tests::placement::{occurrence_id, paint, paint_document};
 use crate::test_support::{view, wait_until};
-use layer_core::color::LayerColorMode;
 use layer_core::raster::TileKey;
 use layer_core::{BrushSnapshot, BrushTaper, DefaultBrushPreset, Document, TaperMode, default_brush};
 use layer_engine::{
@@ -101,13 +100,12 @@ fn tapered_strokes_keep_their_published_slices_when_updates_arrive_late() {
     };
     let fixed = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [2., 3.], ..Default::default() };
     let long = BrushTaper { mode: TaperMode::Proportional, proportional_shares: [0.5, 0.5], ..Default::default() };
-    for (name, mode, taper, opacity, base, events, cadence) in [
-        ("TwoTone loop", LayerColorMode::TwoTone, fixed, 1., false, stroke(1, 1_200, figure), 5),
-        ("forced repair", LayerColorMode::TwoTone, long, 1., false, stroke(1, 5_400, spiral), 32),
-        ("grouped opacity", LayerColorMode::default(), fixed, 0.6, true, stroke(100, 1_200, figure), 5),
+    for (name, taper, opacity, base, events, cadence) in [
+        ("fixed loop", fixed, 1., false, stroke(1, 1_200, figure), 5),
+        ("forced repair", long, 1., false, stroke(1, 5_400, spiral), 32),
+        ("grouped opacity", fixed, 0.6, true, stroke(100, 1_200, figure), 5),
     ] {
         let mut doc = paint_document(EXTENT, name);
-        paint_mut(&mut doc).color_mode = mode;
         let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
         doc.apply(select).unwrap();
         let mut brush = default_brush(DefaultBrushPreset::GPen);

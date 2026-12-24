@@ -549,7 +549,8 @@ resources-layer-add-filter = Filtre ekle
 resources-layer-color-mode = Renk modu
 resources-layer-color-full = Tam renk
 resources-layer-color-gray = Gri tonlama
-resources-layer-color-two-tone = İki ton (siyah ve beyaz)
+resources-layer-color-two-tone = İki ton
+resources-layer-color-threshold = Renk eşiği
 
 resources-filter-brightness-to-opacity = Parlaklığı opaklığa dönüştür
 resources-filter-paper = Kâğıt

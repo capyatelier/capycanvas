@@ -1,4 +1,4 @@
-struct Page { origin: vec2<u32>, extent: vec2<u32>, output: vec2<u32>, side: u32, clear: u32 }
+struct Page { origin: vec2<u32>, extent: vec2<u32>, output: vec2<u32>, side: u32, clear: u32, tone: u32 }
 @group(0) @binding(0) var<uniform> page: Page;
 @group(0) @binding(1) var pixels: texture_2d<f32>;
 @group(0) @binding(2) var reduced: texture_storage_2d<rgba32float, write>;
@@ -16,7 +16,7 @@ fn reduce(@builtin(workgroup_id) texel: vec3<u32>, @builtin(local_invocation_id)
         for (var x = thread.x; x < page.side; x += 8u) {
             let local = start + vec2(x, y);
             if page.clear == 0u && all(local < vec2(256u)) && all(page.origin + local < page.extent) {
-                let value = textureLoad(pixels, vec2<i32>(local), 0);
+                let value = color_tone(textureLoad(pixels, vec2<i32>(local), 0), page.tone, WORKING_LUMA);
                 sum += value;
                 if value.a > 0. { low = min(low, vec2(x, y)); high = max(high, vec2(x, y) + 1u); }
             }

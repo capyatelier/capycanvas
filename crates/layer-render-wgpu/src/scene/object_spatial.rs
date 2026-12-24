@@ -111,7 +111,7 @@ pub(in crate::scene) mod tests {
             let handle=art.objects.insert(PortableId::random(),object).unwrap();handles.push(handle);
             owners.push(art.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(handle),"Image")).unwrap());
         }
-        let paint=art.paint.insert(PortableId::random(),PaintSource {color_mode:Default::default(),domain:[256;2],raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
+        let paint=art.paint.insert(PortableId::random(),PaintSource {domain:[256;2],raster:Default::default(),base:None,operations:Arc::default()}).unwrap();
         let ink=art.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Paint(paint),"Ink")).unwrap();
         let stack=art.compositions.get(art.root).unwrap().result;let owner=owners[1];owners.push(ink);art.stacks.get_mut(stack).unwrap().entries=owners;
         (Document::from_artwork(art).unwrap(),owner,handles)

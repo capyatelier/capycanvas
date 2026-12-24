@@ -162,7 +162,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
                 fn operation_color(w:vec2<f32>,r:MaterialOutput)->vec4<f32> {{return {color};}}\n",
                 include_str!("paint_mix.wgsl"),
                 include_str!("material_transport.wgsl"), color=if dither {
-                    "working_clamp(layer_color(dither_color(w,r),WORKING_LUMA,style.color_mode.x,style.color_mode.y))"
+                    "working_clamp(dither_color(w,r))"
                 } else { "r.color" });
             if let Entries::Blend(blender)=entries {
                 if dither || scatter { source+=include_str!("material_cells.wgsl"); }
@@ -1645,11 +1645,11 @@ mod tests {
 
     #[test]
     fn blended_contacts_match_the_general_kernel_and_the_unskipped_evaluation() {
-        use crate::{layer_tests::{dab, page_bytes, preset_style, placement::{paint_document, paint_mut, target}}, test_support::{dab_batch, packet}};
-        use layer_core::{Point, Rect, StrokeId, color::LayerColorMode};
+        use crate::{layer_tests::{dab, page_bytes, preset_style, placement::{paint_document, target}}, test_support::{dab_batch, packet}};
+        use layer_core::{Point, Rect, StrokeId};
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Route { Stored, Unskipped, WriteOnly, General }
-        struct Case { name: &'static str, blend: BrushBlendMode, mode: LayerColorMode, locked: bool, opacity: f32, edged: bool,
+        struct Case { name: &'static str, blend: BrushBlendMode, locked: bool, opacity: f32, edged: bool,
             edge_params: [f32; 3], tight_damage: bool, end_stroke: bool,
             under: Option<Dab>, batches: Vec<Vec<Dab>>, covered: Option<[usize; 2]>, coverage_check: Option<([usize; 2], [usize; 2])> }
         let extent = [512, 256];
@@ -1678,13 +1678,13 @@ mod tests {
             vec![swept_dab([360., 128.], [420., 128.], 24., [0.35, 0.2, 0.65, 1.])],
             vec![swept_dab([48., 56.], [64., 56.], 18., [0.35, 0.2, 0.65, 1.])],
         ];
-        let plain = Case { name: "", blend: BrushBlendMode::Multiply, mode: LayerColorMode::FullColor, locked: false, opacity: 1., edged: false,
+        let plain = Case { name: "", blend: BrushBlendMode::Multiply, locked: false, opacity: 1., edged: false,
             edge_params: [0., 0., 0.], tight_damage: false, end_stroke: false,
             under: None, batches: Vec::new(), covered: None, coverage_check: None };
         let translucent = Some(at(256., 128., 90., 0.3, [0.2, 0.5, 0.3, 0.5]));
         let half_alpha_full = Some(at(256., 128., 300., 1., [0.3, 0.5, 0.4, 0.5]));
         let cases = [
-            Case { name: "grayscale overlap", mode: LayerColorMode::Grayscale, batches: stationary(64.5, 64.5, 16., [0.5625, 0., 0., 1.]),
+            Case { name: "overlap over clear", batches: stationary(64.5, 64.5, 16., [0.5625, 0., 0., 1.]),
                 covered: Some([64, 64]), ..plain },
             Case { name: "locked over partial alpha", locked: true, under: translucent,
                 batches: stationary(256.5, 128.5, 20., [0.6, 0.3, 0.1, 1.]), covered: Some([256, 128]), ..plain },
@@ -1706,8 +1706,7 @@ mod tests {
             let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
             if route == Route::WriteOnly { crate::test_support::write_only_dry_material(&mut r); }
             assert_eq!(r.pipelines.dry_material.in_place(), route != Route::WriteOnly, "{} {route:?}: storage path", case.name);
-            let mut document = paint_document(extent, case.name);
-            paint_mut(&mut document).color_mode = case.mode;
+            let document = paint_document(extent, case.name);
             let target = target(&document);
             let mut style = preset_style(layer_core::DefaultBrushPreset::GPen);
             (style.rendering.blend_mode, style.alpha_locked, style.opacity) = (case.blend, case.locked, case.opacity);

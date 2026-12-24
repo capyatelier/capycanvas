@@ -426,7 +426,6 @@ pub struct FillEdges {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum RasterOperationKind {
-    ColorMode(crate::color::LayerColorMode),
     ApplyMask,
     /// Replaces a mask's pixels with the operation coverage.
     Coverage,
@@ -526,7 +525,7 @@ impl RasterOperation {
         // coverage is a unit interval; native storage owns quantization/range.
         let color_ok = |c: &[f32; 4]| c.iter().all(|v| v.is_finite()) && (0.0..=1.0).contains(&c[3]);
         let valid = match &self.kind {
-            RasterOperationKind::ColorMode(_) | RasterOperationKind::ApplyMask | RasterOperationKind::Erase { .. } => self.placement == Affine::IDENTITY,
+            RasterOperationKind::ApplyMask | RasterOperationKind::Erase { .. } => self.placement == Affine::IDENTITY,
             RasterOperationKind::Coverage => {
                 self.placement == Affine::IDENTITY
                     && self.coverage.use_.offset == [0; 2]
@@ -1715,7 +1714,7 @@ mod organization_tests {
             .paint
             .insert(
                 PortableId::random(),
-                PaintSource { color_mode:Default::default(), domain: [64; 2], raster: Default::default(), base: None, operations: Arc::default() },
+                PaintSource { domain: [64; 2], raster: Default::default(), base: None, operations: Arc::default() },
             )
             .unwrap();
         let before = doc.clone();

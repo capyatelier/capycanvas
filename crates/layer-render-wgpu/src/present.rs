@@ -4448,7 +4448,7 @@ mod tests {
                 let damage = operation.bounds(extent);
                 document.apply(document.delete_layers_edit(&[owner]).unwrap()).unwrap();
                 let (_, target) = crate::layer_tests::placement::append_paint(&mut document, "Retained copy", layer_core::PaintSource {
-                    color_mode: Default::default(), domain: extent, raster: layer_core::raster::RasterRevision::pending(), base: None,
+                    domain: extent, raster: layer_core::raster::RasterRevision::pending(), base: None,
                     operations: std::sync::Arc::new(vec![operation]),
                 });
                 assert_eq!(crate::source_access::pending_bakes(document.scene()).count(), 1);

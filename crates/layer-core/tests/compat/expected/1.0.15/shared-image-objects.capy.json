@@ -118,7 +118,6 @@
               5
             ]
           },
-          "color_mode": "full_color",
           "domain": {
             "size": [
               512,
@@ -141,7 +140,6 @@
             ],
             "policy": "working_pixels"
           },
-          "color_mode": "full_color",
           "domain": {
             "size": [
               512,

@@ -94,7 +94,7 @@ fn photo_thumbnail_batches_survive_interleaved_layers_edits_and_discarded_comman
             data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [x, 0] },
                 RasterTile::backed(TileBlob::encode(color.paint_descriptor(), &pixels.repeat(256 * 256)).unwrap()));
         }
-        PaintSource { color_mode: Default::default(), domain: extent, base: Some(layer_core::authored::PaintBase::new((source.clone()).into())), raster: RasterRevision::backed(data), operations: Arc::default() }
+        PaintSource { domain: extent, base: Some(layer_core::authored::PaintBase::new((source.clone()).into())), raster: RasterRevision::backed(data), operations: Arc::default() }
     };
     let mut artwork = Artwork::new(extent).unwrap();
     artwork.compositions.get_mut(artwork.root).unwrap().color = color;
@@ -158,7 +158,7 @@ fn a_photo_thumbnail_keeps_only_its_last_batch_of_original_tiles_decoded() {
     artwork.compositions.get_mut(artwork.root).unwrap().color = color;
     let (_, target) = crate::test_support::add_paint(&mut artwork, "photo", extent);
     let SourceTarget::Paint(handle) = target else { unreachable!() };
-    *artwork.paint.get_mut(handle).unwrap() = PaintSource { color_mode: Default::default(), domain: extent,
+    *artwork.paint.get_mut(handle).unwrap() = PaintSource { domain: extent,
         base: Some(layer_core::authored::PaintBase::new(photo(extent).into())), raster: RasterRevision::backed(RasterData::default()), operations: Arc::default() };
     let document = Document::from_artwork(artwork).unwrap();
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();

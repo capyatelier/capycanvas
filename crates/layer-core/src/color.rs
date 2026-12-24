@@ -18,12 +18,27 @@ pub mod histogram;
 pub mod hdr;
 pub use half::f16;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ColorReduction { Grayscale, TwoTone(TwoTone) }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TwoTone {
+    pub threshold: f32,
+    pub alpha_threshold: f32,
+    pub colors: TwoToneColors,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LayerColorMode { #[default] FullColor, Grayscale, TwoTone }
-impl LayerColorMode {
-    pub fn descriptor(self, color: DocumentColor) -> PixelDescriptor {
-        PixelDescriptor { channels: if self == Self::FullColor { 4 } else { 2 }, ..color.paint_descriptor() }
+pub enum TwoToneColors { BlackWhite, Black, White }
+impl Default for TwoTone {
+    fn default() -> Self { Self { threshold: 0.5, alpha_threshold: 0.5, colors: TwoToneColors::BlackWhite } }
+}
+impl ColorReduction {
+    pub fn validate(self) -> Result<(), &'static str> {
+        match self {
+            Self::TwoTone(t) if ![t.threshold, t.alpha_threshold].iter().all(|v| (0.0..=1.0).contains(v)) => Err("Invalid Two-tone threshold"),
+            _ => Ok(()),
+        }
     }
 }
 

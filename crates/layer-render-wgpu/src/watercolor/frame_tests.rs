@@ -2,7 +2,7 @@ use super::wet::{Gpu, Timing, Watermark, EPSILON, STALEST};
 use crate::layer_tests::{batch, dab, placement::{paint, paint_document, paint_mut, set_source, target}};
 use crate::test_support::{float_pixels, packet, submit_ready};
 use crate::WgpuRasterizer;
-use layer_core::{color::LayerColorMode, raster::{RasterPlane, RasterRevision}, BrushExecution, DefaultBrushPreset, Document, Point, Selection, SourceTarget, StrokeId, StrokeTool};
+use layer_core::{raster::{RasterPlane, RasterRevision}, BrushExecution, DefaultBrushPreset, Document, Point, Selection, SourceTarget, StrokeId, StrokeTool};
 use layer_render::{CanvasRenderer, DabBatch, DabStyle, FramePacket};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -513,9 +513,8 @@ fn a_display_rate_switch_keeps_the_steps_bind_groups() {
         "display rate switches rebuild no step bind groups");
 }
 
-fn settled_wash(r: &mut WgpuRasterizer, name: &str, mode: LayerColorMode) -> (Document, SourceTarget) {
+fn settled_wash(r: &mut WgpuRasterizer, name: &str) -> (Document, SourceTarget) {
     let mut layer = paint_document(EXTENT, name);
-    paint_mut(&mut layer).color_mode = mode;
     draw(r, &mut layer, drying(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
     until(r, &layer, "the wash settles", |r| settled(r, target));
@@ -539,7 +538,7 @@ fn written(r: &WgpuRasterizer, target: SourceTarget, tile: [u32; 2]) -> bool { r
 #[test]
 fn a_tile_changed_below_epsilon_is_skipped_and_written_within_the_staleness_cap() {
     let mut r = pinned_renderer(Default::default()).unwrap();
-    let (layer, target) = settled_wash(&mut r, "sub-epsilon change", LayerColorMode::FullColor);
+    let (layer, target) = settled_wash(&mut r, "sub-epsilon change");
     let tile = [0, 0];
     step_with(&mut r, &layer, target, true, only(tile, EPSILON, 0));
     assert!(written(&r, target, tile), "a change of epsilon is written in its frame");
@@ -583,7 +582,7 @@ fn a_faint_due_tile_is_written_eight_frames_after_it_falls_due_while_strong_tile
 #[test]
 fn a_change_at_a_tile_border_writes_the_neighbour_it_reaches() {
     let mut r = pinned_renderer(Default::default()).unwrap();
-    let (layer, target) = settled_wash(&mut r, "border change", LayerColorMode::FullColor);
+    let (layer, target) = settled_wash(&mut r, "border change");
     step_with(&mut r, &layer, target, true, |_| (EPSILON, 0));
     step_with(&mut r, &layer, target, true, only([0, 0], EPSILON, 1));
     assert!(written(&r, target, [0, 0]) && written(&r, target, [1, 0]), "the east border flag writes the east neighbour");
@@ -593,7 +592,7 @@ fn a_change_at_a_tile_border_writes_the_neighbour_it_reaches() {
 #[test]
 fn steps_not_yet_sampled_count_toward_a_tiles_change() {
     let mut r = pinned_renderer(Default::default()).unwrap();
-    let (layer, target) = settled_wash(&mut r, "unsampled steps", LayerColorMode::FullColor);
+    let (layer, target) = settled_wash(&mut r, "unsampled steps");
     let tile = [0, 0];
     step_with(&mut r, &layer, target, true, only(tile, EPSILON, 0));
     step_with(&mut r, &layer, target, true, only(tile, EPSILON / 2., 0));
@@ -605,7 +604,7 @@ fn steps_not_yet_sampled_count_toward_a_tiles_change() {
 #[test]
 fn a_capture_after_skipped_writes_saves_the_exact_projection() {
     let mut r = pinned_renderer(Default::default()).unwrap();
-    let (mut layer, target) = settled_wash(&mut r, "capture after skips", LayerColorMode::FullColor);
+    let (mut layer, target) = settled_wash(&mut r, "capture after skips");
     step_with(&mut r, &layer, target, true, only([0, 0], EPSILON, 0));
     step_with(&mut r, &layer, target, true, only([0, 0], EPSILON / 64., 0));
     assert!(!written(&r, target, [0, 0]), "the gate skips a change below epsilon");
@@ -614,20 +613,6 @@ fn a_capture_after_skipped_writes_saves_the_exact_projection() {
     idle(&mut r, &layer);
     assert!(r.wet.flushed(target, &root) && stale(&r, target) == 0, "the capture writes every tile at the projection");
     holds_its_wash(&layer, EXTENT, &wet_pixels(&r, target));
-}
-
-#[test]
-fn a_two_tone_layer_writes_every_changed_tile() {
-    let mut r = pinned_renderer(Default::default()).unwrap();
-    let (layer, target) = settled_wash(&mut r, "two-tone changes", LayerColorMode::TwoTone);
-    for _ in 0..8 { r.wet.timed(1_000_000_000, Gpu::Missing); }
-    let (budget, tiles) = (r.wet.budget() as u64, r.wet.target(target).unwrap().layer.tiles().count() as u64);
-    assert!(tiles > budget, "late frames leave fewer writes than the wash has tiles");
-    step_with(&mut r, &layer, target, true, only([0, 0], EPSILON / 64., 0));
-    let mut frames = 1;
-    while stale(&r, target) > 0 && frames < STALEST { idle(&mut r, &layer); frames += 1; }
-    assert_eq!(stale(&r, target), 0, "a two-tone wash writes every tile its step changed");
-    assert!(frames <= tiles.div_ceil(budget), "it writes them as its budget allows, not at the staleness cap: {frames} frames");
 }
 
 #[test]
@@ -1183,28 +1168,20 @@ fn a_transform_prepared_over_a_live_wash_is_not_adopted_before_the_wash_hands_of
 }
 
 #[test]
-fn the_bake_keeps_alpha_lock_and_the_layer_colour_mode() {
-    for (name, mode, locked, base) in [("transparent", LayerColorMode::FullColor, true, None), ("partly opaque", LayerColorMode::FullColor, true, Some(128)),
-        ("grayscale", LayerColorMode::Grayscale, false, None), ("two-tone", LayerColorMode::TwoTone, false, None)] {
+fn the_bake_keeps_alpha_lock() {
+    for (name, base) in [("transparent", None), ("partly opaque", Some(128))] {
         let mut r = pinned_renderer(Default::default()).unwrap();
         let mut layer = paint_document(EXTENT, name);
         if let Some(alpha) = base { set_source(&mut layer, layer_core::color::source::rgba8_source(EXTENT, |_, _| [200, 200, 200, alpha])); }
-        paint_mut(&mut layer).color_mode = mode;
         idle(&mut r, &layer);
         let mut style = wash();
-        style.alpha_locked = locked;
+        style.alpha_locked = true;
         let contact = ink([200., 200.], 60., [0.01, 0.01, 0.6, 1.]);
         held_mark(&mut r, &layer, EXTENT, contact, stroke_of(&layer, style, 1, &contact), true);
         let pixels: Vec<_> = wet_pixels(&r, target(&layer)).into_values().flatten().collect();
         let base = base.map_or(0., |alpha| f32::from(alpha) / 255.);
-        match (mode, locked) {
-            (LayerColorMode::FullColor, true) => {
-                assert!(pixels.iter().all(|pixel| (pixel[3] - base).abs() < 0.003), "{name}: alpha lock keeps the layer's alpha");
-                if base > 0. { assert!(pixels.iter().any(|pixel| (pixel[2] - pixel[0]).abs() > 0.01), "{name}: the wash recolours the layer"); }
-            }
-            (LayerColorMode::Grayscale, _) => assert!(pixels.iter().any(|pixel| pixel[3] > 0.) && pixels.iter().all(|pixel| (pixel[0] - pixel[1]).abs() < 1e-5 && (pixel[1] - pixel[2]).abs() < 1e-5), "{name}"),
-            _ => assert!(pixels.iter().any(|pixel| pixel[3] > 0.) && pixels.iter().all(|pixel| [0., 1.].contains(&pixel[3]) && pixel[..3].iter().all(|c| *c == 0. || *c == pixel[3])), "{name}"),
-        }
+        assert!(pixels.iter().all(|pixel| (pixel[3] - base).abs() < 0.003), "{name}: alpha lock keeps the layer's alpha");
+        if base > 0. { assert!(pixels.iter().any(|pixel| (pixel[2] - pixel[0]).abs() > 0.01), "{name}: the wash recolours the layer"); }
     }
 }
 
@@ -1410,7 +1387,7 @@ fn fill_saved_tiles(layer: &mut Document, count: usize) -> layer_core::authored:
     let tile = RasterTile::backed(TileBlob::encode(descriptor, &vec![0; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap());
     let side = layer_core::MAX_EXTENT / TILE_SIZE;
     let tiles = (0..count as u32).map(|index| (TileKey { plane: RasterPlane::Color, coordinate: [index % side, index / side] }, tile.clone())).collect();
-    layer.artwork.paint.insert(layer_core::authored::PortableId::random(), layer_core::authored::PaintSource { color_mode: Default::default(),
+    layer.artwork.paint.insert(layer_core::authored::PortableId::random(), layer_core::authored::PaintSource {
         domain: [layer_core::MAX_EXTENT; 2], raster: RasterRevision::backed(RasterData { tiles, watercolor: None }), base: None, operations: Default::default() }).unwrap()
 }
 
@@ -1452,7 +1429,7 @@ fn growth_counts_the_native_bytes_of_every_wash_captured_with_it() {
         submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
     }
     let held: BTreeMap<_, std::collections::BTreeSet<_>> = [first, second].map(|target| (target, r.wet.target(target).unwrap().layer.tiles().collect())).into();
-    let page = |tile| r.native_key_bytes(layer.scene(), first, TileKey { plane: RasterPlane::Color, coordinate: tile });
+    let page = |tile| r.native_key_bytes(TileKey { plane: RasterPlane::Color, coordinate: tile });
     let mut room = r.growth_room(packet(layer.scene(), EXTENT), &held);
     assert_eq!(MAX_PUBLICATION_BYTES - room.bytes, page([0, 0]) * held.values().map(|tiles| tiles.len() as u64).sum::<u64>(),
         "the ceiling holds the native pages of both washes, which are captured together");
@@ -1471,7 +1448,7 @@ fn growth_counts_the_native_bytes_of_every_output_its_frame_captures() {
     layer.artwork.paint.get_mut(handle).unwrap().raster = RasterRevision::pending();
     let red = ink([400., 400.], 30., [1., 0., 0., 1.]);
     let stroke = DabBatch { target: other, ..stroke_of(&layer, dry(), 2, &red) };
-    let page = r.native_key_bytes(layer.scene(), wet, TileKey { plane: RasterPlane::Color, coordinate: [0, 0] });
+    let page = r.native_key_bytes(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] });
     let room = r.growth_room(FramePacket { dabs: &[red], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), EXTENT) }, &held);
     assert_eq!(MAX_PUBLICATION_BYTES - room.bytes, page * (held[&wet].len() as u64 + 1), "the ceiling holds the new tile of a stroke captured in the same frame");
 }
@@ -1481,7 +1458,7 @@ fn beside_the_wash(r: &mut WgpuRasterizer, name: &str) -> (Document, SourceTarge
     let contact = blue([200., 200.], 60.);
     held_mark(r, &layer, EXTENT, contact, stroke_of(&layer, wash(), 1, &contact), true);
     let wet = target(&layer);
-    let other = crate::layer_tests::placement::append_paint(&mut layer, "Dry", layer_core::authored::PaintSource { domain: EXTENT, color_mode: Default::default(),
+    let other = crate::layer_tests::placement::append_paint(&mut layer, "Dry", layer_core::authored::PaintSource { domain: EXTENT,
         raster: Default::default(), base: None, operations: Default::default() }).1;
     idle(r, &layer);
     (layer, wet, other)
@@ -1549,7 +1526,7 @@ fn an_idle_retouch_reference_cache_leaves_its_flowing_reference_its_paced_writes
 fn a_fill_preview_leases_the_layers_its_edges_read_and_its_preflight_no_others() {
     let mut r = pinned_renderer(Default::default()).unwrap();
     let (mut layer, wet, other) = beside_the_wash(&mut r, "fill beside a wash");
-    let lines = crate::layer_tests::placement::append_paint(&mut layer, "Lines", layer_core::authored::PaintSource { domain: EXTENT, color_mode: Default::default(),
+    let lines = crate::layer_tests::placement::append_paint(&mut layer, "Lines", layer_core::authored::PaintSource { domain: EXTENT,
         raster: Default::default(), base: None, operations: Default::default() }).1;
     idle(&mut r, &layer);
     r.set_fill_preview(Some(fill_reading(&layer, other, wet)));
@@ -1750,7 +1727,7 @@ fn stationary_painted_neighbour_matches_forced_bake_after_border_strip_update() 
         let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
         let mut uploads = crate::Uploads::new(&r.device, 4096);
         let base = r.wet.target(target).unwrap().state.bases.get(&tile).and_then(Option::as_ref).map(|base| &base.view);
-        probe.bake(&mut encoder, &mut uploads, tile, base, &out.create_view(&Default::default()), super::Finish::default()).unwrap();
+        probe.bake(&mut encoder, &mut uploads, tile, base, &out.create_view(&Default::default()), false).unwrap();
         uploads.finish(&encoder);
         encoder.submit(&r.queue);
         crate::test_support::complete_device(&r.device);
@@ -3843,7 +3820,7 @@ fn separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_s
                     let out = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
                     let mut benc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
                     let mut bupl = crate::Uploads::new(&r.device, 4096);
-                    r.wet.target_mut(target).unwrap().layer.bake(&mut benc, &mut bupl, tile, None, &out.create_view(&Default::default()), super::Finish::default()).unwrap();
+                    r.wet.target_mut(target).unwrap().layer.bake(&mut benc, &mut bupl, tile, None, &out.create_view(&Default::default()), false).unwrap();
                     bupl.finish(&benc);
                     benc.submit(&r.queue).unwrap();
                     crate::test_support::complete_device(&r.device);
@@ -3855,7 +3832,7 @@ fn separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_s
         let right_out = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
         let mut benc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
         let mut bupl = crate::Uploads::new(&r.device, 4096);
-        r.wet.target_mut(target).unwrap().layer.bake(&mut benc, &mut bupl, [3, 0], None, &right_out.create_view(&Default::default()), super::Finish::default()).unwrap();
+        r.wet.target_mut(target).unwrap().layer.bake(&mut benc, &mut bupl, [3, 0], None, &right_out.create_view(&Default::default()), false).unwrap();
         bupl.finish(&benc);
         benc.submit(&r.queue).unwrap();
         crate::test_support::complete_device(&r.device);
@@ -4031,7 +4008,7 @@ fn a_wide_rigger_matches_a_full_bake_across_the_seam_before_the_first_tick() {
         let forced_tex = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
         let forced_view = forced_tex.create_view(&Default::default());
         crate::test_support::submit_encoded(&mut r, |r, enc| {
-            r.wet.target_mut(target).unwrap().layer.bake(enc, &mut r.uploads, tile, None, &forced_view, super::Finish::default()).unwrap();
+            r.wet.target_mut(target).unwrap().layer.bake(enc, &mut r.uploads, tile, None, &forced_view, false).unwrap();
         });
         let forced = float_pixels(&r, &forced_tex);
         if tile == [0, 0] {
@@ -4156,7 +4133,7 @@ fn native_wet_history_rewinds_two_captured_stroke_boundaries_and_refuses_optiona
     let mut doc = paint_document(extent, "wet history");
     let a = target(&doc);
     let (_, b) = crate::layer_tests::placement::append_paint(&mut doc, "independent wash", layer_core::authored::PaintSource {
-        domain: extent, color_mode: Default::default(), raster: Default::default(), base: None, operations: Default::default(),
+        domain: extent, raster: Default::default(), base: None, operations: Default::default(),
     });
     let mut editor = Editor::new(doc);
     let mark = |r: &mut WgpuRasterizer, doc: &Document, target, id, contact| {
@@ -4863,7 +4840,7 @@ fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
         let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
         let mut uploads = crate::Uploads::new(&r.device, 4096);
         let base = r.wet.target(tgt).unwrap().state.bases.get(&tile).and_then(Option::as_ref).map(|base| &base.view);
-        probe.bake(&mut encoder, &mut uploads, tile, base, &out.create_view(&Default::default()), super::Finish::default()).unwrap();
+        probe.bake(&mut encoder, &mut uploads, tile, base, &out.create_view(&Default::default()), false).unwrap();
         uploads.finish(&encoder);
         encoder.submit(&r.queue);
         crate::test_support::complete_device(&r.device);

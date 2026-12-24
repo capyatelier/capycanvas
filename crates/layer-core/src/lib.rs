@@ -2237,7 +2237,7 @@ impl Document {
             .paint
             .insert(
                 PortableId::random(),
-                PaintSource { color_mode: Default::default(),
+                PaintSource {
                     domain: [width, height],
                     raster: Default::default(),
                     base: None,
@@ -2380,10 +2380,10 @@ impl Document {
                 ))?;
         if let Edit::SetRaster { target, revision } = &edit {
             if let Some(Ok(data)) = revision.try_data() {
-                data.validate_index_mode(
+                data.validate_index(
                     self.scene().target_extent(*target),
                     matches!(target, SourceTarget::Coverage(_)),
-                    self.composition().color, self.scene().color_mode(*target),
+                    self.composition().color,
                 )
                 .map_err(DocumentError::InvalidArtwork)?;
                 if data.tiles.values().any(|tile|tile.try_backing().is_some_and(|tile|tile.is_ok_and(|tile|self.scene_index.has_authored_id(tile.resource_id())))) {
@@ -2591,6 +2591,10 @@ impl Document {
         if o.alpha_locked && !matches!(o.content, OccurrenceContent::Paint(_)) {
             return Err(invalid("Only paint layers lock transparency"));
         }
+        if let Some(reduction) = o.color_reduction {
+            if !matches!(o.content, OccurrenceContent::Paint(_)) { return Err(invalid("Only paint layers have a color mode")); }
+            reduction.validate().map_err(invalid)?;
+        }
         if o.blend == LayerBlend::PassThrough && !matches!(o.content, OccurrenceContent::Stack(_)) {
             return Err(invalid("Only groups can use Pass Through"));
         }
@@ -2676,7 +2680,7 @@ impl Document {
             extent(s.domain)?;
             if let Some(base) = &s.base {base.validate(s.domain,color).map_err(DocumentError::InvalidArtwork)?;}
             if let Some(Ok(data)) = s.raster.try_data() {
-                data.validate_index_mode(s.domain, false, color, s.color_mode)
+                data.validate_index(s.domain, false, color)
                     .map_err(DocumentError::InvalidArtwork)?;
             }
             for operation in s.operations.iter() {
@@ -2795,7 +2799,7 @@ impl Edit {
             Self::Guides(_)|Self::Output(_)|Self::SavedSelection(_)|Self::ImportReport(_)|Self::ImportNote(_)=>false,
             Self::Working(w)=>w.inspect_mask!=document.working.inspect_mask,
             Self::Composition(c)=>c.value.as_ref().zip(document.artwork.compositions.get(c.handle)).is_none_or(|(a,b)|a.size!=b.size||a.color!=b.color||a.blend!=b.blend||a.result!=b.result),
-            Self::Occurrence(c)=>c.value.as_ref().zip(document.artwork.occurrences.get(c.handle)).is_none_or(|(a,b)|a.content!=b.content||a.visible!=b.visible||a.opacity!=b.opacity||a.blend!=b.blend||a.attachment!=b.attachment||a.offset!=b.offset||a.mask!=b.mask),
+            Self::Occurrence(c)=>c.value.as_ref().zip(document.artwork.occurrences.get(c.handle)).is_none_or(|(a,b)|a.content!=b.content||a.visible!=b.visible||a.opacity!=b.opacity||a.blend!=b.blend||a.color_reduction!=b.color_reduction||a.attachment!=b.attachment||a.offset!=b.offset||a.mask!=b.mask),
             Self::Effect(c)=>c.value.as_ref().zip(document.artwork.effects.get(c.handle)).is_none_or(|(a,b)|!paper::same_composite(b,a)),
             Self::Batch(es)=>{
                 let mut current=document.clone();

@@ -22,6 +22,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         let preview = composition_pixel(source_preview, p + region.source_origin);
         color = preview + color * (1. - preview.a);
     }
+    color = color_tone(color, region.tone, WORKING_LUMA);
     if (region.flags & 1024u) != 0u { color = working_encode(color); }
     if region.opacity.x!=1. {color *= region.opacity.x;}
     if (region.flags & 4096u) != 0u {

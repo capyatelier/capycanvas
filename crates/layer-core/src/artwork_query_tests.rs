@@ -553,13 +553,14 @@ fn object_query_identity_reuses_shared_roots_but_tracks_rebound_owners_and_chang
 }
 
 #[test]
-fn frozen_queries_detect_paint_color_mode_changes_without_raster_changes() {
+fn frozen_queries_detect_color_reductions_without_raster_changes() {
+    use crate::color::{ColorReduction,TwoTone};
     let doc=document();
     let target=fixture::target(&doc,"Ink");
-    let SourceTarget::Paint(handle)=target else {panic!("paint")};
+    let handle=doc.scene().source_owner(target).unwrap();
     let requests=[ArtworkSource::Visible,ArtworkSource::Source(target)].map(|source|ArtworkSampleRequest::new(&doc,source,[7.5,9.5],5));
-    for mode in [crate::color::LayerColorMode::Grayscale,crate::color::LayerColorMode::TwoTone] {
-        let mut changed=doc.clone();change_paint(&mut changed,handle,|paint|paint.color_mode=mode);
+    for reduction in [ColorReduction::Grayscale,ColorReduction::TwoTone(TwoTone::default())] {
+        let mut changed=doc.clone();change_occurrence(&mut changed,handle,|occurrence|occurrence.color_reduction=Some(reduction));
         for request in &requests {assert!(!request.matches_artwork(&changed));}
     }
 }
