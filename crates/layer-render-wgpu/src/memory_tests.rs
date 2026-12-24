@@ -1784,6 +1784,21 @@ fn a_refused_display_unit_searches_for_room_once_per_batch_and_rechecks_without_
 }
 
 #[test]
+fn a_trim_stopped_by_this_frames_demand_runs_again_next_frame_without_asking_for_one() {
+    let mut r=renderer(Default::default(),layer_core::DeviceMemoryFacts {budget_bytes:Some(1<<30),..Default::default()}).unwrap();
+    let shown=r.scene_tiers.display.heap().lease(&Default::default());
+    let held=r.admit_display(None,crate::residency::Class::Visible,256*MIB,crate::frame_demand::Allowance::Fresh).unwrap();
+    shown.offer(256*MIB,0);shown.stamp(crate::residency::Class::Visible);
+    let other=pin_the_free_device(&r);
+    r.memory.invalidate_limits();r.refresh_memory_limits();
+    assert!(!shown.evicted() && r.scene_tiers.display.used()>r.memory.retention_limit());
+    assert!(!r.retention_above_grant(),"a trim that found nothing to release asks for no frame");
+    r.end_frame_memory();r.refresh_memory_limits();
+    assert!(shown.evicted(),"the next frame releases what the last one used");
+    drop(held);drop(shown.take_batch());drop(other);
+}
+
+#[test]
 fn an_over_grant_display_admission_marks_undemanded_victims_before_its_overdraft() {
     let r=legacy_scene_renderer(Default::default());
     r.memory.display.handle.report(MemoryReport {demand_gpu_bytes:1,..Default::default()});

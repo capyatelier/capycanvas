@@ -95,7 +95,7 @@ pub(super) struct Memory {
     target: std::cell::Cell<u64>,
     refused: std::cell::Cell<u64>,
     lane: std::cell::RefCell<Lane>,
-    trimmed: std::cell::Cell<Option<[u64; 2]>>,
+    trimmed: std::cell::Cell<Option<[u64; 3]>>,
     reclaiming: std::cell::RefCell<Option<(u64, crate::residency::Batch)>>,
     retired: std::cell::Cell<Option<[u64; 2]>>,
     wake: WakeSlot,
@@ -392,7 +392,7 @@ impl WgpuRasterizer {
                 self.memory.invalidate_limits();self.publish_memory();self.refresh_memory_limits();Err(blocked)
             },
             Err(blocked)=>{
-                let trimmed=if self.retention_above_grant() || self.victims_marked() {
+                let trimmed=if self.trim_due() || self.victims_marked() {
                     let granted=self.settle_display_trim();
                     crate::residency::Batch::joined(trimmed.into_iter().chain(granted))
                 } else {trimmed};
@@ -433,7 +433,7 @@ impl WgpuRasterizer {
             self.retire_victims(scene.as_deref_mut(),cache.as_mut(),&mut encoder);
             self.scene=scene;self.scale_display=cache;
             if encoder.has_work() {self.last_submission=encoder.submit(&self.queue);}
-            self.memory.trimmed.set(Some([self.memory.retention_limit(),self.scene_tiers.display.used()]));
+            self.record_trim();
         }
         trimmed
     }
@@ -602,7 +602,7 @@ impl WgpuRasterizer {
         self.settle_reclaim(scene.as_deref(),cache.as_deref());
         self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);
         self.memory.flush_external_reports();
-        if !self.memory.apply_limits(self.memory.grants()) && !self.memory.overdrawn() && !self.retention_above_grant() {self.answer_reclaim(reclaim,None,encoder,scene.as_deref(),cache.as_deref());return;}
+        if !self.memory.apply_limits(self.memory.grants()) && !self.memory.overdrawn() && !self.trim_due() {self.answer_reclaim(reclaim,None,encoder,scene.as_deref(),cache.as_deref());return;}
         let composition=self.composition_with(scene.as_deref(),cache.as_deref());
         self.memory.sync_report(Kind::Scene,self.display_memory_report(scene.as_deref(),composition));
         let raster=self.raster_memory_report();self.memory.sync_report(Kind::RasterPool,raster);
@@ -627,7 +627,7 @@ impl WgpuRasterizer {
         self.memory.sync_report(Kind::RasterPool,self.raster_memory_report());
         let extra=self.retention_above_grant().then(||self.trim_display_to_grant(scene.as_deref())).flatten();
         if self.victims_marked() {self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);}
-        self.memory.trimmed.set(Some([self.memory.retention_limit(),self.scene_tiers.display.used()]));
+        self.record_trim();
         let trimmed=crate::residency::Batch::joined(trimmed.into_iter().chain(extra));
         if self.warm.is_none() {self.memory.carry_overdraft(self.scene_tiers.display.used());}
         self.answer_reclaim(reclaim,trimmed,encoder,scene.as_deref(),cache.as_deref());
@@ -652,7 +652,7 @@ impl WgpuRasterizer {
         self.memory.flush_external_reports();
         let display=&self.scene_tiers.display;
         display.heap().pending()!=0 || self.victims_marked() || self.memory.retired.get()!=Some([display.heap().epoch(),display.floor()])
-            || self.memory.limits_changed() || self.memory.overdrawn() || self.retention_above_grant() || self.reclaim_due()
+            || self.memory.limits_changed() || self.memory.overdrawn() || self.trim_due() || self.reclaim_due()
     }
     fn retire_victims(&mut self,scene:Option<&mut scene::Scene>,cache:Option<&mut scene::scale::Cache>,encoder:&mut submission::CommandEncoder)->bool {
         let floor=self.scene_tiers.display.floor();
@@ -735,7 +735,7 @@ impl WgpuRasterizer {
             trimmed=crate::residency::Batch::joined(trimmed.into_iter().chain(step));
             if display.used()==before || self.memory.retention_limit()>=grant {break;}
         }
-        self.memory.trimmed.set(Some([self.memory.retention_limit(),display.used()]));
+        self.record_trim();
         trimmed
     }
     fn trim_display_by(&self,scene:Option<&scene::Scene>,excess:u64)->Option<crate::residency::Batch> {
@@ -746,9 +746,17 @@ impl WgpuRasterizer {
         if display.used()<before {self.memory.display.publish(self.display_memory_report(scene,self.composition_memory(scene)));}
         crate::residency::Batch::joined(display.heap().retiring().into_iter().chain(released))
     }
+    fn record_trim(&self) {
+        let display=&self.scene_tiers.display;
+        self.memory.trimmed.set(Some([self.memory.retention_limit(),display.used(),display.heap().epoch()]));
+    }
     pub(crate) fn retention_above_grant(&self)->bool {
         let (grant,used)=(self.memory.retention_limit(),self.scene_tiers.display.used());
-        used>grant && self.memory.trimmed.get().is_none_or(|[at,trimmed]|grant<at || used>trimmed)
+        used>grant && self.memory.trimmed.get().is_none_or(|[at,trimmed,_]|grant<at || used>trimmed)
+    }
+    fn trim_due(&self)->bool {
+        let display=&self.scene_tiers.display;
+        self.retention_above_grant() || display.used()>self.memory.retention_limit() && self.memory.trimmed.get().is_some_and(|[.., epoch]|epoch!=display.heap().epoch())
     }
     pub(crate) fn admit_display(&self,scene:Option<&scene::Scene>,class:crate::residency::Class,bytes:u64,allowance:crate::frame_demand::Allowance)->Result<crate::residency::Reservation,crate::residency::Blocked> {
         self.admit_tier(scene,&self.scene_tiers.display,class,bytes,allowance)
