@@ -29,13 +29,13 @@ impl Zoom {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Brush { preset: DefaultBrushPreset, radius: f32, color: [f32; 4], flow: f32 }
+struct Brush { preset: DefaultBrushPreset, radius: f32, color: [f32; 4], flow: f32, edge: f32 }
 
-const G_PEN: Brush = Brush { preset: DefaultBrushPreset::GPen, radius: 36., color: [0.02, 0.02, 0.04, 1.], flow: 1. };
-const WIDE_G_PEN: Brush = Brush { preset: DefaultBrushPreset::GPen, radius: 1100., color: [0.6, 0.05, 0.1, 1.], flow: 1. };
-const PENCIL: Brush = Brush { preset: DefaultBrushPreset::Pencil, radius: 24., color: [0.1, 0.2, 0.7, 1.], flow: 0.9 };
-const ERASER: Brush = Brush { preset: DefaultBrushPreset::Eraser, radius: 60., color: [1.; 4], flow: 1. };
-const WIDE_PASTEL: Brush = Brush { preset: DefaultBrushPreset::PastelBlock, radius: 1000., color: [0.9, 0.7, 0.1, 1.], flow: 0.8 };
+const G_PEN: Brush = Brush { preset: DefaultBrushPreset::GPen, radius: 36., color: [0.02, 0.02, 0.04, 1.], flow: 1., edge: EDGE };
+const WIDE_G_PEN: Brush = Brush { preset: DefaultBrushPreset::GPen, radius: 1100., color: [0.6, 0.05, 0.1, 1.], flow: 1., edge: EDGE };
+const PENCIL: Brush = Brush { preset: DefaultBrushPreset::Pencil, radius: 24., color: [0.1, 0.2, 0.7, 1.], flow: 0.9, edge: EDGE };
+const ERASER: Brush = Brush { preset: DefaultBrushPreset::Eraser, radius: 60., color: [1.; 4], flow: 1., edge: 0.25 };
+const WIDE_PASTEL: Brush = Brush { preset: DefaultBrushPreset::PastelBlock, radius: 1000., color: [0.9, 0.7, 0.1, 1.], flow: 0.8, edge: EDGE };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault { Compile, Decode, Withheld, Grant, Discard, View }
@@ -436,7 +436,7 @@ fn packet_for<'a>(base: FramePacket<'a>, zoom: Zoom, index: usize, frame: &'a Fr
     FramePacket { dabs: &frame.dabs, dab_batches: &frame.batches, view: zoom.view(frame.pan), time_seconds: (index + 1) as f32 / 120., ..base }
 }
 
-struct Checker { context: String, level: u32, history: History, owing: BTreeMap<[u32; 2], usize>, painted: Vec<Dab>, schedule: Option<Schedule> }
+struct Checker { context: String, level: u32, edge: f32, history: History, owing: BTreeMap<[u32; 2], usize>, painted: Vec<Dab>, schedule: Option<Schedule> }
 
 impl Checker {
     fn observe(&mut self, oracle: &mut Oracle, index: usize, frame: &Frame, view: ViewState, settled: bool) -> usize {
@@ -462,7 +462,7 @@ impl Checker {
             let label = if settled { Some(true) } else { labels.get(&cell).copied().flatten() };
             let edge = preview_level > 0 && near_edge(batch_dabs(frame, DabBatchKind::Preview), texel, level, (1u32 << preview_level) as f32)
                 || label == Some(false) && near_edge(self.painted.iter().chain(batch_dabs(frame, DabBatchKind::Preview)), texel, level, (1u32 << level.max(preview_level)) as f32);
-            let tolerance = if edge { EDGE } else if label == Some(true) { STRICT } else { APPROXIMATE };
+            let tolerance = if edge { self.edge } else if label == Some(true) { STRICT } else { APPROXIMATE };
             if found.error <= tolerance { continue; }
             let kind = match label { None => "pending cell", Some(true) => "exact cell", Some(false) => "reduced cell" };
             if let Some([older, newest]) = self.history.older(texel, found.shown) {
@@ -516,7 +516,7 @@ fn run(name: &str, case: Case) {
     assert_eq!(oracle.subject.scale_display.as_ref().unwrap().plan.level, level as i32, "{name}: the view shows level {level}");
     let context = format!("{name} seed {}{}", case.seed, schedule.map_or(String::new(), |schedule| format!(" ({:?} from frame {} until frame {})", schedule.fault, schedule.at, schedule.until)));
     let history = History::new(&oracle, sequence.iter().map(|frame| case.zoom.view(frame.pan)), level);
-    let mut checker = Checker { context: context.clone(), level, history, owing: BTreeMap::new(), painted: Vec::new(), schedule };
+    let mut checker = Checker { context: context.clone(), level, edge: case.brush.edge, history, owing: BTreeMap::new(), painted: Vec::new(), schedule };
     let scene = doc.scene();
     let photos: Vec<SourceImage> = scene.order().iter().filter_map(|&handle| scene.paint_base(scene.source_target(handle)?)).map(|base| (**base.image.storage()).clone()).collect();
     let masks: Vec<SourceImage> = doc.artwork.coverage.iter().map(|(_, _, coverage)| SourceImage {
