@@ -11,7 +11,7 @@ use ctk::{
 };
 use ctk_scene::{GlassMode, Rect, TransformId};
 use layer_ui::{
-    Bounds, CanvasBarContext, CanvasBarSlot, CanvasBarView, ContactId, ContactPhase, ControlInput, ControlRef,
+    next_phone_serial, Bounds, CanvasBarContext, CanvasBarSlot, CanvasBarView, ContactId, ContactPhase, ControlInput, ControlRef,
     ControlSurface, DrawerAnchor, MessageId, NumericOperation, PhoneAction,
     PhoneDrawerAnchor, PhoneLayout, PhoneMenuRoute, PhoneSheetKind, PhoneSheetPolicy,
     PhoneTileKind, PhoneWorkspaceSwitchOutcome, ToolbarContext, ToolbarNumericBinding, UiAction,
@@ -101,7 +101,7 @@ pub(crate) struct PhoneSheetHost {
     last_policy: Option<PhoneSheetPolicy>,
     stop_before_search: Option<usize>,
     pinned_full: bool,
-    menu_route: Option<PhoneMenuRoute>,
+    menu_instance: Option<MenuInstance>,
     menu_slide_clock: PageSlideClock,
 }
 
@@ -123,7 +123,7 @@ impl Default for PhoneSheetHost {
             last_policy: None,
             stop_before_search: None,
             pinned_full: false,
-            menu_route: None,
+            menu_instance: None,
             menu_slide_clock: PageSlideClock::Compositor,
         }
     }
@@ -249,6 +249,10 @@ impl PhoneSheetHost {
     }
     fn sample_inputs(&self, phone: &PhoneLayout, kind: PhoneSheetKind, kb: bool, now_ns: u64) -> (PhoneSheetPolicy, f32, f32) {
         (self.policy(phone, kind, kb), self.track.slide_extent(now_ns), SheetTrack::sample(&self.track, now_ns))
+    }
+    pub(crate) fn menu_content_width(&self, phone: &PhoneLayout, now_ns: u64) -> f32 {
+        let policy = self.policy(phone, PhoneSheetKind::Menu, false);
+        EdgeSheetSample::menu_content_width(phone.viewport, &policy, self.track.slide_extent(now_ns), SheetTrack::sample(&self.track, now_ns))
     }
     pub(crate) fn built_extent(&self, phone: &PhoneLayout, kb: bool, now_ns: u64) -> Option<BuiltSheetExtent> {
         let kind = self.active?;
@@ -517,7 +521,7 @@ impl PhoneSheetHost {
         let Some(phone) = phone else {
             (self.active, self.retiring) = (None, None);
             let _ = self.clear_hold();
-            (self.pinned_full, self.menu_route, self.menu_slide_clock) = (false, None, PageSlideClock::Compositor);
+            (self.pinned_full, self.menu_instance, self.menu_slide_clock) = (false, None, PageSlideClock::Compositor);
             self.track.snap_to(0, 0.0);
             self.last_policy = None;
             return;
@@ -534,7 +538,7 @@ impl PhoneSheetHost {
                 let live_ext = SheetTrack::sample(&self.track, now_ns);
                 (self.active, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, false, None, None);
                 let _ = self.clear_hold();
-                (self.pinned_full, self.menu_route, self.menu_slide_clock) = (false, None, PageSlideClock::Compositor);
+                (self.pinned_full, self.menu_instance, self.menu_slide_clock) = (false, None, PageSlideClock::Compositor);
                 if reduced || live_ext <= 0.5 {
                     self.retiring = None;
                     self.track.snap_to(0, 0.0);
@@ -545,9 +549,9 @@ impl PhoneSheetHost {
             }
             (Some(kind), Some(new)) if kind == new => {
                 if kind == PhoneSheetKind::Menu {
-                    let next_route = next.layout.phone.menu_navigation.current();
-                    if self.menu_route.as_ref() != Some(&next_route) {
-                        self.menu_route = Some(next_route);
+                    let next_instance = MenuInstance::of(next);
+                    if self.menu_instance != next_instance {
+                        self.menu_instance = next_instance;
                         let policy = self.policy(phone, kind, kb);
                         self.last_policy = Some(policy.clone());
                         self.track.set_reveal_gap(EdgeSheetSample::reveal_gap(phone.viewport, &policy));
@@ -578,7 +582,7 @@ impl PhoneSheetHost {
                 (self.retiring, self.active) = (None, Some(new));
                 let _ = self.clear_hold();
                 (self.pinned_full, self.menu_slide_clock) = (false, PageSlideClock::Compositor);
-                self.menu_route = (new == PhoneSheetKind::Menu).then(|| next.layout.phone.menu_navigation.current());
+                self.menu_instance = MenuInstance::of(next).filter(|_| new == PhoneSheetKind::Menu);
                 (self.last_kb_expanded, self.last_policy, self.stop_before_search) = (kb && phone.keyboard > 0.0, Some(policy.clone()), None);
                 let max_stop = policy.stops.len().saturating_sub(1);
                 let target = if prev_kind.is_none() || prev_started_expanded || policy.starts_expanded || (next_kb && phone.keyboard > 0.0) {
@@ -631,7 +635,7 @@ impl PhoneSheetHost {
         if policy.kind.fits_open_to_full()
             && stops_changed
             && !kb_changed
-            && !matches!(self.track.motion_mode(), SheetMotionMode::Reveal { .. })
+            && !matches!(self.track.motion_mode_at(now_ns), SheetMotionMode::Reveal { .. })
             && SheetTrack::sample(&self.track, now_ns) > 0.5
         {
             self.retarget_fit(policy, desired, now_ns, reduced);
@@ -880,36 +884,66 @@ impl PhonePagerHost {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MenuInstance {
+    sheet: u64,
+    menu: u64,
+    route: PhoneMenuRoute,
+}
+
+impl MenuInstance {
+    fn of(snap: &UiSnapshot) -> Option<Self> {
+        menu_open(snap).then(|| Self {
+            sheet: snap.layout.phone.sheet_serial,
+            menu: snap.layout.phone.menu_serial,
+            route: snap.layout.phone.menu_navigation.current(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MenuBack {
+    from: MenuInstance,
+    to: PhoneMenuRoute,
+    sent: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuBackDecision { Pending, Consumed, Refused, Superseded }
+
+impl MenuBack {
+    fn decide(&self, next: Option<&MenuInstance>, acked_action_seq: u64, held: bool) -> MenuBackDecision {
+        match (next, self.sent) {
+            (Some(next), sent) if *next == self.from => {
+                if held || sent.is_some_and(|seq| seq > acked_action_seq) { MenuBackDecision::Pending } else { MenuBackDecision::Refused }
+            }
+            (Some(next), Some(_)) if next.sheet == self.from.sheet && next.menu == next_phone_serial(self.from.menu) && next.route == self.to => {
+                MenuBackDecision::Consumed
+            }
+            _ => MenuBackDecision::Superseded,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PhoneMenuSwipeHost {
     track: PageSwipeTrack<u64>,
-    route: Option<PhoneMenuRoute>,
-    parent_route: Option<PhoneMenuRoute>,
-    menu_serial: Option<u64>,
-    sheet_serial: Option<u64>,
-    pending_commit: Option<(PhoneMenuRoute, PhoneMenuRoute, u64, u64)>,
+    back: Option<MenuBack>,
     held_lane: Option<ContactLane>,
     width: f32,
 }
 
 impl PhoneMenuSwipeHost {
     #[allow(clippy::too_many_arguments)]
-    fn begin(&mut self, key: u64, source: ctk::PointerSource, route: PhoneMenuRoute, parent: PhoneMenuRoute,
-        serials: (u64, u64), width: f32, rtl: bool, initial: f32, start: SwipeClaimStart, pickup_now_ns: u64)
-    {
+    fn begin(&mut self, key: u64, source: ctk::PointerSource, back: MenuBack, width: f32, rtl: bool, initial: f32, start: SwipeClaimStart, pickup_now_ns: u64) {
         let width = width.max(1.0);
-        (self.route, self.parent_route, self.menu_serial, self.sheet_serial, self.width, self.held_lane, self.pending_commit) =
-            (Some(route), Some(parent), Some(serials.0), Some(serials.1), width, Some(start.lane), None);
+        (self.back, self.width, self.held_lane) = (Some(back), width, Some(start.lane));
         self.track.press_owned(key, source, start.origin[0], SwipeDirection::from_rtl_back(rtl).sign(), initial.clamp(0.0, width), start.device_ns, pickup_now_ns);
     }
-    fn record_commit(&mut self) {
-        self.pending_commit = self.route.clone().zip(self.parent_route.clone()).zip(self.menu_serial).zip(self.sheet_serial)
-            .map(|(((from, to), menu), sheet)| (from, to, menu, sheet));
-    }
-    fn take_matching_commit(&mut self, from: &PhoneMenuRoute, to: &PhoneMenuRoute, prev_menu_serial: u64, sheet_serial: u64) -> bool {
-        let hit = self.pending_commit.as_ref().is_some_and(|(f, t, m, s)| f == from && t == to && *m == prev_menu_serial && *s == sheet_serial);
-        if hit { self.pending_commit = None; }
-        hit
+    fn send_back(&mut self, ack_floor: u64) -> Option<(PhoneMenuRoute, u64)> {
+        let back = self.back.as_mut().filter(|back| back.sent.is_none() && !self.track.is_held())?;
+        back.sent = Some(ack_floor);
+        Some((back.from.route.clone(), back.from.menu))
     }
     fn current_handoff(&self) -> Option<ctk::PageSwipeHandoff> {
         let &from_page = self.track.payload()?;
@@ -920,14 +954,14 @@ impl PhoneMenuSwipeHost {
         })
     }
     fn step(&mut self, now_ns: u64) -> bool {
-        if self.pending_commit.is_some() { return false; }
+        if self.back.as_ref().is_some_and(|back| back.sent.is_some()) { return false; }
         let d = self.track.finish(now_ns);
-        if !self.track.is_active() { (self.route, self.parent_route, self.menu_serial, self.sheet_serial, self.held_lane) = (None, None, None, None, None); }
+        if !self.track.is_active() { (self.back, self.held_lane) = (None, None); }
         d
     }
     fn clear_active(&mut self) {
         self.track.snap_home();
-        (self.route, self.parent_route, self.menu_serial, self.sheet_serial, self.pending_commit, self.held_lane) = (None, None, None, None, None, None);
+        (self.back, self.held_lane) = (None, None);
     }
 }
 
@@ -990,7 +1024,7 @@ pub(crate) struct PhoneHostState {
     reorder_cancel_gen: u64,
     settings_bar_present_at_swipe: bool,
     name_bar_viewport: [f32; 2],
-    pub(crate) menu_list_width: Cell<f32>,
+    menu_page: Option<ctk::PageSlide>,
     pub(crate) tile_editing: bool,
     pub(crate) tool_preview: Option<crate::overlays::ToolPreviewDrag>,
     pub(crate) keyboard_focused: bool,
@@ -1024,7 +1058,7 @@ impl PhoneHostState {
             reorder_cancel_gen: 0,
             settings_bar_present_at_swipe: false,
             name_bar_viewport: [0.0; 2],
-            menu_list_width: Cell::new(0.0),
+            menu_page: None,
             tile_editing: false,
             tool_preview: None,
             keyboard_focused: false,
@@ -1124,18 +1158,38 @@ impl PhoneHostState {
         }
     }
 
-    fn pick_up_menu_page(
-        &mut self, phone: Option<&PhoneLayout>, page: u64, built: Option<ctk::PageSlide>, sign: f32, now_ns: u64, reduced: bool,
-    ) -> f32 {
+    fn pick_up_menu_page(&mut self, phone: Option<&PhoneLayout>, page: u64, sign: f32, now_ns: u64, reduced: bool) -> f32 {
         self.follow_menu_swipe_at(now_ns);
         let live = &self.menu_swipe.track;
         let x = if live.is_active() && live.payload() == Some(&page) && live.committed() != Some(true) {
             PageSwipeTrack::sample(live, now_ns)
         } else {
-            built.filter(|slide| slide.page == page).map_or(0.0, |slide| sign * slide.motion.offset_at(now_ns))
+            self.menu_page.filter(|slide| slide.page == page).map_or(0.0, |slide| sign * slide.motion.offset_at(now_ns))
         };
         if let Some(phone) = phone { self.sheet.release_menu_link(phone, self.keyboard_focused, now_ns, reduced); }
         x
+    }
+
+    pub(crate) fn send_menu_back(&mut self, ack_floor: u64) -> Option<(PhoneMenuRoute, u64)> { self.menu_swipe.send_back(ack_floor) }
+
+    fn retire_menu_back(
+        &mut self, next: Option<&MenuInstance>, phone: Option<&PhoneLayout>, now_ns: u64, reduced: bool,
+        handoff: &mut impl FnMut(Option<ctk::PageSwipeHandoff>),
+    ) {
+        let Some(back) = self.menu_swipe.back.take() else { return };
+        if self.menu_swipe.track.is_held() { self.mark_lane(self.menu_swipe.held_lane); }
+        self.menu_swipe.held_lane = None;
+        self.follow_menu_swipe_at(now_ns);
+        if let Some(phone) = phone { self.sheet.release_menu_link(phone, self.keyboard_focused, now_ns, reduced); }
+        let same_sheet = next.filter(|next| next.sheet == back.from.sheet);
+        if same_sheet.is_some_and(|next| next.route == back.from.route) {
+            handoff(None);
+            let spec = phone_menu_swipe_settle_spec(self.menu_swipe.width);
+            self.menu_swipe.track.retarget_home(&spec, now_ns, reduced);
+        } else {
+            handoff(same_sheet.and_then(|_| self.menu_swipe.current_handoff()));
+            self.menu_swipe.clear_active();
+        }
     }
 
     fn step_menu_swipe(&mut self, phone: Option<&PhoneLayout>, kb: bool, now_ns: u64) -> bool {
@@ -1164,7 +1218,7 @@ impl PhoneHostState {
     pub(crate) fn apply_reduced_motion(
         &mut self, phone: Option<&PhoneLayout>, kb: bool, now_ns: u64, mut handoff: impl FnMut(Option<ctk::PageSwipeHandoff>),
     ) -> bool {
-        let mut changed = false;
+        let mut changed = self.menu_page.take().is_some();
         if self.menu_swipe.track.apply_reduced_motion(now_ns) {
             if let Some(h) = self.menu_swipe.current_handoff() { handoff(Some(h)); }
             let _ = self.step_menu_swipe(phone, kb, now_ns);
@@ -1285,25 +1339,27 @@ impl PhoneHostState {
             let sheet_lane = self.sheet.cancel_held_before_replace(phone, flags.kb, now_ns, reduced);
             self.mark_lane(sheet_lane);
         }
-        let prev_route = prev.filter(|p| menu_open(p)).map(|p| p.layout.phone.menu_navigation.current());
-        let next_route = menu_open(next).then(|| next.layout.phone.menu_navigation.current());
-        let menu_route_changed = prev_route.is_some() && next_route.is_some() && prev_route != next_route;
-        let menu_swipe_committed = prev.zip(prev_route.as_ref()).zip(next_route.as_ref()).is_some_and(|((prev_snap, from), to)| {
-            self.menu_swipe.take_matching_commit(from, to, prev_snap.layout.phone.menu_serial, next.layout.phone.sheet_serial)
-        });
-        let stale_menu_swipe = !menu_open(next)
-            || self.menu_swipe.sheet_serial.is_some_and(|s| s != next.layout.phone.sheet_serial)
-            || self.menu_swipe.pending_commit.as_ref().is_some_and(|(_, _, _, s)| *s != next.layout.phone.sheet_serial)
-            || (self.menu_swipe.track.is_held() && self.menu_swipe.menu_serial.is_some_and(|m| m != next.layout.phone.menu_serial));
-        if stale_menu_swipe || (menu_route_changed && !menu_swipe_committed) {
-            if self.menu_swipe.track.is_held() { self.mark_lane(self.menu_swipe.held_lane); }
-            if !stale_menu_swipe && let Some(h) = self.menu_swipe.current_handoff() {
-                self.sync_menu_swipe_height(now_ns);
-                handoff(Some(h));
-            } else if stale_menu_swipe {
-                handoff(None);
+        let next_instance = MenuInstance::of(next);
+        let held = self.menu_swipe.track.is_held();
+        let decision = self.menu_swipe.back.as_ref().map(|back| back.decide(next_instance.as_ref(), next.acked_action_seq, held));
+        let menu_swipe_committed = decision == Some(MenuBackDecision::Consumed);
+        match decision {
+            Some(MenuBackDecision::Pending) => {}
+            Some(MenuBackDecision::Consumed) => self.menu_swipe.back = None,
+            Some(MenuBackDecision::Refused | MenuBackDecision::Superseded) => self.retire_menu_back(next_instance.as_ref(), phone, now_ns, reduced, &mut handoff),
+            None if self.menu_swipe.track.is_active() => {
+                let prev_instance = prev.and_then(|prev| MenuInstance::of(prev));
+                if next_instance.as_ref().is_none_or(|next| prev_instance.as_ref().is_some_and(|prev| prev.sheet != next.sheet)) {
+                    self.sync_menu_swipe_height(now_ns);
+                    handoff(None);
+                    self.menu_swipe.clear_active();
+                } else if prev_instance.is_some_and(|prev| Some(&prev.route) != next_instance.as_ref().map(|next| &next.route)) {
+                    self.sync_menu_swipe_height(now_ns);
+                    if let Some(h) = self.menu_swipe.current_handoff() { handoff(Some(h)); }
+                    self.menu_swipe.clear_active();
+                }
             }
-            self.menu_swipe.clear_active();
+            None => {}
         }
         self.sheet.sync_snapshot(prev, next, phone, flags, menu_swipe_committed, now_ns, reduced);
         self.pager.sync_snapshot(next, phone, now_ns, reduced);
@@ -1952,35 +2008,30 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
 
 pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent) -> Option<DirectionalClaim<CapyComponent>> {
     if !matches!(leaf.owner, ComponentKey::PhoneMenu | ComponentKey::PhoneMenuShell) { return None; }
-    if ctx.state().phone.sheet.is_held() || ctx.state().phone.menu_swipe.track.is_held() { return None; }
     if matches!(ctx.parts().phone_menu(leaf.target)?, PhoneMenuPart::Grip | PhoneMenuPart::Outside | PhoneMenuPart::Strip(_) | PhoneMenuPart::FooterAction(_)) { return None; }
-    let width = ctx.state().phone.menu_list_width.get();
-    if width <= 1.0 { return None; }
     let rtl = ctx.state().window_chrome.chrome().rtl;
-    let identity = |snap: &UiSnapshot| (snap.layout.phone.sheet_serial, snap.layout.phone.menu_serial);
-    let (shown, shown_route) = ctx.snapshot().map(|snap| (identity(snap), snap.layout.phone.menu_navigation.current()))?;
+    let offer = phone_menu_back_offer(ctx);
     directional_swipe_claim(leaf, rect, ev, GestureAxis::Horizontal, SwipeDirection::from_rtl_back(rtl), move |ctx: &mut CapyEventCtx<'_>, start, ev| {
-        let (Some(snap), Some(live)) = (ctx.state().layout.snapshot.clone(), ctx.state().snapshot.as_deref()) else { return false };
-        let (sheet_serial, menu_serial) = identity(&snap);
-        if !menu_open(&snap) || identity(live) != (sheet_serial, menu_serial) || sheet_serial != shown.0 { return false; }
-        let nav = &snap.layout.phone.menu_navigation;
-        let (Some(parent), route) = (nav.parent(), nav.current()) else { return false };
-        if menu_serial != shown.1 && parent != shown_route { return false; }
-        let page_key = hash_key(route.name());
-        let phone = ctx.layout().resolved.as_ref().and_then(|r| r.phone.clone());
+        let Some((back, snap)) = offer.as_ref() else { return false };
+        let phone = ctx.state().snapshot.as_deref().and_then(|live| live.layout.phone.resolve(&live.layout.workspace.layout, ev.viewport));
+        let phone = phone.as_ref();
+        let width = phone.map_or(0.0, |phone| ctx.state().phone.sheet.menu_content_width(phone, ev.now_ns));
+        if width <= 1.0 { return false; }
+        let parent = back.to.clone();
+        let page_key = hash_key(back.from.route.name());
         let sign = SwipeDirection::from_rtl_back(rtl).sign();
         let state = ctx.state_mut();
-        if state.phone.sheet.is_held() || state.phone.menu_swipe.track.is_held() || state.phone.menu_swipe.pending_commit.is_some() { return false; }
-        let (reduced, kb, built) = (state.motion.reduced_motion(), state.phone.keyboard_focused, state.layout.menu_page);
-        let initial = state.phone.pick_up_menu_page(phone.as_ref(), page_key, built, sign, ev.now_ns, reduced).clamp(0.0, width);
-        state.phone.menu_swipe.begin(page_key, ev.source, route.clone(), parent.clone(), (menu_serial, sheet_serial), width, rtl, initial, start, ev.now_ns);
-        let clock = if let Some(phone) = phone.as_ref() && !phone.landscape && !state.phone.sheet.pinned_full && !state.phone.sheet.is_held() {
+        if state.phone.sheet.menu_instance.as_ref() != Some(&back.from) || state.phone.sheet.is_held() || state.phone.menu_swipe.track.is_held() || state.phone.menu_swipe.back.is_some() { return false; }
+        let (reduced, kb) = (state.motion.reduced_motion(), state.phone.keyboard_focused);
+        let initial = state.phone.pick_up_menu_page(phone, page_key, sign, ev.now_ns, reduced).clamp(0.0, width);
+        state.phone.menu_swipe.begin(page_key, ev.source, back.clone(), width, rtl, initial, start, ev.now_ns);
+        let clock = if let Some(phone) = phone && !phone.landscape && !state.phone.sheet.pinned_full && !state.phone.sheet.is_held() {
             let cur_policy = state.phone.sheet.policy(phone, PhoneSheetKind::Menu, kb);
             let from_stop = state.phone.sheet.menu_fit_stop(phone, &cur_policy, kb);
             let track = &state.phone.sheet.track;
             let extent = SheetTrack::sample(track, ev.now_ns);
             let from_ext = cur_policy.stops.get(from_stop).copied().unwrap_or(extent);
-            let parent_nat = phone_menu_natural_extent(phone, &snap, &parent, &mut state.phone.sheet.menu_pages.borrow_mut()).map(|(_, e)| e);
+            let parent_nat = phone_menu_natural_extent(phone, snap, &parent, &mut state.phone.sheet.menu_pages.borrow_mut()).map(|(_, e)| e);
             let parent_policy = phone.sheet_policy(PhoneSheetKind::Menu, parent_nat, kb);
             let to_stop = 1.min(parent_policy.stops.len().saturating_sub(1));
             let to_ext = parent_policy.stops.get(to_stop).copied().unwrap_or(from_ext);
@@ -1996,6 +2047,41 @@ pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<Lo
         state.phone.sync_menu_swipe_height(ev.now_ns);
         true
     })
+}
+
+pub(crate) fn install_menu_page(
+    state: &mut HostState, components: &mut ctk::Components<CapyComponent>, prev: Option<&UiSnapshot>, next: &UiSnapshot, phone_layout: Option<&PhoneLayout>,
+    now_ns: u64, reduced: bool,
+) {
+    let sign = if state.window_chrome.chrome().rtl { -1.0 } else { 1.0 };
+    let phone = &mut state.phone;
+    let instances = prev.and_then(MenuInstance::of).zip(MenuInstance::of(next)).filter(|(from, to)| from.sheet == to.sheet);
+    let Some((from, to)) = instances else { phone.menu_page = None; return };
+    if from.route == to.route { return; }
+    let page = hash_key(to.route.name());
+    let track = &phone.menu_swipe.track;
+    let swipe = track.payload().map(|&swiped| ctk::PageSwipeHandoff {
+        settle: track.settle(), from_page: (swiped == page).then_some(page), committed: track.committed() == Some(true),
+    });
+    let depth = |snap: Option<&UiSnapshot>| snap.map_or(0, |snap| snap.layout.phone.menu_navigation.depth());
+    let started_ns = match phone.sheet.page_slide_clock() { PageSlideClock::Linked(Some(started_ns)) => started_ns, _ => now_ns };
+    let curve = ctk::StackTransition::Slide { vertical: false }.progress(&CAPY_METRICS.for_phone_sheet().motion).effective(reduced);
+    phone.menu_page = Some(components.show_page(&ComponentKey::PhoneMenu, ctk::PageShow {
+        stack: phone_menu_pages_stack(), page, direction: depth(Some(next)).cmp(&depth(prev)), curve,
+        pane: Rect::new(0.0, 0.0, phone_layout.map_or(1.0, |layout| phone.sheet.menu_content_width(layout, now_ns).max(1.0)), 1.0), vertical: false, sign, now_ns: started_ns, reduced, swipe,
+    }));
+}
+
+fn phone_menu_back_offer(ctx: &CapyEventCtx<'_>) -> Option<(MenuBack, Arc<UiSnapshot>)> {
+    let state = ctx.state();
+    if state.phone.sheet.is_held() || state.phone.menu_swipe.track.is_held() || state.phone.menu_swipe.back.is_some() { return None; }
+    let shown = MenuInstance::of(ctx.snapshot()?)?;
+    let installed = state.phone.sheet.menu_instance.clone()?;
+    let snap = state.snapshot.clone().filter(|snap| MenuInstance::of(snap).as_ref() == Some(&installed))?;
+    let parent = snap.layout.phone.menu_navigation.parent()?;
+    let forward = installed.sheet == shown.sheet && installed.menu == next_phone_serial(shown.menu) && parent == shown.route;
+    if installed != shown && !forward { return None; }
+    Some((MenuBack { from: installed, to: parent, sent: None }, snap))
 }
 
 fn slider_fill(phone_state: &PhoneHostState, snap: &UiSnapshot, index: usize) -> Option<f32> {
@@ -2874,7 +2960,6 @@ impl PhoneMenuComponent {
                 let built_sample = geom.samples.built;
                 let content_tx = state.allocator.id_for(PropertyTarget::PhoneMenuContent);
                 out.set_root_transform(content_tx);
-                state.phone.menu_list_width.set(built_sample.content_rect.width);
 
                 let (nav, route) = (&snap.layout.phone.menu_navigation, snap.layout.phone.menu_navigation.current());
                 let page = (hash_key(route.name()), nav.depth());
@@ -2929,14 +3014,9 @@ pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<
     }
     if ctx.state().phone.menu_swipe.track.is_owned_by(event.source) {
         let reduced = ctx.state().motion.reduced_motion();
-        let (step, back, route, menu) = {
+        let (step, back) = {
             let ms = &mut ctx.state_mut().phone.menu_swipe;
-            (
-                ms.track.pointer(&phone_menu_swipe_settle_spec(ms.width), event, event.pos[0], reduced),
-                ms.track.committed() == Some(true),
-                ms.route.clone(),
-                ms.menu_serial,
-            )
+            (ms.track.pointer(&phone_menu_swipe_settle_spec(ms.width), event, event.pos[0], reduced), ms.track.committed() == Some(true))
         };
         ctx.state_mut().phone.sync_menu_swipe_height(event.now_ns);
         return match step {
@@ -2944,17 +3024,12 @@ pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<
             SwipeStep::Held => Update::consumed().with_capture(),
             SwipeStep::Moved => Update::consumed().with_rebuild(),
             SwipeStep::Released { .. } if back => {
-                let ms = &mut ctx.state_mut().phone.menu_swipe;
-                ms.record_commit();
-                (ms.held_lane, ms.menu_serial, ms.sheet_serial) = (None, None, None);
-                route.map_or_else(
-                    || Update::consumed().with_release().with_rebuild(),
-                    |route| Update::intent(AppIntent::from(UiAction::Phone { action: PhoneAction::MenuBack { route, menu } })).with_release().with_rebuild(),
-                )
+                ctx.state_mut().phone.menu_swipe.held_lane = None;
+                Update::intent(AppIntent::MenuSwipeBack).with_release().with_rebuild()
             }
             SwipeStep::Released { .. } | SwipeStep::Cancelled => {
                 let ms = &mut ctx.state_mut().phone.menu_swipe;
-                (ms.held_lane, ms.menu_serial, ms.sheet_serial) = (None, None, None);
+                (ms.held_lane, ms.back) = (None, None);
                 Update::consumed().with_release().with_rebuild()
             }
         };
@@ -2984,17 +3059,7 @@ pub(crate) fn handle_phone_menu_key(ctx: &CapyEventCtx<'_>, key: &KeyPress) -> U
     let Some(snap) = ctx.snapshot_arc() else { return Update::ignored() };
     let Some(view) = snap.phone_menu.as_deref() else { return Update::ignored() };
     let route = snap.layout.phone.menu_navigation.current();
-    let width = {
-        let w = ctx.state().phone.menu_list_width.get();
-        if w > 0.0 {
-            w
-        } else {
-            ctx.layout().resolved.as_ref().and_then(|r| r.phone.as_ref()).map_or(0.0, |p| {
-                let b = p.sheet_layout(false);
-                (b.open.width - b.content_padding[0].max(0.0) - b.content_padding[2].max(0.0)).max(0.0)
-            })
-        }
-    };
+    let width = ctx.layout().resolved.as_ref().and_then(|r| r.phone.as_ref()).map_or(0.0, |phone| ctx.state().phone.sheet.menu_content_width(phone, ctx.now_ns()));
     let metrics = CAPY_METRICS.for_phone_sheet();
     let placed = ctx.state().phone.sheet.place_menu_page(view, &route, width, &metrics);
     let nav_parts = placed.as_deref().map_or(&[][..], PlacedPhoneMenuPage::nav_parts);

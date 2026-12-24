@@ -9591,11 +9591,12 @@ fn a_submenu_regrab_during_its_return_starts_from_the_shown_page_and_a_slow_nudg
     let start = |x: f32, ms: u64| ctk::SwipeClaimStart { origin: [x, 400.0], lane: ctk::ContactLane::Touch, device_ns: ms * MS, now_ns: ms * MS };
     let mut swipe = super::PhoneMenuSwipeHost::default();
     let src = PointerSource::Touch { id: 1 };
-    swipe.begin(1, src, route.clone(), route.clone(), (1, 1), width, false, 0.0, start(100.0, 0), 0);
+    let back = || super::MenuBack { from: super::MenuInstance { sheet: 1, menu: 1, route: route.clone() }, to: route.clone(), sent: None };
+    swipe.begin(1, src, back(), width, false, 0.0, start(100.0, 0), 0);
     for (x, ms) in [(160.0, 16), (124.0, 32)] { swipe.track.pointer(&spec, &touch(PointerPhase::Move, x, ms), x, false); }
     swipe.track.pointer(&spec, &touch(PointerPhase::Up, 120.0, 48), 120.0, false);
     let shown = swipe.track.sample(144 * MS).clamp(0.0, width);
-    swipe.begin(1, src, route.clone(), route, (1, 1), width, false, shown, start(200.0, 144), 144 * MS);
+    swipe.begin(1, src, back(), width, false, shown, start(200.0, 144), 144 * MS);
     assert_eq!(swipe.track.sample(144 * MS), shown, "a regrab takes the page where it shows");
     swipe.track.pointer(&spec, &touch(PointerPhase::Move, 210.0, 184), 210.0, false);
     swipe.track.pointer(&spec, &touch(PointerPhase::Up, 210.0, 192), 210.0, false);
@@ -14642,7 +14643,7 @@ fn steer44_finding2_compositor_only_slide_updates_back_hits_a11y_and_tap() {
     use ctk::{CompositorMotionState, PointerEvent, PointerPhase, PointerSource};
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
     let mut h = open_pinned_full_menu_window(false, false);
-    let built = h.frame();
+    let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
     let t0 = h.now;
     h.host.record_submitted_scene(2);
     h.host.ack_scene_presented(2);
@@ -15482,15 +15483,19 @@ fn steer43_finding3_menu_swipe_regrab_cancel_and_reopen_keep_real_fits() {
     assert!(footer_y_world <= h.viewport[1] + 1.0, "footer must stay onscreen after reopen: max_y={footer_y_world}");
 }
 
+fn menu_page_travel(h: &PhoneHarness) -> f32 {
+    let sheet = h.layout().sheet_layout(false);
+    sheet.open.width - sheet.content_padding[0].max(0.0) - sheet.content_padding[2].max(0.0)
+}
+
 fn menu_pose(h: &mut PhoneHarness, route: &layer_ui::PhoneMenuRoute) -> [f32; 3] {
     let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
-    let width = glass_panels(&built).into_iter().map(|(r, _)| r.width).fold(0.0, f32::max);
-    [menu_page_x(&h.host, &built.scene, route), h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet").height, width]
+    [menu_page_x(&h.host, &built.scene, route), h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet").height, menu_page_travel(h)]
 }
 
 #[test]
 fn regrabbing_a_returning_menu_page_continues_its_live_settle_whatever_was_built() {
-    for gap in [16u64, 48, 96] {
+    for (gap, lift) in [16u64, 48, 96].into_iter().map(|gap| (gap, PointerPhase::Cancel)).chain([(48, PointerPhase::Up)]) {
         for (built, unseen) in [(true, false), (true, true), (false, false), (false, true)] {
             let run = |regrab: bool| {
                 let (mut h, _, win, _, _) = open_settled_menu_window();
@@ -15502,7 +15507,11 @@ fn regrabbing_a_returning_menu_page_continues_its_live_settle_whatever_was_built
                     let _ = h.touch(21, PointerPhase::Move, [x0 + dx, y], 16);
                     let _ = menu_pose(&mut h, &win);
                 }
-                let _ = h.touch(21, PointerPhase::Cancel, [x0 + 180.0, y], 16);
+                if lift == PointerPhase::Up {
+                    for _ in 0..6 { let _ = h.touch(21, PointerPhase::Move, [x0 + 180.0, y], 16); let _ = menu_pose(&mut h, &win); }
+                }
+                let lifted: Vec<_> = h.touch(21, lift, [x0 + 180.0, y], 16).into_ui_actions().collect();
+                assert!(lifted.is_empty(), "a held {lift:?} short of half the page returns it without a Back: {lifted:?}");
                 if built { let _ = menu_pose(&mut h, &win); }
                 let down_ns = h.now + gap * MS;
                 h.now = down_ns;
@@ -15520,7 +15529,7 @@ fn regrabbing_a_returning_menu_page_continues_its_live_settle_whatever_was_built
             let (want_x, want_height) = (x + 14.0, height + (height - fit) * 14.0 / x);
             assert!(
                 (rx - want_x).abs() <= 0.5 && (rheight - want_height).abs() <= 0.5,
-                "gap {gap} ms, built {built}, unseen build {unseen}: the regrabbed page sits at x {rx:.2} with height {rheight:.2}, \
+                "{lift:?}, gap {gap} ms, built {built}, unseen build {unseen}: the regrabbed page sits at x {rx:.2} with height {rheight:.2}, \
                  the returning page continued 14 pt gives x {want_x:.2} with height {want_height:.2}"
             );
         }
@@ -15583,12 +15592,13 @@ fn a_second_back_swipe_during_the_first_settle_keeps_the_height_and_settles_at_m
             let end = route(&h);
             (picked, end.clone(), menu_pose(&mut h, &end)[1])
         };
-        let ([_, height, width], _, fit) = run(false);
+        let ([x0, height, travel], _, fit) = run(false);
         let ([x, picked, _], end, settled) = run(true);
-        let want = if (height - fit).abs() <= 0.5 { height + (main_fit - height) * x / width } else { height };
+        let want_x = (x0.clamp(0.0, travel) + 20.0).clamp(0.0, travel);
+        let want = if (height - fit).abs() <= 0.5 { height + (main_fit - height) * want_x / travel } else { height };
         assert!(
-            (picked - want).abs() <= 0.5,
-            "second Back {gap} ms after the first: the pickup puts the sheet at height {picked:.2} with the page at x {x:.2}; the first settle is at {height:.2} toward {fit:.2}, so it should be {want:.2}"
+            (x - want_x).abs() <= 0.5 && (picked - want).abs() <= 0.5,
+            "second Back {gap} ms after the first: the pickup puts the page at x {x:.2} and the sheet at height {picked:.2}; the unswiped page is at x {x0:.2} and the first settle at {height:.2} toward {fit:.2}, so they should be {want_x:.2} and {want:.2}"
         );
         assert!(
             end == layer_ui::PhoneMenuRoute::default() && (settled - main_fit).abs() <= 0.5,
@@ -16601,7 +16611,7 @@ fn menu_sheet_pose(h: &PhoneHarness, built: &crate::BuiltScene) -> [f32; 4] {
 
 #[test]
 fn steer47_round2_a_back_swipe_during_the_opening_slide_leaves_the_slide_to_finish_on_its_own() {
-    fn after_move(open: layer_ui::MenuPageId, receipt_ms: u64, move_ms: u64, dx: f32) -> ([f32; 4], f32) {
+    fn after_move(open: layer_ui::MenuPageId, receipt_ms: u64, move_ms: u64, dx: f32, frames_before_move: bool) -> ([f32; 4], f32) {
         let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
         h.host.set_reduced_motion(false);
         h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: open, menu: None } }]);
@@ -16615,6 +16625,9 @@ fn steer47_round2_a_back_swipe_during_the_opening_slide_leaves_the_slide_to_fini
         let start = [205.0, PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Grip).expect("grip during the opening slide"))[1] + 40.0];
         let src = PointerSource::Touch { id: 472 };
         let _ = h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, PointerPhase::Down, start, h.viewport, h.now).with_device_ns(h.now), 1, None, None);
+        if frames_before_move {
+            for ms in (receipt_ms + 16..move_ms).step_by(16) { let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t0 + ms * MS); }
+        }
         h.now = t0 + move_ms * MS;
         let at = [start[0] + dx, start[1]];
         let _ = h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, PointerPhase::Move, at, h.viewport, h.now).with_device_ns(h.now), 1, None, None);
@@ -16627,9 +16640,14 @@ fn steer47_round2_a_back_swipe_during_the_opening_slide_leaves_the_slide_to_fini
     let cases = [(Drawings, 33, 33), (Drawings, 33, 49)].into_iter()
         .chain([Drawings, OneFingerDrag].into_iter().flat_map(|open| [33, 64, 100].into_iter().flat_map(move |r| [(open, r, r), (open, r, 600)])));
     for (open, receipt_ms, move_ms) in cases {
-        let ((control, _), (swiped, page_x)) = (after_move(open, receipt_ms, move_ms, 0.0), after_move(open, receipt_ms, move_ms, 14.0));
+        let ((control, _), (swiped, page_x)) = (after_move(open, receipt_ms, move_ms, 0.0, false), after_move(open, receipt_ms, move_ms, 14.0, false));
         assert!((page_x - 14.0).abs() < 1.0, "{open:?}: a 14 pt swipe against the +{receipt_ms} ms receipt moves the page 14 pt at +{move_ms} ms, got {page_x}");
-        assert!(control.iter().zip(&swiped).all(|(a, b)| (a - b).abs() < 0.5), "{open:?}: a 14 pt back swipe at +{move_ms} ms against the +{receipt_ms} ms receipt keeps the sheet where a still finger leaves it: [grip top, glass y, glass height, strip y] still {control:?}, swiped {swiped:?}");
+        if move_ms < 300 {
+            assert!(control.iter().zip(&swiped).all(|(a, b)| (a - b).abs() < 0.5), "{open:?}: a 14 pt back swipe at +{move_ms} ms against the +{receipt_ms} ms receipt keeps the revealing sheet where a still finger leaves it: [grip top, glass y, glass height, strip y] still {control:?}, swiped {swiped:?}");
+        } else {
+            let (built, _) = after_move(open, receipt_ms, move_ms, 14.0, true);
+            assert!(built.iter().zip(&swiped).all(|(a, b)| (a - b).abs() < 0.5), "{open:?}: a 14 pt back swipe at +{move_ms} ms, after the reveal ended, moves the sheet the same whether or not frames were built since the +{receipt_ms} ms receipt: built {built:?}, unbuilt {swiped:?}");
+        }
     }
 }
 
@@ -17043,14 +17061,17 @@ fn steer47_round3_a_back_swipe_from_the_opening_slide_ends_at_the_parent_fit_and
 
 #[test]
 fn a_back_swipe_started_before_an_opened_page_is_presented_goes_back() {
-    for (lag, frames_after) in [0u64, 3].into_iter().flat_map(|lag| (1..=4u64).map(move |n| (lag, n))) {
+    type Pending = Vec<(u64, Vec<UiAction>)>;
+    for (lag, session_lag, frames_after) in [(0u64, 0u64), (3, 0), (3, 2)].into_iter().flat_map(|(lag, session_lag)| (1..=4u64).map(move |n| (lag, session_lag, n))) {
         let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
         h.host.set_reduced_motion(false);
         h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
         let t0 = h.now;
-        let mut seq = 0u64;
-        let frame = |h: &mut PhoneHarness, ms: &mut u64, seq: &mut u64| {
+        let (mut seq, mut pending) = (0u64, Pending::new());
+        let frame = |h: &mut PhoneHarness, ms: &mut u64, seq: &mut u64, pending: &mut Pending| {
             h.now = t0 + *ms * MS;
+            let due: Vec<UiAction> = pending.extract_if(.., |(at, _)| *at <= *seq).flat_map(|(_, actions)| actions).collect();
+            if !due.is_empty() { h.apply(due); }
             let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
             *seq += 1;
             h.host.record_submitted_scene(*seq);
@@ -17058,33 +17079,86 @@ fn a_back_swipe_started_before_an_opened_page_is_presented_goes_back() {
             if !built.actions.is_empty() { h.apply(built.actions); }
             *ms += 16;
         };
-        let send = |h: &mut PhoneHarness, ms: u64, phase, pos: [f32; 2]| {
+        let send = |h: &mut PhoneHarness, ms: u64, seq: u64, pending: &mut Pending, phase, pos: [f32; 2]| {
             h.now = t0 + ms * MS;
             let ev = PointerEvent::from_source(PointerSource::Touch { id: 9 }, phase, pos, h.viewport, h.now).with_device_ns(h.now);
             let actions: Vec<_> = h.host.dispatch_pointer(ev).into_ui_actions().collect();
             let backs = actions.iter().filter(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })).count();
-            if !actions.is_empty() { h.apply(actions); }
+            if session_lag == 0 { if !actions.is_empty() { h.apply(actions); } } else { pending.push((seq + session_lag, actions)); }
             backs
         };
         let mut ms = 1;
-        while ms < 1000 { frame(&mut h, &mut ms, &mut seq); }
+        while ms < 1000 { frame(&mut h, &mut ms, &mut seq, &mut pending); }
         let main = h.snap.layout.phone.menu_navigation.current();
         let at = h.snap.phone_menu.as_deref().unwrap().pages.iter().find(|p| p.id == main).unwrap()
             .sections.iter().enumerate()
             .find_map(|(si, sec)| sec.iter().enumerate().find_map(|(ri, row)| row.target.as_ref().is_some_and(|r| r.page == Some(layer_ui::MenuPageId::Drawings)).then_some([si, ri])))
             .expect("a Drawings row");
         let row = PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(at)).expect("Drawings row"));
-        for phase in [PointerPhase::Down, PointerPhase::Up] { send(&mut h, ms, phase, row); frame(&mut h, &mut ms, &mut seq); }
-        assert_eq!(h.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::Drawings), "the row tap opens Drawings");
-        for _ in 1..frames_after { frame(&mut h, &mut ms, &mut seq); }
+        for phase in [PointerPhase::Down, PointerPhase::Up] { send(&mut h, ms, seq, &mut pending, phase, row); frame(&mut h, &mut ms, &mut seq, &mut pending); }
+        for _ in 1..frames_after { frame(&mut h, &mut ms, &mut seq, &mut pending); }
+        let drawings = h.snap.layout.phone.menu_navigation.current().page == Some(layer_ui::MenuPageId::Drawings);
         let y = row[1] + 60.0;
-        let mut backs = send(&mut h, ms, PointerPhase::Down, [165.0, y]);
-        frame(&mut h, &mut ms, &mut seq);
-        for i in 1..=13 { backs += send(&mut h, ms, PointerPhase::Move, [165.0 + 240.0 * i as f32 / 13.0, y]); frame(&mut h, &mut ms, &mut seq); }
-        backs += send(&mut h, ms, PointerPhase::Up, [405.0, y]);
-        for _ in 0..60 { frame(&mut h, &mut ms, &mut seq); }
+        let mut backs = send(&mut h, ms, seq, &mut pending, PointerPhase::Down, [165.0, y]);
+        frame(&mut h, &mut ms, &mut seq, &mut pending);
+        for i in 1..=13 { backs += send(&mut h, ms, seq, &mut pending, PointerPhase::Move, [165.0 + 240.0 * i as f32 / 13.0, y]); frame(&mut h, &mut ms, &mut seq, &mut pending); }
+        backs += send(&mut h, ms, seq, &mut pending, PointerPhase::Up, [405.0, y]);
+        for _ in 0..60 { frame(&mut h, &mut ms, &mut seq, &mut pending); }
         let after_up = frames_after * 16;
-        assert_eq!((h.snap.layout.phone.menu_navigation.current(), backs), (main.clone(), 1), "presented lag {lag}: a back swipe {after_up} ms after lifting from the Drawings row sends one Back and returns to Main");
+        let route = h.snap.layout.phone.menu_navigation.current();
+        if session_lag == 0 || frames_after == 1 || frames_after == 4 {
+            assert_eq!(drawings, session_lag == 0 || frames_after == 4, "session lag {session_lag}: whether Drawings is installed {after_up} ms after lifting from its row");
+        }
+        if drawings {
+            assert_eq!((route, backs), (main.clone(), 1), "presented lag {lag}, session lag {session_lag}: a back swipe {after_up} ms after lifting from the Drawings row sends one Back and returns to Main");
+        } else {
+            assert_eq!((route.page, backs), (Some(layer_ui::MenuPageId::Drawings), 0), "presented lag {lag}, session lag {session_lag}: a back swipe {after_up} ms after lifting from the Drawings row, before Drawings is installed, leaves it open");
+        }
+    }
+}
+
+#[test]
+fn a_landscape_menu_back_swipe_takes_the_page_at_the_side_sheet_width_of_the_moment_whatever_was_built() {
+    for dark in [false, true] {
+        for unseen in [false, true] {
+            for resizing in [false, true] {
+                let mut h = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Painter);
+                h.dark = dark;
+                h.host.set_reduced_motion(false);
+                h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::Drawings, menu: None } }]);
+                h.now += 1_000 * MS;
+                let _ = h.frame();
+                let drawings = h.snap.layout.phone.menu_navigation.current();
+                let page = h.menu_part_rect(PhoneMenuPart::Page).expect("Drawings page");
+                let mid = [page.x + page.width * 0.5, page.y + page.height * 0.5];
+                let expand = pointer_drag(&mut h, PointerSource::Touch { id: 140 }, mid, [mid[0] - 120.0, mid[1]]);
+                h.apply(expand);
+                if !resizing { h.now += 1_000 * MS; }
+                let _ = h.frame();
+                let page = h.menu_part_rect(PhoneMenuPart::Page).expect("Drawings page");
+                let start = [page.x + 24.0, page.y + page.height * 0.5];
+                let at_down = h.host.sheet_rect(h.now).expect("landscape menu").width;
+                let mut sent: Vec<UiAction> = h.touch(141, PointerPhase::Down, start, 0).into_ui_actions().collect();
+                h.now += 16 * MS;
+                if unseen { let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now); }
+                sent.extend(h.touch(141, PointerPhase::Move, [start[0] + 30.0, start[1]], 0).into_ui_actions());
+                let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+                let widened = h.host.sheet_rect(h.now).expect("landscape menu").width;
+                let picked = menu_page_x(&h.host, &built.scene, &drawings);
+                for dx in [120.0, 240.0, 330.0] { sent.extend(h.touch(141, PointerPhase::Move, [start[0] + dx, start[1]], 16).into_ui_actions()); }
+                sent.extend(h.touch(141, PointerPhase::Up, [start[0] + 330.0, start[1]], 16).into_ui_actions());
+                h.apply(sent.clone());
+                h.now += 1_000 * MS;
+                let _ = h.frame();
+                let menu = &h.snap.layout.phone;
+                assert_eq!((widened - at_down).abs() > 0.5, resizing, "dark {dark}, unseen build {unseen}: the side sheet widens between Down and Move only while it settles, {at_down} -> {widened}");
+                assert!(
+                    (picked - 30.0).abs() <= 0.5 && matches!(sent.as_slice(), [UiAction::Phone { action: PhoneAction::MenuBack { menu: Some(1), .. } }]) && menu.menu && menu.menu_navigation.is_root(),
+                    "dark {dark}, unseen build {unseen}, widening {resizing}: the back swipe takes the page, x {picked}, sends one Back and leaves Main open, sent {sent:?}, open {}, at {}",
+                    menu.menu, menu.menu_navigation.current().name()
+                );
+            }
+        }
     }
 }
 
@@ -17099,29 +17173,45 @@ fn a_back_swipe_offered_on_one_menu_page_never_acts_on_the_page_that_replaced_it
         let _ = h.frame();
         h
     };
+    let new_row = |h: &PhoneHarness| PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row([1, 0])).expect("the Drawings New row"));
+    let mut live = open(MenuPageId::Drawings);
+    let tapped = live.tap(new_row(&live));
+    assert!(matches!(tapped.as_slice(), [UiAction::Invoke { command: CommandId::NewDocument }]), "a tap on the Drawings New row asks for a new drawing: {tapped:?}");
     let fit = open(MenuPageId::OneFingerDrag).menu_part_rect(PhoneMenuPart::Body).expect("One Finger Drag fit").height;
     for case in ["published before the move", "built before the move", "reopened before the move"] {
-        let mut h = open(MenuPageId::Drawings);
-        let y = h.menu_part_rect(PhoneMenuPart::Body).expect("Drawings sheet").max_y() - 120.0;
-        let _ = h.touch(41, PointerPhase::Down, [135.0, y], 0);
-        if case == "reopened before the move" { h.session.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap(); }
-        h.session.dispatch(UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag, menu: None } }).unwrap();
-        h.publish();
-        if case != "published before the move" { let _ = h.frame(); }
-        let mut sent = Vec::new();
-        for (x, phase) in [(155.0, PointerPhase::Move), (270.0, PointerPhase::Move), (383.0, PointerPhase::Move), (383.0, PointerPhase::Up)] {
-            sent.extend(h.touch(41, phase, [x, y], 16).into_ui_actions());
+        let run = |swipe: bool| {
+            let mut h = open(MenuPageId::Drawings);
+            let at = new_row(&h);
+            let mut sent: Vec<UiAction> = Vec::new();
+            if swipe { sent.extend(h.touch(41, PointerPhase::Down, at, 0).into_ui_actions()); }
+            if case == "reopened before the move" { h.session.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap(); }
+            h.session.dispatch(UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag, menu: None } }).unwrap();
+            h.publish();
+            if case != "published before the move" { let _ = h.frame(); }
+            let mut poses = Vec::new();
+            for (x, phase) in [(155.0, PointerPhase::Move), (270.0, PointerPhase::Move), (383.0, PointerPhase::Move), (383.0, PointerPhase::Up)] {
+                if swipe { sent.extend(h.touch(41, phase, [x, at[1]], 16).into_ui_actions()); } else { h.now += 16 * MS; }
+                let built = h.frame();
+                let route = h.snap.layout.phone.menu_navigation.current();
+                let [top, y, height, strip] = menu_sheet_pose(&h, &built);
+                poses.push([menu_page_x(&h.host, &built.scene, &route), top, y, height, strip]);
+            }
+            h.apply(sent.clone());
+            h.now += 1_000 * MS;
             let _ = h.frame();
-        }
-        let backs = sent.iter().filter(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })).count();
-        h.apply(sent);
-        h.now += 1_000 * MS;
-        let _ = h.frame();
-        let route = h.snap.layout.phone.menu_navigation.current();
-        let height = h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet").height;
+            let route = h.snap.layout.phone.menu_navigation.current();
+            let height = h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet").height;
+            (sent, poses, route, height)
+        };
+        let (_, still, ..) = run(false);
+        let (sent, poses, route, height) = run(true);
         assert!(
-            backs == 0 && route.page == Some(MenuPageId::OneFingerDrag) && (height - fit).abs() <= 0.5,
-            "{case}: a swipe offered on Drawings sent {backs} Back actions and left {route:?} at height {height:.2}; One Finger Drag fits {fit:.2}"
+            sent.is_empty() && route.page == Some(MenuPageId::OneFingerDrag) && (height - fit).abs() <= 0.5,
+            "{case}: a swipe offered on Drawings from its New row sent {sent:?} and left {route:?} at height {height:.2}; One Finger Drag fits {fit:.2}"
+        );
+        assert!(
+            poses.iter().flatten().zip(still.iter().flatten()).all(|(a, b)| (a - b).abs() <= 0.5),
+            "{case}: the replacing page moves as it does with no finger down, [page x, grip top, glass y, glass height, strip y] still {still:?}, swiped {poses:?}"
         );
     }
 }
@@ -17147,8 +17237,7 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
 
     struct Run {
         h: PhoneHarness, sheet: Sheet, t0: u64, seq: u64, swipe_y: f32, grip: [f32; 2], finger: Option<[f32; 2]>, finger_step: f32,
-        swipe_from: Option<f32>, page_track: Option<(layer_ui::PhoneMenuRoute, Option<f32>, [f32; 2])>,
-        page_lag: Vec<(u64, f32, f32)>, page_back: Vec<(u64, f32, f32)>,
+        swipe_from: Option<f32>, swipe_taken: Option<bool>, pages: Vec<(u64, layer_ui::PhoneMenuRoute, f32, Option<f32>)>,
         compositor: ctk::CompositorMotionState, timing: Timing, in_flight: Vec<(u64, Vec<UiAction>)>,
     }
     impl Run {
@@ -17157,7 +17246,7 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
             h.session.set_device_class(layer_ui::DeviceClass::Phone);
             h.host.set_reduced_motion(false);
             let t0 = h.now;
-            let mut run = Self { h, sheet, t0, seq: 0, swipe_y: 0.0, grip: [0.0; 2], finger: None, finger_step: 0.0, swipe_from: None, page_track: None, page_lag: Vec::new(), page_back: Vec::new(), compositor: ctk::CompositorMotionState::default(), timing, in_flight: Vec::new() };
+            let mut run = Self { h, sheet, t0, seq: 0, swipe_y: 0.0, grip: [0.0; 2], finger: None, finger_step: 0.0, swipe_from: None, swipe_taken: None, pages: Vec::new(), compositor: ctk::CompositorMotionState::default(), timing, in_flight: Vec::new() };
             for k in 0..timing.presented_lag { let _ = run.present(k * FRAME_MS); }
             run.t0 += timing.presented_lag * FRAME_MS * MS;
             run
@@ -17177,8 +17266,8 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
             if !due.is_empty() { self.dispatch_now(due.into_iter().flat_map(|(_, actions)| actions)); }
         }
         fn seen(&self, part: impl Fn(&crate::host::LayoutTree, ctk::LocalHit) -> bool) -> Option<ctk_scene::Rect> {
-            let find = |layout: &crate::host::LayoutTree| layout.hits.iter().find_map(|(rect, hit)| part(layout, *hit).then_some(*rect));
-            self.h.host.presented_layout().as_deref().and_then(find).or_else(|| find(self.h.host.latest_layout()))
+            let layout = self.h.host.presented_layout()?;
+            layout.hits.iter().find_map(|(rect, hit)| part(&layout, *hit).then_some(*rect))
         }
         fn open(&mut self) {
             let action = match self.sheet {
@@ -17201,26 +17290,9 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
             let screen = self.h.viewport[1];
             let glass = glass_panels(&built).into_iter().map(|(r, _)| r).filter(|r| r.max_y() > 0.5 * screen).max_by(|a, b| a.width.total_cmp(&b.width))
                 .unwrap_or(ctk_scene::Rect::new(0.0, screen, self.h.viewport[0], 0.0));
-            if let (Some(x0), Some(finger)) = (self.swipe_from, self.finger) {
-                let route = self.h.snap.layout.phone.menu_navigation.current();
-                let (page_x, dx) = (menu_page_x(&self.h.host, &built.scene, &route), finger[0] - x0);
-                let (grabbed, last) = match self.page_track.take() {
-                    Some((seen, grabbed, last)) if seen == route => (grabbed, Some(last)),
-                    _ => (None, None),
-                };
-                if let Some([last_page, last_finger]) = last && page_x - last_page > (finger[0] - last_finger).max(0.0) + 1.0 {
-                    self.page_back.push((at_ms, finger[0] - last_finger, page_x - last_page));
-                }
-                let grabbed = if dx >= 14.0 {
-                    let grabbed = grabbed.unwrap_or(page_x - dx);
-                    let followed = (grabbed + dx).min(glass.width) - grabbed;
-                    if (page_x - grabbed - followed).abs() > 1.0 { self.page_lag.push((at_ms, followed, page_x - grabbed)); }
-                    Some(grabbed)
-                } else {
-                    grabbed
-                };
-                self.page_track = Some((route, grabbed, [page_x, finger[0]]));
-            }
+            let route = self.h.snap.layout.phone.menu_navigation.current();
+            let page_x = menu_page_x(&self.h.host, &built.scene, &route);
+            self.pages.push((at_ms, route, page_x, self.swipe_from.zip(self.finger).map(|(x0, finger)| finger[0] - x0)));
             if !built.actions.is_empty() { self.dispatch(built.actions); }
             let strip = match self.sheet {
                 Sheet::Menu | Sheet::Main => self.h.menu_part_rect(PhoneMenuPart::Strip(0)).map_or(screen, |r| r.y),
@@ -17251,10 +17323,11 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
                 Step::Swipe(phase, x) => {
                     if phase == PointerPhase::Down {
                         self.swipe_y = PhoneHarness::center(self.grip_rect())[1] + 40.0;
-                        (self.swipe_from, self.page_track) = (Some(x), None);
+                        self.swipe_from = Some(x);
+                        self.swipe_taken = Some(self.h.snap.layout.phone.menu_navigation.parent().is_some());
                     }
                     self.pointer(phase, [x, self.swipe_y]);
-                    if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) { (self.swipe_from, self.page_track) = (None, None); }
+                    if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) { self.swipe_from = None; }
                 }
                 Step::Grip(phase) => {
                     if phase == PointerPhase::Down { self.grip = PhoneHarness::center(self.grip_rect()); }
@@ -17343,6 +17416,7 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
     ];
 
     let seat_rows = [
+        (0, "swipe Back 16 ms after lifting from the Drawings row"),
         (1, "swipe Back 32 ms after lifting from the Drawings row"),
         (2, "swipe Back 48 ms after lifting from the Drawings row"),
         (3, "swipe Back 64 ms after lifting from the Drawings row"),
@@ -17368,7 +17442,6 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
             let dest_steps: Vec<(u64, Step)> = dest_steps.iter().enumerate().map(|(i, s)| (i as u64 * FRAME_MS, s.clone())).collect();
             (*from, dest.play(&dest_steps, 1017, 3017).last().unwrap().0)
         }).collect();
-        let fit = fits.last().unwrap().1;
         let idle = { let mut run = Run::new(*sheet, IMMEDIATE); run.open(); run.play(&[], 1, 3017).last().unwrap().0 };
         let phases = match sheet {
             Sheet::Main => vec![Phase::Settled],
@@ -17376,9 +17449,10 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
             _ => vec![Phase::Revealing(33), Phase::Revealing(65), Phase::Revealing(97), Phase::Resizing, Phase::Settled],
         };
         let last_input = steps.iter().map(|(at, _)| *at).max().unwrap_or(0);
+        let swipe_at = steps.iter().find_map(|(at, step)| matches!(step, Step::Swipe(PointerPhase::Down, _)).then_some(*at));
+        let swipe_end = steps.iter().filter(|(_, step)| matches!(step, Step::Swipe(..))).map(|(at, _)| *at).max().unwrap_or(0);
         for (phase, timing) in phases.into_iter().flat_map(|phase| [IMMEDIATE, DEVICE].map(|timing| (phase, timing))) {
-            let mut run = Run::new(*sheet, timing);
-            let fire = match (phase, sheet) {
+            let setup = |run: &mut Run| match (phase, sheet) {
                 (Phase::Revealing(ms), _) => {
                     run.open();
                     let shown = ms + timing.presented_lag * FRAME_MS;
@@ -17404,17 +17478,36 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
                     1001
                 }
             };
+            let mut run = Run::new(*sheet, timing);
+            let fire = setup(&mut run);
             let lead_in = run.play(&[], fire - 2 * FRAME_MS, fire - FRAME_MS);
             let poses = run.play(steps, fire, fire + last_input + 2000);
             let settled = poses.last().unwrap().0;
+            let fits: Vec<(u64, [f32; 4])> = fits.iter().copied().filter(|(from, _)| run.swipe_taken != Some(false) || swipe_at.is_none_or(|at| *from < at)).collect();
+            let fit = fits.last().unwrap().1;
             let target = |k: usize| fits.iter().rev().find(|(from, _)| (k as u64 * FRAME_MS) >= 2 * FRAME_MS + from).map_or(fits[0].1, |(_, fit)| *fit);
             let released = 2 + (last_input / FRAME_MS) as usize;
             let name = format!("{name} at {phase:?} with {timing:?}");
-            if !run.page_lag.is_empty() {
-                failures.push(format!("{name}: the page does not follow the finger once the swipe takes it, [ms, finger travel up to the page width, page moved] {:?}", run.page_lag));
-            }
-            if !run.page_back.is_empty() {
-                failures.push(format!("{name}: the page steps back past the finger, [ms, finger step, page step] {:?}", run.page_back));
+            if swipe_at.is_some() {
+                let mut control = Run::new(*sheet, timing);
+                let _ = setup(&mut control);
+                let unswiped: Vec<(u64, Step)> = steps.iter().filter(|(_, step)| !matches!(step, Step::Swipe(..))).cloned().collect();
+                let _ = control.play(&[], fire - 2 * FRAME_MS, fire - FRAME_MS);
+                let _ = control.play(&unswiped, fire, fire + swipe_end);
+                let (taken, travel) = (run.swipe_taken == Some(true), menu_page_travel(&run.h));
+                let mut x0 = None;
+                let strays: Vec<(u64, f32, f32)> = run.pages.iter().zip(&control.pages).filter_map(|((at, route, x, d), (_, unswiped_route, unswiped_x, _))| {
+                    let expected = match d.filter(|d| taken && *d != 0.0) {
+                        Some(d) => (x0.get_or_insert(*unswiped_x).clamp(0.0, travel) + d).clamp(0.0, travel),
+                        None if taken && x0.is_some() => return None,
+                        None => *unswiped_x,
+                    };
+                    (route != unswiped_route || (x - expected).abs() > 0.5).then_some((*at, expected, *x))
+                }).collect();
+                if !strays.is_empty() {
+                    let path = if taken { "clamp(clamp(unswiped x at pickup, 0, W) + finger travel, 0, W)" } else { "the unswiped run" };
+                    failures.push(format!("{name}: the page leaves {path}, [ms, expected x, page x] {strays:?}"));
+                }
             }
             let screen = run.h.viewport[1];
             let shown = |p: &[f32; 4], e: usize| match e {
@@ -17460,4 +17553,660 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
         }
     }
     assert!(failures.is_empty(), "{} continuity failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+struct MenuBackRepro {
+    h: PhoneHarness,
+    seq: u64,
+    t0: u64,
+    compositor: ctk::CompositorMotionState,
+}
+
+impl MenuBackRepro {
+    fn open(page: layer_ui::MenuPageId, dark: bool) -> Self {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.session.set_device_class(layer_ui::DeviceClass::Phone);
+        h.host.set_reduced_motion(false);
+        h.dark = dark;
+        let mut m = Self { t0: h.now, h, seq: 0, compositor: Default::default() };
+        for t in [0, 16, 32] {
+            m.frame(t);
+        }
+        m.t0 += 48 * MS;
+        m.h.now = m.t0;
+        m.h.session.dispatch_user_action(UiAction::Phone { action: PhoneAction::MenuOpen { page, menu: None } }).unwrap();
+        m.h.publish();
+        m
+    }
+
+    fn frame(&mut self, t: u64) -> [f32; 3] {
+        let h = &mut self.h;
+        h.now = self.t0 + t * MS;
+        let mut built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        self.compositor.sync_from(&built.motion);
+        let _ = self.compositor.apply_and_step(h.now, &mut built.scene);
+        self.seq += 1;
+        h.host.record_submitted_scene(self.seq);
+        if self.seq <= 3 {
+            return [0.0; 3];
+        }
+        h.host.ack_scene_presented(self.seq - 3);
+        let route = h.snap.layout.phone.menu_navigation.current();
+        let x = menu_page_x(&h.host, &built.scene, &route);
+        let sheet = glass_panels(&built)
+            .into_iter()
+            .map(|(r, _)| r)
+            .max_by(|a, b| a.width.total_cmp(&b.width))
+            .unwrap_or(ctk_scene::Rect::ZERO);
+        [x, sheet.y, sheet.height]
+    }
+
+    fn send(&mut self, t: u64, x: f32, y: f32, phase: PointerPhase) -> Vec<UiAction> {
+        self.h.now = self.t0 + t * MS;
+        let e = PointerEvent::from_source(PointerSource::Touch { id: 47 }, phase, [x, y], self.h.viewport, self.h.now).with_device_ns(self.h.now);
+        self.h.host.dispatch_pointer_for_sample(e, self.seq - 3, None, None).into_ui_actions().collect()
+    }
+
+    fn settled(dark: bool) -> Self {
+        let mut r = Self::open(layer_ui::MenuPageId::Drawings, dark);
+        for t in [1, 17, 33, 250, 905, 921, 937, 953, 969, 985] {
+            r.frame(t);
+        }
+        r
+    }
+
+    fn swipe(&mut self, d: u64) -> Vec<UiAction> {
+        use PointerPhase::{Down, Move, Up};
+        let mut actions = Vec::new();
+        for (dt, x, phase) in [(0, 135.0, Down), (16, 155.0, Move), (32, 270.0, Move), (48, 383.0, Move), (64, 383.0, Up)] {
+            actions.extend(self.send(d + dt, x, 575.0, phase));
+            self.frame(d + dt);
+        }
+        actions
+    }
+}
+
+#[test]
+fn astra_same_route_after_back_must_be_usable() {
+    let mut bad=Vec::new();
+    for dark in [false,true]{
+        for split in [true,false] {
+            let mut r=MenuBackRepro::settled(dark);
+            let actions=r.swipe(1001);
+            assert!(matches!(actions.as_slice(),[UiAction::Phone{action:PhoneAction::MenuBack{..}}]));
+            r.h.now=r.t0+1073*MS;
+            for a in actions {r.h.session.dispatch_user_action(a).unwrap();}
+            assert!(r.h.session.state().phone.menu_navigation.is_root());
+            if split {r.h.publish();}
+            r.h.session.dispatch_user_action(UiAction::Invoke{command:CommandId::Drawings}).unwrap();
+            r.h.publish();
+            assert_eq!(r.h.snap.layout.phone.menu_serial,3);
+            for t in [1081,1097,1113,1129,1145,1209,1337,1500,2000,2016,2032]{r.frame(t);}
+            let before=r.frame(2048);
+            let actions=r.swipe(2064);
+            for a in &actions {r.h.session.dispatch_user_action(a.clone()).unwrap();}
+            r.h.publish();
+            let end=r.frame(3500);
+            let route=r.h.snap.layout.phone.menu_navigation.current().name();
+            println!("COALESCED dark={dark} split={split} before={before:?} sent={actions:?} end={end:?} route={route}");
+            if before[0].abs()>0.5 || (before[2]-411.).abs()>0.5 || route!="main" || actions.len()!=1 {bad.push((dark,split));}
+        }
+    }
+    assert!(bad.is_empty(),"Drawings should open at x=0 and accept its next Back {bad:?}");
+}
+
+#[test]
+fn astra_menu_link_at_the_end_of_reveal_is_build_independent() {
+    use PointerPhase::{Down,Move,Cancel};
+    let mut bad=Vec::new();
+    for dark in [false,true] {
+        for regrab in [false,true]{
+            let run=|unseen:bool| {
+                let mut r=MenuBackRepro::open(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::Window),dark);
+                for t in (1..353).step_by(16) {
+                    if regrab && let Some((_,x,p))=[(273,115.,Down),(289,155.,Move),(305,220.,Move),(321,295.,Move),(337,295.,Cancel)].into_iter().find(|v|v.0==t) {
+                        assert!(r.send(t,x,590.,p).is_empty());
+                    }
+                    r.frame(t);
+                }
+                let _=r.send(353,135.,590.,Down);
+                let initial=r.frame(353);
+                if unseen {let _=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.t0+369*MS);}
+                let mut poses=vec![initial];
+                for (t,x,p) in [(369,155.,Move),(385,270.,Move),(401,383.,Move),(417,383.,Cancel)] {
+                    assert!(r.send(t,x,590.,p).is_empty());
+                    poses.push(r.frame(t));
+                }
+                poses.push(r.frame(1417));
+                poses
+            };
+            let (plain,extra)=(run(false),run(true));
+            println!("BOUNDARY dark={dark} regrab={regrab} normal={plain:?} extra={extra:?}");
+            let heights=if regrab {[685.79,575.31,466.75]} else {[692.19,618.53,546.15]};
+            if plain.iter().flatten().zip(extra.iter().flatten()).any(|(a,b)|(a-b).abs()>0.5)
+                || plain[1..=3].iter().zip(heights).any(|(pose,h)|(pose[2]-h).abs()>0.5) {bad.push((dark,regrab));}
+        }
+    }
+    assert!(bad.is_empty(),"the swipe at the end of the reveal links the height to 692.19, 618.53, 546.15, or 685.79, 575.31, 466.75 after the regrab, whatever was built {bad:?}");
+}
+
+#[test]
+fn astra_replaced_child_of_the_shown_parent_is_not_the_offered_page() {
+    use PointerPhase::{Down,Move,Up};
+    let mut bad=Vec::new();
+    for dark in [false,true] {
+        let y=518.;
+        for mode in ["one","two","between","shown"] {
+            let mut r=MenuBackRepro::settled(dark);
+            let route=r.h.snap.layout.phone.menu_navigation.current();
+            r.h.now=r.t0+1000*MS;
+            r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::MenuBack{route,menu:Some(1)}}).unwrap();
+            r.h.publish();
+            r.t0+=1000*MS;
+            for t in [1,17,33,250,905,921,937,953,969,985]{r.frame(t);}
+            let _=r.send(1001,205.5,804.,Down);
+            r.frame(1001);
+            let tap=r.send(1017,205.5,804.,Up);
+            r.frame(1017);r.frame(1033);
+            r.h.now=r.t0+1049*MS;
+            for a in &tap {r.h.session.dispatch_user_action(a.clone()).unwrap();}
+            assert_eq!(r.h.session.state().phone.menu_navigation.current().name(),"application-window");
+            let invoke=UiAction::Invoke{command:CommandId::Drawings};
+            if mode=="two" {r.h.session.dispatch_user_action(invoke.clone()).unwrap();}
+            r.h.publish();
+            r.frame(1049);
+            if mode=="shown"{for t in [1065,1081,1097]{r.frame(t);}}
+            let d=if mode=="shown"{1113}else{1065};
+            let presented=r.h.host.presented_layout().unwrap().snapshot.as_ref().unwrap().layout.phone.menu_serial;
+            let built=r.h.snap.layout.phone.menu_serial;
+            let mut sent=r.send(d,135.,y,Down);
+            r.frame(d);
+            if matches!(mode,"between"|"shown") {
+                r.h.now=r.t0+(d+8)*MS;
+                r.h.session.dispatch_user_action(invoke).unwrap();
+                r.h.publish();r.frame(d+8);
+            }
+            let accept=r.h.snap.layout.phone.menu_serial;
+            let mut pos=Vec::new();
+            for (dt,x,p) in [(16,155.,Move),(32,270.,Move),(48,383.,Move),(64,383.,Up)]{
+                sent.extend(r.send(d+dt,x,y,p));
+                pos.push(r.frame(d+dt)[0]);
+            }
+            for a in &sent {r.h.session.dispatch_user_action(a.clone()).unwrap();}
+            println!("PARENT dark={dark} {mode} y={y} shown={presented} atDown={built} atMove={accept} x={pos:?} result={} sent={sent:?}",r.h.session.state().phone.menu_navigation.current().name());
+            if mode=="one" {assert!(r.h.session.state().phone.menu_navigation.is_root());}
+            else if !sent.is_empty() || r.h.session.state().phone.menu_navigation.current().name()!="drawings" {bad.push((dark,mode));}
+        }
+    }
+    assert!(bad.is_empty(),"the swipe popped a different child of Main {bad:?}");
+}
+
+#[test]
+fn astra_r6_forward_offer_precedes_down() {
+    use ctk::PointerPhase::{Down,Move,Up};
+    use layer_ui::{ApplicationMenu,MenuPageId};
+    let mut failures=vec![];
+    let mut first_x=std::collections::HashMap::new();
+    for dark in [false,true] {
+        for (prior,send_tap) in [(true,true),(false,true),(false,false)] {
+            for build in [false,true] {
+                let mut r=MenuBackRepro::settled(dark);
+                let route=r.h.snap.layout.phone.menu_navigation.current();
+                r.h.now=r.t0+1000*MS;
+                r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::MenuBack{route,menu:Some(1)}}).unwrap();
+                r.h.publish();
+                r.t0+=1000*MS;
+                for t in [1,17,33,250,905,921,937,953,969,985]{r.frame(t);}
+                let mut tap=vec![];
+                for (t,p) in [(1001,Down),(1017,Up)] {
+                    if send_tap {tap.extend(r.send(t,205.5,804.,p));}
+                    r.frame(t);
+                }
+                r.frame(1033);
+                if !send_tap {tap.push(UiAction::Phone{action:PhoneAction::MenuOpen{page:MenuPageId::Application(ApplicationMenu::Window),menu:Some(2)}});}
+                assert_eq!(tap.len(),1);
+                let mut sent=vec![];
+                if !prior {sent.extend(r.send(1041,135.,518.,Down));}
+                r.h.now=r.t0+1049*MS;
+                for a in tap {r.h.session.dispatch_user_action(a).unwrap();}
+                r.h.publish();
+                assert_eq!(r.h.snap.layout.phone.menu_navigation.current().name(),"application-window");
+                if prior {sent.extend(r.send(1057,135.,518.,Down));}
+                if build {let _=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.t0+1064*MS);}
+                let mut x=vec![];
+                for (t,v,p) in [(1065,155.,Move),(1081,270.,Move),(1097,383.,Move),(1113,383.,Up)]{
+                    sent.extend(r.send(t,v,518.,p));
+                    x.push(r.frame(t)[0]);
+                }
+                println!("R6 FORWARD dark={dark} published_before_down={prior} row_tap={send_tap} unseen={build} x={x:?} actions={sent:?}");
+                let ok=if send_tap && prior {matches!(sent.as_slice(),[UiAction::Phone{action:PhoneAction::MenuBack{menu:Some(3),..}}])} else {sent.is_empty()};
+                if !ok {failures.push((dark,prior,send_tap,build));}
+                first_x.insert((dark,prior,send_tap,build),x[0]);
+            }
+        }
+    }
+    for dark in [false,true] {
+        for build in [false,true] {
+            let (taken,unclaimed)=(first_x[&(dark,true,true,build)],first_x[&(dark,false,true,build)]);
+            if (taken-(unclaimed+20.)).abs()>0.5 {failures.push((dark,true,true,build));}
+        }
+    }
+    assert!(failures.is_empty(),"{failures:?}");
+}
+
+#[test]
+fn astra_r6_acknowledged_back_with_unchanged_source() {
+    let mut failures=vec![];
+    for dark in [false,true] {
+        let mut r=MenuBackRepro::settled(dark);
+        while r.h.host.peek_action_seq()<=r.h.snap.acked_action_seq {r.h.host.next_action_seq();}
+        let first=r.swipe(1001);
+        assert_eq!(first.len(),1);
+        let ack=r.h.host.next_action_seq();
+        let mut s=r.h.snap.clone();
+        Arc::make_mut(&mut s).acked_action_seq=ack;
+        r.h.snap=s;
+        r.h.host.update_snapshot(r.h.snap.clone(),r.t0+1073*MS);
+        for t in [1081,1097,1113,1129,1145,1209,1337,1500,2000,2016,2032]{r.frame(t);}
+        let pose=r.frame(2048);
+        let sent=r.swipe(2064);
+        println!("R6 ACK dark={dark} ack={ack} pose={pose:?} actions={sent:?}");
+        if pose[0].abs()>0.5 || (pose[2]-411.).abs()>0.5 || !matches!(sent.as_slice(),[UiAction::Phone{action:PhoneAction::MenuBack{menu:Some(1),..}}]) {failures.push(dark);}
+    }
+    assert!(failures.is_empty(),"{failures:?}");
+}
+
+#[test]
+fn astra_r6_early_back_uses_the_preceding_row_at_device_timing() {
+    use ctk::PointerPhase::{Down,Move,Up};
+    let mut failures=vec![];
+    for dark in [false,true] {
+        for gap in [16,32,48,64] {
+            let d=1017+gap;
+            let run=|swipe:bool| {
+                let mut r=MenuBackRepro::settled(dark);
+                let route=r.h.snap.layout.phone.menu_navigation.current();
+                r.h.now=r.t0+1000*MS;
+                r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::MenuBack{route,menu:Some(1)}}).unwrap();
+                r.h.publish();
+                r.t0+=1000*MS;
+                for t in [1,17,33,250,905,921,937,953,969,985]{r.frame(t);}
+                let (mut row,mut sent,mut poses)=(vec![],vec![],vec![]);
+                for t in (1001..=d+256).step_by(16) {
+                    r.h.now=r.t0+t*MS;
+                    if t==1001 || t==1017 {
+                        row.extend(r.send(t,205.5,458.,if t==1001 {Down} else {Up}));
+                    } else if swipe && t>=d && t<=d+224 {
+                        let k=(t-d)/16;
+                        let p=if k==0 {Down} else if k==14 {Up} else {Move};
+                        sent.extend(r.send(t,165.+240.*k.min(13) as f32/13.,476.5,p));
+                    }
+                    if t==1049 {
+                        assert_eq!(row.len(),1);
+                        for a in row.drain(..){r.h.session.dispatch_user_action(a).unwrap();}
+                        r.h.publish();
+                        assert_eq!(r.h.snap.layout.phone.menu_navigation.current().name(),"drawings");
+                    }
+                    if t==d+256 {
+                        for a in &sent{r.h.session.dispatch_user_action(a.clone()).unwrap();}
+                        r.h.publish();
+                    }
+                    poses.push(r.frame(t));
+                }
+                poses.push(r.frame(2500));
+                let nav=r.h.snap.layout.phone.menu_navigation.clone();
+                (poses,sent,nav,r.h.snap.layout.phone.menu,r.h.snap.host.requests.clone())
+            };
+            let (poses,sent,nav,open,requests)=run(true);
+            println!("EARLY dark={dark} gap={gap} end={:?} dest={} actions={sent:?} requests={requests:?}",poses.last(),nav.current().name());
+            let ok=if d<=1049 {
+                let (control,..)=run(false);
+                sent.is_empty() && requests.is_empty() && open && nav.current().name()=="drawings"
+                    && poses.iter().flatten().zip(control.iter().flatten()).all(|(a,b)|(a-b).abs()<=0.5)
+            } else {
+                open && nav.is_root() && requests.is_empty() && matches!(sent.as_slice(),[UiAction::Phone{action:PhoneAction::MenuBack{menu:Some(3),..}}])
+            };
+            if !ok {failures.push((dark,gap));}
+        }
+    }
+    assert!(failures.is_empty(),"a Down before Drawings is installed leaves it alone, one after sends one stamped Back {failures:?}");
+}
+
+#[test]
+fn a_reopened_menu_sheet_never_inherits_the_old_sheets_swipe() {
+    use PointerPhase::{Down,Move,Cancel};
+    let mut bad=vec![];
+    for dark in [false,true] {
+        let run=|finger:bool,reopen:bool| {
+            let mut r=MenuBackRepro::settled(dark);
+            for (t,x,p) in [(1001,135.,Down),(1017,155.,Move),(1033,270.,Move),(1049,383.,Move),(1065,383.,Cancel)] {
+                if finger {assert!(r.send(t,x,575.,p).is_empty());}
+                r.frame(t);
+            }
+            r.h.now=r.t0+1073*MS;
+            let old=r.h.snap.layout.phone.sheet_serial;
+            if reopen {
+                r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::DismissSheet{sheet:None}}).unwrap();
+                r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::MenuOpen{page:layer_ui::MenuPageId::Drawings,menu:None}}).unwrap();
+                r.h.publish();
+            }
+            assert_eq!(old==r.h.snap.layout.phone.sheet_serial,!reopen);
+            [1073,1081,1097,1113,1129,1145,1209,1337,2048].map(|t|r.frame(t))
+        };
+        let (still,swiped,kept)=(run(false,true),run(true,true),run(true,false));
+        if !(still.iter().zip(&swiped).all(|(a,b)|(a[0]-b[0]).abs()<=0.5)) || (swiped[0][2]-kept[0][2]).abs()>0.5 || (swiped[8][2]-still[8][2]).abs()>0.5 {bad.push(dark);}
+    }
+    assert!(bad.is_empty(),"a reopened menu sheet shows its page as with no finger down, starts at the height the swiped sheet had and settles at its fit, dark: {bad:?}");
+}
+
+#[test]
+fn a_menu_back_swipe_across_a_viewport_resize_takes_the_page_at_the_new_width() {
+    use PointerPhase::{Down,Move,Up};
+    for dark in [false,true] {
+        let run=|resized:bool| {
+            let mut r=MenuBackRepro::settled(dark);
+            let before=r.h.menu_part_rect(PhoneMenuPart::Page).unwrap().width;
+            let mut sent=r.send(1001,135.,575.,Down);
+            r.frame(1001);
+            r.h.now=r.t0+1009*MS;
+            if resized {
+                r.h.viewport=[375.,891.];
+                r.h.session.set_viewport(r.h.viewport,r.h.viewport.map(|x|x as u32)).unwrap();
+            }
+            r.h.publish();
+            let _=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.h.now);
+            let after=r.h.menu_part_rect(PhoneMenuPart::Page).unwrap().width;
+            for (t,x,p) in [(1017,155.,Move),(1033,270.,Move),(1049,365.,Move),(1065,365.,Up)] {
+                sent.extend(r.send(t,x,575.,p));
+                r.frame(t);
+            }
+            assert_eq!((before-after).abs()>0.5,resized);
+            for a in &sent {r.h.session.dispatch_user_action(a.clone()).unwrap();}
+            r.h.publish();
+            let menu=&r.h.snap.layout.phone;
+            (sent.clone(),menu.menu,menu.menu_navigation.is_root())
+        };
+        for resized in [false,true] {
+            let (sent,open,root)=run(resized);
+            assert!(matches!(sent.as_slice(),[UiAction::Phone{action:PhoneAction::MenuBack{menu:Some(1),..}}]) && open && root,
+                "dark {dark}, resized {resized}: one Back to Main with the menu open, sent {sent:?}, open {open}, at Main {root}");
+        }
+    }
+}
+
+#[test]
+fn a_page_replacing_a_held_back_swipe_slides_the_swiped_page_out_from_the_finger() {
+    use PointerPhase::{Down,Move,Up};
+    let mut bad=vec![];
+    for dark in [false,true] {
+        let mut r=MenuBackRepro::settled(dark);
+        let old=r.h.snap.layout.phone.menu_navigation.current();
+        let mut sent=vec![];
+        let held=[(1001,135.,Down),(1017,155.,Move),(1033,270.,Move)].map(|(t,x,p)| {
+            sent.extend(r.send(t,x,575.,p));
+            r.frame(t)
+        });
+        r.h.now=r.t0+1041*MS;
+        r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::MenuOpen{page:layer_ui::MenuPageId::OneFingerDrag,menu:None}}).unwrap();
+        r.h.publish();
+        let next=r.h.snap.layout.phone.menu_navigation.current();
+        let mut outgoing=vec![];
+        for t in [1041,1049,1065,1081,1097,1209] {
+            if t==1049 || t==1065 { sent.extend(r.send(t,383.,575.,if t==1049{Move}else{Up})); }
+            let mut b=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.t0+t*MS);
+            r.compositor.sync_from(&b.motion);
+            let _=r.compositor.apply_and_step(r.t0+t*MS,&mut b.scene);
+            outgoing.push([menu_page_x(&r.h.host,&b.scene,&old),menu_page_x(&r.h.host,&b.scene,&next)]);
+            r.seq+=1;
+            r.h.host.record_submitted_scene(r.seq);
+            r.h.host.ack_scene_presented(r.seq-3);
+        }
+        assert!(sent.is_empty());
+        if (held[2][0]-outgoing[0][0]).abs()>0.5 {bad.push(dark);}
+    }
+    assert!(bad.is_empty(),"a page replacing a held Back slides the swiped page out from the finger, dark: {bad:?}");
+}
+
+fn menu_started_on_main(dark: bool) -> MenuBackRepro {
+    let mut r=MenuBackRepro::settled(dark);
+    let route=r.h.snap.layout.phone.menu_navigation.current();
+    r.h.now=r.t0+1000*MS;
+    r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::MenuBack{route,menu:Some(1)}}).unwrap();
+    r.h.publish();
+    r.t0+=1000*MS;
+    for t in [1,17,33,250,905,921,937,953,969,985]{r.frame(t);}
+    r
+}
+
+#[test]
+fn a_page_replacing_an_accepted_back_swipe_moves_the_same_whatever_was_built() {
+    use PointerPhase::{Down,Move,Up};
+    let mut bad=vec![];
+    for dark in [false,true] {
+        let run=|build:bool| {
+            let mut r=menu_started_on_main(dark);
+            let _=r.send(1001,205.5,804.,Down);
+            r.frame(1001);
+            let tap=r.send(1017,205.5,804.,Up);
+            r.frame(1017);
+            r.frame(1033);
+            r.h.now=r.t0+1049*MS;
+            for a in tap {r.h.session.dispatch_user_action(a).unwrap();}
+            r.h.publish();
+            let win=r.h.snap.layout.phone.menu_navigation.current();
+            assert_eq!(win.name(),"application-window");
+            r.frame(1049);
+            let mut sent=r.send(1065,135.,518.,Down);
+            r.frame(1065);
+            assert_eq!(r.h.host.presented_layout().unwrap().snapshot.as_ref().unwrap().layout.phone.menu_serial,2);
+            sent.extend(r.send(1081,155.,518.,Move));
+            if build {let _=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.h.now);}
+            r.h.now=r.t0+1089*MS;
+            r.h.session.dispatch_user_action(UiAction::Invoke{command:CommandId::Drawings}).unwrap();
+            r.h.publish();
+            assert_eq!(r.h.snap.layout.phone.menu_serial,4);
+            let mut poses=vec![];
+            for t in [1089,1097,1113,1129,1209,2000] {
+                if t==1097 || t==1113 || t==1129 {sent.extend(r.send(t,if t==1097{270.}else{383.},518.,if t==1129{Up}else{Move}));}
+                let mut b=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.t0+t*MS);
+                r.compositor.sync_from(&b.motion);
+                let _=r.compositor.apply_and_step(r.t0+t*MS,&mut b.scene);
+                let current=r.h.snap.layout.phone.menu_navigation.current();
+                poses.push([menu_page_x(&r.h.host,&b.scene,&win),menu_page_x(&r.h.host,&b.scene,&current),menu_sheet_pose(&r.h,&b)[2]]);
+                r.seq+=1;
+                r.h.host.record_submitted_scene(r.seq);
+                r.h.host.ack_scene_presented(r.seq-3);
+            }
+            assert!(sent.is_empty());
+            poses
+        };
+        let (plain,extra)=(run(false),run(true));
+        if plain.iter().flatten().zip(extra.iter().flatten()).any(|(a,b)|(a-b).abs()>0.5) {bad.push(dark);}
+    }
+    assert!(bad.is_empty(),"a page replacing an accepted Back moves the same whatever was built, dark: {bad:?}");
+}
+
+#[test]
+fn a_page_opened_after_a_committed_back_starts_from_where_the_swiped_page_was() {
+    let mut bad=vec![];
+    for dark in [false,true] {
+        let observe=|replace:bool| {
+            let mut r=MenuBackRepro::settled(dark);
+            let from=r.h.snap.layout.phone.menu_navigation.current();
+            let first=r.swipe(1001);
+            assert!(matches!(first.as_slice(),[UiAction::Phone{action:PhoneAction::MenuBack{menu:Some(1),..}}]));
+            r.h.now=r.t0+1073*MS;
+            if replace {
+                for a in first {r.h.session.dispatch_user_action(a).unwrap();}
+                assert!(r.h.session.state().phone.menu_navigation.is_root());
+                r.h.session.dispatch_user_action(UiAction::Phone{action:PhoneAction::MenuOpen{page:layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::Window),menu:None}}).unwrap();
+                r.h.publish();
+                assert_eq!(r.h.snap.layout.phone.menu_serial,3);
+                assert_eq!(r.h.snap.layout.phone.menu_navigation.current().name(),"application-window");
+            }
+            let next=r.h.snap.layout.phone.menu_navigation.current();
+            [1073,1081,1097,1113,1129,1145,1209,1337,2048].map(|t|{
+                let mut b=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.t0+t*MS);
+                r.compositor.sync_from(&b.motion);
+                let _=r.compositor.apply_and_step(r.t0+t*MS,&mut b.scene);
+                if t==1073 {
+                    let layer=r.h.host.surface_transform(crate::property_nodes::PropertyTarget::PageLayer(
+                        ctk::PageStack::page_key(layer_ui_kit::components::header::phone_menu::phone_menu_pages_stack(),ctk::hash_key(from.name()))
+                    ));
+                    let first_label=b.scene.display_list.commands.iter().find_map(|cmd|match cmd {
+                        DrawCmd::TextRun(run) if transform_descends_from(&b.scene.transforms,run.transform,layer) => Some((run.text.to_string(),run.rect.x+world_translation(&b.scene.transforms,run.transform)[0])),
+                        _=>None
+                    });
+                    assert!(first_label.is_some());
+                }
+                r.seq+=1;
+                r.h.host.record_submitted_scene(r.seq);
+                r.h.host.ack_scene_presented(r.seq-3);
+                [menu_page_x(&r.h.host,&b.scene,&from),menu_page_x(&r.h.host,&b.scene,&next),menu_sheet_pose(&r.h,&b)[2]]
+            })
+        };
+        let (live,changed)=(observe(false),observe(true));
+        if (live[0][0]-changed[0][0]).abs()>0.5 {bad.push(dark);}
+    }
+    assert!(bad.is_empty(),"a page opened after a committed Back slides the swiped page on from where it was, dark: {bad:?}");
+}
+
+#[test]
+fn a_page_reopened_during_a_confirmed_back_settle_moves_the_same_whatever_was_built() {
+    let mut bad=vec![];
+    for dark in [false,true] {
+        let observe=|unseen:bool| {
+            let mut r=MenuBackRepro::settled(dark);
+            let first=r.swipe(1001);
+            r.h.now=r.t0+1073*MS;
+            for a in first {r.h.session.dispatch_user_action(a).unwrap();}
+            r.h.publish();
+            assert!(r.h.snap.layout.phone.menu_navigation.is_root());
+            if unseen {let _=r.h.host.build_scene(r.h.viewport,r.h.scale,Some(dark),r.h.now);}
+            r.h.session.dispatch_user_action(UiAction::Invoke{command:CommandId::Drawings}).unwrap();
+            r.h.publish();
+            assert_eq!(r.h.snap.layout.phone.menu_serial,3);
+            [1073,1081,1097,1113,1129,1145,1209,1337,2048].map(|t|r.frame(t))
+        };
+        let (plain,extra)=(observe(false),observe(true));
+        if !(plain.iter().flatten().zip(extra.iter().flatten()).all(|(a,b)|(a-b).abs()<=0.5)) {bad.push(dark);}
+    }
+    assert!(bad.is_empty(),"Drawings reopened while the confirmed Back still settles moves the same with or without a build of Main in between, dark: {bad:?}");
+}
+
+#[test]
+fn a_sibling_replacing_an_accepted_back_swipe_draws_only_its_own_rows_whatever_was_built() {
+    use PointerPhase::{Down, Move, Up};
+    use layer_ui::MenuPageId::{Application, OneFingerDrag};
+    let mut bad = vec![];
+    for dark in [false, true] {
+        let run = |build: bool| {
+            let mut r = MenuBackRepro::settled(dark);
+            r.h.now = r.t0 + 1001 * MS;
+            r.h.session
+                .dispatch_user_action(UiAction::Phone {
+                    action: PhoneAction::MenuOpen { page: Application(layer_ui::ApplicationMenu::Window), menu: None },
+                })
+                .unwrap();
+            r.h.publish();
+            assert_eq!(r.h.snap.layout.phone.menu_serial, 2);
+            assert_eq!(r.h.snap.layout.phone.menu_navigation.current().name(), "application-window");
+            for t in [1001, 1017, 1033, 1049] {
+                r.frame(t);
+            }
+            assert_eq!(r.h.host.presented_layout().unwrap().snapshot.as_ref().unwrap().layout.phone.menu_serial, 2);
+            let mut sent = r.send(1065, 135., 575., Down);
+            r.frame(1065);
+            sent.extend(r.send(1081, 155., 575., Move));
+            if build {
+                let _ = r.h.host.build_scene(r.h.viewport, r.h.scale, Some(dark), r.h.now);
+            }
+            r.h.now = r.t0 + 1089 * MS;
+            r.h.session
+                .dispatch_user_action(UiAction::Phone { action: PhoneAction::MenuOpen { page: OneFingerDrag, menu: None } })
+                .unwrap();
+            r.h.publish();
+            assert_eq!(r.h.snap.layout.phone.menu_serial, 3);
+            assert_eq!(r.h.snap.layout.phone.menu_navigation.current().name(), "one-finger-drag");
+            let mut samples = vec![];
+            for t in [1089, 1097, 1113, 1129, 1209, 2048] {
+                if t == 1097 || t == 1113 || t == 1129 {
+                    sent.extend(r.send(t, if t == 1097 { 270. } else { 383. }, 575., if t == 1129 { Up } else { Move }));
+                }
+                let mut b = r.h.host.build_scene(r.h.viewport, r.h.scale, Some(dark), r.t0 + t * MS);
+                r.compositor.sync_from(&b.motion);
+                let _ = r.compositor.apply_and_step(r.t0 + t * MS, &mut b.scene);
+                let labels = b
+                    .scene
+                    .display_list
+                    .commands
+                    .iter()
+                    .filter_map(|cmd| {
+                        let DrawCmd::TextRun(run) = cmd else { return None };
+                        let world = cmd.world_bounds(&b.scene.transforms);
+                        let clip = run.clip.and_then(|c| b.scene.clips.resolved(c, &b.scene.transforms)).map_or(world, |p| p.0);
+                        (clip.contains([world.x + 1., world.y + 5.]) && world.x >= 0. && world.x < 400. && world.y > 250.)
+                            .then(|| (run.text.to_string(), (world.x * 100.).round() as i32, (world.y * 100.).round() as i32))
+                    })
+                    .collect::<Vec<_>>();
+                samples.push(labels);
+                r.seq += 1;
+                r.h.host.record_submitted_scene(r.seq);
+                r.h.host.ack_scene_presented(r.seq - 3);
+            }
+            assert!(sent.is_empty());
+            samples
+        };
+        let (plain, extra) = (run(false), run(true));
+        if plain != extra {
+            bad.push(dark);
+        }
+    }
+    assert!(bad.is_empty(), "One Finger Drag replacing an accepted swipe on Window draws the same rows with or without a build after the pickup, dark: {bad:?}");
+}
+
+#[test]
+fn a_menu_reopened_after_a_cancelled_back_swipe_starts_at_its_height_whatever_was_built() {
+    use PointerPhase::{Cancel, Down, Move};
+    let mut bad = vec![];
+    for dark in [false, true] {
+        for dt in [8, 48, 128, 512] {
+            let run = |mode: &str| {
+                let mut r = MenuBackRepro::settled(dark);
+                for (t, x, p) in
+                    [(1001, 135., Down), (1017, 155., Move), (1033, 270., Move), (1049, 383., Move), (1065, 383., Cancel)]
+                {
+                    assert!(r.send(t, x, 575., p).is_empty());
+                    r.frame(t);
+                }
+                let t = 1065 + dt;
+                r.h.now = r.t0 + t * MS;
+                let old = r.h.snap.layout.phone.sheet_serial;
+                if mode == "extra" {
+                    let _ = r.h.host.build_scene(r.h.viewport, r.h.scale, Some(dark), r.h.now);
+                }
+                if mode != "control" {
+                    r.h.session
+                        .dispatch_user_action(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } })
+                        .unwrap();
+                    r.h.session
+                        .dispatch_user_action(UiAction::Phone {
+                            action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::Drawings, menu: None },
+                        })
+                        .unwrap();
+                    r.h.publish();
+                }
+                let new = r.h.snap.layout.phone.sheet_serial;
+                assert_eq!(old == new, mode == "control");
+                [0, 8, 24, 64, 1000].map(|offset| r.frame(t + offset))
+            };
+            let (control, plain, extra) = (run("control"), run("plain"), run("extra"));
+            if (control[0][2] - plain[0][2]).abs() > 0.5
+                || plain.iter().flatten().zip(extra.iter().flatten()).any(|(a, b)| (a - b).abs() > 0.5)
+            {
+                bad.push((dark, dt));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "a menu reopened after a cancelled back swipe starts at the height of the unswiped sheet and moves the same with or without a build just before it, [dark, ms after Cancel]: {bad:?}");
 }

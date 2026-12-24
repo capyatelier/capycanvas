@@ -330,8 +330,7 @@ impl EdgeSheetSample {
         };
 
         let show_grip = show_grip && !full_page;
-        let [pad_l, pad_t, pad_r, pad_b] = if full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
-        let effective_padding = [pad_l, pad_t, pad_r, pad_b.max(frame_rect.max_y() - policy.layout.keyboard_top)];
+        let effective_padding = Self::body_padding(policy, frame_rect);
         let surface_rect = frame_rect.translate(offset[0], offset[1]);
         let visible_rect = surface_rect.intersect(Rect::from_size(viewport));
         let (grip_rect, grip_hit) = if show_grip && !surface_rect.is_empty() {
@@ -455,6 +454,17 @@ impl EdgeSheetSample {
         } else {
             (slide_extent, Self::retained_extent_for(policy, slide_extent, live_extent))
         }
+    }
+
+    fn body_padding(policy: &PhoneSheetPolicy, frame_rect: Rect) -> [f32; 4] {
+        let [pad_l, pad_t, pad_r, pad_b] = if policy.layout.full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
+        [pad_l, pad_t, pad_r, pad_b.max(frame_rect.max_y() - policy.layout.keyboard_top)]
+    }
+
+    pub fn menu_content_width(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32) -> f32 {
+        let (built_slide, built_ext) = Self::menu_built_extents(policy, slide_extent, live_extent);
+        let (frame_rect, _) = Self::placement(viewport, policy, Self::slide_base_rect(policy, built_slide), built_ext);
+        Self::split_body(frame_rect, Self::body_padding(policy, frame_rect), 0.0).0.width
     }
 
     pub fn menu_samples(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32, footer_height: f32, theme: &CapyTheme) -> MenuSheetSamples {

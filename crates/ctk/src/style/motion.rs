@@ -295,9 +295,32 @@ pub(crate) struct PageStackSync {
 #[derive(Clone, Debug)]
 pub(crate) struct SlidingPage {
     pub key: u64,
-    pub region: Arc<crate::paint::PaintedRegion>,
+    pub region: Option<Arc<crate::paint::PaintedRegion>>,
     pub start: f32,
     pub end: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PageShow {
+    pub stack: u64,
+    pub page: u64,
+    pub direction: std::cmp::Ordering,
+    pub curve: Transition,
+    pub pane: Rect,
+    pub vertical: bool,
+    pub sign: f32,
+    pub now_ns: u64,
+    pub reduced: bool,
+    pub swipe: Option<PageSwipeHandoff>,
+}
+
+pub(crate) fn page_travel(vertical: bool, leaving: Rect, pane: Rect, sign: f32) -> f32 {
+    let (lead, trail) = if vertical {
+        (leaving.max_y() - pane.y, pane.max_y() - leaving.y)
+    } else {
+        (leaving.max_x() - pane.x, pane.max_x() - leaving.x)
+    };
+    (if sign > 0.0 { lead } else { trail }).max((if vertical { pane.height } else { pane.width }).max(1.0))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -309,6 +332,24 @@ pub(crate) struct PageMemory {
     pub started_ns: Option<u64>,
     pub live_start: f32,
     pub outgoing: Vec<SlidingPage>,
+}
+
+impl PageMemory {
+    pub(crate) fn slide_travel(&self, pane: Rect, vertical: bool, dir: f32) -> f32 {
+        let extent = (if vertical { pane.height } else { pane.width }).max(1.0);
+        self.outgoing.iter().fold(extent, |acc, s| {
+            let sign = if s.end < s.start { dir } else { -dir };
+            acc.max(s.region.as_ref().map_or(extent, |region| page_travel(vertical, region.pane, pane, sign)))
+        })
+    }
+
+    pub(crate) fn live_motion(&self, curve: Transition, pane: Rect, vertical: bool, dir: f32) -> PageLayerMotion {
+        self.started_ns.map_or(PageLayerMotion::Still(0.0), |started_ns| PageLayerMotion::Slide {
+            from: dir * self.slide_travel(pane, vertical, dir) * self.live_start,
+            curve,
+            started_ns,
+        })
+    }
 }
 
 const PAGE_HISTORY: usize = 8;
@@ -347,18 +388,19 @@ impl PageHistory {
         if !animate || (!changed && prev_progress.is_none()) { self.clear_slide(); }
         if changed {
             let (mut active_outgoing, mut resumed_start) = (Vec::new(), None);
-            let mut collect = |key: u64, region: Arc<crate::paint::PaintedRegion>, pos: f32| {
+            let mut collect = |key: u64, region: Option<Arc<crate::paint::PaintedRegion>>, pos: f32| {
                 if pos.abs() >= 1.0 - 1e-3 { return; }
                 if key == page { resumed_start = Some(pos); } else { active_outgoing.push((key, region, pos)); }
             };
             let cur_live = if let Some(sw) = prev_swipe.filter(|_| animate) {
+                self.outgoing.clear();
                 let p = ((if reduced { sw.settle.reduced() } else { sw.settle }).sample(sample_at) / extent.max(1.0)).clamp(0.0, 1.0);
                 let (live_pos, comp) = if sw.from_below(self.page) {
                     (p, self.below.last().cloned().map(|(k, r)| (k, r, -(1.0 - p))))
                 } else {
                     (-(1.0 - p), self.leaving.clone().map(|(k, r)| (k, r, p)))
                 };
-                if let Some((k, r, pos)) = comp { collect(k, r, pos); }
+                if let Some((k, r, pos)) = comp { collect(k, Some(r), pos); }
                 live_pos
             } else if animate {
                 for e in self.outgoing.drain(..) {
@@ -397,8 +439,8 @@ impl PageHistory {
                         let end = if (cur + shift).abs() < 1.0 - 1e-3 && cur.abs() > 1e-3 { cur.signum() } else { cur + shift };
                         self.outgoing.push(SlidingPage { key, region, start: cur, end });
                     }
-                    if let Some(region) = left && old_visible {
-                        self.outgoing.push(SlidingPage { key: old_page, region, start: cur_live, end: cur_live + shift });
+                    if old_visible {
+                        self.outgoing.push(SlidingPage { key: old_page, region: left, start: cur_live, end: cur_live + shift });
                     }
                 }
             }
@@ -499,6 +541,23 @@ impl<O: Clone> ControlTransitions<O> {
         O: std::hash::Hash,
     {
         self.pages.get(&crate::tree::hash_key((owner, stack))).and_then(|history| history.slide)
+    }
+
+    pub fn show_page(&mut self, owner: &O, show: PageShow) -> PageSlide
+    where
+        O: std::hash::Hash,
+    {
+        let key = crate::tree::hash_key((owner, show.stack));
+        self.key_owners.insert(key, owner.clone());
+        let history = self.pages.entry(key).or_insert_with(|| PageHistory { page: show.page, ..PageHistory::default() });
+        let extent = (if show.vertical { show.pane.height } else { show.pane.width }).max(1.0);
+        let memory = history.show(PageStackSync {
+            stack: show.stack, page: show.page, direction: show.direction, now_ns: show.now_ns, animate: show.swipe.is_none(),
+            reduced: show.reduced, slide_curve: Some(show.curve), started_ns: Some(show.now_ns), extent, swipe: show.swipe,
+        });
+        let slide = PageSlide { page: show.page, motion: memory.live_motion(show.curve, show.pane, show.vertical, show.sign) };
+        history.slide = Some(slide);
+        slide
     }
 
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }

@@ -65,6 +65,7 @@ pub(crate) enum AppIntent {
     ScheduleLibrarySpringLoad(Option<layer_ui::SetKey>),
     FireLibrarySpringLoad(layer_ui::SetKey),
     ScheduleGalleryReflow(u64),
+    MenuSwipeBack,
 }
 
 impl From<UiAction> for AppIntent {

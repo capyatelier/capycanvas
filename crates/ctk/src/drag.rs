@@ -664,9 +664,11 @@ impl<K> SheetTrack<K> {
     pub fn is_held(&self) -> bool { self.swipe.as_ref().is_some_and(DirectSwipe::is_held) }
     pub fn is_linked(&self) -> bool { self.link.is_some() }
     pub fn is_owned_by(&self, source: PointerSource) -> bool { self.is_held() && self.contact == Some(source) }
-    pub fn motion_mode(&self) -> SheetMotionMode { self.mode }
+    pub fn motion_mode_at(&self, now_ns: u64) -> SheetMotionMode {
+        if self.stop > 0 && !self.is_held() && !self.has_progress_link() && !self.settling(now_ns) { SheetMotionMode::Resize } else { self.mode }
+    }
     pub fn links_progress(&self, from: f32, progress: f32, now_ns: u64) -> bool {
-        matches!(self.mode, SheetMotionMode::Resize) && (anchors_progress(progress) || (self.sample(now_ns) - from).abs() <= 0.5)
+        matches!(self.motion_mode_at(now_ns), SheetMotionMode::Resize) && (anchors_progress(progress) || (self.sample(now_ns) - from).abs() <= 0.5)
     }
     pub fn settling(&self, now_ns: u64) -> bool {
         self.mode.blending(now_ns) || self.link.map_or_else(|| self.settle().settling(now_ns), |link| link.settling(now_ns))
@@ -683,7 +685,7 @@ impl<K> SheetTrack<K> {
     pub fn moved(&self) -> bool { self.moved }
 
     pub fn slide_extent(&self, now_ns: u64) -> f32 {
-        self.mode.glass(self.sample(now_ns), now_ns).max(1.0)
+        self.motion_mode_at(now_ns).glass(self.sample(now_ns), now_ns).max(1.0)
     }
 
     fn reseat(&mut self, stop: usize, target: f32, motion: Transition, now_ns: u64) {
@@ -691,12 +693,13 @@ impl<K> SheetTrack<K> {
         let reach = self.reveal_reach(glass, travel);
         let swapped = reach / (1.0 + self.reveal_gap / base);
         let trailing_hidden = 2.0 * reach <= glass.min(base);
+        let mode = self.motion_mode_at(now_ns);
         self.stop = stop;
-        self.mode = match self.mode {
+        self.mode = match mode {
             _ if stop == 0 => SheetMotionMode::Close { base: glass },
             _ if motion.is_instant() => SheetMotionMode::Resize,
             _ if travel <= 0.5 => SheetMotionMode::Reveal { base, blend: None },
-            SheetMotionMode::Reveal { base: revealing, .. } if (revealing - base).abs() <= 0.5 => self.mode,
+            SheetMotionMode::Reveal { base: revealing, .. } if (revealing - base).abs() <= 0.5 => mode,
             _ if glass <= travel + 0.5 => SheetMotionMode::Resize,
             _ if trailing_hidden => {
                 self.shift(swapped - travel);
@@ -880,7 +883,7 @@ impl<K> SheetTrack<K> {
             return false;
         }
         let initial = self.sample(now_ns);
-        if self.mode == SheetMotionMode::Resize {
+        if self.motion_mode_at(now_ns) == SheetMotionMode::Resize {
             self.mode = SheetMotionMode::Close { base: initial.min(self.open).max(1.0) };
         }
         let cancel_target = self.link.take().map_or_else(
@@ -1103,9 +1106,9 @@ impl<K> SheetTrack<K> {
                 None => self.settle.finish(now_ns),
             },
         };
-        let blended = matches!(self.mode, SheetMotionMode::Reveal { blend: Some(_), .. }) && !self.is_held() && !self.settling(now_ns);
-        if (done || blended) && self.stop > 0 && !self.mode.blending(now_ns) {
-            self.mode = SheetMotionMode::Resize;
+        let mode = self.motion_mode_at(now_ns);
+        if mode != self.mode {
+            self.mode = mode;
             return true;
         }
         done
@@ -1814,18 +1817,45 @@ mod tests {
         let mut track = SheetTrack::<u8>::new(0.0, 0);
         track.set_reference_stops(0.0, 320.0);
         track.animate_to(1, 320.0, spring, 0, false);
-        let revealing = track.motion_mode();
+        let revealing = track.motion_mode_at(0);
         assert!(matches!(revealing, SheetMotionMode::Reveal { .. }), "opening from closed reveals: {revealing:?}");
         let (at, extent) = (40 * MS, track.sample(40 * MS));
         assert!(extent > 10.0 && extent < 310.0, "the reveal is mid-flight at +40 ms: {extent}");
         assert!(track.begin_grip(1, &touch(PointerPhase::Down, 500.0, at), 1, -1.0));
-        assert_eq!((track.motion_mode(), track.sample(at)), (revealing, extent), "a pickup keeps the motion and extent sampled at its own time");
+        assert_eq!((track.motion_mode_at(at), track.sample(at)), (revealing, extent), "a pickup keeps the motion and extent sampled at its own time");
         assert!(track.cancel_active(&spec, at, true));
         track.snap_to(1, 320.0);
         track.animate_to(1, 200.0, spring, 100 * MS, false);
         let resized = track.sample(120 * MS);
         assert!(track.begin_grip(1, &touch(PointerPhase::Down, 500.0, 120 * MS), 1, -1.0));
-        assert_eq!((track.motion_mode(), track.sample(120 * MS)), (SheetMotionMode::Close { base: resized }, resized));
+        assert_eq!((track.motion_mode_at(120 * MS), track.sample(120 * MS)), (SheetMotionMode::Close { base: resized }, resized));
+    }
+
+    #[test]
+    fn a_finished_reveal_links_progress_at_its_end_whether_or_not_finish_ran() {
+        let spring = SpringParams::new(0.9, 1.0, 700.0);
+        for reduced in [false, true] {
+            let mut track = SheetTrack::<u8>::new(0.0, 0);
+            track.set_reference_stops(0.0, 320.0);
+            track.animate_to(1, 320.0, spring, 0, reduced);
+            let end = (0..=1500).map(|t| t * MS).find(|t| !track.settling(*t)).expect("the reveal ends");
+            if end > 0 {
+                assert!([0.0, 0.3].iter().all(|p| !track.links_progress(320.0, *p, end - MS)), "reduced {reduced}: still revealing 1 ms before the end");
+            }
+            let before = [0.0, 0.3].map(|p| track.links_progress(320.0, p, end));
+            let _ = track.finish(end);
+            let after = [0.0, 0.3].map(|p| track.links_progress(320.0, p, end));
+            assert_eq!((before, after), ([true, true], [true, true]), "reduced {reduced}: the end of the reveal links both before and after finish at {end}");
+            assert_eq!(track.motion_mode_at(end), SheetMotionMode::Resize);
+        }
+        let mut blending = SheetTrack::<u8>::new(0.0, 0);
+        blending.set_reference_stops(0.0, 320.0);
+        blending.animate_to(1, 320.0, spring, 0, false);
+        let mid = 60 * MS;
+        blending.animate_to(1, 200.0, spring, mid, false);
+        assert!(matches!(blending.motion_mode_at(mid), SheetMotionMode::Reveal { blend: Some(_), .. }), "retargeting a reveal blends the glass: {:?}", blending.motion_mode_at(mid));
+        let settled = (0..=3000).map(|t| mid + t * MS).find(|t| !blending.settling(*t)).expect("the blend ends");
+        assert!(!blending.links_progress(200.0, 0.3, settled - MS) && blending.links_progress(200.0, 0.3, settled), "a blending reveal links once its blend and spring are over");
     }
 
     #[test]

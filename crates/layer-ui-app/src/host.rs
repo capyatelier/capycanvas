@@ -248,7 +248,6 @@ pub(crate) struct LayoutTree {
     pub(crate) sheet_outline: Option<(layer_ui::Bounds, Option<layer_ui::Bounds>)>,
     pub(crate) content_dismissal: Option<(u64, ContentDismissalTarget)>,
     pub(crate) sheet_extent: Option<crate::phone::BuiltSheetExtent>,
-    pub(crate) menu_page: Option<ctk::PageSlide>,
 }
 impl Default for LayoutTree {
     fn default() -> Self {
@@ -278,7 +277,6 @@ impl Default for LayoutTree {
             sheet_outline: None,
             content_dismissal: None,
             sheet_extent: None,
-            menu_page: None,
         }
     }
 }
@@ -3265,6 +3263,12 @@ impl WorkspaceHost {
                                 )
                             }),
                         );
+                    }
+                    AppIntent::MenuSwipeBack => {
+                        let floor = self.ack_floor(out);
+                        if let Some((route, menu)) = self.state.phone.send_menu_back(floor) {
+                            out.ops.push(ui(UiAction::Phone { action: layer_ui::PhoneAction::MenuBack { route, menu: Some(menu) } }));
+                        }
                     }
                     AppIntent::ScheduleGalleryReflow(due) => {
                         self.components.schedule(ctk::hash_key("gallery-reflow-dwell"), Some((due, ctk::Update::consumed().with_rebuild())));

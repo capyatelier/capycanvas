@@ -606,8 +606,8 @@ impl<C: Component> Components<C> {
         self.transitions.borrow_mut().handoff_page_swipe(owner, stack, handoff);
     }
 
-    pub fn page_slide(&self, owner: &C::Key, stack: u64) -> Option<crate::PageSlide> {
-        self.transitions.borrow().page_slide(owner, stack)
+    pub fn show_page(&mut self, owner: &C::Key, show: crate::PageShow) -> crate::PageSlide {
+        self.transitions.borrow_mut().show_page(owner, show)
     }
 
     pub fn has_active_transitions(&self) -> bool {

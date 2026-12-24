@@ -353,15 +353,6 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         if self.look.transition().vertical() { [0.0, offset] } else { [offset, 0.0] }
     }
 
-    fn travel(&self, leaving: Rect, pane: Rect, sign: f32) -> f32 {
-        let (lead, trail) = if self.look.transition().vertical() {
-            (leaving.max_y() - pane.y, pane.max_y() - leaving.y)
-        } else {
-            (leaving.max_x() - pane.x, pane.max_x() - leaving.x)
-        };
-        (if sign > 0.0 { lead } else { trail }).max(self.extent(pane))
-    }
-
     fn page_layer<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, page_key: u64, offset: f32) -> TransformId {
         let key = (self.key)(PageStack::page_key(self.stack, page_key));
         ctx.alloc_transform(self.pool, key, self.along(offset), [1.0; 2])
@@ -550,10 +541,8 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             }
             PageMotion::Uncover(_) => Some(0.0),
             PageMotion::Slide { progress, compositor } => {
-                let travel = memory.outgoing.iter().fold(extent, |acc, s| {
-                    let sign = if s.end < s.start { dir } else { -dir };
-                    acc.max(self.travel(s.region.pane, pane, sign))
-                });
+                let vertical = transition.vertical();
+                let travel = memory.slide_travel(pane, vertical, dir);
                 let live_clock = matches!(compositor, Some(SlideCompositor::Live(_)));
                 ctx.with_clip_id(clip, |ctx| {
                     for s in &memory.outgoing {
@@ -565,12 +554,12 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                             let end = if live_clock { old_to - old_from } else { old_to };
                             self.declare_slide(ctx, (s.key, at), comp, pane, (self.along(old_from), self.along(end)));
                         }
-                        self.replay_page(ctx, &s.region, s.key, at);
+                        if let Some(region) = &s.region { self.replay_page(ctx, region, s.key, at); }
                     }
                 });
                 let live_from = dir * travel * memory.live_start;
                 let live_cur = live_from * (1.0 - progress);
-                slide = slide_curve.zip(memory.started_ns).map(|(curve, started_ns)| crate::PageLayerMotion::Slide { from: live_from, curve, started_ns });
+                slide = slide_curve.map(|curve| memory.live_motion(curve, pane, vertical, dir));
                 live_motion = compositor.map(|comp| {
                     let end = if live_clock { self.along(-live_from) } else { [0.0, 0.0] };
                     (comp, (self.along(live_from), end))

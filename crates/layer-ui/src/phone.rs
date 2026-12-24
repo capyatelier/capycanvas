@@ -2123,6 +2123,8 @@ pub(crate) struct PhoneMenuPage {
     pub menu: crate::ContextMenu,
 }
 
+pub fn next_phone_serial(serial: u64) -> u64 { serial.wrapping_add(1).max(1) }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PhoneMenuRoute {
     pub page: Option<crate::MenuPageId>,

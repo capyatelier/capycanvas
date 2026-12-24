@@ -8975,7 +8975,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let sheet_sig = self.phone_sheet_sig();
         if sheet_sig != self.last_phone_sheet_sig {
             self.last_phone_sheet_sig = sheet_sig;
-            self.state.phone.sheet_serial = self.state.phone.sheet_serial.wrapping_add(1).max(1);
+            self.state.phone.sheet_serial = next_phone_serial(self.state.phone.sheet_serial);
             dirty |= regions::LAYOUT;
             if sheet_sig.is_some() {
                 dirty |= self.invalidate_controls(control_offers::SurfaceMask::PHONE_RAILS);
@@ -8985,7 +8985,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if menu_sig != self.last_phone_menu_sig {
             let menu_open = menu_sig.0;
             self.last_phone_menu_sig = menu_sig;
-            self.state.phone.menu_serial = self.state.phone.menu_serial.wrapping_add(1).max(1);
+            self.state.phone.menu_serial = next_phone_serial(self.state.phone.menu_serial);
             dirty |= regions::LAYOUT;
             if menu_open {
                 dirty |= self.invalidate_controls(control_offers::SurfaceMask::PHONE_RAILS);

@@ -1074,6 +1074,8 @@ pub(crate) fn update_snapshot(
     if state.phone.sync_snapshot(state.snapshot.as_ref(), &next, next_phone.as_ref(), phone_flags, now_ns, reduced_motion, |h| handoff_phone_menu_swipe(components, h)) {
         components.clear_double_click();
     }
+    let prev = state.snapshot.clone();
+    crate::phone::install_menu_page(state, components, prev.as_deref(), &next, next_phone.as_ref(), now_ns, reduced_motion);
     state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
     let _ = state.configuration_sliders.reconcile(next.acked_action_seq);
     let dialog = crate::dialogs::OpenDialog::of(&next);
@@ -2060,7 +2062,6 @@ pub(crate) fn build_scene_inner(
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, usable_viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None,
         semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal,
-        menu_page: components.page_slide(&ComponentKey::PhoneMenu, layer_ui_kit::components::header::phone_menu::phone_menu_pages_stack()),
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(
