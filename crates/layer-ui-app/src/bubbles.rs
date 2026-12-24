@@ -1243,6 +1243,18 @@ mod tests {
         assert!(redo.iter().any(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Redo })), "three fingers redo: {redo:?}");
 
         now += 1_000_000_000;
+        let mut drifting = Vec::new();
+        for (phase, dy) in [(ContactPhase::Down, 0.), (ContactPhase::Move, 6.), (ContactPhase::Move, 12.), (ContactPhase::Up, 12.)] {
+            for (finger, point) in [left, right].iter().enumerate() {
+                now += 10_000_000;
+                drifting.extend(host.touch_event(finger as u64 + 1, phase, [point[0], point[1] + dy], vp, now).into_ui_actions());
+            }
+        }
+        assert!(drifting.iter().any(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Undo })), "a drifting tap undoes: {drifting:?}");
+        assert_eq!(bubble_drag(&drifting, id).last(), Some(&ContactPhase::Cancel), "and puts the ring back where it was");
+        assert!(!drifting.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Resize { .. } })), "at its old size: {drifting:?}");
+
+        now += 1_000_000_000;
         let mut pinch = Vec::new();
         for (finger, x) in [(1, -24.), (2, 24.)] {
             now += 10_000_000;

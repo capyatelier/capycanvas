@@ -4381,6 +4381,10 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
     let (dial, on_dial, other, margin) = ([50., 50.], [120., 50.], [350., 50.], [10., 50.]);
     let pinch = |a: [f32; 2], b: [f32; 2], ms: u64| [(1, Move, [a[0] - 30., a[1]], ms), (2, Move, [b[0] + 30., b[1]], ms + 10), (1, Up, a, ms + 20), (2, Up, b, ms + 30)];
     let quick_pair = |a, b| vec![(1, Down, a, 0), (2, Down, b, 20), (1, Up, a, 60), (2, Up, b, 70)];
+    let drifting_pair = |a: [f32; 2], b: [f32; 2]| {
+        let (to_a, to_b) = ([a[0], a[1] + 12.], [b[0], b[1] + 12.]);
+        vec![(1, Down, a, 0), (2, Down, b, 20), (1, Move, to_a, 40), (2, Move, to_b, 42), (1, Move, to_a, 48), (1, Up, to_a, 60), (2, Up, to_b, 70)]
+    };
     let rows: Vec<(&str, Steps, Vec<&str>)> = vec![
         ("a quick second finger cancels the press and the pair taps the control", quick_pair(dial, on_dial), vec!["Down", "Cancel", "Tap(2) Up"]),
         ("a quick pinch goes to the body that offers it", [(1, Down, dial, 0), (2, Down, on_dial, 20)].into_iter().chain(pinch(dial, on_dial, 40)).collect(),
@@ -4393,6 +4397,10 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
         ("a late finger on a shared pinch takes the press", [(1, Down, dial, 0), (2, Down, on_dial, 600)].into_iter().chain(pinch(dial, on_dial, 620)).collect(),
             vec!["Down", "Cancel", "body Transform Move", "body Transform Move", "body Transform Up"]),
         ("a late pair that only taps changes nothing", vec![(1, Down, dial, 0), (2, Down, on_dial, 600), (1, Up, dial, 620), (2, Up, on_dial, 630)], vec!["Down", "Cancel"]),
+        ("a drifting pair taps the control and the body puts its pinch back", drifting_pair(dial, on_dial),
+            vec!["Down", "Cancel", "body Transform Move", "body Transform Move", "body Transform Cancel", "Tap(2) Up"]),
+        ("a drifting pair on a control with its own pinch puts that back and taps", drifting_pair([320., 50.], [380., 50.]),
+            vec!["other Down", "other Cancel", "other Transform Move", "other Transform Move", "other Transform Cancel", "other Tap(2) Up"]),
         ("a finger that lands while a pair lifts changes nothing", vec![(1, Down, dial, 0), (2, Down, on_dial, 20), (1, Up, dial, 60), (3, Down, dial, 65), (2, Up, on_dial, 70), (3, Up, dial, 90)],
             vec!["Down", "Cancel"]),
         ("a finger after the drag starts leaves it alone", vec![(1, Down, dial, 0), (1, Move, [90., 50.], 10), (2, Down, on_dial, 20), (1, Move, [100., 60.], 30),
@@ -4402,7 +4410,7 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
         let mut mounted = mount();
         for (i, &(finger, phase, pos, ms)) in steps.iter().enumerate() {
             let transition = route(&mut mounted, PointerSource::Touch { id: finger }, phase, pos, ms);
-            if i == 0 { assert_eq!(seen(&mounted), ["Down"], "{row}: the press arrives with the contact"); }
+            if i == 0 { assert_eq!(seen(&mounted), expected[..1], "{row}: the press arrives with the contact"); }
             if i == 1 && expected.get(1) == Some(&"Cancel") {
                 assert_eq!(transition, CaptureTransition::Cancelled(PointerSource::Touch { id: 1 }), "{row}");
                 assert!(mounted.0.captured_owner().is_none() && mounted.0.pressed().is_none(), "{row}: the cancel releases the press");
@@ -7592,6 +7600,16 @@ fn exclusive_touch_ignores_second_finger_while_ordinary_controls_and_chords_keep
     assert!(send(&mut comps, &mut shell, &mut on_down_calls, 4, PointerPhase::Down, [240.0, 50.0], 110 * ms).is_empty());
     assert!(send(&mut comps, &mut shell, &mut on_down_calls, 3, PointerPhase::Up, [180.0, 50.0], 140 * ms).is_empty());
     assert_eq!(send(&mut comps, &mut shell, &mut on_down_calls, 4, PointerPhase::Up, [240.0, 50.0], 150 * ms), vec![Intent::Tap(2)]);
+
+    for (start, drift, expected) in [(1_000, 12.0, vec![Intent::Tap(2)]), (2_000, 20.0, vec![])] {
+        let (a, b) = ([180.0, 50.0], [240.0, 50.0]);
+        for (id, phase, pos, at) in [
+            (5, PointerPhase::Down, a, 0), (6, PointerPhase::Down, b, 10),
+            (5, PointerPhase::Move, [a[0], a[1] + drift], 30), (6, PointerPhase::Move, [b[0], b[1] + drift], 32),
+            (5, PointerPhase::Up, [a[0], a[1] + drift], 60),
+        ] { assert!(send(&mut comps, &mut shell, &mut on_down_calls, id, phase, pos, (start + at) * ms).is_empty()); }
+        assert_eq!(send(&mut comps, &mut shell, &mut on_down_calls, 6, PointerPhase::Up, [b[0], b[1] + drift], (start + 70) * ms), expected, "{drift} pt drift with no pinch on offer");
+    }
 }
 
 #[test]

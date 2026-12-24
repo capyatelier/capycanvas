@@ -410,6 +410,18 @@ impl<C: Component> MountedContacts<C> {
             }
         }
     }
+    #[allow(clippy::type_complexity)]
+    fn taker(&self, intent: Intent) -> Option<((&RoutedHit<C::Target, C::Key>, Rect), GestureOffers, bool, bool)> where C::Target: Clone + PartialEq {
+        let (first, fingers) = (self.paths.first()?, self.paths.len());
+        let has_scroll = fingers == 1 && first.iter().any(|(_, offers)| offers.admits_scroll(intent));
+        first.iter().find_map(|((hit, rect), offers)| {
+            let local = offers.admits_local(intent, fingers) && !(has_scroll && !self.exit_drag_ready && offers.yields_to_scroll(intent));
+            let scroll = fingers == 1 && offers.admits_scroll(intent);
+            ((local || scroll) && self.paths[1..].iter()
+                .all(|path| path.iter().any(|((other, _), offers)| other == hit && offers.admits_local(intent, fingers))))
+                .then_some(((hit, *rect), *offers, local, scroll))
+        })
+    }
     fn select(&mut self, intent: Intent) -> Selection where C::Target: Clone + PartialEq {
         let Some(first) = self.paths.first() else { return Selection::None };
         let fingers = self.paths.len();
@@ -423,16 +435,9 @@ impl<C: Component> MountedContacts<C> {
             (self.hold_drag, self.winner, self.suppressed) = (false, Some((parent.parent.clone(), intent)), false);
             return Selection::ParentChain;
         }
-        let has_scroll = fingers == 1 && first.iter().any(|(_, offers)| offers.admits_scroll(intent));
-        let found = first.iter().find_map(|((hit, rect), offers)| {
-            let local = offers.admits_local(intent, fingers) && !(has_scroll && !self.exit_drag_ready && offers.yields_to_scroll(intent));
-            let scroll = fingers == 1 && offers.admits_scroll(intent);
-            ((local || scroll) && self.paths[1..].iter()
-                .all(|path| path.iter().any(|((other, _), offers)| other == hit && offers.admits_local(intent, fingers))))
-                .then_some(((hit, *rect), *offers, local, scroll))
-        });
-        let Some(((hit, rect), offers, local, scroll)) = found else {
-            (self.hold_drag, self.winner, self.suppressed) = (false, None, true);
+        let Some(((hit, rect), offers, local, scroll)) = self.taker(intent) else {
+            let may_tap = intent == Intent::Transform && self.taker(Intent::Tap(fingers as u8)).is_some();
+            (self.hold_drag, self.winner, self.suppressed) = (false, None, !may_tap);
             return Selection::None;
         };
         (self.winner, self.suppressed) = (Some(((hit.clone(), rect), intent)), false);
@@ -1268,6 +1273,10 @@ impl<C: Component> Components<C> {
             g.recognizer.contact(id, phase, Some(event.pos), event.device_ns, g.policy, !g.suppressed)
         };
         let ended = !g.recognizer.active();
+        if let Some(tap @ Intent::Tap(_)) = decision && matches!(g.winner, Some((_, Intent::Transform))) && g.taker(tap).is_some() {
+            out.merge(g.cancel(ctx, &mut self.entries, &self.index, event.now_ns));
+            g.winner = None;
+        }
         let first = g.winner.is_none();
         if !g.suppressed {
             let mut chain_start = None;

@@ -3533,6 +3533,36 @@ fn mounted_touch_chords_on_nested_visibility_and_title_keep_the_single_tap_on_th
 }
 
 #[test]
+fn drifting_two_finger_taps_still_open_row_opacity_and_undo_color_until_they_travel_too_far() {
+    use layer_ui::ColorAction;
+    use ContactPhase::{Down, Move, Up};
+    for (drift, taps) in [(0., true), (12., true), (15., true), (20., false)] {
+        let mut h = A11yHarness::windows();
+        let id = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        h.sync([UiAction::Color { action: ColorAction::QuickColor { white: true } }]);
+        let wheel = h.host.target_rect(TargetQuery::ColorWheel).unwrap();
+        let on_wheel = [0.42, 0.57].map(|x| [wheel.x + wheel.width * x, wheel.y + wheel.height * 0.48]);
+        let on_row = [0.44, 0.59].map(|x| h.layer_point(id, x));
+        let mut chord = |points: [[f32; 2]; 2]| {
+            h.time_ns += 1_000_000_000;
+            let mut actions = Vec::new();
+            for (phase, dx) in [(Down, 0.), (Move, drift / 2.), (Move, drift), (Up, drift)] {
+                for (finger, point) in points.iter().enumerate() {
+                    actions.extend(h.touch(finger as u64 + 1, phase, [point[0] + dx, point[1]]).into_ui_actions());
+                }
+            }
+            actions
+        };
+        let wheel_actions = chord(on_wheel);
+        let undone = wheel_actions.iter().filter(|a| matches!(a, UiAction::ColorEdit { action: ColorAction::Undo, .. })).count();
+        assert_eq!(undone, usize::from(taps), "color wheel, {drift} pt: {wheel_actions:?}");
+        let row_actions = chord(on_row);
+        let opened = row_actions.iter().filter(|a| matches!(a, UiAction::LayerGesture { gesture: layer_ui::LayerGesture::Opacity(row), .. } if *row == id)).count();
+        assert_eq!(opened, usize::from(taps), "layer row, {drift} pt: {row_actions:?}");
+    }
+}
+
+#[test]
 fn mounted_touch_chords_already_accepted_by_a_row_cannot_open_opacity_in_the_next_drawing() {
     use ContactPhase::{Down, Up};
     let mut h = A11yHarness::windows();
