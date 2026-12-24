@@ -705,6 +705,11 @@ fn pin_from_link(word: u32, paper_height: f32) -> f32 {
     let curve = 1.6 - 0.3 * (f32(s) + 0.7 * f32(k)) * (4.0 / 6.8);
     return params.pin * (0.4 + 1.2 * paper_height) * curve;
 }
+fn wets_dry_paper(water: f32, code: u32, dry_word: u32) -> bool {
+    let height = height_of(code);
+    let dry_height = height_of(dry_word);
+    return max(water - capacity(height), 0.0) + 0.2 * (height - dry_height) > pin_from_link(dry_word, dry_height);
+}
 fn exposed_from_link(word: u32) -> f32 {
     return (4.0 - f32((word >> LINK_WET_SIDES_SHIFT) & 7u)) * 0.25;
 }
@@ -925,7 +930,7 @@ struct FaceOut { g_val: f32, drag: f32, flux: vec3<f32> }
 
 fn eval_face(
     at: vec2<i32>, off: vec2<i32>,
-    c_w: f32, p_me: f32, film: f32, k_me: f32, pin_me: f32, wet: bool,
+    c_w: f32, word: u32, film: f32, k_me: f32, wet: bool,
     phi_me: f32, conc_me: vec3<f32>, rf_me: f32,
     out_pop: f32, opp_idx: u32, open_face: bool, nb_p_code: u32, both_gate: bool,
 ) -> FaceOut {
@@ -953,9 +958,8 @@ fn eval_face(
             out_drag = (1.0 - k60) * (1.0 - m60) * out_pop;
         }
         if wet != nb_wet {
-            let drive = select(nb_film + 0.2 * (nb_p - p_me), film + 0.2 * (p_me - nb_p), wet);
-            let thresh = select(pin_me, pin_from_link(textureLoad(link, nb_at, 0).x, nb_p), wet);
-            if drive > thresh {
+            let nb_word = textureLoad(link, nb_at, 0).x;
+            if wets_dry_paper(select(nb_st.x, c_w, wet), own_code(select(nb_word, word, wet)), select(word, nb_word, wet)) {
                 if wet { out_passed = (1.0 - KAPPA_DRY) * out_pop; out_bounced = KAPPA_DRY * out_pop; }
                 else { in_passed = (1.0 - KAPPA_DRY) * in_pop; }
             }
@@ -985,7 +989,6 @@ fn flux_lbm(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
     let film = max(c.x - cap, 0.0);
     let wet = c.x > WET;
     let k_me = kappa_of(film, p_me);
-    let pin_me = pin_from_link(word, p_me);
     let phi0 = phi_of(c.x, cap);
     let conc_me = c.yzw * select(0.0, phi0 / max(c.x, 1e-6), c.x > 1e-6);
     let hold_me = textureLoad(hold_in, at, 0).x;
@@ -994,10 +997,10 @@ fn flux_lbm(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
     let open = word >> LINK_OPEN_SHIFT;
     let gates = word >> LINK_GATE_SHIFT;
     var rest_new = max(c.x - sum4(own_pops), 0.0);
-    let fe = eval_face(at, vec2<i32>(1, 0), c.x, p_me, film, k_me, pin_me, wet, phi0, conc_me, rf_me, own_pops.x, 2u, (open & 1u) != 0u, nbp & 255u, (gates & 1u) != 0u);
-    let fs = eval_face(at, vec2<i32>(0, 1), c.x, p_me, film, k_me, pin_me, wet, phi0, conc_me, rf_me, own_pops.y, 3u, (open & 2u) != 0u, (nbp >> 8u) & 255u, (gates & 2u) != 0u);
-    let fw = eval_face(at, vec2<i32>(-1, 0), c.x, p_me, film, k_me, pin_me, wet, phi0, conc_me, rf_me, own_pops.z, 0u, (open & 4u) != 0u, (nbp >> 16u) & 255u, (gates & 4u) != 0u);
-    let fn_ = eval_face(at, vec2<i32>(0, -1), c.x, p_me, film, k_me, pin_me, wet, phi0, conc_me, rf_me, own_pops.w, 1u, (open & 8u) != 0u, (nbp >> 24u) & 255u, (gates & 8u) != 0u);
+    let fe = eval_face(at, vec2<i32>(1, 0), c.x, word, film, k_me, wet, phi0, conc_me, rf_me, own_pops.x, 2u, (open & 1u) != 0u, nbp & 255u, (gates & 1u) != 0u);
+    let fs = eval_face(at, vec2<i32>(0, 1), c.x, word, film, k_me, wet, phi0, conc_me, rf_me, own_pops.y, 3u, (open & 2u) != 0u, (nbp >> 8u) & 255u, (gates & 2u) != 0u);
+    let fw = eval_face(at, vec2<i32>(-1, 0), c.x, word, film, k_me, wet, phi0, conc_me, rf_me, own_pops.z, 0u, (open & 4u) != 0u, (nbp >> 16u) & 255u, (gates & 4u) != 0u);
+    let fn_ = eval_face(at, vec2<i32>(0, -1), c.x, word, film, k_me, wet, phi0, conc_me, rf_me, own_pops.w, 1u, (open & 8u) != 0u, (nbp >> 24u) & 255u, (gates & 8u) != 0u);
     rest_new += fe.drag + fs.drag + fw.drag + fn_.drag;
     let out_sum = fe.flux + fs.flux + fw.flux + fn_.flux;
     let limit = 0.9 * c.yzw;
