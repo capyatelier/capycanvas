@@ -1615,7 +1615,8 @@ fn a_stroked_fit_photo_whose_pivot_was_refused_after_its_reclaim_parks_and_an_un
     };
     let _held=(display.charge(display.headroom(crate::residency::Class::Refinement)),pages);
     let reclaimed=display.wanting(crate::residency::Class::Refinement,1<<20).reclaiming(Some(crate::residency::Search::open([]).seal()));
-    r.scale_display.as_mut().unwrap().pivot_refusal=Some(UnitWait::Reclaim(reclaimed,Allowance::Spent));
+    let cache=r.scale_display.as_mut().unwrap();
+    cache.pivot_pending=true;cache.pivot_refusal=Some(UnitWait::Reclaim(reclaimed,Allowance::Spent));
     let target=Arc::new(std::sync::Mutex::new(crate::object_image_mips::CoordinateSlot::new(&Default::default())));
     assert!(r.request_nearest_coordinates([1.,0.,0.,1.,0.,0.],[PAGE_SIZE;2],0,1,Arc::downgrade(&target)).unwrap());
     let frames=drive(&mut r);

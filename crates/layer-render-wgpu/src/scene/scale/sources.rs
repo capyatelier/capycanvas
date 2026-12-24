@@ -490,7 +490,8 @@ impl Cache {
                     if !sources.is_empty() && sources.len()==stream.steps[step_index].writes.len() && sources.iter().all(|(source,_)|placed.contains(source)) {
                         let verified=unit.pages.iter().find_map(pages::Write::frame).map(Arc::downgrade).unwrap_or_default();
                         cache.paired.retain(|pair|!(pair.region==cell && pair.shares_source(&sources)));
-                        cache.paired.push(pages::Paired::new(cell,unit.sources.to_vec(),bytes,finer.window,finer.plan,sources,verified));
+                        let held=r.source_tiles.borrow().stand(unit.sources.to_vec());
+                        cache.paired.push(pages::Paired::new(cell,held,bytes,finer.window,finer.plan,sources,verified));
                     }
                 }
                 std::mem::take(&mut unit.sources).track(encoder);

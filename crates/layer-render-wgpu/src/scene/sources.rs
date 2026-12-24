@@ -1477,6 +1477,7 @@ pub(crate) struct DecodedTiles {
     passes: std::sync::atomic::AtomicU64,
     in_flight: Arc<crate::residency::Tier>,
     leased: Arc<crate::residency::Tier>,
+    standing: Arc<crate::residency::Tier>,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -1549,7 +1550,7 @@ impl DecodedTiles {
         Self {
             destination, slots: Vec::new(), arrays: Vec::new(), views: Default::default(), keys: Default::default(), clock: 0, view: ViewTiles::default(), steady: false, warmed: false, decoders: VecDeque::new(), pixels: Vec::new(),
             inputs: Vec::new(), transfer: Default::default(), input_bytes: decoded.charge(0), table_bytes: decoded.charge(0), evicted: Default::default(), passes: Default::default(),
-            in_flight: Default::default(), leased: Default::default(), hits: 0, misses: 0, evictions: 0,
+            in_flight: Default::default(), leased: Default::default(), standing: Default::default(), hits: 0, misses: 0, evictions: 0,
             retired_bytes: crate::residency::Tier::within(&decoded), retiring_bytes: None, completing: Arc::default(), decoded, retirement: None, retiring: Vec::new(),
         }
     }
@@ -1763,7 +1764,19 @@ impl DecodedTiles {
             + self.decoders.capacity() as u64 * std::mem::size_of::<(Weak<SourceImage>, layer_color::WorkingDecoder)>() as u64
     }
     pub fn pinned_bytes(&self) -> u64 {
+        self.returning_bytes() + self.standing.used()
+    }
+    pub(crate) fn returning_bytes(&self) -> u64 {
         self.leased.used() + self.retired_bytes.used()
+    }
+    pub(crate) fn stand(&self, leases: Vec<Lease>) -> Vec<Lease> {
+        for pin in self.slots.iter().filter_map(|slot| slot.pin.lock().unwrap().upgrade()) {
+            if leases.iter().any(|lease| lease.id() == Arc::as_ptr(&pin) as *const () as usize) {
+                let mut charge = pin.0.lock().unwrap();
+                *charge = self.standing.charge(charge.bytes());
+            }
+        }
+        leases
     }
 
     pub(in crate::scene) fn plan_exact(&mut self,r:&WgpuRasterizer,source:&Arc<SourceImage>,coordinate:[u32;2])->Result<(RawTile,Option<Arc<PendingTile>>),GpuRasterError> {

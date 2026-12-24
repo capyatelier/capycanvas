@@ -50,7 +50,7 @@ impl RasterTiers {
     }
 }
 
-pub(super) struct DisplayUsage {ram:u64,pinned:[u64;5]}
+pub(super) struct DisplayUsage {ram:u64,held:[u64;5],in_flight:u64}
 
 struct DemandKey {
     owner: u64,
@@ -64,8 +64,9 @@ struct DemandKey {
 struct Demand {floor:u64,mips:u64,sources:[u64;2],inputs:[u64;2],resources:u64}
 impl Demand {
     fn unit(self)->u64 {unit_bytes(self.inputs)}
-    fn pinned(self,[cells,objects,moving,sources,resources]:[u64;5])->[u64;5] {
-        [cells.saturating_add(self.floor),objects,moving,sources.saturating_add(self.unit()),resources.max(WORKING_BYTES)]
+    fn room(self)->u64 {self.floor.saturating_add(self.unit())}
+    fn pinned(self,held:[u64;5],in_flight:u64)->u64 {
+        total(held).saturating_add(WORKING_BYTES.saturating_sub(held[4])).saturating_add(self.room().saturating_sub(in_flight))
     }
     fn wanted(self,preparation:u64)->[u64;5] {
         [CACHE_BYTES.saturating_add(self.floor).max(preparation),OBJECT_CACHE_BYTES,self.mips,self.sources[0].max(self.sources[1]),self.resources.max(WORKING_BYTES)]
@@ -146,7 +147,7 @@ impl Memory {
     pub fn new(factory: &RendererFactory, samples: &layer_core::raster::DecodedTileCache) -> Self {
         let working = WORKING_BYTES;
         let demand = Demand {floor:working,mips:0,sources:[SOURCE_WORKING_BYTES,scene::scale::SOURCE_WORKING_BYTES+working],inputs:[0;2],resources:working};
-        let display = Owner::new(factory, Kind::Scene, MemoryReport { pinned_gpu_bytes: total(demand.pinned([0;5])), demand_gpu_bytes: total(demand.pinned([0;5])), optional_gpu_bytes: u64::MAX, ..Default::default() });
+        let display = Owner::new(factory, Kind::Scene, MemoryReport { pinned_gpu_bytes: demand.pinned([0;5],0), demand_gpu_bytes: demand.pinned([0;5],0), optional_gpu_bytes: u64::MAX, ..Default::default() });
         let resources = Arc::new(std::sync::atomic::AtomicU64::new(display.handle.grant().gpu_bytes));
         let wake: WakeSlot = Default::default();
         let forwarded = wake.clone();
@@ -852,7 +853,7 @@ impl WgpuRasterizer {
         let pinned_transforms = if self.transform_preview.is_some() || self.transforms.as_ref().is_some_and(|transforms| transforms.has_preview()) {
             self.transforms.as_deref().map_or(0, paint_transform::PaintTransforms::charged_bytes) } else { 0 };
         let cells=self.changed_cells.as_ref().map_or(0,changed_cells::ChangedCells::storage_bytes);
-        DisplayUsage {ram,pinned:[
+        DisplayUsage {ram,in_flight:source.returning_bytes(),held:[
             cells.saturating_add(pinned_transforms).saturating_add(scene.working),
             scene.pinned,
             self.moving_images.pinned_bytes(), source.pinned_bytes().saturating_add(source.non_slot_bytes()), resources,
@@ -862,16 +863,17 @@ impl WgpuRasterizer {
         let ram=usage.ram.saturating_add(scene.map_or(0,scene::Scene::store_metadata_bytes));
         let gpu=self.scene_tiers.display.used();
         let demand=self.memory.demand.get();
-        let mut held=usage.pinned;held[0]=held[0].saturating_add(presented).saturating_add(self.retired_display_bytes.used());
-        let pinned=demand.pinned(held);let wanted=demand.wanted(self.memory.preparation.get());
+        let retired=self.retired_display_bytes.used();
+        let mut held=usage.held;held[0]=held[0].saturating_add(presented).saturating_add(retired);
+        let pinned=demand.pinned(held,usage.in_flight.saturating_add(retired));let wanted=demand.wanted(self.memory.preparation.get());
         let floor=self.scene_tiers.display.floor();let refused=self.memory.refused.get();
-        let required=total(pinned).saturating_add(wanted[4].saturating_sub(pinned[4])).saturating_add(floor)
+        let required=pinned.saturating_add(wanted[4].saturating_sub(held[4].max(WORKING_BYTES))).saturating_add(floor)
             .max(if refused==0 {0}else {gpu.saturating_add(refused).saturating_add(floor)}).max(self.memory.preparation.get());
-        self.memory.target.set(total(std::array::from_fn(|part| wanted[part].max(pinned[part]))).max(required));
-        let lendable=total(pinned).saturating_sub(total(held)).saturating_sub(demand.unit());
+        self.memory.target.set(total(std::array::from_fn(|part| wanted[part].max(held[part]))).max(required));
+        let lendable=demand.floor.saturating_add(WORKING_BYTES.saturating_sub(held[4]));
         self.memory.lane.borrow_mut().lendable=lendable;
         let lent=self.memory.lent(self.raster_tiers.raster.used()).min(lendable);
-        self.warm_report(MemoryReport { ram_bytes: ram, gpu_bytes: gpu, pinned_gpu_bytes: total(pinned)-lent,
+        self.warm_report(MemoryReport { ram_bytes: ram, gpu_bytes: gpu, pinned_gpu_bytes: pinned.saturating_sub(lent),
             demand_ram_bytes: ram, demand_gpu_bytes: required, optional_gpu_bytes: u64::MAX, ..Default::default() }, gpu)
     }
     fn raster_pins(&self)->u64 {

@@ -217,9 +217,9 @@ fn leased_source_pins_do_not_reduce_an_ample_scene_grant() {
     r.factory.memory_budget().flush_reports();
     r.begin_frame_memory(frame);
     let demand = r.memory.demand.get().wanted(0);
-    let pins = r.memory.demand.get().pinned(r.display_usage().pinned);
-    assert!(pins[3] > demand[3], "foreign source leases exceed modelled source demand");
-    assert!(r.memory.display_grant() >= total(std::array::from_fn(|part| demand[part].max(pins[part]))), "demand={demand:?}, pins={pins:?}");
+    let held = r.display_usage().held;
+    assert!(held[3] > 0, "the foreign source leases are held: {held:?}");
+    assert!(r.memory.display_grant() >= total(std::array::from_fn(|part| demand[part].max(held[part]))), "demand={demand:?}, held={held:?}");
     let work = r.metrics.composited_pixels;
     frame.view.document_to_surface[4] = -32.;
     submit_settled(&mut r, frame);
@@ -2603,8 +2603,8 @@ fn a_drained_display_pin_covers_one_full_stack_unit_of_decoded_inputs() {
     let mut r = renderer(doc.composition().color, layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }).unwrap();
     r.prepare_capture_memory(doc.scene(), doc.composition().size);
     let unit = 60 * scene::sources::NORMALIZED_PAGE_BYTES;
-    let pinned = r.memory.demand.get().pinned(r.display_usage().pinned)[3];
-    assert!(pinned >= unit, "the decoded-input pin {pinned} must hold one 60-layer page composite");
+    let room = r.memory.demand.get().room();
+    assert!(room >= unit, "the guaranteed room {room} must hold one 60-layer page composite");
     let budget = r.factory.memory_budget().clone();
     let _drain = budget.admit_import(budget.import_headroom_bytes()).unwrap();
     r.publish_memory();
@@ -2632,10 +2632,21 @@ fn the_display_tier_floor_and_the_ledger_pin_hold_the_same_unit() {
     r.begin_frame_memory(frame);
     let unit = r.memory.unit();
     assert!(unit >= (60 + SCRATCH_PAGES) * scene::sources::NORMALIZED_PAGE_BYTES, "one full-stack page composite: {unit}");
-    let usage = r.display_usage().pinned;
-    assert_eq!(r.memory.demand.get().pinned(usage)[3] - usage[3], unit, "the ledger pin holds the unit");
+    assert!(r.memory.demand.get().pinned([0; 5], 0) >= unit + r.memory.working_limit(), "an idle display's ledger pin holds the unit");
     let presented = r.composition_memory(r.scene.as_deref())[1];
     assert_eq!(r.scene_tiers.display.floor(), display_floor(frame, presented, unit, r.display_precision(frame.scene)), "the tier floor holds the same unit");
+}
+
+#[test]
+fn display_work_in_flight_fills_the_guaranteed_room_before_it_raises_the_ledger_pin() {
+    let r = legacy_scene_renderer(Default::default());
+    let pinned = |r: &WgpuRasterizer| r.current_display_memory_report().pinned_gpu_bytes;
+    let idle = pinned(&r);
+    let work = r.retired_display_bytes.charge(r.memory.demand.get().room() - r.display_usage().in_flight);
+    assert_eq!(pinned(&r), idle, "one unit in flight is the unit the pin guarantees");
+    let excess = r.retired_display_bytes.charge(MIB);
+    assert_eq!(pinned(&r), idle + MIB, "work beyond the guaranteed room stays covered");
+    drop((work, excess));
 }
 
 #[test]

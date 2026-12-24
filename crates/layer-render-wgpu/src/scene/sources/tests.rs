@@ -186,6 +186,7 @@ fn lease_foreign_sources(r: &mut WgpuRasterizer, count: usize) -> (Option<Arc<So
         leases
     });
     crate::test_support::complete(r);
+    let leases = r.source_tiles.borrow().stand(leases);
     (Some(source), leases)
 }
 

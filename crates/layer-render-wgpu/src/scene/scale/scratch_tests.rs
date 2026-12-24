@@ -100,14 +100,15 @@ fn a_declaration_takes_its_placeholder_scratch_without_an_admission() {
 #[test]
 fn held_composition_scratch_is_pinned_in_the_display_report() {
     let r = crate::memory::memory_tests::legacy_scene_renderer(Default::default());
-    let doc = Document::new(PortableId::random(), 512, 512, layer_core::DocumentNames {paint:"Paint".into(),paper:"Paper".into()});
-    let frame = packet(doc.scene(), [512;2]);
-    let plan = display_mips::Plan::at([512;2], 0);
+    let doc = Document::new(PortableId::random(), 4096, 4096, layer_core::DocumentNames {paint:"Paint".into(),paper:"Paper".into()});
+    let frame = packet(doc.scene(), [4096;2]);
+    let plan = display_mips::Plan::at([4096;2], 0);
     let (mut cache,_) = Cache::select(None, &r, frame, Request {plan, evaluation:Evaluation::Native});
-    let before = r.current_display_memory_report().pinned_gpu_bytes;
+    let idle = r.current_display_memory_report().pinned_gpu_bytes;
     let lease = cache.allocate(&r, plan).unwrap();
     let bytes = cache.output[lease.index].bytes();
-    assert!(r.current_display_memory_report().pinned_gpu_bytes >= before + bytes, "scratch admitted above the grant must stay covered once its overdraft ends");
+    assert!(bytes > idle, "the scratch outgrows the room every report guarantees: {bytes} <= {idle}");
+    assert!(r.current_display_memory_report().pinned_gpu_bytes >= bytes, "scratch admitted above the grant must stay covered once its overdraft ends");
     drop(lease);
 }
 
@@ -161,8 +162,10 @@ fn exhausted_overview_scratch_retires_incompatible_capacity_before_resuming() {
     crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);
     let plan = display_mips::Plan::at([512;2], 0);
     let (mut cache,_) = Cache::select(None, &r, frame, Request {plan,evaluation:Evaluation::Native});
-    let page_bytes = u64::from(PAGE_SIZE).pow(2) * 16;
-    let held = r.retired_display_bytes.charge(crate::memory::CACHE_BYTES - 2 * page_bytes);
+    let page_bytes = u64::from(PAGE_SIZE).pow(2) * u64::from(r.device.working_format().block_copy_size(None).unwrap());
+    let display = r.scene_tiers.display.clone();
+    display.set_limit(display.used() + 2 * page_bytes, 0);
+    let retired = r.retired_display_bytes.used();
     let mut small = plan;
     small.size = [PAGE_SIZE;2];
     drop(cache.allocate(&r, small).unwrap());
@@ -175,12 +178,11 @@ fn exhausted_overview_scratch_retires_incompatible_capacity_before_resuming() {
     let mut encoder = crate::submission::CommandEncoder::new(&r.device,&Default::default());
     r.retire_display_resources(&mut encoder, true);
     assert!(r.scale_display.as_ref().unwrap().overview.as_ref().unwrap().output.is_empty());
-    assert_eq!(r.retired_display_bytes.used(), crate::memory::CACHE_BYTES - page_bytes);
+    assert_eq!(r.retired_display_bytes.used(), retired + page_bytes);
     let mut cache = r.scale_display.take().unwrap().overview.take().unwrap();
     assert!(matches!(cache.allocate(&r, next), Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
     r.last_submission = encoder.submit(&r.queue);
     r.wait_idle().unwrap();
-    assert_eq!(r.retired_display_bytes.used(), crate::memory::CACHE_BYTES - 2 * page_bytes);
+    assert_eq!(r.retired_display_bytes.used(), retired);
     assert!(cache.allocate(&r, next).is_ok());
-    drop(held);
 }
