@@ -798,6 +798,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "angle" | "transform_angle" => "angle",
         "rotation_jitter" => "rotation-variation",
         "grain_depth" | "grain_depth@random" | "grain_fill_gaps" => "grain",
+        "grain_paper_tooth" => "paper",
         "grain_scale" | "grain_repeat_length" | "edge_size" => "size",
         "grain_rotation" => "rotate-right",
         "grain_brightness" => "exposure",

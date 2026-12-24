@@ -1,5 +1,5 @@
 use super::binning::{
-    AccumUniform, CopyParams, PromoteParams, PromoteReducedParams, ResolveParams,
+    AccumUniform, CopyParams, PaperToothUniform, PromoteParams, PromoteReducedParams, ResolveParams,
     WetDepositDabs, WetPickupUniform,
 };
 use super::pool::StorageMode;
@@ -570,6 +570,29 @@ const FLAG_ALPHA_LOCKED: u32 = 2048u;
 const FLAG_FRACTIONAL_CEILING: u32 = 4096u;
 "#;
 
+const PAPER_TOOTH_OFF_WGSL: &str = r#"
+fn sample_paper_tooth(pos: vec2<f32>, p: f32) -> f32 { return 0.0; }
+fn contact_offset(g: f32, contrast: f32, q: f32) -> f32 { return contrast * (g - 0.5); }
+fn contact_black_gap(g: f32) -> bool { return false; }
+"#;
+
+const PAPER_TOOTH_ON_WGSL: &str = r#"
+struct PaperToothUniform { u_row: vec4<f32>, v_row: vec3<f32>, flags: u32 }
+@group(1) @binding(5) var paper_tooth_tex: texture_2d<f32>;
+@group(1) @binding(6) var paper_tooth_sampler: sampler;
+@group(1) @binding(7) var<uniform> paper_tooth_frame: PaperToothUniform;
+fn sample_paper_tooth(pos: vec2<f32>, p: f32) -> f32 {
+    let uv = vec2<f32>(dot(pos, paper_tooth_frame.u_row.xy) + paper_tooth_frame.u_row.z, dot(pos, paper_tooth_frame.v_row.xy) + paper_tooth_frame.v_row.z);
+    return p * (textureSampleLevel(paper_tooth_tex, paper_tooth_sampler, uv, paper_tooth_frame.u_row.w).r - 0.5);
+}
+fn contact_offset(g: f32, contrast: f32, q: f32) -> f32 { return clamp(contrast * (g - 0.5) + q, -0.5, 0.5); }
+fn contact_black_gap(g: f32) -> bool { return (paper_tooth_frame.flags & 1u) != 0u && g <= 0.0; }
+"#;
+
+fn paper_tooth_wgsl(paper: bool) -> &'static str {
+    if paper { PAPER_TOOTH_ON_WGSL } else { PAPER_TOOTH_OFF_WGSL }
+}
+
 const ACCUM_GRAIN_OVERRIDES: &str = r#"
 override ACCUM_ORDERED: bool = false;
 override ACCUM_SHARP: bool = false;
@@ -643,6 +666,7 @@ fn compose_resolve(space: layer_core::color::RgbSpace, sampling: &str, out_kind:
         include_str!("../blend_modes.wgsl"),
         include_str!("../selection_clip.wgsl"),
         include_str!("../paper_sample.wgsl"),
+        PAPER_TOOTH_OFF_WGSL,
         include_str!("grain.wgsl"),
         DIRECT_PACK_WGSL,
         out,
@@ -708,13 +732,14 @@ fn accum_variants(
     std::array::from_fn(|v| built[v & used].clone())
 }
 
-fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
+fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode, paper: bool) -> String {
     let sel_g2 = include_str!("../selection_clip.wgsl").replace("@group(1)", "@group(2)");
     let common = [ACCUM_RECORDS_WGSL, include_str!("accum_common.wgsl"), include_str!("tip.wgsl")];
+    let pt = paper_tooth_wgsl(paper);
     match mode {
         StorageMode::Scalar => compose_wgsl(&[
             &sel_g2, common[0], common[1], ACCUM_GRAIN_OVERRIDES, common[2], include_str!("../paper_sample.wgsl"),
-            include_str!("grain.wgsl"), ACCUM_GRAIN_SAMPLE, include_str!("accum_scalar.wgsl"),
+            pt, include_str!("grain.wgsl"), ACCUM_GRAIN_SAMPLE, include_str!("accum_scalar.wgsl"),
         ]).into_owned(),
         StorageMode::ReducedSingle => {
             compose_wgsl(&[common[0], common[1], common[2], include_str!("accum_reduced_single.wgsl")]).into_owned()
@@ -731,7 +756,7 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
             compose_wgsl(&[
                 &working_color::source(space), include_str!("../blend_codes.wgsl"),
                 include_str!("../blend_modes.wgsl"), &sel_g2, io, common[0], common[1], ACCUM_GRAIN_OVERRIDES,
-                common[2], include_str!("../paper_sample.wgsl"), include_str!("grain.wgsl"),
+                common[2], include_str!("../paper_sample.wgsl"), pt, include_str!("grain.wgsl"),
                 DIRECT_PACK_WGSL, ACCUM_GRAIN_SAMPLE, include_str!("accum_color.wgsl"),
             ]).into_owned()
         }
@@ -777,6 +802,7 @@ fn promote_wgsl() -> String {
 fn promote_reduced_wgsl() -> String {
     compose_wgsl(&[
         include_str!("../paper_sample.wgsl"),
+        PAPER_TOOTH_OFF_WGSL,
         include_str!("grain.wgsl"),
         include_str!("promote_reduced.wgsl"),
         include_str!("promote_store.wgsl"),
@@ -799,9 +825,11 @@ fn preview_second(alpha: f32, pixel: vec2<u32>) -> f32 {
 }
 "#;
 
-fn preview_wgsl(second: bool) -> String {
+fn preview_wgsl(second: bool, paper: bool) -> String {
     let hook: &[&str] = if second { &[include_str!("second_tip.wgsl"), PREVIEW_SECOND] } else { &[PREVIEW_PLAIN] };
-    let mut parts = vec![include_str!("tip.wgsl"), include_str!("../paper_sample.wgsl"), include_str!("grain.wgsl")];
+    let mut parts = vec![
+        include_str!("tip.wgsl"), include_str!("../paper_sample.wgsl"), paper_tooth_wgsl(paper), include_str!("grain.wgsl"),
+    ];
     parts.extend_from_slice(hook);
     parts.push(include_str!("stamp_preview.wgsl"));
     compose_wgsl(&parts).into_owned()
@@ -889,7 +917,8 @@ fn grain_sharp(flags: u32) -> bool { return (flags & FLAG_SHARP_GRAIN) != 0u; }
 fn wet_step_grain_cap(
     m_in: f32, world: vec2<f32>, d: vec2<f32>, plot_idx: u32, flags: u32,
     aword_idx: u32, lane: u32,
-    canvas_g: ptr<function, f32>, h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>,
+    canvas_g: ptr<function, f32>, paper_q: ptr<function, f32>, paper_loaded: ptr<function, bool>,
+    h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>,
 ) -> vec2<f32> {
     var m = m_in;
     var top = 1.0;
@@ -908,10 +937,17 @@ fn wet_step_grain_cap(
             }
             g = *canvas_g;
         }
+        if !(*paper_loaded) {
+            let paper_p = frame.contact_params.w;
+            if paper_p > 0.0 {
+                *paper_q = sample_paper_tooth(world, paper_p);
+            }
+            *paper_loaded = true;
+        }
         let gt = eval_grain_mode(
             m, g, wet_dabs.extras[plot_idx].params.z,
             wet_dabs.extras[plot_idx].fade_grain_lod.w, wet_dabs.extras[plot_idx].post.z,
-            frame.contact_params, grain_mode, ordered_grain,
+            frame.contact_params, *paper_q, grain_mode, ordered_grain,
         );
         m = gt.x;
         top = gt.y;
@@ -939,7 +975,8 @@ const WET_DEPOSIT_GRAIN_PLAIN: &str = r#"
 fn wet_step_grain_cap(
     m: f32, world: vec2<f32>, d: vec2<f32>, plot_idx: u32, flags: u32,
     aword_idx: u32, lane: u32,
-    canvas_g: ptr<function, f32>, h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>,
+    canvas_g: ptr<function, f32>, paper_q: ptr<function, f32>, paper_loaded: ptr<function, bool>,
+    h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>,
 ) -> vec2<f32> {
     wet_load_h(aword_idx, lane, h_pair, h_loaded, h);
     let w_raw = clamp(wet_dabs.extras[plot_idx].params.w * m, 0.0, 1.0);
@@ -951,7 +988,7 @@ fn wet_mix_second(fresh: vec4<f32>, held_a: f32, loc: vec2<f32>, mix_space: u32)
 }
 "#;
 
-fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> String {
+fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize, paper: bool) -> String {
     let base = super::wet_base_from_deposit(variant);
     let color = working_color::source(space);
     let mut parts = vec![
@@ -970,6 +1007,7 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> Strin
     } else {
         parts.extend([
             include_str!("../paper_sample.wgsl"),
+            paper_tooth_wgsl(paper),
             include_str!("grain.wgsl"),
             ACCUM_RECORDS_WGSL,
             include_str!("wet_deposit.wgsl"),
@@ -984,12 +1022,14 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> Strin
 pub(crate) struct StampPipelines {
     pub accum_data_layout: crate::bindings::Layout,
     pub accum_tex_layout: crate::bindings::Layout,
+    pub accum_tex_paper_layout: crate::bindings::Layout,
     pub resolve_layout: crate::bindings::Layout,
     pub resolve_half_layout: crate::bindings::Layout,
     pub resolve_mask_layout: crate::bindings::Layout,
     pub preview_data_layout: crate::bindings::Layout,
     pub preview_second_data_layout: crate::bindings::Layout,
     pub preview_tex_layout: crate::bindings::Layout,
+    pub preview_tex_paper_layout: crate::bindings::Layout,
     pub promote_layout: crate::bindings::Layout,
     pub promote_reduced_layout: crate::bindings::Layout,
     pub copy_slots_layout: crate::bindings::Layout,
@@ -997,6 +1037,7 @@ pub(crate) struct StampPipelines {
     pub wet_pickup_layout: crate::bindings::Layout,
     pub wet_deposit_data_layout: crate::bindings::Layout,
     pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::COUNT],
+    pub accum_paper: [[Deferred<wgpu::ComputePipeline>; 2]; SECOND_MODES.len()],
     pub accum_color_fast: [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS],
     pub accum_signed: Deferred<wgpu::ComputePipeline>,
     pub resolve: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
@@ -1015,6 +1056,8 @@ pub(crate) struct StampPipelines {
     pub resolve_mask_reduced_anchor4: Deferred<wgpu::ComputePipeline>,
     pub preview: Deferred<wgpu::ComputePipeline>,
     pub preview_second: Deferred<wgpu::ComputePipeline>,
+    pub preview_paper: Deferred<wgpu::ComputePipeline>,
+    pub preview_second_paper: Deferred<wgpu::ComputePipeline>,
     pub strip_field: Deferred<wgpu::ComputePipeline>,
     pub strip_shade: Deferred<wgpu::ComputePipeline>,
     pub promote: Deferred<wgpu::ComputePipeline>,
@@ -1025,6 +1068,7 @@ pub(crate) struct StampPipelines {
     pub wet_blur_h: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_blur_v: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_deposit: [Deferred<wgpu::ComputePipeline>; super::WET_DEPOSIT_COUNT],
+    pub wet_deposit_paper: [Deferred<wgpu::ComputePipeline>; 8],
 }
 
 impl StampPipelines {
@@ -1067,23 +1111,24 @@ impl StampPipelines {
                 bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
             ],
         );
-        let accum_tex_layout = bindings::layout(
-            device,
-            "stamp accum textures",
-            &[
-                bindings::texture_array(0, wgpu::ShaderStages::COMPUTE, true),
-                bindings::texture(1, wgpu::ShaderStages::COMPUTE, true),
-                bindings::sampler(2, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
-                bindings::sampler(3, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
-                bindings::buffer(
-                    4,
-                    wgpu::ShaderStages::COMPUTE,
-                    wgpu::BufferBindingType::Uniform,
-                    false,
-                    NonZeroU64::new(std::mem::size_of::<AccumUniform>() as u64),
-                ),
-            ],
-        );
+        let paper_entries = [
+            bindings::texture(5, wgpu::ShaderStages::COMPUTE, true),
+            bindings::sampler(6, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
+            bindings::buffer(7, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, false, NonZeroU64::new(std::mem::size_of::<PaperToothUniform>() as u64)),
+        ];
+        let with_paper = |label, base: &[wgpu::BindGroupLayoutEntry]| {
+            let entries: Vec<_> = base.iter().copied().chain(paper_entries).collect();
+            bindings::layout(device, label, &entries)
+        };
+        let accum_tex_entries = [
+            bindings::texture_array(0, wgpu::ShaderStages::COMPUTE, true),
+            bindings::texture(1, wgpu::ShaderStages::COMPUTE, true),
+            bindings::sampler(2, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
+            bindings::sampler(3, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
+            bindings::buffer(4, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, false, NonZeroU64::new(std::mem::size_of::<AccumUniform>() as u64)),
+        ];
+        let accum_tex_layout = bindings::layout(device, "stamp accum textures", &accum_tex_entries);
+        let accum_tex_paper_layout = with_paper("stamp accum paper textures", &accum_tex_entries);
         let resolve_layout = Self::make_resolve_layout(device, "stamp resolve", wgpu::TextureFormat::Rgba32Float);
         let resolve_half_layout = Self::make_resolve_layout(device, "stamp resolve half", wgpu::TextureFormat::Rgba16Float);
         let resolve_mask_layout = Self::make_resolve_layout(device, "stamp resolve mask", device.scalar_format());
@@ -1096,16 +1141,14 @@ impl StampPipelines {
         ];
         let preview_data_layout = bindings::layout(device, "stamp preview data", &preview_data_entries[..4]);
         let preview_second_data_layout = bindings::layout(device, "stamp preview second data", &preview_data_entries);
-        let preview_tex_layout = bindings::layout(
-            device,
-            "stamp preview textures",
-            &[
-                bindings::texture_array(0, wgpu::ShaderStages::COMPUTE, true),
-                bindings::texture(1, wgpu::ShaderStages::COMPUTE, true),
-                bindings::sampler(2, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
-                bindings::sampler(3, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
-            ],
-        );
+        let preview_tex_entries = [
+            bindings::texture_array(0, wgpu::ShaderStages::COMPUTE, true),
+            bindings::texture(1, wgpu::ShaderStages::COMPUTE, true),
+            bindings::sampler(2, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
+            bindings::sampler(3, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
+        ];
+        let preview_tex_layout = bindings::layout(device, "stamp preview textures", &preview_tex_entries);
+        let preview_tex_paper_layout = with_paper("stamp preview paper textures", &preview_tex_entries);
         let promote_layout = bindings::layout(
             device,
             "stamp promote",
@@ -1204,66 +1247,25 @@ impl StampPipelines {
             ],
         );
 
-        let accum_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp accum layout"),
-            bind_group_layouts: &[Some(&accum_data_layout), Some(&accum_tex_layout), Some(target_layout)],
-            immediate_size: 0,
-        });
-        let resolve_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp resolve layout"),
-            bind_group_layouts: &[Some(&resolve_layout), Some(target_layout)],
-            immediate_size: 0,
-        });
-        let resolve_half_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp resolve half layout"),
-            bind_group_layouts: &[Some(&resolve_half_layout), Some(target_layout)],
-            immediate_size: 0,
-        });
-        let resolve_mask_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp resolve mask layout"),
-            bind_group_layouts: &[Some(&resolve_mask_layout), Some(target_layout)],
-            immediate_size: 0,
-        });
-        let preview_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp preview layout"),
-            bind_group_layouts: &[Some(&preview_data_layout), Some(&preview_tex_layout)],
-            immediate_size: 0,
-        });
-        let preview_second_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp preview second layout"),
-            bind_group_layouts: &[Some(&preview_second_data_layout), Some(&preview_tex_layout)],
-            immediate_size: 0,
-        });
-        let promote_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp promote layout"),
-            bind_group_layouts: &[Some(&promote_layout)],
-            immediate_size: 0,
-        });
-        let promote_reduced_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp promote reduced layout"),
-            bind_group_layouts: &[Some(&promote_reduced_layout)],
-            immediate_size: 0,
-        });
-        let copy_slots_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp copy slots layout"),
-            bind_group_layouts: &[Some(&copy_slots_layout)],
-            immediate_size: 0,
-        });
-        let wet_seed_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp wet seed layout"),
-            bind_group_layouts: &[Some(&wet_seed_layout)],
-            immediate_size: 0,
-        });
-        let wet_pickup_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp wet pickup layout"),
-            bind_group_layouts: &[Some(&wet_pickup_layout), Some(target_layout)],
-            immediate_size: 0,
-        });
-        let wet_deposit_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stamp wet deposit layout"),
-            bind_group_layouts: &[Some(&wet_deposit_data_layout), Some(&accum_tex_layout)],
-            immediate_size: 0,
-        });
+        let pl = |label, bind_group_layouts: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts, immediate_size: 0 })
+        };
+        let accum_pl_layout = pl("stamp accum layout", &[Some(&accum_data_layout), Some(&accum_tex_layout), Some(target_layout)]);
+        let accum_paper_pl_layout = pl("stamp accum paper layout", &[Some(&accum_data_layout), Some(&accum_tex_paper_layout), Some(target_layout)]);
+        let resolve_pl_layout = pl("stamp resolve layout", &[Some(&resolve_layout), Some(target_layout)]);
+        let resolve_half_pl_layout = pl("stamp resolve half layout", &[Some(&resolve_half_layout), Some(target_layout)]);
+        let resolve_mask_pl_layout = pl("stamp resolve mask layout", &[Some(&resolve_mask_layout), Some(target_layout)]);
+        let preview_pl_layout = pl("stamp preview layout", &[Some(&preview_data_layout), Some(&preview_tex_layout)]);
+        let preview_second_pl_layout = pl("stamp preview second layout", &[Some(&preview_second_data_layout), Some(&preview_tex_layout)]);
+        let preview_paper_pl_layout = pl("stamp preview paper layout", &[Some(&preview_data_layout), Some(&preview_tex_paper_layout)]);
+        let preview_second_paper_pl_layout = pl("stamp preview second paper layout", &[Some(&preview_second_data_layout), Some(&preview_tex_paper_layout)]);
+        let promote_pl_layout = pl("stamp promote layout", &[Some(&promote_layout)]);
+        let promote_reduced_pl_layout = pl("stamp promote reduced layout", &[Some(&promote_reduced_layout)]);
+        let copy_slots_pl_layout = pl("stamp copy slots layout", &[Some(&copy_slots_layout)]);
+        let wet_seed_pl_layout = pl("stamp wet seed layout", &[Some(&wet_seed_layout)]);
+        let wet_pickup_pl_layout = pl("stamp wet pickup layout", &[Some(&wet_pickup_layout), Some(target_layout)]);
+        let wet_deposit_pl_layout = pl("stamp wet deposit layout", &[Some(&wet_deposit_data_layout), Some(&accum_tex_layout)]);
+        let wet_deposit_paper_pl_layout = pl("stamp wet deposit paper layout", &[Some(&wet_deposit_data_layout), Some(&accum_tex_paper_layout)]);
 
         let modes = [
             StorageMode::Scalar,
@@ -1276,11 +1278,21 @@ impl StampPipelines {
         let space = device.working_space();
         let sampling = device.float_sampling_wgsl();
         let accum_shaders = modes.map(|mode| {
-            Deferred::wgsl(device, "stamp accum", accum_wgsl(space, mode))
+            Deferred::wgsl(device, "stamp accum", accum_wgsl(space, mode, false))
         });
         let accum = std::array::from_fn(|i| {
             let used = accum_mode_used(modes[i]);
             accum_variants(device, format!("stamp accum {:?}", modes[i]), &accum_pl_layout, &accum_shaders[i], used, false)
+        });
+        let accum_paper = std::array::from_fn(|i| {
+            let mode = SECOND_MODES[i];
+            let shader = Deferred::wgsl(device, "stamp accum paper", accum_wgsl(space, mode, true));
+            [0usize, ACCUM_SHARP].map(|v| {
+                Deferred::specialized(
+                    device, format!("stamp accum paper {mode:?} {v}"), &accum_paper_pl_layout,
+                    &shader, "main", accum_constants(ACCUM_SHARP, v, false),
+                )
+            })
         });
         let accum_color_fast = accum_variants(
             device, "stamp accum color fast".into(), &accum_pl_layout,
@@ -1336,11 +1348,16 @@ impl StampPipelines {
         let resolve_mask_reduced_single = Deferred::compute(device, "stamp resolve mask reduced single", &resolve_mask_pl_layout, &mask_rs_shader, "main");
         let mask_ra_shader = Deferred::wgsl(device, "stamp resolve mask reduced anchor4", resolve_wgsl(space, sampling, StorageMode::ReducedAnchor4, ResolveOut::Mask));
         let resolve_mask_reduced_anchor4 = Deferred::compute(device, "stamp resolve mask reduced anchor4", &resolve_mask_pl_layout, &mask_ra_shader, "main");
-        let preview_shader = Deferred::wgsl(device, "stamp preview", preview_wgsl(false));
+        let preview_shader = Deferred::wgsl(device, "stamp preview", preview_wgsl(false, false));
         let preview = Deferred::compute(device, "stamp preview", &preview_pl_layout, &preview_shader, "stamp");
-        let preview_second_shader = Deferred::wgsl(device, "stamp preview second", preview_wgsl(true));
+        let preview_second_shader = Deferred::wgsl(device, "stamp preview second", preview_wgsl(true, false));
         let preview_second =
             Deferred::compute(device, "stamp preview second", &preview_second_pl_layout, &preview_second_shader, "stamp");
+        let preview_paper_shader = Deferred::wgsl(device, "stamp preview paper", preview_wgsl(false, true));
+        let preview_paper = Deferred::compute(device, "stamp preview paper", &preview_paper_pl_layout, &preview_paper_shader, "stamp");
+        let preview_second_paper_shader = Deferred::wgsl(device, "stamp preview second paper", preview_wgsl(true, true));
+        let preview_second_paper =
+            Deferred::compute(device, "stamp preview second paper", &preview_second_paper_pl_layout, &preview_second_paper_shader, "stamp");
         let strip_field_shader = Deferred::wgsl(device, "stamp strip field", strip_field_wgsl());
         let strip_field =
             Deferred::compute(device, "stamp strip field", &preview_second_pl_layout, &strip_field_shader, "main");
@@ -1364,19 +1381,25 @@ impl StampPipelines {
         let wet_blur_h = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur h", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_h"));
         let wet_blur_v = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur v", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_v"));
         let wet_deposit = std::array::from_fn(|i| {
-            let shader = Deferred::wgsl(device, "stamp wet deposit", wet_deposit_wgsl(space, i));
+            let shader = Deferred::wgsl(device, "stamp wet deposit", wet_deposit_wgsl(space, i, false));
             Deferred::compute(device, "stamp wet deposit", &wet_deposit_pl_layout, &shader, "main")
+        });
+        let wet_deposit_paper = std::array::from_fn(|i| {
+            let shader = Deferred::wgsl(device, "stamp wet deposit paper", wet_deposit_wgsl(space, i, true));
+            Deferred::compute(device, "stamp wet deposit paper", &wet_deposit_paper_pl_layout, &shader, "main")
         });
 
         Self {
             accum_data_layout,
             accum_tex_layout,
+            accum_tex_paper_layout,
             resolve_layout,
             resolve_half_layout,
             resolve_mask_layout,
             preview_data_layout,
             preview_second_data_layout,
             preview_tex_layout,
+            preview_tex_paper_layout,
             promote_layout,
             promote_reduced_layout,
             copy_slots_layout,
@@ -1384,6 +1407,7 @@ impl StampPipelines {
             wet_pickup_layout,
             wet_deposit_data_layout,
             accum,
+            accum_paper,
             accum_color_fast,
             accum_signed,
             resolve,
@@ -1402,6 +1426,8 @@ impl StampPipelines {
             resolve_mask_reduced_anchor4,
             preview,
             preview_second,
+            preview_paper,
+            preview_second_paper,
             strip_field,
             strip_shade,
             promote,
@@ -1412,15 +1438,35 @@ impl StampPipelines {
             wet_blur_h,
             wet_blur_v,
             wet_deposit,
+            wet_deposit_paper,
         }
     }
+
+    fn paper_mode_index(mode: StorageMode) -> Option<usize> { SECOND_MODES.iter().position(|&m| m == mode) }
 
     pub fn accum_pipeline(&self, mode: StorageMode, variant: usize) -> &Deferred<wgpu::ComputePipeline> {
         &self.accum[mode.index()][variant]
     }
 
+    pub fn accum_pipeline_for(&self, mode: StorageMode, variant: usize, paper: bool) -> &Deferred<wgpu::ComputePipeline> {
+        if paper { &self.accum_paper[Self::paper_mode_index(mode).expect("paper tooth uses native storage")][usize::from(variant & ACCUM_SHARP != 0)] }
+        else { self.accum_pipeline(mode, variant) }
+    }
+
     pub fn accum_pipelines(&self, mode: StorageMode, variants: u16) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         (0..ACCUM_VARIANTS).filter(move |v| variants & (1 << v) != 0).map(move |v| self.accum_pipeline(mode, v))
+    }
+
+    pub fn accum_paper_pipelines(&self, mode: StorageMode, variants: u16) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        let want = move |s: usize| (0..ACCUM_VARIANTS).any(|v| variants & (1 << v) != 0 && usize::from(v & ACCUM_SHARP != 0) == s);
+        Self::paper_mode_index(mode).into_iter().flat_map(move |i| [0usize, 1].into_iter().filter(move |&s| want(s)).map(move |s| &self.accum_paper[i][s]))
+    }
+
+    pub fn preview_pipeline(&self, second: bool, paper: bool) -> &Deferred<wgpu::ComputePipeline> {
+        match (second, paper) {
+            (false, false) => &self.preview, (true, false) => &self.preview_second,
+            (false, true) => &self.preview_paper, (true, true) => &self.preview_second_paper,
+        }
     }
 
     pub fn resolve_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
@@ -1491,14 +1537,30 @@ impl StampPipelines {
         include_half: bool,
         include_mask: bool,
     ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        self.mode_pipelines_for(mode, variants, include_half, include_mask, false)
+    }
+
+    pub fn mode_pipelines_for(
+        &self,
+        mode: StorageMode,
+        variants: u16,
+        include_half: bool,
+        include_mask: bool,
+        paper: bool,
+    ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         let general = variants & RESOLVE_GENERAL != 0;
         let packed = mode == StorageMode::ColorF32 && variants & RESOLVE_PACKED != 0;
         let direct = mode == StorageMode::ColorF32 && variants & RESOLVE_DIRECT != 0;
         let ordered = !mode.is_reduced() && variants & RESOLVE_ORDERED != 0;
         let fast = matches!(mode, StorageMode::Scalar | StorageMode::ColorSdr) && variants & RESOLVE_FAST_BIT != 0;
-        let fast_variants = if mode == StorageMode::ColorSdr { variants } else { 0 };
+        let plain_variants = if paper { 0 } else { variants };
+        let paper_variants = if paper { variants } else { 0 };
+        let fast_variants = if !paper && mode == StorageMode::ColorSdr { variants } else { 0 };
         let fast_accum = (0..ACCUM_VARIANTS).filter(move |v| fast_variants & (1 << v) != 0).map(|v| &self.accum_color_fast[v]);
-        self.accum_pipelines(mode, variants).chain(fast_accum).chain([
+        self.accum_pipelines(mode, plain_variants)
+            .chain(self.accum_paper_pipelines(mode, paper_variants))
+            .chain(fast_accum)
+            .chain([
             general.then(|| self.color_resolve(mode, false, ResolveRoute::General)),
             packed.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedPacked)),
             direct.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedDirect)),
@@ -1516,12 +1578,12 @@ impl StampPipelines {
         .flatten())
     }
 
-    pub fn wet_pipelines(&self, variant: usize, include_blur: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+    pub fn wet_pipelines(&self, variant: usize, include_blur: bool, paper: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         let base = super::wet_base_from_deposit(variant);
         [
             Some(&self.wet_seed[base & 1]),
             Some(&self.wet_pickup[base]),
-            Some(&self.wet_deposit[variant]),
+            Some(if paper { &self.wet_deposit_paper[base] } else { &self.wet_deposit[variant] }),
             include_blur.then_some(&self.wet_blur_h[base >> 2]),
             include_blur.then_some(&self.wet_blur_v[base >> 2]),
         ]
@@ -1529,24 +1591,24 @@ impl StampPipelines {
         .flatten()
     }
 
-    pub fn wet_stroke_pipelines(&self, variant: usize, include_blur: bool, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+    pub fn wet_stroke_pipelines(&self, variant: usize, include_blur: bool, include_half: bool, paper: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         let base = super::wet_base_from_deposit(variant);
         let mode = if base & 1 != 0 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 };
-        self.wet_pipelines(variant, include_blur).chain([
+        self.wet_pipelines(variant, include_blur, paper).chain([
             Some(&self.copy_slots),
             Some(self.color_resolve(mode, false, ResolveRoute::General)),
             include_half.then(|| self.color_resolve(mode, true, ResolveRoute::General)),
         ].into_iter().flatten())
     }
 
-    pub fn wet_stroke_ready(&self, variant: usize, include_blur: bool, include_half: bool) -> bool {
-        self.wet_stroke_pipelines(variant, include_blur, include_half).all(Deferred::ready)
+    pub fn wet_stroke_ready(&self, variant: usize, include_blur: bool, include_half: bool, paper: bool) -> bool {
+        self.wet_stroke_pipelines(variant, include_blur, include_half, paper).all(Deferred::ready)
     }
 
-    pub fn preview_ready(&self, mode: StorageMode, variants: u16, include_half: bool, include_mask: bool) -> bool {
+    pub fn preview_ready(&self, mode: StorageMode, variants: u16, include_half: bool, include_mask: bool, paper: bool) -> bool {
         self.copy_slots.ready()
             && self
-                .mode_pipelines(mode, variants, include_half, include_mask)
+                .mode_pipelines_for(mode, variants, include_half, include_mask, paper)
                 .all(Deferred::ready)
     }
 }
@@ -1569,11 +1631,12 @@ mod tests {
             let sampling = crate::pipeline_device::float_sampling_wgsl(filterable);
             for mode in modes {
                 for src in [
-                    accum_wgsl(layer_core::color::RgbSpace::Srgb, mode),
+                    accum_wgsl(layer_core::color::RgbSpace::Srgb, mode, false),
                     resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, ResolveOut::Rgba32Float),
                     resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, ResolveOut::Rgba16Float),
                 ]
                 .into_iter()
+                .chain(SECOND_MODES.contains(&mode).then(|| accum_wgsl(layer_core::color::RgbSpace::Srgb, mode, true)))
                 .chain(SECOND_MODES.iter().position(|&second| second == mode).into_iter().flat_map(|i| {
                     [ResolveOut::Rgba32Float, ResolveOut::Rgba16Float]
                         .map(|out| resolve_second_wgsl(layer_core::color::RgbSpace::Srgb, sampling, SECOND_IO[i], out))
@@ -1601,8 +1664,10 @@ mod tests {
                 resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, StorageMode::ColorF32, ResolveOut::Mask),
                 resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, StorageMode::ReducedSingle, ResolveOut::Mask),
                 resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, StorageMode::ReducedAnchor4, ResolveOut::Mask),
-                preview_wgsl(false),
-                preview_wgsl(true),
+                preview_wgsl(false, false),
+                preview_wgsl(true, false),
+                preview_wgsl(false, true),
+                preview_wgsl(true, true),
                 accum_signed_wgsl(),
                 strip_field_wgsl(),
                 strip_shade_wgsl(layer_core::color::RgbSpace::Srgb),
@@ -1613,9 +1678,11 @@ mod tests {
                 wet_seed_wgsl(layer_core::color::RgbSpace::Srgb, true),
                 wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, 0),
                 wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, 7),
-                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0),
-                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 7),
-                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, crate::stamp::WET_DEPOSIT_PLAIN_PAINT),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0, false),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 7, false),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, crate::stamp::WET_DEPOSIT_PLAIN_PAINT, false),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0, true),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 7, true),
             ] {
                 let module = naga::front::wgsl::parse_str(&src).unwrap();
                 let info = naga::valid::Validator::new(
@@ -1633,31 +1700,33 @@ mod tests {
     #[test]
     fn wet_deposit_uses_scalar_locals_without_function_arrays() {
         for space in [layer_core::color::RgbSpace::Srgb, layer_core::color::RgbSpace::DisplayP3] {
-            for variant in 0..crate::stamp::WET_DEPOSIT_COUNT {
-                let src = wet_deposit_wgsl(space, variant);
-                let module = naga::front::wgsl::parse_str(&src).unwrap();
-                naga::valid::Validator::new(
-                    naga::valid::ValidationFlags::all(),
-                    naga::valid::Capabilities::all(),
-                )
-                .validate(&module)
-                .unwrap();
-                let entry = module
-                    .entry_points
-                    .iter()
-                    .find(|ep| ep.name == "main")
-                    .expect("wet_deposit main entry point");
-                let array_locals: Vec<_> = entry
-                    .function
-                    .local_variables
-                    .iter()
-                    .filter(|(_, lv)| matches!(module.types[lv.ty].inner, naga::TypeInner::Array { .. }))
-                    .map(|(_, lv)| lv.name.clone())
-                    .collect();
-                assert!(
-                    array_locals.is_empty(),
-                    "wet_deposit variant {variant} ({space:?}) must not keep array locals: {array_locals:?}"
-                );
+            for (paper, count) in [(false, crate::stamp::WET_DEPOSIT_COUNT), (true, 8usize)] {
+                for variant in 0..count {
+                    let src = wet_deposit_wgsl(space, variant, paper);
+                    let module = naga::front::wgsl::parse_str(&src).unwrap();
+                    naga::valid::Validator::new(
+                        naga::valid::ValidationFlags::all(),
+                        naga::valid::Capabilities::all(),
+                    )
+                    .validate(&module)
+                    .unwrap();
+                    let entry = module
+                        .entry_points
+                        .iter()
+                        .find(|ep| ep.name == "main")
+                        .expect("wet_deposit main entry point");
+                    let array_locals: Vec<_> = entry
+                        .function
+                        .local_variables
+                        .iter()
+                        .filter(|(_, lv)| matches!(module.types[lv.ty].inner, naga::TypeInner::Array { .. }))
+                        .map(|(_, lv)| lv.name.clone())
+                        .collect();
+                    assert!(
+                        array_locals.is_empty(),
+                        "wet_deposit variant {variant} paper={paper} ({space:?}) must not keep array locals: {array_locals:?}"
+                    );
+                }
             }
         }
     }
@@ -1720,7 +1789,7 @@ mod tests {
             StorageMode::ReducedSingle,
             StorageMode::ReducedAnchor4,
         ] {
-            let src = accum_wgsl(layer_core::color::RgbSpace::Srgb, mode);
+            let src = accum_wgsl(layer_core::color::RgbSpace::Srgb, mode, false);
             let used = accum_mode_used(mode);
             for variant in 0..=used {
                 let constants = accum_constants(used, variant, false);
@@ -1738,8 +1807,15 @@ mod tests {
                 }
                 check(&format!("stamp accum {mode:?} {variant}"), &src, &constants);
             }
+            if SECOND_MODES.contains(&mode) {
+                let paper_src = accum_wgsl(layer_core::color::RgbSpace::Srgb, mode, true);
+                for variant in [0usize, ACCUM_SHARP] {
+                    let constants = accum_constants(ACCUM_SHARP, variant, false);
+                    check(&format!("stamp accum paper {mode:?} {variant}"), &paper_src, &constants);
+                }
+            }
         }
-        let color_sdr = accum_wgsl(layer_core::color::RgbSpace::Srgb, StorageMode::ColorSdr);
+        let color_sdr = accum_wgsl(layer_core::color::RgbSpace::Srgb, StorageMode::ColorSdr, false);
         for variant in 0..=ACCUM_ORDERED {
             let constants = accum_constants(ACCUM_ORDERED, variant, true);
             check(&format!("stamp accum color fast {variant}"), &color_sdr, &constants);
@@ -1774,7 +1850,7 @@ mod tests {
 
     #[test]
     fn plain_paint_wet_deposit_omits_grain_contact_and_second_tip() {
-        let src = wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, crate::stamp::WET_DEPOSIT_PLAIN_PAINT);
+        let src = wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, crate::stamp::WET_DEPOSIT_PLAIN_PAINT, false);
         let mut module = naga::front::wgsl::parse_str(&src).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -1784,16 +1860,50 @@ mod tests {
         .unwrap();
         module.entry_points.retain(|ep| ep.name == "main");
         naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
-        let forbidden_fns = ["eval_grain_mode", "apply_grain_contact", "contact_top", "step_fractional_cap", "is_contact_cap_rule", "sample_grain_canvas", "sample_grain_dab"];
+        let forbidden_fns = ["eval_grain_mode", "apply_grain_contact", "contact_top", "step_fractional_cap", "is_contact_cap_rule", "sample_grain_canvas", "sample_grain_dab", "sample_paper_tooth"];
         for (_, f) in module.functions.iter() {
             if let Some(name) = f.name.as_deref() {
                 assert!(!forbidden_fns.contains(&name), "plain paint wet_deposit reaches forbidden helper {name}");
             }
         }
-        let forbidden_globals = ["grain_tex", "grain_sampler", "second_tex"];
+        let forbidden_globals = ["grain_tex", "grain_sampler", "second_tex", "paper_tooth_tex", "paper_tooth_sampler", "paper_tooth_frame"];
         for (_, g) in module.global_variables.iter() {
             if let Some(name) = g.name.as_deref() {
                 assert!(!forbidden_globals.contains(&name), "plain paint wet_deposit binds unused global {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_wgsl_omits_paper_tooth_resources() {
+        let sampling = crate::pipeline_device::float_sampling_wgsl(true);
+        let mut plain_sources = vec![
+            preview_wgsl(false, false),
+            preview_wgsl(true, false),
+            promote_reduced_wgsl(),
+            resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, StorageMode::Scalar, ResolveOut::Rgba16Float),
+        ];
+        for mode in [
+            StorageMode::Scalar, StorageMode::ColorSdr, StorageMode::ColorHdr16,
+            StorageMode::ColorF32, StorageMode::ReducedSingle, StorageMode::ReducedAnchor4,
+        ] {
+            plain_sources.push(accum_wgsl(layer_core::color::RgbSpace::Srgb, mode, false));
+        }
+        for variant in 0..crate::stamp::WET_DEPOSIT_COUNT {
+            plain_sources.push(wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, variant, false));
+        }
+        for src in &plain_sources {
+            for forbidden in ["paper_tooth_tex", "paper_tooth_sampler", "paper_tooth_frame", "@group(1) @binding(5)"] {
+                assert!(!src.contains(forbidden), "plain WGSL must not contain {forbidden}");
+            }
+        }
+        for src in [
+            accum_wgsl(layer_core::color::RgbSpace::Srgb, StorageMode::Scalar, true),
+            wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0, true),
+            preview_wgsl(false, true),
+        ] {
+            for required in ["paper_tooth_tex", "paper_tooth_sampler", "paper_tooth_frame"] {
+                assert!(src.contains(required), "paper WGSL must contain {required}");
             }
         }
     }

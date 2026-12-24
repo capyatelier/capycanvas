@@ -1245,6 +1245,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "grain_texture_width"
             | "grain_spread_with_pressure"
             | "grain_repeat_length"
+            | "grain_paper_tooth"
             | "grain_scale"
             | "smoothing_strength"
             | "taper_start"
@@ -1308,12 +1309,35 @@ pub(crate) fn grain_choice_note(id: &str, brush: &BrushSnapshot) -> Option<Messa
     }
 }
 
+pub(crate) fn paper_tooth_note(
+    brush: &BrushSnapshot,
+    fallback_paper: bool,
+    localizer: &Localizer,
+) -> Arc<str> {
+    let eg = brush.stamp_grain_eligibility();
+    if eg.contact {
+        if fallback_paper {
+            let mut args = crate::localization::FluentArgs::new();
+            args.set("fallback", localizer.text(MessageId::RESOURCES_PAPER_DRAWING_PAPER).to_string());
+            localizer.format(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_FALLBACK, &args).into()
+        } else {
+            Arc::from("")
+        }
+    } else if !eg.native {
+        localizer.text(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_UNAVAILABLE)
+    } else if brush.grain.is_none() {
+        localizer.text(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_TEXTURE)
+    } else {
+        localizer.text(MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_CONTACT)
+    }
+}
+
 pub(crate) fn row_enabled(id: &str, brush: &BrushSnapshot) -> bool {
     if brush.grain.is_none() { return true; }
     let eg = brush.stamp_grain_eligibility();
     match id {
         "grain_depth" | "grain_depth@random" => !eg.contact && eg.restriction.is_none(),
-        "grain_fill_gaps" | "grain_edge_softness" | "grain_gaps_stay_empty" => eg.contact,
+        "grain_fill_gaps" | "grain_edge_softness" | "grain_gaps_stay_empty" | "grain_paper_tooth" => eg.contact,
         "grain_interior_streaks" => eg.contact && eg.ceiling_rule,
         "grain_texture_width" | "grain_spread_with_pressure" | "grain_repeat_length"
         | "grain_start_at_stroke_start" | "grain_repeat_across" => eg.follows_stroke(),
@@ -1365,6 +1389,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "grain_texture_width" => MessageId::TOOL_SETTING_ABOUT_GRAIN_TEXTURE_WIDTH,
         "grain_spread_with_pressure" => MessageId::TOOL_SETTING_ABOUT_GRAIN_SPREAD_WITH_PRESSURE,
         "grain_repeat_length" => MessageId::TOOL_SETTING_ABOUT_GRAIN_REPEAT_LENGTH,
+        "grain_paper_tooth" => MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH,
         "grain_scale" => MessageId::TOOL_SETTING_ABOUT_GRAIN_SCALE,
         "grain_rotation" => MessageId::TOOL_SETTING_ABOUT_GRAIN_ROTATION,
         "grain_brightness" => MessageId::TOOL_SETTING_ABOUT_GRAIN_BRIGHTNESS,
@@ -1509,8 +1534,8 @@ pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
         || (id == "grain_placement" && value >= 3.0)
         || (id == "grain_mode" && value >= 11.0) || (id == "grain_scale" && value < 0.05)
         || matches!(id, "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width"
-            | "grain_spread_with_pressure" | "grain_repeat_length" | "grain_start_at_stroke_start"
-            | "grain_repeat_across" | "grain_gaps_stay_empty")
+            | "grain_spread_with_pressure" | "grain_repeat_length" | "grain_paper_tooth"
+            | "grain_start_at_stroke_start" | "grain_repeat_across" | "grain_gaps_stay_empty")
         || dynamic(id).is_some_and(|(_, base, _, sensor)| {
             value < 0.0 || sensor == BrushSensor::StrokeDiameters
                 || matches!(base, "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width")
@@ -1999,6 +2024,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("grain_texture_width", MessageId::BRUSH_SETTINGS_TEXTURE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.05, soft_min: 0.2, max: 16.0, soft_max: 4.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.texture_width)).editor().neutral(1.0),
     Definition::field("grain_spread_with_pressure", MessageId::BRUSH_SETTINGS_TEXTURE_SPREAD_WITH_PRESSURE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: -1.0, soft_min: -1.0, max: 2.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.spread_with_pressure)).editor().neutral(0.0),
     Definition::field("grain_repeat_length", MessageId::BRUSH_SETTINGS_TEXTURE_REPEAT_LENGTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { soft_min: 1.0, soft_max: 24.0, ..NumericControl::number(0.25, 64.0, 0.5, 1).unit("×") }, |b| grain(b, |g| &mut g.repeat_length)).editor().neutral(layer_core::DEFAULT_REPEAT_LENGTH),
+    Definition::field("grain_paper_tooth", MessageId::BRUSH_SETTINGS_TEXTURE_PAPER_TOOTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| grain(b, |g| &mut g.paper_tooth)).editor().neutral(0.0),
     Definition::custom("grain_depth@random", MessageId::BRUSH_SETTINGS_TEXTURE_STRENGTH_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent,
         |b| variation(b, "grain_depth@random"), |b, v| set_variation(b, "grain_depth@random", v)).editor().neutral(0.0),
     Definition::field(
@@ -3009,5 +3035,30 @@ mod tests {
         let reactivated_gpen = gpen_restored.tools.brush(gpen_id).unwrap();
         assert!(reactivated_gpen.contact_breakup_active());
         assert!(!reactivated_gpen.draws_vector_lines());
+    }
+
+    #[test]
+    fn paper_tooth_setting_v4_validation_and_pad_vs_swatch_paper_key() {
+        assert!(is_v4_setting("grain_paper_tooth", 0.65));
+        assert!(defined("grain_paper_tooth") && !is_stored_setting("grain_paper_tooth"));
+        let mut brush = default_brush(DefaultBrushPreset::Spotter);
+        brush.grain = Some(layer_core::BrushGrain::paper(1.0));
+        let applied = edit_value(&brush, "grain_paper_tooth", 0.65).unwrap();
+        assert_eq!(applied.grain.as_ref().unwrap().paper_tooth, 0.65);
+        for bad in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(edit_value(&brush, "grain_paper_tooth", bad).is_err());
+        }
+        let s = crate::UiSession::blank(crate::session::test_support::StampRecorder::default(), [256, 256], crate::Platform::Gtk).unwrap();
+        let pad_key_1 = s.preview_key_with(crate::toolbar_preview::StampPurpose::Pad, applied.clone(), None);
+        let swatch_key = s.preview_key_with(crate::toolbar_preview::StampPurpose::Swatch(107), applied.clone(), None);
+        assert_eq!(swatch_key.2.as_deref(), Some(&layer_core::paper::reference_surface()));
+        let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone();
+        let mut doc = s.engine().document().clone();
+        doc.set_paper_texture(rough);
+        let s2 = crate::UiSession::from_project(crate::session::test_support::StampRecorder::default(), doc, None, [256, 256], crate::Platform::Gtk).unwrap();
+        let pad_key_2 = s2.preview_key_with(crate::toolbar_preview::StampPurpose::Pad, applied.clone(), None);
+        let swatch_key_2 = s2.preview_key_with(crate::toolbar_preview::StampPurpose::Swatch(107), applied, None);
+        assert_ne!(pad_key_1.2, pad_key_2.2, "pad key must track bound document paper surface");
+        assert_eq!(swatch_key.2, swatch_key_2.2, "library swatch uses standard reference paper surface");
     }
 }

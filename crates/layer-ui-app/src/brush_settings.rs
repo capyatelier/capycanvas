@@ -374,6 +374,9 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         let second = |id: Option<&str>| id.is_some_and(layer_ui::is_second_tip_setting);
         let (second_choices, choices): (Vec<_>, Vec<_>) = group.choices.iter().partition(|choice| second(choice.id()));
         let (second_rows, tail): (Vec<_>, Vec<_>) = tail.iter().partition(|row| second(Some(row.setting.id)));
+        let (paper_rows, tail): (Vec<_>, Vec<_>) = tail.into_iter().partition(|row| {
+            group.section == BrushSettingsSection::Texture && row.setting.id == "grain_paper_tooth"
+        });
         let toggle = |choice: &&BrushSettingsChoice| matches!(choice.option, ToolOption::Checklist { .. });
         let (toggles, choices): (Vec<_>, Vec<_>) = choices.into_iter().partition(toggle);
         let push_colors = |blocks: &mut Vec<FormBlock<'a, DialogItem>>| {
@@ -401,6 +404,15 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         }
         blocks.extend(second_rows.into_iter().map(|row| setting_row(host, row)));
         for choice in toggles.into_iter().chain(second_toggles) { push_choice(choice, &mut blocks); }
+        if !paper_rows.is_empty() {
+            if !group.paper_heading.is_empty() {
+                blocks.push(FormBlock::Heading(&group.paper_heading));
+            }
+            blocks.extend(paper_rows.into_iter().map(|row| setting_row(host, row)));
+            if !group.paper_note.is_empty() {
+                blocks.push(FormBlock::Note(&group.paper_note));
+            }
+        }
         for action in &group.actions {
             let control = if action.checkable {
                 FormControl::Switch(action.selected)

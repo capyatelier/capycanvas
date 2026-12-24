@@ -69,6 +69,7 @@ fn eval_grain_mode(
     softness: f32,
     streaks: f32,
     contact_params: vec4<f32>,
+    paper_q: f32,
     mode_in: u32,
     ordered: bool,
 ) -> vec2<f32> {
@@ -77,7 +78,10 @@ fn eval_grain_mode(
         return vec2<f32>(apply_grain_ordered(tip, g, depth, mode), 1.0);
     }
     if mode == GRAIN_MODE_CONTACT {
-        let off = contact_params.x * (g - 0.5);
+        if contact_black_gap(g) {
+            return vec2<f32>(0.0, 1.0);
+        }
+        let off = contact_offset(g, contact_params.x, paper_q);
         let m = apply_grain_contact(tip, off, depth, softness, contact_params.y, contact_params.z);
         if m <= 0.0 {
             return vec2<f32>(0.0, 1.0);

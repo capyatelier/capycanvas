@@ -11,7 +11,7 @@ fn sample_color_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
 }
 
 fn eval_color_grain(
-    tip: f32, d: vec2<f32>, canvas_g: f32, extra: DabExtra,
+    tip: f32, d: vec2<f32>, canvas_g: f32, paper_q: f32, extra: DabExtra,
     has_grain: bool, moving_grain: bool, flags: u32, grain_mode: u32,
 ) -> vec2<f32> {
     if ACCUM_FAST { return vec2<f32>(select(tip, tip * mix(1.0, canvas_g, extra.params.z), has_grain), 1.0); }
@@ -23,7 +23,7 @@ fn eval_color_grain(
     }
     return eval_grain_mode(
         tip, g, extra.params.z, extra.fade_grain_lod.w, extra.post.z,
-        frame.contact_params, grain_mode, ACCUM_ORDERED,
+        frame.contact_params, paper_q, grain_mode, ACCUM_ORDERED,
     );
 }
 
@@ -99,7 +99,7 @@ fn step_direct(
 
 fn accum_hit_pixel(
     gx: u32, gy: u32, world: vec2<f32>, center: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>,
-    extra: DabExtra, canvas_g: f32, sel: f32, rule: u32, blend_code: u32, flags: u32, grain_mode: u32,
+    extra: DabExtra, canvas_g: f32, paper_q: f32, sel: f32, rule: u32, blend_code: u32, flags: u32, grain_mode: u32,
     pidx: u32, loaded: ptr<function, bool>, state: ptr<function, vec4<f32>>, dirty: ptr<function, bool>,
 ) {
     let direct = !ACCUM_FAST && ACCUM_DIRECT;
@@ -116,7 +116,7 @@ fn accum_hit_pixel(
     }
     if direct && tip * clamp(extra.params.w, 0.0, 1.0) <= 0.0 { return; }
     let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
-    let gt = eval_color_grain(tip, d, canvas_g, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode);
+    let gt = eval_color_grain(tip, d, canvas_g, paper_q, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode);
     var m = gt.x;
     let top = gt.y;
     if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, extra.params.x, extra.fade_grain_lod.w, extra.post, direct); }
@@ -186,6 +186,13 @@ fn main(
         grain0 = sample_color_grain_canvas(vec2<f32>(wx0, wy), flags);
         if has_p1 { grain1 = sample_color_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags); }
     }
+    var pt0 = 0.0;
+    var pt1 = 0.0;
+    let paper_p = frame.contact_params.w;
+    if !ACCUM_FAST && paper_p > 0.0 {
+        pt0 = sample_paper_tooth(vec2<f32>(wx0, wy), paper_p);
+        if has_p1 { pt1 = sample_paper_tooth(vec2<f32>(wx0 + 1.0, wy), paper_p); }
+    }
     var sel0 = 1.0;
     var sel1 = 1.0;
     if !ACCUM_FAST && ACCUM_ORDERED && (flags & FLAG_DIRECT_SEPARATE) == 0u {
@@ -208,12 +215,12 @@ fn main(
         let extra = load_dab_extra(cd.ay_packed.w);
         let center = cd.c_ax.xy;
         accum_hit_pixel(
-            gx0, gy, vec2<f32>(wx0, wy), center, ax, ay, extra, grain0, sel0,
+            gx0, gy, vec2<f32>(wx0, wy), center, ax, ay, extra, grain0, pt0, sel0,
             rule, blend_code, flags, grain_mode, pidx0, &loaded0, &state0, &dirty0,
         );
         if has_p1 {
             accum_hit_pixel(
-                gx0 + 1u, gy, vec2<f32>(wx0 + 1.0, wy), center, ax, ay, extra, grain1, sel1,
+                gx0 + 1u, gy, vec2<f32>(wx0 + 1.0, wy), center, ax, ay, extra, grain1, pt1, sel1,
                 rule, blend_code, flags, grain_mode, pidx0 + 1u, &loaded1, &state1, &dirty1,
             );
         }

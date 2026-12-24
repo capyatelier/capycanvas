@@ -29,6 +29,13 @@ pub fn is_builtin_paper_asset(asset: &str) -> bool {
 const MINIMUM_IMAGE_PPI: f64 = 150.;
 const MM_PER_INCH: f64 = 25.4;
 
+pub fn reference_surface() -> PaperSurface {
+    PaperSurface {
+        texture: default_texture(),
+        mapping: reference([1024, 1024], [DEFAULT_PAPER_PPI; 2]).mapping,
+    }
+}
+
 pub fn paper_ppi(resolution: Option<ImageResolution>) -> [f64; 2] {
     let ppi = resolution.map_or([DEFAULT_PAPER_PPI; 2], ImageResolution::pixels_per_inch);
     if ppi.iter().all(|v| v.is_finite() && *v > 0.) { ppi } else { [DEFAULT_PAPER_PPI; 2] }

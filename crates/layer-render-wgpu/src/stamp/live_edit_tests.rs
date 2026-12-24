@@ -3564,7 +3564,7 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
         }).max().unwrap_or(0)
     };
 
-    for wet in [false, true] {
+    for (wet, paper_tooth) in [(false, 0.0_f32), (true, 0.0), (false, 0.65), (true, 0.65)] {
         let mut brush = if wet {
             default_brush(DefaultBrushPreset::Spotter)
         } else {
@@ -3597,6 +3597,7 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
             contact_contrast: 1.2,
             contact_rim_relief: 0.25,
             contact_rim_fade: 0.15,
+            paper_tooth,
             ..BrushGrain::default()
         });
         brush.mappings = Arc::from([
@@ -3648,7 +3649,7 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
         }
         let _ = drive_until_settled(&mut e_split, t_ns);
         let split_tiles = settled_tiles(&e_split, target);
-        assert!(tile_max_diff(&whole_tiles, &split_tiles) <= 1, "wet={wet}: whole vs split exceeded 1 LSB");
+        assert!(tile_max_diff(&whole_tiles, &split_tiles) <= 1, "wet={wet} pt={paper_tooth}: whole vs split exceeded 1 LSB");
 
         assert_eq!(e_whole.preview_last_stroke(1, LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
         let now = drive_until_settled(&mut e_whole, now);
@@ -3657,11 +3658,11 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
         let _ = drive_until_settled(&mut e_whole, now);
         let settled_px = crate::test_support::canonical_pixels(e_whole.backend_mut());
         let live_edit_tiles = settled_tiles(&e_whole, target);
-        assert!(tile_max_diff(&whole_tiles, &live_edit_tiles) <= 1, "wet={wet}: unchanged Update last stroke drifted");
+        assert!(tile_max_diff(&whole_tiles, &live_edit_tiles) <= 1, "wet={wet} pt={paper_tooth}: unchanged Update last stroke drifted");
         let max_prev_diff = preview_px.iter().zip(&settled_px)
             .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
             .fold(0.0_f32, f32::max);
-        assert!(max_prev_diff <= 0.02, "wet={wet}: preview vs commit max diff {max_prev_diff}");
+        assert!(max_prev_diff <= 0.02, "wet={wet} pt={paper_tooth}: preview vs commit max diff {max_prev_diff}");
 
         let (mut p_rec, mut e_rec) = make_engine(base_doc.clone());
         prepare(&mut e_rec);
@@ -3681,6 +3682,6 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
         }
         let _ = drive_until_settled(&mut e_rec, r_ns);
         let recovered_tiles = settled_tiles(&e_rec, target);
-        assert!(tile_max_diff(&whole_tiles, &recovered_tiles) <= 1, "wet={wet}: recovered prefix replay drifted");
+        assert!(tile_max_diff(&whole_tiles, &recovered_tiles) <= 1, "wet={wet} pt={paper_tooth}: recovered prefix replay drifted");
     }
 }

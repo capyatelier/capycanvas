@@ -78,6 +78,11 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
                 invert_grain,
             );
         }
+        var paper_q = 0.0;
+        let paper_p = params.contact_params.w;
+        if !shape_only && has_grain && paper_p > 0.0 {
+            paper_q = sample_paper_tooth(vec2<f32>(pixel) + 0.5, paper_p);
+        }
         var alpha = 0.0;
         for (var i = 0u; i < count; i += 1u) {
             let ext = extents[i];
@@ -112,7 +117,7 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
                         g = sample_preview_grain_at(uv, dab.grain_lod.x, invert_grain);
                     }
                     let gt = eval_grain_mode(
-                        tip, g, dab.extra.z, dab.post.x, dab.post.y, params.contact_params, grain_mode, ordered,
+                        tip, g, dab.extra.z, dab.post.x, dab.post.y, params.contact_params, paper_q, grain_mode, ordered,
                     );
                     m = gt.x;
                     top = gt.y;

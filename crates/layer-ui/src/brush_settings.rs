@@ -1555,6 +1555,10 @@ pub struct BrushSettingsGroup {
     pub colors: Vec<BrushSettingsColor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<BrushSettingsToolAction>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub paper_heading: Arc<str>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub paper_note: Arc<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1888,6 +1892,7 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub tip_library: &'a [crate::paper_library::PaperEntry],
     pub paper_library: &'a [crate::paper_library::PaperEntry],
     pub document_paper_key: String,
+    pub paper_tooth_fallback: bool,
     pub pad_in_color: bool,
     pub pad_ground: bool,
     pub meta: Option<&'a crate::brush_library::BrushMeta>,
@@ -2136,7 +2141,7 @@ pub(crate) fn view(
     let mut main_eye_choices = Vec::new();
     fn group<'a>(sections: &'a mut Vec<BrushSettingsGroup>, section: BrushSettingsSection, localizer: &Localizer) -> &'a mut BrushSettingsGroup {
         let index = sections.iter().position(|group| group.section == section).unwrap_or_else(|| {
-            sections.push(BrushSettingsGroup { section, icon: section.icon(), label: localizer.text(section.label()), description: localizer.text(section.about()), changed: false, show_well: true, choices: Vec::new(), leading_rows: 0, rows: Vec::new(), colors: Vec::new(), actions: Vec::new() });
+            sections.push(BrushSettingsGroup { section, icon: section.icon(), label: localizer.text(section.label()), description: localizer.text(section.about()), changed: false, show_well: true, choices: Vec::new(), leading_rows: 0, rows: Vec::new(), colors: Vec::new(), actions: Vec::new(), paper_heading: Arc::from(""), paper_note: Arc::from("") });
             sections.len() - 1
         });
         &mut sections[index]
@@ -2615,6 +2620,12 @@ pub(crate) fn view(
     if hidden_color > 0 {
         group(&mut sections, BrushSettingsSection::Color, localizer).changed = true;
     }
+    if let Some(texture_group) = sections.iter_mut().find(|g| g.section == BrushSettingsSection::Texture)
+        && texture_group.rows.iter().any(|row| row.setting.id == "grain_paper_tooth")
+    {
+        texture_group.paper_heading = localizer.text(MessageId::BRUSH_SETTINGS_TEXTURE_PAPER_GROUP);
+        texture_group.paper_note = tool_settings::paper_tooth_note(input.brush, input.paper_tooth_fallback, localizer);
+    }
     sections.sort_by_key(|group| BrushSettingsSection::ALL.iter().position(|section| *section == group.section));
     let changes = hidden_second + hidden_color + sections.iter().map(|group| group.rows.iter().filter(|row| {
         row.changed && (group.section != BrushSettingsSection::Main || tool_settings::is_working_setting(row.setting.id))
@@ -2935,6 +2946,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "grain_texture_width" => &["follows stroke", "width", "span", "texture"],
         "grain_spread_with_pressure" => &["follows stroke", "spread", "pressure", "width"],
         "grain_repeat_length" => &["follows stroke", "repeat", "length", "streak length", "period"],
+        "grain_paper_tooth" => &["paper", "tooth", "grain", "texture", "contact", "canvas"],
         "grain_start_at_stroke_start" => &["follows stroke", "phase", "start", "seed"],
         "grain_repeat_across" => &["follows stroke", "repeat", "wrap", "across"],
         "grain_gaps_stay_empty" => &["contact", "gaps", "empty", "black"],

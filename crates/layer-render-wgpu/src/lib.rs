@@ -2312,6 +2312,16 @@ impl WgpuRasterizer {
         }
     }
 
+    pub(crate) fn tooth_paper_binding(style: &layer_render::DabStyle) -> Option<layer_core::paper::PaperBinding> {
+        style.grain_eligibility().paper_tooth.then(|| style.paper.clone()).flatten()
+    }
+
+    pub(crate) fn style_paper_bindings(style: &layer_render::DabStyle) -> impl Iterator<Item = layer_core::paper::PaperBinding> {
+        let grain = Self::grain_paper_binding(style);
+        let grain_id = grain.as_ref().and_then(paper::PaperTile::id_for);
+        grain.into_iter().chain(Self::tooth_paper_binding(style).filter(move |b| grain_id.is_none() || paper::PaperTile::id_for(b) != grain_id))
+    }
+
     fn texture_set_key(style: &layer_render::DabStyle) -> TextureSetKey {
         let white = AssetId::from(WHITE_MASK_ASSET);
         let primary = style.tip.primary_asset().cloned().unwrap_or_else(|| white.clone());
@@ -2331,8 +2341,10 @@ impl WgpuRasterizer {
     }
 
     fn prepare_paper(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<(), GpuRasterError> {
-        let Some(binding) = Self::grain_paper_binding(style) else { return Ok(()) };
-        self.prepare_paper_binding(&binding, priority)
+        for binding in Self::style_paper_bindings(style) {
+            self.prepare_paper_binding(&binding, priority)?;
+        }
+        Ok(())
     }
 
     fn prepare_paper_binding(&mut self, binding: &layer_core::paper::PaperBinding, priority: startup::Class) -> Result<(), GpuRasterError> {
@@ -2344,10 +2356,9 @@ impl WgpuRasterizer {
 
     fn paper_ready(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<bool, GpuRasterError> {
         self.prepare_paper(style, priority)?;
-        Ok(Self::grain_paper_binding(style)
-            .as_ref()
-            .and_then(paper::PaperTile::id_for)
-            .is_none_or(|id| self.papers.view(&id).is_some()))
+        Ok(Self::style_paper_bindings(style)
+            .filter_map(|binding| paper::PaperTile::id_for(&binding))
+            .all(|id| self.papers.view(&id).is_some()))
     }
 
     fn paper_style(&self, style: &layer_render::DabStyle) -> (paper::Grain, f32) {
@@ -2490,6 +2501,7 @@ impl WgpuRasterizer {
 
     fn missing_brush_texture(&mut self, style: &layer_render::DabStyle) -> Option<AssetId> {
         let key = Self::texture_set_key(style);
+        let tooth_paper = Self::tooth_paper_binding(style).as_ref().and_then(paper::PaperTile::id_for);
         let tips: Vec<AssetId> = style
             .tip
             .assets()
@@ -2498,7 +2510,8 @@ impl WgpuRasterizer {
             .cloned()
             .collect();
         let missing_tip = tips.iter().any(|id| self.texture_view(id).is_err());
-        if !missing_tip && self.texture_sets.iter().any(|set| set.key == key) {
+        let missing_tooth = tooth_paper.as_ref().is_some_and(|id| self.papers.view(id).is_none());
+        if !missing_tip && !missing_tooth && self.texture_sets.iter().any(|set| set.key == key) {
             return None;
         }
         let ready = if let Some(startup) = &mut self.startup {
@@ -2515,6 +2528,7 @@ impl WgpuRasterizer {
         }
         tips.into_iter()
             .chain([key.primary, key.grain, key.transport])
+            .chain(tooth_paper)
             .find(|id| {
                 self.texture_view(id).is_err()
                     && (self.papers.requested(id)
@@ -2592,18 +2606,14 @@ impl WgpuRasterizer {
         );
         let include_half = !self.document_color.depth.is_float();
         for mode in stamp::pool::StorageMode::ALL {
-            if stamp_reqs.modes[mode.index()] {
-                self.require_brush(
-                    self.pipelines.stamp.mode_pipelines(
-                        mode, stamp_reqs.accum_variants, include_half, stamp_reqs.resolve_mask_modes[mode.index()],
-                    ),
-                    &mut compiling.compute,
-                );
-            } else if stamp_reqs.resolve_mask_modes[mode.index()] {
-                self.require_brush(
-                    [self.pipelines.stamp.resolve_mask_pipeline(mode)],
-                    &mut compiling.compute,
-                );
+            let (i, mask) = (mode.index(), stamp_reqs.resolve_mask_modes[mode.index()]);
+            for (used, paper) in [(stamp_reqs.modes[i], false), (stamp_reqs.paper_modes[i], true)] {
+                if used {
+                    self.require_brush(self.pipelines.stamp.mode_pipelines_for(mode, stamp_reqs.accum_variants, include_half, mask, paper), &mut compiling.compute);
+                }
+            }
+            if !stamp_reqs.modes[i] && !stamp_reqs.paper_modes[i] && mask {
+                self.require_brush([self.pipelines.stamp.resolve_mask_pipeline(mode)], &mut compiling.compute);
             }
         }
         for mode in stamp::pipelines::SECOND_MODES {
@@ -2623,11 +2633,13 @@ impl WgpuRasterizer {
         if stamp_reqs.copy_slots {
             self.require_brush([&self.pipelines.stamp.copy_slots], &mut compiling.compute);
         }
-        for (variant, _) in stamp_reqs.wet.iter().enumerate().filter(|(_, used)| **used) {
-            self.require_brush(
-                self.pipelines.stamp.wet_stroke_pipelines(variant, stamp_reqs.wet_blur, include_half),
-                &mut compiling.compute,
-            );
+        for (paper, wet) in [(false, stamp_reqs.wet.as_slice()), (true, stamp_reqs.wet_paper.as_slice())] {
+            for (variant, _) in wet.iter().enumerate().filter(|(_, used)| **used) {
+                self.require_brush(
+                    self.pipelines.stamp.wet_stroke_pipelines(variant, stamp_reqs.wet_blur, include_half, paper),
+                    &mut compiling.compute,
+                );
+            }
         }
         if !compiling.render.is_empty() || !compiling.compute.is_empty() {
             return Some(frame_demand::UnitWait::input(frame_demand::Producer::Compile(Arc::new(compiling))));

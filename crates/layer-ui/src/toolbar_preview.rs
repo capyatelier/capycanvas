@@ -477,7 +477,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some(g) = geometry.as_mut() { g.preview = crate::BrushPreview::at_size(16.); }
         }
         let document = self.engine().document();
-        let paper = brush.grain.is_some().then(|| std::sync::Arc::new(document.paper(document.working.target)));
+        let paper = brush.needs_document_paper().then(|| {
+            let surface = if matches!(purpose, StampPurpose::Swatch(_)) {
+                layer_core::paper::reference_surface()
+            } else {
+                document.paper(document.working.target)
+            };
+            std::sync::Arc::new(surface)
+        });
         (purpose, brush, paper, geometry)
     }
     #[cfg(test)]

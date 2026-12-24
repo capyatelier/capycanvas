@@ -769,8 +769,7 @@ pub(crate) fn resolve_live_brush_and_style(
     style.blend_space = editable.stroke.blend_space;
     style.selection = editable.stroke.selection.clone();
     style.paper = style
-        .grain
-        .is_some()
+        .needs_document_paper()
         .then(|| editable.stroke.paper.clone().unwrap_or_else(|| doc.paper_binding(editable.target)));
     style.grain_seed = Some(editable.seed_stroke_id.0);
 

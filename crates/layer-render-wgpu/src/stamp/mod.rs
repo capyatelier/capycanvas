@@ -17,7 +17,7 @@ use binning::{
     AccumUniform, BinnedBatch, CopyParams, DabExtra, FLAG_ALPHA_LOCKED, FLAG_CLASSIC_LOD,
     FLAG_DIRECT_FEEDBACK, FLAG_DIRECT_SEPARATE, FLAG_FRACTIONAL_CEILING, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN,
     FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN,
-    FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, PodBytes, PreviewDab, PreviewParams,
+    FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, PaperToothUniform, PodBytes, PreviewDab, PreviewParams,
     PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES,
     RESOLVE_BEHIND, RESOLVE_DIRECT_FEEDBACK, RESOLVE_DIRECT_SEPARATE, RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
@@ -26,7 +26,7 @@ use binning::{
     StripLitParams, TileJob, WET_STEP_DIAMETERS, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes,
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
-    hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, resolve_batch_grain,
+    hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
     rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted,
 };
 use layer_core::{
@@ -912,6 +912,7 @@ pub(crate) struct WetStampPreview {
     style: DabStyle,
     extent: [u32; 2],
     grain: (wgpu::TextureView, [f32; 4], [f32; 4], f32, f32),
+    paper_tooth: Option<(wgpu::TextureView, PaperToothUniform)>,
     tip: wgpu::TextureView,
     second: Option<(wgpu::TextureView, f32)>,
     buffers: [wgpu::Buffer; 3],
@@ -1139,6 +1140,7 @@ struct StrokeResources {
     grain_depth: f32,
     grain_extent: [u32; 2],
     grain_view: wgpu::TextureView,
+    paper_tooth: Option<PaperToothSource>,
     selection_bind_group: wgpu::BindGroup,
     committed_slots: IdMap<[u32; 2], u32>,
     preview_slots: IdMap<[u32; 2], u32>,
@@ -1244,13 +1246,15 @@ pub(crate) struct PredecessorPages {
 impl StrokeResources {
     fn refresh_live(
         &mut self, sel: wgpu::BindGroup, mask_default: f32,
-        grain_extent: [u32; 2], grain_view: wgpu::TextureView, style: DabStyle,
+        grain_extent: [u32; 2], grain_view: wgpu::TextureView,
+        paper_tooth: Option<PaperToothSource>, style: DabStyle,
     ) {
         self.selection_bind_group = sel;
         self.mask_default = mask_default;
         if !self.storage.is_reduced() {
             self.grain_extent = grain_extent;
             self.grain_view = grain_view;
+            self.paper_tooth = paper_tooth;
             self.style = style;
         }
     }
@@ -1462,6 +1466,7 @@ fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
 #[derive(Default)]
 pub(crate) struct StampPacketRequirements {
     pub modes: [bool; StorageMode::COUNT],
+    pub paper_modes: [bool; StorageMode::COUNT],
     pub resolve_mask_modes: [bool; StorageMode::COUNT],
     pub second_modes: [bool; StorageMode::COUNT],
     pub second_signed: bool,
@@ -1470,6 +1475,7 @@ pub(crate) struct StampPacketRequirements {
     pub promote_reduced: bool,
     pub copy_slots: bool,
     pub wet: [bool; WET_DEPOSIT_COUNT],
+    pub wet_paper: [bool; 8],
     pub wet_blur: bool,
 }
 
@@ -2129,15 +2135,23 @@ impl StampEngine {
         variants_of: impl Fn(&DabStyle, bool) -> u16,
     ) -> StampPacketRequirements {
         let mut reqs = StampPacketRequirements::default();
-        let mark_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, is_mask: bool| {
-            reqs.modes[mode.index()] = true;
+        let mark_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, is_mask: bool, paper: bool| {
+            if paper {
+                reqs.paper_modes[mode.index()] = true;
+            } else {
+                reqs.modes[mode.index()] = true;
+            }
             if is_mask {
                 reqs.resolve_mask_modes[mode.index()] = true;
             }
         };
         let mark_wet_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, style: &DabStyle| {
             let (variant, blur) = wet_requirements(mode, style);
-            reqs.wet[variant] = true;
+            if style.grain_eligibility().paper_tooth {
+                reqs.wet_paper[wet_base_from_deposit(variant)] = true;
+            } else {
+                reqs.wet[variant] = true;
+            }
             reqs.wet_blur |= blur;
         };
         let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
@@ -2146,7 +2160,7 @@ impl StampEngine {
                 return;
             }
             reqs.accum_variants |= variants_of(&stroke.style, stroke.is_mask);
-            mark_mode(reqs, stroke.storage, stroke.is_mask);
+            mark_mode(reqs, stroke.storage, stroke.is_mask, stroke.style.grain_eligibility().paper_tooth);
             if let Some(second) = second_field(&stroke.style, stroke.is_mask).filter(|_| !stroke.storage.is_reduced()) {
                 reqs.second_modes[stroke.storage.index()] = true;
                 reqs.second_signed |= second.mode == SecondTipMode::Lightness;
@@ -2231,11 +2245,12 @@ impl StampEngine {
                 }
                 return;
             };
+            let paper = batch.style.grain_eligibility().paper_tooth;
             if wet_mix {
                 mark_wet_mode(&mut reqs, decision.storage, &batch.style);
             } else {
                 if let Some(rmode) = qualify::static_reduced_mode_for_style(&batch.style, is_mask) {
-                    mark_mode(&mut reqs, rmode, is_mask);
+                    mark_mode(&mut reqs, rmode, is_mask, false);
                     reqs.promote_reduced = true;
                 }
                 reqs.copy_slots = true;
@@ -2243,7 +2258,7 @@ impl StampEngine {
             if !matches {
                 let mode = decision.storage;
                 if !wet_mix {
-                    mark_mode(&mut reqs, mode, is_mask);
+                    mark_mode(&mut reqs, mode, is_mask, paper);
                 }
                 sim = Some(SimStroke {
                     target: batch.target,
@@ -2258,7 +2273,7 @@ impl StampEngine {
                 let target_mode = decision.storage;
                 let promote = !empty_stroke && target_mode.rank() > current.rank();
                 if !wet_mix {
-                    mark_mode(&mut reqs, target_mode, is_mask);
+                    mark_mode(&mut reqs, target_mode, is_mask, paper);
                 }
                 if promote {
                     if current.is_reduced() {
@@ -2887,6 +2902,27 @@ fn grain_paper_identity(id: &layer_core::AssetId) -> u64 {
 }
 
 type GrainSource = (wgpu::TextureView, [u32; 2], paper::Grain, f32, u64, bool);
+type PaperToothSource = (wgpu::TextureView, [u32; 2], paper::Grain);
+
+fn resolve_paper_tooth_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<Option<PaperToothSource>, GpuRasterError> {
+    let Some(binding) = WgpuRasterizer::tooth_paper_binding(style) else {
+        return Ok(None);
+    };
+    let tile = paper::PaperTile::new(&binding.surface)?;
+    let id = tile.id(&binding.surface);
+    let view = r.papers.view(&id).ok_or(GpuRasterError::NotReady)?;
+    Ok(Some((view.clone(), tile.texels(), tile.grain(&binding))))
+}
+
+fn paper_tooth_binding<'a>(
+    source: &'a Option<PaperToothSource>,
+    style: &DabStyle,
+    out_to_target: [f32; 4],
+) -> Option<(&'a wgpu::TextureView, PaperToothUniform)> {
+    let (view, texels, grain) = source.as_ref()?;
+    let gaps = style.grain.as_ref().is_some_and(|g| g.gaps_stay_empty);
+    Some((view, paper_tooth_uniform(*grain, *texels, out_to_target, gaps)))
+}
 
 fn resolve_grain_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<GrainSource, GpuRasterError> {
     let Some(grain) = style.grain.as_ref() else {
@@ -3298,6 +3334,7 @@ impl WgpuRasterizer {
         binned: &mut binning::BinnedBatch,
         slot_fresh: &IdMap<[u32; 2], (u32, bool)>,
         signed: bool,
+        paper_tooth: Option<(&wgpu::TextureView, PaperToothUniform)>,
         custom: Option<(&wgpu::Buffer, &wgpu::BindGroup)>,
     ) {
         if binned.sub_tiles.is_empty() {
@@ -3362,19 +3399,19 @@ impl WgpuRasterizer {
         let data_group = bindings::group(&self.device, "stamp accum data", &self.pipelines.stamp.accum_data_layout, [
             pool_buf.as_entire_binding(), jobs_buf.as_entire_binding(), dabs_buf.as_entire_binding(),
         ]);
-        let tex_group = bindings::group(
-            &self.device,
-            "stamp accum textures",
-            &self.pipelines.stamp.accum_tex_layout,
+        let paper_tooth = paper_tooth.filter(|_| !signed);
+        let pt_buf = paper_tooth.map(|(_, u)| self.init_uniform("stamp paper tooth uniform", &u));
+        let tex_group = self.stamp_tex_group(
+            "stamp accum textures", &self.pipelines.stamp.accum_tex_layout, &self.pipelines.stamp.accum_tex_paper_layout,
             [
-                wgpu::BindingResource::TextureView(tip_view),
-                wgpu::BindingResource::TextureView(grain_view),
-                wgpu::BindingResource::Sampler(&self.sampler),
-                wgpu::BindingResource::Sampler(self.grain_sampler_for(style)),
+                wgpu::BindingResource::TextureView(tip_view), wgpu::BindingResource::TextureView(grain_view),
+                wgpu::BindingResource::Sampler(&self.sampler), wgpu::BindingResource::Sampler(self.grain_sampler_for(style)),
                 uniform_buf.as_entire_binding(),
             ],
+            paper_tooth.zip(pt_buf.as_ref()).map(|((v, _), b)| (v, b.as_entire_binding())),
         );
         let use_fast_color = allow_fast_color
+            && paper_tooth.is_none()
             && storage == StorageMode::ColorSdr
             && !(style.ordered_stamp && style.selection.is_some())
             && (blend_code & 0xff) <= 1
@@ -3395,7 +3432,7 @@ impl WgpuRasterizer {
         } else if use_fast_color {
             &self.pipelines.stamp.accum_color_fast[variant]
         } else {
-            self.pipelines.stamp.accum_pipeline(storage, variant)
+            self.pipelines.stamp.accum_pipeline_for(storage, variant, paper_tooth.is_some())
         };
         #[cfg(test)] if !signed { crate::test_support::record_accum_variant(variant); }
         #[cfg(test)] crate::test_support::record_stamp_job_pairs(encoder.submission(), &binned.jobs, false);
@@ -3628,11 +3665,14 @@ impl WgpuRasterizer {
         }
         active.display_preview_shift = display_shift;
 
+        let step = (1u32 << display_shift) as f32;
+        let pt_source = self.stamp.active.as_ref().unwrap().paper_tooth.clone();
+        let pt = paper_tooth_binding(&pt_source, &batch.style, [step, step, 0.0, 0.0]);
         self.dispatch_slot_ops(encoder, storage, true, &clear_pairs);
         self.dispatch_binned_accum(
             encoder, storage, true, &batch.style, is_mask, display_extent, display_grain_tile,
             grain_axes, grain_depth, display_grain_lod, &grain_view, &tip.view, 0, &mut binned,
-            &slot_fresh, false, None,
+            &slot_fresh, false, pt, None,
         );
 
         let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
@@ -3731,6 +3771,9 @@ impl WgpuRasterizer {
         let Ok((_, _, _, relief, grain_identity, _)) = resolve_grain_source(self, &batch.style) else {
             return StampPreviewPreflight::Deferred;
         };
+        if resolve_paper_tooth_source(self, &batch.style).is_err() {
+            return StampPreviewPreflight::Deferred;
+        }
         let doc_depth = self.document_color.depth;
         let is_float = doc_depth.is_float();
         let space = self.device.working_space();
@@ -3751,12 +3794,13 @@ impl WgpuRasterizer {
             (classify_storage(&batch.style, &active_dabs, is_mask, space, doc_depth), false)
         };
         let wet_mix = batch.style.stamp_wet_mix() && !is_mask;
+        let paper = batch.style.grain_eligibility().paper_tooth;
         let variants = self.dispatched_accum_variants(&batch.style, is_mask);
         if wet_mix {
             let (variant, blur) = wet_requirements(planned_storage, &batch.style);
-            if !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float) {
+            if !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float, paper) {
                 self.compilation.require(
-                    self.pipelines.stamp.wet_stroke_pipelines(variant, blur, !is_float),
+                    self.pipelines.stamp.wet_stroke_pipelines(variant, blur, !is_float, paper),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -3764,10 +3808,10 @@ impl WgpuRasterizer {
             if wet_second_view(self, &batch.style).is_err() {
                 return StampPreviewPreflight::Deferred;
             }
-        } else if !self.pipelines.stamp.preview_ready(planned_storage, variants, !is_float, is_mask) {
+        } else if !self.pipelines.stamp.preview_ready(planned_storage, variants, !is_float, is_mask, paper) {
             self.compilation.require(
                 std::iter::once(&self.pipelines.stamp.copy_slots)
-                    .chain(self.pipelines.stamp.mode_pipelines(planned_storage, variants, !is_float, is_mask)),
+                    .chain(self.pipelines.stamp.mode_pipelines_for(planned_storage, variants, !is_float, is_mask, paper)),
                 crate::startup::BRUSH,
             );
             return StampPreviewPreflight::Deferred;
@@ -3988,6 +4032,17 @@ impl WgpuRasterizer {
                 Err(err) => return Err(err),
             };
         if grain_uniform && style.sharp_grain { style.to_mut().sharp_grain = false; }
+        let paper_tooth = if !need_new && self.stamp.active.as_ref().is_some_and(|a| {
+            a.style.paper == style.paper && a.style.grain_eligibility().paper_tooth == style.grain_eligibility().paper_tooth && a.paper_tooth.is_some()
+        }) {
+            self.stamp.active.as_ref().unwrap().paper_tooth.clone()
+        } else {
+            match resolve_paper_tooth_source(self, &style) {
+                Ok(tooth) => tooth,
+                Err(_) if preview => return Ok(PixelRect::EMPTY),
+                Err(err) => return Err(err),
+            }
+        };
 
         let doc_depth = self.document_color.depth;
         let is_float = doc_depth.is_float();
@@ -4000,7 +4055,7 @@ impl WgpuRasterizer {
                 && !preview
                 && let Some(active) = self.stamp.active.as_mut()
             {
-                active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, style.into_owned());
+                active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, paper_tooth, style.into_owned());
             }
             return Ok(PixelRect::EMPTY);
         }
@@ -4083,6 +4138,7 @@ impl WgpuRasterizer {
         };
 
         let wet_mix = style.stamp_wet_mix() && !is_mask;
+        let paper = style.grain_eligibility().paper_tooth;
         if preview
             && (promote_needed
                 || (!need_new
@@ -4090,9 +4146,9 @@ impl WgpuRasterizer {
                     && planned_storage != self.stamp.active.as_ref().unwrap().storage)
                 || if wet_mix {
                     let (variant, blur) = wet_requirements(planned_storage, &style);
-                    !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float)
+                    !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float, paper)
                 } else {
-                    !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask)
+                    !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask, paper)
                 }
                 || second_field(&style, is_mask).is_some_and(|second| {
                     planned_storage != StorageMode::Scalar
@@ -4129,6 +4185,7 @@ impl WgpuRasterizer {
                 grain_depth,
                 grain_extent,
                 grain_view: grain_view.clone(),
+                paper_tooth: paper_tooth.clone(),
                 selection_bind_group: selection_bind_group.clone(),
                 committed_slots: IdMap::default(),
                 preview_slots: IdMap::default(),
@@ -4169,7 +4226,7 @@ impl WgpuRasterizer {
                     active.storage = planned_storage;
                 }
                 if !preview {
-                    active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, style.into_owned());
+                    active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, paper_tooth, style.into_owned());
                 }
             }
             return self.encode_wet_stamp_batch(encoder, batch.target, slice, relief, &tip, need_new, preview, sub_range);
@@ -4264,7 +4321,7 @@ impl WgpuRasterizer {
                     if let Some(active) = self.stamp.active.as_mut() {
                         active.refresh_live(
                             selection_bind_group.clone(), mask_default, grain_extent,
-                            grain_view.clone(), style.as_ref().clone(),
+                            grain_view.clone(), paper_tooth.clone(), style.as_ref().clone(),
                         );
                     }
                 }
@@ -4401,6 +4458,7 @@ impl WgpuRasterizer {
             );
 
             let seed_mode = if style.blend_space == BlendSpace::Perceptual { 2 } else { 1 };
+            let pt = paper_tooth_binding(&paper_tooth, &style, [1.0, 1.0, 0.0, 0.0]);
             self.dispatch_seed_color_slots(
                 encoder, storage, preview, seed_mode, &seed_views, seeded_by_page, &mut copy_pairs,
             );
@@ -4408,7 +4466,7 @@ impl WgpuRasterizer {
             self.dispatch_binned_accum(
                 encoder, storage, preview, &style, active_is_mask, extent, active_grain_tile,
                 active_grain_axes, active_grain_depth, active_grain_lod, &grain_view, &tip.view,
-                pitch, &mut binned, &slot_fresh, false, None,
+                pitch, &mut binned, &slot_fresh, false, pt, None,
             );
         }
 
@@ -4418,7 +4476,7 @@ impl WgpuRasterizer {
             } else if !preview
                 && let Some(active) = self.stamp.active.as_mut()
             {
-                active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, style.into_owned());
+                active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, paper_tooth, style.into_owned());
             }
             return Ok(PixelRect::EMPTY);
         }
@@ -4579,7 +4637,7 @@ impl WgpuRasterizer {
         self.dispatch_slot_ops(encoder, StorageMode::Scalar, preview, &copy_pairs);
         self.dispatch_binned_accum(
             encoder, StorageMode::Scalar, preview, &style, false, extent, grain_tile, grain_axes,
-            0.0, 0.0, &grain_view, &tip.view, 0, &mut binned, &slot_fresh, signed, None,
+            0.0, 0.0, &grain_view, &tip.view, 0, &mut binned, &slot_fresh, signed, None, None,
         );
 
         let generation = self.stamp.bump_generation();
@@ -4616,6 +4674,7 @@ impl WgpuRasterizer {
         grain_depth: f32,
         grain_lod: f32,
         grain_view: &wgpu::TextureView,
+        paper_tooth: Option<(&wgpu::TextureView, PaperToothUniform)>,
         tip_view: &wgpu::TextureView,
         second: Option<&(wgpu::TextureView, f32)>,
         selection: &wgpu::BindGroup,
@@ -4724,26 +4783,23 @@ impl WgpuRasterizer {
                 ));
             }
 
+            let pt_slice = paper_tooth.map(|(_, u)| uniform_arena.push_pod(std::slice::from_ref(&u)));
             let uniform_buf = uniform_arena.into_buffer(&self.device, "stamp wet uniforms", wgpu::BufferUsages::UNIFORM);
             let storage_buf = storage_arena.into_buffer(&self.device, "stamp wet storage", wgpu::BufferUsages::STORAGE);
+            let tooth_res = paper_tooth.zip(pt_slice).map(|((v, _), (offset, size))| {
+                (v, wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform_buf, offset, size: Some(size) }))
+            });
             let tex_bgs: Vec<wgpu::BindGroup> = tex_slices
                 .iter()
                 .map(|&(_, (offset, size))| {
-                    bindings::group(
-                        &self.device,
-                        "stamp wet deposit textures",
-                        &self.pipelines.stamp.accum_tex_layout,
+                    self.stamp_tex_group(
+                        "stamp wet deposit textures", &self.pipelines.stamp.accum_tex_layout, &self.pipelines.stamp.accum_tex_paper_layout,
                         [
-                            wgpu::BindingResource::TextureView(tip_view),
-                            wgpu::BindingResource::TextureView(grain_view),
-                            wgpu::BindingResource::Sampler(&self.sampler),
-                            wgpu::BindingResource::Sampler(self.grain_sampler_for(style)),
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &uniform_buf,
-                                offset,
-                                size: Some(size),
-                            }),
+                            wgpu::BindingResource::TextureView(tip_view), wgpu::BindingResource::TextureView(grain_view),
+                            wgpu::BindingResource::Sampler(&self.sampler), wgpu::BindingResource::Sampler(self.grain_sampler_for(style)),
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform_buf, offset, size: Some(size) }),
                         ],
+                        tooth_res.clone(),
                     )
                 })
                 .collect();
@@ -4810,7 +4866,11 @@ impl WgpuRasterizer {
                             wgpu::BindingResource::TextureView(second_view),
                         ],
                     );
-                    pass.set_pipeline(&self.pipelines.stamp.wet_deposit[deposit_idx]);
+                    pass.set_pipeline(if paper_tooth.is_some() {
+                        &self.pipelines.stamp.wet_deposit_paper[base_wet_idx]
+                    } else {
+                        &self.pipelines.stamp.wet_deposit[deposit_idx]
+                    });
                     pass.set_bind_group(0, &data_bg, &[]);
                     pass.set_bind_group(1, &tex_bgs[tex_idx], &[]);
                     pass.dispatch_workgroups(job_count, blocks_per_tile, 1);
@@ -4833,12 +4893,12 @@ impl WgpuRasterizer {
     ) -> Result<PixelRect, GpuRasterError> {
         let receipt = encoder.submission();
         let space = self.device.working_space();
-        let (storage, extent, grain_tile, grain_axes, grain_extent, grain_depth, grain_lod, halo, selection, grain_view, style, exchanged) = {
+        let (storage, extent, grain_tile, grain_axes, grain_extent, grain_depth, grain_lod, halo, selection, grain_view, paper_tooth, style, exchanged) = {
             let a = self.stamp.active.as_ref().unwrap();
             let w = a.wet_mix.as_ref().unwrap();
             (
                 a.storage, a.extent, a.grain_tile, a.grain_axes, a.grain_extent, a.grain_depth, a.grain_lod,
-                a.edge_radius, a.selection_bind_group.clone(), a.grain_view.clone(), a.style.clone(), w.cursor.exchanged,
+                a.edge_radius, a.selection_bind_group.clone(), a.grain_view.clone(), a.paper_tooth.clone(), a.style.clone(), w.cursor.exchanged,
             )
         };
         let second_view = wet_second_view(self, &style)?;
@@ -4996,8 +5056,9 @@ impl WgpuRasterizer {
             let pools = if preview { &self.stamp.preview_pools } else { &self.stamp.pools };
             let pool_buf = pools[storage.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
             let amount_buf = pools[StorageMode::Scalar.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
+            let pt = paper_tooth_binding(&paper_tooth, &style, [1.0, 1.0, 0.0, 0.0]);
             self.dispatch_wet_microbatches(
-                encoder, &style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, &tip.view, second_view.as_ref(), &selection,
+                encoder, &style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, pt, &tip.view, second_view.as_ref(), &selection,
                 &pool_buf, &amount_buf, &reservoir_buf, &prepared_chunks,
             );
         }
@@ -5753,7 +5814,8 @@ impl WgpuRasterizer {
         request: &BrushStampRequest,
     ) -> Result<Option<StampPreview>, GpuRasterError> {
         let needs_blur = request.style.wet_mix.blur > 0.0;
-        let ready = self.pipelines.stamp.wet_pipelines(wet_variant(false, &request.style), needs_blur)
+        let use_paper = request.style.grain_eligibility().paper_tooth;
+        let ready = self.pipelines.stamp.wet_pipelines(wet_variant(false, &request.style), needs_blur, use_paper)
             .cloned().collect::<Vec<_>>().into_iter().all(|pl| self.background_pipeline_ready(&pl));
         if !ready || !self.paper_ready(&request.style, crate::startup::OTHER)?
             || self.missing_brush_texture(&request.style).is_some()
@@ -5762,14 +5824,21 @@ impl WgpuRasterizer {
         }
         let [width, height] = request.size;
         let mut style = request.style.clone();
-        let (tip, grain_view, grain_extent, relief, mut grain_tile, grain_axes, _, grain_depth) =
+        let (tip, grain_view, grain_extent, relief, mut grain_tile, mut grain_axes, _, grain_depth) =
             self.preview_sources(&mut style)?;
+        let paper_tooth_src = resolve_paper_tooth_source(self, &style)?;
         let second_view = wet_second_view(self, &style)?;
         let grain_lod = preview_grain_lod(grain_tile, grain_axes, grain_extent, request.bounds, request.size);
         let sx = width as f32 / (request.bounds.max.x - request.bounds.min.x).max(1e-4);
         let sy = height as f32 / (request.bounds.max.y - request.bounds.min.y).max(1e-4);
-        let follows_stroke = style.grain_eligibility().follows_stroke();
-        if !follows_stroke {
+        let paper_tooth = paper_tooth_binding(&paper_tooth_src, &style, [1.0 / sx, 1.0 / sy, request.bounds.min.x, request.bounds.min.y])
+            .map(|(v, u)| (v.clone(), u));
+        let eg = style.grain_eligibility();
+        if use_paper && eg.placement == layer_core::ResolvedGrainPlacement::CanvasFixed {
+            grain_axes = [grain_axes[0] / sx, grain_axes[1] / sx, grain_axes[2] / sy, grain_axes[3] / sy];
+            grain_tile[2] = (f64::from(sx) * (f64::from(request.bounds.min.x) + f64::from(grain_tile[2]))) as f32;
+            grain_tile[3] = (f64::from(sy) * (f64::from(request.bounds.min.y) + f64::from(grain_tile[3]))) as f32;
+        } else if !eg.follows_stroke() {
             grain_tile[0] *= sx;
             grain_tile[1] *= sy;
         }
@@ -5833,6 +5902,7 @@ impl WgpuRasterizer {
         let preview = WetStampPreview {
             style, extent: [width, height],
             grain: (grain_view, grain_tile, grain_axes, grain_depth, grain_lod),
+            paper_tooth,
             tip: tip.view, second: second_view, buffers: [work_buf, amount_buf, reservoir_buf],
             chunks: prepared_chunks.into(), step: None,
             decode: Box::new(move |data: &[u8]| {
@@ -5950,7 +6020,7 @@ impl WgpuRasterizer {
             let (grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = &sw.grain;
             self.dispatch_binned_accum(
                 &mut encoder, sw.storage, false, &sw.style, false, [src_w, src_h], *grain_tile, *grain_axes,
-                *grain_depth, *grain_lod, grain_view, &sw.tip, 1, &mut binned, &slot_fresh, false,
+                *grain_depth, *grain_lod, grain_view, &sw.tip, 1, &mut binned, &slot_fresh, false, None,
                 Some((&sw.pool_buf, &self.target_bind_group)),
             );
             if !sw.chunks.is_empty() {
@@ -6072,10 +6142,11 @@ impl WgpuRasterizer {
             group.push(chunk);
         }
         let (grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = &wet.grain;
+        let pt = wet.paper_tooth.as_ref().map(|(v, u)| (v, *u));
         let [work, amount, reservoir] = &wet.buffers;
         self.dispatch_wet_microbatches(
             &mut encoder, &wet.style, wet.extent, false, *grain_tile, *grain_axes, *grain_depth, *grain_lod,
-            grain_view, &wet.tip, wet.second.as_ref(), &self.target_bind_group, work, amount, reservoir, &group,
+            grain_view, pt, &wet.tip, wet.second.as_ref(), &self.target_bind_group, work, amount, reservoir, &group,
         );
         if !wet.chunks.is_empty() {
             self.last_submission = encoder.submit(&self.queue);
@@ -6102,12 +6173,13 @@ impl WgpuRasterizer {
         let lit = second_field(&request.style, false).filter(|second| {
             second.mode.shades() && request.colored_ground.is_some() && request.shape_strength.is_none()
         });
-        let pipeline = self.pipelines.stamp.preview.clone();
-        let second_pipeline = self.pipelines.stamp.preview_second.clone();
+        let use_paper = request.style.grain_eligibility().paper_tooth && request.shape_strength.is_none();
+        let plain_pipeline = self.pipelines.stamp.preview.clone();
+        let primary_pipeline = self.pipelines.stamp.preview_pipeline(second.is_some(), use_paper).clone();
         let field_pipeline = self.pipelines.stamp.strip_field.clone();
         let shade_pipeline = self.pipelines.stamp.strip_shade.clone();
-        if !self.background_pipeline_ready(&pipeline)
-            || (second.is_some() && !self.background_pipeline_ready(&second_pipeline))
+        if !self.background_pipeline_ready(&primary_pipeline)
+            || (second.is_some() && !self.background_pipeline_ready(&plain_pipeline))
             || (lit.is_some() && !(self.background_pipeline_ready(&field_pipeline)
                 && self.background_pipeline_ready(&shade_pipeline)))
             || !self.paper_ready(&request.style, crate::startup::OTHER)?
@@ -6122,6 +6194,13 @@ impl WgpuRasterizer {
         let bw = (request.bounds.max.x - request.bounds.min.x).abs();
         let bh = (request.bounds.max.y - request.bounds.min.y).abs();
         let doc_step = [bw / width.max(1) as f32, bh / height.max(1) as f32];
+        let paper_tooth_src = if use_paper { resolve_paper_tooth_source(self, &style)? } else { None };
+        let paper_tooth = paper_tooth_binding(&paper_tooth_src, &style, [
+            (request.bounds.max.x - request.bounds.min.x) / width.max(1) as f32,
+            (request.bounds.max.y - request.bounds.min.y) / height.max(1) as f32,
+            request.bounds.min.x,
+            request.bounds.min.y,
+        ]);
         let grain_lod = preview_grain_lod(grain_tile, grain_axes, grain_extent, request.bounds, request.size);
         let (no_aa, rule) = (!style.rendering.anti_aliasing, style.rendering.accumulation);
         let (primaries, hits): (Vec<Dab>, Vec<Dab>) = request.dabs.iter().partition(|dab| !dab.is_second_tip());
@@ -6150,7 +6229,7 @@ impl WgpuRasterizer {
             ],
         };
         let output = self.create_stamp_output_buffer("stamp preview output", width, height);
-        let tex_group = self.stamp_preview_textures(&tip.view, &grain_view, &style);
+        let tex_group = self.stamp_preview_textures(&tip.view, &grain_view, &style, paper_tooth);
         let mut second_data = None;
         let prep_second = |this: &mut Self, s: &layer_core::BrushSecondTip| -> Result<_, GpuRasterError> {
             let st = second_accum_style(&style, s);
@@ -6169,7 +6248,7 @@ impl WgpuRasterizer {
             };
             let field = self.create_stamp_output_buffer("stamp preview second", width, height);
             let data = self.stamp_preview_data(&hp, &hdabs, &hext, &field, None);
-            let tex = self.stamp_preview_textures(&stip.view, &grain_view, &st);
+            let tex = self.stamp_preview_textures(&stip.view, &grain_view, &st, None);
             second_data = Some(field);
             Some((data, tex))
         } else { None };
@@ -6196,19 +6275,21 @@ impl WgpuRasterizer {
             Some((
                 grp("stamp strip field", [&hbuf, &ebuf, &field, &output]),
                 grp("stamp strip shade", [&hbuf, &field, &shaded, &output]),
-                self.stamp_preview_textures(&stip.view, &grain_view, &st), shaded,
+                self.stamp_preview_textures(&stip.view, &grain_view, &st, None),
+                self.stamp_preview_textures(&tip.view, &grain_view, &style, None),
+                shaded,
             ))
         } else { None };
         let passes = match (&second_pass, &lit_pass) {
-            (Some((data, tex)), _) => vec![(&*pipeline, data, tex), (&*second_pipeline, &data_group, &tex_group)],
-            (None, Some((fg, sg, stex, _))) => vec![
-                (&*pipeline, &data_group, &tex_group),
+            (Some((data, tex)), _) => vec![(&*plain_pipeline, data, tex), (&*primary_pipeline, &data_group, &tex_group)],
+            (None, Some((fg, sg, stex, shade_tex, _))) => vec![
+                (&*primary_pipeline, &data_group, &tex_group),
                 (&*field_pipeline, fg, stex),
-                (&*shade_pipeline, sg, &tex_group),
+                (&*shade_pipeline, sg, shade_tex),
             ],
-            (None, None) => vec![(&*pipeline, &data_group, &tex_group)],
+            (None, None) => vec![(&*primary_pipeline, &data_group, &tex_group)],
         };
-        let (target, channels) = lit_pass.as_ref().map_or((&output, 1), |pass| (&pass.3, 4));
+        let (target, channels) = lit_pass.as_ref().map_or((&output, 1), |pass| (&pass.4, 4));
         Ok(Some(StampPreview::Reading(self.dispatch_stamp_readback(id, [width, height, channels], "stamp preview", &passes, target))))
     }
 
@@ -6237,10 +6318,34 @@ impl WgpuRasterizer {
         }
     }
 
-    fn stamp_preview_textures(&self, tip: &wgpu::TextureView, grain: &wgpu::TextureView, style: &DabStyle) -> wgpu::BindGroup {
-        bindings::group(&self.device, "stamp preview textures", &self.pipelines.stamp.preview_tex_layout, [
-            wgpu::BindingResource::TextureView(tip), wgpu::BindingResource::TextureView(grain),
-            wgpu::BindingResource::Sampler(&self.sampler), wgpu::BindingResource::Sampler(self.grain_sampler_for(style)),
-        ])
+    fn stamp_tex_group<'a>(
+        &'a self, label: &str, plain: &crate::bindings::Layout, paper: &crate::bindings::Layout,
+        base: impl IntoIterator<Item = wgpu::BindingResource<'a>>,
+        tooth: Option<(&'a wgpu::TextureView, wgpu::BindingResource<'a>)>,
+    ) -> wgpu::BindGroup {
+        let (layout, extra) = match tooth {
+            Some((view, uniform)) => (paper, Some([
+                wgpu::BindingResource::TextureView(view),
+                wgpu::BindingResource::Sampler(&self.brush_sampler),
+                uniform,
+            ])),
+            None => (plain, None),
+        };
+        bindings::group(&self.device, label, layout, base.into_iter().chain(extra.into_iter().flatten()))
+    }
+
+    fn stamp_preview_textures(
+        &self, tip: &wgpu::TextureView, grain: &wgpu::TextureView, style: &DabStyle,
+        paper_tooth: Option<(&wgpu::TextureView, PaperToothUniform)>,
+    ) -> wgpu::BindGroup {
+        let pt_buf = paper_tooth.map(|(_, u)| self.init_uniform("stamp preview paper tooth", &u));
+        self.stamp_tex_group(
+            "stamp preview textures", &self.pipelines.stamp.preview_tex_layout, &self.pipelines.stamp.preview_tex_paper_layout,
+            [
+                wgpu::BindingResource::TextureView(tip), wgpu::BindingResource::TextureView(grain),
+                wgpu::BindingResource::Sampler(&self.sampler), wgpu::BindingResource::Sampler(self.grain_sampler_for(style)),
+            ],
+            paper_tooth.zip(pt_buf.as_ref()).map(|((v, _), b)| (v, b.as_entire_binding())),
+        )
     }
 }

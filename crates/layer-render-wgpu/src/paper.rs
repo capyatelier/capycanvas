@@ -546,7 +546,7 @@ impl Papers {
             contents: &parameters.iter().flatten().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
             usage: wgpu::BufferUsages::STORAGE,
         })?;
-        self.bakes.retain(|b| !(matches!(b.stage, Stage::Waiting) && b.priority == priority && b.surface.texture == binding.surface.texture));
+        self.bakes.retain(|b| !(matches!(b.stage, Stage::Waiting) && b.priority == priority && priority != startup::BRUSH && b.surface.texture == binding.surface.texture));
         self.bakes.push(Bake { id: id.clone(), program, surface: binding.surface.clone(), tile, data, priority, used: clock, stage: Stage::Waiting,image:None,
             wants_slope: false, slope: None });
         while self.bakes.len() > CACHED_BAKES {
@@ -848,6 +848,95 @@ fn paced_pages(pages: u32, ms: f64) -> u32 {
 
 struct MappingCompletion(Arc<AtomicU8>);
 impl Drop for MappingCompletion {fn drop(&mut self) {let _=self.0.compare_exchange(MAPPING,FAILED,Ordering::AcqRel,Ordering::Acquire);}}
+
+#[cfg(test)]
+impl Papers {
+    pub(crate) fn insert_raw_test_paper(
+        &mut self,
+        device: &PipelineDevice,
+        queue: &wgpu::Queue,
+        binding: &PaperBinding,
+        bytes: &[u8],
+    ) -> Result<AssetId, GpuRasterError> {
+        let tile = PaperTile::new(&binding.surface)?;
+        let id = tile.id(&binding.surface);
+        let [w, h] = tile.texels;
+        assert_eq!(bytes.len(), (w as usize) * (h as usize));
+        let levels = 32 - w.max(h).leading_zeros();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("paper test raw"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let slope = self.slope_programs.get_or_insert_with(|| self.recipes.slope.get_or_init(|| Arc::new(SlopePrograms::new(device))).clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        pollster::block_on(device.compilation()?.prepare_all([&slope.height_mip])).map_err(GpuRasterError::Effect)?;
+        slope.encode_height_mips(device, queue, &texture, levels)?;
+        let view = texture.create_view(&Default::default());
+        let data = initialized_buffer(device, &wgpu::util::BufferInitDescriptor {
+            label: Some("paper test raw data"),
+            contents: &[0u8; 16],
+            usage: wgpu::BufferUsages::STORAGE,
+        })?;
+        self.clock += 1;
+        let used = self.clock;
+        self.bakes.retain(|b| b.id != id);
+        self.bakes.push(Bake {
+            id: id.clone(),
+            program: IMAGE_PROGRAM.into(),
+            surface: binding.surface.clone(),
+            tile,
+            data,
+            priority: startup::BRUSH,
+            used,
+            stage: Stage::Ready { view, relief: 1.0 },
+            image: None,
+            wants_slope: false,
+            slope: None,
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn read_baked_level0(&self, device: &PipelineDevice, queue: &wgpu::Queue, id: &AssetId) -> (Vec<u8>, [u32; 2]) {
+        let bake = self.bakes.iter().find(|b| b.id == *id).expect("baked paper");
+        let Stage::Ready { view, .. } = &bake.stage else { panic!("unfinished bake") };
+        let [width, height] = bake.tile.texels;
+        let row = width.div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: u64::from(row * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            view.texture().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        let pixels = data.chunks(row as usize).flat_map(|r| r[..width as usize].to_vec()).collect();
+        (pixels, [width, height])
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -306,14 +306,15 @@ impl Needs {
             let is_float = r.document_color.depth.is_float();
             let include_half = !mask && !is_float;
             let mode = crate::stamp::binning::style_storage(style, mask, r.document_color.depth);
+            let paper = style.grain_eligibility().paper_tooth;
             if style.stamp_wet_mix() && !mask {
                 let wet_f32 = mode == crate::stamp::pool::StorageMode::ColorF32;
-                self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, variants, include_half, false).cloned());
-                self.compute.extend(r.pipelines.stamp.wet_pipelines(crate::stamp::wet_variant(wet_f32, style), style.wet_mix.blur > 0.0).cloned());
+                self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, false, paper).cloned());
+                self.compute.extend(r.pipelines.stamp.wet_pipelines(crate::stamp::wet_variant(wet_f32, style), style.wet_mix.blur > 0.0, paper).cloned());
                 self.compute.push(r.pipelines.stamp.copy_slots.clone());
                 return;
             }
-            self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, variants, include_half, mask).cloned());
+            self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, mask, paper).cloned());
             if let Some(second) = crate::stamp::second_field(style, mask) {
                 self.compute.extend(r.pipelines.stamp.second_pipelines(mode, variants, include_half, second.mode == layer_core::SecondTipMode::Lightness).cloned());
             }
@@ -427,6 +428,7 @@ pub struct ShaderBrushKey {
     second: (u8, Vec<layer_core::AssetId>),
     wet: Option<(u8, bool)>,
     stamp: [(u8, u16); 2],
+    paper_tooth: Option<layer_core::AssetId>,
 }
 fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> layer_render::DabStyle {
     let target = document.drawing_target().or(document.working.target);
@@ -435,7 +437,7 @@ fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> 
     let mut style = layer_render::DabStyle::for_brush(normalized.as_ref().unwrap_or(brush), tool);
     style.alpha_locked = !mask && target.and_then(|t| document.target_owner(t)).and_then(|h| document.scene().occurrence(h)).is_some_and(|o| o.alpha_locked);
     style.blend_space = if mask { layer_core::BlendSpace::Linear } else { document.composition().blend };
-    style.paper = target.filter(|_| style.grain.is_some() || style.execution == BrushExecution::Watercolor).map(|target| document.paper_binding(target));
+    style.paper = target.filter(|_| style.needs_document_paper()).map(|target| document.paper_binding(target));
     style
 }
 impl ShaderBrushKey {
@@ -453,6 +455,7 @@ impl ShaderBrushKey {
         let wet_f32 = crate::stamp::binning::style_storage(&style, mask, depth) == crate::stamp::pool::StorageMode::ColorF32;
         let wet = (style.stamp_wet_mix() && !mask)
             .then(|| (crate::stamp::wet_variant(wet_f32, &style) as u8, style.wet_mix.blur > 0.0));
+        let paper_tooth = WgpuRasterizer::tooth_paper_binding(&style).as_ref().and_then(paper::PaperTile::id_for);
         style.mode = DabMode::Erase;
         let erase = BrushPassPlan::for_style(&style);
         let erase_stamp = stamp_of(&style);
@@ -471,6 +474,7 @@ impl ShaderBrushKey {
             second: (style.second_tip.as_ref().map_or(0, |second| second.mode as u8), crate::stamp::second_tip_assets(&style).to_vec()),
             wet,
             stamp: [paint_stamp, erase_stamp],
+            paper_tooth,
         }
     }
 }
@@ -701,7 +705,7 @@ impl WgpuRasterizer {
         for style in &styles {
             startup.masks.style(&startup.compiler, style, BRUSH);
             let doc_paper = (style.execution == BrushExecution::Watercolor).then(|| style.paper.clone()).flatten();
-            for binding in doc_paper.into_iter().chain(Self::grain_paper_binding(style)) {
+            for binding in doc_paper.into_iter().chain(Self::style_paper_bindings(style)) {
                 let id = self.papers.require(&self.device, Some(&startup.compiler), &binding, BRUSH)?;
                 if !startup.papers.iter().any(|(_, existing)| *existing == id) {
                     startup.papers.push((binding, id));

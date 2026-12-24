@@ -28483,3 +28483,54 @@ fn pen_double_tap_survives_drifting_palm_touch_through_workspace_host() {
         );
     }
 }
+
+#[test]
+fn brush_settings_texture_paper_group_renders_in_light_and_dark_themes() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, CommandId};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let viewport = [1400.0, 1600.0];
+    let mut session = test_session_with_preset(Platform::Gtk, [1400, 1600], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    for (name, theme) in [
+        ("light", layer_ui_kit::CapyTheme::light_default()),
+        ("dark", layer_ui_kit::CapyTheme::dark_default()),
+    ] {
+        let mut build = |session: &mut _, time: u64| {
+            let mut snap = apply_host_measurements(session, viewport, 1.0, 2);
+            if let Some(bs) = std::sync::Arc::make_mut(&mut snap).brush_settings.as_mut() {
+                std::sync::Arc::make_mut(bs).bounds.height = 1400.0;
+            }
+            host.update_snapshot(snap, time);
+            let built = host.build_scene_with_theme(viewport, 1.0, theme, time + 20_000_000);
+            let texts: Vec<String> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) => Some(run.text.to_string()),
+                _ => None,
+            }).collect();
+            let slider = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.form_part(*hit) {
+                Some(p) if p.item == DialogItem::Brush(BrushItem::Setting("grain_paper_tooth")) && p.target == FormTarget::Slider => Some(*r),
+                _ => None,
+            });
+            (texts, slider)
+        };
+        session.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 0.0 }).unwrap();
+        let (texts, slider) = build(&mut session, 100_000_000);
+        assert!(texts.iter().any(|t| t == "Paper"), "{name}: Texture page renders Paper heading");
+        assert!(texts.iter().any(|t| t == "Paper tooth"), "{name}: Texture page renders Paper tooth label");
+        assert!(texts.iter().any(|t| t.contains("Contact mode")), "{name}: inactive Paper tooth renders reason note");
+        assert!(slider.is_none(), "{name}: dimmed Paper tooth slider is not interactive");
+
+        session.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
+        session.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
+        let (texts, slider) = build(&mut session, 200_000_000);
+        assert!(texts.iter().any(|t| t == "Paper"), "{name}: active Texture page renders Paper heading");
+        assert!(texts.iter().any(|t| t == "Paper tooth"), "{name}: active Texture page renders Paper tooth label");
+        assert!(!texts.iter().any(|t| t.contains("Contact mode")), "{name}: active Paper tooth clears reason note");
+        assert!(slider.is_some_and(|r| r.width > 0.0 && r.height > 0.0), "{name}: active Paper tooth slider has hit rect");
+    }
+}

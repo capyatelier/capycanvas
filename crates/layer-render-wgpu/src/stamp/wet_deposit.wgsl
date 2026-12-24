@@ -162,6 +162,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         var state = vec4<f32>(0.0);
         var dirty = false;
         var canvas_g = -1.0;
+        var paper_q = 0.0;
+        var paper_loaded = false;
         var h = select(h_pair.x, h_pair.y, lane != 0u);
         var rem = mask;
 
@@ -180,7 +182,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 m *= clamp(1.0 - dot(d, wet_dabs.extras[plot_idx].fade_grain_lod.xy), 0.0, 1.0);
                 if m <= 0.0 { continue; }
             }
-            let stepped = wet_step_grain_cap(m, world, d, plot_idx, flags, aword_idx, lane, &canvas_g, &h_pair, &h_loaded, &h);
+            let stepped = wet_step_grain_cap(m, world, d, plot_idx, flags, aword_idx, lane, &canvas_g, &paper_q, &paper_loaded, &h_pair, &h_loaded, &h);
             let sa = stepped.y;
             if sa <= 0.0 { continue; }
             let held = sample_reservoir(plot_idx, loc);

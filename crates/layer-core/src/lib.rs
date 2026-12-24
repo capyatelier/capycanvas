@@ -795,6 +795,11 @@ pub(crate) fn deserialize_or_one<'de, D: serde::Deserializer<'de>>(deserializer:
     deserialize_or_f32(deserializer, 1.0)
 }
 
+fn deserialize_or_zero_unit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let value = deserialize_or_f32(deserializer, 0.0)?;
+    Ok(if value.is_finite() && (0.0..=1.0).contains(&value) { value } else { 0.0 })
+}
+
 macro_rules! f32_default_serde {
     ($(($def:ident, $is:ident, $de:ident, $val:expr)),+ $(,)?) => {
         $(
@@ -1161,6 +1166,8 @@ pub struct BrushGrain {
     pub contact_rim_relief: f32,
     #[serde(default = "default_contact_rim_fade", deserialize_with = "deserialize_or_contact_rim_fade", skip_serializing_if = "is_default_contact_rim_fade")]
     pub contact_rim_fade: f32,
+    #[serde(default, deserialize_with = "deserialize_or_zero_unit", skip_serializing_if = "is_zero_f32")]
+    pub paper_tooth: f32,
 }
 
 impl Default for BrushGrain {
@@ -1198,6 +1205,7 @@ impl BrushGrain {
             contact_contrast: 1.0,
             contact_rim_relief: DEFAULT_CONTACT_RIM_RELIEF,
             contact_rim_fade: DEFAULT_CONTACT_RIM_FADE,
+            paper_tooth: 0.0,
         }
     }
 
@@ -1225,6 +1233,7 @@ pub struct StampGrainEligibility {
     pub native: bool,
     pub placement: ResolvedGrainPlacement,
     pub contact: bool,
+    pub paper_tooth: bool,
     pub sharp: bool,
     pub ceiling_rule: bool,
     pub fractional_ceiling: bool,
@@ -1250,9 +1259,10 @@ impl StampGrainEligibility {
         };
         let follows_stroke = placement == RGP::FollowsStroke;
         let contact = placement != RGP::None && g.is_contact();
+        let paper_tooth = contact && g.paper_tooth > 0.0;
         let per_dab = matches!(placement, RGP::CanvasFixed | RGP::Moving | RGP::FollowsStroke);
         Self {
-            native, placement, contact, sharp: sharp_grain && !follows_stroke, ceiling_rule,
+            native, placement, contact, paper_tooth, sharp: sharp_grain && !follows_stroke, ceiling_rule,
             fractional_ceiling: per_dab && contact && ceiling_rule && (g.interior_streaks > 0.0 || ceiling_mapped),
             preserves_previous_lanes: follows_stroke || (contact && placement == RGP::Moving),
             restriction,
@@ -1771,6 +1781,10 @@ impl BrushSnapshot {
             && self.stabilization.filter != InputFilter::Ordered
     }
 
+    pub fn needs_document_paper(&self) -> bool {
+        self.grain.is_some() || self.execution_class() == BrushExecution::Watercolor
+    }
+
     pub fn supports_native_stamp_grain(&self) -> bool {
         self.is_stamp()
             && self.shape.amplitude_law == AmplitudeLaw::Symmetric
@@ -2258,6 +2272,7 @@ fn validate_grain(grain: &BrushGrain, maximum_depth: f32) -> Result<(), BrushErr
         || !(0.0..=4.0).contains(&grain.contact_contrast)
         || !(0.0..=2.0).contains(&grain.contact_rim_relief)
         || !(0.01..=1.0).contains(&grain.contact_rim_fade)
+        || !(0.0..=1.0).contains(&grain.paper_tooth)
     {
         return Err(BrushError::InvalidAdvanced);
     }
@@ -4903,6 +4918,7 @@ mod tests {
             "contact_contrast",
             "contact_rim_relief",
             "contact_rim_fade",
+            "paper_tooth",
         ];
         for grain in [BrushGrain::default(), BrushGrain::paper(0.6)] {
             let encoded = serde_json::to_value(&grain).unwrap();
@@ -4939,6 +4955,24 @@ mod tests {
         assert_eq!(loaded.contact_contrast, 1.0);
         assert_eq!(loaded.contact_rim_relief, DEFAULT_CONTACT_RIM_RELIEF);
         assert_eq!(loaded.contact_rim_fade, DEFAULT_CONTACT_RIM_FADE);
+        assert_eq!(loaded.paper_tooth, 0.0);
+
+        for bad_pt in [serde_json::json!("rough"), serde_json::json!(null), serde_json::json!(true), serde_json::json!(-0.5), serde_json::json!(1.5)] {
+            let sibling_check = serde_json::json!({
+                "depth": 0.7,
+                "placement": "FollowsStroke",
+                "mode": "Contact",
+                "contact_contrast": 1.3,
+                "interior_streaks": 0.06,
+                "paper_tooth": bad_pt
+            });
+            let rec: BrushGrain = serde_json::from_value(sibling_check).unwrap();
+            assert_eq!(rec.paper_tooth, 0.0);
+            assert_eq!(rec.placement, GrainPlacement::FollowsStroke);
+            assert_eq!(rec.mode, GrainBlendMode::Contact);
+            assert_eq!(rec.contact_contrast, 1.3);
+            assert_eq!(rec.interior_streaks, 0.06);
+        }
 
         let corrupt = serde_json::json!({
             "depth": 0.4,
@@ -4978,6 +5012,7 @@ mod tests {
             contact_contrast: 1.3,
             contact_rim_relief: 0.25,
             contact_rim_fade: 0.15,
+            paper_tooth: 0.65,
             ..BrushGrain::paper(0.6)
         };
         let encoded = serde_json::to_value(&custom).unwrap();
@@ -5041,10 +5076,29 @@ mod tests {
             |g: &mut BrushGrain| g.contact_contrast = -0.1,
             |g: &mut BrushGrain| g.contact_rim_relief = 3.0,
             |g: &mut BrushGrain| g.contact_rim_fade = 0.001,
+            |g: &mut BrushGrain| g.paper_tooth = -0.01,
+            |g: &mut BrushGrain| g.paper_tooth = 1.01,
+            |g: &mut BrushGrain| g.paper_tooth = f32::NAN,
+            |g: &mut BrushGrain| g.paper_tooth = f32::INFINITY,
         ] {
             let mut bad = brush.clone();
             mutate(bad.grain.as_mut().unwrap());
             assert!(bad.validate().is_err());
+        }
+
+        for (native, placement, mode, has_source, pt, want) in [
+            (true, GrainPlacement::CanvasFixed, GrainBlendMode::Contact, true, 0.65, true),
+            (true, GrainPlacement::Moving, GrainBlendMode::Contact, true, 0.65, true),
+            (true, GrainPlacement::FollowsStroke, GrainBlendMode::Contact, true, 0.65, true),
+            (true, GrainPlacement::FollowsStroke, GrainBlendMode::Contact, true, 0.0, false),
+            (true, GrainPlacement::PerStroke, GrainBlendMode::Contact, true, 0.65, false),
+            (true, GrainPlacement::CanvasFixed, GrainBlendMode::Multiply, true, 0.65, false),
+            (false, GrainPlacement::CanvasFixed, GrainBlendMode::Contact, true, 0.65, false),
+            (true, GrainPlacement::CanvasFixed, GrainBlendMode::Contact, false, 0.65, false),
+        ] {
+            let g = BrushGrain { placement, mode, paper_tooth: pt, ..BrushGrain::paper(1.0) };
+            let eg = StampGrainEligibility::resolve(native, Some(&g), has_source, false, BrushAccumulation::Flow, false);
+            assert_eq!(eg.paper_tooth, want, "{native} {placement:?} {mode:?} {has_source} {pt}");
         }
     }
 }

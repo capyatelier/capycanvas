@@ -4570,7 +4570,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 self.late_clone = self.late_clone();
                 style.blend_space = if is_mask { layer_core::BlendSpace::Linear } else { self.document().composition().blend };
-                style.paper = (style.grain.is_some() || style.execution == BrushExecution::Watercolor).then(|| self.document().paper_binding(target));
+                style.paper = style.needs_document_paper().then(|| self.document().paper_binding(target));
                 style.retouch = self.settings.retouch.map(|source| Retouch::for_target(self.document(), target, source));
                 style.selection = self.document().working.selection.as_ref().map(|selection| {
                     std::sync::Arc::new(selection.translated(layer_core::offsets::point(self.document().target_offset(target).map(|v| -v))))

@@ -16157,3 +16157,781 @@ fn stock_stamp_presets_unchanged_with_new_features_off() {
         assert!(max_split_diff < 0.015, "{preset:?} whole vs split drifted by {max_split_diff}");
     }
 }
+
+fn strip_alpha(img: &ReadbackImage, x: u32, y: u32) -> u8 {
+    if img.stride >= img.width * 4 {
+        img.bytes[(y * img.stride + x * 4 + 3) as usize]
+    } else {
+        img.bytes[(y * img.stride + x) as usize]
+    }
+}
+
+fn raw_paper_binding(
+    r: &mut WgpuRasterizer,
+    extent: [u32; 2],
+    bytes: &[u8],
+    mapping: layer_core::Affine64,
+    target_offset: [i64; 2],
+) -> layer_core::paper::PaperBinding {
+    use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
+    let interpretation = SourceInterpretation {
+        channels: SourceChannels::Gray,
+        depth: layer_core::color::SampleDepth::U8,
+        profile: Default::default(),
+        profile_assumed: false,
+    };
+    let mut builder = SourceBuilder::new(extent, interpretation, 1 << 22).unwrap();
+    for row in bytes.chunks_exact(extent[0] as usize) {
+        builder.push_row(row).unwrap();
+    }
+    let mut source = builder.finish().unwrap();
+    source.resolution = Some(layer_core::ImageResolution::ppi(300));
+    let texture = layer_core::TextureSource::Image(layer_core::Image::new(Arc::new(source)));
+    let binding = layer_core::paper::PaperBinding {
+        surface: Arc::new(layer_core::paper::PaperSurface { texture, mapping }),
+        target_offset,
+    };
+    let id = r.papers.insert_raw_test_paper(&r.device, &r.queue, &binding, bytes).unwrap();
+    let (readback, read_ext) = r.papers.read_baked_level0(&r.device, &r.queue, &id);
+    assert_eq!(read_ext, extent);
+    assert_eq!(readback, bytes);
+    binding
+}
+
+#[test]
+fn paper_tooth_math_gaps_and_zero_cost_when_off() {
+    let extent = [128u32, 128];
+    let color_u8 = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let color_f32 = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let mut r_off = WgpuRasterizer::new_native_headless(color_u8).unwrap();
+    let full_tip_id = AssetId::from("test:pt-full-tip");
+    let zero_tex_id = AssetId::from("test:pt-zero-tex");
+    let qtr_tex_id = AssetId::from("test:pt-qtr-tex");
+    for (id, fill) in [(&full_tip_id, 255u8), (&zero_tex_id, 0u8), (&qtr_tex_id, 64u8)] {
+        r_off.prepare_asset(id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![fill; 64 * 64] }).unwrap();
+    }
+    let doc_off = doc_with_color(extent, color_u8);
+    let toff = target(&doc_off);
+    let mut dry_off = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    dry_off.diameter = 48.0;
+    dry_off.tip = BrushTip::Mask(full_tip_id.clone());
+    dry_off.paper = Some(doc_off.paper_binding(toff));
+    dry_off.grain = Some(BrushGrain {
+        texture: Some(qtr_tex_id.clone()), depth: 1.0, placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Contact, contact_contrast: 1.0, edge_softness: 0.12,
+        contact_rim_relief: 0.0, contact_rim_fade: 0.1, paper_tooth: 0.0, ..BrushGrain::default()
+    });
+    let mut dab_off = make_dab([64.0, 64.0], 24.0, [0.1, 0.3, 0.7, 1.0], 1.0, 1.0);
+    dab_off.material[0] = 1.0;
+    dab_off.contact[1] = 0.12;
+    submit_settled(&mut r_off, FramePacket {
+        dabs: &[dab_off],
+        dab_batches: &[make_batch(toff, 700, DabBatchKind::Persistent, true, true, 0, 1, dry_off.clone(), extent)],
+        ..packet(doc_off.scene(), extent)
+    });
+    let mut wet_off = dry_off.clone();
+    wet_off.wet_mix = layer_core::BrushWetMix { dilution: 0.5, charge: 1.0, attack: 1.0, pull: 0.1, ..Default::default() };
+    let mut dab_off_w = dab_off;
+    dab_off_w.material[2] = 1.0;
+    submit_settled(&mut r_off, FramePacket {
+        dabs: &[dab_off_w],
+        dab_batches: &[make_batch(toff, 701, DabBatchKind::Persistent, true, true, 0, 1, wet_off.clone(), extent)],
+        ..packet(doc_off.scene(), extent)
+    });
+    let _ = stamp_preview_readback(&mut r_off, BrushStampRequest {
+        style: dry_off.clone(), dabs: vec![dab_off],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 702);
+    let _ = stamp_preview_readback(&mut r_off, BrushStampRequest {
+        style: wet_off.clone(), dabs: vec![dab_off_w],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 703);
+    assert!(r_off.pipelines.stamp.accum_paper.iter().flatten().all(|p| !p.ready()));
+    assert!(r_off.pipelines.stamp.wet_deposit_paper.iter().all(|p| !p.ready()));
+    assert!(!r_off.pipelines.stamp.preview_paper.ready());
+    assert!(!r_off.pipelines.stamp.preview_second_paper.ready());
+
+    let k = 300.0 / 25.4;
+    let id_map = layer_core::Affine64([k, 0.0, 0.0, k, 0.0, 0.0]);
+    for &doc_color in &[color_u8, color_f32] {
+        let mut r = WgpuRasterizer::new_native_headless(doc_color).unwrap();
+        for (id, fill) in [(&full_tip_id, 255u8), (&zero_tex_id, 0u8), (&qtr_tex_id, 64u8)] {
+            r.prepare_asset(id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![fill; 64 * 64] }).unwrap();
+        }
+        let p0 = raw_paper_binding(&mut r, [64, 64], &vec![0u8; 64 * 64], id_map, [0; 2]);
+        let p_mid = raw_paper_binding(&mut r, [64, 64], &vec![128u8; 64 * 64], id_map, [0; 2]);
+        let p1 = raw_paper_binding(&mut r, [64, 64], &vec![255u8; 64 * 64], id_map, [0; 2]);
+        let doc = doc_with_color(extent, doc_color);
+        let t = target(&doc);
+        let empty = doc.target_raster(t).unwrap().clone();
+
+        let eval_center = |r: &mut WgpuRasterizer, style: DabStyle, dabs: &[Dab], id: u64, split: bool| -> f32 {
+            submit_settled(r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+            if split && dabs.len() > 1 {
+                let mid = dabs.len() / 2;
+                let b0 = make_batch(t, id, DabBatchKind::Persistent, true, false, 0, mid as u32, style.clone(), extent);
+                let b1 = make_batch(t, id, DabBatchKind::Persistent, false, true, mid as u32, (dabs.len() - mid) as u32, style, extent);
+                submit_settled(r, FramePacket { dabs, dab_batches: &[b0], ..packet(doc.scene(), extent) });
+                submit_settled(r, FramePacket { dabs, dab_batches: &[b1], ..packet(doc.scene(), extent) });
+            } else {
+                let b = make_batch(t, id, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent);
+                submit_settled(r, FramePacket { dabs, dab_batches: &[b], ..packet(doc.scene(), extent) });
+            }
+            pixel_at(&canonical_pixels(r), 128, 64, 64)[3]
+        };
+
+        let make_pt_style = |tex: &AssetId, paper: &layer_core::paper::PaperBinding, c: f32, p: f32, streaks: f32, gaps: bool, wet: bool| {
+            let mut st = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            st.diameter = 48.0;
+            st.tip = BrushTip::Mask(full_tip_id.clone());
+            st.paper = Some(paper.clone());
+            st.grain = Some(BrushGrain {
+                texture: Some(tex.clone()), depth: 1.0, placement: GrainPlacement::CanvasFixed,
+                mode: GrainBlendMode::Contact, contact_contrast: c, paper_tooth: p,
+                interior_streaks: streaks, edge_softness: 0.12, contact_rim_relief: 0.0,
+                contact_rim_fade: 0.1, gaps_stay_empty: gaps, ..BrushGrain::default()
+            });
+            if wet {
+                st.wet_mix = layer_core::BrushWetMix { pull: 0.15, charge_depletion: 0.002, ..Default::default() };
+            }
+            st
+        };
+        let make_pt_dab = |load: f32, streaks: f32, rgb: [f32; 3]| {
+            let mut d = make_dab([64.0, 64.0], 24.0, [rgb[0], rgb[1], rgb[2], 1.0], 1.0, 1.0);
+            d.material = [load, 0.1, 1.0, streaks];
+            d.contact[1] = 0.12;
+            d
+        };
+
+        for (case_idx, (wet, two_color)) in [(false, false), (false, true), (true, false)].into_iter().enumerate() {
+            let dabs = if two_color {
+                vec![make_pt_dab(0.972, 0.0, [0.1, 0.2, 0.8]), make_pt_dab(0.972, 0.0, [0.8, 0.2, 0.1])]
+            } else {
+                vec![make_pt_dab(0.972, 0.0, [0.1, 0.2, 0.8])]
+            };
+            let st0 = make_pt_style(&zero_tex_id, &p0, 0.65, 0.65, 0.0, false, wet);
+            let st_mid = make_pt_style(&zero_tex_id, &p_mid, 0.65, 0.65, 0.0, false, wet);
+            let a0 = eval_center(&mut r, st0.clone(), &dabs, 710 + case_idx as u64 * 10, false);
+            let a_mid = eval_center(&mut r, st_mid.clone(), &dabs, 711 + case_idx as u64 * 10, false);
+            assert_eq!(a0, 0.0, "{doc_color:?} wet={wet} color={two_color}: H=0 must give 0");
+            assert!(a_mid > 0.99, "{doc_color:?} wet={wet} color={two_color}: H=0.5 must give full mask, got {a_mid}");
+            if !two_color && doc_color == color_u8 {
+                let sw0 = stamp_preview_readback(&mut r, BrushStampRequest {
+                    style: st0, dabs: dabs.clone(),
+                    bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+                    shape_strength: None, size: [128, 128], colored_ground: None,
+                }, 712 + case_idx as u64 * 10);
+                let sw_mid = stamp_preview_readback(&mut r, BrushStampRequest {
+                    style: st_mid, dabs: dabs.clone(),
+                    bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+                    shape_strength: None, size: [128, 128], colored_ground: None,
+                }, 713 + case_idx as u64 * 10);
+                assert_eq!(strip_alpha(&sw0, 64, 64), 0, "wet={wet} strip H=0");
+                assert_eq!(strip_alpha(&sw_mid, 64, 64), 255, "wet={wet} strip H=0.5");
+            }
+
+            let top_dabs: Vec<Dab> = (0..6).map(|i| {
+                let rgb = if two_color && i % 2 == 1 { [0.8, 0.2, 0.1] } else { [0.1, 0.2, 0.8] };
+                make_pt_dab(2.0, 0.06, rgb)
+            }).collect();
+            for (h_idx, paper) in [&p0, &p1].into_iter().enumerate() {
+                let st_top = make_pt_style(&qtr_tex_id, paper, 0.65, 0.65, 0.06, false, wet);
+                let a_top = eval_center(&mut r, st_top.clone(), &top_dabs, 740 + case_idx as u64 * 10 + h_idx as u64, false);
+                assert!((a_top - 0.955).abs() < 0.015, "{doc_color:?} wet={wet} color={two_color} h={h_idx}: got {a_top} want ~0.955");
+                if !two_color && doc_color == color_u8 {
+                    let sw_top = stamp_preview_readback(&mut r, BrushStampRequest {
+                        style: st_top, dabs: top_dabs.clone(),
+                        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+                        shape_strength: None, size: [128, 128], colored_ground: None,
+                    }, 745 + case_idx as u64 * 10 + h_idx as u64);
+                    let got = f32::from(strip_alpha(&sw_top, 64, 64)) / 255.0;
+                    assert!((got - 0.955).abs() < 0.02, "wet={wet} h={h_idx} strip top got {got}");
+                }
+            }
+
+            for (g_idx, (c, p)) in [(0.8_f32, 0.2_f32), (0.65, 0.65), (0.4, 0.8), (2.0, 0.25)].into_iter().enumerate() {
+                let cap_load = (c - p.min(c)).clamp(0.0, 1.0);
+                let gap_dabs: Vec<Dab> = (0..6).map(|i| {
+                    let rgb = if two_color && i % 2 == 1 { [0.8, 0.2, 0.1] } else { [0.1, 0.2, 0.8] };
+                    make_pt_dab(cap_load, 0.0, rgb)
+                }).collect();
+                let st_gap = make_pt_style(&zero_tex_id, &p1, c, p, 0.0, true, wet);
+                let a_gap = eval_center(&mut r, st_gap.clone(), &gap_dabs, 780 + (case_idx * 10 + g_idx) as u64, true);
+                assert_eq!(a_gap, 0.0, "{doc_color:?} wet={wet} color={two_color} gaps C={c} P={p} H=1 must be exact 0");
+                if !two_color && doc_color == color_u8 {
+                    let sw_gap = stamp_preview_readback(&mut r, BrushStampRequest {
+                        style: st_gap, dabs: gap_dabs,
+                        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+                        shape_strength: None, size: [128, 128], colored_ground: None,
+                    }, 790 + (case_idx * 10 + g_idx) as u64);
+                    assert_eq!(strip_alpha(&sw_gap, 64, 64), 0, "wet={wet} strip gaps C={c} P={p}");
+                }
+            }
+
+            let st_unclamped = make_pt_style(&zero_tex_id, &p1, 1.3, 0.0, 0.0, false, wet);
+            let miss_dabs = if two_color {
+                vec![make_pt_dab(1.2, 0.0, [0.1, 0.2, 0.8]), make_pt_dab(1.2, 0.0, [0.8, 0.2, 0.1])]
+            } else {
+                vec![make_pt_dab(1.2, 0.0, [0.1, 0.2, 0.8])]
+            };
+            let a_miss = eval_center(&mut r, st_unclamped.clone(), &miss_dabs, 820 + case_idx as u64, false);
+            assert_eq!(a_miss, 0.0, "{doc_color:?} wet={wet} color={two_color} P=0 C=1.3 L=1.2 B=0 must miss");
+            if !two_color && doc_color == color_u8 {
+                let sw_miss = stamp_preview_readback(&mut r, BrushStampRequest {
+                    style: st_unclamped, dabs: miss_dabs,
+                    bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+                    shape_strength: None, size: [128, 128], colored_ground: None,
+                }, 825 + case_idx as u64);
+                assert_eq!(strip_alpha(&sw_miss, 64, 64), 0, "wet={wet} strip P=0 unclamped miss");
+            }
+        }
+
+        if doc_color == color_u8 {
+            let dormant_modes = [
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Multiply, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Subtract, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Height, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::LinearHeight, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Outline, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Burn, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Dodge, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Overlay, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Darken, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::HardMix, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Compare, true, false),
+                (GrainPlacement::PerStroke, GrainBlendMode::Contact, true, false),
+                (GrainPlacement::PerStroke, GrainBlendMode::Multiply, true, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Contact, false, false),
+                (GrainPlacement::CanvasFixed, GrainBlendMode::Contact, true, true),
+            ];
+            let d0 = make_pt_dab(0.9, 0.0, [0.1, 0.4, 0.7]);
+            for (idx, (placement, mode, native, ordered)) in dormant_modes.into_iter().enumerate() {
+                let mut base = if ordered {
+                    ordered_tip::ordered(BrushAccumulation::Flow)
+                } else {
+                    stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal)
+                };
+                base.diameter = 48.0;
+                base.tip = BrushTip::Mask(full_tip_id.clone());
+                base.native_grain = native;
+                base.paper = Some(p0.clone());
+                base.grain = Some(BrushGrain {
+                    texture: Some(qtr_tex_id.clone()), depth: 0.7, placement, mode,
+                    paper_tooth: 0.0, ..BrushGrain::default()
+                });
+                let mut dormant = base.clone();
+                dormant.grain.as_mut().unwrap().paper_tooth = 0.65;
+                assert!(!dormant.grain_eligibility().paper_tooth, "case {idx} must keep paper_tooth dormant");
+                submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+                submit_settled(&mut r, FramePacket {
+                    dabs: &[d0], dab_batches: &[make_batch(t, 850 + idx as u64 * 2, DabBatchKind::Persistent, true, true, 0, 1, base.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                });
+                let px_base = canonical_pixels(&mut r);
+                submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+                submit_settled(&mut r, FramePacket {
+                    dabs: &[d0], dab_batches: &[make_batch(t, 851 + idx as u64 * 2, DabBatchKind::Persistent, true, true, 0, 1, dormant.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                });
+                assert_eq!(canonical_pixels(&mut r), px_base, "dormant paper_tooth case {idx} drifted on canvas");
+                let sw_base = stamp_preview_readback(&mut r, BrushStampRequest {
+                    style: base, dabs: vec![d0],
+                    bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+                    shape_strength: None, size: [128, 128], colored_ground: None,
+                }, 900 + idx as u64 * 2);
+                let sw_dormant = stamp_preview_readback(&mut r, BrushStampRequest {
+                    style: dormant, dabs: vec![d0],
+                    bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+                    shape_strength: None, size: [128, 128], colored_ground: None,
+                }, 901 + idx as u64 * 2);
+                assert_eq!(sw_base.bytes, sw_dormant.bytes, "dormant paper_tooth case {idx} drifted on strip");
+            }
+        }
+    }
+}
+
+#[test]
+fn paper_tooth_mapping_transforms_fallbacks_and_journeys() {
+    let angle = std::f64::consts::FRAC_PI_4;
+    let (s, c) = angle.sin_cos();
+    let aniso_grain = crate::paper::Grain {
+        tile: [1024.0, 1024.0, -37.25, -51.75],
+        axes: [c as f32, (-s) as f32, s as f32, c as f32],
+    };
+    let u = super::binning::paper_tooth_uniform(aniso_grain, [1024, 1024], [2.0, 1.0, 0.0, 0.0], false);
+    assert!((u.u_row[3] - 1.0).abs() < 1e-4, "rotated anisotropic Jacobian column LOD got {} want 1.0", u.u_row[3]);
+
+    let extent = [128u32, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let full_tip_id = AssetId::from("test:ptm-full-tip");
+    let mid_tex_id = AssetId::from("test:ptm-mid-tex");
+    r.prepare_asset(&full_tip_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![255u8; 64 * 64] }).unwrap();
+    r.prepare_asset(&mid_tex_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![128u8; 64 * 64] }).unwrap();
+
+    let mut diag_bytes = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            diag_bytes[y * 64 + x] = (96 + ((x * 7 + y * 19 + (x * y) / 3) % 128)) as u8;
+        }
+    }
+    let k = 300.0 / 25.4;
+    let diag_0 = raw_paper_binding(&mut r, [64, 64], &diag_bytes, layer_core::Affine64([k, 0.0, 0.0, k, 0.0, 0.0]), [0, 0]);
+    let diag_shift = layer_core::paper::PaperBinding { surface: diag_0.surface.clone(), target_offset: [-1, 0] };
+
+    let doc = doc_with_color(extent, color);
+    let t = target(&doc);
+    let empty = doc.target_raster(t).unwrap().clone();
+    let pt_style = |paper: layer_core::paper::PaperBinding, tex: Option<AssetId>, wet: bool| {
+        let mut st = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        st.diameter = 48.0;
+        st.tip = BrushTip::Mask(full_tip_id.clone());
+        st.paper = Some(paper);
+        st.grain = Some(BrushGrain {
+            texture: tex, depth: 1.0, placement: GrainPlacement::CanvasFixed,
+            mode: GrainBlendMode::Contact, contact_contrast: 0.65, paper_tooth: 0.65,
+            edge_softness: 0.12, contact_rim_relief: 0.0, contact_rim_fade: 0.1, ..BrushGrain::default()
+        });
+        if wet {
+            st.wet_mix = layer_core::BrushWetMix { pull: 0.15, charge_depletion: 0.002, ..Default::default() };
+        }
+        st
+    };
+    let dab_at = |x: f32, y: f32| {
+        let mut d = make_dab([x, y], 24.0, [0.1, 0.3, 0.7, 1.0], 1.0, 0.9);
+        d.material = [0.25, 0.1, 1.0, 0.0];
+        d.contact[1] = 0.12;
+        d
+    };
+
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1000, DabBatchKind::Persistent, true, true, 0, 1, pt_style(diag_0.clone(), Some(mid_tex_id.clone()), false), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_a = canonical_pixels(&mut r);
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(65.0, 64.0)],
+        dab_batches: &[make_batch(t, 1001, DabBatchKind::Persistent, true, true, 0, 1, pt_style(diag_shift, Some(mid_tex_id.clone()), false), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_b = canonical_pixels(&mut r);
+    for dy in 44..84u32 {
+        for dx in 44..83u32 {
+            assert_eq!(pixel_at(&px_a, 128, dx, dy), pixel_at(&px_b, 128, dx + 1, dy), "layer offset vs brush shift at ({dx},{dy})");
+        }
+    }
+    assert_ne!(pixel_at(&px_a, 128, 64, 64), pixel_at(&px_a, 128, 65, 64), "asymmetric paper must vary pixel-to-pixel");
+
+    let rot = 0.58_f64;
+    let (rs, rc) = rot.sin_cos();
+    let aniso_rot = layer_core::paper::PaperBinding {
+        surface: Arc::new(layer_core::paper::PaperSurface {
+            texture: layer_core::paper::built_in_paper("rough").unwrap().texture.clone().unwrap(),
+            mapping: layer_core::Affine64([k * 1.8 * rc, k * 1.8 * rs, -k * 0.7 * rs, k * 0.7 * rc, -37.25, -51.75]),
+        }),
+        target_offset: [-7, 13],
+    };
+    let st_aniso = pt_style(aniso_rot.clone(), Some(mid_tex_id.clone()), false);
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1002, DabBatchKind::Persistent, true, true, 0, 1, st_aniso.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_aniso = canonical_pixels(&mut r);
+    let sw_aniso = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: st_aniso.clone(), dabs: vec![dab_at(64.0, 64.0)],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 1003);
+    for y in 48..80u32 {
+        for x in 48..80u32 {
+            let nat = (pixel_at(&px_aniso, 128, x, y)[3] * 255.0).round() as i32;
+            let stp = i32::from(strip_alpha(&sw_aniso, x, y));
+            assert!((nat - stp).abs() <= 1, "rotated/negative-origin/aniso dry strip mismatch at ({x},{y}): nat={nat} strip={stp}");
+        }
+    }
+
+    let st_aniso_wet = pt_style(aniso_rot, Some(mid_tex_id.clone()), true);
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1004, DabBatchKind::Persistent, true, true, 0, 1, st_aniso_wet.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_aniso_wet = canonical_pixels(&mut r);
+    let sw_aniso_wet = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: st_aniso_wet, dabs: vec![dab_at(64.0, 64.0)],
+        bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
+        shape_strength: None, size: [88, 88], colored_ground: None,
+    }, 1005);
+    for y in 28..60u32 {
+        for x in 28..60u32 {
+            let nat = (pixel_at(&px_aniso_wet, 128, x + 20, y + 20)[3] * 255.0).round() as i32;
+            let stp = i32::from(strip_alpha(&sw_aniso_wet, x, y));
+            assert!((nat - stp).abs() <= 2, "wet strip offset invert mismatch at ({x},{y}): nat={nat} strip={stp}");
+        }
+    }
+
+    let mut checker = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            checker[y * 64 + x] = if (x + y) % 2 == 0 { 0 } else { 255 };
+        }
+    }
+    let mini = raw_paper_binding(&mut r, [64, 64], &checker, layer_core::Affine64([k, 0.0, 0.0, k, 0.0, 0.0]), [0, 0]);
+    let st_mini = pt_style(mini, Some(mid_tex_id.clone()), false);
+    let sw_mini = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: st_mini, dabs: vec![dab_at(64.0, 64.0)],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [32, 32], colored_ground: None,
+    }, 1006);
+    let mini_vals: Vec<f32> = (13..19u32).map(|x| f32::from(strip_alpha(&sw_mini, x, 16)) / 255.0).collect();
+    let spread = mini_vals.iter().copied().fold(0.0_f32, f32::max) - mini_vals.iter().copied().fold(1.0_f32, f32::min);
+    assert!(spread < 0.05 && mini_vals[0] > 0.3, "minified checkerboard paper must sample mip average: {mini_vals:?}");
+
+    let mut doc_vis = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    doc_vis.set_paper_texture(layer_core::paper::built_in_paper("rough").unwrap().texture.clone());
+    let t_vis = target(&doc_vis);
+    let b_vis = doc_vis.paper_binding(t_vis);
+    let mut doc_hid = doc_vis.clone();
+    let paper_occ = doc_hid.bottom_paper().unwrap();
+    doc_hid.artwork.occurrences.get_mut(paper_occ).unwrap().visible = false;
+    assert_eq!(doc_hid.paper_binding(t_vis), b_vis, "hidden paper must keep its tooth");
+
+    let doc_none = doc_vis.clone().without_paper().unwrap();
+    let mut doc_no_tex = doc_vis.clone();
+    doc_no_tex.set_paper_texture(None);
+    assert_eq!(doc_none.paper_binding(t_vis), doc_no_tex.paper_binding(t_vis), "missing paper and Texture None must both use Fine tooth");
+
+    let hot_paper = {
+        let mut d = doc_vis.clone();
+        d.set_paper_texture(layer_core::paper::built_in_paper("hot_press").unwrap().texture.clone());
+        d.paper_binding(t_vis)
+    };
+    let rough_asset = AssetId::from(layer_core::paper::paper_asset_id("rough").as_str());
+    let st_diff_prog = pt_style(hot_paper.clone(), Some(rough_asset.clone()), false);
+    let mut st_diff_off = st_diff_prog.clone();
+    st_diff_off.grain.as_mut().unwrap().paper_tooth = 0.0;
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1007, DabBatchKind::Persistent, true, true, 0, 1, st_diff_prog, extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_diff_prog = canonical_pixels(&mut r);
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1008, DabBatchKind::Persistent, true, true, 0, 1, st_diff_off, extent)],
+        ..packet(doc.scene(), extent)
+    });
+    assert_ne!(px_diff_prog, canonical_pixels(&mut r), "different B and H paper programs must compose independently");
+
+    let st_queued = pt_style(diag_0.clone(), Some(mid_tex_id.clone()), false);
+    let mut doc_edit = doc.clone();
+    doc_edit.set_paper_texture(layer_core::paper::built_in_paper("hot_press").unwrap().texture.clone());
+    r.prepare_paper_binding(&doc_edit.paper_binding(t), crate::startup::BRUSH).unwrap();
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc_edit.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1009, DabBatchKind::Persistent, true, true, 0, 1, st_queued.clone(), extent)],
+        ..packet(doc_edit.scene(), extent)
+    });
+    assert_eq!(canonical_pixels(&mut r), px_a, "paper edit during queued stroke must keep stroke's captured paper");
+
+    let trace = [dab_at(44.0, 64.0), dab_at(64.0, 64.0), dab_at(84.0, 64.0)];
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &trace,
+        dab_batches: &[make_batch(t, 1010, DabBatchKind::Persistent, true, true, 0, 3, st_queued.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_whole = canonical_pixels(&mut r);
+
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &trace,
+        dab_batches: &[
+            make_batch(t, 1011, DabBatchKind::Persistent, true, false, 0, 1, st_queued.clone(), extent),
+            make_batch(t, 1011, DabBatchKind::Preview, false, false, 1, 2, st_queued.clone(), extent),
+        ],
+        ..packet(doc.scene(), extent)
+    });
+    submit_settled(&mut r, FramePacket {
+        dabs: &trace,
+        dab_batches: &[make_batch(t, 1011, DabBatchKind::Persistent, false, true, 1, 2, st_queued.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    assert_eq!(canonical_pixels(&mut r), px_whole, "split + prediction withdrawal + commit must match whole replay");
+
+    let fit_ext = [512u32, 512];
+    let doc_fit = doc_with_color(fit_ext, color);
+    let t_fit = target(&doc_fit);
+    let mut r_fit = WgpuRasterizer::new_native_headless(color).unwrap();
+    r_fit.prepare_asset(&full_tip_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![255u8; 64 * 64] }).unwrap();
+    r_fit.prepare_asset(&mid_tex_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![128u8; 64 * 64] }).unwrap();
+    let diag_fit = raw_paper_binding(&mut r_fit, [64, 64], &diag_bytes, layer_core::Affine64([k, 0.0, 0.0, k, 0.0, 0.0]), [0, 0]);
+    let mut st_fit = pt_style(diag_fit, Some(mid_tex_id.clone()), false);
+    st_fit.diameter = 280.0;
+    st_fit.rendering.accumulation = BrushAccumulation::Max;
+    let fit_dab = |x: f32, y: f32| {
+        let mut d = make_dab([x, y], 140.0, [0.1, 0.3, 0.7, 1.0], 1.0, 0.9);
+        d.material = [0.25, 0.1, 1.0, 0.0];
+        d.contact[1] = 0.12;
+        d
+    };
+    let fit_trace = [fit_dab(190.0, 256.0), fit_dab(256.0, 256.0), fit_dab(322.0, 256.0)];
+    let fit_view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [0.5, 0.0, 0.0, 0.5, 0.0, 0.0] };
+    submit_ready(&mut r_fit, FramePacket {
+        dabs: &fit_trace,
+        dab_batches: &[make_batch(t_fit, 1012, DabBatchKind::Persistent, true, false, 0, 1, st_fit.clone(), fit_ext)],
+        view: fit_view,
+        ..packet(doc_fit.scene(), fit_ext)
+    }).unwrap();
+    let fit_before = r_fit.readback_srgb_rgba8().unwrap();
+    submit_ready(&mut r_fit, FramePacket {
+        dabs: &fit_trace,
+        dab_batches: &[make_batch(t_fit, 1012, DabBatchKind::Preview, false, false, 1, 2, st_fit.clone(), fit_ext)],
+        view: fit_view,
+        ..packet(doc_fit.scene(), fit_ext)
+    }).unwrap();
+    assert_eq!(r_fit.stamp.active_display_preview_shift(), 1, "Fit preview must use shifted display preview");
+    let fit_during = r_fit.readback_srgb_rgba8().unwrap();
+    submit_ready(&mut r_fit, FramePacket { dabs: &[], dab_batches: &[], view: fit_view, ..packet(doc_fit.scene(), fit_ext) }).unwrap();
+    assert_eq!(r_fit.readback_srgb_rgba8().unwrap(), fit_before, "Fit lift must restore committed pixels");
+    submit_settled(&mut r_fit, FramePacket {
+        dabs: &fit_trace,
+        dab_batches: &[make_batch(t_fit, 1012, DabBatchKind::Persistent, false, true, 1, 2, st_fit.clone(), fit_ext)],
+        ..packet(doc_fit.scene(), fit_ext)
+    });
+    let fit_native = r_fit.readback_srgb_rgba8().unwrap();
+    let fit_mass: u64 = fit_during.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum();
+    let native_mass: u64 = fit_native.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum();
+    assert!((fit_mass as f64 - native_mass as f64).abs() / (native_mass.max(1) as f64) < 0.08, "Fit shifted display preview mass {fit_mass} vs native {native_mass}");
+}
+
+#[test]
+fn paper_tooth_baked_h_matches_analytic_reference() {
+    let extent = [128u32, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut paper_doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+    );
+    paper_doc.set_paper_texture(layer_core::paper::built_in_paper("cold_press").unwrap().texture.clone());
+    paper_doc.set_paper_relief(0.0);
+    let binding = paper_doc.paper_binding(target(&paper_doc));
+    let doc = doc_with_color(extent, color);
+    let t = target(&doc);
+    let empty = doc.target_raster(t).unwrap().clone();
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let full_tip_id = AssetId::from("test:baked-h-tip");
+    let b_tex_id = AssetId::from("test:baked-h-b");
+    r.prepare_asset(&full_tip_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![255u8; 64 * 64] }).unwrap();
+    let mut b_bytes = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            b_bytes[y * 64 + x] = ((x * 5 + y * 13) % 256) as u8;
+        }
+    }
+    r.prepare_asset(&b_tex_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &b_bytes }).unwrap();
+
+    for wet in [false, true] {
+        let mut st = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        st.diameter = 64.0;
+        st.tip = BrushTip::Mask(full_tip_id.clone());
+        st.paper = Some(binding.clone());
+        st.grain = Some(BrushGrain {
+            texture: Some(b_tex_id.clone()),
+            depth: 1.0,
+            placement: GrainPlacement::CanvasFixed,
+            mode: GrainBlendMode::Contact,
+            contact_contrast: 0.65,
+            paper_tooth: 0.65,
+            edge_softness: 0.12,
+            contact_rim_relief: 0.0,
+            contact_rim_fade: 0.1,
+            scale: 1.0,
+            ..BrushGrain::default()
+        });
+        if wet {
+            st.wet_mix = layer_core::BrushWetMix { pull: 0.0, charge_depletion: 0.0, ..Default::default() };
+        }
+        let mut d = make_dab([64.0, 64.0], 32.0, [0.05, 0.2, 0.4, 1.0], 1.0, 1.0);
+        d.material = [0.45, 0.1, 1.0, 0.0];
+        d.contact[1] = 0.12;
+        submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+        submit_settled(&mut r, FramePacket {
+            dabs: &[d],
+            dab_batches: &[make_batch(t, 1100 + u64::from(wet), DabBatchKind::Persistent, true, true, 0, 1, st, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        let px = canonical_pixels(&mut r);
+        let tile = crate::paper::PaperTile::new(&binding.surface).unwrap();
+        let id = tile.id(&binding.surface);
+        let (h_bytes, [hw, hh]) = r.papers.read_baked_level0(&r.device, &r.queue, &id);
+        let gr = tile.grain(&binding);
+        let mut agree = 0usize;
+        let mut total = 0usize;
+        let mut mae = 0.0_f64;
+        for y in 40..88u32 {
+            for x in 40..88u32 {
+                let u = ((x as f64 + 0.5 + f64::from(gr.tile[2])) / f64::from(gr.tile[0])).rem_euclid(1.0);
+                let v = ((y as f64 + 0.5 + f64::from(gr.tile[3])) / f64::from(gr.tile[1])).rem_euclid(1.0);
+                let hx = ((u * f64::from(hw) - 0.5).round().rem_euclid(f64::from(hw))) as usize;
+                let hy = ((v * f64::from(hh) - 0.5).round().rem_euclid(f64::from(hh))) as usize;
+                let h = f32::from(h_bytes[hy * hw as usize + hx]) / 255.0;
+                let b = f32::from(b_bytes[(y as usize % 64) * 64 + (x as usize % 64)]) / 255.0;
+                let off = (0.65 * (b - 0.5) + 0.65 * (h - 0.5)).clamp(-0.5, 0.5);
+                let z = 0.5 * 0.45 + off;
+                let t_edge = (z / 0.12).clamp(0.0, 1.0);
+                let expect = if z > 0.0 { t_edge * t_edge * (3.0 - 2.0 * t_edge) } else { 0.0 };
+                let got = pixel_at(&px, extent[0], x, y)[3];
+                if (expect > 0.5) == (got > 0.5) { agree += 1; }
+                mae += f64::from((expect - got).abs());
+                total += 1;
+            }
+        }
+        let pct = agree as f64 * 100.0 / total as f64;
+        let mean_err = mae / total as f64;
+        assert!(pct >= 99.0 && mean_err < 0.02, "wet={wet} baked cold_press H vs analytic: agree={pct:.2}% mae={mean_err:.4}");
+    }
+}
+
+#[test]
+fn paper_tooth_wet_strip_registers_fixed_b_and_h() {
+    let extent = [128u32, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let full_tip_id = AssetId::from("test:ptws-full-tip");
+    r.prepare_asset(&full_tip_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![255u8; 64 * 64] }).unwrap();
+
+    let doc = doc_with_color(extent, color);
+    let t = target(&doc);
+    let empty = doc.target_raster(t).unwrap().clone();
+    let k = 300.0 / 25.4;
+    let wet_pt_style = |paper: layer_core::paper::PaperBinding| {
+        let mut st = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        st.diameter = 48.0;
+        st.tip = BrushTip::Mask(full_tip_id.clone());
+        st.paper = Some(paper);
+        st.grain = Some(BrushGrain {
+            texture: None, depth: 1.0, placement: GrainPlacement::CanvasFixed,
+            mode: GrainBlendMode::Contact, contact_contrast: 0.65, paper_tooth: 0.65,
+            edge_softness: 0.12, contact_rim_relief: 0.0, contact_rim_fade: 0.1, ..BrushGrain::default()
+        });
+        st.wet_mix = layer_core::BrushWetMix { pull: 0.15, charge_depletion: 0.002, ..Default::default() };
+        st
+    };
+    let dab_at = |x: f32, y: f32| {
+        let mut d = make_dab([x, y], 24.0, [0.1, 0.3, 0.7, 1.0], 1.0, 0.9);
+        d.material = [0.25, 0.1, 1.0, 0.0];
+        d.contact[1] = 0.12;
+        d
+    };
+
+    let mut half_bytes = vec![255u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 48..64usize {
+            half_bytes[y * 64 + x] = 0;
+        }
+    }
+    let half_paper = raw_paper_binding(&mut r, [64, 64], &half_bytes, layer_core::Affine64([k, 0.0, 0.0, k, 0.0, 0.0]), [0, 0]);
+    let st_half = wet_pt_style(half_paper);
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1200, DabBatchKind::Persistent, true, true, 0, 1, st_half.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_half = canonical_pixels(&mut r);
+    let sw_half = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: st_half, dabs: vec![dab_at(64.0, 64.0)],
+        bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
+        shape_strength: None, size: [88, 88], colored_ground: None,
+    }, 1201);
+    assert_eq!((pixel_at(&px_half, 128, 60, 64)[3] * 255.0).round() as i32, 0);
+    assert_eq!(strip_alpha(&sw_half, 40, 44), 0);
+    assert!((pixel_at(&px_half, 128, 68, 64)[3] * 255.0).round() as i32 > 200);
+    for y in 28..60u32 {
+        for x in 28..60u32 {
+            let nat = (pixel_at(&px_half, 128, x + 20, y + 20)[3] * 255.0).round() as i32;
+            let stp = i32::from(strip_alpha(&sw_half, x, y));
+            assert!((nat - stp).abs() <= 2, "shared 64x64 wet strip B/H mismatch at ({x},{y}): nat={nat} strip={stp}");
+        }
+    }
+
+    let (rs, rc) = 0.58_f64.sin_cos();
+    let aniso_rot = layer_core::paper::PaperBinding {
+        surface: Arc::new(layer_core::paper::PaperSurface {
+            texture: layer_core::paper::built_in_paper("rough").unwrap().texture.clone().unwrap(),
+            mapping: layer_core::Affine64([k * 1.8 * rc, k * 1.8 * rs, -k * 0.7 * rs, k * 0.7 * rc, -37.25, -51.75]),
+        }),
+        target_offset: [-7, 13],
+    };
+    let st_aniso = wet_pt_style(aniso_rot);
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1202, DabBatchKind::Persistent, true, true, 0, 1, st_aniso.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_aniso = canonical_pixels(&mut r);
+    let sw_aniso = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: st_aniso, dabs: vec![dab_at(64.0, 64.0)],
+        bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
+        shape_strength: None, size: [88, 88], colored_ground: None,
+    }, 1203);
+    for y in 28..60u32 {
+        for x in 28..60u32 {
+            let nat = (pixel_at(&px_aniso, 128, x + 20, y + 20)[3] * 255.0).round() as i32;
+            let stp = i32::from(strip_alpha(&sw_aniso, x, y));
+            assert!((nat - stp).abs() <= 2, "rotated anisotropic shared wet strip mismatch at ({x},{y}): nat={nat} strip={stp}");
+        }
+    }
+
+    let rot_half = raw_paper_binding(
+        &mut r,
+        [64, 64],
+        &half_bytes,
+        layer_core::Affine64([k * rc, k * rs, -k * rs, k * rc, -13.5, 9.25]),
+        [-5, 7],
+    );
+    let st_unequal = wet_pt_style(rot_half);
+    submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty.clone())], ..packet(doc.scene(), extent) });
+    submit_settled(&mut r, FramePacket {
+        dabs: &[dab_at(64.0, 64.0)],
+        dab_batches: &[make_batch(t, 1204, DabBatchKind::Persistent, true, true, 0, 1, st_unequal.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let px_unequal = canonical_pixels(&mut r);
+    let sw_unequal = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: st_unequal, dabs: vec![dab_at(64.0, 64.0)],
+        bounds: Rect { min: Point { x: 41.75, y: 20.0 }, max: Point { x: 85.75, y: 108.0 } },
+        shape_strength: None, size: [88, 88], colored_ground: None,
+    }, 1205);
+    let (mut saw_empty, mut saw_filled) = (false, false);
+    for y in 28..60u32 {
+        for i in 6..38u32 {
+            let nat = (pixel_at(&px_unequal, 128, i + 42, y + 20)[3] * 255.0).round() as i32;
+            let stp = i32::from(strip_alpha(&sw_unequal, 2 * i + 1, y));
+            saw_empty |= nat == 0 && stp == 0;
+            saw_filled |= nat > 200 && stp > 200;
+            assert!((nat - stp).abs() <= 2, "unequally scaled rotated wet strip mismatch at ({},{y}): nat={nat} strip={stp}", 2 * i + 1);
+        }
+    }
+    assert!(saw_empty && saw_filled, "unequally scaled rotated wet strip must span both empty and filled zones");
+}

@@ -378,16 +378,22 @@ impl DabStyle {
         layer_core::is_stamp_config(self.execution, self.contact)
     }
 
+    pub fn needs_document_paper(&self) -> bool {
+        self.grain.is_some() || self.execution == BrushExecution::Watercolor
+    }
+
     pub fn grain_eligibility(&self) -> layer_core::StampGrainEligibility {
         let has_source = self.grain.as_ref().is_some_and(|g| g.texture.is_some() || self.paper.is_some());
-        layer_core::StampGrainEligibility::resolve(
+        let mut eg = layer_core::StampGrainEligibility::resolve(
             self.is_stamp() && self.native_grain && !self.ordered_stamp,
             self.grain.as_ref(),
             has_source,
             self.sharp_grain,
             self.rendering.accumulation,
             self.grain_ceiling_mapped,
-        )
+        );
+        eg.paper_tooth &= self.paper.is_some();
+        eg
     }
 
     pub fn contact_breakup_active(&self) -> bool {

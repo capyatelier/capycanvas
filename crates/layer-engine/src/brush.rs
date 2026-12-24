@@ -2475,11 +2475,17 @@ impl DabGenerator {
                 let w = finite_or(values.grain_texture_width, grain.texture_width).clamp(0.05, 16.0);
                 let fill = finite_or(values.grain_fill_gaps, grain.contact_fill).clamp(0.0, 4.0);
                 let raw_load = (grain.contact_gain * p).min(1.0) * fill;
+                let load_cap = if eg.paper_tooth {
+                    let pt = grain.paper_tooth.clamp(0.0, 1.0).min(grain.contact_contrast);
+                    (grain.contact_contrast - pt).clamp(0.0, 1.0)
+                } else {
+                    grain.contact_contrast
+                };
                 EvaluatedGrain {
                     follows_stroke: eg.follows_stroke(), contact: eg.contact,
                     moving_contact: eg.placement == layer_core::ResolvedGrainPlacement::Moving,
                     path_direction, stroke_width: (diameter * w * grain.spread_scale(p)).max(0.01),
-                    load: if grain.gaps_stay_empty { raw_load.min(grain.contact_contrast) } else { raw_load }.max(0.0),
+                    load: if grain.gaps_stay_empty { raw_load.min(load_cap) } else { raw_load }.max(0.0),
                     interior_streaks: finite_or(values.grain_interior_streaks, grain.interior_streaks).clamp(0.0, 1.0),
                     edge_softness: finite_or(values.grain_edge_softness, grain.edge_softness).clamp(0.005, 1.0),
                 }
@@ -7176,6 +7182,31 @@ mod tests {
         let clamped_dabs = run(&clamped, 200.0, 0.0);
         assert!(clamped_dabs.iter().all(|d| d.material[0] <= 1.2 + 1e-6));
         assert!(dabs_40.first().unwrap().material[0] > 1.2);
+
+        for (c, p, expected_cap) in [
+            (0.8_f32, 0.2_f32, 0.6_f32),
+            (0.65, 0.65, 0.0),
+            (0.4, 0.8, 0.0),
+            (2.0, 0.25, 1.0),
+            (1.3, 0.0, 1.3),
+        ] {
+            let mut b = clamped.clone();
+            b.mappings = std::sync::Arc::from([]);
+            let g = b.grain.as_mut().unwrap();
+            g.contact_fill = 2.0;
+            g.contact_gain = 1.0;
+            g.contact_contrast = c;
+            g.paper_tooth = p;
+            g.gaps_stay_empty = true;
+            let ds = run(&b, 80.0, 0.0);
+            assert!(!ds.is_empty());
+            for d in &ds {
+                assert!((d.material[0] - expected_cap).abs() < 1e-5, "C={c} P={p} got {} want {expected_cap}", d.material[0]);
+            }
+            b.grain.as_mut().unwrap().gaps_stay_empty = false;
+            let uncapped = run(&b, 80.0, 0.0);
+            assert!((uncapped[0].material[0] - 1.6).abs() < 1e-4, "C={c} P={p} uncapped");
+        }
 
         let mut moving = brush.clone();
         moving.grain.as_mut().unwrap().placement = layer_core::GrainPlacement::Moving;

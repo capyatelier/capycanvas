@@ -87,6 +87,14 @@ pub(crate) struct AccumUniform {
     pub contact_params: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PaperToothUniform {
+    pub u_row: [f32; 4],
+    pub v_row: [f32; 3],
+    pub flags: u32,
+}
+
 pub(crate) const RESOLVE_ERASE: u32 = 1;
 pub(crate) const RESOLVE_BEHIND: u32 = 2;
 pub(crate) const RESOLVE_ALPHA_LOCKED: u32 = 4;
@@ -299,6 +307,7 @@ unsafe impl PodBytes for TileJob {}
 unsafe impl PodBytes for CompactDab {}
 unsafe impl PodBytes for DabExtra {}
 unsafe impl PodBytes for AccumUniform {}
+unsafe impl PodBytes for PaperToothUniform {}
 unsafe impl PodBytes for ResolveParams {}
 unsafe impl PodBytes for PromoteParams {}
 unsafe impl PodBytes for PromoteReducedParams {}
@@ -549,10 +558,29 @@ pub(crate) fn pack_dab_grain_frame(
 }
 
 pub(crate) fn contact_uniform(style: &DabStyle) -> [f32; 4] {
+    let paper = style.grain_eligibility().paper_tooth;
     style.grain.as_ref().map_or(
         [1.0, layer_core::DEFAULT_CONTACT_RIM_RELIEF, layer_core::DEFAULT_CONTACT_RIM_FADE, 0.0],
-        |g| [g.contact_contrast.clamp(0.0, 4.0), g.contact_rim_relief.clamp(0.0, 2.0), g.contact_rim_fade.clamp(0.01, 1.0), 0.0],
+        |g| {
+            let c = g.contact_contrast.clamp(0.0, 4.0);
+            let p = if paper { let r = g.paper_tooth.clamp(0.0, 1.0); if g.gaps_stay_empty { r.min(c) } else { r } } else { 0.0 };
+            [c, g.contact_rim_relief.clamp(0.0, 2.0), g.contact_rim_fade.clamp(0.01, 1.0), p]
+        },
     )
+}
+
+pub(crate) fn paper_tooth_uniform(grain: paper::Grain, texels: [u32; 2], out_to_target: [f32; 4], gaps_stay_empty: bool) -> PaperToothUniform {
+    let ([sx, sy, bx, by], [tx, ty, ox, oy], [a0, a1, a2, a3]) =
+        (out_to_target.map(f64::from), grain.tile.map(f64::from), grain.axes.map(f64::from));
+    let (inv_tx, inv_ty) = (1.0 / tx.max(1e-6), 1.0 / ty.max(1e-6));
+    let (du_x, du_y) = ((a0 * sx * inv_tx) as f32, (a2 * sy * inv_tx) as f32);
+    let (dv_x, dv_y) = ((a1 * sx * inv_ty) as f32, (a3 * sy * inv_ty) as f32);
+    let u0 = ((a0 * (bx + ox) + a2 * (by + oy)) * inv_tx).rem_euclid(1.0) as f32;
+    let v0 = ((a1 * (bx + ox) + a3 * (by + oy)) * inv_ty).rem_euclid(1.0) as f32;
+    let [ex, ey] = texels.map(|v| v.max(1) as f32);
+    let last_mip = (31 - texels[0].max(texels[1]).max(1).leading_zeros()) as f32;
+    let lod = grain_lod([(ex * du_x).hypot(ey * dv_x), (ex * du_y).hypot(ey * dv_y)]).clamp(0.0, last_mip);
+    PaperToothUniform { u_row: [du_x, du_y, u0, lod], v_row: [dv_x, dv_y, v0], flags: u32::from(gaps_stay_empty) }
 }
 
 pub(crate) fn dab_contact_softness(style: &DabStyle, dab: &Dab, placement: layer_core::ResolvedGrainPlacement) -> f32 {

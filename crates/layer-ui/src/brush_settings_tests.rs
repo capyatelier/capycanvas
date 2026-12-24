@@ -1163,6 +1163,7 @@ fn style_only_setting(id: &str) -> bool {
             | "grain_new_position"
             | "grain_keep_size"
             | "grain_repeat_length"
+            | "grain_paper_tooth"
             | "grain_start_at_stroke_start"
             | "grain_repeat_across"
             | "material_hardness"
@@ -1291,7 +1292,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                         contact.breakup = 0.6;
                     }
                 }
-                "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" => {
+                "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_paper_tooth" => {
                     if let Some(grain) = &mut setup.grain {
                         grain.mode = layer_core::GrainBlendMode::Contact;
                         if grain.placement == layer_core::GrainPlacement::PerStroke {
@@ -3867,6 +3868,7 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
         ("grain_texture_width", 1.5),
         ("grain_spread_with_pressure", 0.5),
         ("grain_repeat_length", 12.0),
+        ("grain_paper_tooth", 0.65),
         ("grain_start_at_stroke_start", 1.0),
         ("grain_repeat_across", 1.0),
         ("grain_gaps_stay_empty", 1.0),
@@ -3901,6 +3903,7 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
     settings.insert("grain_texture_width".into(), 1.5);
     settings.insert("grain_spread_with_pressure".into(), 0.5);
     settings.insert("grain_repeat_length".into(), 14.0);
+    settings.insert("grain_paper_tooth".into(), 0.65);
 
     let assert_all = |g: &layer_core::BrushGrain, skip: Option<&str>, ctx: &str| {
         let eq = |k: &str, got: f32, want: f32, def: f32| {
@@ -3919,6 +3922,7 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
         eq("grain_texture_width", g.texture_width, 1.5, defaults.texture_width);
         eq("grain_spread_with_pressure", g.spread_with_pressure, 0.5, defaults.spread_with_pressure);
         eq("grain_repeat_length", g.repeat_length, 14.0, defaults.repeat_length);
+        eq("grain_paper_tooth", g.paper_tooth, 0.65, defaults.paper_tooth);
     };
 
     for (idx, (tex_on, texture)) in [
@@ -3993,19 +3997,21 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
             ("grain_texture_width", 99.0),
             ("grain_spread_with_pressure", 99.0),
             ("grain_repeat_length", 999.0),
+            ("grain_paper_tooth", 1.5),
+            ("grain_paper_tooth", -0.1),
         ] {
             let mut bad_own = serde_json::to_value(&state).unwrap();
             bad_own["tools"]["brushes"][own_id.to_string()]["settings"][bad_key] = serde_json::json!(bad_val);
             let r_own = EditingState::restore(&bad_own.to_string(), &english);
-            assert!(r_own.tools.brushes.contains_key(&own_id), "corrupt own {bad_key} (tex_on={tex_on}) dropped brush");
+            assert!(r_own.tools.brushes.contains_key(&own_id), "corrupt own {bad_key}={bad_val} (tex_on={tex_on}) dropped brush");
             let own_snap = r_own.tools.brush(own_id).unwrap();
             if tex_on {
-                assert_all(own_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own/{bad_key}"));
+                assert_all(own_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own/{bad_key}={bad_val}"));
             } else {
                 assert!(own_snap.grain.is_none());
                 let mut woken = r_own.tools.clone();
                 woken.brushes.get_mut(&own_id).unwrap().texture = Some(crate::SavedBrushTexture::DocumentPaper);
-                assert_all(woken.brush(own_id).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own-off/{bad_key}"));
+                assert_all(woken.brush(own_id).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own-off/{bad_key}={bad_val}"));
             }
 
             let mut bad_live = serde_json::to_value(&state).unwrap();
@@ -4013,13 +4019,109 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
             let r_live = EditingState::restore(&bad_live.to_string(), &english);
             let live_snap = r_live.tools.brush(spott).unwrap();
             if tex_on {
-                assert_all(live_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live/{bad_key}"));
+                assert_all(live_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live/{bad_key}={bad_val}"));
             } else {
                 assert!(live_snap.grain.is_none());
                 let mut woken = r_live.tools.clone();
                 woken.textures.insert(spott, crate::SavedBrushTexture::DocumentPaper);
-                assert_all(woken.brush(spott).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live-off/{bad_key}"));
+                assert_all(woken.brush(spott).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live-off/{bad_key}={bad_val}"));
             }
         }
     }
+}
+
+#[test]
+fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+    let english = Localizer::shared(UiLanguage::English);
+    let preset = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
+
+    let texture = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Texture).unwrap().clone();
+    let paper_row = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("grain_paper_tooth").unwrap().clone();
+
+    assert_eq!(&*texture(&s).paper_heading, "Paper");
+    assert!(!paper_row(&s).enabled, "Paper tooth starts dimmed outside Contact mode");
+    assert_eq!(
+        &*texture(&s).paper_note,
+        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_CONTACT),
+    );
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
+    assert!(paper_row(&s).enabled, "Paper tooth enables on Contact + CanvasFixed");
+    assert!(texture(&s).paper_note.is_empty(), "no fallback note while the drawing has paper texture");
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_paper_tooth".into(), value: 0.65 }).unwrap();
+    assert!((s.engine.configured_brush().grain.as_ref().unwrap().paper_tooth - 0.65).abs() < 1e-5);
+    assert!(paper_row(&s).changed);
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 1.0 }).unwrap();
+    assert!(!paper_row(&s).enabled, "PerStroke+Contact dims Paper tooth");
+    assert_eq!(
+        &*texture(&s).paper_note,
+        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_CONTACT),
+    );
+    assert!((s.engine.configured_brush().grain.as_ref().unwrap().paper_tooth - 0.65).abs() < 1e-5, "stored value survives dimming");
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 3.0 }).unwrap();
+    assert!(paper_row(&s).enabled, "FollowsStroke+Contact re-enables Paper tooth");
+    assert!((paper_row(&s).setting.value - 0.65).abs() < 1e-5);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ClearTexture }).unwrap();
+    assert!(!paper_row(&s).enabled, "Texture None dims Paper tooth");
+    assert!((paper_row(&s).setting.value - 0.65).abs() < 1e-5, "dormant Paper tooth keeps stored value");
+    assert_eq!(
+        &*texture(&s).paper_note,
+        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_NEEDS_TEXTURE),
+        "missing brush texture must have its own reason distinct from needs Contact and drawing paper fallback",
+    );
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { asset: None } }).unwrap();
+    assert!(paper_row(&s).enabled && (paper_row(&s).setting.value - 0.65).abs() < 1e-5);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "paper tooth".into() } }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().shown.iter().any(|g| g.rows.iter().any(|r| r.setting.id == "grain_paper_tooth")));
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
+
+    let mut no_texture_doc = s.engine.document().clone();
+    no_texture_doc.set_paper_texture(None);
+    let mut s_none = crate::UiSession::from_project(Recorder::default(), no_texture_doc, None, [256, 256], Platform::Gtk).unwrap();
+    s_none.select_brush(preset).unwrap();
+    s_none.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s_none.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
+    s_none.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
+    assert!(
+        texture(&s_none).paper_note.contains(&*english.text(crate::MessageId::RESOURCES_PAPER_DRAWING_PAPER)),
+        "Paper texture None shows Fine tooth fallback note: {:?}",
+        texture(&s_none).paper_note,
+    );
+
+    let no_paper_doc = s.engine.document().clone().without_paper().unwrap();
+    let mut s_no_paper = crate::UiSession::from_project(Recorder::default(), no_paper_doc, None, [256, 256], Platform::Gtk).unwrap();
+    s_no_paper.select_brush(preset).unwrap();
+    s_no_paper.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s_no_paper.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 0.0 }).unwrap();
+    s_no_paper.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25.0 }).unwrap();
+    assert!(
+        texture(&s_no_paper).paper_note.contains(&*english.text(crate::MessageId::RESOURCES_PAPER_DRAWING_PAPER)),
+        "Missing Paper layer shows Fine tooth fallback note: {:?}",
+        texture(&s_no_paper).paper_note,
+    );
+
+    let mut malformed = serde_json::to_value(s.editing_state()).unwrap();
+    malformed["tools"]["overrides"][preset.to_string()]["grain_paper_tooth"] = serde_json::json!("rough");
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(EditingState::restore(&malformed.to_string(), &english)).unwrap();
+    reopened.select_brush(preset).unwrap();
+    let recovered = reopened.engine.configured_brush().grain.as_ref().unwrap();
+    assert_eq!(recovered.paper_tooth, 0.0, "unreadable grain_paper_tooth falls back to 0");
+    assert_eq!(recovered.mode, layer_core::GrainBlendMode::Contact, "sibling Contact mode survives");
+
+    let mut ordered = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    ordered.stabilization.filter = layer_core::InputFilter::Ordered;
+    assert_eq!(
+        &*crate::tool_settings::paper_tooth_note(&ordered, false, &english),
+        &*english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_PAPER_TOOTH_UNAVAILABLE),
+    );
 }
