@@ -113,6 +113,68 @@ fn completion_plane(
     ))
 }
 
+struct LaidByStartPose {
+    start: [f32; 2],
+    solid_middle: Option<[f32; 4]>,
+    behind_travel: Option<([f32; 4], [f32; 2])>,
+    growth: f32,
+    rectangular: bool,
+}
+impl LaidByStartPose {
+    const CELL: u32 = 32;
+
+    fn new(dab: Dab, style: &layer_render::DabStyle) -> Option<Self> {
+        let contact = style.contact.filter(|c| c.dry.is_none() && c.bristles.is_none())?;
+        let unstreaked = contact.fiber_strength == 0. && contact.breakup == 0.;
+        let plain = unstreaked && contact.paper == 0. && contact.edge_roughness == 0. && contact.pooling == 0. && contact.depletion == 0.;
+        let full = dab.flow * dab.color_rgba_linear[3] >= 1.;
+        if style.execution != BrushExecution::Dry || style.rendering.accumulation != BrushAccumulation::Uniform
+            || full && !(plain && style.full_contacts_cover_end_pose) || dab.previous[0] <= 0. || dab.motion[0].powi(2) + dab.motion[1].powi(2) <= 0.000001 {
+            return None;
+        }
+        let frame = |axes: [f32; 2], [c, s]: [f32; 2]| [c / axes[0], s / axes[0], -s / axes[1], c / axes[1]];
+        let start_axes = [dab.previous[0], dab.previous[1]].map(|v| v.max(0.005));
+        let length = dab.previous[2].hypot(dab.previous[3]).max(0.00001);
+        let start_rotation = [dab.previous[2] / length, dab.previous[3] / length];
+        let short = start_axes[0].min(start_axes[1]);
+        let rim = (short * (1. - dab.hardness)).max(1.) + 1.;
+        let solid = start_axes.map(|v| if contact.rectangular { v - rim } else { v * (1. - rim / short) });
+        let shape = midpoint_contact(dab);
+        let reach = |radii: [f32; 2]| radii[0] / shape.radii[0] + radii[1] / shape.radii[1];
+        let growth = (reach(dab.radii) / reach(start_axes) - 1.).max(0.);
+        let unchanged = dab.previous == [dab.radii[0], dab.radii[1], dab.rotation[0], dab.rotation[1]];
+        let metric = frame(shape.radii, shape.rotation);
+        Some(Self {
+            start: [dab.center.x - dab.motion[0], dab.center.y - dab.motion[1]],
+            solid_middle: (plain && solid[0].min(solid[1]) > 0.).then(|| frame(solid, start_rotation)),
+            behind_travel: (unstreaked && (unchanged || !contact.rectangular)).then(|| (metric, Self::map(metric, dab.motion))),
+            growth,
+            rectangular: contact.rectangular,
+        })
+    }
+
+    fn map(m: [f32; 4], p: [f32; 2]) -> [f32; 2] {
+        [m[0] * p[0] + m[1] * p[1], m[2] * p[0] + m[3] * p[1]]
+    }
+
+    fn holds(&self, area: PixelRect) -> bool {
+        let every_corner = |metric: [f32; 4], inside: &dyn Fn([f32; 2]) -> bool| area.to_rect().corners().iter()
+            .all(|p| inside(Self::map(metric, [p.x - self.start[0], p.y - self.start[1]])));
+        self.solid_middle.is_some_and(|metric| every_corner(metric, &|[x, y]| {
+            if self.rectangular { x.abs().max(y.abs()) <= 1. } else { x * x + y * y <= 1. }
+        })) || self.behind_travel.is_some_and(|(metric, travel)| every_corner(metric, &|[x, y]| {
+            let along = [x * travel[0], y * travel[1]];
+            if self.rectangular { along[0].max(along[1]) <= 0. } else { along[0] + along[1] + self.growth * (x * x + y * y) <= 0. }
+        }))
+    }
+
+    fn rest(&self, area: PixelRect) -> PixelRect {
+        let cells = |low: u32, high: u32| (low / Self::CELL..high.div_ceil(Self::CELL)).map(move |i| [low.max(i * Self::CELL), high.min((i + 1) * Self::CELL)]);
+        cells(area.min_y(), area.max_y()).flat_map(|y| cells(area.min_x(), area.max_x()).map(move |x| PixelRect::new(x[0], y[0], x[1], y[1])))
+            .filter(|&cell| !self.holds(cell)).fold(PixelRect::EMPTY, PixelRect::union)
+    }
+}
+
 /// Everything a fan span paints lies in the convex hull of its contact
 /// rectangles at the start and end poses, widened by the bulge of a roll and
 /// antialiasing. Each hull edge is a constraint `normal · p <= limit`.
@@ -487,6 +549,7 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
         if bounds.is_empty() {
             continue;
         }
+        let laid = LaidByStartPose::new(*original, &batch.style).filter(|_| matches!(batch.target, SourceTarget::Paint(_)));
         let index = batch.first_dab + index as u32;
         for coordinate in page_coordinates(bounds) {
             if lift && plain_preview_page(end, coordinate) {
@@ -530,9 +593,14 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
                     continue;
                 }
             }
-            let local = clipped
-                .intersect(page_rect(coordinate))
-                .page_local(coordinate);
+            let mut area = clipped.intersect(page_rect(coordinate));
+            if let Some(laid) = &laid {
+                area = laid.rest(area);
+                if area.is_empty() {
+                    continue;
+                }
+            }
+            let local = area.page_local(coordinate);
             // Match page_coordinates' row-major order without a second sort.
             let tile = tiles
                 .entry([coordinate[1], coordinate[0]])

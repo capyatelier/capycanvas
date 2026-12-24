@@ -144,6 +144,7 @@ fn stamp_style(
         deform: Default::default(),
         blender: Default::default(),
         contact: None,
+        full_contacts_cover_end_pose: false,
         liquify: None,
         retouch: None,
         selection: None,

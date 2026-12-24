@@ -354,6 +354,7 @@ pub struct DabStyle {
     pub blender: layer_core::BrushBlender,
     pub liquify: Option<std::sync::Arc<layer_core::liquify::Context>>,
     pub contact: Option<layer_core::BrushContact>,
+    pub full_contacts_cover_end_pose: bool,
     /// A retouching stroke's source. Renderers keep the target's stroke-start
     /// pixels for it before the stroke first writes each page.
     pub retouch: Option<layer_core::Retouch>,
@@ -467,6 +468,7 @@ impl DabStyle {
             blender: brush.blender,
             liquify: None,
             contact,
+            full_contacts_cover_end_pose: brush.full_contacts_cover_end_pose(),
             retouch: None,
             blend_space: layer_core::BlendSpace::Linear,
             second_tip: brush.second_tip_for(tool, false).cloned(),

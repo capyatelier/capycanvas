@@ -1647,6 +1647,7 @@ simple brushes retain unqualified rows.
 | Brush (id) | Class | Size | Measured | Status |
 | --- | --- | --- | --- | --- |
 | G-Pen (1) | Simple | 1536 px | 31.10 (30.89–31.12) fresh input-attributed updates/s; completion-gap p99 43.04–46.58 ms | **Not met**; [current controls](#brush-and-pending-filter-controls) |
+| G-Pen (1), laid pose skipped | Simple | 1536 px | 28.2 → 65.8 fresh updates/s; gap p99 50.8 → 25.8 ms, same change and runs as the Eraser | **Not met** |
 | G-Pen (1), brush controls | Simple | 1536 px | 75.36–75.54 fresh updates/s; fresh gap p99 ≤20.13 ms, contained 60 × 10 path | **Rate not met**; [earlier controls](#dry-media-contact-model) |
 | Rough G-Pen (28) | Simple | 2048 px | 12.2 updates/s (12.0–12.2); gap p99 152.2 ms | 1536 px unmeasured |
 | Calligraphy Pen (29) | Simple | 2048 px | 35.2 updates/s (35.1–35.3); gap p99 73.2 ms | 1536 px unmeasured |
@@ -1659,8 +1660,8 @@ simple brushes retain unqualified rows.
 | Charcoal (27) | Simple | 1536 px | 24.93–25.31 fresh updates/s; fresh gap p99 ≤55.03 ms | **Not met**; [dry media](#dry-media-contact-model) |
 | Chalk (6) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
 | Crayon (43) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
-| Eraser (3) | Simple | 1536 px | 37.5 → 27.2 fresh updates/s; gap p99 48.8 → 54.7 ms, when it moved from stamps to swept contact (2026-12-24, ABBA, 6000 × 4000 photo at Fit, 240 Hz pen, pressure 1). At 400 px: 83.3 → 83.2; gap p99 20.2 → 20.9 ms | **Not met on either build** |
-| Block Eraser (141) | Simple | 1536 px | 48.1 fresh updates/s (47.7–48.6); gap p99 32.0 ms. The Hard Eraser it replaces: 27.6 (27.1–27.8); gap p99 49.6 ms (2026-12-24, 2.4:1 tip, photo at Fit, 240 Hz pen, pressure 1) | **Not met** |
+| Eraser (3) | Simple | 1536 px | 27.7 → 59.1 fresh updates/s; gap p99 48.3 → 28.4 ms, when swept contacts stopped redrawing what their start pose already laid (2026-12-24, ABBA, 6000 × 4000 photo at Fit, 240 Hz pen, pressure 1); as stamps it ran at 37.5. At 400 px, before that change: 83.2; gap p99 20.9 ms | **Not met** |
+| Block Eraser (141) | Simple | 1536 px | 49.1 → 62.5 fresh updates/s; gap p99 30.4 → 25.6 ms, same change and runs as the Eraser (2.4:1 tip) | **Not met** |
 | Airbrush (5) | Simple | 2048 px | 9.7 updates/s (9.7–9.9); gap p99 135.9 ms | 1536 px unmeasured |
 | Marker (7) | Complex | 1024 px | 8.74 updates/s (8.58–9.09); gap p99 297.8 ms | **Not met** |
 | Blotty Pen (33) | Complex | 1024 px | 20.1 updates/s (19.9–20.2); gap p99 90.2 ms | **Not met** |

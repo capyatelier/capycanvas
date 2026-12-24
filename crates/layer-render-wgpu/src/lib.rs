@@ -7470,6 +7470,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             blender: layer_core::BrushBlender::default(),
             liquify: None,
             contact: None,
+            full_contacts_cover_end_pose: false,
             retouch: None,
             blend_space: layer_core::BlendSpace::Linear,
             ordered_stamp: false,

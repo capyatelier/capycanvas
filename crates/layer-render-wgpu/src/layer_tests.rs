@@ -325,6 +325,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         blender: brush.blender,
         liquify: None,
         contact: brush.contact,
+        full_contacts_cover_end_pose: false,
         retouch: None,
         blend_space: layer_core::BlendSpace::Linear,
         grain_seed: None,
@@ -706,6 +707,63 @@ fn small_swept_contact_preview_matches_commit_and_preserves_distant_pixels() {
         }
         render(&mut r, &[], &[], false);
         assert_eq!(r.readback_srgb_rgba8().unwrap(), original, "{preset:?}: cancel restores pixels");
+    }
+}
+
+#[test]
+fn a_swept_contact_skips_only_what_its_start_pose_already_laid() {
+    use layer_core::{DefaultBrushPreset::{BlockEraser, CalligraphyPen, Eraser, GPen}, StrokeTool};
+    let extent = [1024; 2];
+    let document = paint_document(extent, "laid contact");
+    let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    let mut base = dab([0.7, 0.1, 0.2, 1.]);
+    base.center = Point { x: 512., y: 512. };
+    base.radii = [900.; 2];
+    let mut background = batch(target(&document));
+    background.damage = base.bounds();
+    for (preset, tool, flow, elongated) in [(Eraser, StrokeTool::Eraser, 1., false), (BlockEraser, StrokeTool::Eraser, 1., true),
+        (GPen, StrokeTool::Brush, 0.6, false), (CalligraphyPen, StrokeTool::Brush, 0.6, true)] {
+        for (hardness, changes) in [(0.9, false), (0.9, true), (0.2, false), (0.2, true)] {
+            let mut chain: Vec<Dab> = Vec::new();
+            for step in 0..14 {
+                let t = step as f32 / 13.;
+                let (sin, cos) = if changes { 0.4 + 1.2 * t } else { 0.4 }.sin_cos();
+                let radius = if changes { 300. - 90. * (5. * t).sin() } else { 300. };
+                let mut next = dab([0.1, 0.3, 0.8, 1.]);
+                next.center = Point { x: 330. + 380. * t, y: 420. + 160. * (4. * t).sin() };
+                next.radii = [radius, if elongated { 0.5 * radius } else { radius }];
+                (next.rotation, next.hardness, next.flow) = ([cos, sin], hardness, flow);
+                next.contact = [0.4 + 0.6 * t, 0., t, 0.];
+                let last = *chain.last().unwrap_or(&next);
+                next.motion = [next.center.x - last.center.x, next.center.y - last.center.y];
+                next.previous = [last.radii[0], last.radii[1], last.rotation[0], last.rotation[1]];
+                next.previous_contact = last.contact;
+                chain.push(next);
+            }
+            let mut draw = |fiber_strength| {
+                let mut stroke = batch(target(&document));
+                stroke.style = DabStyle::for_brush(&layer_core::default_brush(preset), tool);
+                stroke.style.contact = Some(layer_core::BrushContact { fiber_strength, ..Default::default() });
+                stroke.style.contact.as_mut().unwrap().rectangular = preset == BlockEraser;
+                (stroke.stroke_id, stroke.stroke_end, stroke.damage) = (StrokeId(2), false, base.bounds());
+                let part = |kind, first: u32, end: u32| DabBatch { kind, stroke_start: false, first_dab: first, dab_count: end - first, ..stroke.clone() };
+                let mut show = |dabs: &[Dab], batches: &[DabBatch], reset_layers| {
+                    crate::test_support::submit_ready(&mut r, FramePacket { view: view(), dabs, dab_batches: batches, reset_layers, ..packet(document.scene(), extent) }).unwrap();
+                    r.readback_srgb_rgba8().unwrap()
+                };
+                show(&[base], std::slice::from_ref(&background), true);
+                show(&chain[..8], &[DabBatch { stroke_start: true, ..part(DabBatchKind::Persistent, 0, 8) }], false);
+                let live = show(&chain[8..], &[part(DabBatchKind::Persistent, 0, 4), part(DabBatchKind::Preview, 4, 6)], false);
+                let planned: u64 = crate::brush_tiles::plan(&part(DabBatchKind::Preview, 13, 14), &chain[13..], extent).iter()
+                    .map(|tile| tile.local.area()).sum();
+                (live, planned)
+            };
+            let [(all, every), (skipped, some)] = [draw(1e-9), draw(0.)];
+            let weighted = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [r, g, b, 255].map(|v| f32::from(v) * f32::from(a) / 255.)).collect::<Vec<_>>();
+            let worst = weighted(&all).iter().zip(weighted(&skipped)).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+            assert!(worst < 1.5, "{preset:?} at {hardness}, changing {changes}: a skipped pixel is off by {worst}");
+            if !changes && hardness > 0.5 { assert!(4 * some < 3 * every, "{preset:?}: {some} of {every} pixels planned"); }
+        }
     }
 }
 

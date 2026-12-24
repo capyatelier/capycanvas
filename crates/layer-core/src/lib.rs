@@ -1963,6 +1963,13 @@ impl BrushSnapshot {
                 BrushTarget::Hue | BrushTarget::Saturation | BrushTarget::Lightness | BrushTarget::SecondaryColor))
     }
 
+    pub fn full_contacts_cover_end_pose(&self) -> bool {
+        self.contact.is_some_and(|contact| self.aspect == 1. || contact.rectangular)
+            && self.shape.amplitude_law != AmplitudeLaw::OneSided
+            && !self.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|mapping| matches!(mapping.target,
+                BrushTarget::Flow | BrushTarget::Opacity | BrushTarget::Hardness | BrushTarget::Aspect))
+    }
+
     pub fn target_range(&self, target: BrushTarget) -> (f32, f32) {
         self.target_range_impl(target, false, false)
     }
