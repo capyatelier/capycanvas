@@ -130,15 +130,21 @@ pub fn open_new_drawing(app: &GpuApp, timeout: Duration) -> Result<OwnerQuery, S
     wait_owner_idle_stepping(app, timeout, |_| app.ui_settled(), "the new drawing never settled", &|| {})
 }
 
+const COMPILE_LIMIT: Duration = Duration::from_secs(240);
+
 pub fn wait_owner_idle_stepping(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str,
     step: &dyn Fn()) -> Result<OwnerQuery, String> {
-    let deadline = Instant::now() + timeout;
+    let mut polled = Instant::now();
+    let (mut deadline, limit) = (polled + timeout, polled + timeout + COMPILE_LIMIT);
     app.sync_ui();
     loop {
         let query = app.query_owner()?;
         if let Some(error) = &query.host_error {
             return Err(error.clone());
         }
+        let now = Instant::now();
+        if query.compiling_shaders { deadline = (deadline + (now - polled)).min(limit); }
+        polled = now;
         let idle = |query: &OwnerQuery| query.frames_idle && !query.pending_document_edits && !query.workspace_busy
             && !query.workspace_save_pending && !query.ui_snapshot_deferred && !query.thumbnails_pending
             && !query.navigator_resize_pending && settled(query);
