@@ -2430,6 +2430,14 @@ impl Scene {
         Ok(outstanding)
     }
 
+    pub(crate) async fn capture_can_resume(&mut self,r:&mut WgpuRasterizer,error:&GpuRasterError)->Result<bool,GpuRasterError> {
+        if self.prepare_capture_work_async(r).await? {return Ok(true);}
+        let GpuRasterError::Waiting(waiting)=error else {return Ok(false);};
+        #[cfg(not(target_arch="wasm32"))]
+        r.device.retirement_handle().flush().map_err(GpuRasterError::WaitFailed)?;
+        Ok(waiting.need().room().is_some())
+    }
+
     async fn complete_capture_plan(
         &mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, grid: Option<[u32;4]>, declaration:&sources::Inputs, accepted:&mut Option<sources::AcceptedInputs>,
         mut plan: impl FnMut(&mut Self, &mut WgpuRasterizer, &mut crate::submission::CommandEncoder,&mut sources::AcceptedInputs) -> Result<(), GpuRasterError>,
@@ -2456,7 +2464,7 @@ impl Scene {
             let idle=!encoder.has_work();
             r.uploads.finish(encoder);
             r.submit_capture(std::mem::replace(encoder,crate::submission::CommandEncoder::new(&r.device,&Default::default())),idle).await?;
-            if result.is_err() && !self.prepare_capture_work_async(r).await? {return result;}
+            if let Err(error)=&result && !self.capture_can_resume(r,error).await? {return result;}
         }
         }.await;
         if result.is_err() {self.discard_unencoded_jobs();}

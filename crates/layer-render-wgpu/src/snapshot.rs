@@ -592,7 +592,7 @@ impl SnapshotRenderer {
                 Err(error) if error.is_preparation_pending()=> {
                     let r=&mut self.renderer;
                     let mut scene=r.scene.take().map(Ok).unwrap_or_else(|| scene::Scene::new(r))?;
-                    let result=scene.prepare_capture_work_async(r).await;
+                    let result=scene.capture_can_resume(r,&error).await;
                     r.scene=Some(scene);
                     if !result? {return Err(error);}
                     self.control.check()?;

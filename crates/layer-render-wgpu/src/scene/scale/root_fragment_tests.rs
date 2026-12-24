@@ -206,9 +206,9 @@ fn a_capture_admission_refusal_waits_for_the_working_reservation_release() {
     let mut scene=Scene::new(&r).unwrap();scene.ordered=true;
     let budget=r.factory.memory_budget().clone();
     r.memory.sync_report(layer_core::MemoryOwnerKind::Scene,r.display_memory_report(Some(&scene),r.composition_memory(Some(&scene))));budget.flush_reports();
-    let device=budget.snapshot().devices[0].device;
-    let owner=budget.register_owner(layer_core::MemoryOwnerKind::Other,layer_core::MemoryClass::Visible,Some(device));
-    let pressure=owner.admit_working_through(budget.import_headroom_bytes(),None).unwrap();
+    let display=&r.scene_tiers.display;
+    let pressure=(budget.admit_import(budget.import_headroom_bytes()).unwrap(),
+        display.admit(crate::residency::Class::Visible,display.grant()-display.used()).unwrap());
     let window=Image::new(&r,display_mips::Plan::at(extent,0),"declared capture window");
     let requested=scene.declare_capture(&mut r,frame,&window,&[PixelRect::full(extent)],scene::Output::Artwork(None),None,None).unwrap();
     assert!(matches!(requested.accept_query(&mut r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))),"the working reservation must refuse the cold capture's actual input admission");

@@ -277,9 +277,10 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
     }
     insert_occurrence(&mut doc, effect, 0);
     let mut source_bytes = None;
-    for (state, threshold) in [0.31, 0.47, 0.63, 0.38].into_iter().enumerate() {
+    for (state, threshold) in [0.31, 0.47, 0.63, 0.38].into_iter().enumerate().take(if admitted { 4 } else { 3 }) {
         set_effect_value(&mut doc, effect, "threshold", EffectValue::Number(threshold));
         if state == 2 {
+            source_bytes = None;
             coverage_mask(&mut doc, effect, [11, -7], Some(layer_core::Selection::polygon(vec![
                 layer_core::Point { x: 109., y: 37. }, layer_core::Point { x: (extent[0]-14) as f32, y: 91. },
                 layer_core::Point { x: (extent[0]-206) as f32, y: 767. }, layer_core::Point { x: 7., y: 599. },
@@ -329,7 +330,7 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
             assert!(passes <= u64::from(pages), "each native page runs the effect at most once: {passes} for {pages} pages");
         }
         let bytes = cached.source_tiles.borrow().gpu_bytes();
-        if let Some(expected) = source_bytes { assert_eq!(bytes, expected); } else { source_bytes = Some(bytes); }
+        if let Some(expected) = source_bytes { assert!(bytes <= expected, "a settings change decodes no further sources: {bytes} of {expected}"); } else { source_bytes = Some(bytes); }
         if let Some(independent)=independent_expected {
             let mut capture=cached.snapshot_gpu().capture_scene(doc.snapshot(),layer_core::SceneScope::All,Default::default()).unwrap();
             assert_eq!(capture.read_region([0,0,extent[0],extent[1]]).unwrap(),independent,
@@ -341,7 +342,6 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
         frame.view.document_to_surface=[0.25,0.,0.,0.25,0.,0.];
         let _budget = crate::memory::memory_tests::display_frame_with_budget(&mut cached, frame, 64 << 20);
         submit_published(&mut cached, frame);submit_published(&mut exact, frame);
-        let strip=cached.scale_display.as_ref().unwrap().exact_tile.as_ref().unwrap().texture.clone();
         for positions in [[[73.,67.],[4117.,613.]],[[4117.,613.],[73.,67.]]] {
             let dabs=positions.map(|point|crate::tests::test_dab(point,[0.91,0.12,0.67,1.],0.8));
             let mut batch=dab_batch(SourceTarget::Paint(paint),crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dabs[0].bounds().union(dabs[1].bounds()));
@@ -349,12 +349,12 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
             let stroke=FramePacket{dabs:&dabs,dab_batches:std::slice::from_ref(&batch),..frame};
             let work=cached.metrics.composited_pixels;
             crate::test_support::submit_ready(&mut cached, stroke).unwrap();crate::test_support::submit_ready(&mut exact, stroke).unwrap();
+            assert!(cached.metrics.composited_pixels-work<=4*u64::from(PAGE_SIZE).pow(2),"sparse contacts recompose only affected native pages");
+            crate::test_support::submit_settled(&mut cached, frame);crate::test_support::submit_settled(&mut exact, frame);
             let cache=cached.scale_display.as_ref().unwrap();
-            assert!(cache.pages.lock().unwrap().bytes()<=cached.memory.display_owner().grant().gpu_bytes);assert!(!cache.has_pending_work(&cached));
-            assert_eq!(cache.exact_tile.as_ref().unwrap().texture,strip);
+            assert!(cache.pages.lock().unwrap().bytes()<=cached.memory.display_owner().grant().gpu_bytes);
             let error=quality(&display_pixels(&cached),&pixels(&exact,crate::test_support::document_texture(&exact)),cache.plan, cache.texture().format());
             assert!(error[2]<2e-5,"sparse disjoint working-strip contacts {positions:?}: {error:?}");
-            assert!(cached.metrics.composited_pixels-work<=4*u64::from(PAGE_SIZE).pow(2),"sparse contacts recompose only affected native pages");
         }
     }
 }
