@@ -3394,3 +3394,36 @@ fn a_predicted_ink_frame_takes_no_more_passes_for_a_brush_over_many_pages() {
     let [large,small]=[steady_ink_frame_passes(512.),steady_ink_frame_passes(15.)];
     assert!(large<=small,"a predicted 1024 px G-Pen frame took {large} passes, a 30 px one {small}");
 }
+
+#[test]
+fn a_stroke_under_a_filter_that_reads_the_whole_drawing_leaves_no_cell_more_than_one_frame_behind() {
+    let mut behind=Vec::new();
+    for divisor in [1,2] {
+        let extent=[1280*divisor,768*divisor];let mut doc=document_at(extent);let ink=doc.working.occurrence.unwrap();
+        let mirror=effect_occurrence(&mut doc,layer_core::EffectInstance::new(crate::tests::fixture("kaleidoscope").program()),"Kaleidoscope");
+        set_effect_value(&mut doc,mirror,"segments",layer_core::EffectValue::Number(14.));
+        set_root_entries(&mut doc,vec![mirror,ink]);
+        let target=doc.active_target().unwrap();
+        let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,divisor);
+        let [mut r,mut twin]=[renderer(&doc),renderer(&doc)];
+        for r in [&mut r,&mut twin] {crate::test_support::submit_settled(r,frame);}
+        let texels=texels_inside(r.scale_display.as_ref().unwrap().plan,PixelRect::full(extent));
+        let mut whole=vec![display_pixels(&twin)];
+        for step in 0..5 {
+            let dab=stroke_dab((1040.+20.*step as f32)*divisor as f32,384.*divisor as f32);let batch=stroke_batch(target,&dab,step==0,false);
+            let next=FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),time_seconds:0.01*(step+1) as f32,..frame};
+            crate::test_support::submit_ready(&mut r,next).unwrap();
+            crate::test_support::submit_ready(&mut twin,FramePacket {composite_all:true,..next}).unwrap();
+            assert!(r.scale_display.as_ref().unwrap().contact_id().is_some(),"at 1/{divisor} frame {step} draws in contact");
+            if !twin.scale_display.as_ref().unwrap().stale_cells().is_empty() {continue;}
+            whole.push(display_pixels(&twin));
+            let shown=display_pixels(&r);let mut errors=BTreeMap::<[u32;2],[f32;2]>::new();
+            for &(cell,index) in &texels {
+                for (error,whole) in errors.entry(cell).or_default().iter_mut().zip(whole.iter().rev()) {*error=error.max(max_error(&shown[index..=index],&whole[index..=index]));}
+            }
+            behind.extend(errors.into_iter().filter(|(_,errors)|errors.iter().all(|error|*error>=1e-4)).map(|(cell,_)|format!("at 1/{divisor} frame {step} cell {cell:?}")));
+        }
+        assert!(whole.len()>3,"at 1/{divisor} the twin composes every cell in most frames");
+    }
+    assert!(behind.is_empty(),"each cell shows the whole picture of its frame or the one before: {behind:#?}");
+}

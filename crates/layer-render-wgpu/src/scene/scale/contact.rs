@@ -284,12 +284,13 @@ impl Cache {
         dab_reach(r,packet).into_iter().flat_map(|reach|pages::coordinates(reach.in_frame(extent).intersect(bounds),level)).collect::<BTreeSet<_>>()
             .into_iter().map(|coordinate|pages::bounds(coordinate,level,extent)).collect()
     }
-    fn stroked_cells(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,scope:&[PixelRect])->Vec<PixelRect> {
+    fn stroked_cells(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,within:&[PixelRect])->Vec<PixelRect> {
         let tiles=local_reach(r,packet,target,[0;2]).into_iter().flat_map(page_coordinates).map(page_rect).collect::<Vec<_>>();
-        let (reads,span)=(self.cell_reads(target,scope),display_mips::cell_span(self.plan.level));
+        let (reads,level)=(self.cell_reads(target,within),self.plan.level);
         let mut cells=self.dab_cells(r,packet);
-        let read=scope.iter().filter(|cell|!cells.contains(cell) && reads.get(&[cell.min_x()/span,cell.min_y()/span])
-            .is_some_and(|reads|reads.iter().any(|read|tiles.iter().any(|tile|!tile.intersect(*read).is_empty())))).copied().collect::<Vec<_>>();
+        let read=within.iter().flat_map(|region|pages::coordinates(*region,level)).filter(|coordinate|reads.get(coordinate)
+            .is_some_and(|reads|reads.iter().any(|read|tiles.iter().any(|tile|!tile.intersect(*read).is_empty()))))
+            .map(|coordinate|pages::bounds(coordinate,level,self.plan.extent)).filter(|cell|!cells.contains(cell)).collect::<Vec<_>>();
         cells.extend(read);
         cells
     }
@@ -393,9 +394,12 @@ impl Cache {
         let stamp_signature=stamp_stroke.and_then(|_|r.stamp_committed_overlay_signature(target));
         let tiled=self.tiled(r,packet,scene,&root);
         let plan=self.plan;
-        let required=self.stroked_cells(r,packet,target,&scope);
+        let mut tainted=crate::IdSet::default();reads(&root,target,&mut tainted);
+        if let Some(content)=&self.graph.content {reads(content,target,&mut tainted);}
+        let drawn_directly=drawn_directly(&root,&tainted);
+        let required=self.stroked_cells(r,packet,target,if drawn_directly {&scope}else {std::slice::from_ref(&plan.bounds)});
         let ahead=self.stroke_lead(scene,packet.scene,target,frame.watercolor(target),stamp_stroke.is_some(),&scope,None);
-        let ready=scope.into_iter().filter(|cell|required.contains(cell) || !self.holes(*cell)).collect::<Vec<_>>();
+        let ready=scope.iter().filter(|cell|required.contains(cell) || !self.holes(**cell)).chain(required.iter().filter(|cell|!scope.contains(cell))).copied().collect::<Vec<_>>();
         let source=source_frame(Some(&scene.scale_sources),packet.scene,target);
         let previewed=r.preview_input_tiles(target);
         let mut stale=previewed.iter().flat_map(|tile|phased_tiles(*tile,source.phase)).map(|tile|(tile,page_rect(tile))).collect::<BTreeMap<_,_>>();
@@ -418,9 +422,6 @@ impl Cache {
         self.await_cells(scene,r,waits,&|cell|owed.contains(&cell));
         request_ahead(r,packet.scene,&frame,encoder,target,source.phase,ahead.iter().copied());
         let footprints=frame.reader_regions(target,self.plan.level).into_iter().map(|(local,regions)|(local,regions.into_iter().flat_map(|region|self.reached_cells(region)).collect())).collect();
-        let mut tainted=crate::IdSet::default();reads(&root,target,&mut tainted);
-        if let Some(content)=&self.graph.content {reads(content,target,&mut tainted);}
-        let drawn_directly=drawn_directly(&root,&tainted);
         let predicted=frame.preview_for(target).and_then(|preview|preview.contact_outputs().map(Iterator::collect)).unwrap_or_default();
         static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         self.hold_current(&frame);
