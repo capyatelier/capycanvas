@@ -1108,6 +1108,66 @@ mod navigation_controls {
     }
 
     #[test]
+    fn polygon_lasso_allows_touch_pinch_and_move_canvas_between_vertices() {
+        let touch_ev = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
+            s.input(test_support::pointer_input(
+                id,
+                phase,
+                PointerKind::Touch,
+                PointerButton::Primary,
+                pos,
+                ms * 1_000_000,
+            ))
+            .unwrap()
+        };
+        for mode in [FingerDrawing::Off, FingerDrawing::MoveCanvas] {
+            let mut s = session(Platform::Ios);
+            s.state.settings.finger_drawing = mode;
+            invoke(&mut s, CommandId::PolygonSelect);
+            click_vertex(&mut s, [100., 100.]);
+            click_vertex(&mut s, [400., 100.]);
+            assert_eq!(s.layer_interaction.path.len(), 2);
+            assert!(!s.selection_tools.contact);
+            let vertices = s.layer_interaction.path.clone();
+            let before = s.state.camera.clone();
+            touch_ev(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
+            touch_ev(&mut s, 2, ContactPhase::Down, [450., 300.], 15);
+            touch_ev(&mut s, 1, ContactPhase::Move, [150., 300.], 30);
+            touch_ev(&mut s, 2, ContactPhase::Move, [550., 300.], 35);
+            touch_ev(&mut s, 1, ContactPhase::Up, [150., 300.], 50);
+            touch_ev(&mut s, 2, ContactPhase::Up, [550., 300.], 55);
+            assert!(
+                s.state.camera.zoom > before.zoom,
+                "{mode:?}: expected pinch-out to zoom ({} <= {})",
+                s.state.camera.zoom,
+                before.zoom
+            );
+            assert_eq!(s.layer_interaction.path, vertices, "{mode:?}: vertices must survive pinch");
+            assert!(s.engine.document().working.selection.is_none());
+
+            if mode == FingerDrawing::MoveCanvas {
+                let zoomed = s.state.camera.clone();
+                touch_ev(&mut s, 3, ContactPhase::Down, [300., 300.], 100);
+                touch_ev(&mut s, 3, ContactPhase::Move, [380., 340.], 120);
+                touch_ev(&mut s, 3, ContactPhase::Up, [380., 340.], 140);
+                assert_ne!(
+                    s.state.camera.translation, zoomed.translation,
+                    "MoveCanvas single-finger drag should pan between polygon vertices"
+                );
+                assert_eq!(s.layer_interaction.path, vertices);
+            }
+
+            click_vertex(&mut s, [400., 400.]);
+            key(&mut s, "enter", true, Modifiers::default());
+            key(&mut s, "enter", false, Modifiers::default());
+            s.frame(4, 4).unwrap();
+            let selection = s.engine.document().working.selection.clone();
+            assert_eq!(selection.as_ref().unwrap().contours()[0].len(), 3);
+            assert_eq!(s.engine.backend().dabs, 0);
+        }
+    }
+
+    #[test]
     fn space_arrow_keys_pan_without_switching_tools_or_making_art_history() {
         let mut s = session(Platform::Gtk);
         let tool = s.layer_interaction.tool;
