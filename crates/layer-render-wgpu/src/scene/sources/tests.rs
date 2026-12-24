@@ -1454,7 +1454,7 @@ fn queued_gpu_work(r: &WgpuRasterizer) -> crate::submission::CommandEncoder {
 }
 
 fn after_wake<T>(r: &mut WgpuRasterizer, wake: &std::sync::mpsc::Receiver<()>, mut attempt: impl FnMut(&mut WgpuRasterizer) -> Result<T, GpuRasterError>) -> (T, usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
     for wakes in 1.. {
         wake.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).expect("the upload release wakes the yielded work");
         match attempt(r) {

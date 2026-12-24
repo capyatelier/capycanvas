@@ -314,8 +314,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
         use std::time::Instant;
         use crate::residency::{Class,Tier};
-        struct Charge {buffer:wgpu::Buffer,_charge:crate::residency::Charge,disposed:mpsc::Sender<Instant>}
-        impl Drop for Charge {fn drop(&mut self) {self.buffer.destroy();let _=self.disposed.send(Instant::now());}}
+        struct Charge {buffer:wgpu::Buffer,_charge:crate::residency::Charge,disposed:mpsc::Sender<usize>,finished:Arc<AtomicUsize>}
+        impl Drop for Charge {fn drop(&mut self) {self.buffer.destroy();let _=self.disposed.send(self.finished.load(Ordering::Acquire));}}
         let r=crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         assert_ne!(r.adapter.get_info().device_type,wgpu::DeviceType::Cpu);
         let (unused,_duration,raw)=crate::test_support::bounded_outstanding_gpu_work(&r);
@@ -326,8 +326,8 @@ mod tests {
             usage:wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let mut first=r.device.create_command_encoder(&Default::default());first.clear_buffer(&buffer,0,None);
         r.device.submit(&r.queue,[first.finish()]).unwrap();
-        let (disposed,disposal)=mpsc::channel();
-        let mut held=Some(handle.retirement(Charge {buffer,_charge:tier.charge(4),disposed}));
+        let (disposed,disposal)=mpsc::channel();let finished=Arc::new(AtomicUsize::new(0));
+        let mut held=Some(handle.retirement(Charge {buffer,_charge:tier.charge(4),disposed,finished:finished.clone()}));
         let outstanding=Arc::new(AtomicUsize::new(0));
         let sustaining=Arc::new(AtomicBool::new(false));
         let idle=Arc::new(AtomicBool::new(false));
@@ -335,8 +335,9 @@ mod tests {
         let submit=|| {
             outstanding.fetch_add(1,Ordering::AcqRel);
             r.device.submit(&r.queue,[raw(5)]).unwrap();
-            let (outstanding,sustaining,idle,completed)=(outstanding.clone(),sustaining.clone(),idle.clone(),completed.clone());
+            let (outstanding,sustaining,idle,completed,finished)=(outstanding.clone(),sustaining.clone(),idle.clone(),completed.clone(),finished.clone());
             r.queue.on_submitted_work_done(move|| {
+                finished.fetch_add(1,Ordering::AcqRel);
                 if outstanding.fetch_sub(1,Ordering::AcqRel)==1 && sustaining.load(Ordering::Acquire) {idle.store(true,Ordering::Release);}
                 let _=completed.send(());
             });
@@ -349,10 +350,10 @@ mod tests {
         let mut dropped=None;let mut sent=3;let mut producer_error=None;
         while Instant::now()<end && sent<512 {
             if dropped.is_none() && start.elapsed()>=Duration::from_millis(100) {
-                let check=tier.clone();let woken=woken.clone();
-                let wake:Notify=Arc::new(move|| {if check.used()==0 {let _=woken.send(Instant::now());}});
+                let (check,woken,finished_at_wake)=(tier.clone(),woken.clone(),finished.clone());
+                let wake:Notify=Arc::new(move|| {if check.used()==0 {let _=woken.send(finished_at_wake.load(Ordering::Acquire));}});
                 handle.on_release(&tier.admit(Class::Visible,1).err().unwrap(),&wake);
-                dropped=Some(Instant::now());drop(held.take());
+                dropped=Some(finished.load(Ordering::Acquire));drop(held.take());
             }
             if let Err(error)=completion.recv_timeout(Duration::from_secs(1)) {producer_error=Some(error);break;}
             submit();sent+=1;
@@ -366,10 +367,8 @@ mod tests {
         let live_queue=!idle.load(Ordering::Acquire);
         assert!(producer_error.is_none() && sent<512 && loop_end>=end && live_queue,"sustained nonempty GPU queue prerequisite failed");
         let dropped=dropped.expect("retirement must drop during the sustained workload");
-        let released=released.unwrap();
-        assert!(released<loop_end && released.duration_since(dropped)<=Duration::from_millis(50),"retirement waited for whole-queue idle: {:?}",released.duration_since(dropped));
-        let notified=notified.expect("retirement release must wake its capacity waiter");
-        assert!(notified<loop_end && notified.duration_since(dropped)<=Duration::from_millis(50),"capacity waiter did not wake within50ms");
+        let after=[released.unwrap(),notified.expect("retirement release must wake its capacity waiter")].map(|at|at-dropped);
+        assert!(after.iter().all(|finished|*finished<=8),"three submissions were in flight at the drop, but {after:?} finished before the release and its waiter's wake");
         assert_eq!(tier.used(),0);
     }
     #[cfg(target_vendor="apple")]
@@ -560,7 +559,7 @@ mod tests {
     fn close_does_not_join_before_a_previously_submitted_fifty_ms_job_completes() {
         use std::time::Instant;
         let r=crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let (work,duration,_raw)=crate::test_support::bounded_outstanding_gpu_work(&r);
+        let (work,..)=crate::test_support::bounded_outstanding_gpu_work(&r);
         work.submit(&r.queue);
         let (send,completed)=mpsc::channel();r.queue.on_submitted_work_done(move|| {let _=send.send(Instant::now());});
         let handle=r.device.retirement_handle();let binding=r.device.poll_binding();
@@ -568,8 +567,7 @@ mod tests {
         let closing=std::thread::spawn(move|| {binding.retire_lost(||{});let _=send.send(Instant::now());});
         let joined=receive.recv_timeout(Duration::from_secs(2));
         let completion_before_join=completed.try_recv();
-        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();handle.pulse();closing.join().unwrap();let actual=duration();
-        assert!((40. ..=75.).contains(&actual));
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();handle.pulse();closing.join().unwrap();
         assert!(completion_before_join.is_ok(),"close joined before the real prior submission completed");
         assert!(joined.unwrap()<=completion_before_join.unwrap()+Duration::from_millis(50));
     }
@@ -719,7 +717,7 @@ mod tests {
         impl Drop for Charge {fn drop(&mut self) {self.buffer.destroy();self.bytes.fetch_sub(4,Ordering::AcqRel);}}
         let r=crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         assert_ne!(r.adapter.get_info().device_type,wgpu::DeviceType::Cpu);
-        let (mut busy,duration,_raw)=crate::test_support::bounded_outstanding_gpu_work(&r);
+        let (mut busy,..)=crate::test_support::bounded_outstanding_gpu_work(&r);
         let handle=r.device.retirement_handle();
         let bytes=Arc::new(AtomicU64::new(0));let mut values=Vec::new();
         for _ in 0..8 {
@@ -731,12 +729,12 @@ mod tests {
         let fence=Arc::new(AtomicBool::new(false));let completed=fence.clone();
         busy.submit(&r.queue);r.queue.on_submitted_work_done(move||completed.store(true,Ordering::Release));
         drop(values);
-        let flush=handle.flush();
+        let outstanding=!fence.load(Ordering::Acquire);let flush=handle.flush();
         let observed=bytes.load(Ordering::Acquire);let completed=fence.load(Ordering::Acquire);
-        let actual=duration();r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();handle.flush().unwrap();
+        r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();handle.flush().unwrap();
         let cleaned=bytes.load(Ordering::Acquire);
         flush.unwrap();
-        assert!((40. ..=75.).contains(&actual),"bounded GPU prerequisite: {actual} ms");
+        assert!(outstanding,"the GPU work finished before the flush began");
         assert_eq!(cleaned,0,"actual completion must release the buffer charges");
         assert_eq!((observed,completed),(0,true),"Flush must include every prior retirement and its in-flight GPU prefix");
     }

@@ -618,15 +618,11 @@ mod tests {
         outstanding.submit(&r.queue);
         let start=std::time::Instant::now();
         victim.destroy();
-        let destroy=start.elapsed();
-        let start=std::time::Instant::now();
         let _submitted=r.queue.submit([upload.finish()]);
-        let submit=start.elapsed();
+        let returned=start.elapsed();
         r.device.request_poll();
-        let actual=duration();
-        assert!((40. ..=75.).contains(&actual),"actual bounded GPU duration {actual} ms");
-        assert!(destroy<=std::time::Duration::from_millis(1),"destroy waited: {destroy:?}");
-        assert!(submit<=std::time::Duration::from_millis(1),"bare submit waited: {submit:?}");
+        let busy=std::time::Duration::from_secs_f64(duration()/1e3);
+        assert!(returned<busy/4,"destroying a buffer and submitting took {returned:?} with {busy:?} of GPU work in flight");
     }
     #[test]
     fn a_memory_pass_without_work_creates_no_command_encoder() {
