@@ -1274,7 +1274,7 @@ pub(crate) fn scope_panel_intent(ctx: &PanelEventCtx<'_>, action: UiAction) -> A
 
 fn slider_surface(ctx_surface: Option<layer_ui::ControlSurface>, id: &SliderId) -> Option<layer_ui::ControlSurface> {
     match id {
-        SliderId::ToolSetting(_) => ctx_surface,
+        SliderId::ToolSetting(_) => ctx_surface.or(Some(layer_ui::ControlSurface::Toolbar)),
         SliderId::LayerProperty { .. } => ctx_surface.or(Some(layer_ui::ControlSurface::LayerProperties)),
         SliderId::LayerOpacity(_) => Some(layer_ui::ControlSurface::LayerProperties),
         SliderId::GradientPosition { target, .. } => ctx_surface.or(matches!(target, layer_ui::GradientDestination::Effect { .. }).then_some(layer_ui::ControlSurface::LayerProperties)),

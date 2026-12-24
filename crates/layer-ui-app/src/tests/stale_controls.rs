@@ -185,7 +185,7 @@ impl ReproHarness {
             let (seq, cmd) = self.pending.remove(0);
             match cmd {
                 crate::SessionCommand::Ui(action) | crate::SessionCommand::PalmGuardedUi(action) => {
-                    let _ = self.session.dispatch(action);
+                    self.dispatch_user(action);
                 }
                 crate::SessionCommand::Proof(action) => {
                     let _ = layer_ui::proof_panel::apply(&mut self.session, action);
