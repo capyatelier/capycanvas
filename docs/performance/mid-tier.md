@@ -605,7 +605,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Navigation with proof or tone guide shown | 90 | | |
 | Gradient drag | 90 | | |
 | Figure or ruler drag | 90 | | |
-| Layer opacity scrub | 90 | Not yet measured on the ctk client | |
+| Layer opacity scrub | 90 | **Not met.** 6.9 presented/s, p99 gap 200 ms, with 8 painted layers; the canvas thread spends 154 ms of CPU per frame | 2026-12-24, `c26b205ad4`, `bench_android.py --journeys layer-opacity`, 9 warm passes |
 | Layer reorder drag | 90 | Not yet measured on the ctk client | |
 | Layer row swipe | 90 | Not yet measured on the ctk client | |
 | Workspace-manager row swipe and reorder | 90 | Unmeasured on reference hardware; functional input checks do not qualify moving-frame timing | [Workspace manager](../ui/default-workspaces.md#workspace-manager) |
@@ -630,7 +630,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Zen fade, expanded configuration and dialog page transitions | 90 | Unmeasured on the reference tablet; controlled-clock and input checks do not qualify presentation timing | [Shared chrome](../ui/shared-ui.md#window-chrome-and-zen-mode); [numeric controls](../ui/numeric-controls.md) |
 | Grouped tool menus, drawer switching and tile drag | 90 | Not measured on reference hardware | [Tool variations](../ui/panel-customization.md#tool-variations); desktop functional checks do not qualify this tier |
 | Colour wheel or picker drag | 90 | Not yet measured on the ctk client | |
-| Slider and value scrub: size, opacity, flow | 90 | Not yet measured on the ctk client | |
+| Slider and value scrub: size, opacity, flow | 90 | **Not met.** Size 62.0 presented/s, p99 gap 22 ms, limited by the GPU; opacity and flow unmeasured | 2026-12-24, `c26b205ad4`, `bench_android.py --journeys size-slider`, 3 warm passes |
 | Toolbar Size/Strength: Show value and Expand to fit | 90 | Unmeasured on reference hardware; functional platform journeys do not qualify this tier | [Slider display checks](../ui/toolbar-components.md#checks), 2026-10-25 |
 | Canvas action bar show, hide and move | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
 | Tool Options or panel content change | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |

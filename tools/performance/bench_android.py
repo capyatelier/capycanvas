@@ -2,8 +2,10 @@
 """Compare Android input and UI journeys on a reserved tablet using SurfaceFlinger presentation timing.
 
 Each version is built with apps/layer-android under its own application ID and installed beside the others, with its storage in a private folder. An unmeasured warm-up
-launch of each build opens a default Sketch drawing there, creating it with New drawing when the app opens elsewhere, and keeps a copy of that storage. Passes run in
-mirrored order (A B B A ...), each from a fresh launch of that version's app on the restored copy, and stop unless the app opens on blank paper. SurfaceFlinger's time
+launch of each build opens a default Sketch drawing in that folder, emptied first, creating it with New drawing when the app opens elsewhere, and keeps a copy. Passes run in
+mirrored order (A B B A ...), each from a fresh launch of that version's app on the restored copy, and stop unless the app opens on blank paper. The slider journeys take
+their controls' places from the accessibility tree of another unmeasured launch, drag back and forth three times after a priming sweep, and stop unless that sweep moves
+the thumb and, for the opacity of the top one of 8 painted layers, changes the canvas; its two ends are kept as <step>-low.png and <step>-high.png. SurfaceFlinger's time
 stats give the app's busiest layer its displayed frames per second, present-to-present gaps (p99, longest histogram bucket and the count past its last bucket) and
 queue-to-present latency, and the display its client-composition frames. Passes land in ~/capy-bench/runs/<run_id>/<device>/<version>/pass-<n>/ beside run.json, with a
 launch.png taken before the first input and a menu.png of the open menu; then the shared analyzer prints the comparison, and `bench.py publish RUN_DIR` appends it to the
@@ -30,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ElementTree
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -47,23 +50,31 @@ APK = "apps/layer-android/gpu/build/outputs/apk/debug/gpu-debug.apk"
 ABI = "arm64-v8a"
 HELPERS = {"pen": "AndroidPenMotion", "touch": "AndroidTouchMotion"}
 REMOTE_DEX = "/data/local/tmp/capy-bench-input.dex"
+REMOTE_TREE = "/data/local/tmp/capy-bench-ui.xml"
 EVIDENCE = "timestats"
 HISTOGRAM_TOP_MS = 1000
 PASSES = 3
 RERUN_PASSES = 6
 UNSETTLED = ("regressed", "ambiguous")
-JOURNEYS = {"pen": "draw.pen", "hover": "ui.hover", "pan": "nav.pan", "menu": "ui.menu"}
+JOURNEYS = {"pen": "draw.pen", "hover": "ui.hover", "pan": "nav.pan", "menu": "ui.menu", "size-slider": "ui.size_slider", "layer-opacity": "layers.opacity"}
+SLIDERS = {"ui.size_slider": "Brush size", "layers.opacity": "Opacity"}
+LAYERS_BUTTON, CREATE_BUTTON = "Layers panel", "Create"
 STORAGE, START = "files/capy-bench", "files/capy-bench-start"
-TABLET_MIN_DP = 600
+TABLET_MIN_DP, TOOLBAR_DP = 600, 32
 RAW_FORMATS = (1, 2)
 PAPER_MIN, PAPER_WARMTH = 200, 6
-STROKE_SECONDS, HOVER_SECONDS, PAN_SECONDS = 6, 5, 5
+STROKE_SECONDS, HOVER_SECONDS, PAN_SECONDS, DRAG_SECONDS = 6, 5, 5, 6
 PRIME_SECONDS = 2
+DRAGS = 3
+LAYERS = 8
+LAYER_GROWTH = .12
+CHANGED_LEVELS, CHANGED_PIXELS = 24, 40
 READY_TIMEOUT_S = 90
-READY_MIN_FRAMES = 10
+READY_MIN_FRAMES = 1
 READY_IDLE_FRAMES = 2
 READY_IDLE_SECONDS = 2
 FOCUS_TRIES = 5
+TREE_TRIES = 5
 SETTLE_S = 1.5
 
 
@@ -144,6 +155,10 @@ def reported(stats, uid, window_ms=None):
     return result
 
 
+def pooled(parts):
+    return {name: metric | {"samples": [sample for part in parts for sample in part[name]["samples"]]} for name, metric in parts[0].items()}
+
+
 def parse_marks(text):
     return {name: int(ns) for name, ns in re.findall(r"^(\w+) (\d+)$", text, re.M)}
 
@@ -187,18 +202,32 @@ def on_paper(image, shape):
     return all(paper(pixel(image, cx + rx * reach * math.cos(turn), cy + ry * reach * math.sin(turn))) for reach in (0, .5, 1) for turn in turns)
 
 
-def accent(rgb):
-    red, green, blue = rgb
-    return red < 105 and blue > 150 and blue - red > 65 and green - red > 30
+def launch_cover(image, density):
+    return len({pixel(image, x, TOOLBAR_DP * density / 160) for x in range(0, image[0], 4)}) == 1
 
 
-def appeared_button(before, after, stride=4):
-    width, height, _ = after
-    found = [(x, y) for y in range(0, height, stride) for x in range(0, width, stride) if accent(pixel(after, x, y)) and not accent(pixel(before, x, y))]
-    if not found:
-        raise RuntimeError("New drawing showed no Create button")
-    xs, ys = sorted(x for x, _ in found), sorted(y for _, y in found)
-    return xs[len(xs) // 2], ys[len(ys) // 2]
+def control_box(tree, label):
+    for node in ElementTree.fromstring(tree).iter("node"):
+        if label in (node.get("content-desc"), node.get("text")):
+            return tuple(map(int, re.findall(r"-?\d+", node.get("bounds"))))
+    return None
+
+
+def middle(box):
+    return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+
+def slider_ends(box):
+    x0, y0, x1, y1 = box
+    if y1 - y0 > x1 - x0:
+        return ((x0 + x1) / 2, y0 + (y1 - y0) * .8), ((x0 + x1) / 2, y0 + (y1 - y0) * .2)
+    return (x0 + (x1 - x0) * .2, (y0 + y1) / 2), (x0 + (x1 - x0) * .8, (y0 + y1) / 2)
+
+
+def changed(before, after, box):
+    x0, y0, x1, y1 = map(round, box)
+    return sum(max(abs(a - b) for a, b in zip(pixel(before, x, y), pixel(after, x, y))) >= CHANGED_LEVELS
+               for y in range(y0, y1, 2) for x in range(x0, x1, 2)) >= CHANGED_PIXELS
 
 
 def density_of(text):
@@ -210,7 +239,7 @@ def geometry(width, height, density):
     dp = density / 160
     canvas = {"stroke": (width * .5, height * .55, width * .18, height * .18), "pan": (width * .5, height * .55, width * .08, width * .07)}
     if min(width, height) / dp >= TABLET_MIN_DP:
-        return canvas | {"hover": (150 * dp, 32 * dp, 100 * dp, 6 * dp), "menu": (138 * dp, 32 * dp)}
+        return canvas | {"hover": (150 * dp, TOOLBAR_DP * dp, 100 * dp, 6 * dp), "menu": (138 * dp, TOOLBAR_DP * dp)}
     if width > height:
         return canvas | {"hover": (72 * dp, 198 * dp, 3 * dp, 95 * dp), "menu": (72 * dp, 148 * dp)}
     raise SystemExit(f"The phone layout is mapped in landscape only; turn the {width}x{height} phone to landscape")
@@ -220,12 +249,18 @@ def numbers(values):
     return " ".join(f"{value:.0f}" for value in values)
 
 
-def gestures(shape, journeys=JOURNEYS.values()):
+def slider_gesture(step, controls):
+    low, high = slider_ends(controls[step])
+    return {"id": step, "helper": "touch", "arguments": f"drag {numbers(high + low)} {DRAG_SECONDS}", "mark": "drag", "slider": (low, high), "times": DRAGS}
+
+
+def gestures(shape, journeys=JOURNEYS.values(), controls=None):
     return [gesture for gesture in
             [{"id": "draw.pen", "helper": "pen", "arguments": f"{numbers(shape['stroke'])} stroke 1 {STROKE_SECONDS}", "mark": "stroke", "undo": True},
              {"id": "ui.hover", "helper": "pen", "arguments": f"{numbers(shape['hover'])} hover 1 {HOVER_SECONDS}", "mark": "hover"},
              {"id": "nav.pan", "helper": "touch", "arguments": f"pan {numbers(shape['pan'])} {PAN_SECONDS}", "mark": "pan"},
-             {"id": "ui.menu", "helper": "touch", "arguments": f"tap {numbers(shape['menu'])}", "mark": "tap", "screenshot": "menu.png"}]
+             {"id": "ui.menu", "helper": "touch", "arguments": f"tap {numbers(shape['menu'])}", "mark": "tap", "screenshot": "menu.png"},
+             *(slider_gesture(step, controls) for step in SLIDERS if step in journeys)]
             if gesture["id"] in journeys]
 
 
@@ -286,7 +321,18 @@ class Tablet:
         self.require_focus(app_id, f"after {when}")
         return marks
 
+    def control(self, app_id, label):
+        for _ in range(TREE_TRIES):
+            self.require_focus(app_id, f"finding {label}")
+            self.shell(f"uiautomator dump {REMOTE_TREE}")
+            box = control_box(self.shell(f"cat {REMOTE_TREE}"), label)
+            if box:
+                return box
+            self.sleep(1)
+        raise RuntimeError(f"{app_id} shows no {label} control")
+
     def launch(self, app_id):
+        self.reset_stats()
         output = self.shell(f"am start -W -n {app_id}/{ACTIVITY} --es capy_storage_dir /data/user/0/{app_id}/{STORAGE}")
         if "Status: ok" not in output:
             raise RuntimeError(f"{app_id} did not start: {output.strip()[:300]}")
@@ -295,9 +341,9 @@ class Tablet:
         presented = idle = 0
         deadline = self.clock() + READY_TIMEOUT_S
         while self.clock() < deadline:
-            self.reset_stats()
             self.sleep(1)
             frames = app_frames(self.read_stats(), uid)
+            self.reset_stats()
             presented += frames
             idle = idle + 1 if frames <= READY_IDLE_FRAMES else 0
             if presented >= READY_MIN_FRAMES and idle >= READY_IDLE_SECONDS:
@@ -310,25 +356,33 @@ class Tablet:
     def keep_storage(self, app_id):
         self.shell(f"run-as {app_id} sh -c 'rm -rf {START} && cp -a {STORAGE} {START}'")
 
+    def empty_storage(self, app_id):
+        self.shell(f"run-as {app_id} rm -rf {STORAGE}")
+
     def restore_storage(self, app_id):
         self.shell(f"run-as {app_id} sh -c 'rm -rf {STORAGE} && cp -a {START} {STORAGE}'")
 
 
 def opened(tablet, entry, density):
     tablet.launch(entry["app_id"])
-    tablet.wait_ready(entry["uid"], entry["app_id"])
-    image = tablet.capture(entry["app_id"], "after launch")
+    settled = False
+    while not settled:
+        tablet.wait_ready(entry["uid"], entry["app_id"])
+        image = tablet.capture(entry["app_id"], "after launch")
+        settled = not launch_cover(image, density) and app_frames(tablet.read_stats(), entry["uid"]) <= READY_IDLE_FRAMES
     return image, geometry(image[0], image[1], density)
 
 
 def prepare(tablet, entry, density):
     app_id = entry["app_id"]
+    tablet.empty_storage(app_id)
     image, shape = opened(tablet, entry, density)
     if not on_paper(image, shape):
         print(f"creating a Sketch drawing in {app_id}'s private storage", flush=True)
         tablet.inject(app_id, "pen", "0 0 0 0 new", "New drawing")
-        tablet.sleep(SETTLE_S)
-        tablet.inject(app_id, "touch", "tap {} {}".format(*appeared_button(image, tablet.capture(app_id, "New drawing"))), "Create")
+        create = tablet.control(app_id, CREATE_BUTTON)
+        tablet.reset_stats()
+        tablet.inject(app_id, "touch", f"tap {numbers(middle(create))}", CREATE_BUTTON)
         tablet.wait_ready(entry["uid"], app_id)
         tablet.stop(app_id)
         image, shape = opened(tablet, entry, density)
@@ -336,6 +390,47 @@ def prepare(tablet, entry, density):
             raise RuntimeError(f"{app_id} did not reopen its new drawing on blank paper")
     tablet.stop(app_id)
     tablet.keep_storage(app_id)
+
+
+def locate(tablet, entry, density):
+    app_id = entry["app_id"]
+    opened(tablet, entry, density)
+    controls = {"ui.size_slider": tablet.control(app_id, SLIDERS["ui.size_slider"]), LAYERS_BUTTON: tablet.control(app_id, LAYERS_BUTTON)}
+    tablet.inject(app_id, "touch", f"tap {numbers(middle(controls[LAYERS_BUTTON]))}", LAYERS_BUTTON)
+    tablet.sleep(SETTLE_S)
+    controls["layers.opacity"] = tablet.control(app_id, SLIDERS["layers.opacity"])
+    tablet.stop(app_id)
+    return controls
+
+
+def stack_layers(tablet, app_id, shape, controls):
+    cx, cy, rx, ry = shape["stroke"]
+    low, high = slider_ends(controls["ui.size_slider"])
+    tablet.inject(app_id, "touch", f"swipe {numbers(low + high)} {SETTLE_S * 1000:.0f}", "large brush")
+    for index in range(LAYERS):
+        if index:
+            tablet.inject(app_id, "pen", "0 0 0 0 layer", "New layer")
+        reach = 1 + index * LAYER_GROWTH
+        tablet.inject(app_id, "pen", f"{numbers((cx, cy, rx * reach, ry * reach))} stroke 1 1", f"stroke on layer {index + 1}")
+    tablet.inject(app_id, "touch", f"tap {numbers(middle(controls[LAYERS_BUTTON]))}", LAYERS_BUTTON)
+    tablet.sleep(SETTLE_S)
+
+
+def prime_slider(tablet, app_id, gesture, controls, shape, shot_dir):
+    step, (low, high) = gesture["id"], gesture["slider"]
+    tablet.inject(app_id, "touch", f"tap {numbers(low)}", f"{step} low")
+    tablet.sleep(SETTLE_S)
+    tablet.screenshot(shot_dir / f"{step}-low.png")
+    before = tablet.capture(app_id, f"{step} low")
+    tablet.inject(app_id, "touch", f"swipe {numbers(low + high)} {PRIME_SECONDS * 1000}", f"{step} priming drag")
+    tablet.sleep(SETTLE_S)
+    tablet.screenshot(shot_dir / f"{step}-high.png")
+    after = tablet.capture(app_id, f"{step} high")
+    if not changed(before, after, controls[step]):
+        raise RuntimeError(f"{step} did not move its thumb; see {shot_dir}")
+    cx, cy, rx, ry = shape["stroke"]
+    if step == "layers.opacity" and not changed(before, after, (cx - rx * 2, cy - ry, cx, cy + ry)):
+        raise RuntimeError(f"{step} did not change the canvas; see {shot_dir}")
 
 
 def measure(tablet, entry, shot_dir, density, journeys=JOURNEYS.values()):
@@ -350,20 +445,26 @@ def measure(tablet, entry, shot_dir, density, journeys=JOURNEYS.values()):
     tablet.inject(app_id, "pen", undo_arguments(shape), "priming undo")
     tablet.sleep(2)
     steps = []
-    for gesture in gestures(shape, journeys):
-        tablet.reset_stats()
-        marks = tablet.inject(app_id, gesture["helper"], gesture["arguments"], gesture["id"])
-        begin, end = marks.get(f"{gesture['mark']}_start"), marks.get(f"{gesture['mark']}_end")
-        if gesture.get("screenshot"):
-            tablet.sleep(SETTLE_S)
-            tablet.screenshot(shot_dir / gesture["screenshot"])
-            tablet.inject(app_id, gesture["helper"], gesture["arguments"], f"{gesture['id']} close")
-            tablet.sleep(1)
-        if begin is None or end is None:
-            raise RuntimeError(f"{gesture['id']} reported no start and end marks")
-        window_ms = None if gesture.get("screenshot") else (end - begin) / 1e6
-        steps.append({"id": gesture["id"], "status": "ok", "begin_ns": begin, "end_ns": end,
-                      "reported": reported(tablet.read_stats(), uid, window_ms)})
+    for gesture in gestures(shape, journeys, entry.get("controls")):
+        if gesture["id"] == "layers.opacity":
+            stack_layers(tablet, app_id, shape, entry["controls"])
+        if gesture.get("slider"):
+            prime_slider(tablet, app_id, gesture, entry["controls"], shape, shot_dir)
+        spans, parts = [], []
+        for _ in range(gesture.get("times", 1)):
+            tablet.reset_stats()
+            marks = tablet.inject(app_id, gesture["helper"], gesture["arguments"], gesture["id"])
+            begin, end = marks.get(f"{gesture['mark']}_start"), marks.get(f"{gesture['mark']}_end")
+            if gesture.get("screenshot"):
+                tablet.sleep(SETTLE_S)
+                tablet.screenshot(shot_dir / gesture["screenshot"])
+                tablet.inject(app_id, gesture["helper"], gesture["arguments"], f"{gesture['id']} close")
+                tablet.sleep(1)
+            if begin is None or end is None:
+                raise RuntimeError(f"{gesture['id']} reported no start and end marks")
+            spans.append((begin, end))
+            parts.append(reported(tablet.read_stats(), uid, None if gesture.get("screenshot") else (end - begin) / 1e6))
+        steps.append({"id": gesture["id"], "status": "ok", "begin_ns": spans[0][0], "end_ns": spans[-1][1], "reported": pooled(parts)})
         if gesture.get("undo"):
             tablet.sleep(1)
             tablet.inject(app_id, "pen", undo_arguments(shape), "undo")
@@ -371,13 +472,17 @@ def measure(tablet, entry, shot_dir, density, journeys=JOURNEYS.values()):
     return steps, (width, height)
 
 
+def thermal_status(tablet):
+    status = re.search(r"Thermal Status: (\d+)", tablet.shell("dumpsys thermalservice | grep 'Thermal Status'"))
+    return int(status[1]) if status else None
+
+
 def display_state(tablet):
     size, density = tablet.shell("wm size"), tablet.shell("wm density")
     scale = tablet.shell("settings get system font_scale").strip()
-    thermal = re.search(r"Thermal Status: (\d+)", tablet.shell("dumpsys thermalservice | grep 'Thermal Status'"))
     return {"wm_size": size.strip(), "wm_density": density.strip(), "font_scale": scale, "density": density_of(density),
             "overrides": "Override" in size + density or scale not in ("null", "", "1", "1.0"),
-            "thermal_status": int(thermal[1]) if thermal else None}
+            "thermal_status": thermal_status(tablet)}
 
 
 def owned(app_id, base):
@@ -407,6 +512,8 @@ def session(adb, record, device_dir, base, sleep=time.sleep, clock=time.monotoni
         for entry in entries.values():
             print(f"warm-up launch of {entry['label']}", flush=True)
             prepare(tablet, entry, state["density"])
+            if set(SLIDERS) & set(record["journeys"]):
+                entry["controls"] = locate(tablet, entry, state["density"])
         for order in record["order"]:
             entry = entries[order["version"]]
             out = Path(device_dir) / entry["label"] / f"pass-{order['pass']}"
@@ -416,10 +523,12 @@ def session(adb, record, device_dir, base, sleep=time.sleep, clock=time.monotoni
             tablet.restore_storage(entry["app_id"])
             sleep(1)
             print(f"{entry['label']} pass {order['pass']}", flush=True)
+            thermal = thermal_status(tablet)
             steps, size = measure(tablet, entry, out, state["density"], record["journeys"])
             (out / "pass.json").write_text(json.dumps(
                 {"host": "android", "device": record["device"], "commit": entry["commit"], "build": entry["apk_sha256"][:12], "app_id": entry["app_id"],
                  "tier": tier, "refresh_hz": hz, "pass": order["pass"], "cold": False, "frames_evidence": EVIDENCE, "display": state,
+                 "thermal_status": [thermal, thermal_status(tablet)],
                  "screen": list(size), "steps": steps}, indent=1) + "\n")
             tablet.stop(entry["app_id"])
     finally:
@@ -429,7 +538,7 @@ def session(adb, record, device_dir, base, sleep=time.sleep, clock=time.monotoni
         if not record["keep_installed"]:
             for entry in entries.values():
                 adb("uninstall", entry["app_id"], check=False)
-        adb("shell", f"rm -f {REMOTE_DEX}", check=False)
+        adb("shell", f"rm -f {REMOTE_DEX} {REMOTE_TREE}", check=False)
 
 
 def real_adb(*args, binary=False, check=True):

@@ -10,7 +10,7 @@ APP = "art.capycanvas.cc9_benchtools_main"
 OTHER = "art.capycanvas.cc9_benchtools_base"
 UID = 11605
 PNG = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (2880).to_bytes(4, "big") + (1800).to_bytes(4, "big")
-PAPER, GREY, INK, ACCENT = (244, 241, 234), (233, 233, 233), (30, 30, 30), (52, 130, 228)
+PAPER, GREY, INK = (244, 241, 234), (233, 233, 233), (30, 30, 30)
 
 
 def raw(width, height, fill=PAPER, boxes=(), header=16):
@@ -21,7 +21,14 @@ def raw(width, height, fill=PAPER, boxes=(), header=16):
     return width.to_bytes(4, "little") + height.to_bytes(4, "little") + (1).to_bytes(4, "little") + bytes(header - 12) + bytes(rgba)
 
 
-TABLET = raw(1280, 800)
+TOOLBAR = (INK, 100, 20, 400, 60)
+COVER, DISSOLVE = raw(1280, 800, GREY), raw(1280, 800, (200, 200, 200), [TOOLBAR])
+TABLET = raw(1280, 800, boxes=[TOOLBAR])
+SLID = raw(1280, 800, boxes=[TOOLBAR, (INK, 20, 150, 50, 170), (INK, 1000, 100, 1100, 120), (INK, 500, 400, 560, 460)])
+CONTROLS = {"ui.size_slider": (20, 100, 50, 300), "Layers panel": (1140, 10, 1180, 50), "layers.opacity": (960, 100, 1240, 120)}
+TREE = '<hierarchy><node content-desc="Brush size" text="" bounds="[20,100][50,300]" /><node content-desc="" text="Layers panel" bounds="[1140,10][1180,50]" />' \
+    '<node content-desc="Brush opacity" text="" bounds="[20,320][50,520]" /><node content-desc="Opacity" text="" bounds="[960,100][1240,120]" />' \
+    '<node content-desc="Create" text="" bounds="[940,620][1020,660]" /></hierarchy>'
 
 
 def histogram(name, buckets):
@@ -148,6 +155,15 @@ class ParsingTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "landscape"):
             bench_android.geometry(1080, 2280, 420)
 
+    def test_a_control_is_found_by_its_exact_name(self):
+        named = [*bench_android.SLIDERS.items(), (bench_android.LAYERS_BUTTON, bench_android.LAYERS_BUTTON)]
+        self.assertEqual({step: bench_android.control_box(TREE, label) for step, label in named}, CONTROLS)
+        self.assertIsNone(bench_android.control_box(TREE, "Brush"))
+
+    def test_a_slider_sweeps_the_middle_of_its_longer_side(self):
+        self.assertEqual(bench_android.slider_ends((20, 100, 50, 300)), ((35, 260), (35, 140)))
+        self.assertEqual(bench_android.slider_ends((960, 100, 1240, 120)), ((1016, 110), (1184, 110)))
+
     def test_raw_captures_with_either_header_give_their_pixels(self):
         for header in (12, 16):
             image = bench_android.raw_image(raw(4, 2, boxes=[(INK, 1, 1, 2, 2)], header=header))
@@ -164,13 +180,6 @@ class ParsingTest(unittest.TestCase):
         self.assertFalse(bench_android.on_paper(bench_android.raw_image(retained), shape))
         self.assertFalse(bench_android.on_paper(bench_android.raw_image(raw(1280, 800, GREY)), shape))
 
-    def test_the_button_that_appears_is_found_and_one_already_shown_is_not(self):
-        gallery = bench_android.raw_image(raw(320, 200, GREY, [(ACCENT, 280, 4, 316, 20)]))
-        dialog = bench_android.raw_image(raw(320, 200, GREY, [(ACCENT, 280, 4, 316, 20), (ACCENT, 200, 160, 240, 180)]))
-        self.assertEqual(bench_android.appeared_button(gallery, dialog), (220, 168))
-        with self.assertRaisesRegex(RuntimeError, "no Create button"):
-            bench_android.appeared_button(gallery, gallery)
-
 
 class JourneysTest(unittest.TestCase):
     shape = bench_android.geometry(2880, 1800, 320)
@@ -182,6 +191,10 @@ class JourneysTest(unittest.TestCase):
     def test_a_subset_keeps_the_journey_order(self):
         ids = [gesture["id"] for gesture in bench_android.gestures(self.shape, [bench_android.JOURNEYS[name] for name in ("menu", "pen")])]
         self.assertEqual(ids, ["draw.pen", "ui.menu"])
+
+    def test_a_slider_drag_starts_where_its_priming_sweep_ended(self):
+        size, = bench_android.gestures(self.shape, ["ui.size_slider"], CONTROLS)
+        self.assertEqual((size["arguments"], size["mark"]), ("drag 35 140 35 260 6", "drag"))
 
     def test_journeys_must_be_known(self):
         args = bench_android.parse(["run", "--device", "huion", "--versions", "a,b", "--journeys", "pen,menu"])
@@ -200,26 +213,36 @@ class JourneysTest(unittest.TestCase):
 
 
 class FakeAdb:
+    slides = True
+
     def __init__(self, focus, stats=None, screens=()):
         self.focus, self.moving_stats, self.calls = list(focus), stats or dump([layer("bbq-wrapper#1", UID, 40, {8: 39}, {12: 40})]), []
         self.screens = list(screens)
-        self.moved = False
+        self.moved = self.slid = False
         self.foreground = APP
 
     def __call__(self, *args, binary=False, check=True):
         self.calls.append(args)
         command = args[1] if args[0] == "shell" else ""
         if args[0] == "exec-out":
-            return PNG if "-p" in args else self.screens.pop(0) if self.screens else TABLET
+            if "-p" in args:
+                return PNG
+            screen = self.screens.pop(0) if self.screens else SLID if self.slid else TABLET
+            self.moved = screen in (COVER, DISSOLVE)
+            return screen
+        if command.startswith("cat "):
+            return TREE
         if "mCurrentFocus" in command:
             return f"mCurrentFocus=Window{{1 u0 {self.focus.pop(0) if self.focus else self.foreground}/x}}"
+        if "--timestats -clear" in command:
+            self.moved = False
         if "--timestats -dump" in command:
-            moved, self.moved = self.moved, False
-            return self.moving_stats if moved else dump([layer("bbq-wrapper#1", UID, 0)])
+            return self.moving_stats if self.moved else dump([layer("bbq-wrapper#1", UID, 0)])
         if "app_process" in command:
             self.moved = True
             words = command.split()[4:]
-            kind = next(word for word in ("stroke", "hover", "pan", "tap", "undo", "new") if word in words)
+            kind = next(word for word in ("stroke", "hover", "pan", "tap", "undo", "new", "layer", "swipe", "drag") if word in words)
+            self.slid = kind == "swipe" and self.slides
             return f"{kind}_start 1000000000\n{kind}_end 6000000000\n"
         if "am start" in command:
             self.moved = True
@@ -265,6 +288,13 @@ class ForegroundGuardTest(unittest.TestCase):
         with self.assertRaisesRegex(bench_android.Stray, "after stroke: com.android.systemui"):
             tablet(adb).inject(APP, "pen", "1 2 3 4 stroke 1 6", "stroke")
 
+    def test_a_control_the_app_never_shows_stops_the_run(self):
+        adb = FakeAdb([])
+        self.assertEqual(tablet(adb).control(APP, "Opacity"), CONTROLS["layers.opacity"])
+        with self.assertRaisesRegex(RuntimeError, "shows no Flow control"):
+            tablet(adb).control(APP, "Flow")
+        self.assertEqual(adb.commands("app_process"), [])
+
     def test_a_missing_focus_is_retried_then_refused(self):
         replies = ["mCurrentFocus=null"] * bench_android.FOCUS_TRIES
         quiet = tablet(FakeAdb([]))
@@ -275,7 +305,7 @@ class ForegroundGuardTest(unittest.TestCase):
 
 
 class MeasureTest(unittest.TestCase):
-    entry = {"app_id": APP, "uid": UID, "label": "main"}
+    entry = {"app_id": APP, "uid": UID, "label": "main", "controls": CONTROLS}
 
     def test_the_launch_screenshot_comes_before_the_first_input_and_every_input_is_guarded(self):
         adb = FakeAdb([])
@@ -284,7 +314,7 @@ class MeasureTest(unittest.TestCase):
             self.assertTrue((Path(directory) / "launch.png").is_file())
             self.assertTrue((Path(directory) / "menu.png").is_file())
         self.assertEqual(size, (2880, 1800))
-        self.assertEqual([step["id"] for step in steps], ["draw.pen", "ui.hover", "nav.pan", "ui.menu"])
+        self.assertEqual([step["id"] for step in steps], ["draw.pen", "ui.hover", "nav.pan", "ui.menu", "ui.size_slider", "layers.opacity"])
         injections = adb.commands("app_process")
         self.assertLess(adb.commands("screencap")[0], injections[0])
         for index in injections:
@@ -305,8 +335,26 @@ class MeasureTest(unittest.TestCase):
             steps, _ = bench_android.measure(tablet(FakeAdb([])), self.entry, directory, 180, ["ui.menu"])
         self.assertEqual([step["id"] for step in steps], ["ui.menu"])
 
+    def test_layer_opacity_is_dragged_over_eight_painted_layers(self):
+        adb = FakeAdb([])
+        with tempfile.TemporaryDirectory() as directory:
+            steps, _ = bench_android.measure(tablet(adb), self.entry, directory, 180, ["layers.opacity"])
+        inputs = [adb.calls[index][1].split()[4:] for index in adb.commands("app_process")][2:]
+        self.assertEqual(inputs[0][0], "swipe")
+        self.assertEqual([next(word for word in ("layer", "stroke") if word in words) for words in inputs[1:16]], ["stroke"] + ["layer", "stroke"] * 7)
+        self.assertEqual([words[0] for words in inputs[16:]], ["tap", "tap", "swipe", "drag", "drag", "drag"])
+        self.assertEqual(steps[0]["reported"]["fps"]["samples"], [[40, 5000.0]] * 3)
+        self.assertEqual(steps[0]["reported"]["gap_longest_ms"]["samples"], [8] * 3)
+
+    def test_a_slider_that_does_not_move_stops_before_it_is_measured(self):
+        adb = FakeAdb([])
+        adb.slides = False
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "ui.size_slider did not move its thumb"):
+            bench_android.measure(tablet(adb), self.entry, directory, 180, ["ui.size_slider"])
+        self.assertEqual(adb.commands(" drag "), [])
+
     def test_a_launch_away_from_blank_paper_stops_before_any_input(self):
-        adb = FakeAdb([], screens=[raw(1280, 800, GREY)])
+        adb = FakeAdb([], screens=[raw(1280, 800, GREY, [TOOLBAR])])
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "blank paper"):
             bench_android.measure(tablet(adb), self.entry, directory, 180)
         self.assertEqual(adb.commands("app_process"), [])
@@ -314,8 +362,7 @@ class MeasureTest(unittest.TestCase):
 
 class PrepareTest(unittest.TestCase):
     entry = {"app_id": APP, "uid": UID, "label": "main"}
-    gallery = raw(1280, 800, GREY, [(ACCENT, 1180, 10, 1270, 40)])
-    dialog = raw(1280, 800, GREY, [(ACCENT, 1180, 10, 1270, 40), (ACCENT, 940, 620, 1020, 660)])
+    gallery = raw(1280, 800, GREY, [TOOLBAR])
 
     def test_a_drawing_already_on_paper_is_kept_without_input(self):
         adb = FakeAdb([])
@@ -324,20 +371,28 @@ class PrepareTest(unittest.TestCase):
         self.assertIn(f"run-as {APP} sh -c 'rm -rf files/capy-bench-start && cp -a files/capy-bench files/capy-bench-start'", adb.calls[-1])
         self.assertIn(f"--es capy_storage_dir /data/user/0/{APP}/files/capy-bench", adb.calls[adb.commands("am start")[0]][1])
 
+    def test_a_launch_cover_is_waited_out(self):
+        adb = FakeAdb([], screens=[COVER, COVER, DISSOLVE])
+        bench_android.prepare(tablet(adb), self.entry, 180)
+        self.assertEqual(adb.commands("app_process"), [])
+        self.assertEqual(len(adb.commands("am start")), 1)
+
     def test_an_app_that_opens_elsewhere_creates_a_drawing_then_reopens_it_on_paper(self):
-        adb = FakeAdb([], screens=[self.gallery, self.dialog, TABLET])
+        adb = FakeAdb([], screens=[self.gallery, TABLET])
         bench_android.prepare(tablet(adb), self.entry, 180)
         new, create = (adb.calls[index][1] for index in adb.commands("app_process"))
         self.assertTrue(new.endswith("AndroidPenMotion 0 0 0 0 new"))
         self.assertTrue(create.endswith("AndroidTouchMotion tap 980 640"))
         self.assertEqual(len(adb.commands("am start")), 2)
-        self.assertLess(adb.commands("am start")[1], adb.commands("run-as")[0])
+        emptied, kept = adb.commands("run-as")
+        self.assertLess(emptied, adb.commands("am start")[0])
+        self.assertLess(adb.commands("am start")[1], kept)
 
     def test_a_new_drawing_that_does_not_reopen_on_paper_stops_the_run(self):
-        adb = FakeAdb([], screens=[self.gallery, self.dialog, self.gallery])
+        adb = FakeAdb([], screens=[self.gallery, self.gallery])
         with self.assertRaisesRegex(RuntimeError, "did not reopen"):
             bench_android.prepare(tablet(adb), self.entry, 180)
-        self.assertEqual(adb.commands("run-as"), [])
+        self.assertEqual(adb.commands("cp -a"), [])
 
 
 class SessionTest(unittest.TestCase):
@@ -385,11 +440,11 @@ class SessionTest(unittest.TestCase):
         adb = self.adb_for()
         with tempfile.TemporaryDirectory() as directory:
             self.run_session(adb, self.record(directory), Path(directory) / "huion")
-        storage = [" ".join(adb.calls[index]) for index in adb.commands("run-as")]
+        storage = [" ".join(adb.calls[index]) for index in adb.commands("cp -a")]
         self.assertEqual([("capy-bench-start &&" in command, command.split()[2]) for command in storage],
                          [(True, f"{OTHER}_a"), (True, f"{OTHER}_b"), (False, f"{OTHER}_a"), (False, f"{OTHER}_b")])
         launches = adb.commands("am start")
-        for restore in adb.commands("run-as")[2:]:
+        for restore in adb.commands("cp -a")[2:]:
             self.assertTrue(any(restore < launch for launch in launches))
 
     def test_timestats_are_enabled_and_own_apps_removed_when_a_run_stops(self):

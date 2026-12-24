@@ -9,6 +9,7 @@ public final class AndroidTouchMotion {
     private static final int TAP_MS = 60;
     private static final float TOUCH_SIZE = 0.05f;
     private static final double PAN_TURNS_PER_SECOND = 0.5;
+    private static final float DRAG_SWEEPS_PER_SECOND = 2;
 
     private final Object input;
     private final Method inject;
@@ -77,6 +78,20 @@ public final class AndroidTouchMotion {
         mark("swipe_end");
     }
 
+    private void drag(float x0, float y0, float x1, float y1, int seconds) throws Exception {
+        long down = SystemClock.uptimeMillis();
+        send(down, MotionEvent.ACTION_DOWN, new float[][] {{x0, y0}});
+        mark("drag_start");
+        for (int tick = 1; tick <= seconds * 1000 / TICK_MS; tick++) {
+            long delay = down + (long) tick * TICK_MS - SystemClock.uptimeMillis();
+            if (delay > 0) SystemClock.sleep(delay);
+            float t = 1 - Math.abs(1 - (SystemClock.uptimeMillis() - down) / 1000f * DRAG_SWEEPS_PER_SECOND % 2);
+            send(down, MotionEvent.ACTION_MOVE, new float[][] {{x0 + (x1 - x0) * t, y0 + (y1 - y0) * t}});
+        }
+        mark("drag_end");
+        send(down, MotionEvent.ACTION_UP, new float[][] {{x0, y0}});
+    }
+
     private void pan(float cx, float cy, float gap, float reach, int seconds) throws Exception {
         long down = SystemClock.uptimeMillis();
         float[][] points = {{cx - gap, cy}, {cx + gap, cy}};
@@ -104,9 +119,11 @@ public final class AndroidTouchMotion {
             case "tap": touch.tap(Float.parseFloat(args[1]), Float.parseFloat(args[2])); break;
             case "swipe": touch.swipe(Float.parseFloat(args[1]), Float.parseFloat(args[2]), Float.parseFloat(args[3]),
                 Float.parseFloat(args[4]), Integer.parseInt(args[5])); break;
+            case "drag": touch.drag(Float.parseFloat(args[1]), Float.parseFloat(args[2]), Float.parseFloat(args[3]),
+                Float.parseFloat(args[4]), Integer.parseInt(args[5])); break;
             case "pan": touch.pan(Float.parseFloat(args[1]), Float.parseFloat(args[2]), Float.parseFloat(args[3]),
                 Float.parseFloat(args[4]), Integer.parseInt(args[5])); break;
-            default: throw new IllegalArgumentException("tap x y | swipe x0 y0 x1 y1 ms | pan cx cy gap reach seconds");
+            default: throw new IllegalArgumentException("tap x y | swipe x0 y0 x1 y1 ms | drag x0 y0 x1 y1 seconds | pan cx cy gap reach seconds");
         }
     }
 }

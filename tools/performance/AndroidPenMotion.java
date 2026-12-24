@@ -65,7 +65,7 @@ public final class AndroidPenMotion {
         mark(name + "_end");
     }
     public static void main(String[] args) throws Exception {
-        if (args.length < 5 || args.length > 7) throw new IllegalArgumentException("centerX centerY radiusX radiusY [workflow|hover|stroke|undo|redo|new] [turnsPerSecond] [strokeSeconds]");
+        if (args.length < 5 || args.length > 7) throw new IllegalArgumentException("centerX centerY radiusX radiusY [workflow|hover|stroke|undo|redo|new|layer] [turnsPerSecond] [strokeSeconds]");
         double hz = args.length > 5 ? Double.parseDouble(args[5]) : 1;
         int seconds = args.length > 6 ? Integer.parseInt(args[6]) : 10;
         if (!(hz > 0 && hz <= 2 && seconds >= 1 && seconds <= 300)) throw new IllegalArgumentException("Invalid rate/duration");
@@ -77,6 +77,7 @@ public final class AndroidPenMotion {
             case "undo": p.chord("undo", KeyEvent.KEYCODE_Z, false); break;
             case "redo": p.chord("redo", KeyEvent.KEYCODE_Z, true); break;
             case "new": p.chord("new", KeyEvent.KEYCODE_N, false); break;
+            case "layer": p.chord("layer", KeyEvent.KEYCODE_N, true); break;
             case "workflow":
                 p.motion("hover_before", true, 5, 1); SystemClock.sleep(2000);
                 p.motion("stroke", false, seconds, hz); SystemClock.sleep(3000);
