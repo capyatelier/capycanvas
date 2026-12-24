@@ -1215,6 +1215,40 @@ fn a_zoomed_view_asks_for_no_frames_while_its_photo_waits_for_a_shader() {
 }
 
 #[test]
+fn a_pasted_photo_is_drawn_whole_while_it_waits_to_be_moved() {
+    let (extent,size)=([2560,1440],[2400,1400]);
+    for (zoom,window) in [(0.75,[1920,1080]),(1.,[1280,720])] {
+        let mut doc=document_at(extent);let ink=doc.scene().order()[0];
+        let [x,y]=std::array::from_fn(|axis|(window[axis] as f32-extent[axis] as f32*zoom)/2.);
+        let view=layer_render::ViewState {width_px:window[0],height_px:window[1],document_to_surface:[zoom,0.,0.,zoom,x,y]};
+        let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (signal,woken)=std::sync::mpsc::channel();
+        r.set_preparation_wake(Arc::new(move||{let _=signal.send(());}));
+        let settle=|r:&mut WgpuRasterizer,doc:&Document,first:bool| {
+            let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
+            let mut frame=FramePacket {view,composite_all:first,reset_layers:first,..packet(doc.scene(),extent)};
+            loop {
+                crate::test_support::submit_ready(r,frame).unwrap();crate::test_support::complete(r);
+                (frame.composite_all,frame.reset_layers)=(false,false);
+                if !frame_demanded(r,view,&woken,deadline,"a pasted photo") {break;}
+            }
+        };
+        settle(&mut r,&doc,true);
+        let photo=ImageObject::new(layer_core::authored::Image::new(rgba8_source(size,|x,y|[(y%251) as u8,90,(x%239) as u8,160])));
+        let object=doc.artwork.objects.insert(PortableId::random(),photo).unwrap();
+        let placed=Occurrence {offset:[80,20],..Occurrence::new(OccurrenceContent::Objects(object),"Photo")};
+        let above=doc.artwork.occurrences.insert(PortableId::random(),placed).unwrap();
+        set_root_entries(&mut doc,vec![ink,above]);
+        layer_render::CanvasRenderer::prepare_moving_layer(&mut r,Some(above));
+        settle(&mut r,&doc,false);
+        assert!(r.display_published(),"zoom {zoom}: the view shows the whole photo");
+        let overview=r.scale_display.as_ref().unwrap().overview.as_deref();
+        assert_eq!(overview.map(|overview|overview.current_picture().is_some()),(zoom==1.).then_some(true),
+            "zoom {zoom}: the picture that fills in while the view scrolls shows the photo too");
+    }
+}
+
+#[test]
 fn a_selected_layer_leaves_no_display_demand_that_its_frames_never_attempt() {
     for objects in [false,true] {
         let mut doc=document_at([1537,1025]);let extent=doc.composition().size;
