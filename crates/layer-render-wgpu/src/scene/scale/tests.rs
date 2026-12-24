@@ -1272,7 +1272,7 @@ fn offset_sources_and_masks_compose_in_document_scale_and_keep_exact_queries() {
                 assert_eq!(cache.plan.level, level);
 
                 let error = quality(&display_pixels(&r), &pixels(&exact, crate::test_support::document_texture(&exact)), cache.plan, cache.texture().format());
-                assert!(error[0] < 0.004 && error[1] < 0.04, "pose={pose} level={level}: {error:?}");
+                assert!(error[0] < 0.004 && error[1] < 0.04 && error[2] < 0.14, "pose={pose} level={level}: {error:?}");
                 assert_presentation_mip(&r);
                 let actual = r.readback_srgb_rgba8().unwrap();
                 let expected = exact.readback_srgb_rgba8().unwrap();

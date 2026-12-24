@@ -2250,14 +2250,14 @@ impl Evaluator<'_> {
                 None=>return Err(GpuRasterError::Invariant("a cell reads a source page its declaration does not cover")),
             }
         }
+        let side=1<<plan_level;
+        let whole_texels=|bounds|display_mips::Plan::window(plan.extent,plan.level,paint_transform::aligned(bounds,side,plan.extent));
         let (view,plan,slot)=if inputs.len()==1 && !unwritten {
             let (_,image,_)=inputs.pop().unwrap();
             self.unit.reads.push(image.clone());
-            (image.view.clone(),image.plan,Some(Slot::Root))
+            (image.view.clone(),whole_texels(image.plan.bounds),Some(Slot::Root))
         } else {
-            let side=1<<plan_level;
-            let bounds=paint_transform::aligned(needed,side,plan.extent);
-            let plan=display_mips::Plan::window(plan.extent,plan.level,bounds);
+            let plan=whole_texels(needed);
             let slot=self.cache.allocate(self.r,plan)?;
             let view=self.cache.output[slot.index].view.clone();
             for (_,input,region) in inputs {
