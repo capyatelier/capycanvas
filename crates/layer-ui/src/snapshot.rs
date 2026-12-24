@@ -177,6 +177,7 @@ pub struct UiSnapshot {
     pub filter_trial_active: bool,
     pub change: UiChange,
     pub acked_action_seq: u64,
+    pub document_acked_action_seq: u64,
     pub workspace_ready: bool,
     pub fullscreen: bool,
     pub settings_open: bool,
@@ -498,6 +499,7 @@ impl UiSnapshot {
             filter_trial_active: false,
             change,
             acked_action_seq,
+            document_acked_action_seq: acked_action_seq,
             workspace_ready: state.workspace_ready,
             fullscreen: state.fullscreen,
             settings_open: state.settings_open,
@@ -692,6 +694,7 @@ impl UiSnapshot {
             document_id: self.document_id,
             change,
             acked_action_seq,
+            document_acked_action_seq: if doc_dirty { acked_action_seq } else { self.document_acked_action_seq },
             workspace_ready: state.workspace_ready,
             fullscreen: state.fullscreen,
             settings_open: state.settings_open,
@@ -1905,5 +1908,34 @@ mod tests {
         assert!(session.state().workspace.layout.panel_group(Panel::Waveform).is_none());
         assert_eq!(lookup(&snap3, ApplicationMenu::Window, Panel::Waveform), (Some(false), expect_show.clone()));
         assert_eq!(lookup(&snap3, ApplicationMenu::Primary, Panel::Waveform), (Some(false), expect_show));
+    }
+
+    #[test]
+    fn publish_delta_tracks_document_acked_action_seq_only_when_document_updates() {
+        let session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let snap0 = UiSnapshot::from_state(session.state(), all, 10);
+        assert_eq!(snap0.acked_action_seq, 10);
+        assert_eq!(snap0.document_acked_action_seq, 10);
+
+        let snap1 = snap0.publish_delta(session.state(), UiChange::default(), 11);
+        assert_eq!(snap1.acked_action_seq, 11);
+        assert_eq!(snap1.document_acked_action_seq, 10);
+
+        let cam = UiChange { regions: regions::CAMERA, ..Default::default() };
+        let snap2 = snap1.publish_delta(session.state(), cam, 12);
+        assert_eq!(snap2.acked_action_seq, 12);
+        assert_eq!(snap2.document_acked_action_seq, 10);
+
+        let doc = UiChange { regions: regions::DOCUMENT, ..Default::default() };
+        let snap3 = snap2.publish_delta(session.state(), doc, 13);
+        assert_eq!(snap3.acked_action_seq, 13);
+        assert_eq!(snap3.document_acked_action_seq, 13);
     }
 }

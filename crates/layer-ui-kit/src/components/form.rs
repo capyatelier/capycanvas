@@ -3135,6 +3135,8 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             }
             self.parent_scrolls.retain(|&(_, level, _)| level < depth);
             self.swipe = self.swipe.take().filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
+            let _ = self.sliders.cancel(|_, _, _| ());
+            let _ = self.sliders.discard_optimistic_where(|_| true);
         }
         if self.rail_page != rail_page {
             self.layer_scroll = page_scroll("form-layer", rail_page);
@@ -3981,6 +3983,24 @@ mod tests {
         assert_eq!(host.slider_value(7, 0.1), dragged);
         assert!(host.acknowledge(41));
         assert_eq!(host.slider_value(7, 0.5), 0.5, "once acknowledged the published value wins");
+    }
+
+    #[test]
+    fn switching_form_page_clears_optimistic_slider_values() {
+        let control = NumericControl::percent();
+        let mut host = FormHost::<u8>::default();
+        host.sync((10, 0), [], None, 13.);
+        let track = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let part = FormPart { item: 7, target: FormTarget::Slider };
+        let event = |phase, x| PointerEvent::mouse(ctk::MouseButton::Primary, phase, [x, 10.0], [200.0, 200.0], 1);
+        let _ = host.slide(Some((part, track, &control, 0.1)), &event(PointerPhase::Down, 10.0), || 40);
+        let _ = host.slide(None, &event(PointerPhase::Move, 75.0), || 40);
+        let released = host.slide(None, &event(PointerPhase::Up, 75.0), || 41).expect("the drag ends");
+        let dragged = match released.intents_iter().next() { Some(FormEvent::Slide(7, PointerPhase::Up, value)) => *value, other => panic!("{other:?}") };
+        assert_eq!(host.slider_value(7, 0.1), dragged);
+
+        host.sync((11, 0), [], None, 13.);
+        assert_eq!(host.slider_value(7, 0.1), 0.1, "a new form page must not inherit stale optimistic slider state");
     }
 
     #[test]
