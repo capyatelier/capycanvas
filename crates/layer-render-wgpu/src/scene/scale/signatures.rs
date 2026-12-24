@@ -543,13 +543,17 @@ impl Prepared {
         }
         Ok((ContentVersion::derive(name.0,&inputs),local))
     }
-    fn selected_placement(&self,node:&graph::Expression)->Result<Option<ContentStamp>,GpuRasterError> {
+    fn selected_placement(&self,node:&graph::Expression,reach:Option<(DocRect,u32)>)->Result<Option<ContentStamp>,GpuRasterError> {
         let scene=self.snapshot.scene.view();let mut name=Recipe::new();
         match node {
             graph::Expression::Source {id,..}=>name.add(&(scene.target_offset(*id),scene.target_extent(*id))),
             graph::Expression::Objects {content,..}=> {
                 let owner=content.owner();let handle=scene.object_handle(owner).ok_or(GpuRasterError::StaleExpression)?;
                 let key=super::super::objects::ObjectKey::new(scene,owner,handle);
+                if let Some((region,level))=reach {
+                    let bounds=super::super::objects::object_bounds(scene,&key);
+                    if super::super::object_spatial::sampled_bounds(bounds,key.nearest,level).intersect(region).is_empty() {return Ok(None);}
+                }
                 name.add(&(key.handle,key.affine,key.nearest));
             },
             graph::Expression::Vector {owner,..}|graph::Expression::VectorPreview {owner}|graph::Expression::VectorMotion {owner}=>
@@ -568,7 +572,7 @@ impl Prepared {
             self.memo.lock().unwrap().get(&child,Some(request)).unwrap_or_else(||{missing.borrow_mut().push(child);ContentVersion::derive(0,&[])})
         };
         let s=&self.snapshot;let scene=s.scene.view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(s.context,level,input_level,global));
-        if !source_chunk {name.add(&self.selected_placement(node)?);}
+        if !source_chunk {name.add(&self.selected_placement(node,(!global).then_some((region,input_level)))?);}
         match node.as_ref() {
             E::Color(color)=>name.add(&(0,color)),
             E::Source {id,frame,extent,outside,pigment_only,tone}=>{name.add(&(1,outside,pigment_only,tone));let frame=if source_chunk {SourceFrame {phase:frame.phase,shift:[0;2]}}else {*frame};let (version,local)=self.source_version(*id,frame,*extent,request,*pigment_only)?;inputs.push(version);read=Some((*id,local));},
@@ -600,7 +604,7 @@ impl Prepared {
                 name.add(&8);let mut footprint=region;let mut entire=global;
                 for (handle,_,flags) in chain {
                     let effect=scene.effect(*handle).ok_or(GpuRasterError::StaleExpression)?;let definition=s.effects.get(handle).ok_or(GpuRasterError::Invariant("effect signature definition is missing"))?;name.add(&(handle,flags,scene.visible(*handle)));inputs.push(definition.version.clone());entire|=definition.global;
-                    if !entire && !effect.program.passes.is_empty() {footprint=crate::effects::document_pass_regions(effect,footprint,input.support(scene,scene.composition().size,input_level),input_level).first().copied().ok_or(GpuRasterError::Invariant("effect footprint is missing"))?;}
+                    if !entire {footprint=crate::effects::read_region(effect,footprint,input_level).unwrap_or_else(||input.support(scene,scene.composition().size,input_level));}
                 }
                 inputs.push(child(input,footprint,entire));
                 for mask in masks {inputs.push(match mask {Some(mask)=>child(mask,region,global),None=>ContentVersion::derive(0,&[])});}
@@ -626,7 +630,7 @@ impl Prepared {
     fn authored_from_inputs(&self,node:&graph::Node)->Result<Authored,GpuRasterError> {
         let key=Expression(node.clone());if let Some(entry)=self.authored.lock().unwrap().get(&key) {return Ok(entry.clone());}
         let input=|node:&graph::Node|self.authored.lock().unwrap().get(&Expression(node.clone())).cloned().ok_or(GpuRasterError::Invariant("authored input is missing"));
-        use graph::Expression as E;let s=&self.snapshot;let scene=s.scene.view();let mut name=Recipe::new();name.add(&s.context);name.add(&self.selected_placement(node)?);let mut inputs=Vec::new();
+        use graph::Expression as E;let s=&self.snapshot;let scene=s.scene.view();let mut name=Recipe::new();name.add(&s.context);name.add(&self.selected_placement(node,None)?);let mut inputs=Vec::new();
         let mut reads:Arc<[SourceTarget]>=Arc::from([]);
         let mut child=|node:&graph::Node,inputs:&mut Vec<ContentVersion>|->Result<(),GpuRasterError> {let child=input(node)?;read_together(&mut reads,&child.reads);inputs.push(child.version);Ok(())};
         match node.as_ref() {
@@ -1811,7 +1815,7 @@ pub(super) mod tests {
         let before=prepared(&document);
         document.artwork.objects.get_mut(handle).unwrap().image=Image::new(layer_core::color::source::rgba8_source([8;2],|_,_|[90,80,70,255]));
         let after=prepared(&document);
-        assert_eq!(before.selected_placement(&node).unwrap(),after.selected_placement(&node).unwrap());
+        assert_eq!(before.selected_placement(&node,None).unwrap(),after.selected_placement(&node,None).unwrap());
         assert_eq!(version(&before,&node).matches(&version(&after,&node)),Some(false));
         assert_ne!(before.authored_revision(&node).unwrap(),after.authored_revision(&node).unwrap());
     }

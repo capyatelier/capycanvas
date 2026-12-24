@@ -51,12 +51,13 @@ impl Content {
     pub fn owner(&self)->OccurrenceHandle {self.0.owner}
     pub fn keys(&self)->Arc<[objects::ObjectKey]> {self.0.keys.clone()}
     pub fn bounds(&self)->DocRect {self.0.bounds}
-    pub fn bounds_at(&self,level:u32)->DocRect {if self.0.keys[0].nearest {self.bounds()} else {self.bounds().expand(2<<level)}}
+    pub fn bounds_at(&self,level:u32)->DocRect {sampled_bounds(self.bounds(),self.0.keys[0].nearest,level)}
     pub fn query_at(&self,window:DocRect,level:u32)->Vec<objects::ObjectKey> {
         if self.bounds_at(level).intersect(window).is_empty() {Vec::new()} else {self.0.keys.to_vec()}
     }
     pub fn len(&self)->usize {1}
 }
+pub(super) fn sampled_bounds(bounds:DocRect,nearest:bool,level:u32)->DocRect {if nearest {bounds} else {bounds.expand(2<<level)}}
 #[derive(Clone)]
 struct Layer {content:Content,_keys:Arc<KeyLease>,_entry:Arc<Charge>}
 #[derive(Default,Clone)]

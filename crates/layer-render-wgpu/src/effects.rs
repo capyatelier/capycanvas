@@ -126,6 +126,10 @@ pub(super) fn pass_input_support(effect: EffectView<'_>, pass: usize, input: Doc
     effect.program.passes.iter().take(pass).try_fold(input, |support, descriptor| Some(expanded(support, pass_expansion(effect, descriptor, 0)?)))
 }
 
+pub(super) fn read_region(effect: EffectView<'_>, output: DocRect, level: u32) -> Option<DocRect> {
+    effect.program.passes.iter().rev().try_fold(output, |region, pass| Some(expanded(region, pass_expansion(effect, pass, level)?)))
+}
+
 pub(super) fn document_pass_regions(effect: EffectView<'_>, output: DocRect, input: DocRect, level: u32) -> Vec<DocRect> {
     let mut regions = vec![output; effect.program.passes.len().max(1) + 1];
     for (index, pass) in effect.program.passes.iter().enumerate().rev() {

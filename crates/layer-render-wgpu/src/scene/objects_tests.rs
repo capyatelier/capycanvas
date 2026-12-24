@@ -455,18 +455,20 @@ fn object_damage_excludes_unchanged_children() {
 
 #[test]
 fn affine_edits_clear_vacated_bounds_and_keep_shared_source_residency() {
+    let extent = [1792, 256];
     let shared = image([16; 2], [255, 0, 0, 255]);
     let mut second = ImageObject::new(shared.clone());
     second.affine.0[4] = 48.;
-    let (mut doc, _, children) = document([768, 256], vec![ImageObject::new(shared), second]);
+    let (mut doc, _, children) = document(extent, vec![ImageObject::new(shared), second]);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     submit_ready(&mut r, packet(doc.scene(), doc.composition().size));
     let misses = r.source_cache_work()[1];
     for position in [96., 144., 192., 0.] {
-        doc.artwork.objects.get_mut(children[0]).unwrap().affine.0[4] = position;
+        doc.apply(doc.set_image_object_affine_edit(children[0], Affine64([1., 0., 0., 1., position, 0.])).unwrap()).unwrap();
         let work = r.metrics.composited_pixels;
         submit_ready(&mut r, packet(doc.scene(), doc.composition().size));
-        assert!(r.metrics.composited_pixels - work < 768 * 256, "object movement does not replay the full frame");
+        let redrawn = r.metrics.composited_pixels - work;
+        assert!(redrawn * 2 < u64::from(extent[0] * extent[1]), "object movement does not replay the full frame: {redrawn} pixels");
         assert_eq!(r.source_cache_work()[1], misses, "affine edits share immutable decoded source tiles");
         let expected = native(&mut r, &doc, Output::Artwork(None));
         let actual = float_pixels(&r, r.scale_display.as_ref().unwrap().texture().clone());
@@ -1517,6 +1519,7 @@ fn moving_blurred_object_layer_publishes_every_pose_without_queueing_canonical_w
         settle_live_frames(&mut r, frame, 2000);
         layer_render::CanvasRenderer::prepare_moving_layer(&mut r, Some(owner));
         let original = doc.scene().object(handles[0]).unwrap().affine;
+        let mut before = DocRect::default();
         for step in 0..24 {
             let mut affine = original; affine.0[4] += 200. * (f64::from(step) * 0.1).sin(); affine.0[5] += 150. * (f64::from(step) * 0.1).cos();
             doc.apply(doc.set_image_object_affine_edit(handles[0], affine).unwrap()).unwrap();
@@ -1526,8 +1529,13 @@ fn moving_blurred_object_layer_publishes_every_pose_without_queueing_canonical_w
             crate::test_support::submit_ready(&mut r, frame).unwrap();
             r.wait_idle().unwrap();
             assert!(r.composite_revision != revision && !crate::scene::scale::tests::publication_pending(&r), "pose {step} publishes a fresh preview (distinct={distinct})");
-            let full = r.scale_display.as_ref().unwrap().plan.size.into_iter().map(u64::from).product::<u64>();
-            assert!(step == 0 || (r.metrics.composited_pixels - composited) * 2 < full, "an advancing frame clock without animated effects keeps bounded object damage");
+            let level = r.scale_display.as_ref().unwrap().plan.level;
+            let after = object_bounds(doc.scene(), &ObjectKey::new(doc.scene(), owner, handles[0])).expand(32);
+            let span = crate::display_mips::cell_span(level);
+            let reached = before.union(after).aligned(span).intersect(PixelRect::full([4248, 2832]).into()).in_frame([4248, 2832]).area() >> (2 * level);
+            before = after;
+            let redrawn = r.metrics.composited_pixels - composited;
+            assert!(step == 0 || redrawn <= reached, "only the cells the photo's blur reaches redraw: {redrawn} of {reached} texels");
             assert!(!r.scene.as_ref().unwrap().object_results.pending(), "a moving layer never starts canonical work for a superseded pose");
         }
         layer_render::CanvasRenderer::prepare_moving_layer(&mut r, None);
