@@ -465,7 +465,7 @@ impl ToolbarControl {
     }
     pub fn double_click_action(self, anchor: DrawerAnchor) -> Option<UiAction> {
         match (self, anchor) {
-            (Self::ColorPicker | Self::Command { command: CommandId::Eyedropper }, DrawerAnchor::Tile { .. } | DrawerAnchor::Header { .. } | DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) }) =>
+            (control, DrawerAnchor::Tile { .. } | DrawerAnchor::Header { .. } | DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) }) if control.picks_color() =>
                 Some(UiAction::ColorPicker { action: crate::ColorPickerAction::Settings { anchor } }),
             (control, _) => control.double_click_command().map(|_| UiAction::DoubleClickTool { control }),
         }

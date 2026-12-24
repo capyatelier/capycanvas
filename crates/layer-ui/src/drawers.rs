@@ -865,6 +865,9 @@ impl ToolbarControl {
     pub(crate) fn selectable(self) -> bool {
         matches!(self, Self::ToolSlot { .. } | Self::Brush { .. } | Self::BrushSet { .. } | Self::Command { .. } | Self::ColorPicker)
     }
+    pub(crate) fn picks_color(self) -> bool {
+        matches!(self, Self::ColorPicker | Self::Command { command: CommandId::Eyedropper })
+    }
 }
 
 impl ContentDrawer {
@@ -979,7 +982,7 @@ impl ContentDrawer {
             picker: None,
             layer_properties: matches!(control, ToolbarControl::Panel {panel:Panel::Layers}).then_some(false),
             anchor,
-            columns: Self::presented_columns_in(columns, fixed_settings),
+            columns: Self::presented_columns_in(columns, fixed_settings && !control.picks_color()),
             dismissal: DrawerDismissal::OutsideContact,
             tabs: None, compact: false, tool_set: None, sets_column: false,
         })
@@ -1043,8 +1046,7 @@ impl ContentDrawer {
                 .and_then(|p| p.tiles().iter().find(|t| t.id == tile)).map(|t| t.control),
             _ => None,
         };
-        self.compact = matches!(control,
-            Some(ToolbarControl::ColorPicker | ToolbarControl::Command { command: CommandId::Eyedropper }));
+        self.compact = control.is_some_and(ToolbarControl::picks_color);
         if self.compact {
             self.dismissal = DrawerDismissal::Explicit;
         }

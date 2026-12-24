@@ -1874,3 +1874,25 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
         assert_eq!(drawer.columns, vec![vec![Panel::Tools], vec![Panel::ToolSettings]]);
     }
 }
+
+#[test]
+fn eyedropper_double_click_shows_the_picker_list_with_source_and_sample_size_in_sketch_and_on_phones() {
+    let eye = ToolbarControl::Command { command: CommandId::Eyedropper };
+    let opened = |s: &mut UiSession<Recorder>, anchor: DrawerAnchor, double: UiAction| {
+        tap_anchor(s, anchor).unwrap();
+        s.dispatch(double).unwrap();
+        let panels: Vec<_> = s.state().customization.drawer.as_ref().unwrap().panels().collect();
+        let sampler = s.state().tool_settings_panel().rows.iter().any(|r| matches!(r, crate::ToolPanelRow::Sampler { source: Some(_), .. }));
+        (panels, sampler)
+    };
+    let expected = (vec![Panel::Brushes, Panel::ToolSettings], true);
+    let (mut sketch, anchors) = sketch_header_session(&[eye]);
+    let double = sketch.header_view().items.into_iter().find(|i| DrawerAnchor::Header { id: i.id } == anchors[0]).and_then(|i| i.double_click).unwrap();
+    assert_eq!(opened(&mut sketch, anchors[0], double), expected, "desktop Sketch");
+    for preset in WorkspacePreset::ALL {
+        let (mut s, anchors) = phone_tile_session(preset, &[eye]);
+        let double = s.state().phone_bar().unwrap().tiles.into_iter().find(|t| DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(t.id) } == anchors[0])
+            .and_then(|t| t.tile).and_then(|v| v.double_click).unwrap();
+        assert_eq!(opened(&mut s, anchors[0], double), expected, "{preset:?} phone");
+    }
+}
