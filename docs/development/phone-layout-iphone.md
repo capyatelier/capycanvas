@@ -130,7 +130,7 @@ visitors:
 - **Floating sheets:**
   - three stops (closed, open and expanded leaving 72 px of canvas clear of the
     grid) in both portrait and landscape, grip drag (a tap keeps the stop), flick
-    release (800 px/s), rubber-band past expanded and full-page fallback below
+    release (800 px/s; 700 px/s toward the edge closes), rubber-band past expanded and full-page fallback below
     160 px;
   - every tool set in Sketch, Paint and Photo using the two-column library
     (sets 36% clamped to 104–144 px on the left; items with stroke previews on

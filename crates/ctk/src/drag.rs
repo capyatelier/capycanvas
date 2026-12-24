@@ -1485,6 +1485,7 @@ mod tests {
             snaps: SnapPoints::Points(vec![0.0, 240.0]),
             spring: SpringParams::new(1.0, 1.0, 500.0),
             fling_velocity: 120.0,
+            first_stop_fling: None,
             no_overshoot: false,
         };
         let mut swipe = DirectSwipe::press("drawer", 400.0, -1.0, 0.0, 0, 0);

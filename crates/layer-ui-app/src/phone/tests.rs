@@ -146,6 +146,21 @@ impl PhoneHarness {
         self.touch(9, PointerPhase::Up, end, 16).into_ui_actions().collect()
     }
 
+    fn fling_sheet_from(&mut self, start: [f32; 2], lead: f32, toward_close: f32) -> Vec<UiAction> {
+        let sheet = self.host.sheet_rect(self.now).expect("sheet edge");
+        let close_dir = if self.viewport[0] <= self.viewport[1] { [0.0, 1.0] }
+            else if sheet.x + sheet.width * 0.5 > self.viewport[0] * 0.5 { [1.0, 0.0] } else { [-1.0, 0.0] };
+        let along = |d: f32| [start[0] + close_dir[0] * d, start[1] + close_dir[1] * d];
+        let _ = self.touch(8, PointerPhase::Down, start, 2);
+        for i in 1..=10 {
+            let _ = self.touch(8, PointerPhase::Move, along(lead * i as f32 / 10.0), 40);
+        }
+        for i in 1..=10 {
+            let _ = self.touch(8, PointerPhase::Move, along(lead + toward_close * 0.01 * i as f32), 10);
+        }
+        self.touch(8, PointerPhase::Up, along(lead + toward_close * 0.11), 10).into_ui_actions().collect()
+    }
+
     fn configure_two_workspaces(&mut self) {
         let choices = vec![
             WorkspaceChoice { id: "sketch".into(), name: "Sketch".into() },
@@ -13035,7 +13050,7 @@ fn phone_drawer_full_swipe_to_close_matches_grip_sample_for_sample() {
         (heights, acts)
     };
 
-    let deltas = [16.0, 48.0, 96.0, 160.0];
+    let deltas = [16.0, 48.0, 96.0, 160.0, 160.0, 160.0, 160.0, 160.0, 160.0, 160.0, 160.0];
     let mut grip_h = setup_full();
     let grip_rect = grip_h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("grip");
     let (grip_heights, grip_acts) = sample_heights(&mut grip_h, 110, PhoneHarness::center(grip_rect), &deltas);
@@ -19274,4 +19289,99 @@ fn a_remembered_drawer_stop_follows_rotation_and_replacement_but_not_the_keyboar
     let open_extent = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open).height;
     assert!(drag_sheet_grip_to(&mut h, open_extent).unwrap() < search_full - 20.0, "Search drags down to half");
     assert_eq!(close_and_reopen_phone_sheet(&mut h, &search).map(|e| (e - search_full).abs() < 1.0), Ok(true), "Search still opens full");
+}
+
+#[test]
+fn a_strong_swipe_toward_the_edge_closes_a_phone_sheet_from_any_stop() {
+    const CLOSE: f32 = 700.0;
+    let mut bad = Vec::new();
+    let mut checked = 0;
+    for viewport in [[411.0, 891.0], [891.0, 411.0]] {
+        for (name, open) in every_phone_sheet_opener(Platform::Android, viewport) {
+            let fresh = || open_settled_phone_sheet(viewport, open.clone()).filter(|h| !sheet_grip_rects(h).is_empty());
+            let Some(mut h) = fresh() else { continue };
+            let first = sheet_extent(&h).unwrap();
+            let mut fling = |h: &mut PhoneHarness, label: &str, lead: f32, speed: f32, expected: Option<f32>| {
+                let before = sheet_extent(h).unwrap();
+                let acts = h.fling_sheet_from(PhoneHarness::center(sheet_grip_rects(h)[0]), lead, speed);
+                h.apply(acts);
+                settle_phone_sheet(h);
+                let after = crate::phone::active_sheet_in(&h.snap).and_then(|_| sheet_extent(h));
+                checked += 1;
+                let matched = match (after, expected) { (None, None) => true, (Some(a), Some(e)) => (a - e).abs() < 1.0, _ => false };
+                if !matched {
+                    bad.push(format!("{viewport:?} {name} {label}: a {speed} pt/s release toward the edge from {before} after {lead} pt ended at {after:?}, expected {expected:?}"));
+                }
+            };
+            fling(&mut h, "from open", 0.0, CLOSE - 1.0, (first - (CLOSE - 1.0) * 0.11 > first * 0.5).then_some(first));
+            let mut h = fresh().unwrap();
+            let full = drag_sheet_grip_to(&mut h, f32::MAX).unwrap();
+            let three_stop = full > first + 20.0;
+            if three_stop {
+                fling(&mut h, "from full", 0.0, CLOSE - 1.0, Some(full));
+                fling(&mut h, "from full", 0.0, CLOSE, None);
+                let mut h = fresh().unwrap();
+                fling(&mut h, "from open upward", 0.0, -3000.0, Some(full));
+                fling(&mut h, "from full", 0.0, 3000.0, None);
+                let mut h = fresh().unwrap();
+                let _ = drag_sheet_grip_to(&mut h, f32::MAX);
+                fling(&mut h, "between full and half", (full - first) * 0.5, CLOSE, None);
+            } else {
+                fling(&mut h, "from open upward", 0.0, -3000.0, Some(first));
+                fling(&mut h, "from open", 0.0, 3000.0, None);
+            }
+            let mut h = fresh().unwrap();
+            fling(&mut h, "from open", 0.0, CLOSE, None);
+        }
+    }
+    assert!(bad.is_empty(), "a release moving toward the edge at {CLOSE} pt/s or faster closes the sheet; slower or opening releases keep today's stops:\n{}", bad.join("\n"));
+    assert!(checked > 200, "checked {checked} releases");
+}
+
+#[test]
+fn a_fast_list_fling_that_reaches_the_top_keeps_the_phone_drawer_open() {
+    for viewport in [[411.0, 891.0], [891.0, 411.0]] {
+        let name = format!("{viewport:?}");
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+        h.host.set_reduced_motion(false);
+        for _ in 0..30 {
+            h.apply([UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }]);
+        }
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+        settle_phone_sheet(&mut h);
+        let _ = drag_sheet_grip_to(&mut h, f32::MAX);
+        let key = crate::panel_ctx::scroll_keys::LAYERS;
+        let row = |h: &PhoneHarness| {
+            let sheet = h.host.sheet_rect(h.now).expect("Layers sheet");
+            let mid = sheet.y + sheet.height * 0.5;
+            h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| panel == Panel::Layers && matches!(p, crate::panels::PanelPart::LayerRow { .. }))
+                    .filter(|&ok| ok).map(|_| *r)
+            }).min_by(|a, b| (a.y - mid).abs().total_cmp(&(b.y - mid).abs())).expect("visible layer row")
+        };
+        let start = PhoneHarness::center(row(&h));
+        let _ = h.touch(5, PointerPhase::Down, start, 2);
+        for i in 1..=30 {
+            let _ = h.touch(5, PointerPhase::Move, [start[0], start[1] - 10.0 * i as f32], 40);
+        }
+        let _ = h.touch(5, PointerPhase::Move, [start[0], start[1] - 300.0], 200);
+        let _ = h.touch(5, PointerPhase::Up, [start[0], start[1] - 300.0], 10);
+        settle_phone_sheet(&mut h);
+        let scrolled = h.host.scroll_offset(key);
+        assert!(scrolled > 200.0, "{name}: the Layers list scrolled: {scrolled}");
+        let before = sheet_extent(&h).unwrap();
+        let start = PhoneHarness::center(row(&h));
+        let step = scrolled / 10.0;
+        let _ = h.touch(6, PointerPhase::Down, start, 2);
+        for i in 1..=9 {
+            let _ = h.touch(6, PointerPhase::Move, [start[0], start[1] + step * i as f32], 10);
+        }
+        let acts: Vec<_> = h.touch(6, PointerPhase::Up, [start[0], start[1] + scrolled], 10).into_ui_actions().collect();
+        assert!(!acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })), "{name}: a list fling does not dismiss: {acts:?}");
+        h.apply(acts);
+        settle_phone_sheet(&mut h);
+        assert!(crate::phone::active_sheet_in(&h.snap).is_some(), "{name}: the drawer stays open after a fast list fling");
+        assert!((sheet_extent(&h).unwrap() - before).abs() < 1.0, "{name}: the drawer keeps its stop {before}: {:?}", sheet_extent(&h));
+        assert!(h.host.scroll_offset(key) < 1.0, "{name}: the fling scrolls the list to its top: {scrolled} -> {}", h.host.scroll_offset(key));
+    }
 }

@@ -1161,6 +1161,7 @@ impl DrawerMetrics {
 pub struct PhoneMotionTokens {
     pub edge_sheet_spring: ctk::SpringParams,
     pub edge_sheet_fling: f32,
+    pub edge_sheet_close_fling: f32,
     pub edge_slider_in: ctk::SpringParams,
     pub edge_slider_out: ctk::SpringParams,
     pub workspace_pager_spring: ctk::SpringParams,
@@ -1174,6 +1175,7 @@ impl PhoneMotionTokens {
     pub const DEFAULT: Self = Self {
         edge_sheet_spring: ctk::SpringParams::new(0.9, 1.0, 700.0),
         edge_sheet_fling: 800.0,
+        edge_sheet_close_fling: 700.0,
         edge_slider_in: ctk::SpringParams::new(1.0, 1.0, 580.0),
         edge_slider_out: ctk::SpringParams::new(1.0, 1.0, 240.0),
         workspace_pager_spring: ctk::settle::CAROUSEL_SPRING,

@@ -220,9 +220,11 @@ is no bridge joining a tile to its sheet.
   measured header and the leading edge's reach (`phone::sheet_edge_claim`,
   `LayoutTree::sheet_edge`) drag the sheet; drag controls keep their contacts
   and lists scroll once a drag turns away from the edge. A tap on
-  the grip or header leaves the stop unchanged. Below 800 px/s
-  (`edge_sheet_fling`) release settles to the nearest stop; faster flicks step
-  one stop in the flick direction. One spring (`edge_sheet_spring`, damping
+  the grip or header leaves the stop unchanged. A release moving toward the
+  edge at 700 px/s or faster (`edge_sheet_close_fling`) closes the sheet from
+  any stop. Otherwise, below 800 px/s (`edge_sheet_fling`), a release settles
+  to the nearest stop, and faster flicks step one stop in the flick direction.
+  A drag that only scrolled a list hands its speed to the list. One spring (`edge_sheet_spring`, damping
   0.9, stiffness 700, ~0.24 s, no visible bounce) carries release velocity, and
   pulling past expanded rubber-bands. When the keyboard or the sheet's layout
   changes, the sheet's leading edge stays where it is shown

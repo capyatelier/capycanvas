@@ -151,8 +151,9 @@ canvas-facing edge: 36 logical pixels inside, 24 over a list that scrolls along
 the drag, and 36 over the canvas for one finger that doesn't draw. Sliders,
 wheels and other controls that drag keep their contacts; buttons keep taps and
 holds. Sheets drag along the sheet axis across closed, open and expanded stops
-(open and closed for canvas panels), settling to the nearest stop below
-800 px/s or stepping one stop on a faster flick, and rubber-banding past
+(open and closed for canvas panels). A release toward the edge at 700 px/s or
+faster closes the sheet from any stop. Other releases settle to the nearest
+stop below 800 px/s or step one stop on a faster flick. Sheets rubber-band past
 expanded. A tap on the grip or header leaves the stop unchanged. Lists inside the
 sheet keep their own scrolling and row swipes.
 

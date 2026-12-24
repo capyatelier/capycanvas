@@ -304,6 +304,7 @@ impl PhoneSheetHost {
         let motion = CAPY_METRICS.phone_motion;
         let max_ext = policy.stops.last().copied().unwrap_or(1.0).max(1.0);
         SettleSpec::stops(policy.stops.clone(), motion.edge_sheet_spring, motion.edge_sheet_fling)
+            .flinging_to_first_stop_at(motion.edge_sheet_close_fling)
             .overshooting_above(max_ext * policy.overshoot)
     }
 
