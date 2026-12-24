@@ -1,6 +1,7 @@
 //! The Perceptual composite against the document's own transfer curve, and
 //! its readers: export, presentation and exact readback.
 use super::*;
+use crate::test_support::submit_settled;
 use super::blend_modes::{Form, Rgba, blend, combine, held, linear, straight};
 use layer_core::color::source::SourceImage;
 use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
@@ -141,17 +142,6 @@ fn representative(depth: SampleDepth) -> Document {
 
 const BACKGROUND: [f32; 4] = [0.95, 0.9, 0.8, 1.];
 
-fn settle(r: &mut WgpuRasterizer, packet: FramePacket<'_>) {
-    crate::test_support::submit_ready(r, packet).unwrap();
-    for _ in 0..32 {
-        if layer_render::CanvasRenderer::next_frame(r)!=layer_render::FrameDemand::Work {
-            break;
-        }
-        crate::test_support::submit_ready(r, FramePacket { reset_layers: false, composite_all: false, dabs: &[], dab_batches: &[], ..packet }).unwrap();
-    }
-    assert!(layer_render::CanvasRenderer::next_frame(r)!=layer_render::FrameDemand::Work, "the composite settles");
-}
-
 fn composite(r: &WgpuRasterizer) -> Vec<u8> {
     let pixels = crate::test_support::float_pixels(r, crate::test_support::document_texture(r));
     assert_eq!(pixels.len(), (EXTENT[0] * EXTENT[1]) as usize);
@@ -192,7 +182,7 @@ fn export_and_readback_equal_the_live_composite_in_both_spaces() {
             document.artwork.compositions.get_mut(document.artwork.root).unwrap().blend = space;
             let mut r = WgpuRasterizer::new_native_headless(document.composition().color).expect("physical GPU required");
             let view = crate::test_support::view(EXTENT);
-            settle(&mut r, FramePacket { view, reset_layers: true, blend_space: space, ..packet(document.scene(), EXTENT) });
+            submit_settled(&mut r, FramePacket { view, reset_layers: true, blend_space: space, ..packet(document.scene(), EXTENT) });
             let live = floats(&composite(&r));
             let export = floats(&exported(&r, &document));
             if space == BlendSpace::Linear {
@@ -231,7 +221,7 @@ fn black_at_half_opacity_over_white_is_middle_gray_only_when_blending_perceptual
             let document = finish(document, vec![black]);
             let mut r = WgpuRasterizer::new_native_headless(document.composition().color).expect("physical GPU required");
             let view = crate::test_support::view(EXTENT);
-            settle(&mut r, FramePacket { view, reset_layers: true, blend_space: space, ..packet(document.scene(), EXTENT) });
+            submit_settled(&mut r, FramePacket { view, reset_layers: true, blend_space: space, ..packet(document.scene(), EXTENT) });
             let center = ((EXTENT[1] / 2 * EXTENT[0] + EXTENT[0] / 2) * 4) as usize;
             let live = floats(&composite(&r))[center];
             assert!((live - 0.5).abs() < 1e-6, "{depth:?} {space:?}: the composite holds {live}");
@@ -308,7 +298,7 @@ fn groups_masks_clips_and_opacity_match_an_encoded_reference() {
             rgba(&exported(&r, &isolated))
         };
         let [top, clipped, base, under] = [top, clipped, base, under].map(&mut alone);
-        settle(&mut r, FramePacket { view, reset_layers: true, blend_space: perceptual, ..packet(document.scene(), EXTENT) });
+        submit_settled(&mut r, FramePacket { view, reset_layers: true, blend_space: perceptual, ..packet(document.scene(), EXTENT) });
         let live = rgba(&composite(&r));
         let export = rgba(&exported(&r, &document));
         let encode = |p: Rgba| {

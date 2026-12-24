@@ -513,8 +513,7 @@ mod tests {
         let mut frame = packet(doc.scene(), doc.composition().size);
         frame.composite_all = false;
         frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
-        crate::test_support::submit_ready(&mut r, frame).unwrap();
-        r.wait_idle().unwrap();
+        submit_settled(&mut r, frame);
         let revision = r.navigator.revision;
         for step in 1..=30u8 {
             frame.time_seconds = f32::from(step) / 60.;
