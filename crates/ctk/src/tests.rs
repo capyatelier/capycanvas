@@ -4393,6 +4393,8 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
         ("a late finger on a shared pinch takes the press", [(1, Down, dial, 0), (2, Down, on_dial, 600)].into_iter().chain(pinch(dial, on_dial, 620)).collect(),
             vec!["Down", "Cancel", "body Transform Move", "body Transform Move", "body Transform Up"]),
         ("a late pair that only taps changes nothing", vec![(1, Down, dial, 0), (2, Down, on_dial, 600), (1, Up, dial, 620), (2, Up, on_dial, 630)], vec!["Down", "Cancel"]),
+        ("a finger that lands while a pair lifts changes nothing", vec![(1, Down, dial, 0), (2, Down, on_dial, 20), (1, Up, dial, 60), (3, Down, dial, 65), (2, Up, on_dial, 70), (3, Up, dial, 90)],
+            vec!["Down", "Cancel"]),
         ("a finger after the drag starts leaves it alone", vec![(1, Down, dial, 0), (1, Move, [90., 50.], 10), (2, Down, on_dial, 20), (1, Move, [100., 60.], 30),
             (2, Up, on_dial, 40), (1, Up, [100., 60.], 50)], vec!["Down", "Move", "Move", "Up"]),
     ];

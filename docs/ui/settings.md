@@ -337,7 +337,8 @@ contact through release; mouse keeps the operating system's double-click
 timing. The shared recognizer turns a tap into an
 action only when all of these hold:
 
-- Two to four fingers land without lifting in between.
+- Two to four fingers land without lifting in between. A finger that lands while
+  they lift starts the next tap, so quick repeated canvas taps may overlap.
 - Every finger stays within the tap allowance of where it landed (the touch slop
   multiplied by the finger count: 16, 24, or 32 pt at the default 8 pt slop),
   including while the other fingers are still landing. A canvas pan, zoom, or

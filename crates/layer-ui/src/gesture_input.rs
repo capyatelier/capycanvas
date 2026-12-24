@@ -120,6 +120,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.palm_guarded_dispatch = prev;
             reply.change = reply.change.merged(change?);
         }
+        if matches!(gesture, TouchGesture::Tap(_)) {
+            for (id, position) in self.live_touch_contacts() {
+                self.capture_gesture_camera(true);
+                self.add_gesture_camera_member(id, position);
+            }
+        }
         Ok(())
     }
 

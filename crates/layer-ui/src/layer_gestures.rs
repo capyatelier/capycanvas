@@ -54,7 +54,7 @@ impl LayerTouches {
             return (false, None);
         }
         if phase == ContactPhase::Down && let Some(slot) = self.rows.get_mut(self.contacts.repeat_fingers()) { *slot = row; }
-        let eligible = self.epoch == epoch && (phase != ContactPhase::Down || row.is_some());
+        let eligible = self.epoch == epoch && (phase != ContactPhase::Down || (row.is_some() && !self.contacts.lifting()));
         let intent = self.contacts.contact(id, phase.into(), Some(position), time_ns, active_policy, eligible);
         let action = match self.rows {
             [Some(first), Some(last)] if phase == ContactPhase::Up => {

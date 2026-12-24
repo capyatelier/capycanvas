@@ -1131,7 +1131,7 @@ impl<C: Component> Components<C> {
             if g.directional.is_some() && matches!(g.recognizer.decided(), Some(Intent::Drag(_))) {
                 g.suppressed = true;
             }
-            let eligible = !g.suppressed;
+            let eligible = !g.suppressed && !g.recognizer.lifting();
             g.recognizer.contact(id, phase, Some(event.pos), event.device_ns, g.policy, eligible);
             g.add(event, path);
             self.gestures[lane.index()] = Some(g);

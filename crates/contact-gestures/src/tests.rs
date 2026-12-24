@@ -725,3 +725,70 @@ fn a_hand_scrubs_along_its_natural_curve_with_three_or_four_fingers() {
         }
     }
 }
+
+fn perform(contacts: &mut Contacts, slop: f32, events: &[(u64, u64, Phase, [f32; 2])]) -> Vec<(u64, Intent)> {
+    let policy = Policy { slop, ..Policy::logical(1.0) };
+    let mut events = events.to_vec();
+    events.sort_by_key(|event| event.0);
+    events.into_iter().filter_map(|(ms, id, phase, pos)| Some((ms, contacts.contact(id, phase, Some(pos), (1_000 + ms) * 1_000_000, policy, true)?))).collect()
+}
+
+#[test]
+fn quick_repeated_taps_each_count_when_the_next_lands_before_the_last_finger_lifts() {
+    let home = |finger: u64| [300.0 + 200.0 * finger as f32, 400.0 - 20.0 * (finger % 2) as f32];
+    for fingers in 2..=4u64 {
+        for overlap in [0, 5, 15, 30, 45] {
+            for lift_gap in [6, 14] {
+                for first_lifts_last in [false, true] {
+                    for (reuse_ids, drift) in [(false, 0.0), (true, 0.0), (false, 12.0), (true, 12.0)] {
+                        let (mut c, mut events) = (Contacts::default(), Vec::new());
+                        let lifted = 70 + lift_gap * (fingers - 1);
+                        for tap in 0..5 {
+                            let start = tap * (lifted - overlap.min(lift_gap * (fingers - 1)));
+                            for finger in 0..fingers {
+                                let slot = if reuse_ids { finger + fingers * (tap % 2) } else { finger + fingers * tap };
+                                let order = if first_lifts_last { fingers - 1 - finger } else { finger };
+                                let end = [home(finger)[0] + drift, home(finger)[1]];
+                                events.push((start + finger, slot, Phase::Down, home(finger)));
+                                events.push((start + 40 + finger, slot, Phase::Move, end));
+                                events.push((start + 70 + lift_gap * order, slot, Phase::Up, end));
+                            }
+                        }
+                        let taps = perform(&mut c, 8.0, &events).into_iter().filter(|(_, intent)| *intent == Intent::Tap(fingers as u8)).count();
+                        assert_eq!(taps, 5, "{fingers} fingers, {overlap} ms overlap, {lift_gap} ms between lifts, first lifts last {first_lifts_last}, reused ids {reuse_ids}, drift {drift}");
+                        assert!(!c.active());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_finger_replaced_during_a_tap_only_counts_the_tap_once_every_old_finger_lifts_in_place_and_in_time() {
+    let (a, b, c, d) = ([300.0, 400.0], [500.0, 400.0], [310.0, 410.0], [505.0, 395.0]);
+    let run = |events: &[(u64, u64, Phase, [f32; 2])]| perform(&mut Contacts::default(), 8.0, events).into_iter().map(|(_, intent)| intent).collect::<Vec<_>>();
+    use Phase::{Cancel, Down, Move, Up};
+    let begin = [(0, 1, Down, a), (8, 2, Down, b), (60, 1, Up, a), (70, 3, Down, c)];
+    let with = |rest: &[(u64, u64, Phase, [f32; 2])]| run(&[&begin[..], rest].concat());
+
+    assert_eq!(with(&[(90, 2, Up, b), (100, 3, Up, c)]), [Intent::Tap(2), Intent::Tap(1)]);
+    assert_eq!(with(&[(600, 2, Up, b), (610, 3, Up, c)]), [], "an old finger that stays past the chord window is not a tap");
+    assert_eq!(with(&[(90, 2, Move, [500.0, 430.0]), (100, 2, Up, [500.0, 430.0]), (110, 3, Up, c)]), [Intent::Transform], "an old finger that travels past its allowance is not a tap");
+    assert_eq!(with(&[(80, 3, Move, [330.0, 410.0]), (90, 2, Up, b), (100, 3, Up, [330.0, 410.0])]), [Intent::Transform], "a new finger that already drags is not a tap's successor");
+    assert_eq!(with(&[(90, 3, Up, c), (100, 2, Up, b)]), [], "a new finger that lifts first makes neither a tap");
+    assert_eq!(with(&[(90, 2, Cancel, b), (100, 3, Up, c)]), [], "a cancelled old finger ends its tap");
+    assert_eq!(with(&[(80, 4, Down, d), (90, 5, Down, a), (100, 2, Up, b)]), [Intent::Tap(2)], "a further finger belongs to the next tap");
+
+    let mut pan = Contacts::default();
+    let moved = [(150, 2, Move, [500.0, 440.0]), (151, 3, Move, [310.0, 450.0]), (170, 2, Move, [500.0, 480.0])];
+    assert_eq!(perform(&mut pan, 8.0, &[&begin[..], &moved[..]].concat()).into_iter().map(|(_, intent)| intent).collect::<Vec<_>>(), [Intent::Transform]);
+    assert!(pan.transform().is_some(), "a finger lifted and put back keeps moving the canvas");
+
+    let mut held = Contacts::default();
+    perform(&mut held, 8.0, &begin);
+    assert_eq!(held.repeat_deadline(), None, "no hold repeats while the old finger may still finish its tap");
+    perform(&mut held, 8.0, &[(80, 4, Down, d), (95, 2, Up, b)]);
+    assert_eq!(held.repeat_deadline(), Some(1_480_000_000), "two new fingers left holding repeat as usual");
+    assert_eq!(held.repeat_fingers(), 2);
+}

@@ -1640,7 +1640,7 @@ fn device_contact_deadlines_survive_delayed_delivery_and_first_lift_disarms_repe
 }
 
 #[test]
-fn every_finger_order_selects_only_the_actions_for_a_real_overlap() {
+fn every_finger_order_taps_only_for_fingers_that_land_together_and_lift_before_later_ones() {
     fn visit(n: usize, events: &mut Vec<(usize, ContactPhase)>, state: &mut [u8], check: &mut impl FnMut(&[(usize, ContactPhase)])) {
         if events.len() == n * 2 { check(events); return; }
         for id in 0..n {
@@ -1660,21 +1660,20 @@ fn every_finger_order_selects_only_the_actions_for_a_real_overlap() {
             bind(&mut s, "touch.tap.2", "command.AddLayer");
             bind(&mut s, "touch.tap.3", "command.ZenMode");
             let layers = s.state.layers.len();
-            let mut start = 0;
-            let mut down = 0;
+            let mut landed_together = vec![0; n];
+            for (i, &(id, phase)) in events.iter().enumerate() {
+                if phase == ContactPhase::Down { landed_together[id] = events[..i].iter().rposition(|(_, phase)| *phase == ContactPhase::Up).map_or(0, |lift| lift + 1); }
+            }
             let mut expected_layers = layers;
             let mut expected_zen = s.state.workspace.zen_mode;
             for (i, &(id, phase)) in events.iter().enumerate() {
                 let position = [300. + 90. * id as f32, 310.];
                 finger(&mut s, id as u64, phase, position, 10 + i as u64 * 10);
-                if phase == ContactPhase::Down { down += 1; } else { down -= 1; }
-                if down == 0 {
-                    let group = &events[start..=i];
-                    let simultaneous = group.iter().take_while(|(_, phase)| *phase == ContactPhase::Down).count();
-                    if simultaneous * 2 == group.len() {
-                        match simultaneous { 2 => expected_layers += 1, 3 => expected_zen = !expected_zen, _ => {} }
-                    }
-                    start = i + 1;
+                let lifted = |finger: usize| events[..=i].contains(&(finger, ContactPhase::Up));
+                let together = |finger: &usize| landed_together[*finger] == landed_together[id];
+                let later = |finger: &usize| landed_together[*finger] > landed_together[id];
+                if (0..n).filter(together).all(lifted) && !(0..n).filter(later).any(lifted) && phase == ContactPhase::Up {
+                    match (0..n).filter(together).count() { 2 => expected_layers += 1, 3 => expected_zen = !expected_zen, _ => {} }
                 }
                 assert_eq!((s.state.layers.len(), s.state.workspace.zen_mode), (expected_layers, expected_zen), "{events:?} at {i}");
             }
@@ -1959,6 +1958,61 @@ fn a_tap_whose_whole_hand_drifts_undoes_once_and_puts_the_view_back() {
         finger(&mut s, 11, ContactPhase::Up, home(1), 120);
         assert_ne!(s.engine.checkpoint(), checkpoint, "{mode:?}: the first finger may drift before the second lands");
         assert_eq!(s.state.camera.view(), view, "{mode:?}");
+    }
+}
+
+#[test]
+fn quick_repeated_taps_undo_once_each_while_the_last_finger_of_the_previous_tap_is_still_down() {
+    for mode in FINGER_MODES {
+        for overlap in [0, 5, 15, 30] {
+            for reuse_ids in [false, true] {
+                for drift in [0., 12.] {
+                    let context = format!("{mode:?} overlap {overlap} reused {reuse_ids} drift {drift}");
+                    let mut s = painted_session();
+                    for index in 1..4 { stroke(&mut s, 1 + 10 * index); }
+                    s.state.settings.finger_drawing = mode;
+                    let view = s.state.camera.view();
+                    let mut events = Vec::new();
+                    for tap in 0..4u64 {
+                        for finger in 0..2u64 {
+                            let id = 100 + finger + 2 * if reuse_ids { tap % 2 } else { tap };
+                            let (start, x) = (1_000 + tap * (100 - overlap) + finger, 300. + 200. * finger as f32);
+                            events.push((start, id, ContactPhase::Down, [x, 400.]));
+                            events.push((start + 40, id, ContactPhase::Move, [x + drift, 400.]));
+                            events.push((start + 68 + 30 * finger, id, ContactPhase::Up, [x + drift, 400.]));
+                        }
+                    }
+                    events.sort_by_key(|event| event.0);
+                    let mut undone = 0;
+                    for (ms, id, phase, position) in events {
+                        let before = s.engine.checkpoint();
+                        finger(&mut s, id, phase, position, ms);
+                        undone += u32::from(s.engine.checkpoint() != before);
+                    }
+                    assert_eq!((undone, s.command(CommandId::Undo).enabled), (4, false), "{context}");
+                    assert_eq!(s.state.camera.view(), view, "{context}");
+                    assert!(!s.touch.contacts.active() && s.interaction.gesture_camera.is_none(), "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn putting_one_of_two_fingers_back_down_keeps_moving_the_canvas_and_undoes_nothing() {
+    for mode in FINGER_MODES {
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = mode;
+        let (view, checkpoint) = (s.state.camera.view(), s.engine.checkpoint());
+        for (ms, id, phase, position) in [
+            (0, 10, ContactPhase::Down, [300., 400.]), (5, 11, ContactPhase::Down, [500., 400.]),
+            (120, 10, ContactPhase::Up, [300., 400.]), (180, 12, ContactPhase::Down, [310., 410.]),
+            (240, 11, ContactPhase::Move, [500., 460.]), (241, 12, ContactPhase::Move, [310., 470.]),
+            (300, 11, ContactPhase::Move, [500., 520.]), (301, 12, ContactPhase::Move, [310., 530.]),
+            (340, 11, ContactPhase::Up, [500., 520.]), (350, 12, ContactPhase::Up, [310., 530.]),
+        ] { finger(&mut s, id, phase, position, ms); }
+        assert_ne!(s.state.camera.view(), view, "{mode:?}");
+        assert_eq!(s.engine.checkpoint(), checkpoint, "{mode:?}");
     }
 }
 
