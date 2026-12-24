@@ -165,7 +165,7 @@ fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { 
 fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
 fn brush_library(action: BrushLibraryAction) -> UiAction { UiAction::BrushLibrary { action } }
 
-pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false } }
+pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false, action: false } }
 
 pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })

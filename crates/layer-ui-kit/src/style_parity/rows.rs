@@ -269,6 +269,8 @@ fn segmented() -> Vec<Row> {
         row!("segmented.linked.gap", ".selection-modes > button margin 0 (buttons touch)", |_d| n(0.0), |d| n(seg(d, Linked, REST).gap)),
         row!("segmented.linked.text.weight", "adw button font-weight bold", |_d| n(700.0), |d| n(seg(d, Linked, REST).text.weight)),
         row!("segmented.linked.disabled.fill", "button:disabled filter opacity(50%) over 10% fill", |d| c(d.text().with_alpha(0.05)), |d| c(seg(d, Linked, DIS).item_fill)),
+        row!("segmented.linked.disabled.text", "button:disabled filter opacity(50%) over window-fg", |d| c(d.text().with_alpha(0.5)), |d| c(seg(d, Linked, DIS).text_color)),
+        row!("segmented.linked.disabled.selected.text", "button:checked:disabled filter opacity(50%) over window-fg", |d| c(d.text().with_alpha(0.5)), |d| c(seg(d, Linked, SEL | DIS).text_color)),
         row!("segmented.flat.selected.fill", "button:checked color-mix(currentColor 10%)", |d| c(d.text().with_alpha(0.10)), |d| c(seg(d, Flat, SEL).item_fill)),
     ]
 }

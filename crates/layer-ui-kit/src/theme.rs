@@ -2497,6 +2497,7 @@ impl SegmentedCatalog for CapyTheme {
         }
         if state.contains(Interaction::DISABLED) {
             s.item_fill = c.native_control_fill.with_alpha(c.native_control_fill.0[3] * m.form.disabled_opacity);
+            s.text_color = c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity);
         } else if state.contains(Interaction::SELECTED) {
             let selected = if class == CapySegmented::Flat { c.native_control_fill } else { c.selection };
             s.item_fill = self.state_tint(selected, state, 0.08, 0.16);

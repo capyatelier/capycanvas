@@ -414,6 +414,10 @@ a second tip compiles and runs as before. Only the active images are prepared
 (`stamp::second_tip_assets`). `BrushSnapshot::second_tip_for` gives the second
 tip a stroke paints: an eraser keeps only Mask and Wash and a mask stroke paints
 none. A press waits for a second tip image only when its stroke paints it.
+Tone, Relief, Gloss and Two colors need an image: while the second tip has
+none of its own, it uses the first tip's first image, or the rough blob
+(`tool_settings::borrow_second_tip_image`), so choosing a mode changes nothing
+else.
 
 ## Feedback and replay
 

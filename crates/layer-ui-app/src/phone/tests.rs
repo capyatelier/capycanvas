@@ -12444,13 +12444,15 @@ fn brush_editor_section_pills_scrolled_into_view_are_drawn() {
 
         let y = start.viewport_rect.y + start.viewport_rect.height * 0.5;
         let (from, to) = (start.viewport_rect.max_x() - 12.0, start.viewport_rect.x + 12.0);
-        let _ = h.touch(7, PointerPhase::Down, [from, y], 2);
-        for step in 1..=12 {
-            let _ = h.touch(7, PointerPhase::Move, [from + (to - from) * step as f32 / 12.0, y], 8);
-            let _ = h.frame();
+        for _ in 0..2 {
+            let _ = h.touch(7, PointerPhase::Down, [from, y], 2);
+            for step in 1..=12 {
+                let _ = h.touch(7, PointerPhase::Move, [from + (to - from) * step as f32 / 12.0, y], 8);
+                let _ = h.frame();
+            }
+            let _ = h.touch(7, PointerPhase::Up, [to, y], 8);
+            for _ in 0..60 { let _ = h.frame(); }
         }
-        let _ = h.touch(7, PointerPhase::Up, [to, y], 8);
-        for _ in 0..60 { let _ = h.frame(); }
         let end = strip(&h);
         assert!(end.built_offset_y > 0.0, "{viewport:?}: the drag scrolled the strip");
         let in_view = pills(&h.frame(), end.viewport_rect);

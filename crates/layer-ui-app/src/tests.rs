@@ -13711,7 +13711,7 @@ fn node_bounds(host: &WorkspaceHost, node: accesskit::NodeId) -> ctk_scene::Rect
 }
 
 #[test]
-fn brush_settings_tip_switches_follow_the_second_tip_sliders() {
+fn brush_settings_second_tip_switches_follow_its_sliders() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
     use layer_ui::{BrushSettingsAction, BrushSettingsSection};
@@ -13721,7 +13721,7 @@ fn brush_settings_tip_switches_follow_the_second_tip_sliders() {
     session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     session.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 1.0 }).unwrap();
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
-    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::Tip }, BrushSettingsAction::More { section: BrushSettingsSection::Tip }] {
+    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip }, BrushSettingsAction::More { section: BrushSettingsSection::SecondTip }] {
         session.dispatch(UiAction::BrushSettings { action }).unwrap();
     }
     let mut host = WorkspaceHost::new();
@@ -13736,7 +13736,7 @@ fn brush_settings_tip_switches_follow_the_second_tip_sliders() {
     host.scroll_event([area.x + area.width * 0.75, area.y + area.height * 0.7], [0.0, 5000.0], t);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), t + 500_000_000);
     let top = |item, target| node_bounds(&host, node(item, target)).y;
-    assert!(top(B::Choice("second_follow"), T::Activate) > top(B::Setting("second_angle"), T::Slider), "the Tip switches come after the second tip sliders");
+    assert!(top(B::Choice("second_follow"), T::Activate) > top(B::Setting("second_angle"), T::Slider), "the second tip switches come after its sliders");
 }
 
 #[test]
@@ -13750,10 +13750,10 @@ fn a_fixed_second_tip_shape_keeps_its_reset_dot_usable() {
     session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     session.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 1.0 }).unwrap();
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
-    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: TipTarget::Second, shape: BrushTipShape::Image } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: TipTarget::Second, shape: BrushTipShape::Images } }).unwrap();
     session.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
     session.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: 5.0 }).unwrap();
-    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::Tip }, BrushSettingsAction::More { section: BrushSettingsSection::Tip }] {
+    for action in [BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip }, BrushSettingsAction::More { section: BrushSettingsSection::SecondTip }] {
         session.dispatch(UiAction::BrushSettings { action }).unwrap();
     }
     let well = session.state().brush_settings.as_ref().unwrap().second_tip_well.clone().unwrap();
@@ -13767,15 +13767,44 @@ fn a_fixed_second_tip_shape_keeps_its_reset_dot_usable() {
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     let area = node_bounds(&host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
     let mut t = dialog_spring_ns(true) + 1_000_000;
-    let tree = std::iter::from_fn(|| {
+    let tree = std::iter::once(host.build_accessibility_tree()).chain(std::iter::from_fn(|| {
         host.scroll_event([area.x + area.width * 0.75, area.y + area.height * 0.7], [0.0, 200.0], t);
         t += 500_000_000;
         host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
         Some(host.build_accessibility_tree())
-    }).take(40).find(|tree| tree.nodes.iter().any(|(id, _)| *id == node(T::Option(0)))).expect("scrolling reaches the second tip shapes");
+    })).take(40).find(|tree| tree.nodes.iter().any(|(id, _)| *id == node(T::Option(0)))).expect("scrolling reaches the second tip shapes");
     let disabled = |target| tree.nodes.iter().find(|(id, _)| *id == node(target)).map(|(_, n)| n.is_disabled());
     assert_eq!(disabled(T::Option(0)), Some(true), "the one fixed Image shape can't be tapped");
     assert_eq!(disabled(T::Reset), Some(false), "its reset dot still can");
+}
+
+#[test]
+fn second_tip_modes_a_brush_cannot_use_say_why_in_the_mode_menu() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Spotter as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let opened = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
+    let modes = match &snap.brush_settings.as_deref().unwrap().choice("second_mode").unwrap().option {
+        layer_ui::ToolOption::Choice { items, .. } => items.clone(),
+        _ => unreachable!(),
+    };
+    assert!(modes.iter().any(|mode| !mode.enabled) && modes.iter().all(|mode| mode.enabled != mode.disabled_reason.is_some()));
+    click_dialog(&mut host, &mut session, dialog_node(DialogItem::Brush(B::Choice("second_mode")), T::Activate), &mut snap, dialog_spring_ns(true) + 1_000_000);
+    let menu = host.active_menu_popup().expect("the mode menu");
+    let rows: Vec<_> = menu.items.iter().map(|row| (row.label.as_str(), row.enabled, row.shortcut.as_deref())).collect();
+    let expected: Vec<_> = modes.iter().map(|mode| (mode.label.as_ref(), mode.enabled, mode.disabled_reason.as_deref())).collect();
+    assert_eq!(rows, expected);
 }
 
 fn fading_over(built: &crate::BuiltScene, area: ctk_scene::Rect) -> bool {
@@ -15573,7 +15602,7 @@ fn brush_settings_tip_and_texture_tiles_show_their_uploaded_images_with_tips_in_
     let mut snap = snap_from(&mut session, None, 1);
     let view = snap.brush_settings.clone().unwrap();
     let tip = view.tip_well.as_ref().unwrap().tiles[0].id.clone();
-    let texture = view.texture_well.as_ref().unwrap().tiles[0].preview_key.clone();
+    let texture = view.texture_well.as_ref().unwrap().tiles.iter().find(|tile| tile.icon.is_none()).unwrap().preview_key.clone();
     let (tip_texture, paper_texture) = (crate::TextureNamespace::TileImage.texture(3), crate::TextureNamespace::TileImage.texture(4));
     host.set_tile_image(crate::TileImage::BrushTip.key(&tip), tip_texture);
     host.set_tile_image(crate::TileImage::BrushTexture.key(&texture), paper_texture);
@@ -18136,7 +18165,7 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
     assert!(tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("Import tip image")));
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
-    let tex_asset = session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles[1].id.to_string();
+    let tex_asset = session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.iter().filter(|tile| tile.icon.is_none()).nth(1).unwrap().id.to_string();
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { asset: Some(tex_asset) } }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, hold_due + 200_000);
     assert!(session.state().brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().changed);
@@ -18606,8 +18635,8 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
     host.update_snapshot(snap.clone(), 1_203_100_000);
     let narrow_scene = host.build_scene(narrow_vp, 1.0, Some(true), 1_203_100_000);
     assert!(
-        !narrow_scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-brush-stroke-symbolic")),
-        "narrow strip chips remain text-only"
+        narrow_scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-brush-stroke-symbolic")),
+        "narrow strip chips carry their section icons"
     );
 }
 

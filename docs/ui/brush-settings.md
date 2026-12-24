@@ -93,11 +93,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   selected (`BrushSettingsView::naming`): Enter saves, Esc cancels, clicking
   away saves, and the name rules (`UiSession::check_brush_name`) show under the
   field. Built-in names stay fixed; their tooltip says to duplicate the brush.
-- **Sections.** Main, Tip, Stroke, Texture, Material, Bristles, Watercolor,
-  Liquify, Color, Blending, Blender, Mixing, Smoothing, and Dynamics
-  (`BrushSettingsSection::Pen`, pressure icon), in that order.
-  Each sidebar row shows a section icon (`BrushSettingsSection::icon`) to the
-  left of its label. Only sections the brush uses appear. **Main** is the
+- **Sections.** Main, Stroke, Tip, Texture, Second tip, Material, Bristles,
+  Watercolor, Liquify, Blender, Color, Blending, Mixing, Smoothing and taper,
+  and Dynamics (`BrushSettingsSection::Pen`, pressure icon), in that order.
+  Each sidebar row, and each section pill in the narrow layout, shows a section
+  icon (`BrushSettingsSection::icon`) before its label. Only sections the brush
+  can use appear. **Main** is the
   opening section and holds Size, Strength (which do not count as brush changes),
   every eye-marked (`ToolMemory::panel`, seeded from `panel_defaults`) setting
   and choice (including Taper) with no More fold, a Reset
@@ -105,13 +106,16 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   section shows its page (`BrushSettingsView::shown`). Change
   counts and search results are deduplicated so settings mirrored on Main are
   counted and listed once; searching for taper still finds the taper controls on
-  the Smoothing page.
+  the Smoothing and taper page. Search also finds rows by other apps' words
+  (jitter, dual brush, wet edges, build-up, fall off, streamline, dry brush and
+  more; `aliases` in `brush_settings.rs`).
 - **Tip, Texture, Color and Dynamics.** Tip starts with Shape
   (Round, Image, Several images), the image well (`tip_well`) whose + imports an
-  image, and the order for several images. Texture, where the brush reads one,
-  starts with the same kind of well (`texture_well`): Canvas paper, the built-in
-  papers and imported images. Color rows include a colour button for the second
-  colour.
+  image, and the order for several images. Texture, on every stamp brush and
+  wherever another brush reads one, starts with the same kind of well
+  (`texture_well`): None (stamps only, saved as `SavedBrushTexture::Off`),
+  Canvas paper, the built-in papers and imported images. Color rows include a
+  colour button for the second colour.
   The Dynamics page (`pen`) lists each input in use as a collapsible heading
   (`BrushSettingsAction::TogglePenInput`): inputs in use start folded with a
   muted summary of what they drive (such as "Brush size 99 %") and a chevron at
@@ -124,6 +128,15 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   inputs without altering the user's fold state, which returns when search
   clears. A setting with its own curve reads "(own curve)" after its name, and
   resetting its amount resets its curve.
+- **Dimmed rows.** While Texture is None or Second tip is Off, their pages show
+  the rows a texture or second tip would use dimmed and inert
+  (`BrushSettingRow::enabled`), with the values they keep; choosing a source
+  turns them on.
+- **Variations.** Strength variation, Opacity variation and Texture strength
+  variation edit the Random pen mapping of their setting (`flow@random`,
+  `opacity@random`, `grain_depth@random`) in place, so other mappings, their
+  order and curves stay. The pen pop-up drops Random for those settings, and
+  for Size, Tip angle and Spacing keeps it only while it is in use.
 - **More.** Each page lists its basic rows and every row in use; a quiet "More
   settings (n)" row with a chevron at its end, starting at the label column,
   opens the rest in place on that page until the editor closes, and then reads
@@ -148,13 +161,18 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Blending's blend mode, Overlap (Build up, Glaze, Maximum, Gradual), Threshold
   and Smooth edges. Choices and switches are stored as their option's number
   with the brush's other settings.
-- **Second tip.** The Tip page ends with Second tip. Dry stamps offer Off,
-  Mask, Wash, Tone, Relief and Gloss, wet stamps offer Off and Two colors, and
-  dry erasers and dry stamps painting with transparency offer Off, Mask and
-  Wash; wet stamps painting with transparency offer only Off. On a layer or
-  selection mask the brush paints with its first tip alone and the menu offers
-  only Off. Off shows only the menu and keeps every value. A stored mode the
-  brush can't use shows as Off, with the stored value unchanged.
+- **Second tip.** Every stamp brush has a Second tip page: the mode menu, the
+  second tip's image well, then its rows. The menu lists every mode and turns
+  off, with a reason, the ones the brush can't use: dry stamps use Off, Mask,
+  Wash, Tone, Relief and Gloss, wet stamps Off and Two colors, and dry erasers
+  and dry stamps painting with transparency Off, Mask and Wash; wet stamps
+  painting with transparency use only Off. On a layer or selection mask the
+  brush paints with its first tip alone and only Off is usable. Off dims the
+  well and rows and keeps every value. A stored mode the brush can't use shows
+  as Off, with the stored value unchanged.
+- **Edges and pressure.** Wet edge and Burnt edge (Blending) appear on stamps
+  that draw their edges after the stroke (`rendering.edge_after_stroke`);
+  Pressure smoothing appears on brushes using the ordered input filter.
 - **Color mixing.** Mixing offers a four-button icon radio bar — Pigment
   (Kubelka–Munk), Oklab, Linear light and Gamma-encoded RGB — with each button's
   full name in its tooltip, a reset dot when changed from the brush's default,

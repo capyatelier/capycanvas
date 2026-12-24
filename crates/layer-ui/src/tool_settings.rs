@@ -296,6 +296,8 @@ impl Definition {
             "spacing_jitter" | "count" | "count_jitter" | "scatter_along" | "scatter_across"
             | "scatter_bias" | "flip_x" | "flip_y" => brush.is_stamp(),
             "timed_emission" => supports_timed_emission(brush),
+            "flow@random" | "opacity@random" => brush.execution_class() != BrushExecution::Watercolor,
+            "wet_edge" | "burnt_edge" => edged_stamp(brush),
             "size_jitter" | "rotation_jitter" => supports_tip_variation(brush),
             "grain_depth" => brush.contact.is_none_or(|c| c.paper > 0.0),
             "paint" | "dilution" => brush.execution_class() != BrushExecution::Smudge,
@@ -316,6 +318,9 @@ impl Definition {
 
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
         let mut numeric = (self.numeric)();
+        if dynamic(self.id).is_some() {
+            return dynamic_numeric(brush);
+        }
         if self.id == "grain_depth" && brush.contact.is_some_and(|c| c.dry.is_some()) {
             numeric = texture_strength_control();
         }
@@ -452,31 +457,49 @@ fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSenso
 
 fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSensor, amount: f32) {
     let mut mappings = brush.mappings.to_vec();
-    let existing = mappings.iter().find(|m| m.target == target && m.sensor == sensor).copied();
+    let index = mappings.iter().position(|m| m.target == target && m.sensor == sensor);
+    let existing = index.map(|index| mappings[index]);
     let curve = existing.map_or(BrushCurve::LINEAR, |m| m.curve);
     let (input_min, input_max) = existing.map_or(sensor.natural_range(), |m| (m.input_min, m.input_max));
     let peak = existing
         .filter(|m| m.combine == BrushCombine::Multiply)
         .map_or(1., |m| if m.output_scale >= 0. { m.output_bias + m.output_scale } else { m.output_bias })
         .max(f32::EPSILON);
-    mappings.retain(|m| !(m.target == target && m.sensor == sensor));
-    if amount != 0. {
-        let mapping = if let Some(scale) = additive_scale(target) {
-            BrushMapping {
-                sensor, target, combine: BrushCombine::Add, input_min, input_max,
-                output_scale: scale * amount, output_bias: 0., curve,
-            }
-        } else {
-            BrushMapping {
-                sensor, target, combine: BrushCombine::Multiply, input_min, input_max,
-                output_scale: peak * amount,
-                output_bias: if amount > 0. { peak * (1. - amount) } else { peak },
-                curve,
-            }
-        };
-        mappings.push(mapping);
+    let mapping = (amount != 0.).then(|| if let Some(scale) = additive_scale(target) {
+        BrushMapping {
+            sensor, target, combine: BrushCombine::Add, input_min, input_max,
+            output_scale: scale * amount, output_bias: 0., curve,
+        }
+    } else {
+        BrushMapping {
+            sensor, target, combine: BrushCombine::Multiply, input_min, input_max,
+            output_scale: peak * amount,
+            output_bias: if amount > 0. { peak * (1. - amount) } else { peak },
+            curve,
+        }
+    });
+    match (index, mapping) {
+        (Some(index), Some(mapping)) => mappings[index] = mapping,
+        (Some(index), None) => { mappings.remove(index); }
+        (None, Some(mapping)) => mappings.push(mapping),
+        (None, None) => {}
     }
     brush.mappings = mappings.into();
+}
+
+fn variation(brush: &BrushSnapshot, id: &str) -> Option<f32> {
+    let (_, base, target, sensor) = dynamic(id)?;
+    supports_dynamic(brush, base).then(|| dynamic_amount(brush, target, sensor))
+}
+
+fn set_variation(brush: &mut BrushSnapshot, id: &str, amount: f32) -> bool {
+    let Some((_, _, target, sensor)) = dynamic(id).filter(|entry| supports_dynamic(brush, entry.1)) else { return false };
+    set_dynamic(brush, target, sensor, amount);
+    true
+}
+
+pub(crate) fn has_variation_row(base: &str) -> bool {
+    matches!(base, "flow" | "opacity" | "grain_depth")
 }
 
 pub(crate) struct ChoiceSetting {
@@ -509,13 +532,21 @@ pub fn is_working_setting(id: &str) -> bool {
 }
 
 pub(crate) fn reads_texture(brush: &BrushSnapshot) -> bool {
-    brush.grain.is_some()
+    brush.grain.is_some() && takes_texture(brush)
+}
+
+pub(crate) fn takes_texture(brush: &BrushSnapshot) -> bool {
+    (brush.grain.is_some() || brush.is_stamp())
         && brush.contact.is_none_or(|c| c.paper > 0.0)
         && (brush.execution != BrushExecution::Smudge || brush.blender.kind.touches_paper())
 }
 
 fn textured(brush: &BrushSnapshot) -> bool {
     brush.is_stamp() && brush.grain.is_some()
+}
+
+fn edged_stamp(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp() && brush.rendering.edge_after_stroke
 }
 
 const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBlendMode::Multiply, BrushBlendMode::Screen,
@@ -578,6 +609,20 @@ pub(crate) fn shown_second_tip_mode(preset: u32, brush: &BrushSnapshot, stroke: 
     if second_tip_modes(preset, brush, stroke).contains(&mode) { mode } else { SecondTipMode::Off }
 }
 
+pub(crate) fn waking_second_tip_mode(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> Option<SecondTipMode> {
+    if !brush.is_stamp() || shown_second_tip_mode(preset, brush, stroke) != SecondTipMode::Off { return None }
+    let modes = second_tip_modes(preset, brush, stroke);
+    modes.iter().find(|mode| mode.follows_path()).or_else(|| modes.iter().find(|mode| **mode != SecondTipMode::Off)).copied()
+}
+
+pub(crate) fn wake_second_tip(preset: u32, brush: &mut BrushSnapshot, stroke: StrokeUse) {
+    if let Some(mode) = waking_second_tip_mode(preset, brush, stroke)
+        && let Some(second) = second_tip(brush)
+    {
+        second.mode = mode;
+    }
+}
+
 pub(crate) fn second_tip_shows(preset: u32, id: &str, brush: &BrushSnapshot) -> bool {
     let Some(control) = id.strip_prefix("second_") else { return true };
     let mode = shown_second_tip_mode(preset, brush, StrokeUse::default());
@@ -585,6 +630,19 @@ pub(crate) fn second_tip_shows(preset: u32, id: &str, brush: &BrushSnapshot) -> 
         "mode" => brush.is_stamp() && !brush.moves_paint_only(),
         "strength" => mode != SecondTipMode::Off,
         _ => mode.follows_path(),
+    }
+}
+
+pub(crate) fn borrowed_second_tip(mode: SecondTipMode, second: &BrushTip, primary: &BrushTip) -> Option<BrushTip> {
+    (mode.needs_image() && second.assets().is_empty())
+        .then(|| BrushTip::Mask(primary.assets().first().cloned().unwrap_or_else(|| layer_core::ROUGH_BLOB_TIP_ASSET.into())))
+}
+
+pub(crate) fn borrow_second_tip_image(brush: &mut BrushSnapshot) {
+    if let Some(second) = brush.second_tip.as_mut()
+        && let Some(tip) = borrowed_second_tip(second.mode, &second.tip, &brush.tip)
+    {
+        second.tip = tip;
     }
 }
 
@@ -596,11 +654,11 @@ pub(crate) fn settle_second_tip(second: &mut BrushSecondTip) {
 
 pub(crate) fn settle_for(preset: u32, brush: &mut BrushSnapshot, stroke: StrokeUse) {
     let usable = second_tip_modes(preset, brush, stroke);
-    if let Some(second) = &mut brush.second_tip {
-        settle_second_tip(second);
-        if !usable.contains(&second.mode) {
-            second.mode = SecondTipMode::Off;
-        }
+    borrow_second_tip_image(brush);
+    if let Some(second) = &mut brush.second_tip
+        && !usable.contains(&second.mode)
+    {
+        second.mode = SecondTipMode::Off;
     }
 }
 
@@ -610,10 +668,10 @@ pub(crate) fn settled(preset: u32, mut brush: BrushSnapshot) -> BrushSnapshot {
 }
 
 pub(crate) fn validate_settled(brush: &BrushSnapshot) -> Result<(), String> {
-    let dormant = brush.second_tip.as_ref().is_some_and(|second| second.mode.needs_image() && second.tip.assets().is_empty());
-    if dormant {
+    let borrows = brush.second_tip.as_ref().is_some_and(|second| borrowed_second_tip(second.mode, &second.tip, &brush.tip).is_some());
+    if borrows {
         let mut settled = brush.clone();
-        settled.second_tip.as_mut().map(settle_second_tip);
+        borrow_second_tip_image(&mut settled);
         settled.validate()
     } else { brush.validate() }.map_err(|e| e.to_string())
 }
@@ -932,7 +990,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
     },
     ChoiceSetting {
         id: "second_mode",
-        label: MessageId::BRUSH_SETTINGS_SECOND_TIP,
+        label: MessageId::BRUSH_SETTINGS_SECOND_TIP_MODE,
         group: MessageId::TOOL_SETTING_GROUP_TIP,
         toggle: false,
         applicable: BrushSnapshot::is_stamp,
@@ -1067,7 +1125,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
 ];
 
 pub(crate) fn choice_basic(id: &str) -> bool {
-    matches!(id, SECOND_COLOR_SOURCE | "blend_mode" | "overlap" | "watercolor_tip" | "angle_follow" | "grain_placement" | "grain_mode" | "second_mode" | "second_follow" | TAPER | COLOR_MIXING)
+    matches!(id, SECOND_COLOR_SOURCE | "blend_mode" | "overlap" | "watercolor_tip" | "angle_follow" | "grain_placement" | "grain_mode" | "second_mode" | TAPER | COLOR_MIXING)
 }
 
 pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
@@ -1082,7 +1140,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
 }
 
 pub(crate) fn retired(id: &str) -> bool {
-    matches!(id, "wet_edge" | "edge_width" | "wet_flow" | "dry_flow" | "distance")
+    matches!(id, "edge_width" | "wet_flow" | "dry_flow" | "distance")
 }
 
 pub(crate) fn supersedes(id: &str) -> Option<&'static str> {
@@ -1112,6 +1170,24 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "roundness"
             | "angle"
             | "spacing"
+            | "spacing_jitter"
+            | "flow@random"
+            | "falloff_distance"
+            | "count_jitter"
+            | "size_jitter"
+            | "rotation_jitter"
+            | "flip_x"
+            | "flip_y"
+            | "grain_depth@random"
+            | "opacity@random"
+            | "wet_edge"
+            | "burnt_edge"
+            | "pressure_smoothing"
+            | "stamp_saturation_jitter"
+            | "stamp_lightness_jitter"
+            | "second_scatter_along"
+            | "second_count"
+            | "second_rotation_jitter"
             | "breakup"
             | "breakup_speed"
             | "count"
@@ -1149,7 +1225,6 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "second_size"
             | "second_spacing"
             | "second_scatter_across"
-            | "second_angle"
     ) {
         return true;
     }
@@ -1255,6 +1330,12 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "momentum" => MessageId::TOOL_SETTING_ABOUT_MOMENTUM,
         "smoothing_strength" => MessageId::TOOL_SETTING_ABOUT_SMOOTHING_STRENGTH,
         "fade_steps" => MessageId::TOOL_SETTING_ABOUT_FADE_STEPS,
+        "falloff_distance" => MessageId::TOOL_SETTING_ABOUT_FALL_OFF,
+        "pressure_smoothing" => MessageId::TOOL_SETTING_ABOUT_PRESSURE_SMOOTHING,
+        "burnt_edge" => MessageId::TOOL_SETTING_ABOUT_BURNT_EDGE,
+        "flow@random" => MessageId::TOOL_SETTING_ABOUT_STRENGTH_VARIATION,
+        "opacity@random" => MessageId::TOOL_SETTING_ABOUT_OPACITY_VARIATION,
+        "grain_depth@random" => MessageId::TOOL_SETTING_ABOUT_TEXTURE_STRENGTH_VARIATION,
         "blend_mode" => MessageId::TOOL_SETTING_ABOUT_BLEND_MODE,
         "overlap" => MessageId::TOOL_SETTING_ABOUT_OVERLAP,
         "anti_aliasing" => MessageId::TOOL_SETTING_ABOUT_ANTI_ALIASING,
@@ -1307,10 +1388,13 @@ pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
     if let Some(choice) = choice(id) {
         return Some(localizer.text(choice.label));
     }
-    let base = base_setting(id);
     DEFINITIONS
         .iter()
-        .find(|d| d.id == base || row(d.id) == base)
+        .find(|d| d.id == id)
+        .or_else(|| {
+            let base = base_setting(id);
+            DEFINITIONS.iter().find(|d| d.id == base || row(d.id) == base)
+        })
         .map(|d| localizer.text(d.label))
 }
 
@@ -1407,7 +1491,6 @@ const GROUP_ORDER: &[MessageId] = &[
     MessageId::TOOL_SETTING_GROUP_BLENDING,
     MessageId::BRUSH_SETTINGS_SECTION_STROKE,
     MessageId::BRUSH_SETTINGS_SECTION_COLOR,
-    MessageId::BRUSH_SETTINGS_SECTION_SMOOTHING,
 ];
 
 pub(crate) fn group_order(id: &str) -> usize {
@@ -1641,6 +1724,12 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("strength", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength)),
     Definition::custom("watercolor_strength", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, watercolor_strength, set_watercolor_strength),
     Definition::field("opacity", MessageId::TOOL_SETTING_OPACITY, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.opacity)),
+    Definition::custom("opacity@random", MessageId::BRUSH_SETTINGS_OPACITY_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
+        |b| variation(b, "opacity@random"), |b, v| set_variation(b, "opacity@random", v)).editor().neutral(0.0),
+    Definition::field("wet_edge", MessageId::TOOL_SETTING_WET_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
+        |b| (b.execution == BrushExecution::Watercolor || edged_stamp(b)).then_some(&mut b.rendering.wet_edge)).editor(),
+    Definition::field("burnt_edge", MessageId::TOOL_SETTING_BURNT_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
+        |b| edged_stamp(b).then_some(&mut b.rendering.burnt_edge)).editor(),
     Definition::field("hardness", MessageId::TOOL_SETTING_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (b.tip == BrushTip::AnalyticEllipse && !b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.hardness)),
     Definition::custom(
         "roundness",
@@ -1717,6 +1806,21 @@ const DEFINITIONS: &[Definition] = &[
         },
         |b| supports_timed_emission(b).then_some(&mut b.path.continuous_rate_hz),
     ).editor().neutral(0.0),
+    Definition::custom(
+        "flow@random",
+        MessageId::BRUSH_SETTINGS_STRENGTH_VARIATION,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        NumericControl::percent,
+        |b| variation(b, "flow@random"),
+        |b, v| set_variation(b, "flow@random", v),
+    ).editor().neutral(0.0),
+    Definition::field(
+        "falloff_distance",
+        MessageId::BRUSH_SETTINGS_FALL_OFF,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        || NumericControl { soft_max: 20.0, ..NumericControl::number(0.0, 200.0, 0.1, 1).unit("×") },
+        |b| (b.is_stamp() && b.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided).then_some(&mut b.path.falloff_distance),
+    ).editor().neutral(0.0),
     Definition::field(
         "breakup",
         MessageId::TOOL_SETTING_BREAKUP,
@@ -1771,6 +1875,8 @@ const DEFINITIONS: &[Definition] = &[
         |b| relative_edge(b).map(|c| &mut c.edge_relative),
     ),
     Definition::field("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| b.grain.as_mut().map(|g| &mut g.depth)),
+    Definition::custom("grain_depth@random", MessageId::BRUSH_SETTINGS_TEXTURE_STRENGTH_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent,
+        |b| variation(b, "grain_depth@random"), |b, v| set_variation(b, "grain_depth@random", v)).editor().neutral(0.0),
     Definition::field(
         "grain_scale", MessageId::BRUSH_SETTINGS_TEXTURE_SCALE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
         || NumericControl {
@@ -1859,7 +1965,6 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("dither_cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), blender_cell_size, |b| blender(b, |kind| kind == BlenderKind::Dither).then_some(&mut b.blender.cell_size)),
     Definition::field("scatter_cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), blender_cell_size, |b| blender(b, |kind| kind == BlenderKind::Scatter).then_some(&mut b.blender.cell_size)),
     Definition::field("swirl_size", MessageId::TOOL_SETTING_SWIRL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Marbling).then_some(&mut b.blender.scale)),
-    Definition::field("wet_edge", MessageId::TOOL_SETTING_WET_EDGE, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), NumericControl::percent, |b| (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.wet_edge)),
     Definition::field("edge_width", MessageId::TOOL_SETTING_EDGE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), || NumericControl::number(0.0, 32.0, 1.0, 1).unit("px"), |b| (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.edge_width)).neutral(0.0),
     Definition::field("wet_flow", MessageId::TOOL_SETTING_WET_FLOW, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.wet_flow)),
     Definition::field("dry_flow", MessageId::TOOL_SETTING_DRY_FLOW, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.dry_flow)).neutral(0.0),
@@ -1884,10 +1989,12 @@ const DEFINITIONS: &[Definition] = &[
         },
         |b| Some(&mut b.stabilization.strength),
     ).neutral(0.0),
+    Definition::field("pressure_smoothing", MessageId::BRUSH_SETTINGS_PRESSURE_SMOOTHING, None, NumericControl::percent,
+        |b| (b.stabilization.filter == layer_core::InputFilter::Ordered).then_some(&mut b.stabilization.pressure_smoothing)).editor().neutral(0.0),
     Definition::custom(
         "fade_steps",
         MessageId::BRUSH_SETTINGS_FADE_STEPS,
-        Some(MessageId::BRUSH_SETTINGS_SECTION_SMOOTHING),
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
         || NumericControl {
             soft_max: 200.0,
             resolution: 1.0,
@@ -2004,20 +2111,24 @@ pub fn shapes_dab(id: &str) -> bool {
 }
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
-    settings(preset, brush, localizer, true)
+    settings(preset, brush, localizer, true, |_, _| true)
+}
+
+pub(crate) fn controls_in_groups(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, keep: impl Fn(&str, &str) -> bool) -> Vec<ToolSetting> {
+    settings(preset, brush, localizer, true, keep)
 }
 
 pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
-    settings(preset, brush, localizer, false)
+    settings(preset, brush, localizer, false, |_, _| true)
 }
 
-fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool) -> Vec<ToolSetting> {
+fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool, keep: impl Fn(&str, &str) -> bool) -> Vec<ToolSetting> {
     let profile = crate::tools::control_profile_for(preset, brush);
     let mut controls = DEFINITIONS
         .iter()
         .enumerate()
         .filter_map(|(index, d)| {
-            if !d.applicable(brush) || panel && d.panel_hidden(brush) || !second_tip_shows(preset, d.id, brush) { return None; }
+            if !keep(d.id, d.group.map_or("", MessageId::key)) || !d.applicable(brush) || panel && d.panel_hidden(brush) || !second_tip_shows(preset, d.id, brush) { return None; }
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
                 && !(d.id == "pull" && brush.moves_paint_only()) { return None; }
@@ -2137,6 +2248,54 @@ mod tests {
         assert_eq!(speed(&edited).input_max, 600.0, "changing the amount keeps the brush's own speed range");
         let pressure = edit_value(&brush, "opacity@pressure", 0.5).unwrap();
         assert!(pressure.mappings.iter().any(|m| m.sensor == BrushSensor::Pressure && m.input_max == 1.0));
+    }
+
+    #[test]
+    fn editing_a_variation_keeps_every_other_mapping_its_place_and_its_curve() {
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        let mut curve = BrushCurve::LINEAR;
+        curve.samples.iter_mut().for_each(|sample| *sample = sample.powf(2.0));
+        brush = edit_value(&brush, "opacity@tilt", 0.4).unwrap();
+        brush = edit_value(&brush, "flow@random", 0.3).unwrap();
+        brush = edit_value(&brush, "size@speed", 0.2).unwrap();
+        let mut mappings = brush.mappings.to_vec();
+        mappings.iter_mut().for_each(|mapping| mapping.curve = curve);
+        brush.mappings = mappings.into();
+        let before = brush.mappings.to_vec();
+        let at = |brush: &BrushSnapshot| brush.mappings.iter().position(|m| m.target == BrushTarget::Flow && m.sensor == BrushSensor::Random);
+        let edited = edit_value(&brush, "flow@random", 0.6).unwrap();
+        assert_eq!(at(&edited), at(&brush), "the variation keeps its place, so its random sequence stays");
+        assert_eq!(edited.mappings.len(), before.len());
+        for (index, (old, new)) in before.iter().zip(edited.mappings.iter()).enumerate() {
+            assert_eq!(new.curve, curve, "mapping {index} keeps its curve");
+            if Some(index) != at(&brush) { assert_eq!(old, new, "mapping {index} stays as it was"); }
+        }
+        assert_eq!(value(&edited, "flow@random"), Some(0.6));
+        let cleared = edit_value(&edited, "flow@random", 0.0).unwrap();
+        let rest: Vec<_> = before.iter().filter(|m| !(m.target == BrushTarget::Flow && m.sensor == BrushSensor::Random)).copied().collect();
+        assert_eq!(cleared.mappings.to_vec(), rest, "clearing removes only that variation");
+    }
+
+    #[test]
+    fn variation_rows_edit_random_mappings_and_survive_a_saved_round_trip() {
+        let english = Localizer::shared(UiLanguage::English);
+        let id = DefaultBrushPreset::Paintbrush as u32;
+        let brush = default_brush(DefaultBrushPreset::Paintbrush);
+        let rows: Vec<_> = controls(id, &brush, &english).into_iter().map(|control| control.id).collect();
+        let mut tools = crate::tools::ToolMemory::default();
+        tools.set_texture(id, crate::SavedBrushTexture::DocumentPaper).unwrap();
+        for (row, amount) in [("flow@random", 0.3), ("opacity@random", 0.45), ("grain_depth@random", 0.2)] {
+            if row != "grain_depth@random" { assert!(rows.contains(&row), "{row} is a Brush Settings row"); }
+            tools.set_override(id, row, amount, &english).unwrap();
+        }
+        let editing = crate::EditingState { tools, ..Default::default() };
+        let restored = crate::EditingState::restore(&serde_json::to_string(&editing).unwrap(), &english);
+        assert_eq!(restored.tools.overrides, editing.tools.overrides);
+        let configured = restored.tools.brush(id).unwrap();
+        for (row, amount) in [("flow@random", 0.3), ("opacity@random", 0.45), ("grain_depth@random", 0.2)] {
+            assert_eq!(value(&configured, row), Some(amount), "{row}");
+            assert!(controls(id, &configured, &english).iter().any(|control| control.id == row && (control.value - amount).abs() < 1e-6), "{row} shows its saved amount");
+        }
     }
 
     #[test]
@@ -2489,7 +2648,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_settings_configure_stamp_brushes_without_exposing_ui_controls() {
+    fn stored_settings_configure_stamp_brushes_and_show_rows_only_where_the_engine_reads_them() {
         let english = Localizer::shared(UiLanguage::English);
         let stamp_id = DefaultBrushPreset::Paintbrush as u32;
         let stamp = default_brush(DefaultBrushPreset::Paintbrush);
@@ -2507,6 +2666,12 @@ mod tests {
             assert!(!all_applicable.contains(&key), "{key} must stay out of applicable controls");
             assert!(edit(&stamp, key, 0.5, &english).is_err(), "{key} is not editable via UI controls");
         }
+        let wash = default_brush(DefaultBrushPreset::TeaGouacheWash);
+        let wash_rows: Vec<_> = controls(DefaultBrushPreset::TeaGouacheWash as u32, &wash, &english).into_iter().map(|c| c.id).collect();
+        assert!(wash_rows.contains(&"wet_edge") && wash_rows.contains(&"burnt_edge"), "stamps that draw their edges show both edge rows");
+        let mut ordered = stamp.clone();
+        ordered.stabilization.filter = layer_core::InputFilter::Ordered;
+        assert!(controls(stamp_id, &ordered, &english).iter().any(|c| c.id == "pressure_smoothing"), "brushes that smooth pressure show the row");
         let settings: std::collections::BTreeMap<String, f32> = [
             ("pressure_smoothing", 0.25),
             ("spacing_offset_px", 0.5),

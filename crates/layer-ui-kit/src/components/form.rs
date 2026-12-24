@@ -205,6 +205,7 @@ pub struct FormEntry<'a> {
     pub enabled: bool,
     pub marked: bool,
     pub warning: bool,
+    pub action: bool,
 }
 
 pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: Option<bool>, pub enabled: bool, pub ink: ToggleInk }
@@ -567,7 +568,11 @@ impl Metrics {
         let height = if self.boxed { self.f.field_height } else if self.panel { self.f.chip_height } else { self.f.pill_height };
         entries.iter().map(|entry| {
             let dot = if entry.marked { self.label.line_height * 0.4 + self.gap } else { 0.0 };
-            let w = (theme.button_natural_width(self.chip_class(), ctx.tone, |text| ctx.measure_text(entry.label, text, None).width.ceil()) + dot).min(width);
+            let icon = entry.icon.map_or(0.0, |_| {
+                let style = ctk::ButtonCatalog::button_style(theme, self.chip_class(), ctx.tone, Interaction::default());
+                style.icon_size + style.gap
+            });
+            let w = (theme.button_natural_width(self.chip_class(), ctx.tone, |text| ctx.measure_text(entry.label, text, None).width.ceil()) + icon + dot).min(width);
             if x > 0.0 && x + w > width { (x, y) = (0.0, y + height + self.gap); }
             let cell = Rect::new(x, y, w, height);
             x += w + self.gap;
@@ -1471,7 +1476,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     for ((index, entry), cell) in entries.iter().enumerate().zip(m.well_tiles(area, entries.len())) {
                         let cell_visible = !cell.intersect(visible).is_empty();
                         if !cell_visible && !ctx.declares_a11y() { continue; }
-                        let is_action = entry.icon.is_some() && entry.image.is_none() && entry.image_key.is_none();
+                        let is_action = entry.action;
                         if cell_visible && entry.image.is_none()
                             && let Some(key) = entry.image_key
                             && let Some(missing) = binding.missing_images.as_deref_mut()
@@ -1495,14 +1500,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             let ring = if !is_action && (entry.selected || state.is_focus_visible()) { Border::new(c.accent, m.f.tile_ring) } else { Border::NONE };
                             let fill = ctk::ButtonCatalog::button_style(theme, CapyButton::Standard, ctx.tone, state).fill;
                             ctx.declare(cell).radii(Radii::uniform(m.f.well_radius)).fill(fill).border(ring).finish();
-                            if let Some(icon) = entry.icon.filter(|_| is_action) {
+                            let fade = |ink: Color| if entry.enabled { ink } else { ink.with_alpha(ink.0[3] * m.f.disabled_opacity) };
+                            if let Some(icon) = entry.icon.filter(|_| entry.image.is_none()) {
                                 let size = theme.metrics.icon.md;
                                 let r = Rect::new(cell.x + ((cell.width - size) * 0.5).round(), cell.y + ((cell.height - size) * 0.5).round(), size, size);
-                                ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), m.ink, Some(size)).finish();
+                                ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), fade(m.ink), Some(size)).finish();
                             } else if let Some(texture) = entry.image {
                                 let image = cell.inset(ctk_scene::Edges::all(m.f.well_tile[2]));
                                 let ink = if entry.mask { c.brush_ink } else { Color::WHITE };
-                                ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
+                                ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], fade(ink)).finish();
                             }
                             if let Some(order) = orders.get(index).copied().flatten() {
                                 let label = (order + 1).to_string();
@@ -2815,7 +2821,11 @@ fn paint_chips<O: Copy + Eq + Hash, I: Copy + Hash>(ctx: &mut PaintCtx<'_, Local
         };
         let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, hit_rect, entry.enabled,
             MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
-        Button::new(m.chip_class(), cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
+        let button = Button::new(m.chip_class(), cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected));
+        match entry.icon {
+            Some(icon) => button.icon(ctk_scene::IconId::intern(icon).as_str()),
+            None => button,
+        }.paint(ctx, theme);
         if entry.marked {
             let dot = m.label.line_height * 0.4;
             ctx.declare(Rect::new(cell.max_x() - m.pad - dot, cell.y + (cell.height - dot) * 0.5, dot, dot))
@@ -3540,7 +3550,7 @@ mod tests {
                 let theme = inputs.current_frame();
                 let entry = |label| FormEntry {
                     label, detail: "", icon: None, swatch: None, image: None, image_key: None,
-                    mask: false, selected: false, enabled: true, marked: false, warning: false,
+                    mask: false, selected: false, enabled: true, marked: false, warning: false, action: false,
                 };
                 let strip = Form { blocks: vec![FormBlock::Strip { id: 1u8, entries: vec![entry("Main"), entry("Stroke")] }] };
                 let layout = strip.layout(out, theme, 320.0, FormStyle::Panel);
@@ -3649,7 +3659,7 @@ mod tests {
     fn tm5_tp3_check_and_choice_lists_are_boxed_cards_of_action_rows() {
         let theme = CapyTheme::light_default();
         let f = theme.metrics.form;
-        let entry = |label| FormEntry { label, detail: "Detail", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+        let entry = |label| FormEntry { label, detail: "Detail", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false, action: false };
         let form = Form { blocks: vec![
             FormBlock::Row(FormRow { id: 1u8, label: "Search", description: "", control: FormControl::Value(""), enabled: true }),
             FormBlock::Break,
@@ -3682,6 +3692,51 @@ mod tests {
     }
 
     #[test]
+    fn a_well_dims_its_disabled_image_and_icon_tiles_like_disabled_rows_and_leaves_enabled_ones_alone() {
+        use ctk_scene::DrawCmd;
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        struct Probe<'a>(&'a CapyTheme, &'a layer_ui::Localizer, bool);
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            type Target = LocalHit;
+            type Msg = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let entry = |label, image, mask, icon| FormEntry { label, detail: "", icon, swatch: None, image, image_key: image, mask, selected: false, enabled: self.2, marked: false, warning: false, action: icon.is_some() };
+                let entries = vec![entry("Picture", Some(7), false, None), entry("Mask", Some(8), true, None), entry("Import", None, false, Some("list-add-symbolic"))];
+                let form = Form { blocks: vec![FormBlock::Well { id: 1u8, entries, orders: Vec::new(), multi_select: false }] };
+                let mount = out.mount_id(&1).unwrap();
+                let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
+                let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
+                let rect = Rect::new(0.0, 0.0, 400.0, 600.0);
+                form.paint(out, self.0, rect, FormStyle::BrushColumn, &mut FormBinding {
+                    owner: 1u8, parent: NodeId(1), clip: rect, bind: &mut bind, thumb: &mut thumb, rows: None, strip: None, loc: self.1, missing_images: None, top_fade: false,
+                });
+            }
+        }
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let tints = |enabled| {
+                let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+                comps.push(Probe(&theme, &loc, enabled));
+                let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+                comps.build_scene(&(), [800.0, 600.0], 1.0, &mut assembly.splice_target());
+                let image = |id| assembly.list.commands.iter().find_map(|cmd| match cmd { DrawCmd::Image { texture_id, tint, .. } if *texture_id == id => Some(*tint), _ => None }).expect("tile image");
+                let icon = assembly.list.commands.iter().find_map(|cmd| match cmd { DrawCmd::Icon { icon, tint, .. } if icon.as_str() == "list-add-symbolic" => Some(*tint), _ => None }).expect("import icon");
+                [image(7), image(8), icon]
+            };
+            let (on, off) = (tints(true), tints(false));
+            let c = &theme.palette;
+            assert_eq!(on, [Color::WHITE.0, c.brush_ink.0, c.text.0], "enabled tiles keep their look");
+            let dim = theme.metrics.form.disabled_opacity;
+            for (index, (on, off)) in on.iter().zip(off).enumerate() {
+                assert_eq!(off, [on[0], on[1], on[2], on[3] * dim], "disabled tile {index} fades like a disabled row");
+            }
+        }
+    }
+
+    #[test]
     fn boxed_icon_rows_space_the_icon_like_the_row_edge_and_plain_rows_keep_the_control_gap() {
         use ctk_scene::DrawCmd;
         let theme = CapyTheme::light_default();
@@ -3695,7 +3750,7 @@ mod tests {
             type Msg = ();
             fn key(&self) -> u8 { 1 }
             fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
-                let entry = |label| FormEntry { label, detail: "", icon: Some("tool-brush"), swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+                let entry = |label| FormEntry { label, detail: "", icon: Some("tool-brush"), swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false, action: false };
                 let card = FormBlock::Row(FormRow { id: 3, label: "", description: "", control: FormControl::Card(entry("Carded")), enabled: true });
                 let form = Form { blocks: vec![FormBlock::Checks { id: 1u8, entries: vec![entry("Checked")] }, FormBlock::Break, FormBlock::Choices { id: 2, entries: vec![entry("Chosen")] }, FormBlock::Break, card] };
                 let mount = out.mount_id(&1).unwrap();
@@ -3743,7 +3798,7 @@ mod tests {
             type Msg = ();
             fn key(&self) -> u8 { 1 }
             fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
-                let entry = |label| FormEntry { label, detail: self.detail, icon: Some("tool-brush"), swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+                let entry = |label| FormEntry { label, detail: self.detail, icon: Some("tool-brush"), swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false, action: false };
                 let form = Form { blocks: vec![FormBlock::Checks { id: 1u8, entries: vec![entry("Checked")] }, FormBlock::Break, FormBlock::Choices { id: 2, entries: vec![entry("Chosen")] }] };
                 let mount = out.mount_id(&1).unwrap();
                 let mut rows = Vec::new();
@@ -3829,7 +3884,7 @@ mod tests {
     fn d1_link_lists_are_boxed_rows_with_the_count_on_the_label_line() {
         let theme = CapyTheme::light_default();
         let f = theme.metrics.form;
-        let entry = |label, detail| FormEntry { label, detail, icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+        let entry = |label, detail| FormEntry { label, detail, icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false, action: false };
         let form = Form { blocks: vec![
             FormBlock::Heading("Keyboard Shortcuts"),
             FormBlock::Links { id: 1u8, entries: vec![entry("Modifier keys", "6"), entry("Tools", "41"), entry("Painting", "31")] },
@@ -4176,7 +4231,7 @@ mod tests {
 
             fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
                 let offset_x = *inputs.current_frame();
-                let entry = |label| FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+                let entry = |label| FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false, action: false };
                 let form = Form { blocks: vec![FormBlock::Strip { id: 1u8, entries: LABELS.map(entry).to_vec() }] };
                 let mount = out.mount_id(&1).unwrap();
                 let pool = &self.pool;
@@ -4346,6 +4401,7 @@ mod tests {
                     enabled: true,
                     marked: false,
                     warning: false,
+                    action: false,
                 }).collect();
                 let form = Form {
                     blocks: vec![

@@ -220,7 +220,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.finish_brush_definition_edit(preset)?;
                     }
                 } else {
-                    let defaults = self.tools.type_defaults(preset)?;
+                    let defaults = self.tools.setting_defaults_in(preset, layer_core::color::RgbSpace::Srgb)?;
                     let brush = self.engine.configured_brush();
                     let raw_base = tool_settings::base_setting(&id);
                     let base = tool_settings::stored(raw_base, brush);
@@ -548,9 +548,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.papers.record_tip_import(id, preset, target, self.one_tip_image(preset, target));
                 return Ok(self.changed(crate::regions::BRUSH | crate::regions::HOST, false));
             }
-            BrushSettingsAction::SelectTextureImage { asset } => {
+            BrushSettingsAction::SelectTextureImage { .. } | BrushSettingsAction::ClearTexture => {
                 let preset = self.state.brush.preset;
-                self.try_mutate_session(|m| m.tools.set_texture(preset, brush_settings::SavedBrushTexture::from_asset(asset)))?;
+                let texture = match action {
+                    BrushSettingsAction::SelectTextureImage { asset } => brush_settings::SavedBrushTexture::from_asset(asset),
+                    _ => brush_settings::SavedBrushTexture::Off,
+                };
+                self.try_mutate_session(|m| m.tools.set_texture(preset, texture))?;
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
                 self.select_brush_preserving_use(preset)?;
@@ -793,6 +797,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn prepare_brush_tips(&mut self, brush: &mut layer_core::BrushSnapshot, active_brush: bool) -> Result<(), String> {
+        crate::tool_settings::borrow_second_tip_image(brush);
         if active_brush {
             self.papers.clear_active_assets();
             self.papers.second_tip_brush = brush.active_second_tip().is_some().then(|| brush.clone());
@@ -1550,7 +1555,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.brush_settings = None;
             return;
         };
-        let Ok(defaults) = self.tools.type_defaults_in(preset, space) else {
+        let Ok(raw_defaults) = self.tools.type_defaults_in(preset, space) else {
+            self.state.brush_settings = None;
+            return;
+        };
+        let Ok(defaults) = self.tools.setting_defaults_in(preset, space) else {
             self.state.brush_settings = None;
             return;
         };
@@ -1566,7 +1575,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);
         let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
             .or_else(|| defaults.second_tip.as_ref().map(|second| f32::from(second.mode as u8))).unwrap_or(0.);
-        for choice in tool_settings::CHOICES.iter().filter(|choice| {
+        let choices_for = |brush: &layer_core::BrushSnapshot, defaults: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)
                 && (!tool_settings::is_color_setting(choice.id)
                     || (!self.is_erasing() && tool_settings::paints_color_for(self.state.brush.base, brush)))
@@ -1575,21 +1584,25 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && (choice.id != "squash_direction"
                     || (brush.aspect - 1.0).abs() > 1e-6
                     || (defaults.aspect - 1.0).abs() > 1e-6)
-        }) {
+        }).map(|choice| {
             let second_mode = choice.id == "second_mode";
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
             let current = if second_mode { tool_settings::shown_second_tip_mode(self.state.brush.base, brush, stroke) as u8 } else { choice.value(brush) };
-            choices.push(if choice.toggle {
+            if choice.toggle {
                 ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), items: vec![item(choice.id, choice.label, u8::from(current == 0), current == 1)] }
             } else {
                 dropdown(choice.id, localization.text(choice.label), segmented, choice.options_for(brush).into_iter()
-                    .filter(|(value, _)| !second_mode || tool_settings::second_tip_modes(self.state.brush.base, brush, stroke).iter().any(|mode| *mode as u8 == *value))
-                    .map(|(value, label)| crate::ToolSetItem {
-                        enabled: !(second_mode && value == current && f32::from(value) != authored_mode),
-                        ..item(choice.id, label, value, value == current)
+                    .map(|(value, label)| {
+                        let usable = !second_mode || tool_settings::second_tip_modes(self.state.brush.base, brush, stroke).iter().any(|mode| *mode as u8 == value);
+                        crate::ToolSetItem {
+                            enabled: usable && !(second_mode && value == current && f32::from(value) != authored_mode),
+                            disabled_reason: (!usable).then(|| localization.text(MessageId::BRUSH_SETTINGS_SECOND_TIP_MODE_UNUSABLE)),
+                            ..item(choice.id, label, value, value == current)
+                        }
                     }).collect())
-            });
-        }
+            }
+        }).collect::<Vec<_>>();
+        choices.extend(choices_for(brush, &defaults));
         if tool_settings::color_mixing_in_settings_for(self.state.brush.base, brush) {
             choices.push(self.color_mixing_choice());
         }
@@ -1657,6 +1670,42 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             Vec::new()
         };
+        let base_texture = default_texture.cloned()
+            .unwrap_or_else(|| brush_settings::SavedBrushTexture::from_grain(raw_defaults.grain.as_ref()));
+        let texture_dormant = tool_settings::takes_texture(brush) && brush.grain.is_none();
+        let second_tip_dormant = tool_settings::waking_second_tip_mode(self.state.brush.base, brush, stroke).is_some();
+        let probes = (texture_dormant || second_tip_dormant).then(|| {
+            let mut probe = brush.clone();
+            let mut probe_defaults = if texture_dormant { raw_defaults } else { defaults.clone() };
+            if texture_dormant {
+                let waking = base_texture.clone().waking();
+                probe.grain = Some(self.tools.brush_textured(preset, Some(&waking)).ok().and_then(|woken| woken.grain).unwrap_or_default());
+                waking.apply(&mut probe_defaults);
+            }
+            tool_settings::wake_second_tip(self.state.brush.base, &mut probe, stroke);
+            tool_settings::wake_second_tip(self.state.brush.base, &mut probe_defaults, stroke);
+            (probe, probe_defaults)
+        });
+        let dormant_page = |id: &str, group: &str| matches!(
+            brush_settings::BrushSettingsSection::of_setting(id, group),
+            brush_settings::BrushSettingsSection::Texture | brush_settings::BrushSettingsSection::SecondTip
+        );
+        let option_id = |option: &ToolOption| match option {
+            ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => Some(*id),
+            _ => None,
+        };
+        let (dormant_controls, dormant_choices) = probes.as_ref().map_or_else(Default::default, |(probe, probe_defaults)| (
+            tool_settings::controls_in_groups(self.state.brush.base, probe, localization, dormant_page).into_iter()
+                .filter(|control| dormant_page(control.id, control.group_id)
+                    && self.paint_setting_applies(control.id)
+                    && !self.state.tool_settings.iter().any(|live| live.id == control.id))
+                .map(|control| control.with_details(probe, Some(probe_defaults), localization))
+                .collect::<Vec<_>>(),
+            choices_for(probe, probe_defaults).into_iter()
+                .filter(|option| option_id(option).is_some_and(|id| dormant_page(id, "") && !choices.iter().any(|live| option_id(live) == Some(id))))
+                .collect::<Vec<_>>(),
+        ));
+        let (probe, probe_defaults) = probes.as_ref().map_or((brush, &defaults), |(probe, probe_defaults)| (probe, probe_defaults));
         let input = BrushSettingsInput {
             preset,
             base_preset: self.state.brush.base,
@@ -1675,6 +1724,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             defaults: &defaults,
             controls: &self.state.tool_settings,
             choices: &choices,
+            dormant: brush_settings::DormantSettings {
+                brush: probe,
+                defaults: probe_defaults,
+                controls: &dormant_controls,
+                choices: &dormant_choices,
+            },
             actions,
             panel: self.state.key_settings.as_deref().unwrap_or_default(),
             curves,
@@ -1684,7 +1739,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             second_tip_override,
             default_second_tip,
             texture_override,
-            default_texture,
+            default_texture: Some(&base_texture),
             default_brush_type,
             tip_library,
             paper_library,

@@ -8309,10 +8309,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_crop_control(&id, value)?;
             return Ok((BRUSH | DOCUMENT, true, false));
         }
-        if id == "second_mode" {
-            let preset = self.state.brush.preset;
-            self.try_mutate_session(|m| m.tools.give_second_tip_an_image(preset, value))?;
-        }
         self.edit_brush_inner([(id.as_str(), value)], Vec::new(), record_history)?;
         Ok((BRUSH, self.edit_last_stroke.enabled, false))
     }
@@ -8525,7 +8521,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn changed_choices(&self) -> Vec<(&'static str, std::sync::Arc<str>, UiAction)> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint { return Vec::new(); }
-        let Ok(defaults) = self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space) else { return Vec::new() };
+        let Ok(defaults) = self.tools.setting_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space) else { return Vec::new() };
         let brush = self.engine.configured_brush();
         let mixing = tool_settings::color_mixing_visible_for(self.state.brush.base, brush).then(|| self.color_mixing_choice());
         self.state.tool_extra.iter().chain(&mixing)
@@ -8548,7 +8544,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn paint_setting_defaults(&self) -> Option<layer_core::BrushSnapshot> {
-        self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok()
+        self.tools.setting_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok()
     }
 
     fn paint_setting_applies(&self, id: &str) -> bool {

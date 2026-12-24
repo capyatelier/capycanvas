@@ -2301,7 +2301,7 @@ impl UiAction {
                 | B::UseSharedCurve { .. } | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. }
                 | B::OpenPenInput { .. } | B::TogglePenInput { .. } | B::OpenPenDynamics { .. } | B::SetTipShape { .. }
                 | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. }
-                | B::SelectTextureImage { .. } | B::ImportTexture | B::SetType { .. } | B::Menu { .. } => self == offered,
+                | B::SelectTextureImage { .. } | B::ClearTexture | B::ImportTexture | B::SetType { .. } | B::Menu { .. } => self == offered,
             },
             Self::Effect { action } => {
                 let inner = match action { E::Gesture { action, .. } => action.as_ref(), other => other };
@@ -2427,7 +2427,7 @@ impl UiAction {
                 B::ResetSetting { .. } | B::Undo | B::Redo | B::ResetAll | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename
                 | B::Rename { .. } | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
                 | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetTipShape { .. }
-                | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. } | B::SelectTextureImage { .. }
+                | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. } | B::SelectTextureImage { .. } | B::ClearTexture
                 | B::ImportTexture | B::SetType { .. } => false,
             },
             Self::Control { .. } | Self::ActivateTile { .. } | Self::ActivateHeaderItem { .. } | Self::DoubleClickTool { .. } | Self::ChooseToolVariant { .. } | Self::ToolSettingContact { .. }

@@ -1844,7 +1844,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS | regions::HOST, true))
     }
     pub(super) fn apply_imported_texture_to_brush(&mut self, preset: u32, asset: String) -> GateResult<()> {
-        if !self.tools.exists(preset) || !self.tools.type_defaults(preset).is_ok_and(|brush| crate::tool_settings::reads_texture(&brush)) {
+        if !self.tools.exists(preset) || !self.tools.type_defaults(preset).is_ok_and(|brush| crate::tool_settings::takes_texture(&brush)) {
             return Ok(());
         }
         let before = self.tools.values(preset);

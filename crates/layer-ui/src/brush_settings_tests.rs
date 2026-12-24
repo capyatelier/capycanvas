@@ -21,7 +21,7 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert_eq!(shown(&s), [BrushSettingsSection::Main], "without a query the page shows the chosen section");
     let order = view.sections.iter().map(|group| BrushSettingsSection::ALL.iter().position(|s| *s == group.section)).collect::<Vec<_>>();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
-    let listed: std::collections::BTreeSet<_> = view.sections.iter().flat_map(|group| &group.rows).map(|row| row.setting.id).collect();
+    let listed: std::collections::BTreeSet<_> = view.sections.iter().flat_map(|group| &group.rows).filter(|row| row.enabled).map(|row| row.setting.id).collect();
     assert_eq!(listed.len(), s.state.tool_settings.len());
     assert!(s.state.tool_settings.iter().all(|setting| listed.contains(&setting.id)));
     let size = view.row("size").unwrap();
@@ -52,12 +52,12 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert_eq!((menu(&size), size.panel_tooltip.as_ref()), (vec!["Pen Dynamics…".to_string()], "Always in the Tool panel"), "a row always in the Tool panel has no eye in its menu");
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "SPAC".into() } }).unwrap();
-    assert_eq!(shown(&s), [BrushSettingsSection::Stroke]);
+    assert_eq!(shown(&s), [BrushSettingsSection::Stroke, BrushSettingsSection::SecondTip]);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "jitter".into() } }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
-    assert_eq!(shown(&s), [BrushSettingsSection::Tip, BrushSettingsSection::Stroke, BrushSettingsSection::Color, BrushSettingsSection::Mixing]);
-    assert_eq!(view.shown[0].rows.iter().map(|row| row.setting.id).collect::<Vec<_>>(), ["size_jitter", "rotation_jitter"]);
-    assert!(view.shown[0].choices.is_empty(), "a search lists only the settings it matches");
+    assert_eq!(shown(&s), [BrushSettingsSection::Stroke, BrushSettingsSection::Tip, BrushSettingsSection::Texture, BrushSettingsSection::Color, BrushSettingsSection::Blending, BrushSettingsSection::Mixing]);
+    assert_eq!(view.shown[1].rows.iter().map(|row| row.setting.id).collect::<Vec<_>>(), ["size_jitter", "rotation_jitter"]);
+    assert!(view.shown[1].choices.is_empty(), "a search lists only the settings it matches");
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "glaze".into() } }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
     assert_eq!(shown(&s), [BrushSettingsSection::Blending]);
@@ -114,7 +114,8 @@ fn pen_dynamics_amounts_edit_the_brush_mappings_and_reset_with_their_setting() {
     let size = row(&s, "size");
     let pressure = size.setting.details.dynamics.iter().find(|d| d.input == PenInput::Pressure).unwrap();
     assert!((pressure.setting.value - 0.85).abs() < 1e-6 && !pressure.changed);
-    assert_eq!(size.setting.details.dynamics.iter().map(|d| d.input).collect::<Vec<_>>(), PenInput::ALL);
+    assert_eq!(size.setting.details.dynamics.iter().map(|d| d.input).collect::<Vec<_>>(), PenInput::ALL.into_iter().filter(|input| *input != PenInput::Random).collect::<Vec<_>>(),
+        "Size variation is the home of per-dab random size");
 
     s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.5 }).unwrap();
     let size = row(&s, "size");
@@ -478,7 +479,7 @@ fn reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed() {
 #[test]
 fn a_brush_settings_page_leads_main_with_size_and_strength_in_the_designed_order() {
     use crate::BrushSettingsSection as S;
-    assert_eq!(S::ALL, [S::Main, S::Tip, S::Stroke, S::Texture, S::Material, S::Bristles, S::Watercolor, S::Liquify, S::Color, S::Blending, S::Blender, S::Mixing, S::Smoothing, S::Pen]);
+    assert_eq!(S::ALL, [S::Main, S::Stroke, S::Tip, S::Texture, S::SecondTip, S::Material, S::Bristles, S::Watercolor, S::Liquify, S::Blender, S::Color, S::Blending, S::Mixing, S::Smoothing, S::Pen]);
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
     let view = s.state.brush_settings.clone().unwrap();
     let main_head = |view: &crate::BrushSettingsView| view.group(S::Main).unwrap().rows.iter().take(2).map(|row| row.setting.id).collect::<Vec<_>>();
@@ -546,7 +547,7 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
     let localization = s.state.localization.clone();
     let more = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
     assert_eq!((more.label.as_ref(), more.tooltip.as_ref(), more.open, &more.action),
-        ("More settings (4)", "Size variation, Flip horizontal, Flip vertical, Tilt gradation", false, &A::More { section: S::Tip }),
+        ("More settings (1)", "Tilt gradation", false, &A::More { section: S::Tip }),
         "the row counts the hidden rows and its tooltip names them in page order");
     s.dispatch(UiAction::BrushSettings { action: more.action.clone() }).unwrap();
     let fewer = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
@@ -780,7 +781,7 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     let view = s.state.brush_settings.clone().unwrap();
 
     assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "roundness" && r.basic && r.in_use));
-    assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "flip_x" && !r.basic && !r.in_use));
+    assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "flip_x" && r.basic && !r.in_use));
     assert!(view.group(BrushSettingsSection::Tip).unwrap().choices.iter().any(|c| matches!(c.option, ToolOption::Choice { id: "angle_follow", .. }) && c.basic && c.in_use));
     assert!(view.group(BrushSettingsSection::Tip).unwrap().choices.iter().any(|c| matches!(c.option, ToolOption::Choice { id: "squash_direction", .. })));
 
@@ -789,7 +790,7 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
         assert!(stroke.rows.iter().any(|r| r.setting.id == id), "Stroke missing {id}");
     }
     assert!(stroke.choices.iter().any(|c| matches!(c.option, ToolOption::Checklist { id: "scatter_radial", .. }) && !c.basic && !c.in_use));
-    assert!(view.group(BrushSettingsSection::Smoothing).unwrap().rows.iter().any(|r| r.setting.id == "fade_steps" && !r.basic && !r.in_use));
+    assert!(view.group(BrushSettingsSection::Stroke).unwrap().rows.iter().any(|r| r.setting.id == "fade_steps" && !r.basic && !r.in_use));
 
     let color_group = view.group(BrushSettingsSection::Color).unwrap();
     assert!(color_group.choices.iter().any(|c| c.id() == Some("secondary_color_source") && c.basic));
@@ -1142,6 +1143,8 @@ fn style_only_setting(id: &str) -> bool {
     matches!(
         id,
         "opacity"
+            | "wet_edge"
+            | "burnt_edge"
             | "blend_mode"
             | "overlap"
             | "anti_aliasing"
@@ -1237,7 +1240,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             layer_core::StrokeTool::Brush
         };
 
-        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).collect();
+        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).filter(|row| row.enabled).collect();
         for row in rows {
             let id = row.setting.id;
             if id == "drying_time" {
@@ -1268,6 +1271,9 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 "fade_steps" => {
                     setup = tool_settings::edit(&setup, "size@fade", 0.8, &english).unwrap();
                     setup.path.fade_steps = 10;
+                }
+                "grain_depth@random" => {
+                    if let Some(grain) = &mut setup.grain { grain.depth = grain.depth.max(0.5); }
                 }
                 "taper_start" | "taper_end" => {
                     setup.taper.mode = layer_core::TaperMode::Fixed;
@@ -1316,7 +1322,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             }
         }
 
-        let choices: Vec<_> = view.sections.iter().flat_map(|g| &g.choices).collect();
+        let choices: Vec<_> = view.sections.iter().flat_map(|g| &g.choices).filter(|choice| choice.enabled).collect();
         for choice in choices {
             let id = choice.id().unwrap();
             let mut setup = base_brush.clone();
@@ -1343,6 +1349,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 ToolOption::Choice { items, .. } => {
                     items
                         .iter()
+                        .filter(|item| item.disabled_reason.is_none())
                         .find_map(|item| match &item.action {
                             UiAction::SetToolSetting { value, .. } if (*value - current).abs() > 0.5 => Some(*value),
                             UiAction::Invoke { command } => tool_settings::taper(*command)
@@ -1357,10 +1364,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             };
             let mut edited = tool_settings::edit(&setup, id, target, &english)
                 .unwrap_or_else(|e| panic!("{preset:?} choice {id} edit to {target} failed: {e}"));
-            if let Some(second) = edited.second_tip.as_mut().filter(|second| second.mode.needs_image() && second.tip.assets().is_empty()) {
-                let asset = edited.tip.assets().first().cloned().unwrap_or_else(|| layer_core::ROUGH_BLOB_TIP_ASSET.into());
-                second.tip = layer_core::BrushTip::Mask(asset);
-            }
+            tool_settings::borrow_second_tip_image(&mut edited);
             if id == tool_settings::TAPER {
                 setup.taper = setup.taper_for_input(false);
                 edited.taper = edited.taper_for_input(false);
@@ -1616,8 +1620,8 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
         s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
         let preview = s.tools.preview_of(preset as u32).unwrap();
         let view = s.state.brush_settings.clone().unwrap();
-        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).cloned().collect();
-        let choices: Vec<_> = view.sections.iter().flat_map(|g| &g.choices).cloned().collect();
+        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).filter(|row| row.enabled).cloned().collect();
+        let choices: Vec<_> = view.sections.iter().flat_map(|g| &g.choices).filter(|choice| choice.enabled).cloned().collect();
         let colors: Vec<_> = view.sections.iter().flat_map(|g| &g.colors).cloned().collect();
 
         let reset_preset = |s: &mut UiSession<StampRecorder>| {
@@ -1791,7 +1795,7 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
     for preset in DefaultBrushPreset::ALL {
         s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
         let brush = s.engine.configured_brush();
-        let expected = tool_settings::reads_texture(brush);
+        let expected = tool_settings::takes_texture(brush);
         let view = s.state.brush_settings.as_ref().unwrap();
         assert_eq!(
             view.texture_well.is_some(),
@@ -1807,12 +1811,12 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
         .iter()
         .filter(|paper| paper.texture.is_some())
         .count();
-    assert_eq!(well.tiles.len(), 1 + built_in_count);
-    assert_eq!(well.tiles[0].id.as_ref(), DOCUMENT_PAPER_TEXTURE);
-    assert!(well.tiles[0].selected);
+    assert_eq!(well.tiles.len(), 2 + built_in_count);
+    assert_eq!((well.tiles[0].id.as_ref(), well.tiles[1].id.as_ref()), (crate::brush_settings::NO_TEXTURE, DOCUMENT_PAPER_TEXTURE));
+    assert!(well.tiles[1].selected);
     assert!(!well.changed);
     assert_eq!(well.preview_size, layer_core::paper::PREVIEW_SIZE as u32);
-    for tile in &well.tiles {
+    for tile in well.tiles.iter().filter(|tile| tile.icon.is_none()) {
         let preview = s.texture_preview(&tile.id).expect("texture tile preview");
         assert_eq!(preview.len(), (well.preview_size * well.preview_size) as usize, "{}", tile.id);
     }
@@ -1831,7 +1835,7 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
     assert!(well.changed && view.changes == 1);
     assert!(view.group(BrushSettingsSection::Texture).unwrap().changed);
     assert!(well.tiles.iter().any(|t| t.id.as_ref() == canvas_asset && t.selected));
-    assert!(!well.tiles[0].selected);
+    assert!(!well.tiles[1].selected);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
     assert!(s.engine.configured_brush().grain.as_ref().unwrap().texture.is_none());
@@ -1921,13 +1925,53 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
         Some(custom_asset.as_str())
     );
 
-    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+    let untextured = DefaultBrushPreset::ALL.into_iter()
+        .find(|preset| !tool_settings::takes_texture(&crate::tools::defaults(*preset)))
+        .expect("a brush that can't take a texture");
+    s.dispatch(UiAction::SelectBrush { id: untextured as u32 }).unwrap();
     assert!(s.state.brush_settings.as_ref().unwrap().texture_well.is_none());
     assert!(s
         .dispatch(UiAction::BrushSettings {
             action: BrushSettingsAction::SelectTextureImage { asset: Some(canvas_asset) },
         })
         .is_err());
+}
+
+#[test]
+fn a_stamp_without_a_texture_dims_its_texture_rows_and_keeps_their_values_through_none() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+    let plain = DefaultBrushPreset::ALL.into_iter()
+        .find(|preset| {
+            let brush = crate::tools::defaults(*preset);
+            brush.is_stamp() && brush.grain.is_none() && tool_settings::takes_texture(&brush) && tool_settings::paints_color_for(*preset as u32, &brush)
+        })
+        .expect("a stamp brush without a texture");
+    let mut s = open_brush_settings(plain);
+    let id = plain as u32;
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
+    let view = |s: &UiSession<Recorder>| s.state.brush_settings.clone().unwrap();
+    let depth = |view: &crate::BrushSettingsView| view.row("grain_depth").map(|row| (row.enabled, row.setting.value));
+    let selected = |view: &crate::BrushSettingsView| view.texture_well.as_ref().and_then(|well| well.tiles.iter().find(|tile| tile.selected)).map(|tile| tile.id.to_string());
+    let start = view(&s);
+    assert_eq!(selected(&start).as_deref(), Some(crate::brush_settings::NO_TEXTURE), "a brush without a texture opens at None");
+    assert_eq!(depth(&start).map(|(enabled, _)| enabled), Some(false), "None dims the texture rows");
+    assert!(!start.texture_well.as_ref().unwrap().changed && s.engine.configured_brush().grain.is_none());
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { asset: None } }).unwrap();
+    assert_eq!(depth(&view(&s)).map(|(enabled, _)| enabled), Some(true), "choosing a texture turns the rows on");
+    s.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.4 }).unwrap();
+    assert_eq!(s.engine.configured_brush().grain.as_ref().map(|grain| grain.depth), Some(0.4));
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ClearTexture }).unwrap();
+    let off = view(&s);
+    assert_eq!((selected(&off).as_deref(), depth(&off)), (Some(crate::brush_settings::NO_TEXTURE), Some((false, 0.4))), "None dims the rows and keeps their values");
+    assert!(s.engine.configured_brush().grain.is_none() && !s.tools.textures.contains_key(&id));
+    assert_eq!(s.tools.overrides[&id].get("grain_depth"), Some(&0.4));
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTextureImage { asset: None } }).unwrap();
+    assert_eq!(depth(&view(&s)), Some((true, 0.4)));
+    assert_eq!(s.engine.configured_brush().grain.as_ref().map(|grain| grain.depth), Some(0.4));
+    let mut cold = session(Platform::Gtk);
+    cold.restore_editing(s.editing_state()).unwrap();
+    cold.dispatch(UiAction::SelectBrush { id }).unwrap();
+    assert_eq!(cold.engine.configured_brush().grain.as_ref().map(|grain| grain.depth), Some(0.4), "the chosen texture and its values reload");
 }
 
 #[test]
@@ -2434,7 +2478,7 @@ fn pad_stamp_checks_full_key_and_canvas_paper_tile_tracks_drawing_paper() {
     assert_eq!(fresh.alpha, vec![144; 4]);
 
     let tile_key = |s: &UiSession<StampRecorder>| {
-        s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles[0].preview_key.clone()
+        s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.iter().find(|tile| tile.id.as_ref() == crate::DOCUMENT_PAPER_TEXTURE).unwrap().preview_key.clone()
     };
     let key_before = tile_key(&s);
     let preview_before = s.texture_preview(&key_before).unwrap();
@@ -2456,7 +2500,7 @@ fn pad_stamp_checks_full_key_and_canvas_paper_tile_tracks_drawing_paper() {
 #[test]
 fn a_canvas_paper_tile_key_shows_the_paper_it_names_after_the_drawing_paper_changes() {
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    let tile_key = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles[0].preview_key.clone();
+    let tile_key = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.iter().find(|tile| tile.id.as_ref() == crate::DOCUMENT_PAPER_TEXTURE).unwrap().preview_key.clone();
     let earlier = tile_key(&s);
     let earlier_pixels = s.texture_preview(&earlier).unwrap();
     let paper = crate::occurrence_token(s.engine.document().bottom_paper().unwrap());
@@ -2890,6 +2934,32 @@ fn stale_header_and_row_menu_actions_cannot_mutate_the_next_brush() {
 }
 
 #[test]
+fn brush_settings_search_finds_rows_by_the_words_other_apps_use() {
+    use crate::BrushSettingsAction;
+    let mut sessions: Vec<_> = [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::BristlePaintbrush, DefaultBrushPreset::TeaGouacheWash, DefaultBrushPreset::BrushedInk]
+        .into_iter().map(open_brush_settings).collect();
+    let mut found = |query: &str| sessions.iter_mut().flat_map(|s| {
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: query.into() } }).unwrap();
+        let view = s.state.brush_settings.clone().unwrap();
+        view.shown.iter().flat_map(|group| group.rows.iter().map(|row| row.setting.id.to_string())
+            .chain(group.choices.iter().filter_map(|choice| match &choice.option {
+                ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => Some(id.to_string()),
+                _ => None,
+            }))
+            .chain(group.show_well.then(|| format!("{:?}", group.section)))).collect::<Vec<_>>()
+    }).collect::<Vec<_>>();
+    for (query, expected) in [
+        ("jitter", "size_jitter"), ("scatter", "scatter_across"), ("grain", "grain_depth"), ("dual brush", "second_mode"),
+        ("wet edges", "wet_edge"), ("build-up", "timed_emission"), ("airbrush", "timed_emission"), ("fall off", "falloff_distance"),
+        ("streamline", "smoothing_strength"), ("minimum diameter", "size"), ("bristle", "bristle_scale"), ("dry brush", "Texture"),
+        ("spatter", "second_mode"), ("movement", "grain_placement"), ("depth", "grain_depth"), ("timed emission", "timed_emission"),
+    ] {
+        let ids = found(query);
+        assert!(ids.iter().any(|id| id == expected), "searching {query:?} finds {expected}: {ids:?}");
+    }
+}
+
+#[test]
 fn brush_settings_search_empty_state_reports_no_match_and_covers_wells_and_pen() {
     use crate::{BrushSettingsAction, BrushSettingsSection, BrushTipShape};
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
@@ -3079,7 +3149,7 @@ fn cancelling_curve_drag_with_escape_restores_brush_history_and_redo() {
 fn brush_settings_search_hides_invisible_tip_tiles_and_still_finds_taper_under_smoothing() {
     use crate::{BrushSettingsAction, BrushSettingsSection};
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    assert_eq!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Smoothing).unwrap().label.as_ref(), "Smoothing");
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Smoothing).unwrap().label.as_ref(), "Smoothing and taper");
     for section in BrushSettingsSection::ALL {
         assert!(section.icon().starts_with("layer-") && section.icon().ends_with("-symbolic"), "{section:?}");
     }

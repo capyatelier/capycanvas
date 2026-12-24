@@ -1824,7 +1824,7 @@ fn main_section_holds_working_and_eye_marked_rows_deduplicates_changes_and_searc
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "spacing".into() } }).unwrap();
     let shown_sections: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter().map(|g| g.section).collect();
-    assert_eq!(shown_sections, [BrushSettingsSection::Stroke]);
+    assert_eq!(shown_sections, [BrushSettingsSection::Stroke, BrushSettingsSection::SecondTip], "search also finds the second tip's spacing");
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
