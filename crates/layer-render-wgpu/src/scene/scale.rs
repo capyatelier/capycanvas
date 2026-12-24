@@ -1121,8 +1121,11 @@ impl Cache {
         let tier=self.pages.lock().unwrap().tier();
         let mut reservation=match r.admit_tier(Some(scene),&tier,class,key.bytes(),crate::frame_demand::Allowance::Fresh) {Ok(reservation)=>reservation,Err(blocked)=>return Ok(Err(blocked))};
         let image=self.pages.lock().unwrap().claim_reserved(r,key.clone(),self.window,class,&mut reservation)?;
-        if key.source.is_none() && (key.level!=self.plan.level || key.plan().bounds.intersect(self.plan.bounds).is_empty() || !self.shows(&key.expression)) {self.pages.lock().unwrap().set_optional(&key);}
+        if self.optional(&key) {self.pages.lock().unwrap().set_optional(&key);}
         Ok(Ok(image))
+    }
+    fn optional(&self,key:&pages::Key)->bool {
+        key.source.is_none() && (key.level!=self.plan.level || key.plan().bounds.intersect(self.plan.bounds).is_empty() || !self.shows(&key.expression))
     }
     fn reserve_window(&self,r:&WgpuRasterizer,scene:&Scene,bytes:u64,allowance:crate::frame_demand::Allowance)->Result<crate::residency::Reservation,crate::residency::Blocked> {
         r.admit_tier(Some(scene),&r.scene_tiers.windows,Class::Visible,bytes,allowance)

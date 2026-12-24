@@ -1732,8 +1732,8 @@ fn a_level_one_pivot_half_keeps_its_sibling_and_parks_under_tight_room() {
         let mut panned = Cache::new(&r, Request { plan: display_mips::Plan::window(extent, 1, cells[1]), evaluation: cache.evaluation }, doc.scene().order().len());
         panned.pages = cache.pages.clone();
         panned.prepare_graph(&r, idle, r.scene.as_ref().unwrap()).unwrap();
-        let siblings = panned.sibling_keys(&[half_keys[1].clone()]);
-        assert!(siblings.iter().any(|(key, _)| *key == half_keys[1].0) && siblings.iter().all(|(key, _)| *key != half_keys[0].0),
+        let siblings = panned.siblings(&[half_keys[1].clone()]);
+        assert!(siblings.area(&half_keys[1].0).is_some() && siblings.area(&half_keys[0].0).is_none(),
             "sibling protection stays within the current window bounds");
         cache.pages.lock().unwrap().release_undemanded(0);
     }

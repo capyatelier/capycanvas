@@ -169,16 +169,7 @@ impl Cache {
         templates
     }
     pub(super) fn siblings(&self,areas:&[(pages::Key,PixelRect)])->pages::Siblings {
-        pages::Siblings::new(self.plan,self.sibling_templates(areas))
-    }
-    #[cfg(test)]
-    pub(super) fn sibling_keys(&self,areas:&[(pages::Key,PixelRect)])->Vec<(pages::Key,PixelRect)> {
-        let templates=self.sibling_templates(areas);
-        if templates.is_empty() {return Vec::new();}
-        pages::coordinates(self.plan.bounds,self.plan.level).flat_map(|coordinate| {
-            let area=pages::bounds(coordinate,self.plan.level,self.plan.extent).intersect(self.plan.bounds);
-            templates.iter().map(move|template|(pages::Key {coordinate,..template.clone()},area))
-        }).collect()
+        pages::Siblings::new(self.plan,self.sibling_templates(areas),self.required_input_level())
     }
     pub(super) fn held_halves(&self,region:PixelRect)->Vec<(pages::Key,PixelRect,pages::Held)> {
         let halves=self.pivot_halves();
@@ -360,8 +351,7 @@ impl Cache {
         let wanted=(native_bytes+bytes+scratch_bytes).saturating_sub(display.headroom(class).min(display.grant().saturating_sub(display.used())));
         if wanted!=0 && bytes!=0 {
             let siblings=self.siblings(&areas);
-            let required_input_level=self.required_input_level();
-            held.extend(self.pages.lock().unwrap().recycle(&mut missing,wanted,self.window,&siblings,required_input_level));
+            held.extend(self.pages.lock().unwrap().recycle(&mut missing,wanted,self.window,&siblings));
             bytes=missing.iter().map(pages::Key::bytes).sum();
         }
         let asks=[(display,native_bytes+bytes+scratch_bytes),(&self.pages.lock().unwrap().tier(),bytes),(&scene.tiers.gpu,scratch_bytes)];
@@ -390,7 +380,7 @@ impl Cache {
             for key in missing {
                 let mut store=cache.pages.lock().unwrap();
                 let image=store.claim_reserved(r,key.clone(),cache.window,class,pages)?;
-                if key.source.is_none() && (key.level!=cache.plan.level || key.plan().bounds.intersect(cache.plan.bounds).is_empty() || !cache.shows(&key.expression)) {store.set_optional(&key);}
+                if cache.optional(&key) {store.set_optional(&key);}
                 held.push((key,image));
             }
             Ok(std::mem::take(*held))

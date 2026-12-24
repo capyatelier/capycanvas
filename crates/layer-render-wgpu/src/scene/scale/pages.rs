@@ -371,10 +371,14 @@ pub(super) struct Key {
 pub(super) struct Siblings {
     plan: display_mips::Plan,
     templates: Vec<Key>,
+    required_input_level: u32,
 }
 impl Siblings {
-    pub(super) fn new(plan: display_mips::Plan, templates: Vec<Key>) -> Self {
-        Self { plan, templates }
+    pub(super) fn new(plan: display_mips::Plan, templates: Vec<Key>, required_input_level: u32) -> Self {
+        Self { plan, templates, required_input_level }
+    }
+    fn protects(&self, key: &Key, page: &Page, expected: Option<&SignatureFrame>) -> bool {
+        self.area(key).is_some_and(|area| page.matches(expected, area, self.required_input_level))
     }
     pub(super) fn area(&self, key: &Key) -> Option<PixelRect> {
         if self.templates.is_empty()
@@ -1033,12 +1037,10 @@ impl Store {
         wanted: u64,
         window: WindowId,
         siblings: &Siblings,
-        required_input_level: u32,
     ) -> Vec<(Key, Held)> {
         if missing.is_empty() || wanted == 0 {
             return Vec::new();
         }
-        let expected = self.expected.clone();
         let mut covered = 0u64;
         let mut skipped = Vec::new();
         let mut taken = Vec::new();
@@ -1079,9 +1081,7 @@ impl Store {
                 skipped.push((victim_window, victim));
                 continue;
             };
-            if let Some(area) = siblings.area(key)
-                && page.matches(expected.as_deref(), area, required_input_level)
-            {
+            if siblings.protects(key, page, self.expected.as_deref()) {
                 skipped.push((victim_window, victim));
                 continue;
             }
@@ -5647,7 +5647,7 @@ mod stage2_tests {
         ).unwrap());
         let mut store = Store::default();
         store.set_expected(frame.clone());
-        let window = WindowId::new();
+        let [window, other_window] = [WindowId::new(), WindowId::new()];
         let sibling_expr: graph::Node = Arc::new(graph::Expression::Color([0.2f32.to_bits(), 0, 0, 1.0f32.to_bits()]));
         let other_expr: graph::Node = Arc::new(graph::Expression::Color([0.8f32.to_bits(), 0, 0, 1.0f32.to_bits()]));
         let make_key = |coord: [u32; 2], expr: graph::Node, format: wgpu::TextureFormat| Key {
@@ -5661,7 +5661,7 @@ mod stage2_tests {
             expression: expr,
         };
         let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
-        let commit_optional = |store: &mut Store, key: Key, enc: &mut submission::CommandEncoder| -> Held {
+        let commit_optional = |store: &mut Store, key: Key, window: WindowId, enc: &mut submission::CommandEncoder| -> Held {
             let image = store.claim(&r, key.clone(), u64::MAX, window, Class::Visible).unwrap();
             let write = store.prepare_write(key.clone(), key.plan().bounds, Accuracy::Display, 0).unwrap();
             store.commit(write, 1, enc);
@@ -5669,30 +5669,25 @@ mod stage2_tests {
             image
         };
 
-        // Sibling inside plan.bounds ([0,0]..[512,256]) must be protected.
-        let sib_in = make_key([0, 0], sibling_expr.clone(), wgpu::TextureFormat::Rgba16Float);
-        let _h_in = commit_optional(&mut store, sib_in.clone(), &mut encoder);
-        // Same expression outside plan.bounds ([2,0]) is recyclable.
-        let sib_out = make_key([2, 0], sibling_expr.clone(), wgpu::TextureFormat::Rgba16Float);
-        let _h_out = commit_optional(&mut store, sib_out.clone(), &mut encoder);
-        // Different expression inside bounds, pinned -> must be skipped and stay trimmable after unpin.
         let pinned_key = make_key([1, 0], other_expr.clone(), wgpu::TextureFormat::Rgba16Float);
-        let pinned_hold = Some(commit_optional(&mut store, pinned_key.clone(), &mut encoder));
-        // Wrong format (Rgba32Float) -> must be skipped.
+        let pinned_hold = Some(commit_optional(&mut store, pinned_key.clone(), window, &mut encoder));
+        let sib_in = make_key([0, 0], sibling_expr.clone(), wgpu::TextureFormat::Rgba16Float);
+        let _h_in = commit_optional(&mut store, sib_in.clone(), window, &mut encoder);
+        let sib_out = make_key([2, 0], sibling_expr.clone(), wgpu::TextureFormat::Rgba16Float);
+        let _h_out = commit_optional(&mut store, sib_out.clone(), other_window, &mut encoder);
         let wrong_fmt = make_key([3, 0], other_expr.clone(), wgpu::TextureFormat::Rgba32Float);
-        let _h_fmt = commit_optional(&mut store, wrong_fmt.clone(), &mut encoder);
+        let _h_fmt = commit_optional(&mut store, wrong_fmt.clone(), window, &mut encoder);
         r.uploads.finish(&encoder);
         encoder.submit(&r.queue);
         crate::test_support::complete(&r);
 
-        // Release unpinned Held handles so only `pinned_hold` keeps `pinned_key` pinned.
         drop((_h_in, _h_out, _h_fmt));
 
         let plan = display_mips::Plan::window(extent, 0, PixelRect::new(0, 0, 512, 256));
-        let siblings = Siblings::new(plan, vec![make_key([0, 0], sibling_expr, wgpu::TextureFormat::Rgba16Float)]);
+        let siblings = Siblings::new(plan, vec![make_key([0, 0], sibling_expr, wgpu::TextureFormat::Rgba16Float)], 0);
         let want = make_key([0, 0], other_expr, wgpu::TextureFormat::Rgba16Float);
         let mut missing = vec![want.clone()];
-        let recycled = store.recycle(&mut missing, want.bytes(), window, &siblings, 0);
+        let recycled = store.recycle(&mut missing, want.bytes(), window, &siblings);
 
         assert_eq!(recycled.len(), 1, "expected exactly one page recycled");
         assert!(missing.is_empty(), "missing key should be fulfilled");
@@ -5701,11 +5696,10 @@ mod stage2_tests {
         assert!(store.pages.contains_key(&wrong_fmt), "wrong-format optional page must be skipped");
         assert!(!store.pages.contains_key(&sib_out), "sibling outside plan.bounds should be recycled");
 
-        // Unpin `pinned_key` and verify it was re-inserted into victims and can now be recycled.
         drop(pinned_hold);
         let want2 = make_key([1, 0], Arc::new(graph::Expression::Color([0.4f32.to_bits(), 0, 0, 1.0f32.to_bits()])), wgpu::TextureFormat::Rgba16Float);
         let mut missing2 = vec![want2.clone()];
-        let recycled2 = store.recycle(&mut missing2, want2.bytes(), window, &siblings, 0);
+        let recycled2 = store.recycle(&mut missing2, want2.bytes(), window, &siblings);
         assert_eq!(recycled2.len(), 1);
         assert!(missing2.is_empty());
         assert!(!store.pages.contains_key(&pinned_key), "unpinned skipped page must remain recyclable");
