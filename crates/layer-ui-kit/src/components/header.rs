@@ -167,9 +167,12 @@ pub fn header_clock_measured_width(text: &str, m: &CapyMetrics) -> f32 {
 }
 
 const CAPTION_ALPHA: f32 = 0.80;
-pub(crate) const BATTERY_BOLT_STROKE: f32 = 1.75;
-const BATTERY_BOLT: [[f32; 2]; 7] = [[23.0, 2.0], [18.5, 8.0], [21.2, 8.0], [20.0, 12.0], [25.0, 5.9], [22.7, 5.9], [24.1, 2.0]];
-const BATTERY_BOLT_DIGIT_GAP: f32 = 1.0;
+const BATTERY_FRAME: f32 = 28.0;
+const BATTERY_CONTENT: [f32; 4] = [1.0, 7.75, 26.5, 12.5];
+const BATTERY_LEVEL: [f32; 4] = [3.0, 10.0, 20.0, 8.0];
+const BATTERY_LEVEL_RADIUS: f32 = 4.0;
+const BATTERY_RING_ALPHA: f32 = 0.42;
+const BATTERY_CAP_ALPHA: f32 = 0.5;
 const TAB_CLOSE_SIZE: f32 = 24.0;
 const TAB_CLOSE_ICON_SIZE: f32 = 16.0;
 const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
@@ -737,71 +740,39 @@ pub struct BatteryGlyph {
 impl BatteryGlyph {
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
         let c = &theme.palette;
-        let percent = self.battery.percent.min(100);
-        let track = c.secondary_text.with_alpha(if c.dark { 0.72 } else { 0.65 });
-        let (fill, ink) = if self.battery.charging {
-            (c.histogram_colors[1], if c.dark { c.panel_opaque } else { c.text })
-        } else if self.battery.low {
-            (c.error, if c.dark { c.panel_opaque } else { c.accent_fg })
-        } else {
-            (c.text, if c.dark { c.panel_opaque } else { c.accent_fg })
-        };
-        let scale = (self.icon_size / 20.0)
-            .min((self.rect.height - 4.0).max(8.0) / 14.0)
-            .min((self.rect.width - 4.0).max(16.0) / 26.0)
+        let percent = self.battery.percent.min(100) as f32;
+        let charging = self.battery.charging;
+        let dpr = ctx.device_scale().max(0.1);
+        let snap = |v: f32| (v * dpr).round() / dpr;
+        let fit = (self.icon_size / 20.0)
+            .min((self.rect.height - 4.0).max(8.0) / BATTERY_CONTENT[3])
+            .min((self.rect.width - 4.0).max(16.0) / BATTERY_CONTENT[2])
             .max(0.5);
-        let total_w = 26.0 * scale;
-        let total_h = 14.0 * scale;
-        let ox = self.rect.x + (self.rect.width - total_w) * 0.5;
-        let oy = self.rect.y + (self.rect.height - total_h) * 0.5;
-        let body = Rect::new(ox, oy, 22.0 * scale, total_h);
-        let body_radii = Radii::uniform(4.0 * scale);
-        ctx.declare(body).radii(body_radii).fill(track).finish();
-        let fill_w = (body.width * percent as f32 / 100.0).clamp(0.0, body.width);
-        if fill_w > 0.0 {
-            ctx.with_clip(body, body_radii, |ctx| {
-                ctx.declare(Rect::new(body.x, body.y, fill_w, body.height))
-                    .fill(fill)
-                    .finish();
+        let side = (BATTERY_FRAME * fit * dpr).round().max(1.0) / dpr;
+        let s = side / BATTERY_FRAME;
+        let fx = snap(self.rect.x + self.rect.width * 0.5 - (BATTERY_CONTENT[0] + BATTERY_CONTENT[2] * 0.5) * s);
+        let fy = snap(self.rect.y + self.rect.height * 0.5 - (BATTERY_CONTENT[1] + BATTERY_CONTENT[3] * 0.5) * s);
+        let frame = Rect::new(fx, fy, side, side);
+        let icon = |ctx: &mut PaintCtx<'_, T, O>, name: &'static str, tint: Color| ctx.declare(frame).icon(name, tint, None).finish();
+        let empty_low = self.battery.low && !charging && percent == 0.0;
+        let ring = if empty_low { c.error } else { c.text.with_alpha(BATTERY_RING_ALPHA) };
+        icon(ctx, if charging { "battery-ring-charging" } else { "battery-ring" }, ring);
+        icon(ctx, "battery-cap", c.text.with_alpha(BATTERY_CAP_ALPHA));
+        let fill = if charging { c.histogram_colors[1] } else if self.battery.low { c.error } else { c.text };
+        let [lx, ly, lw, lh] = BATTERY_LEVEL.map(|v| v * s);
+        let level_px = (lw * dpr * percent / 100.0).round();
+        let level_px = if percent > 0.0 { level_px.max(1.0) } else { 0.0 };
+        if level_px > 0.0 {
+            let x = fx + lx;
+            let w = snap(x + level_px / dpr) - x;
+            let level = Rect::new(x, fy + ly, w, lh);
+            ctx.with_clip(level, Radii::uniform((BATTERY_LEVEL_RADIUS * s).min(w * 0.5)), |ctx| {
+                icon(ctx, if charging { "battery-level-charging" } else { "battery-level" }, fill)
             });
         }
-        let digits_right = if self.battery.charging {
-            let bolt_color = if c.dark { c.text } else { ink };
-            let verts: Vec<PolylineVertex> = BATTERY_BOLT
-                .iter()
-                .map(|&[px, py]| PolylineVertex::new(
-                    [ox + px * scale, oy + py * scale], BATTERY_BOLT_STROKE * scale, bolt_color.0,
-                ))
-                .collect();
-            ctx.polyline(verts, true);
-            let bolt_left = BATTERY_BOLT.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
-            ox + (bolt_left - BATTERY_BOLT_STROKE * 0.5 - BATTERY_BOLT_DIGIT_GAP) * scale
-        } else {
-            let nub = Rect::new(ox + 23.0 * scale, oy + 5.0 * scale, 2.0 * scale, 4.0 * scale);
-            ctx.declare(nub).radius(scale).fill(track).finish();
-            body.x + body.width
-        };
-        let digits = if percent >= 100 { theme.metrics.display.battery_full } else { theme.metrics.display.battery };
-        let label = format!("{percent}");
-        let digits_width = digits_right - body.x;
-        let natural = ctx.measure_styled_text(TextMeasureRequest::new(&label, TextStyle::new(digits.size * scale)
-            .with_weight(digits.weight).with_tabular_nums(true)).with_max_lines(Some(1))).width;
-        let font_sz = digits.size * scale * (digits_width / natural).min(1.0);
-        let pct_style = TypeStyle {
-            size: font_sz,
-            line_height: (font_sz * 1.15).min(body.height),
-            weight: digits.weight,
-        };
-        ctx.declare(Rect::new(
-            body.x,
-            body.y + (body.height - pct_style.line_height) * 0.5,
-            digits_width,
-            pct_style.line_height,
-        ))
-        .text(label, pct_style, ink, TextAlign::Center)
-        .text_tabular_nums(true)
-        .max_lines(Some(1))
-        .finish();
+        if charging {
+            icon(ctx, "battery-bolt", c.text);
+        }
     }
 }
 
@@ -2527,7 +2498,7 @@ mod tests {
     }
 
     #[test]
-    fn battery_glyph_and_clock_render_tabular_nums_and_charging_bolt() {
+    fn the_header_clock_renders_tabular_nums_inside_its_slot() {
         let theme = CapyTheme::dark_default();
         let clock_cmds = capture_cmds([800.0, 600.0], |ctx| {
             paint_header_clock(ctx, &theme, Rect::new(0.0, 0.0, 64.0, 36.0), "14:25");
@@ -2544,46 +2515,71 @@ mod tests {
         assert!(fit.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "12:58 AM"
             && run.rect.x == m.header_title_pad * 0.5 && run.rect.width >= tabular)),
             "the clock slot fits its tabular time inside GTK's 8 px padding without an ellipsis");
+    }
 
-        let bat_cmds = capture_cmds([800.0, 600.0], |ctx| {
-            paint_battery_glyph(
-                ctx,
-                &theme,
-                Rect::new(0.0, 0.0, 36.0, 36.0),
-                Battery { percent: 82, charging: true, low: false },
-                20.0,
-            );
-        });
-        assert!(bat_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { closed: true, .. })));
-        assert!(bat_cmds.iter().any(|c| matches!(
-            c,
-            DrawCmd::TextRun(run) if run.text.as_ref() == "82" && run.tabular_nums
-        )));
+    fn battery_scene(dpr: f32, size: HeaderSize, battery: Battery) -> ctk_scene::SceneTransaction {
+        let theme = CapyTheme::dark_default();
+        let rect = Rect::new(0.25, 0.5, size.tile(), size.tile());
+        SceneAssembly::standalone([80.0, 80.0], dpr, layer_ui::CAPY_CORNER_CURVE, |ctx| {
+            paint_battery_glyph(ctx, &theme, rect, battery, size.icon() as f32);
+        })
+    }
+
+    fn battery_icons(tx: &ctk_scene::SceneTransaction) -> Vec<(&str, [f32; 4], Option<Rect>)> {
+        tx.display_list.commands.iter().filter_map(|c| match c {
+            DrawCmd::Icon { icon, tint, clip, .. } => Some((icon.as_str(), *tint, clip.and_then(|id| tx.clips.get(id)).map(|node| node.rect))),
+            _ => None,
+        }).collect()
     }
 
     #[test]
-    fn the_charging_bolt_never_overlaps_the_battery_percent() {
-        with_shared_measurer(|measurer| { measurer.fonts().wait_until_ready(); measurer.sync_fonts(); });
-        let theme = CapyTheme::dark_default();
-        for size in HeaderSize::ALL {
-            let rect = Rect::new(0.0, 0.0, size.tile(), size.height());
-            for percent in 1..=100 {
-                let cmds = capture_cmds([800.0, 600.0], |ctx| {
-                    paint_battery_glyph(ctx, &theme, rect, Battery { percent, charging: true, low: false }, size.icon() as f32);
-                });
-                let bolt = cmds.iter().find_map(|c| match c {
-                    DrawCmd::Polyline { vertices, .. } => Some(vertices.iter().map(|v| v.pos[0] - v.bounds_radius()).fold(f32::INFINITY, f32::min)),
-                    _ => None,
-                }).expect("the charging bolt");
-                let [run] = &cmds.iter().filter_map(|c| match c { DrawCmd::TextRun(run) => Some(run), _ => None }).collect::<Vec<_>>()[..] else {
-                    panic!("one percent label");
-                };
-                let width = with_shared_measurer(|cached| cached.measure(TextMeasureRequest::new(&run.text, TextStyle::new(run.font_size)
-                    .with_weight(run.font_weight).with_tabular_nums(true)).with_max_lines(Some(1))).width);
-                let right = run.rect.x + (run.rect.width + width) * 0.5;
-                assert!(width > 0.0 && right < bolt, "{size:?} {percent}%: the digits end at {right}, the bolt starts at {bolt}");
+    fn the_charging_battery_cuts_its_bolt_out_of_the_outline_and_fill_without_a_number() {
+        let palette = CapyTheme::dark_default().palette;
+        let names = |battery| battery_icons(&battery_scene(2.0, HeaderSize::Small, battery)).into_iter().map(|(name, ..)| name.to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(Battery { percent: 82, charging: true, low: false }), ["battery-ring-charging", "battery-cap", "battery-level-charging", "battery-bolt"]);
+        assert_eq!(names(Battery { percent: 82, charging: false, low: false }), ["battery-ring", "battery-cap", "battery-level"]);
+        let tx = battery_scene(2.0, HeaderSize::Small, Battery { percent: 82, charging: true, low: false });
+        assert!(!tx.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(_))));
+        let tint = |battery, name: &str| battery_icons(&battery_scene(2.0, HeaderSize::Small, battery)).into_iter().find(|(n, ..)| *n == name).map(|(_, tint, _)| tint);
+        assert_eq!(tint(Battery { percent: 5, charging: true, low: true }, "battery-level-charging"), Some(palette.histogram_colors[1].0), "charging wins over low");
+        assert_eq!(tint(Battery { percent: 5, charging: false, low: true }, "battery-level"), Some(palette.error.0));
+        assert_eq!(tint(Battery { percent: 0, charging: false, low: true }, "battery-ring"), Some(palette.error.0), "an empty battery outlines itself in red");
+        assert_eq!(tint(Battery { percent: 0, charging: false, low: true }, "battery-level"), None);
+        for battery in [Battery { percent: 0, charging: false, low: true }, Battery { percent: 100, charging: true, low: false }] {
+            assert_eq!(tint(battery, "battery-cap"), Some(palette.text.with_alpha(0.5).0), "the cap stays neutral");
+        }
+    }
+
+    #[test]
+    fn the_battery_level_fills_whole_device_pixels_from_one_pixel_up() {
+        for dpr in [1.0f32, 2.0, 3.0] {
+            for size in HeaderSize::ALL {
+                let mut last = 0.0;
+                for percent in 0..=100 {
+                    let tx = battery_scene(dpr, size, Battery { percent, charging: false, low: false });
+                    let icons = battery_icons(&tx);
+                    let frame = tx.display_list.commands.iter().find_map(|c| match c { DrawCmd::Icon { rect, .. } => Some(*rect), _ => None }).unwrap();
+                    for edge in [frame.x, frame.y, frame.max_x(), frame.max_y()] {
+                        assert!(((edge * dpr) - (edge * dpr).round()).abs() < 1e-3, "{size:?} {dpr}x: the battery frame {frame:?} sits between pixels");
+                    }
+                    let clip = icons.iter().find(|(name, ..)| *name == "battery-level").map(|(.., clip)| clip.unwrap());
+                    let px = clip.map_or(0.0, |clip| clip.width * dpr);
+                    if let Some(clip) = clip {
+                        let right = clip.max_x() * dpr;
+                        assert!((right - right.round()).abs() < 1e-3, "{size:?} {dpr}x {percent}%: the level ends between pixels at {right}");
+                    }
+                    let level = 20.0 * (frame.width / 28.0);
+                    let want = if percent == 0 { 0.0 } else { (level * dpr * percent as f32 / 100.0).round().max(1.0) };
+                    let slack = if size == HeaderSize::Small { 0.02 } else { 0.51 };
+                    assert!((px - want).abs() < slack && (percent == 0) == (px == 0.0), "{size:?} {dpr}x {percent}%: the level covers {px} device pixels, expected {want}");
+                    assert!(px >= last, "{size:?} {dpr}x {percent}%: the level shrank");
+                    last = px;
+                }
             }
         }
+        let width = |percent| battery_icons(&battery_scene(3.0, HeaderSize::Small, Battery { percent, charging: false, low: true }))
+            .into_iter().find_map(|(name, _, clip)| (name == "battery-level").then(|| (clip.unwrap().width * 3.0).round()));
+        assert_eq!([1, 5, 10].map(width), [Some(1.0), Some(3.0), Some(6.0)], "1%, 5% and 10% stay apart on a 3x screen");
     }
 
     #[test]

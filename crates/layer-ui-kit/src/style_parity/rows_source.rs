@@ -222,7 +222,6 @@ fn typography() -> Vec<Row> {
         src!("type.brushtype.size", ".brush-settings-type-label font-size 12.5px; carried by the sidebar Type footer", |_d| n(12.5), "components/form.rs", "TypeStyle { size: m.form.quiet_label_size", |d| n(d.theme.metrics.form.quiet_label_size)),
         row!("type.eyebrow.size", ".brush-settings-eyebrow font-size 10.5px", |_d| n(10.5), |d| n(d.theme.metrics.display.eyebrow.size)),
         row!("type.hex.size", ".edit-color-hex label font-size calc(ui*1.6)", |_d| n(UI_TEXT_PX * 1.6), |d| n(d.theme.metrics.typography.body.size * d.theme.metrics.form.large_readout[0])),
-        row!("type.battery.size", ".battery-percent font-family Capy Battery Numerals 11px bold", |_d| n(11.0), |d| n(d.theme.metrics.display.battery.size)),
     ]
 }
 

@@ -119,8 +119,8 @@ squircle.rs	9611860685eb7f6c	0	x:data-colour
 squircle.rs	ffb768ba3d196196	0	x:data-colour
 squircle.rs	17caaddc7d06f431	0	x:shape-geometry
 squircle.rs	37bda4f5b7c4b664	0	x:data-colour
-system_status.rs	18483c44c3097465	0	rows:painted.battery.stroke
-system_status.rs	c2c504d36d853865	0	rows:painted.battery.stroke
+system_status.rs	18483c44c3097465	0	x:shape-geometry
+system_status.rs	c2c504d36d853865	0	x:shape-geometry
 tool_panels.rs	ab702fee02abf7de	0	rows:painted.brush.ink
 tool_panels.rs	076de6eb67217335	0	x:shape-geometry
 tool_panels.rs	775edc5172af665b	0	x:data-colour

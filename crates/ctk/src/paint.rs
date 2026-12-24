@@ -330,6 +330,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn surface_scale(&self) -> f32 { self.surface_scale }
+    pub fn device_scale(&self) -> f32 { self.out.list.scale }
     pub fn in_popover_scroll(&self) -> bool { self.focus_scope.1 == crate::FocusScopeKind::Popover && self.scroll.is_some() }
     pub fn scrolled_out(&self, rect: Rect) -> bool {
         self.interactive && self.scroll.is_some_and(|sc| sc.shown(rect).intersect(sc.viewport).is_empty())

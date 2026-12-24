@@ -1055,8 +1055,6 @@ pub struct DisplayType {
     pub brush_name: TypeStyle,
     pub eyebrow: TypeStyle,
     pub hex: TypeStyle,
-    pub battery: TypeStyle,
-    pub battery_full: TypeStyle,
 }
 
 impl DisplayType {
@@ -1067,8 +1065,6 @@ impl DisplayType {
         brush_name: TypeStyle { size: 14.0, line_height: 18.0, weight: 700.0 },
         eyebrow: TypeStyle { size: 10.5, line_height: 14.0, weight: 400.0 },
         hex: TypeStyle { size: UI_TEXT_PX * 1.6, line_height: 30.0, weight: 500.0 },
-        battery: TypeStyle { size: 11.0, line_height: 14.0, weight: 700.0 },
-        battery_full: TypeStyle { size: 10.0, line_height: 14.0, weight: 700.0 },
     };
 }
 

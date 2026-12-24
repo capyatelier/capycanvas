@@ -475,12 +475,13 @@ mod tests {
                 host.set_system_status(status.clone());
                 assert_eq!(host.system_status_visible(), fullscreen && preset != WorkspacePreset::Painter, "sampling, {case}");
                 let built = host.build_scene([width as f32, 900.0], 1.0, Some(true), 1_000);
-                let painted = |text: &str| built.scene.display_list.commands.iter()
-                    .any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == text && r.tabular_nums));
-                for (item, text) in [(HeaderItem::Clock, "09:41"), (HeaderItem::Battery, "76")] {
+                let commands = &built.scene.display_list.commands;
+                let clock = commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "09:41" && r.tabular_nums));
+                let battery = commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "battery-ring"));
+                for (item, painted) in [(HeaderItem::Clock, clock), (HeaderItem::Battery, battery)] {
                     let placed = in_bar(item).is_some_and(|id| geometry.items.iter().any(|i| i.id == id));
                     assert_eq!(placed, expected(item), "{item:?} placed, {case}");
-                    assert_eq!(painted(text), expected(item), "{item:?} painted, {case}");
+                    assert_eq!(painted, expected(item), "{item:?} painted, {case}");
                 }
             }
         }
@@ -527,7 +528,7 @@ mod tests {
         let commands = &built.scene.display_list.commands;
         let painted = |text: &str| commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == text));
         let icon = |name: &str| commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == name));
-        assert!(painted("09:41") && painted("76"), "the clock and battery show in browser full screen");
+        assert!(painted("09:41") && icon("battery-ring"), "the clock and battery show in browser full screen");
         assert!(icon("fullscreen-enter") && !icon("fullscreen-exit"), "the button still enters the app's own full screen");
     }
 
