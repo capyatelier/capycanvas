@@ -4254,6 +4254,16 @@ mod tests {
         drop(batch);
     }
     #[test]
+    fn a_presenter_that_outlives_its_renderer_holds_none_of_its_decoded_images() {
+        let renderer=crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let presenter=ViewportPresenter::for_renderer(&renderer,wgpu::TextureFormat::Rgba8UnormSrgb);
+        let samples=std::sync::Arc::downgrade(&renderer.source_sample_cache());
+        drop(renderer);
+        assert_eq!(samples.strong_count(),0);
+        drop(presenter);
+    }
+
+    #[test]
     fn persistent_presenter_holds_the_previous_artwork_then_fades_below_chrome() {
         use crate::layer_tests::placement::{paint_document,set_source};
         let extent=[64;2];

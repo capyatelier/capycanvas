@@ -225,7 +225,7 @@ impl PipelineDevice {
             ..self.clone() }
     }
     pub(crate) fn for_resource(&self)->Self {
-        Self { compilation:Default::default(),..self.clone() }
+        Self { compilation:Default::default(),source_samples:std::sync::Arc::new(layer_core::raster::DecodedTileCache::new(0)),..self.clone() }
     }
     #[cfg(not(target_arch="wasm32"))]
     pub(crate) fn poll_binding(&self)->crate::device_poll::Binding {self.poll.owned()}
