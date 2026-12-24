@@ -691,7 +691,10 @@ impl PanelRegistry {
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {
         self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
             PanelBody::Toolbar(toolbar) => toolbar.invalidate_brush_context(),
-            PanelBody::ToolSettings(settings) => settings.dismiss_popovers(mount, None).0,
+            PanelBody::ToolSettings(settings) => settings.dismiss_popovers(mount, None).0
+                | settings.sliders.discard_optimistic_where(|id| matches!(id, SliderId::ToolSetting(_))),
+            PanelBody::Standard(standard) => standard.sliders.as_mut()
+                .is_some_and(|s| s.discard_optimistic_where(|id| matches!(id, SliderId::ToolSetting(_)))),
             _ => false,
         })
     }
@@ -1052,11 +1055,20 @@ impl PanelRegistry {
                 .map(|layer| (snap.document.document_file.epoch, layer.id))
         };
         let opacity_target_changed = previous.and_then(opacity_target) != opacity_target(snapshot);
+        let doc_changed = previous.is_some_and(|prev| prev.document.document_file.epoch != snapshot.document.document_file.epoch);
         let owner = self.rename_owner;
         let mut changed = false;
         for (&mount, inst) in &mut self.instances {
             let before = inst.body.revision();
+            if doc_changed && let Some(sliders) = inst.body.sliders_mut() {
+                let _ = sliders.discard_optimistic_where(|id| matches!(
+                    id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. } | SliderId::GradientPosition { .. }
+                ));
+            }
             if opacity_target_changed {
+                if let Some(sliders) = inst.body.sliders_mut() {
+                    let _ = sliders.discard_optimistic_where(|id| matches!(id, SliderId::LayerOpacity(_)));
+                }
                 let controls = match &mut inst.body {
                     PanelBody::Layers(panel) => Some(&mut panel.numbers),
                     PanelBody::Properties(panel) => Some(&mut panel.numbers),
@@ -1349,16 +1361,21 @@ impl NumericPanelControls {
             NumericControlAction::ClearFocus => Update::ignored().with_focus(crate::a11y::DRAWING_CANVAS_NODE_ID),
             NumericControlAction::SetValue { id, value, phase, commit } => {
                 let contact = pointer_to_contact(phase);
-                if let Some(surface) = slider_surface(self.surface, &id)
+                let msg = if let Some(surface) = slider_surface(self.surface, &id)
                     && let AppIntent::Session(SessionCommand::Ui(ui)) = slider_msg_with_gesture(&id, contact, value, 0)
                 {
                     let Some(cid) = self.active_contact.step(STREAM_NUMERIC_CONTROL, &id, contact) else { return Update::consumed(); };
-                    let msg = AppIntent::from(wrap_contact_action(surface, controls, turn, contact, cid, ui));
-                    return sliders.set_value(id, value, commit.then(&mut alloc_seq), msg);
+                    AppIntent::from(wrap_contact_action(surface, controls, turn, contact, cid, ui))
+                } else {
+                    let gid = self.active_contact.step(STREAM_NUMERIC_CONTROL, &id, contact).map_or(0, |c| c.serial.get());
+                    slider_msg_with_gesture(&id, contact, value, gid)
+                };
+                if contact == ContactPhase::Cancel {
+                    let _ = sliders.discard_optimistic_where(|s| s == &id);
+                    Update::intent(msg).with_rebuild()
+                } else {
+                    sliders.set_value(id, value, commit.then(&mut alloc_seq), msg)
                 }
-                let gid = self.active_contact.step(STREAM_NUMERIC_CONTROL, &id, contact).map_or(0, |c| c.serial.get());
-                let msg = slider_msg_with_gesture(&id, contact, value, gid);
-                sliders.set_value(id, value, commit.then(&mut alloc_seq), msg)
             }
             NumericControlAction::DirectValue { id, value } => {
                 let msg = match (slider_surface(self.surface, &id), controls, slider_direct_msg(&id, value)) {

@@ -2843,6 +2843,9 @@ impl WorkspaceHost {
         }
         if workspace_changed || toolbar_context_changed {
             toolbar_changed |= self.state.panels.invalidate_brush_context();
+            toolbar_changed |= self.state.configuration_sliders.discard_optimistic_where(|id| {
+                matches!(id, crate::SliderId::Configuration(layer_ui::PanelControl::BrushSize | layer_ui::PanelControl::BrushOpacity))
+            });
         } else if modal_opened {
             toolbar_changed |= self.state.panels.dismiss_all_toolbar_previews();
         }

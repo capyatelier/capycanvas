@@ -408,10 +408,10 @@ impl ToolbarInteraction {
                 }
                 self.bump_rev();
             }
-            BrushSliderEvent::Cancelled { origin_value } => {
+            BrushSliderEvent::Cancelled { .. } => {
+                let _ = sliders.discard_optimistic_where(|sid| sid == &id);
                 if let Some((contact_id, _, _, _, _)) = self.active_contact.take() {
-                    let msg = AppIntent::from(ControlInput::cancel(contact_id));
-                    out.merge(sliders.set_value(id, origin_value, Some(ctx.alloc_action_seq()), msg));
+                    out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
                 }
                 self.bump_rev();
             }
@@ -421,8 +421,11 @@ impl ToolbarInteraction {
                         contact_id,
                         UiAction::ToolSettingContact { id: setting_id.into(), phase: ContactPhase::Up, value: None, gesture_id: 0 },
                     )));
-                } else if !released && ended && let Some((contact_id, _, _, _, _)) = self.active_contact.take() {
-                    out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
+                } else if !released && ended {
+                    let _ = sliders.discard_optimistic_where(|sid| sid == &id);
+                    if let Some((contact_id, _, _, _, _)) = self.active_contact.take() {
+                        out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
+                    }
                 }
             }
         }

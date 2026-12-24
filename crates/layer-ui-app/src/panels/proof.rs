@@ -144,7 +144,8 @@ impl PanelModule for ProofPanel {
                         let Some(dp) = sdr_dial_hit(*size, local) else {
                             return Update::consumed();
                         };
-                        let initial = ctx.snapshot.map_or_else(SdrRendition::default, |s| s.sdr_rendition);
+                        let initial = self.optimistic_sdr.get().copied()
+                            .unwrap_or_else(|| ctx.snapshot.map_or_else(SdrRendition::default, |s| s.sdr_rendition));
                         if dp == 3 || event.is_double_click() {
                             let next = sdr_control(initial, dp, SdrControlEdit::Reset).unwrap_or(initial);
                             let msg = AppIntent::from(ProofAction::Control { part: dp, edit: SdrControlEdit::Reset, phase: None, document_epoch: Some(*document_epoch) });
@@ -167,7 +168,7 @@ impl PanelModule for ProofPanel {
                             let next = sdr_control(drag.initial, drag.part, SdrControlEdit::Reset).unwrap_or(drag.initial);
                             let reset = AppIntent::from(ProofAction::Control { part: drag.part, edit: SdrControlEdit::Reset, phase: None, document_epoch: Some(drag.document_epoch) });
                             let mut upd = Update::intent(cancel);
-                            upd.merge(self.commit_dial(next, Some(ctx.alloc_action_seq()), reset));
+                            upd.merge(self.commit_dial(next, Some(ctx.alloc_action_seq() + 2), reset));
                             return upd.with_release();
                         }
                         let (next, msg) = drag.advance(event.pos, ContactPhase::Up);

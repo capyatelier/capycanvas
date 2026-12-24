@@ -235,7 +235,7 @@ impl WorkspaceController {
         self.drag.as_ref().is_some_and(|drag| matches!(drag.payload.contact, WorkspaceDragKind::WorkspaceItem { .. }))
     }
     pub fn reconcile(&mut self, now_ns: u64, acked_action_seq: u64) -> bool {
-        DirectDrag::reconcile_slot(&mut self.drag, now_ns, acked_action_seq)
+        DirectDrag::reconcile_slot(&mut self.drag, now_ns, acked_action_seq) | self.zoom.reconcile(acked_action_seq)
     }
     pub fn optimistic_layout(&self) -> Option<&DockLayout> {
         self.drag.as_ref().and_then(|d| d.payload.optimistic_layout())

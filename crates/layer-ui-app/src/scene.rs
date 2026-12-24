@@ -815,7 +815,8 @@ impl CapyComponent {
             (Self::Workspace, I::Key(key, _)) => {
                 let Some(part) = ctx.focused_hit().and_then(|hit| ctx.layout().parts.workspace(hit)) else { return Update::ignored() };
                 let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };
-                ctx.state_mut().workspace.zoom.handle_key(key, part, &snap).unwrap_or_else(Update::ignored)
+                let state = ctx.state_mut();
+                state.workspace.zoom.handle_key(key, part, &snap, || state.shell.next_action_seq()).unwrap_or_else(Update::ignored)
             }
             (Self::Workspace | Self::Group(..) | Self::Drawer(..), I::Pointer(ev, _)) => {
                 { let layout = ctx.layout_arc(); WorkspaceController::handle_pointer_in(ctx.state_mut(), &layout, ev, hit_target, hit_rect) }
@@ -1027,6 +1028,10 @@ pub(crate) fn update_snapshot(
     if workspace_changed {
         state.workspace = WorkspaceController::new();
         state.drawer_transitions.clear();
+    }
+    if state.snapshot.as_deref().is_some_and(|prev| prev.document.document_file.epoch != next.document.document_file.epoch) {
+        let _ = state.workspace.zoom.clear_sliders();
+        let _ = state.configuration_sliders.discard_optimistic_where(|id| matches!(id, crate::SliderId::Configuration(layer_ui::PanelControl::LayerOpacity)));
     }
     let ws_rec = state.workspace.reconcile(now_ns, next.acked_action_seq);
     let bubble_reconciled = state.bubbles.interaction.reconcile(next.acked_action_seq);

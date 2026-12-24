@@ -1139,22 +1139,37 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
             Some(node) => Update::consumed().with_focus(node),
             None => Update::consumed(),
         },
-        NumericControlAction::SetValue { id, value, phase, .. } => {
+        NumericControlAction::SetValue { id, value, phase, commit } => {
             let contact = crate::panels::pointer_to_contact(phase);
             let Some(cid) = ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, contact) else { return Update::consumed(); };
             match (snap.as_deref(), setting_id(id)) {
-                (Some(snap), Some(setting)) => Update::intent(AppIntent::from(brush_setting_contact(snap, setting, contact, value, cid))),
+                (Some(snap), Some(setting)) => {
+                    if contact == ContactPhase::Cancel {
+                        ctx.state_mut().brush_settings.form.discard_slider_value(&item(id));
+                    } else {
+                        let seq = commit.then(|| ctx.state_mut().shell.next_action_seq());
+                        ctx.state_mut().brush_settings.form.set_slider_value(item(id), value, seq);
+                    }
+                    Update::intent(AppIntent::from(brush_setting_contact(snap, setting, contact, value, cid))).with_rebuild()
+                }
                 _ => Update::consumed(),
             }
         }
         NumericControlAction::DirectValue { id, value } => match (snap.as_deref(), setting_id(id)) {
-            (Some(snap), Some(setting)) => Update::intent(AppIntent::from(brush_set(snap, setting, value))),
+            (Some(snap), Some(setting)) => {
+                let seq = ctx.state_mut().shell.next_action_seq();
+                ctx.state_mut().brush_settings.form.set_slider_value(item(id), value, Some(seq));
+                Update::intent(AppIntent::from(brush_set(snap, setting, value))).with_rebuild()
+            }
             _ => Update::consumed(),
         },
-        NumericControlAction::Reset(id) => match (snap.as_deref(), setting_id(id)) {
-            (Some(snap), Some(setting)) => Update::intent(AppIntent::from(scope_brush_action(snap, brush(BrushSettingsAction::ResetSetting { id: setting.into() }), true))),
-            _ => Update::consumed(),
-        },
+        NumericControlAction::Reset(id) => {
+            ctx.state_mut().brush_settings.form.discard_slider_value(&item(id));
+            match (snap.as_deref(), setting_id(id)) {
+                (Some(snap), Some(setting)) => Update::intent(AppIntent::from(scope_brush_action(snap, brush(BrushSettingsAction::ResetSetting { id: setting.into() }), true))).with_rebuild(),
+                _ => Update::consumed().with_rebuild(),
+            }
+        }
         NumericControlAction::LabelTap(id) => match (snap.as_deref(), setting_id(id)) {
             (Some(snap), Some(setting)) => {
                 let raw = brush(BrushSettingsAction::ResetSetting { id: setting.into() });
@@ -1165,34 +1180,33 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
             }
             _ => Update::consumed(),
         },
-        NumericControlAction::DoubleTapReset { id, default, fallback } => match (snap.as_deref(), setting_id(id)) {
-            (Some(snap), Some(setting)) => {
-                let raw = match default {
-                    Some(value) => UiAction::SetToolSetting { id: setting.into(), value },
-                    None => brush(BrushSettingsAction::ResetSetting { id: setting.into() }),
-                };
-                let source = snap.controls.find_action(ControlSurface::BrushSettings, &raw)
-                    .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
-                let fb = match fallback {
-                    Some(fb_val) => match ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, ContactPhase::Up) {
-                        Some(cid) => Some(ControlInput::Up {
-                            id: cid,
-                            action: Box::new(UiAction::ToolSettingContact {
-                                id: setting.into(), phase: ContactPhase::Up, value: Some(fb_val), gesture_id: 0,
-                            }),
+        NumericControlAction::DoubleTapReset { id, default, fallback } => {
+            ctx.state_mut().brush_settings.form.discard_slider_value(&item(id));
+            let Some((snap, setting)) = snap.as_deref().zip(setting_id(id)) else { return Update::consumed().with_rebuild(); };
+            let raw = match default {
+                Some(value) => UiAction::SetToolSetting { id: setting.into(), value },
+                None => brush(BrushSettingsAction::ResetSetting { id: setting.into() }),
+            };
+            let source = snap.controls.find_action(ControlSurface::BrushSettings, &raw)
+                .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
+            let fb = match fallback {
+                Some(fb_val) => match ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, ContactPhase::Up) {
+                    Some(cid) => Some(ControlInput::Up {
+                        id: cid,
+                        action: Box::new(UiAction::ToolSettingContact {
+                            id: setting.into(), phase: ContactPhase::Up, value: Some(fb_val), gesture_id: 0,
                         }),
-                        None => {
-                            let ui = UiAction::SetToolSetting { id: setting.into(), value: fb_val };
-                            let fb_source = snap.controls.find_action(ControlSurface::BrushSettings, &ui).unwrap_or(source);
-                            Some(ControlInput::Activate { source: fb_source, action: Box::new(ui) })
-                        }
-                    },
-                    None => Some(ControlInput::Tap { source }),
-                };
-                Update::intent(AppIntent::from(ControlInput::double_tap(source, raw, fb)))
-            }
-            _ => Update::consumed(),
-        },
+                    }),
+                    None => {
+                        let ui = UiAction::SetToolSetting { id: setting.into(), value: fb_val };
+                        let fb_source = snap.controls.find_action(ControlSurface::BrushSettings, &ui).unwrap_or(source);
+                        Some(ControlInput::Activate { source: fb_source, action: Box::new(ui) })
+                    }
+                },
+                None => Some(ControlInput::Tap { source }),
+            };
+            Update::intent(AppIntent::from(ControlInput::double_tap(source, raw, fb))).with_rebuild()
+        }
     })
 }
 
@@ -1272,8 +1286,12 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
             upd.with_rebuild().with_ime_changed()
         }
         FormEvent::Escape(_) => action(Some(brush(BrushSettingsAction::Close))),
-        FormEvent::Reset(DialogItem::Brush(brush_item)) => action(snap.as_deref()
-            .and_then(|snap| match activate(snap, view, part(brush_item, FormTarget::Reset)) { Some(Activation::Action(a)) => Some(a), _ => None })),
+        FormEvent::Reset(id @ DialogItem::Brush(brush_item)) => {
+            ctx.state_mut().brush_settings.form.discard_slider_value(&id);
+            action(snap.as_deref()
+                .and_then(|snap| match activate(snap, view, part(brush_item, FormTarget::Reset)) { Some(Activation::Action(a)) => Some(a), _ => None }))
+                .with_rebuild()
+        }
         FormEvent::Press(node) => click(ctx, node).unwrap_or_else(Update::consumed),
         FormEvent::Contact { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } | FormEvent::Key { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } => {
             let Some(input) = pen_input(view, pen) else { return Update::consumed() };
@@ -1376,6 +1394,11 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
     }
     if matches!(part.item, DialogItem::Brush(BrushItem::Sections)) {
         ctx.state_mut().brush_settings.search_open = false;
+    }
+    if part.target == FormTarget::Reset {
+        ctx.state_mut().brush_settings.form.discard_slider_value(&part.item);
+    } else if matches!(part.item, DialogItem::Brush(BrushItem::ResetAll | BrushItem::Undo | BrushItem::Redo)) {
+        ctx.state_mut().brush_settings.form.discard_all_sliders();
     }
     let update = match activate(&snap, view, part) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),

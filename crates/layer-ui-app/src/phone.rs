@@ -1020,7 +1020,7 @@ pub(crate) struct PhoneHostState {
     pub(crate) drawer_scroll: ScrollView,
     pub(crate) sliders: PhoneEdgeSliderController<ToolbarContext>,
     pub(crate) rail_reveal: RailReveal,
-    slider_optimistic: [Option<f32>; 2],
+    slider_optimistic: [ctk::OptimisticValue<f32>; 2],
     slider_held_lane: Option<ContactLane>,
     slider_preview_serial: u64,
     reorder_held_lane: Option<ContactLane>,
@@ -1054,7 +1054,7 @@ impl PhoneHostState {
             drawer_scroll: ScrollView::new(OverlayScroll::PhoneDrawer.key()),
             sliders: PhoneEdgeSliderController::new(),
             rail_reveal: RailReveal::Settled,
-            slider_optimistic: [None; 2],
+            slider_optimistic: Default::default(),
             slider_held_lane: None,
             slider_preview_serial: 0,
             reorder_held_lane: None,
@@ -1259,10 +1259,14 @@ impl PhoneHostState {
         self.sliders.has_open_preview()
     }
 
+    pub(crate) fn slider_value(&self, index: usize, fallback: f32) -> f32 {
+        self.slider_optimistic[index].get().copied().unwrap_or(fallback)
+    }
+
     pub(crate) fn slider_fills(&self, snap: &UiSnapshot) -> [f32; 2] {
         let fallback = snap.phone_slider_fills();
         std::array::from_fn(|i| {
-            let Some(value) = self.slider_optimistic[i] else {
+            let Some(&value) = self.slider_optimistic[i].get() else {
                 return fallback[i];
             };
             snap.controls.resolve_phone_slider(i).map_or(fallback[i], |bound| {
@@ -1320,7 +1324,7 @@ impl PhoneHostState {
             handoff(None);
             self.menu_swipe.clear_active();
             let _ = self.sliders.cancel(now_ns, reduced);
-            (self.slider_optimistic, self.slider_held_lane) = ([None; 2], None);
+            (self.slider_optimistic, self.slider_held_lane) = (Default::default(), None);
         }
         (self.last_phone_active, self.last_landscape, self.phone_sheet_geom) = (
             active_phone,
@@ -1419,7 +1423,11 @@ impl PhoneHostState {
             } else {
                 let _ = self.sliders.dismiss_preview(now_ns, reduced);
             }
-            self.slider_optimistic = [None; 2];
+            self.slider_optimistic = Default::default();
+        } else {
+            for opt in &mut self.slider_optimistic {
+                let _ = opt.reconcile(next.acked_action_seq);
+            }
         }
         reset
     }
@@ -2097,7 +2105,7 @@ fn phone_menu_back_offer(ctx: &CapyEventCtx<'_>) -> Option<(MenuBack, Arc<UiSnap
 
 fn slider_fill(phone_state: &PhoneHostState, snap: &UiSnapshot, index: usize) -> Option<f32> {
     let bound = snap.controls.resolve_phone_slider(index)?;
-    let value = phone_state.slider_optimistic[index].unwrap_or(bound.field.value);
+    let value = phone_state.slider_value(index, bound.field.value);
     Some(resolve_slider_fill_and_text(&bound.field.numeric, value).0)
 }
 
@@ -2401,7 +2409,7 @@ impl PhoneSlidersComponent {
                 let bound = snap.controls.resolve_phone_slider(i)?;
                 let bind = bound.binding;
                 let num = &bound.field.numeric;
-                let val = ctx.state().phone.slider_optimistic[i].unwrap_or(bound.field.value);
+                let val = ctx.state().phone.slider_value(i, bound.field.value);
                 let (fill, text) = resolve_slider_fill_and_text(num, val);
                 let bookmarks = if num.same_rules(&bind.numeric()) {
                     slider_bookmarks_for(&snap.settings.settings, snap.brush.brush.preset, bind, val)
@@ -2509,10 +2517,14 @@ impl PhoneSlidersComponent {
                     _ => None,
                 };
                 if let Some(steps) = step {
-                    if let Ok(res) = bound.field.numeric.resolve(f64::from(bound.field.value), NumericOperation::Step { steps }) {
+                    let current = ctx.state().phone.slider_value(index, bound.field.value);
+                    if let Ok(res) = bound.field.numeric.resolve(f64::from(current), NumericOperation::Step { steps }) {
+                        let next = res.value as f32;
+                        let seq = ctx.state_mut().shell.next_action_seq();
+                        ctx.state_mut().phone.slider_optimistic[index].set(next, Some(seq));
                         return Update::intent(AppIntent::from(ControlInput::activate(
                             bound.edit,
-                            UiAction::SetToolSetting { id: bound.field.id.into(), value: res.value as f32 },
+                            UiAction::SetToolSetting { id: bound.field.id.into(), value: next },
                         ))).with_rebuild();
                     }
                     return Update::consumed();
@@ -2555,7 +2567,8 @@ impl PhoneSlidersComponent {
                     {
                         let release = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, event.control_double_tap_ns(), reduced);
                         let _ = ctx.state_mut().phone.sliders.dismiss_preview(event.now_ns, reduced);
-                        (ctx.state_mut().phone.slider_optimistic[idx], self.active_contact) = (None, None);
+                        ctx.state_mut().phone.slider_optimistic[idx].clear();
+                        self.active_contact = None;
                         let fallback_value = match release {
                             BrushSliderEvent::Updated { value, .. } => Some(value),
                             _ => None,
@@ -2577,18 +2590,18 @@ impl PhoneSlidersComponent {
             if veto { out = out.veto_tap(); }
             match result {
                 BrushSliderEvent::Updated { value, commit, .. } => {
-                    ctx.state_mut().phone.slider_optimistic[idx] = (!commit).then_some(value);
                     if let Some((contact_id, setting_id, _, _)) = contact {
+                        let seq = commit.then(|| ctx.state_mut().shell.next_action_seq());
+                        ctx.state_mut().phone.slider_optimistic[idx].set(value, seq);
                         let phase = if commit { self.active_contact = None; ContactPhase::Up } else { ContactPhase::Move };
                         out.push_intent(crate::panels::wrap_contact_tail(Some(contact_id), phase, phone_contact(setting_id, phase, Some(value))));
                     }
                 }
                 BrushSliderEvent::Cancelled { .. } | BrushSliderEvent::None if cancelled || matches!(result, BrushSliderEvent::Cancelled { .. }) => {
-                    ctx.state_mut().phone.slider_optimistic[idx] = None;
+                    ctx.state_mut().phone.slider_optimistic[idx].clear();
                     if let Some((cid, _, _, _)) = self.active_contact.take() { out.push_intent(AppIntent::from(ControlInput::cancel(cid))); }
                 }
                 BrushSliderEvent::None if released => {
-                    ctx.state_mut().phone.slider_optimistic[idx] = None;
                     if let Some((cid, sid, _, _)) = self.active_contact.take() { out.push_intent(AppIntent::from(ControlInput::up(cid, phone_contact(sid, ContactPhase::Up, None)))); }
                 }
                 _ => {}
@@ -2621,14 +2634,14 @@ impl PhoneSlidersComponent {
         if ctx.state().snapshot.as_deref().is_some_and(|live| !live.controls.has_ref(bound.edit)) {
             return Update::ignored();
         }
-        let (bind, numeric, value, setting_id) = (bound.binding, bound.field.numeric.clone(), bound.field.value, bound.field.id);
+        let (bind, numeric, value, setting_id) = (bound.binding, bound.field.numeric.clone(), ctx.state().phone.slider_value(index, bound.field.value), bound.field.id);
         let fill = resolve_slider_fill_and_text(&numeric, value).0;
         let on_knob = double_tap.is_some() || layouts[index].is_press_on_knob(&rest_layouts[index], fill, event.source, event.display_density, event.pos);
         if event.is_double_click() {
             if !on_knob { return Update::ignored(); }
             let Some(reset_ref) = bound.reset else { return Update::ignored(); };
             let _ = ctx.state_mut().phone.sliders.dismiss_preview(event.now_ns, reduced);
-            ctx.state_mut().phone.slider_optimistic[index] = None;
+            ctx.state_mut().phone.slider_optimistic[index].clear();
             return Update::intent(AppIntent::from(ControlInput::double_tap(
                 reset_ref,
                 UiAction::ResetToolSetting { id: setting_id.into() },
@@ -2649,7 +2662,7 @@ impl PhoneSlidersComponent {
         );
         let initial = match change {
             BrushSliderEvent::Updated { value: next, .. } => {
-                ctx.state_mut().phone.slider_optimistic[index] = Some(next);
+                ctx.state_mut().phone.slider_optimistic[index].set(next, None);
                 Some(next)
             }
             _ => None,

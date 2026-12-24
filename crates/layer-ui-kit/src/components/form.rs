@@ -3191,6 +3191,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn field(&self, id: I) -> Option<&TextField> { self.fields.get(&id) }
     pub fn is_scrub(&self, id: &I) -> bool { self.scrubs.contains(id) }
     pub fn slider_value(&self, id: I, value: f32) -> f32 { self.sliders.optimistic_value(&id).unwrap_or(value) }
+    pub fn set_slider_value(&mut self, id: I, value: f32, release_seq: Option<u64>) { self.sliders.set_optimistic_value(id, value, release_seq); }
+    pub fn discard_slider_value(&mut self, id: &I) -> bool { self.sliders.discard_optimistic_where(|item| item == id) }
+    pub fn discard_all_sliders(&mut self) -> bool { self.sliders.discard_optimistic_where(|_| true) }
 
     pub fn acknowledge(&mut self, acked_action_seq: u64) -> bool { self.sliders.reconcile(acked_action_seq) }
 

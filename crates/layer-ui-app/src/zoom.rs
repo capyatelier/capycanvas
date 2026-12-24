@@ -55,6 +55,7 @@ impl ZoomPopoverState {
     pub(crate) fn toggle(&mut self) -> Update<AppIntent> {
         self.popover.toggle(());
         self.scroll.sync_offset(0.0, Some(0.0));
+        if !self.is_open() { self.clear_sliders(); }
         Update::consumed().with_rebuild()
     }
 
@@ -64,12 +65,25 @@ impl ZoomPopoverState {
 
     pub(crate) fn dismiss(&mut self, generation: Option<u64>) -> bool {
         let closed = self.popover.dismiss(OWNER, generation);
-        if closed { self.scroll.sync_offset(0.0, Some(0.0)); }
+        if closed {
+            self.scroll.sync_offset(0.0, Some(0.0));
+            self.clear_sliders();
+        }
         closed
     }
 
+    pub(crate) fn reconcile(&mut self, acked_action_seq: u64) -> bool {
+        self.sliders.reconcile(acked_action_seq)
+    }
+
+    pub(crate) fn clear_sliders(&mut self) -> bool {
+        let had = self.sliders.is_dragging();
+        let _ = self.sliders.cancel(|f, _, v| AppIntent::from(f.action(v)));
+        self.sliders.discard_optimistic_where(|_| true) || had
+    }
+
     fn value(&self, field: CameraField, camera: &Camera) -> f32 {
-        self.sliders.optimistic_value(&field).filter(|_| self.sliders.is_dragging()).unwrap_or_else(|| field.value(camera))
+        self.sliders.optimistic_value(&field).unwrap_or_else(|| field.value(camera))
     }
 
     pub(crate) fn handle_pointer(
@@ -81,7 +95,6 @@ impl ZoomPopoverState {
         if !down && self.sliders.is_dragging() { return self.sliders.handle_pointer(ev, None, seq, resolve, message); }
         match part? {
             WorkspacePart::ZoomField(field) if down => {
-                self.sliders.reconcile(snap.acked_action_seq);
                 let numeric = field.numeric();
                 let hit = SliderHit { id: &field, track: rect?, vertical: false, value: field.value(&snap.camera), meta: &numeric };
                 self.sliders.handle_pointer(ev, Some(hit), seq, resolve, message)
@@ -100,21 +113,24 @@ impl ZoomPopoverState {
             WorkspacePart::ZoomItem(index) => {
                 let item = menu.menu.sections.iter().flatten().nth(index).filter(|item| item.enabled)?;
                 let update = Update::intent(AppIntent::from(item.action.clone()?));
+                self.clear_sliders();
                 if !item.keep_open() { self.popover.close(); }
                 Some(update.with_rebuild())
             }
-            WorkspacePart::ZoomButton(index) => menu.buttons.get(index).filter(|button| button.enabled)
-                .map(|button| Update::intent(AppIntent::from(UiAction::Invoke { command: button.id }))),
+            WorkspacePart::ZoomButton(index) => menu.buttons.get(index).filter(|button| button.enabled).map(|button| {
+                self.clear_sliders();
+                Update::intent(AppIntent::from(UiAction::Invoke { command: button.id })).with_rebuild()
+            }),
             _ => None,
         }
     }
 
-    pub(crate) fn handle_key(&mut self, key: &ctk::KeyPress, part: WorkspacePart, snap: &UiSnapshot) -> Option<Update<AppIntent>> {
+    pub(crate) fn handle_key(&mut self, key: &ctk::KeyPress, part: WorkspacePart, snap: &UiSnapshot, seq: impl FnOnce() -> u64) -> Option<Update<AppIntent>> {
         if !self.is_open() { return None; }
         let WorkspacePart::ZoomField(field) = part else { return None };
         let policy = layer_ui_kit::components::number_row::NumericControlPolicy(field.numeric());
-        let next = ctk::step_numeric_key(key, field.value(&snap.camera), &policy)?;
-        Some(Update::intent(AppIntent::from(field.action(next))).with_rebuild())
+        let next = ctk::step_numeric_key(key, self.value(field, &snap.camera), &policy)?;
+        Some(self.sliders.set_value(field, next, Some(seq()), AppIntent::from(field.action(next))))
     }
 }
 

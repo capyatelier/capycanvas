@@ -37,20 +37,48 @@ fn cid(stream: u64, serial: u64) -> ContactId {
     ContactId::new(stream, NonZeroU64::new(serial).unwrap())
 }
 
-struct ReproHarness {
-    session: UiSession<DummyRenderer>,
-    host: WorkspaceHost,
-    snap: Arc<UiSnapshot>,
-    viewport: [f32; 2],
-    scale: f32,
-    platform: Platform,
-    seq: u64,
-    now: u64,
+pub(super) struct ReproHarness {
+    pub(super) session: UiSession<DummyRenderer>,
+    pub(super) host: WorkspaceHost,
+    pub(super) snap: Arc<UiSnapshot>,
+    pub(super) viewport: [f32; 2],
+    pub(super) scale: f32,
+    pub(super) platform: Platform,
+    pub(super) seq: u64,
+    pub(super) acked_seq: Option<u64>,
+    pub(super) now: u64,
+    pub(super) pending: Vec<(u64, crate::SessionCommand)>,
 }
 
 impl ReproHarness {
-    fn new(platform: Platform, viewport: [f32; 2], preset: WorkspacePreset) -> Self {
-        let mut session = test_session_with_preset(platform, viewport.map(|v| v as u32), preset);
+    pub(super) fn new(platform: Platform, viewport: [f32; 2], preset: WorkspacePreset) -> Self {
+        let session = test_session_with_preset(platform, viewport.map(|v| v as u32), preset);
+        Self::from_session(session, platform, viewport, preset)
+    }
+
+    pub(super) fn new_float(platform: Platform, viewport: [f32; 2], preset: WorkspacePreset) -> Self {
+        let mut document = layer_core::Document::new(
+            layer_core::PortableId::random(),
+            512,
+            512,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+        let mut session = UiSession::new_localized(
+            DummyRenderer { color: document.composition().color, ..Default::default() },
+            document,
+            viewport.map(|v| v as u32),
+            platform,
+            layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+        ).unwrap();
+        let capture = WorkspaceCapture::from_template(&preset.layout(platform)).unwrap();
+        session.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+        Self::from_session(session, platform, viewport, preset)
+    }
+
+    fn from_session(mut session: UiSession<DummyRenderer>, platform: Platform, viewport: [f32; 2], preset: WorkspacePreset) -> Self {
         if platform.presents_phone_layout() {
             let mut ws = session.state().workspace.clone();
             ws.layout.phone_grid = Some(preset.phone_grid_from(1));
@@ -63,12 +91,12 @@ impl ReproHarness {
         let chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
         host.set_window_chrome(chrome);
         host.update_snapshot(snap.clone(), 0);
-        let mut h = Self { session, host, snap, viewport, scale: 1.0, platform, seq: 2, now: 0 };
+        let mut h = Self { session, host, snap, viewport, scale: 1.0, platform, seq: 2, acked_seq: None, now: 0, pending: Vec::new() };
         h.settle();
         h
     }
 
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..8 {
             self.now += MS;
             let actions = self.host.build_scene(self.viewport, self.scale, Some(false), self.now).actions;
@@ -82,7 +110,7 @@ impl ReproHarness {
         }
     }
 
-    fn publish(&mut self) {
+    pub(super) fn publish(&mut self) {
         self.seq += 1;
         let mut snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
         let loc = self.session.localization().clone();
@@ -91,8 +119,83 @@ impl ReproHarness {
         Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu()
             .filter(|_| self.session.state().phone.menu)
             .map(|menu| Arc::new(menu.view(&selector, self.platform, &loc)));
+        if let Some(ack) = self.acked_seq {
+            Arc::make_mut(&mut snap).acked_action_seq = ack;
+        }
         self.snap = snap;
         self.host.update_snapshot(self.snap.clone(), self.now);
+    }
+
+    pub(super) fn publish_ack(&mut self, ack: u64) {
+        self.acked_seq = Some(self.acked_seq.unwrap_or(0).max(ack));
+        self.publish();
+    }
+
+    pub(super) fn build(&mut self) -> crate::BuiltScene {
+        self.now += MS;
+        self.host.build_scene(self.viewport, self.scale, Some(false), self.now)
+    }
+
+    pub(super) fn dispatch_and_publish(&mut self, action: UiAction) {
+        self.session.dispatch(action).unwrap();
+        self.publish();
+        self.settle();
+    }
+
+    pub(super) fn queue_outcome(&mut self, out: crate::host::UiEventOutcome) -> usize {
+        let mut count = 0;
+        for op in out.ops {
+            if let crate::AppOutputOp::Action(cmd) = op {
+                match cmd {
+                    crate::SessionCommand::Ui(_) | crate::SessionCommand::PalmGuardedUi(_) | crate::SessionCommand::Proof(_) => {
+                        let seq = self.host.next_action_seq();
+                        self.pending.push((seq, cmd));
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count
+    }
+
+    pub(super) fn send_mouse(&mut self, phase: PointerPhase, pos: [f32; 2], dt_ms: u64) -> usize {
+        self.now += dt_ms * MS;
+        let ev = PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, self.viewport, self.now).with_device_ns(self.now);
+        let out = self.host.dispatch_pointer(ev);
+        self.queue_outcome(out)
+    }
+
+    pub(super) fn send_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], dt_ms: u64) -> usize {
+        let out = self.touch(id, phase, pos, dt_ms);
+        self.queue_outcome(out)
+    }
+
+    pub(super) fn last_pending_seq(&self) -> u64 {
+        self.pending.last().map_or(self.acked_seq.unwrap_or(0), |(s, _)| *s)
+    }
+
+    pub(super) fn lagging_ack(&self) -> u64 {
+        if self.pending.len() >= 2 { self.pending[self.pending.len() - 2].0 } else { self.acked_seq.unwrap_or(0) }
+    }
+
+    pub(super) fn apply_pending_up_to(&mut self, max_seq: Option<u64>) -> u64 {
+        let mut last = self.acked_seq.unwrap_or(0);
+        while self.pending.first().is_some_and(|(seq, _)| max_seq.is_none_or(|limit| *seq <= limit)) {
+            let (seq, cmd) = self.pending.remove(0);
+            match cmd {
+                crate::SessionCommand::Ui(action) | crate::SessionCommand::PalmGuardedUi(action) => {
+                    let _ = self.session.dispatch(action);
+                }
+                crate::SessionCommand::Proof(action) => {
+                    let _ = layer_ui::proof_panel::apply(&mut self.session, action);
+                }
+                _ => {}
+            }
+            last = seq;
+        }
+        self.publish_ack(last);
+        last
     }
 
     fn dispatch_user(&mut self, action: UiAction) {
@@ -125,7 +228,7 @@ impl ReproHarness {
         self.session.phone_layout().expect("phone layout")
     }
 
-    fn phone_part_rect(&self, part: PhonePart) -> Option<ctk_scene::Rect> {
+    pub(super) fn phone_part_rect(&self, part: PhonePart) -> Option<ctk_scene::Rect> {
         let layout = self.host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| (layout.parts.phone(*hit) == Some(part)).then_some(*rect))
     }

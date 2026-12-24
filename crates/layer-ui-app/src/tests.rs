@@ -12,6 +12,7 @@ macro_rules! shards {
 
 mod action_inventory;
 mod copy_values;
+mod slider_handoff;
 mod stale_controls;
 mod stale_dialogs;
 
