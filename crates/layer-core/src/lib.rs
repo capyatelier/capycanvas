@@ -2395,21 +2395,8 @@ impl Document {
             }
             return self.swap_raster(*target, revision.clone());
         }
-        if let Edit::Occurrence(change) = &edit
-            && let Some(next) = &change.value
-            && let Some(current) = self.artwork.occurrences.get(change.handle)
-            && self.artwork.occurrences.id(change.handle) == Some(change.id)
-            && next.content == current.content
-            && next.attachment == current.attachment
-            && next.passes_through() == current.passes_through()
-            && next.mask == current.mask
-            && next.offset == current.offset
-        {
-            self.validate_occurrence(
-                change.handle,
-                next,
-                OccurrenceValidation::UnchangedLayoutAndAttachments,
-            )?;
+        if edit.keeps_layout_and_attachments(self) {
+            edit.validate_occurrence_values(self)?;
             let inverse = self.apply_records(edit)?;
             self.revision = next_revision;
             return Ok(inverse);
@@ -2868,6 +2855,28 @@ impl Edit {
                 .is_none_or(|(a, b)| a.composition != b.composition),
             Self::Batch(es) => es.iter().any(|e| e.changes_relationships(document)),
             _ => false,
+        }
+    }
+    fn keeps_layout_and_attachments(&self, document: &Document) -> bool {
+        match self {
+            Self::Occurrence(c) => document.artwork.occurrences.id(c.handle) == Some(c.id)
+                && c.value.as_ref().zip(document.artwork.occurrences.get(c.handle)).is_some_and(|(next, current)| {
+                    next.content == current.content
+                        && next.attachment == current.attachment
+                        && next.passes_through() == current.passes_through()
+                        && next.mask == current.mask
+                        && next.offset == current.offset
+                }),
+            Self::Batch(edits) => !edits.is_empty() && edits.iter().all(|edit| edit.keeps_layout_and_attachments(document)),
+            _ => false,
+        }
+    }
+    fn validate_occurrence_values(&self, document: &Document) -> Result<(), DocumentError> {
+        match self {
+            Self::Occurrence(RecordChange { handle, value: Some(next), .. }) =>
+                document.validate_occurrence(*handle, next, OccurrenceValidation::UnchangedLayoutAndAttachments),
+            Self::Batch(edits) => edits.iter().try_for_each(|edit| edit.validate_occurrence_values(document)),
+            _ => Ok(()),
         }
     }
     fn presents_same_images(&self, document: &Document) -> bool {
@@ -4042,6 +4051,19 @@ mod tests {
         let mut o = document.artwork.occurrences.get(h).unwrap().clone();
         o.opacity = value;
         Edit::Occurrence(RecordChange::replace(&document.artwork.occurrences, h, Some(o)).unwrap())
+    }
+    #[test]
+    fn a_batch_of_layer_values_reads_only_the_layers_it_changes() {
+        let mut document = document([64; 2]);
+        let [first, second] = [document.scene().order()[0], document.scene().order()[1]];
+        document.artwork.occurrences.get_mut(second).unwrap().opacity = 3.;
+        let (before, revision) = (document.artwork.clone(), document.revision);
+        assert!(document.apply(Edit::Batch(vec![opacity(&document, first, 0.5), opacity(&document, first, 2.)])).is_err());
+        assert_eq!((&document.artwork, document.revision), (&before, revision));
+        let inverse = document.apply(Edit::Batch(vec![opacity(&document, first, 0.5)])).unwrap();
+        assert_eq!(document.artwork.occurrences.get(first).unwrap().opacity, 0.5);
+        document.apply(inverse).unwrap();
+        assert_eq!(document.artwork, before);
     }
     fn blend(document: &Document, value: BlendSpace) -> Edit {
         let mut c = document.composition().clone();
