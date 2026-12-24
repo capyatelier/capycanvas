@@ -50,6 +50,15 @@ impl<F: FnOnce(&mut ctk::PaintCtx<'_, (), u8>)> ctk::Component for PaintProbe<F>
 }
 
 #[cfg(test)]
+pub(crate) fn fitted_text_width(cmds: &[ctk_scene::DrawCmd], text: &str) -> f32 {
+    let run = cmds.iter().find_map(|cmd| match cmd { ctk_scene::DrawCmd::TextRun(run) if *run.text == *text => Some(run), _ => None }).unwrap();
+    let style = ctk_scene::TextStyle::new(run.font_size).with_weight(run.font_weight).with_tabular_nums(run.tabular_nums);
+    let drawn = ctk::with_shared_measurer(|measurer| measurer.measure(ctk_scene::TextMeasureRequest::new(text, style))).width;
+    assert!(drawn <= run.rect.width, "{text:?} is {drawn} wide in {}", run.rect.width);
+    run.rect.width
+}
+
+#[cfg(test)]
 pub(crate) fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut ctk::PaintCtx<'_, (), u8>) -> R) -> (R, Vec<ctk_scene::DrawCmd>) {
     let mut out = None;
     let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);

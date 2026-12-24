@@ -586,9 +586,10 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
 
     if let Some(readout) = &bubble.view.readout {
         let rc = sp(bubble.readout);
-        let measured = ctx.measure_text(readout.as_str(), m.typography.body, None);
+        let text_width = ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(
+            readout, ctk_scene::TextStyle::from(m.typography.body).with_tabular_nums(true))).width.ceil();
         let ph = (m.typography.body.line_height + READOUT_PAD_Y * 2.0) * scale;
-        let pw = (measured.width + READOUT_PAD_X * 2.0).max(ph) * scale;
+        let pw = (text_width + READOUT_PAD_X * 2.0).max(ph) * scale;
         let pill = Rect::new(rc[0] - pw * 0.5, rc[1] - ph * 0.5, pw, ph);
         let pill_style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
         bubble_glass(ctx, pill, ShapeKind::Circle, Radii::uniform(ph * 0.5), pill_style, Color::TRANSPARENT, alpha);
@@ -745,6 +746,27 @@ mod tests {
             BubblePart::Choose { index: i, .. } => 50 + i as u32,
             BubblePart::PaletteStep { step, .. } => if step < 0 { 60 } else { 62 },
             BubblePart::PaletteMenu { .. } => 61,
+        }
+    }
+
+    #[test]
+    fn a_bubble_readout_keeps_its_percent_sign_and_its_width_at_every_value() {
+        let theme = CapyTheme::dark_default();
+        let state = BubbleVisualState {
+            face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: false, homing: false,
+            lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true,
+        };
+        let mut widths = std::collections::HashMap::new();
+        for value in 0..=100 {
+            let mut bubble = sample_bubble();
+            let text = format!("Paint charge · {value} %");
+            bubble.view.readout = Some(text.clone());
+            let (_, cmds) = capture([240.0, 240.0], |ctx| {
+                paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()), state,
+                    &BubbleMotionFrame::still(&bubble), None, test_hit)
+            });
+            let width = crate::components::fitted_text_width(&cmds, &text);
+            assert_eq!(*widths.entry(value.to_string().len()).or_insert(width), width, "the pill holds its width at {value} %");
         }
     }
 

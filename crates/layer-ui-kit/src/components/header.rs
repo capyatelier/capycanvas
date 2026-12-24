@@ -1409,7 +1409,7 @@ pub fn paint_canvas_bar_track_pill<T, O>(
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
     let text = format!("{label}  {readout}");
-    let tw = measure_text_style(&text, m.typography.label, None, Some(1))[0].ceil();
+    let tw = ctx.measure_styled_text(TextMeasureRequest::new(&text, TextStyle::from(m.typography.label).with_tabular_nums(true))).width.ceil();
     let pad_x = 10.0;
     let h = 24.0;
     let w = (tw + pad_x * 2.0).min((viewport.width - 16.0).max(40.0));
@@ -1817,6 +1817,18 @@ mod tests {
         let mut target = assembly.splice_target();
         comps.build_scene(&(), viewport, 1.0, &mut target);
         assembly.list.commands
+    }
+
+    #[test]
+    fn a_track_pill_keeps_its_percent_sign_and_its_width_at_every_value() {
+        let theme = CapyTheme::dark_default();
+        let mut widths = std::collections::HashMap::new();
+        for value in 0..=100 {
+            let cmds = capture_cmds([400.0, 200.0], |ctx| paint_canvas_bar_track_pill(
+                ctx, &theme, Rect::new(0.0, 100.0, 400.0, 40.0), Rect::new(150.0, 110.0, 100.0, 20.0), Rect::new(0.0, 0.0, 400.0, 200.0), "Tint", &format!("{value} %")));
+            let width = crate::components::fitted_text_width(&cmds, &format!("Tint  {value} %"));
+            assert_eq!(*widths.entry(value.to_string().len()).or_insert(width), width, "the pill holds its width at {value} %");
+        }
     }
 
     #[test]
