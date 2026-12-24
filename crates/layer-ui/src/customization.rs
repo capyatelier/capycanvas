@@ -121,7 +121,7 @@ impl TileStyle {
     /// Squircle radius shared by tiles and toolbars built from them.
     pub fn corner_radius(self) -> f32 {
         let [width, height] = self.size();
-        width.min(height) / 2.0
+        crate::tile_corner_radius(width, height)
     }
     /// Space between neighboring tiles and lanes. Like the radius, it follows
     /// the shorter side so labeled tiles match their square counterparts.
@@ -164,6 +164,9 @@ impl TileStyle {
             _ => 0,
         }
     }
+    pub fn label_bold(self) -> bool {
+        self == Self::Labeled
+    }
     pub(crate) fn floating_width(self) -> f32 {
         let columns = if self.label_lines() > 0 { 2.0 } else { 3.0 };
         columns * (self.size()[0] + self.gap()) - self.gap()
@@ -173,26 +176,6 @@ impl TileStyle {
             Self::Large => Some(Self::Medium),
             Self::Medium => Some(Self::Small),
             Self::Small | Self::MediumLabeled | Self::Labeled => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TilePresentation {
-    pub tile_style: TileStyle,
-    pub tile_icon_size: u32,
-    pub tile_corner_radius: f32,
-    pub tile_label_lines: u32,
-    pub tile_label_bold: bool,
-}
-impl From<TileStyle> for TilePresentation {
-    fn from(style: TileStyle) -> Self {
-        Self {
-            tile_style: style,
-            tile_icon_size: style.icon_size(),
-            tile_corner_radius: style.corner_radius(),
-            tile_label_lines: style.label_lines(),
-            tile_label_bold: style == TileStyle::Labeled,
         }
     }
 }
@@ -1886,8 +1869,7 @@ pub struct PanelView {
     pub id: Panel,
     pub title: String,
     pub icon: &'static str,
-    #[serde(flatten)]
-    pub tile: TilePresentation,
+    pub tile_style: TileStyle,
     pub toolbar_options: Vec<Vec<ContextMenuItem>>,
     pub expanded: bool,
     pub configuration_title: String,
@@ -2043,7 +2025,7 @@ pub(crate) fn panel_view(state: &UiState, panel: Panel, copy: &PanelCopy) -> Res
         id: panel,
         title: copy.title.to_string(),
         icon: config.icon(),
-        tile: config.tile_style.into(),
+        tile_style: config.tile_style,
         toolbar_options: copy.toolbar_options.clone(),
         expanded,
         configuration_title: copy.configuration_title.to_string(),

@@ -1317,7 +1317,7 @@ impl NativeHost {
                                 .tiles
                                 .as_ref()
                                 .filter(|_| group.active == panel)
-                                .map_or(config.tile_style, |t| t.presentation.tile_style),
+                                .map_or(config.tile_style, |t| t.tile_style),
                         ));
                     }
                     value

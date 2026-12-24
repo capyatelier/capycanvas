@@ -949,7 +949,7 @@ impl ContentDrawer {
                     .iter()
                     .find(|g| g.active == panel)
                     .and_then(|g| g.tiles.as_ref())
-                    .map(|t| t.presentation.tile_style)
+                    .map(|t| t.tile_style)
                     .or_else(|| layout.panel(panel).ok().map(|p| p.tile_style))
                     .unwrap_or(TileStyle::Small);
                 Some(DrawerScale::from_tile_height(style.size()[1]))
@@ -1344,7 +1344,7 @@ impl ContentDrawer {
                 .iter()
                 .find(|g| g.active == a.panel)
                 .and_then(|g| g.tiles.as_ref())
-                .map_or(panel.tile_style, |t| t.presentation.tile_style);
+                .map_or(panel.tile_style, |t| t.tile_style);
             Some(presented.size())
         });
         if let Some([w, h]) = options {
@@ -1782,7 +1782,7 @@ impl CustomizationState {
                 }else{None};
                 let clamp = |r: f32| r.min(bounds.width * 0.5).min(bounds.height * 0.5).max(0.);
                 let corner_radii = match tiles.as_ref() {
-                    Some(tiles) => [clamp(tiles.presentation.tile_corner_radius + TOOLBAR_PADDING); 4],
+                    Some(tiles) => [clamp(tiles.tile_style.corner_radius() + TOOLBAR_PADDING); 4],
                     None => [clamp(SURFACE_RADIUS); 4],
                 };
                 Some(GroupPlacement {

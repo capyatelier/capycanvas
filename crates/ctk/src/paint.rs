@@ -30,6 +30,10 @@ use crate::widget::slider::slider_thumb_offset;
 const COLOR_BITS: u8 = 0b11;
 const FOCUS_RING_BIT: u8 = 0b100;
 
+fn contact_pressed(state: Interaction) -> Interaction {
+    state.with(Interaction::PRESSED, state.is_pressed() || (state.is_contacted() && !state.is_disabled()))
+}
+
 fn interactive_transition_bits(state: Interaction) -> u8 {
     u8::from(state.is_hovered()) | (u8::from(state.is_pressed()) << 1) | (u8::from(state.is_focus_visible()) << 2)
 }
@@ -557,7 +561,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let press_key = hash_key(("press", key));
         if self.reduced_motion() {
             transitions.resolve_press(press_key, [0.0; 2], 1.0, false, style, self.now_ns);
-            return paint(self, state.with(Interaction::PRESSED, state.is_pressed() || active));
+            return paint(self, contact_pressed(state));
         }
         let pivot = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
         let target = if active { style.scale_for(rect) } else { 1.0 };
@@ -570,6 +574,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         });
         self.out.declared_scales.push(decl);
         self.with_transform(decl.transform, |ctx| paint(ctx, state))
+    }
+
+    pub fn unscaled_press_surface<R>(&mut self, state: Interaction, paint: impl FnOnce(&mut Self, Interaction) -> R) -> R {
+        if self.transitions.is_none() { return paint(self, state); }
+        self.out.mark_used_interaction();
+        let state = if self.reduced_motion() { contact_pressed(state) } else { state };
+        paint(self, state)
     }
 
     pub fn surface<R>(

@@ -257,7 +257,7 @@ pub use cursor::{BrushOutline, CanvasCursor, CanvasSystemCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
     workspace_name_valid, workspace_name_validation, ContextMenu, ContextMenuItem, ContextTarget, CustomizationAction, CustomizationState,
     PanelConfig, PanelContent, PanelControl, PanelControlView, PanelView, TabPresentation,
-    PhoneGridInsertPreview, TabStyle, TilePresentation, TileStyle, TileView, ToolChoice, ToolPickerView, ToolbarManagerView, ToolbarPromptView, ToolbarTile,
+    PhoneGridInsertPreview, TabStyle, TileStyle, TileView, ToolChoice, ToolPickerView, ToolbarManagerView, ToolbarPromptView, ToolbarTile,
     canonical_tool_choice, tool_choice_localized,
 };
 pub use interaction::{
@@ -281,7 +281,7 @@ pub use layout::{
     PanelControlMetrics, PANEL_CONTROL_METRICS, LEGACY_CSS_CORNER_FIT, FieldMetrics, FIELD_METRICS, squircle_radius,
     SegmentedMetrics, SEGMENTED_METRICS, BoxedListMetrics, BOXED_LIST_METRICS,
     TILE_GAP, TILE_SIZE, TOOLBAR_DIVIDER_SIZE, DIVIDER_LENGTH, TOOLBAR_DIVIDER_INSET, TOOLBAR_PADDING,
-    TOOL_PANEL_MIN_WIDTH, PANEL_MIN_WIDTH, TabHit, TileLayout, tile_layout, toolbar_content_height,
+    TOOL_PANEL_MIN_WIDTH, PANEL_MIN_WIDTH, TabHit, TileLayout, tile_corner_radius, tile_layout, toolbar_content_height,
     toolbar_tile_layout,
 };
 pub use numeric::{

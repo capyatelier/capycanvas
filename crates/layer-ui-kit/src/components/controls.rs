@@ -4,7 +4,7 @@ use ctk::{
     hash_key, place, with_shared_measurer,
 };
 use ctk_scene::{
-    Color, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle,
+    Color, Edges, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle,
     TextTruncate, TransformId,
 };
 use layer_core::color::RgbSpace;
@@ -208,8 +208,8 @@ pub(super) struct BarButtonStyle {
     pub surface: BarButtonSurface,
 }
 
-pub(super) fn connected_tile_radii(rect: Rect, radius: f32, drawer_source: Option<layer_ui::DrawerSource>) -> Radii {
-    let r = radius.min(rect.width.min(rect.height) * 0.5);
+pub fn tile_radii(rect: Rect, drawer_source: Option<layer_ui::DrawerSource>) -> Radii {
+    let r = layer_ui::tile_corner_radius(rect.width, rect.height);
     match drawer_source {
         Some(source) => ctk::connected_radii(r, source.corners(crate::theme::rect_to_bounds(rect))),
         None => Radii::uniform(r),
@@ -380,10 +380,98 @@ pub(super) fn paint_tool_group_marker<T, O>(
     rect
 }
 
+const OPEN_SHEET_UNDERLINE: [f32; 2] = [18.0, 2.5];
+const OPEN_SHEET_UNDERLINE_INSET: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileSurface { Toolbar, Glass { on_title_bar: bool } }
+
+#[derive(Clone, Copy)]
+pub struct TileLabel<'a> { pub text: &'a str, pub style: layer_ui::TileStyle }
+
+#[derive(Clone, Copy)]
+pub struct TileButton<'a> {
+    pub rect: Rect,
+    pub glyph: ControlGlyph,
+    pub icon_size: f32,
+    pub state: Interaction,
+    pub surface: TileSurface,
+    pub label: Option<TileLabel<'a>>,
+    pub variant_marker: Option<Rect>,
+    pub drawer_source: Option<layer_ui::DrawerSource>,
+    pub sheet_open: bool,
+}
+
+pub struct TileFace { pub glyph: Rect, pub label: Option<Rect>, pub marker: Option<Rect> }
+
+impl<'a> TileButton<'a> {
+    pub fn new(rect: Rect, glyph: ControlGlyph, icon_size: f32, state: Interaction, surface: TileSurface) -> Self {
+        Self { rect, glyph, icon_size, state, surface, label: None, variant_marker: None, drawer_source: None, sheet_open: false }
+    }
+
+    pub fn pressed<T, O, R>(
+        self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, key: impl std::hash::Hash,
+        paint: impl FnOnce(&mut PaintCtx<'_, T, O>, Self) -> R,
+    ) -> R {
+        if self.drawer_source.is_some() { return ctx.unscaled_press_surface(self.state, |ctx, state| paint(ctx, Self { state, ..self })); }
+        ctx.press_surface(key, self.rect, self.state, theme.press(), |ctx, state| paint(ctx, Self { state, ..self }))
+    }
+
+    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) -> TileFace {
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let surface = match self.surface {
+            TileSurface::Toolbar => BarButtonSurface::Toolbar { drawer_source: self.drawer_source },
+            TileSurface::Glass { on_title_bar } => BarButtonSurface::Header { on_title_bar, drawer_source: self.drawer_source },
+        };
+        paint_bar_button_surface(ctx, theme, self.rect, BarButtonStyle { radii: tile_radii(self.rect, self.drawer_source), surface }, self.state);
+        let tint = if self.state.is_disabled() { c.text.with_alpha(theme.metrics.field.disabled_opacity) } else { c.text };
+        let label = self.label.map(|label| self.paint_label(ctx, theme, label, tint));
+        let slot = if label.is_some() { Rect::new(self.rect.x, self.rect.y, layer_ui::TILE_SIZE.min(self.rect.width), self.rect.height) } else { self.rect };
+        let (glyph_box, symbol_size, swatch_size) = match self.surface {
+            TileSurface::Toolbar => {
+                let fit = self.icon_size.min(self.rect.width - m.spacing.lg).min(self.rect.height - m.spacing.lg).max(m.icon.xs);
+                (slot, fit, self.icon_size)
+            }
+            TileSurface::Glass { .. } => {
+                let padded = slot.inset(Edges::all(m.header_tool_pad));
+                let fit = self.icon_size.min(padded.height).max(m.icon.sm);
+                (padded, fit, fit)
+            }
+        };
+        let glyph = match self.glyph {
+            ControlGlyph::Divider => super::header::paint_header_divider(ctx, theme, slot),
+            ControlGlyph::Colors(_) => self.glyph.paint_in(ctx, theme, slot, swatch_size, tint, self.state),
+            glyph => glyph.paint_in(ctx, theme, glyph_box, symbol_size, tint, self.state),
+        };
+        let marker = self.variant_marker.map(|content| paint_tool_group_marker(ctx, theme, content, c.text));
+        if self.sheet_open {
+            let [w, h] = [OPEN_SHEET_UNDERLINE[0].min(self.rect.width), OPEN_SHEET_UNDERLINE[1].min(self.rect.height)];
+            let underline = Rect::new(self.rect.x + (self.rect.width - w) * 0.5, self.rect.max_y() - OPEN_SHEET_UNDERLINE_INSET - h, w, h);
+            ctx.declare(underline).pill().fill(c.accent).finish();
+        }
+        TileFace { glyph, label, marker }
+    }
+
+    fn paint_label<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, label: TileLabel<'_>, tint: Color) -> Rect {
+        let m = &theme.metrics;
+        let style = if label.style.label_bold() { m.typography.header } else { m.typography.body };
+        let x = self.rect.x + layer_ui::TILE_SIZE.min(self.rect.width);
+        let width = (self.rect.max_x() - x - m.spacing.sm).max(0.);
+        let wrap = ctk_scene::TextWrap::WordChar;
+        let lines = Some(label.style.label_lines());
+        let height = ctx.measure_styled_text(TextMeasureRequest::new(label.text, TextStyle::from(style).with_wrap(wrap))
+            .with_max_width(Some(width)).with_max_lines(lines)).height.min((self.rect.height - m.spacing.sm).max(0.));
+        let text_r = Rect::new(x, self.rect.y + (self.rect.height - height) * 0.5, width, height);
+        ctx.declare(text_r).text(label.text, style, tint, TextAlign::Start)
+            .text_wrap(wrap).max_lines(lines).text_truncate(TextTruncate::Ellipsis).finish();
+        text_r
+    }
+}
+
 pub struct ToolbarButton {
     pub key: u64,
     pub rect: Rect,
-    pub style: layer_ui::TilePresentation,
+    pub style: layer_ui::TileStyle,
     pub state: Interaction,
     pub drawer_source: Option<layer_ui::DrawerSource>,
 }
@@ -394,47 +482,23 @@ impl ToolbarButton {
         colors: ColorPair, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use super::ElementKind;
-        ctx.press_surface(("toolbar-tile", self.key), self.rect, self.state, theme.press(), |ctx, state| {
-            let radii = connected_tile_radii(self.rect, self.style.tile_corner_radius, self.drawer_source);
-            paint_bar_button_surface(ctx, theme, self.rect, BarButtonStyle {
-                radii,
-                surface: BarButtonSurface::Toolbar { drawer_source: self.drawer_source },
-            }, state);
-            if choice.control == ToolbarControl::Color {
-                record(ElementKind::Button, self.rect, Some("color"));
-                let pair = ControlGlyph::Colors(colors).paint_in(ctx, theme, self.rect, self.style.tile_icon_size as f32, theme.palette.text, state);
-                record(ElementKind::CustomDrawing, pair, None);
-                return;
-            }
-            record(ElementKind::Button, self.rect, Some(&choice.label));
-            let (m, c) = (&theme.metrics, &theme.palette);
-            let has_variants = choice.control.has_variants();
-            let content_opacity = match (state.is_disabled(), has_variants) { (false, _) => 1., (true, true) => 0.45, (true, false) => 0.45 * 0.30 };
-            let tint = c.text.with_alpha(c.text.0[3] * content_opacity);
-            let isz = (self.style.tile_icon_size as f32).min(self.rect.width - m.spacing.lg).min(self.rect.height - m.spacing.lg).max(m.icon.xs);
-            let icon_box = if self.style.tile_label_lines > 0 {
-                let slot = Rect::new(self.rect.x, self.rect.y, layer_ui::TILE_SIZE.min(self.rect.width), self.rect.height);
-                let style = if self.style.tile_label_bold { m.typography.header } else { m.typography.body };
-                let tx = slot.max_x();
-                let width = (self.rect.max_x() - tx - m.spacing.sm).max(0.);
-                let wrap = ctk_scene::TextWrap::WordChar;
-                let lines = Some(self.style.tile_label_lines);
-                let height = ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(
-                    &choice.label, ctk_scene::TextStyle::from(style).with_wrap(wrap),
-                ).with_max_width(Some(width)).with_max_lines(lines)).height.min((self.rect.height - m.spacing.sm).max(0.));
-                let text_r = Rect::new(tx, self.rect.y + (self.rect.height - height) * 0.5, width, height);
-                ctx.declare(text_r).text(choice.label.as_str(), style, tint, TextAlign::Start)
-                    .text_wrap(wrap).max_lines(lines).text_truncate(TextTruncate::Ellipsis).finish();
-                record(ElementKind::TextRun, text_r, Some(&choice.label));
-                slot
-            } else { self.rect };
-            let icon_r = ControlGlyph::static_symbol(choice.icon).paint_in(ctx, theme, icon_box, isz, tint, state);
-            record(ElementKind::Icon, icon_r, Some(choice.icon));
-            if has_variants {
-                let marker = paint_tool_group_marker(ctx, theme, self.rect, c.text);
-                record(ElementKind::Icon, marker, Some(TOOL_GROUP_MARKER));
-            }
-        });
+        let color = choice.control == ToolbarControl::Color;
+        let glyph = if color { ControlGlyph::Colors(colors) } else { ControlGlyph::static_symbol(choice.icon) };
+        let tile = TileButton {
+            label: (!color && self.style.label_lines() > 0).then_some(TileLabel { text: &choice.label, style: self.style }),
+            variant_marker: (!color && choice.control.has_variants()).then_some(self.rect),
+            drawer_source: self.drawer_source,
+            ..TileButton::new(self.rect, glyph, self.style.icon_size() as f32, self.state, TileSurface::Toolbar)
+        };
+        let face = tile.pressed(ctx, theme, ("toolbar-tile", self.key), |ctx, tile| tile.paint(ctx, theme));
+        record(ElementKind::Button, self.rect, Some(if color { "color" } else { &choice.label }));
+        if color {
+            record(ElementKind::CustomDrawing, face.glyph, None);
+            return;
+        }
+        if let Some(text) = face.label { record(ElementKind::TextRun, text, Some(&choice.label)); }
+        record(ElementKind::Icon, face.glyph, Some(choice.icon));
+        if let Some(marker) = face.marker { record(ElementKind::Icon, marker, Some(TOOL_GROUP_MARKER)); }
     }
 }
 
@@ -2313,7 +2377,7 @@ mod tests {
         let paint_pair = |background_active: bool, foreground: [f32; 4], headroom: f32| {
             capture([100.0, 100.0], |ctx| {
                 let pair = ToolbarButton { key: 0, rect: Rect::new(4.0, 4.0, 36.0, 36.0),
-                    style: layer_ui::TileStyle::Small.into(), state: Interaction::NONE, drawer_source: None };
+                    style: layer_ui::TileStyle::Small, state: Interaction::NONE, drawer_source: None };
                 let mut colors = layer_ui::ColorState::default();
                 colors.foreground = layer_core::color::RgbColor::new(RgbSpace::Srgb, foreground).unwrap();
                 colors.background = layer_core::color::RgbColor::new(RgbSpace::Srgb, bg).unwrap();
@@ -2549,7 +2613,7 @@ mod tests {
                     choice.label = label.into();
                     let (_, commands) = capture_at_scale([width, height], scale, |ctx| {
                         ToolbarButton {
-                            key: 0, rect: Rect::new(0., 0., width, height), style: style.into(),
+                            key: 0, rect: Rect::new(0., 0., width, height), style,
                             state: Interaction::NONE, drawer_source: None,
                         }.paint(ctx, &theme, &choice, colors, |_, _, _| {});
                     });
@@ -2576,7 +2640,7 @@ mod tests {
             for scale in [1., 2.] {
                 let (_, cmds) = capture_at_scale([w, h], scale, |ctx| {
                     let tile = ToolbarButton {
-                        key: 0, rect: Rect::new(0., 0., w, h), style: style.into(),
+                        key: 0, rect: Rect::new(0., 0., w, h), style,
                         state: Interaction::NONE, drawer_source: None,
                     };
                     tile.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
@@ -2613,8 +2677,7 @@ mod tests {
         let theme = CapyTheme::dark_default();
         let (_, tile_cmds) = capture([200.0, 100.0], |ctx| {
             let button = ToolbarButton { key: 0, rect: Rect::new(0.0, 0.0, 108.0, 54.0),
-                style: layer_ui::TilePresentation { tile_corner_radius: 27.0, tile_icon_size: 20,
-                    tile_label_bold: true, tile_label_lines: 1, ..layer_ui::TileStyle::Labeled.into() },
+                style: layer_ui::TileStyle::MediumLabeled,
                 state: Interaction::DISABLED, drawer_source: Some(layer_ui::DrawerSource { direction: layer_ui::Edge::Right, anchor: layer_ui::Bounds { x: 0., y: 0., width: 108., height: 54. } }) };
             button.paint(ctx, &theme, &layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush }), ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
         });
@@ -2622,20 +2685,21 @@ mod tests {
             c,
             DrawCmd::QuadSdf { radii, .. } if radii.0[1] == 0.0 && radii.0[2] == 0.0 && radii.0[0] > 0.0
         )));
+        let disabled = theme.metrics.field.disabled_opacity;
         assert!(tile_cmds.iter().any(|c| matches!(
             c,
-            DrawCmd::Icon { tint, .. } if (tint[3] - 0.45).abs() < 1e-3
+            DrawCmd::Icon { tint, .. } if tint[3] == disabled
         )));
         assert!(tile_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(_))));
 
         let (_, redo) = capture([54., 54.], |ctx| {
-            let button = ToolbarButton { key: 0, rect: Rect::new(0., 0., 54., 54.), style: layer_ui::TileStyle::Large.into(),
+            let button = ToolbarButton { key: 0, rect: Rect::new(0., 0., 54., 54.), style: layer_ui::TileStyle::Large,
                 state: Interaction::DISABLED, drawer_source: None };
             let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Redo });
             button.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
         });
         assert!(redo.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, tint, .. }
-            if icon.as_str() == "redo" && (tint[3] - 0.45 * 0.30).abs() < 1e-5)));
+            if icon.as_str() == "redo" && tint[3] == disabled)));
 
         let (_, div_cmds) = capture([60.0, 60.0], |ctx| {
             paint_toolbar_divider(ctx, &theme, Rect::new(0.0, 0.0, 36.0, 10.0), true);
@@ -2710,7 +2774,94 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_button_shrinks_on_contact_respects_disabled_and_reduced_motion() {
+    fn every_tile_path_paints_the_shared_tile_at_half_its_shorter_side_and_dims_by_the_disabled_token_in_light_and_dark() {
+        use super::super::header::paint_zen_button;
+        use super::super::phone_sheet::{PhoneGridPreviewSpec, paint_phone_grid_content, paint_phone_grid_preview};
+        use layer_ui::{HeaderSize, PhoneGridInsertPreview, PhoneLayout, PhoneTileKind, PhoneTileView, TileStyle};
+        let inside = |at: Rect, r: Rect| r.x >= at.x && r.y >= at.y && r.max_x() <= at.max_x() && r.max_y() <= at.max_y();
+        let shapes = |cmds: &[DrawCmd], at: Rect| -> Vec<(Radii, ShapeKind)> {
+            cmds.iter().filter_map(|c| match *c {
+                DrawCmd::QuadSdf { rect, radii, shape, .. } | DrawCmd::GlassPanel { rect, radii, shape, .. } if rect == at => Some((radii, shape)),
+                _ => None,
+            }).collect()
+        };
+        let face = |cmds: &[DrawCmd], at: Rect| -> Vec<String> {
+            cmds.iter().filter_map(|c| match c {
+                DrawCmd::QuadSdf { rect, radii, shape, fill, .. } if inside(at, *rect) => Some(format!("quad {rect:?} {radii:?} {shape:?} {fill:?}")),
+                DrawCmd::Icon { rect, icon, tint, .. } if inside(at, *rect) => Some(format!("icon {rect:?} {icon} {tint:?}")),
+                _ => None,
+            }).collect()
+        };
+        let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
+        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        for (theme, disabled) in [CapyTheme::light_default(), CapyTheme::dark_default()].into_iter().flat_map(|t| [(t, false), (t, true)]) {
+            let state = Interaction::SELECTED.with(Interaction::DISABLED, disabled);
+            let phone_tile = |kind| PhoneTileView { id: 3, kind, icon: Some("menu"), label: String::new(), selected: true, enabled: !disabled, sheet_open: false, tile: None };
+            let shared = |tile: TileButton<'_>| capture([400., 400.], |ctx| { tile.paint(ctx, &theme); }).1;
+            let mut cases = Vec::new();
+            for style in TileStyle::ALL {
+                let [w, h] = style.size();
+                let rect = Rect::new(4., 4., w, h);
+                let path = capture([400., 400.], |ctx| ToolbarButton { key: 1, rect, style, state, drawer_source: None }
+                    .paint(ctx, &theme, &choice, colors, |_, _, _| {})).1;
+                let tile = TileButton {
+                    label: (style.label_lines() > 0).then_some(TileLabel { text: &choice.label, style }),
+                    variant_marker: choice.control.has_variants().then_some(rect),
+                    ..TileButton::new(rect, ControlGlyph::static_symbol(choice.icon), style.icon_size() as f32, state, TileSurface::Toolbar)
+                };
+                cases.push((format!("desktop toolbar {style:?}"), rect, path, Some(shared(tile))));
+            }
+            for size in HeaderSize::ALL {
+                let rect = Rect::new(4., 4., size.tile(), size.tile());
+                let tile = TileButton::new(rect, ControlGlyph::static_symbol("settings"), size.icon() as f32, state, TileSurface::Glass { on_title_bar: true });
+                cases.push((format!("title bar {size:?}"), rect, shared(tile), None));
+                let chip = capture([400., 400.], |ctx| paint_zen_button(ctx, &theme, rect, "capy-looking-up", size.capy_icon() as f32, state, 1.0)).1;
+                cases.push((format!("Capy chip {size:?}"), rect, chip, None));
+            }
+            let side = PhoneLayout::TILE_SIZE;
+            let (grid, rect) = (Rect::new(4., 4., side, side), Rect::new(4., 4., side, side));
+            let kinds = [PhoneTileKind::Capy, PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Brush })];
+            for (kind, icon) in kinds.into_iter().zip([41.0, HeaderSize::Medium.icon() as f32]) {
+                let tiles = [phone_tile(kind)];
+                let path = capture([400., 400.], |ctx| {
+                    paint_phone_grid_content(ctx, &theme, grid, &tiles, &[rect], side, HeaderSize::Medium.icon() as f32, 41.0, None, false, None, |_, _, _, _| Interaction::NONE);
+                }).1;
+                let tile = TileButton::new(rect, ControlGlyph::static_symbol("menu"), icon, state, TileSurface::Glass { on_title_bar: true });
+                cases.push((format!("phone grid {kind:?}"), rect, path, Some(shared(tile))));
+            }
+            let preview = PhoneGridInsertPreview { cols: 2, rows: 1, tiles: kinds.map(phone_tile).to_vec(), insert_index: 1, inserted_count: 1 };
+            for bounds in [Rect::new(0., 0., 300., 100.), Rect::new(0., 0., 60., 100.)] {
+                let spec = PhoneGridPreviewSpec { bounds, preview: &preview, color_pair: None, max_cols: 2, landscape: false, swapped: false, drag: None };
+                let (layout, path) = capture([400., 400.], |ctx| paint_phone_grid_preview(ctx, &theme, &spec));
+                cases.push((format!("insert preview card {}", layout.tile_size), layout.grid_rect, path.clone(), None));
+                cases.push((format!("insert preview tile {}", layout.tile_size), layout.tile_rects[1], path, None));
+            }
+            let pill = capture([400., 400.], |ctx| {
+                paint_phone_grid_content(ctx, &theme, Rect::new(4., 4., 2. * side + 2., side), &[phone_tile(PhoneTileKind::Menu)], &[rect], side, 28., 41., None, false, None, |_, _, _, _| Interaction::NONE);
+            }).1;
+            cases.push(("phone grid pill".into(), Rect::new(4., 4., 2. * side + 2., side), pill, None));
+
+            for (name, at, path, expected) in &cases {
+                let tile = if name.starts_with("insert preview card") || name == "phone grid pill" { at.height.min(side) } else { at.width.min(at.height) };
+                let want = (Radii::uniform(tile / 2.0), ShapeKind::Squircle);
+                let drawn = shapes(path, *at);
+                assert!(!drawn.is_empty() && drawn.iter().all(|&s| s == want), "{name}: {drawn:?}, want {want:?}");
+                if let Some(expected) = expected {
+                    assert_eq!(face(path, *at), face(expected, *at), "{name} is not the shared tile painter's output");
+                }
+                let tints: Vec<_> = path.iter().filter_map(|c| match c {
+                    DrawCmd::Icon { rect, icon, tint, .. } if inside(*at, *rect) => Some((icon.as_str() == "layer-tool-group-symbolic", *tint)),
+                    _ => None,
+                }).collect();
+                let content = if disabled { theme.palette.text.with_alpha(theme.metrics.field.disabled_opacity) } else { theme.palette.text };
+                assert!(!tints.is_empty() && tints.iter().all(|&(marker, tint)| tint == if marker { theme.palette.text } else { content }.0),
+                    "{name} disabled={disabled}: {tints:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_button_shrinks_on_contact_except_when_disabled_reduced_or_joined_to_its_drawer() {
         use ctk::{BuildInputs, Component, Components, CompositorMotionState, PodDamageTracker};
         let theme = CapyTheme::dark_default();
         let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
@@ -2722,6 +2873,7 @@ mod tests {
             choice: &'a layer_ui::ToolChoice,
             colors: ColorPair,
             tile: Rect,
+            drawer_source: Option<layer_ui::DrawerSource>,
             recorded: std::cell::RefCell<Vec<Rect>>,
         }
         impl Component for Probe<'_> {
@@ -2738,9 +2890,9 @@ mod tests {
                 ToolbarButton {
                     key: 42,
                     rect: self.tile,
-                    style: layer_ui::TileStyle::Large.into(),
+                    style: layer_ui::TileStyle::Large,
                     state,
-                    drawer_source: None,
+                    drawer_source: self.drawer_source,
                 }
                 .paint(ctx, self.theme, self.choice, self.colors, |kind, r, _| {
                     if kind == crate::components::ElementKind::Button { self.recorded.borrow_mut().push(r); }
@@ -2748,10 +2900,10 @@ mod tests {
             }
         }
 
-        let run = |state: Interaction, reduced: bool| {
+        let run_from = |state: Interaction, reduced: bool, drawer_source: Option<layer_ui::DrawerSource>| {
             let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.set_reduced_motion(reduced);
-            comps.push(Probe { theme: &theme, choice: &choice, colors, tile, recorded: Default::default() });
+            comps.push(Probe { theme: &theme, choice: &choice, colors, tile, drawer_source, recorded: Default::default() });
             let mut asm = SceneAssembly::new(TransformTree::new(), [120.0, 120.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&state, ([120.0, 120.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
             let mut motion = CompositorMotionState::new();
@@ -2759,6 +2911,7 @@ mod tests {
             let recorded = comps.get(&0).unwrap().recorded.borrow().clone();
             (scene, motion, recorded)
         };
+        let run = |state: Interaction, reduced: bool| run_from(state, reduced, None);
 
         let (_, rest_motion, _) = run(Interaction::NONE, false);
         assert!(rest_motion.declared_scales().is_empty());
@@ -2777,6 +2930,57 @@ mod tests {
 
         let (_, reduced_motion, _) = run(Interaction::CONTACT, true);
         assert!(reduced_motion.declared_scales().is_empty());
+
+        let source = layer_ui::DrawerSource { anchor: crate::theme::rect_to_bounds(tile), direction: layer_ui::Edge::Right };
+        let (_, joined_motion, joined_recorded) = run_from(Interaction::CONTACT, false, Some(source));
+        assert!(joined_motion.declared_scales().is_empty(), "a tile joined to its open drawer keeps its square join");
+        assert_eq!(joined_recorded, vec![tile]);
+
+        let tile_fill = |scene: &ctk_scene::SceneTransaction| scene.display_list.commands.iter().find_map(|c| match *c {
+            DrawCmd::QuadSdf { rect, fill, .. } if rect == tile => Some(fill), _ => None,
+        }).expect("joined tile fill");
+        let pressed_fill = theme.state_tint(theme.palette.open_tile_glass, Interaction::PRESSED, 0.08, 0.16).0;
+        assert_ne!(tile_fill(&run_from(Interaction::NONE, true, Some(source)).0), pressed_fill);
+        for (pointer, contact) in [("touch or pen", Interaction::CONTACT), ("mouse", Interaction::CONTACT | Interaction::PRESSED)] {
+            let (scene, motion, _) = run_from(contact, true, Some(source));
+            assert!(motion.declared_scales().is_empty(), "{pointer}");
+            assert_eq!(tile_fill(&scene), pressed_fill, "{pointer} contact on a joined tile with reduced motion shows the pressed tint");
+        }
+    }
+
+    #[test]
+    fn constrained_toolbar_and_title_bar_cells_keep_their_own_glyph_and_swatch_fit() {
+        use layer_ui::TileStyle::{Large, Medium, MediumLabeled, Small};
+        let theme = CapyTheme::light_default();
+        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        let toolbar_glyph = |style, rect: Rect, control| {
+            let choice = layer_ui::canonical_tool_choice(control);
+            let mut glyphs = Vec::new();
+            capture([600., 600.], |ctx| ToolbarButton { key: 1, rect, style, state: Interaction::NONE, drawer_source: None }
+                .paint(ctx, &theme, &choice, colors, |kind, r, _| if matches!(kind, crate::components::ElementKind::Icon | crate::components::ElementKind::CustomDrawing) { glyphs.push(r) }));
+            glyphs[0]
+        };
+        let redo = ToolbarControl::Command { command: CommandId::Redo };
+        for (style, [w, h], symbol, swatch) in [
+            (Small, [36., 36.], 16., 16.), (Small, [36., 16.], 10., 12.), (Small, [36., 20.], 12., 16.), (Small, [36., 4.], 10., 12.),
+            (Medium, [54., 54.], 24., 24.), (Medium, [54., 26.], 18., 22.),
+            (Large, [72., 72.], 32., 32.), (Large, [36., 72.], 28., 32.),
+            (MediumLabeled, [108., 54.], 16., 16.),
+        ] {
+            let rect = Rect::new(10., 10., w, h);
+            let slot = if style.label_lines() > 0 { Rect::new(rect.x, rect.y, layer_ui::TILE_SIZE, h) } else { rect };
+            assert_eq!(toolbar_glyph(style, rect, redo), centered_square(slot, symbol), "{style:?} {w}x{h} symbol");
+            assert_eq!(toolbar_glyph(style, rect, ToolbarControl::Color), centered_square(rect, swatch), "{style:?} {w}x{h} swatch");
+        }
+        let glass = |rect: Rect, glyph, icon| TileButton::new(rect, glyph, icon, Interaction::NONE, TileSurface::Glass { on_title_bar: true });
+        for ([w, h], icon) in [([36., 36.], 20f32), ([48., 48.], 28.), ([60., 60.], 36.), ([36., 20.], 20.), ([60., 30.], 36.)] {
+            let rect = Rect::new(10., 10., w, h);
+            let fit = icon.min(h - 2. * theme.metrics.header_tool_pad).max(theme.metrics.icon.sm);
+            let face = capture([600., 600.], |ctx| glass(rect, ControlGlyph::static_symbol("settings"), icon).paint(ctx, &theme)).0;
+            assert_eq!(face.glyph, centered_square(rect, fit), "title bar {w}x{h} symbol");
+            let face = capture([600., 600.], |ctx| glass(rect, ControlGlyph::Colors(colors), icon).paint(ctx, &theme)).0;
+            assert_eq!(face.glyph, centered_square(rect, fit.min(w.min(h) - theme.metrics.spacing.sm).max(12.)), "title bar {w}x{h} swatch");
+        }
     }
 
     #[test]
@@ -2839,7 +3043,7 @@ mod tests {
                     paint_canvas_bar_button(ctx, &theme, rect, draw, state);
                 });
                 let (_, tile_cmds) = capture([80.0, 80.0], |ctx| {
-                    ToolbarButton { key: 1, rect, style: layer_ui::TileStyle::Small.into(), state, drawer_source: None }
+                    ToolbarButton { key: 1, rect, style: layer_ui::TileStyle::Small, state, drawer_source: None }
                         .paint(ctx, &theme, &choice, colors, |_, _, _| {});
                 });
                 let bg = |cmds: &[DrawCmd]| cmds.iter().find_map(|c| match c { DrawCmd::QuadSdf { fill, .. } => Some(*fill), _ => None });
@@ -2862,9 +3066,8 @@ mod tests {
 
             for style in styles {
                 let [w, h] = style.size();
-                let pres: layer_ui::TilePresentation = style.into();
                 let (_, cmds) = capture([w + 16.0, h + 16.0], |ctx| {
-                    ToolbarButton { key: 2, rect: Rect::new(0.0, 0.0, w, h), style: pres, state: Interaction::NONE, drawer_source: None }
+                    ToolbarButton { key: 2, rect: Rect::new(0.0, 0.0, w, h), style, state: Interaction::NONE, drawer_source: None }
                         .paint(ctx, &theme, &choice, colors, |_, _, _| {});
                 });
                 assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == choice.icon)), "{style:?}");
@@ -2923,7 +3126,7 @@ mod tests {
         for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let sel_dis = Interaction::SELECTED | Interaction::DISABLED;
             let (_, tb_sel_dis) = capture([80.0, 80.0], |ctx| {
-                ToolbarButton { key: 1, rect, style: layer_ui::TileStyle::Small.into(), state: sel_dis, drawer_source: None }
+                ToolbarButton { key: 1, rect, style: layer_ui::TileStyle::Small, state: sel_dis, drawer_source: None }
                     .paint(ctx, &base, &choice, colors, |_, _, _| {});
             });
             let (_, bar_sel_dis) = capture([80.0, 80.0], |ctx| {
@@ -2938,7 +3141,7 @@ mod tests {
             let mut hc = base;
             hc.high_contrast = true;
             let (_, hc_tb_idle) = capture([80.0, 80.0], |ctx| {
-                ToolbarButton { key: 2, rect, style: layer_ui::TileStyle::Small.into(), state: Interaction::NONE, drawer_source: None }
+                ToolbarButton { key: 2, rect, style: layer_ui::TileStyle::Small, state: Interaction::NONE, drawer_source: None }
                     .paint(ctx, &hc, &choice, colors, |_, _, _| {});
             });
             let (_, hc_bar_idle) = capture([80.0, 80.0], |ctx| {

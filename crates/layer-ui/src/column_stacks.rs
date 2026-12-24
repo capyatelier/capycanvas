@@ -44,10 +44,10 @@ impl ResolvedLayout {
             group.corner_radii = match group.tiles.as_ref() {
                 Some(tiles) if group.tabs_visible => {
                     let top = clamp(SURFACE_RADIUS);
-                    let bottom = clamp(tiles.presentation.tile_corner_radius + TOOLBAR_PADDING);
+                    let bottom = clamp(tiles.tile_style.corner_radius() + TOOLBAR_PADDING);
                     [top, top, bottom, bottom]
                 }
-                Some(tiles) => [clamp(tiles.presentation.tile_corner_radius); 4],
+                Some(tiles) => [clamp(tiles.tile_style.corner_radius()); 4],
                 None => [clamp(SURFACE_RADIUS); 4],
             };
         }

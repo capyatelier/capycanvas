@@ -155,7 +155,7 @@ pub(super) fn paint_caption_backing<T, O>(
         return;
     }
     let Some(group) = buttons.iter().map(|(_, r)| *r).reduce(Rect::union) else { return };
-    let corner = size.tile() * 0.5;
+    let corner = layer_ui::tile_corner_radius(size.tile(), size.tile());
     let radii = if uniform_corners { Radii::uniform(corner.min(group.height * 0.5)) }
         else if group.x <= 0.0 { Radii::new(0.0, 0.0, corner, 0.0) }
         else { Radii::new(0.0, 0.0, 0.0, corner) };
@@ -299,7 +299,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     let dim = theme.backdrop_content_opacity(out, "header");
     let (size, zen, loc) = (geom.size, content.zen_hidden, model.loc);
     let (fullscreen, editing) = (f.chrome.fullscreen || model.fullscreen, model.editing);
-    let (pill_r, mut union_bounds) = (size.tile() * 0.5, Rect::ZERO);
+    let (pill_r, mut union_bounds) = (layer_ui::tile_corner_radius(size.tile(), size.tile()), Rect::ZERO);
     let open_menu = content.open_menu;
     let paint_pill = |out: &mut PaintCtx<'_, LocalHit, O>, b: &mut Rect, cls: CapySurface, r: Rect| {
         *b = b.union(r); out.record_damage(r);
@@ -313,7 +313,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         paint_zen_button(out, theme, r, content.zen_icon, size.capy_icon() as f32, st, content_opacity);
         if editing { return; }
         let shape = theme.button_style(CapyButton::Header, out.tone, st).shape;
-        out.shaped_hit(r, shape, Radii::capsule(r), ctk_scene::CursorIcon::Default, hit);
+        out.shaped_hit(r, shape, tile_radii(r, None), ctk_scene::CursorIcon::Default, hit);
         ctk::paint::MountedFocus::Button.register(out, controls.owner, hit, ZEN_NODE_ID);
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, content.zen_mode, true));
     };
@@ -485,23 +485,17 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     Some(layer_ui::ToolbarControl::Divider) => ControlGlyph::Divider,
                     _ => ControlGlyph::static_symbol(icon),
                 };
-                let drawer_source = content.drawer.filter(|_| drawer_open).map(|(_, source)| source);
-                let group_marker_content = has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) });
-                let paint_tile = |out: &mut PaintCtx<'_, LocalHit, O>, state: Interaction| {
-                    out.with_opacity(dim, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                        rect, glyph, icon_size: size.icon() as f32, state, drawer_source, group_marker_content, on_title_bar: true,
-                    }));
+                let tile = TileButton {
+                    variant_marker: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
+                    drawer_source: content.drawer.filter(|_| drawer_open).map(|(_, source)| source),
+                    ..TileButton::new(rect, glyph, size.icon() as f32, st, TileSurface::Glass { on_title_bar: true })
                 };
-                if drawer_source.is_some() {
-                    paint_tile(out, st);
-                } else {
-                    out.press_surface(("header-item", id), rect, st, theme.press(), |out, st| {
-                        if standalone_action {
-                            let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
-                        }
-                        paint_tile(out, st);
-                    });
-                }
+                tile.pressed(out, theme, ("header-item", id), |out, tile| {
+                    if standalone_action {
+                        let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
+                    }
+                    out.with_opacity(dim, |out| { tile.paint(out, theme); });
+                });
             }
             I::Space | I::Capy => {}
         });
@@ -515,13 +509,12 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let standalone = !geom.bars.iter().any(|b| b.overflow == Some(zone));
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
-        out.with_effect(f.zen_effect, |out| out.press_surface(("header-overflow", zone), rect, st, theme.press(), |out, st| {
+        let tile = TileButton::new(rect, ControlGlyph::static_symbol(HEADER_OVERFLOW_ICON), size.icon() as f32, st, TileSurface::Glass { on_title_bar: true });
+        out.with_effect(f.zen_effect, |out| tile.pressed(out, theme, ("header-overflow", zone), |out, tile| {
             if standalone {
                 let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
             }
-            paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                rect, glyph: ControlGlyph::static_symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
-            });
+            tile.paint(out, theme);
         }));
     }
     if let Some(bounds) = geom.recovery {
@@ -531,11 +524,10 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             let st = controls.bind_header(out, P::MenuButton(AM::Primary), rect, (!zen).then_some(true), ch, || popup_button(
                 MENU_IDS[menu_idx(AM::Primary)], loc.text(MessageId::NATIVE_HEADER_RECOVERY_HELP).as_ref(), rect))
                 .with(Interaction::SELECTED, selected);
-            out.with_effect(f.zen_effect, |out| out.press_surface("header-recovery", rect, st, theme.press(), |out, st| {
+            let tile = TileButton::new(rect, ControlGlyph::static_symbol(icon), size.icon() as f32, st, TileSurface::Glass { on_title_bar: true });
+            out.with_effect(f.zen_effect, |out| tile.pressed(out, theme, "header-recovery", |out, tile| {
                 let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
-                paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect, glyph: ControlGlyph::static_symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
-                });
+                tile.paint(out, theme);
             }));
         }
     }

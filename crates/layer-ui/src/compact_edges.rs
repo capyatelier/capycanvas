@@ -845,7 +845,7 @@ mod tests {
     }
     fn presented(r: &ResolvedLayout, panel: Panel) -> (TileStyle, Bounds) {
         let g = r.groups.iter().find(|g| g.active == panel).unwrap();
-        (g.tiles.as_ref().unwrap().presentation.tile_style, g.bounds)
+        (g.tiles.as_ref().unwrap().tile_style, g.bounds)
     }
     fn one_lane(style: TileStyle, bounds: Bounds, edge: Edge) -> bool {
         let cross = if ribbon_axis(edge) == Axis::Horizontal {
@@ -888,7 +888,7 @@ mod tests {
                     );
                     let g = r.groups.iter().find(|g| g.active == p).unwrap();
                     let tiles = g.tiles.as_ref().unwrap();
-                    assert_eq!(tiles.presentation, TilePresentation::from(style));
+                    assert_eq!(tiles.tile_style, style);
                     assert!(tiles.tiles.iter().all(|t| t.width == style.size()[0]));
                 }
                 assert_eq!(l, configured, "presentation never rewrites the tile style");

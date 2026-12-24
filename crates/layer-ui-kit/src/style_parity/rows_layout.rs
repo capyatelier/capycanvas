@@ -6,7 +6,7 @@ pub(super) fn all() -> Vec<Row> {
     vec![
         row!("layout.header.menu.item_pad", ".window-bar .header-menu-labels button padding 0 8px (both sides)", |_d| n(16.0), |d| n(d.theme.metrics.header_menu_item_pad)),
         src!("layout.header.chrome.pad", ".window-bar menubutton.chrome-control > button padding 6px", |_d| n(6.0), "components/header.rs", "r.height - 2.0 * m.header_chrome_pad", |d| n(d.theme.metrics.header_chrome_pad)),
-        src!("layout.header.tool.pad", ".window-bar .header-tool padding 4px", |_d| n(4.0), "components/header.rs", "Edges::all(m.header_tool_pad)", |d| n(d.theme.metrics.header_tool_pad)),
+        src!("layout.header.tool.pad", ".window-bar .header-tool padding 4px", |_d| n(4.0), "components/controls.rs", "Edges::all(m.header_tool_pad)", |d| n(d.theme.metrics.header_tool_pad)),
         src!("layout.header.options.width", ".workspace-switcher .workspace-options > button min-width 20px", |_d| n(20.0), "components/header.rs", "const HEADER_WORKSPACE_OPTIONS_WIDTH: f32 = 20.0;", |_d| n(20.0)),
         src!("layout.header.options.height", ".workspace-switcher .workspace-options > button min-height 26px", |_d| n(26.0), "components/header.rs", "let pill_h = m.control_height.min(spec.rect.height);", |d| n(d.theme.metrics.control_height)),
         src!("layout.header.title.height", ".document-title min-height 24px", |_d| n(24.0), "components/header.rs", "rect.y + pad_y", |d| n(d.theme.metrics.tab_bar_height - 2.0 * d.theme.metrics.header_title_pad_y)),

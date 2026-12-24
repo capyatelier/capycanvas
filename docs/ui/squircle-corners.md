@@ -30,11 +30,13 @@ divider lines grow across their allocated slot with the shared end insets.
   `(height - 26) / 2` (5/11/17px on 36/48/60px title bars) so their ends stay
   concentric with the outer pill.
 - **Standalone toolbars** use their tile radius, so end tiles fill the toolbar
-  ends exactly. `TileStyle::corner_radius` is published per panel as
-  `tile_corner_radius`. Toolbars inside a tabbed group inset tiles by 4px and
-  use `tile_corner_radius + 4` (22/31/40px) on corners beside tiles while
+  ends exactly. `layer_ui::tile_corner_radius` is the one tile radius rule;
+  `TileStyle::corner_radius` applies it to a panel's `tile_style`, and the
+  kit's `TileButton` applies it to every toolbar, title-bar and phone grid
+  tile. Toolbars inside a tabbed group inset tiles by 4px and
+  use the tile radius + 4 (22/31/40px) on corners beside tiles while
   keeping `SURFACE_RADIUS` (18px) under the tab strip; column-drawer toolbars
-  use `tile_corner_radius + 4` on all four corners. Multi-lane toolbars wider
+  use the tile radius + 4 on all four corners. Multi-lane toolbars wider
   than their tile grid spread cross-axis slack into the gaps between lanes so
   end tiles meet the padding edge; single-lane toolbars stay centred. Horizontal
   tool options inset 26px controls from their ends by `(lane - 26) / 2`

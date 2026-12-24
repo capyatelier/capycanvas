@@ -13,17 +13,14 @@ use ctk::{
     WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
-    Color, Edges, FillStyle, GlassMode, GradientStop, GradientStops, PolylineVertex, Radii, Rect,
+    Color, FillStyle, GlassMode, GradientStop, GradientStops, PolylineVertex, Radii, Rect,
     ShapeKind, StrokeAlign, TextAlign, TextMeasureRequest, TextStyle, TextTruncate,
 };
 use layer_ui::{ApplicationMenu, ColorTrackKind, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
 
 use crate::components::surface::{GlassTileStateSpec, HeaderChip, header_chip, header_pill, paint_glass_tile_state};
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
-use super::controls::{
-    BarButtonStyle, BarButtonSurface, ColorPair, ControlGlyph, connected_tile_radii, paint_bar_button_surface,
-    paint_tool_group_marker,
-};
+use super::controls::{ColorPair, ControlGlyph, TileButton, TileSurface, paint_tool_group_marker, tile_radii};
 pub(crate) use super::controls::{DISABLED_BAR_ALPHA, bar_button_fill};
 pub use super::controls::{CanvasBarButtonDraw, paint_canvas_bar_button, paint_canvas_bar_separator};
 #[cfg(test)]
@@ -214,7 +211,7 @@ pub fn paint_zen_button<T, O>(
     state: Interaction,
     content_opacity: f32,
 ) {
-    let radii = Radii::capsule(rect);
+    let radii = tile_radii(rect, None);
     header_chip(ctx, theme, "zen-button", HeaderChip { rect, radii, content_opacity }, state, |ctx| {
         let icon_size = preferred_icon_size.min((rect.width - 2.0).max(theme.metrics.icon.sm)).max(theme.metrics.icon.sm);
         let tint = if state.is_disabled() { theme.palette.text.with_alpha(theme.metrics.field.disabled_opacity) } else { theme.palette.text };
@@ -236,7 +233,7 @@ fn paint_header_menu_bar<T, O>(
         let selected = open == Some(menu);
         let state = on_item(ctx, menu, label, r).with(Interaction::SELECTED, selected);
         let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-        let radius = if compact_icon_size.is_some() { r.height * 0.5 } else { (r.height * 0.5).min(m.radius.control) };
+        let radius = if compact_icon_size.is_some() { layer_ui::tile_corner_radius(r.width, r.height) } else { (r.height * 0.5).min(m.radius.control) };
         let base_fill = if selected && !state.is_disabled() { c.text.with_alpha(0.16) } else { Color::TRANSPARENT };
         paint_glass_tile_state(ctx, theme, r, GlassTileStateSpec {
             radii: Radii::uniform(radius),
@@ -699,74 +696,12 @@ pub fn paint_document_tabs<T, O>(
     else { paint_order(ctx); }
 }
 
-pub struct HeaderToolTileSpec {
-    pub rect: Rect,
-    pub glyph: ControlGlyph,
-    pub icon_size: f32,
-    pub state: Interaction,
-    pub drawer_source: Option<layer_ui::DrawerSource>,
-    pub group_marker_content: Option<Rect>,
-    pub on_title_bar: bool,
-}
-
-pub(crate) fn paint_tile_face<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    glyph: ControlGlyph,
-    icon_size: f32,
-    state: Interaction,
-    group_marker: Option<(Rect, Color)>,
-) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let tint = if state.is_disabled() {
-        c.text.with_alpha(m.field.disabled_opacity)
-    } else {
-        c.text
-    };
-    let glyph_box = rect.inset(Edges::all(m.header_tool_pad));
-    let icon_sz = icon_size.min(glyph_box.height).max(m.icon.sm);
-    match glyph {
-        ControlGlyph::Divider => paint_header_divider(ctx, theme, rect),
-        ControlGlyph::Colors(_) => {
-            glyph.paint_in(ctx, theme, rect, icon_sz, tint, state);
-        }
-        glyph => {
-            glyph.paint_in(ctx, theme, glyph_box, icon_sz, tint, state);
-        }
-    }
-    if let Some((marker_rect, color)) = group_marker {
-        paint_tool_group_marker(ctx, theme, marker_rect, color);
-    }
-}
-
-pub fn paint_header_tool_tile<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    spec: &HeaderToolTileSpec,
-) {
-    let r = spec.rect.height * 0.5;
-    let radii = connected_tile_radii(spec.rect, r, spec.drawer_source);
-    paint_bar_button_surface(ctx, theme, spec.rect, BarButtonStyle {
-        radii,
-        surface: BarButtonSurface::Header { on_title_bar: spec.on_title_bar, drawer_source: spec.drawer_source },
-    }, spec.state);
-    paint_tile_face(
-        ctx,
-        theme,
-        spec.rect,
-        spec.glyph,
-        spec.icon_size,
-        spec.state,
-        spec.group_marker_content.map(|content| (content, theme.palette.text)),
-    );
-}
-
-pub(crate) fn paint_header_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect) {
+pub(crate) fn paint_header_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect) -> Rect {
     let (m, c) = (&theme.metrics, &theme.palette);
     let x = (slot.x + slot.width * 0.5).floor();
     let line = Rect::new(x, slot.y + m.header_divider_inset, m.spacing.separator, (slot.height - 2.0 * m.header_divider_inset).max(m.spacing.separator));
     ctx.declare(line).fill(c.text.with_alpha(c.text.0[3] * m.header_divider_alpha)).finish();
+    line
 }
 
 pub fn paint_header_clock<T, O>(
@@ -1960,26 +1895,10 @@ mod tests {
                     header_pill(out, &theme, CapySurface::HeaderBar, r, Radii::capsule(r));
                 }
                 let st = out.interaction_for_owned(&1u8, &1u8, None).with(Interaction::SELECTED, selected);
-                paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
-                    rect: tile_rect,
-                    glyph: ControlGlyph::static_symbol("settings"),
-                    icon_size: 20.0,
-                    state: st,
-                    drawer_source: None,
-                    group_marker_content: None,
-                    on_title_bar: true,
-                });
+                TileButton::new(tile_rect, ControlGlyph::static_symbol("settings"), 20.0, st, TileSurface::Glass { on_title_bar: true }).paint(out, &theme);
                 out.hit_unconditional(tile_rect, 1u8);
                 let neighbor_st = out.interaction_for_owned(&1u8, &2u8, None);
-                paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
-                    rect: neighbor_rect,
-                    glyph: ControlGlyph::static_symbol("settings"),
-                    icon_size: 20.0,
-                    state: neighbor_st,
-                    drawer_source: None,
-                    group_marker_content: None,
-                    on_title_bar: true,
-                });
+                TileButton::new(neighbor_rect, ControlGlyph::static_symbol("settings"), 20.0, neighbor_st, TileSurface::Glass { on_title_bar: true }).paint(out, &theme);
                 out.hit_unconditional(neighbor_rect, 2u8);
                 let loc = Localizer::shared(layer_ui::UiLanguage::English);
                 paint_header_menu_bar(out, &theme, menu_rect, None, &loc, selected.then_some(ApplicationMenu::File), |out, _, _, r| {
@@ -2454,7 +2373,7 @@ mod tests {
                 let colors = ColorPair::new(&Default::default(), 1., Default::default());
                 for (y, state) in [(48., Interaction::SELECTED), (90., Interaction::DISABLED)] {
                     let rect = Rect::new(6., y, 36., 36.);
-                    let tile = ToolbarButton { key: 0, rect, style: layer_ui::TileStyle::Small.into(), state, drawer_source: None };
+                    let tile = ToolbarButton { key: 0, rect, style: layer_ui::TileStyle::Small, state, drawer_source: None };
                     tile.paint(ctx, &theme, &choice, colors, |_, r, name| {
                         if name == Some("layer-tool-group-symbolic") { inventory.push(r); }
                     });
@@ -2793,7 +2712,7 @@ mod tests {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let m = theme.metrics;
             for slot in [Rect::new(100.0, 4.0, 8.0, 36.0), Rect::new(57.0, 6.0, 9.0, 48.0)] {
-                let cmds = capture_cmds([200.0, 80.0], |ctx| paint_header_divider(ctx, &theme, slot));
+                let cmds = capture_cmds([200.0, 80.0], |ctx| { paint_header_divider(ctx, &theme, slot); });
                 let line = cmds.iter().find_map(|c| match c { DrawCmd::QuadSdf { rect, .. } => Some(*rect), _ => None }).expect("divider");
                 assert_eq!(line, Rect::new((slot.x + slot.width * 0.5).floor(), slot.y + m.header_divider_inset, m.spacing.separator,
                     slot.height - 2.0 * m.header_divider_inset), "{slot:?}");

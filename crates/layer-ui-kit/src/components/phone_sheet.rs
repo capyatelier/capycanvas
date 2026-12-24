@@ -9,13 +9,12 @@ use layer_ui::{
 };
 
 use super::controls::{
-    BarButtonStyle, BarButtonSurface, ColorPair, ControlGlyph, paint_bar_button_surface,
-    paint_canvas_bar_button_radii, paint_separator,
+    ColorPair, ControlGlyph, TileButton, TileSurface, paint_canvas_bar_button_radii, paint_separator, tile_radii,
 };
 use super::header::{
     BAR_CLEARANCE, CANVAS_BAR_GAP, CANVAS_BAR_HEIGHT_PX, CANVAS_BAR_TEXT_PAD_X,
     CanvasBarControlSpec, canvas_bar_button_radii, canvas_bar_control_rect,
-    canvas_bar_fitted_footer_controls, paint_canvas_bar_surface, paint_tile_face,
+    canvas_bar_fitted_footer_controls, paint_canvas_bar_surface,
 };
 use super::surface::{dock_panel_shell, header_pill};
 use crate::theme::{CAPY_METRICS, CapySeparator, CapySurface, CapyTheme, bounds_to_rect};
@@ -40,10 +39,6 @@ const PAGER_MIN_STRIDE_LANDSCAPE: f32 = 120.0;
 pub const WORKSPACE_NAME_BAR_HEIGHT: f32 = CANVAS_BAR_HEIGHT_PX;
 const WORKSPACE_NAME_BAR_MIN_WIDTH: f32 = 96.0;
 const CAPY_ICON_RATIO: f32 = 440.0 / 512.0;
-
-const PHONE_GRID_UNDERLINE_WIDTH: f32 = 18.0;
-const PHONE_GRID_UNDERLINE_HEIGHT: f32 = 2.5;
-const PHONE_GRID_UNDERLINE_INSET: f32 = 4.0;
 
 pub const fn edge_sheet_axis_sign(edge: Edge) -> (usize, f32) {
     match edge {
@@ -1335,60 +1330,6 @@ impl WorkspaceNameBarState {
     }
 }
 
-pub fn phone_grid_radii(rect: Rect, theme: &CapyTheme) -> Radii {
-    let r = theme.metrics.radius.surface.min(rect.width.min(rect.height) * 0.5);
-    Radii::uniform(r)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_grid_tile<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    press_key: Option<u32>,
-    rect: Rect,
-    glyph: ControlGlyph,
-    icon_size: f32,
-    state: Interaction,
-    sheet_open: bool,
-    has_variants: bool,
-    lifted: bool,
-    removing: bool,
-) {
-    if rect.is_empty() { return; }
-    let ghost = lifted.then(|| ctk::PickupGhost { rect, removing }.begin(ctx, theme));
-    let paint_body = |ctx: &mut PaintCtx<'_, T, O>, state: Interaction| {
-        let c = &theme.palette;
-        paint_bar_button_surface(
-            ctx,
-            theme,
-            rect,
-            BarButtonStyle {
-                radii: phone_grid_radii(rect, theme),
-                surface: BarButtonSurface::Header { on_title_bar: true, drawer_source: None },
-            },
-            state,
-        );
-        let marker_tint = if state.is_disabled() {
-            c.text.with_alpha(theme.metrics.field.disabled_opacity)
-        } else {
-            c.text
-        };
-        paint_tile_face(ctx, theme, rect, glyph, icon_size, state, has_variants.then_some((rect, marker_tint)));
-        if sheet_open {
-            let w = PHONE_GRID_UNDERLINE_WIDTH.min(rect.width);
-            let h = PHONE_GRID_UNDERLINE_HEIGHT.min(rect.height);
-            let underline = Rect::new(rect.x + (rect.width - w) * 0.5, rect.max_y() - PHONE_GRID_UNDERLINE_INSET - h, w, h);
-            ctx.declare(underline).pill().fill(c.accent).finish();
-        }
-    };
-    if let Some(id) = press_key {
-        ctx.press_surface(("phone-tile", id), rect, state, theme.press(), paint_body);
-    } else {
-        paint_body(ctx, state);
-    }
-    if let Some(scope) = ghost { scope.end(ctx); }
-}
-
 fn tile_view_glyph(tile: &PhoneTileView, colors: Option<ColorPair>) -> ControlGlyph {
     match colors.filter(|_| {
         tile.tile.as_ref().is_some_and(|v| v.resolved_control == ToolbarControl::Color)
@@ -1406,6 +1347,7 @@ pub fn paint_phone_grid_content<T, O>(
     grid_rect: Rect,
     tiles: &[PhoneTileView],
     tile_rects: &[Rect],
+    tile_size: f32,
     icon_size: f32,
     capy_icon_size: f32,
     lifted: Option<usize>,
@@ -1414,7 +1356,7 @@ pub fn paint_phone_grid_content<T, O>(
     mut state_for: impl FnMut(&mut PaintCtx<'_, T, O>, usize, &PhoneTileView, Rect) -> Interaction,
 ) -> Radii {
     if grid_rect.is_empty() { return Radii::ZERO; }
-    let radii = phone_grid_radii(grid_rect, theme);
+    let radii = tile_radii(Rect::from_size([tile_size; 2]), None);
     header_pill(ctx, theme, CapySurface::HeaderBar, grid_rect, radii);
     let mut draw_one = |ctx: &mut PaintCtx<'_, T, O>, index: usize, tile: &PhoneTileView, rect: Rect, is_lifted: bool| {
         let state = state_for(ctx, index, tile, rect)
@@ -1422,7 +1364,14 @@ pub fn paint_phone_grid_content<T, O>(
             .with(Interaction::DISABLED, !tile.enabled);
         let has_variants = tile.tile.as_ref().is_some_and(|v| v.has_variants);
         let sz = if tile.kind == PhoneTileKind::Capy { capy_icon_size } else { icon_size };
-        paint_grid_tile(ctx, theme, Some(tile.id), rect, tile_view_glyph(tile, colors), sz, state, tile.sheet_open, has_variants, is_lifted, is_lifted && lifted_removing);
+        let button = TileButton {
+            variant_marker: has_variants.then_some(rect),
+            sheet_open: tile.sheet_open,
+            ..TileButton::new(rect, tile_view_glyph(tile, colors), sz, state, TileSurface::Glass { on_title_bar: true })
+        };
+        let ghost = is_lifted.then(|| ctk::PickupGhost { rect, removing: lifted_removing }.begin(ctx, theme));
+        button.pressed(ctx, theme, ("phone-tile", tile.id), |ctx, button| { button.paint(ctx, theme); });
+        if let Some(scope) = ghost { scope.end(ctx); }
     };
     ctx.with_clip(grid_rect, radii, |ctx| {
         for (index, tile) in tiles.iter().enumerate() {
@@ -1622,7 +1571,7 @@ pub fn paint_phone_grid_preview<T, O>(
     let layout = PhoneGridPreviewLayout::compute(spec.bounds, spec.preview, spec.max_cols, spec.landscape, spec.swapped);
     if layout.grid_rect.is_empty() { return layout; }
     let (m, c) = (&theme.metrics, &theme.palette);
-    let radii = phone_grid_radii(layout.grid_rect, theme);
+    let radii = tile_radii(Rect::from_size([layout.tile_size; 2]), None);
     super::form::paint_card(ctx, theme, layout.grid_rect, radii.0[0]);
     ctx.record_damage(layout.grid_rect);
     let inserted = |index: usize| (spec.preview.insert_index..spec.preview.insert_index + spec.preview.inserted_count).contains(&index);
@@ -1679,9 +1628,15 @@ fn paint_preview_tile<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spe
     let has_variants = tile.tile.as_ref().is_some_and(|v| v.has_variants);
     let state = Interaction::default().with(Interaction::SELECTED, inserted).with(Interaction::DISABLED, !tile.enabled);
     let lifted = spec.drag.is_some() && inserted;
-    paint_grid_tile(ctx, theme, None, rect, tile_view_glyph(tile, spec.color_pair), size, state, false, has_variants, lifted, false);
+    let button = TileButton {
+        variant_marker: has_variants.then_some(rect),
+        ..TileButton::new(rect, tile_view_glyph(tile, spec.color_pair), size, state, TileSurface::Glass { on_title_bar: true })
+    };
+    let ghost = lifted.then(|| ctk::PickupGhost { rect, removing: false }.begin(ctx, theme));
+    button.paint(ctx, theme);
+    if let Some(scope) = ghost { scope.end(ctx); }
     if inserted && !lifted {
-        ctx.declare(rect).radii(phone_grid_radii(rect, theme)).border(Border::new(theme.palette.accent, theme.metrics.border.emphasis)).finish();
+        ctx.declare(rect).radii(tile_radii(rect, None)).border(Border::new(theme.palette.accent, theme.metrics.border.emphasis)).finish();
     }
 }
 
@@ -2117,6 +2072,84 @@ mod tests {
         assert!(!phone_menu_swipe_settle_spec(390.0).no_overshoot);
     }
 
+    fn shapes_at(cmds: &[DrawCmd], at: Rect) -> Vec<(Radii, ShapeKind)> {
+        cmds.iter().filter_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, shape, .. } | DrawCmd::GlassPanel { rect, radii, shape, .. } if rect == at => Some((radii, shape)),
+            _ => None,
+        }).collect()
+    }
+
+    fn variant_tile_view(control: ToolbarControl) -> layer_ui::TileView {
+        layer_ui::TileView {
+            slider_style: Default::default(), menu: true, double_click: None, has_variants: true, tears_bubble: false,
+            resolved_control: control, id: None, choice: layer_ui::canonical_tool_choice(control), enabled: false,
+            tooltip: String::new(), disabled_reason: None, component: None,
+        }
+    }
+
+    #[test]
+    fn phone_grid_tiles_pill_and_insert_preview_round_at_half_the_tile_size_in_light_and_dark() {
+        let grid = Rect::new(20.0, 20.0, 98.0, 48.0);
+        let rects = [Rect::new(20.0, 20.0, 48.0, 48.0), Rect::new(70.0, 20.0, 48.0, 48.0)];
+        let tiles = [
+            PhoneTileView { id: 1, kind: PhoneTileKind::Capy, icon: Some("capy"), label: "Capy".into(), selected: true, enabled: true, sheet_open: false, tile: None },
+            PhoneTileView { id: 2, kind: PhoneTileKind::Menu, icon: Some("menu"), label: "Menu".into(), selected: true, enabled: true, sheet_open: true, tile: None },
+        ];
+        let preview = PhoneGridInsertPreview {
+            cols: 3,
+            rows: 1,
+            tiles: [PhoneTileKind::Capy, PhoneTileKind::Menu, PhoneTileKind::Control(ToolbarControl::Color)].into_iter()
+                .map(|kind| PhoneTileView { id: 0, kind, icon: Some("menu"), label: String::new(), selected: false, enabled: true, sheet_open: false, tile: None })
+                .collect(),
+            insert_index: 1,
+            inserted_count: 1,
+        };
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let (_, cmds) = capture([390.0, 844.0], |ctx| {
+                paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 28.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
+            });
+            for at in std::iter::once(grid).chain(rects) {
+                let shapes = shapes_at(&cmds, at);
+                assert!(!shapes.is_empty(), "{at:?} draws nothing");
+                assert!(shapes.iter().all(|&s| s == (Radii::uniform(24.0), ShapeKind::Squircle)), "{at:?}: {shapes:?}");
+            }
+            for (bounds, full) in [(Rect::new(0.0, 0.0, 300.0, 100.0), true), (Rect::new(0.0, 0.0, 90.0, 100.0), false)] {
+                let spec = PhoneGridPreviewSpec { bounds, preview: &preview, color_pair: None, max_cols: 3, landscape: false, swapped: false, drag: None };
+                let (layout, cmds) = capture([390.0, 844.0], |ctx| paint_phone_grid_preview(ctx, &theme, &spec));
+                let want = Radii::uniform(layout.tile_size / 2.0);
+                assert_eq!(full, want == Radii::uniform(24.0), "{layout:?}");
+                for at in [layout.grid_rect, layout.tile_rects[1]] {
+                    let shapes = shapes_at(&cmds, at);
+                    assert!(!shapes.is_empty(), "preview {at:?} draws nothing");
+                    assert!(shapes.iter().all(|&s| s == (want, ShapeKind::Squircle)), "preview {at:?}: {shapes:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_phone_tiles_dim_by_the_disabled_token_and_keep_their_variant_marker() {
+        let grid = Rect::new(20.0, 20.0, 98.0, 48.0);
+        let rects = [Rect::new(20.0, 20.0, 48.0, 48.0), Rect::new(70.0, 20.0, 48.0, 48.0)];
+        let brush = ToolbarControl::Command { command: CommandId::DrawingBrush };
+        let tiles = [
+            PhoneTileView { id: 1, kind: PhoneTileKind::Control(brush), icon: Some("plain"), label: String::new(), selected: false, enabled: false, sheet_open: false, tile: None },
+            PhoneTileView { id: 2, kind: PhoneTileKind::Control(brush), icon: Some("variants"), label: String::new(), selected: false, enabled: false, sheet_open: false, tile: Some(variant_tile_view(brush)) },
+        ];
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let (_, cmds) = capture([390.0, 844.0], |ctx| {
+                paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 28.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
+            });
+            let alpha_of = |name: &str| cmds.iter().find_map(|cmd| match cmd {
+                DrawCmd::Icon { icon, tint, .. } if icon.as_str() == name => Some(tint[3]),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{name} icon"));
+            assert_eq!(alpha_of("plain"), theme.metrics.field.disabled_opacity);
+            assert_eq!(alpha_of("variants"), theme.metrics.field.disabled_opacity);
+            assert_eq!(alpha_of("layer-tool-group-symbolic"), theme.palette.text.0[3]);
+        }
+    }
+
     #[test]
     fn phone_grid_content_and_insert_preview_paint_faces_underlines_and_landing_border() {
         let theme = CapyTheme::dark_default();
@@ -2127,7 +2160,7 @@ mod tests {
             PhoneTileView { id: 2, kind: PhoneTileKind::Menu, icon: Some("menu"), label: "Menu".into(), selected: false, enabled: true, sheet_open: false, tile: None },
         ];
         let (_, cmds) = capture([390.0, 844.0], |ctx| {
-            paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, 24.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
+            paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 24.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { rect, shape: ShapeKind::Squircle, .. } if *rect == grid)));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, fill, .. } if *rect == rects[0] && *fill == theme.palette.header_selection.0)));
@@ -2254,7 +2287,7 @@ mod tests {
                     DrawCmd::QuadSdf { rect, fill, shape: ShapeKind::Circle, .. } if *fill == theme.palette.accent.0 => Some(*rect),
                     _ => None,
                 }).expect("insert marker");
-                let radii = phone_grid_radii(layout.grid_rect, &theme);
+                let radii = tile_radii(Rect::from_size([layout.tile_size; 2]), None);
                 let inner = marker.expand(-0.05);
                 for corner in [[inner.x, inner.y], [inner.max_x(), inner.y], [inner.x, inner.max_y()], [inner.max_x(), inner.max_y()]] {
                     assert!(ctk_scene::rect_contains_shape(layout.grid_rect, ShapeKind::Squircle, radii, corner, curve),

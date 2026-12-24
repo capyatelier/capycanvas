@@ -26,8 +26,8 @@ fn header() -> Vec<Row> {
     const H: &str = "components/header.rs";
     vec![
         row!("header.tool.size", ".window-bar windowcontrols button / .zen-capy min-width 36px (TILE_SIZE)", |_d| n(36.0), |d| n(d.theme.metrics.tile_size)),
-        src!("header.tool.radius", ".window-bar .header-tool border-radius var(--header-radius) calc(18px*fit)", |_d| n(fit(18.0)), H, "let r = spec.rect.height * 0.5;", |d| n(fit(d.theme.metrics.tile_size * 0.5))),
-        src!("header.tool.disabled.alpha", "button:disabled filter opacity(--disabled-opacity 50%)", |_d| n(0.5), H, "c.text.with_alpha(theme.metrics.field.disabled_opacity)", |d| n(d.theme.metrics.field.disabled_opacity)),
+        src!("header.tool.radius", ".window-bar .header-tool border-radius var(--header-radius) calc(18px*fit)", |_d| n(fit(18.0)), "components/controls.rs", "let r = layer_ui::tile_corner_radius(rect.width, rect.height);", |d| n(fit(d.theme.metrics.tile_size * 0.5))),
+        src!("header.tool.disabled.alpha", "button:disabled filter opacity(--disabled-opacity 50%)", |_d| n(0.5), "components/controls.rs", "let tint = if self.state.is_disabled() { c.text.with_alpha(theme.metrics.field.disabled_opacity) }", |d| n(d.theme.metrics.field.disabled_opacity)),
         src!("header.tool.unavailable.alpha", "button.flat.unavailable-tool > * color alpha(currentColor,.3)", |_d| n(0.3), "components/controls.rs", "pub const UNAVAILABLE_TOOL_ALPHA: f32 = 0.30;", |_d| n(0.30)),
         src!("header.title.weight", ".document-title font-weight 600", |_d| n(600.0), H, "let style = TypeStyle { weight: 600.0, ..m.typography.body };", |_d| n(600.0)),
         row!("header.title.pad_x", ".document-title padding 6px 8px / .header-clock padding 0 8px", |_d| n(8.0), |d| n(d.theme.metrics.header_title_pad * 0.5)),

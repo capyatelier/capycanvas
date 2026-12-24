@@ -395,19 +395,14 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                                             )
                                         },
                                     );
-                                    paint_header_tool_tile(
-                                        out,
-                                        theme,
-                                        &HeaderToolTileSpec {
-                                            rect: target,
-                                            glyph: ControlGlyph::static_symbol(CLOSE_ICON),
-                                            icon_size: theme.metrics.icon.sm,
-                                            state,
-                                            drawer_source: None,
-                                            group_marker_content: None,
-                                            on_title_bar: false,
-                                        },
-                                    );
+                                    TileButton::new(
+                                        target,
+                                        ControlGlyph::static_symbol(CLOSE_ICON),
+                                        theme.metrics.icon.sm,
+                                        state,
+                                        TileSurface::Glass { on_title_bar: false },
+                                    )
+                                    .paint(out, theme);
                                 }
                             }
                             menu.paint(out, theme, CapyMenu::Phone, &style, [0.0, 0.0], |index| states[index]);
@@ -510,19 +505,14 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                                 })
                                 .with(Interaction::SELECTED, selected)
                                 .with(Interaction::DISABLED, !item.enabled);
-                            paint_header_tool_tile(
-                                out,
-                                theme,
-                                &HeaderToolTileSpec {
-                                    rect,
-                                    glyph: ControlGlyph::Symbol(IconId::intern(item.icon.as_deref().unwrap_or(""))),
-                                    icon_size,
-                                    state,
-                                    drawer_source: None,
-                                    group_marker_content: None,
-                                    on_title_bar: false,
-                                },
-                            );
+                            TileButton::new(
+                                rect,
+                                ControlGlyph::Symbol(IconId::intern(item.icon.as_deref().unwrap_or(""))),
+                                icon_size,
+                                state,
+                                TileSurface::Glass { on_title_bar: false },
+                            )
+                            .paint(out, theme);
                         }
                     }
                 }

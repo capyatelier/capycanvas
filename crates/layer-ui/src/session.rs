@@ -2815,7 +2815,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .ok()?
                         .tiles(),
                     !group.tabs_visible,
-                    tiles.presentation.tile_style,
+                    tiles.tile_style,
                 ));
             }
             resolved.groups.push(group);

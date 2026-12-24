@@ -127,7 +127,7 @@ impl PanelModule for ToolbarPanel {
         let Some((layout, group)) = ctx.group else { return };
         let Some(tile_layout) = &group.tiles else { return };
         let Ok(config) = layout.panel(group.active) else { return };
-        let pres = tile_layout.presentation;
+        let tile_style = tile_layout.tile_style;
         let mut preview_target = None;
         let colors = super::color::color_pair(ctx.snapshot, ctx.optimistic_sdr);
 
@@ -140,7 +140,7 @@ impl PanelModule for ToolbarPanel {
                 continue;
             }
             if let ToolbarControl::ToolOptions { style } = tile.control {
-                if let Some(m_r) = self.paint_tool_options(ctx, tile.id, style, pres.tile_style, group.axis, r)
+                if let Some(m_r) = self.paint_tool_options(ctx, tile.id, style, tile_style, group.axis, r)
                     && let Some(view) = ctx.snapshot.toolbar_tile(group.active, tile.id, tile.control) {
                     bind_toolbar_tile(ctx, group.active, m_r, tile.id, view);
                 }
@@ -148,7 +148,7 @@ impl PanelModule for ToolbarPanel {
             }
             if let Some(binding) = tile.control.slider() {
                 if let Some((value, handle_rect, show_bookmark, bookmarked)) = paint_brush_wedge_tile(
-                    ctx, tile.id, binding, group.axis, pres.tile_style, tile.slider_style, r,
+                    ctx, tile.id, binding, group.axis, tile_style, tile.slider_style, r,
                 ) && self.tiles.brush_slider.preview_tile() == Some(tile.id)
                 {
                     preview_target = Some((tile.id, tile.control, value, handle_rect, r, show_bookmark, bookmarked));
@@ -163,7 +163,7 @@ impl PanelModule for ToolbarPanel {
             let state = ctx.interaction_for(&part, Some(tile_node))
                 .with(Interaction::SELECTED, view.choice.selected)
                 .with(Interaction::DISABLED, !view.enabled);
-            let button = ToolbarButton { key: ctk::hash_key((group.active, tile.id)), rect: r, style: pres, state, drawer_source };
+            let button = ToolbarButton { key: ctk::hash_key((group.active, tile.id)), rect: r, style: tile_style, state, drawer_source };
             ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, &view.choice, colors, record));
             bind_toolbar_tile(ctx, group.active, r, tile.id, view);
         }
@@ -178,7 +178,7 @@ impl PanelModule for ToolbarPanel {
         }
         if let Some((tile_id, control, value, handle_rect, opener, show_bookmark, bookmarked)) = preview_target {
             let generation = self.preview_generation(ctx.panel_mount);
-            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, pres.tile_style, group.axis, value, handle_rect, body, opener, generation);
+            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, group.axis, value, handle_rect, body, opener, generation);
         }
     }
 

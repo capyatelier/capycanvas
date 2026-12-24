@@ -2,7 +2,7 @@
 //! belonging to the raster document. Earlier bands own shared corners.
 
 use crate::{
-    BubbleLayout, PanelConfig, PanelContent, TilePresentation, TileStyle, ToolbarControl, ToolbarTile,
+    BubbleLayout, PanelConfig, PanelContent, TileStyle, ToolbarControl, ToolbarTile,
     WORKSPACE_SPACING,
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,9 @@ mod tile_group_tests;
 pub const TILE_SIZE: f32 = 36.0;
 /// Space between standard tiles; `TileStyle::gap` widens it for large tiles.
 pub const TILE_GAP: f32 = 2.0;
+pub fn tile_corner_radius(width: f32, height: f32) -> f32 {
+    width.min(height).max(0.0) / 2.0
+}
 /// Squircle corner radius of panels, drawers and small-tile toolbars.
 pub const SURFACE_RADIUS: f32 = TILE_SIZE / 2.0;
 /// Six standard toolbar tiles, including their five gaps.
@@ -583,7 +586,7 @@ fn allocated_toolbar_layout(
     TileLayout {
         tiles: bounds,
         insertion,
-        presentation: style.into(),
+        tile_style: style,
         grip: standalone.then_some(if horizontal {
             Bounds {
                 x: (width - TOOLBAR_GRIP_SIZE).max(0.0),
@@ -615,8 +618,7 @@ pub struct TileLayout {
     pub grip: Option<Bounds>,
     /// One insertion marker per slot, including append. Same order as tiles.
     pub insertion: Vec<Bounds>,
-    #[serde(flatten)]
-    pub presentation: TilePresentation,
+    pub tile_style: TileStyle,
 }
 
 impl TileLayout {
@@ -760,7 +762,7 @@ pub fn tile_layout(
         tiles,
         grip,
         insertion,
-        presentation: style.into(),
+        tile_style: style,
     }
 }
 
@@ -5152,7 +5154,7 @@ impl ResolvedLayout {
             }
             let config = config.panel(group.active).ok()?;
             let axis = usize::from(group.axis == Axis::Vertical);
-            let size = tiles.presentation.tile_style.size()[axis] / 3.;
+            let size = tiles.tile_style.size()[axis] / 3.;
             let clip = Bounds {
                 width: body.width,
                 height: body.height,

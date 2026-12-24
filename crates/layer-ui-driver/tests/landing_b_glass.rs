@@ -4192,8 +4192,7 @@ fn round12_more_popover_limits_base_damage_to_changed_commands_and_avoids_spurio
 
 #[test]
 fn header_glass_tile_press_holds_hover_glass_without_dips_across_extremes_midtones_and_reduced_motion() {
-    use layer_ui_kit::components::controls::ControlGlyph;
-    use layer_ui_kit::components::header::{HeaderToolTileSpec, paint_header_tool_tile};
+    use layer_ui_kit::components::controls::{ControlGlyph, TileButton, TileSurface};
     use layer_ui_kit::components::surface::header_pill;
     use layer_ui_kit::{CapySurface, CapyTheme};
 
@@ -4221,28 +4220,12 @@ fn header_glass_tile_press_holds_hover_glass_without_dips_across_extremes_midton
             let st = out.interaction_for_owned(&1u8, &1u8, None);
             out.press_surface("tile", self.tile, st, theme.press(), |out, st| {
                 header_pill(out, &theme, CapySurface::HeaderBar, self.tile, Radii::capsule(self.tile));
-                paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
-                    rect: self.tile,
-                    glyph: ControlGlyph::static_symbol("settings"),
-                    icon_size: 16.0,
-                    state: st,
-                    drawer_source: None,
-                    group_marker_content: None,
-                    on_title_bar: true,
-                });
+                TileButton::new(self.tile, ControlGlyph::static_symbol("settings"), 16.0, st, TileSurface::Glass { on_title_bar: true }).paint(out, &theme);
             });
             out.hit_unconditional(self.tile, 1u8);
             let nb = out.interaction_for_owned(&1u8, &2u8, None);
             header_pill(out, &theme, CapySurface::HeaderBar, self.neighbor, Radii::capsule(self.neighbor));
-            paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
-                rect: self.neighbor,
-                glyph: ControlGlyph::static_symbol("settings"),
-                icon_size: 16.0,
-                state: nb,
-                drawer_source: None,
-                group_marker_content: None,
-                on_title_bar: true,
-            });
+            TileButton::new(self.neighbor, ControlGlyph::static_symbol("settings"), 16.0, nb, TileSurface::Glass { on_title_bar: true }).paint(out, &theme);
             out.hit_unconditional(self.neighbor, 2u8);
         }
         fn handle(

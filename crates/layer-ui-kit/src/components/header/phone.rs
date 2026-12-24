@@ -14,7 +14,7 @@ use crate::components::brush_slider::{
     BrushSliderGeometry, BrushSliderPreviewMountSpec, BrushSliderPreviewSpec,
     PhoneEdgeSliderLayout, mount_brush_slider_preview, paint_phone_edge_slider_layout,
 };
-use crate::components::phone_sheet::{paint_phone_grid_content, phone_grid_radii};
+use crate::components::phone_sheet::paint_phone_grid_content;
 use crate::bounds_to_rect;
 
 pub const PHONE_BAR_NODE_ID: NodeId = NodeId(80_600);
@@ -296,6 +296,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 neighbor.grid_rect,
                 neighbor.tiles,
                 neighbor.tile_rects,
+                layout.tile,
                 layout.icon,
                 layout.capy_icon,
                 None,
@@ -343,7 +344,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 }
                 return;
             }
-            let grid_radii = phone_grid_radii(grid_rect, theme);
+            let grid_radii = tile_radii(Rect::from_size([layout.tile; 2]), None);
             let grid_hit = controls.hit(PhonePart::Grid);
             let grid_node = out.hit_unconditional_shaped(
                 grid_rect,
@@ -358,6 +359,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 grid_rect,
                 &content.view.tiles,
                 &tile_rects,
+                layout.tile,
                 layout.icon,
                 layout.capy_icon,
                 lifted,
