@@ -88,7 +88,6 @@ pub(crate) enum ComponentKey {
     Header,
     Phone,
     PhoneSliders,
-    PhoneNameBar,
     PhoneScrim,
     PhoneMenuShell,
     PhoneMenuFocus,

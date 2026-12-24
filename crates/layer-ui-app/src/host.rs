@@ -87,8 +87,6 @@ pub type ChromeChange = (layer_ui::ChromeEvent, layer_ui::ChromeFacts, [f32; 2])
 pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar(layer_ui::CanvasBarSlot), BubbleCard }
 
 pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool, layer_ui::SettingsBarPosition, u64);
-pub(crate) type SettingsBarRefMeasureKey = (Option<Arc<str>>, usize, [u32; 4]);
-pub(crate) type SettingsBarRefRectKey = (Option<Arc<str>>, usize, [u32; 4], [u32; 4], bool);
 
 pub(crate) type SettingsBarRequest = (layer_ui::SettingsBarPosition, u64);
 pub(crate) type SettingsBarGrab = ([f32; 2], bool, SettingsBarRequest);
@@ -198,8 +196,6 @@ pub(crate) struct SessionReports {
     pub(crate) surfaces: ctk::MeasuredSurfaces<MeasuredSurface, UiAction>,
     pub(crate) settings_bar_cache: Option<((layer_ui::CanvasBarContext, [u32; 4]), layer_ui::CanvasBarMeasure)>,
     pub(crate) settings_bar_pending: Option<(SettingsBarPendingKey, (layer_ui::CanvasBarLayout, layer_ui::SettingsBarFit))>,
-    pub(crate) settings_bar_ref_cache: Option<(SettingsBarRefMeasureKey, layer_ui::CanvasBarMeasure)>,
-    pub(crate) settings_bar_ref_rect: Option<(SettingsBarRefRectKey, Rect)>,
     popup_open: bool,
 }
 
@@ -344,30 +340,43 @@ impl BrushLoadingNotice {
 pub(crate) enum SettingsBarFace {
     Settings { snapshot: Arc<UiSnapshot>, rect: Rect, fit: layer_ui::SettingsBarFit },
     Loading { rect: Rect, progress: Option<f32> },
+    WorkspaceName { rect: Rect, names: Vec<Arc<str>>, active: usize, landscape: bool },
 }
 
 impl SettingsBarFace {
-    pub(crate) fn settings(&self) -> Option<(&UiSnapshot, Rect, &layer_ui::SettingsBarFit)> {
+    pub(crate) fn workspace_name_rect(&self) -> Option<Rect> {
         match self {
-            Self::Settings { snapshot, rect, fit } => Some((snapshot, *rect, fit)),
-            Self::Loading { .. } => None,
-        }
-    }
-
-    fn source(&self) -> Option<Option<&str>> {
-        match self {
-            Self::Settings { snapshot, .. } => Some(snapshot.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref())),
-            Self::Loading { .. } => None,
+            Self::WorkspaceName { rect, .. } => Some(*rect),
+            Self::Settings { .. } | Self::Loading { .. } => None,
         }
     }
 }
 
-impl ctk::SwapFace for SettingsBarFace {
+impl ctk::MorphFace for SettingsBarFace {
     fn rect(&self) -> Rect {
-        match self { Self::Settings { rect, .. } | Self::Loading { rect, .. } => *rect }
+        match self {
+            Self::Settings { rect, .. } | Self::Loading { rect, .. } | Self::WorkspaceName { rect, .. } => *rect,
+        }
     }
 
-    fn same_source(&self, other: &Self) -> bool { self.source() == other.source() }
+    fn radius(&self) -> f32 {
+        layer_ui_kit::components::header::canvas_bar_surface_radius(self.rect())
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Settings { snapshot: a, .. }, Self::Settings { snapshot: b, .. }) => {
+                a.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref())
+                    == b.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref())
+            }
+            (Self::Loading { .. }, Self::Loading { .. }) | (Self::WorkspaceName { .. }, Self::WorkspaceName { .. }) => true,
+            _ => false,
+        }
+    }
+
+    fn fades_presence(&self) -> bool {
+        matches!(self, Self::WorkspaceName { .. })
+    }
 }
 pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, state: &HostState) {
     components.schedule(
@@ -445,7 +454,7 @@ pub(crate) struct HostState {
     pub(crate) settings_bar_motion: SettingsBarMotion,
     pub(crate) command_bar_settle: BarSettle,
     pub(crate) brush_loading_notice: BrushLoadingNotice,
-    pub(crate) settings_bar_faces: ctk::FaceSwap<SettingsBarFace>,
+    pub(crate) settings_bar_morph: ctk::SurfaceMorph<SettingsBarFace>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
@@ -510,7 +519,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.settings_bar_faces.is_animating() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.settings_bar_morph.is_animating() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
@@ -549,7 +558,7 @@ impl HostState {
             settings_bar_motion: SettingsBarMotion::default(),
             command_bar_settle: BarSettle::default(),
             brush_loading_notice: BrushLoadingNotice::Idle,
-            settings_bar_faces: ctk::FaceSwap::default(),
+            settings_bar_morph: ctk::SurfaceMorph::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
@@ -745,13 +754,10 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) hero_effect: EffectId,
     pub(crate) hero_backing: Option<ctk_scene::Color>,
     pub(crate) settings_bar: Option<(Rect, &'a layer_ui::SettingsBarFit)>,
-    pub(crate) phone_name_bar_reference_rect: Option<Rect>,
-    pub(crate) brush_loading_bar: Option<(Rect, Option<f32>)>,
     pub(crate) phone_sheet_progress: f32,
     pub(crate) phone_sliders_effect: EffectId,
     pub(crate) phone_settings_bar_effect: EffectId,
     pub(crate) phone_settings_bar_opacity: f32,
-    pub(crate) phone_name_bar_opacity: f32,
 }
 
 pub(crate) struct CapyCtx<'a> {

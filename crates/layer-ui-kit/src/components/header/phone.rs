@@ -676,7 +676,6 @@ mod tests {
             capy: std::sync::Arc::from("Capy"),
             menu: std::sync::Arc::from("Menu"),
             tool_settings_bar,
-            settings_bar_reference: None,
         }
     }
 

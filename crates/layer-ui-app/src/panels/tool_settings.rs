@@ -5822,32 +5822,44 @@ mod tests {
         loading_text: String,
     }
 
+    type BarText = (String, Rect, f32, [[f32; 2]; 2], bool);
+
     #[derive(Debug)]
     struct BarFrame {
-        faces: Vec<(Rect, f32)>,
-        worlds: Vec<(Rect, [f32; 2])>,
-        texts: Vec<(String, Rect, f32, [[f32; 2]; 2])>,
+        faces: Vec<(Rect, f32, f32, [f32; 2])>,
+        texts: Vec<BarText>,
         loading: Option<f32>,
         surfaces_first: bool,
     }
 
     impl BarFrame {
-        fn coverage(&self, p: [f32; 2]) -> f32 {
-            1.0 - self.faces.iter().zip(&self.worlds).filter(|(_, (world, _))| world.contains(p)).map(|((_, opacity), _)| 1.0 - opacity).product::<f32>()
-        }
-
         fn shown_texts(&self) -> impl Iterator<Item = (&str, Rect, f32)> {
-            self.texts.iter().filter(|(_, _, opacity, _)| *opacity > 0.0).map(|(text, rect, opacity, _)| (text.as_str(), *rect, *opacity))
+            self.texts.iter().filter(|(_, _, opacity, _, _)| *opacity > 0.0).map(|(text, rect, opacity, _, _)| (text.as_str(), *rect, *opacity))
         }
+    }
+
+    fn clip_chain_matches(clips: &ctk_scene::ClipTree, mut clip: Option<ctk_scene::ClipId>, rect: Rect, radius: f32) -> bool {
+        while let Some(id) = clip {
+            let Some(node) = clips.get(id) else { break };
+            if same_rect(node.rect, rect) && (node.radii.0[0] - radius).abs() < 0.25 {
+                return true;
+            }
+            clip = node.parent;
+        }
+        false
     }
 
     impl BarRig {
         fn new(vp: [f32; 2], bar_on: bool, pos: layer_ui::SettingsBarPosition, dark: bool, reduced: bool) -> Self {
+            Self::new_for(Platform::Gtk, vp, bar_on, pos, dark, reduced)
+        }
+
+        fn new_for(platform: Platform, vp: [f32; 2], bar_on: bool, pos: layer_ui::SettingsBarPosition, dark: bool, reduced: bool) -> Self {
             let loc = Localizer::shared(UiLanguage::English);
             let phys = vp.map(|v| v as u32);
-            let mut s = UiSession::blank_localized(LoadingRenderer::default(), phys, Platform::Gtk, loc.clone()).unwrap();
+            let mut s = UiSession::blank_localized(LoadingRenderer::default(), phys, platform, loc.clone()).unwrap();
             s.set_viewport(vp, phys).unwrap();
-            let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+            let layout = layer_ui::WorkspacePreset::Painter.layout(platform);
             s.adopt_workspace(layer_ui::PreparedWorkspace::new(layer_ui::WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
             let _ = s.finish_workspace_startup();
             s.set_host_attention(true);
@@ -5857,7 +5869,7 @@ mod tests {
             if pos != layer_ui::SettingsBarPosition::BottomCenter {
                 s.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetSettingsBarPosition { position: pos } }).unwrap();
             }
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            let mut host = WorkspaceHost::with_platform(platform);
             host.set_accessibility_active(true);
             host.set_reduced_motion(reduced);
             let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
@@ -5882,11 +5894,15 @@ mod tests {
             built
         }
 
-        fn select(&mut self, id: u32, unready: bool, t: u64) -> crate::BuiltScene {
-            self.s.renderer_mut().unready = unready;
-            let change = self.s.dispatch(UiAction::SelectBrush { id }).unwrap();
+        fn dispatch(&mut self, action: UiAction, t: u64) -> crate::BuiltScene {
+            let change = self.s.dispatch(action).unwrap();
             self.snap = Arc::new(self.snap.publish_session(&mut self.s, change, t));
             self.publish(t)
+        }
+
+        fn select(&mut self, id: u32, unready: bool, t: u64) -> crate::BuiltScene {
+            self.s.renderer_mut().unready = unready;
+            self.dispatch(UiAction::SelectBrush { id }, t)
         }
 
         fn build(&mut self, t: u64) -> crate::BuiltScene { self.host.build_scene(self.vp, 1.0, Some(self.dark), t) }
@@ -5906,17 +5922,18 @@ mod tests {
             let scene = &built.scene;
             let opacity = |cmd: &ctk_scene::DrawCmd| scene.effects.effective_opacity(cmd.effect());
             let motion = |cmd: &ctk_scene::DrawCmd| [scene.transforms.world_offset(cmd.transform()), scene.transforms.world_scale(cmd.transform())];
-            let mut frame = BarFrame { faces: Vec::new(), worlds: Vec::new(), texts: Vec::new(), loading: None, surfaces_first: true };
+            let mut frame = BarFrame { faces: Vec::new(), texts: Vec::new(), loading: None, surfaces_first: true };
             for cmd in &scene.display_list.commands {
                 match cmd {
-                    ctk_scene::DrawCmd::GlassPanel { rect, .. } if band.intersect(*rect) == *rect => {
+                    ctk_scene::DrawCmd::GlassPanel { rect, radii, .. } if band.intersect(*rect) == *rect => {
                         frame.surfaces_first &= frame.texts.is_empty();
-                        frame.faces.push((*rect, opacity(cmd)));
-                        frame.worlds.push((cmd.world_bounds(&scene.transforms), motion(cmd)[1]));
+                        frame.faces.push((cmd.world_bounds(&scene.transforms), radii.0[0], opacity(cmd), motion(cmd)[1]));
                     }
-                    ctk_scene::DrawCmd::TextRun(run) if frame.worlds.iter().any(|(face, _)| face.contains(center(cmd.world_bounds(&scene.transforms)))) => {
-                        if run.text.as_ref() == self.loading_text && opacity(cmd) > 0.0 { frame.loading = Some(opacity(cmd)); }
-                        frame.texts.push((run.text.to_string(), cmd.world_bounds(&scene.transforms), opacity(cmd), motion(cmd)));
+                    ctk_scene::DrawCmd::TextRun(run) if band.contains(center(cmd.world_bounds(&scene.transforms))) => {
+                        let op = opacity(cmd);
+                        if run.text.as_ref() == self.loading_text && op > 0.0 { frame.loading = Some(op); }
+                        let clipped = frame.faces.first().is_some_and(|&(r, rad, _, _)| clip_chain_matches(&scene.clips, cmd.clip(), r, rad));
+                        frame.texts.push((run.text.to_string(), cmd.world_bounds(&scene.transforms), op, motion(cmd), clipped));
                     }
                     _ => {}
                 }
@@ -6028,32 +6045,59 @@ mod tests {
 
     fn center(r: Rect) -> [f32; 2] { [r.x + r.width * 0.5, r.y + r.height * 0.5] }
 
-    fn swap_ns(from: Rect, to: Rect) -> u64 {
-        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
-        (menu.open + if same_rect(from, to) { std::time::Duration::ZERO } else { menu.close }).as_nanos() as u64
+    fn near(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
+
+    fn morph_open_ns() -> u64 {
+        layer_ui_kit::CAPY_METRICS.motion.popup().open.as_nanos() as u64
     }
 
     fn incoming_opacity(elapsed: u64) -> f32 {
         let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
-        menu.curve.sample(elapsed as f32 / menu.open.as_nanos() as f32)
+        let open = menu.open.as_nanos() as u64;
+        if elapsed >= open { 1.0 } else { menu.curve.sample(elapsed as f32 / open as f32) }
     }
 
-    fn outgoing_surface(elapsed: u64) -> f32 {
-        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
-        1.0 - menu.curve.sample(elapsed.saturating_sub(menu.open.as_nanos() as u64) as f32 / menu.close.as_nanos() as f32)
+    fn expected_morph_rect(from: Rect, to: Rect, elapsed_ns: u64) -> Rect {
+        let spring = layer_ui_kit::CAPY_METRICS.motion.menu_switch.curve();
+        let eps = ctk::AnimProp::Translation.settle_tolerance().0;
+        let sample = |a: f32, b: f32| {
+            let d0 = a - b;
+            if d0.abs() <= eps {
+                return b;
+            }
+            let settle_ns = (spring.spring_settle_from(d0, 0.0, eps).unwrap_or(0.0).max(0.0) as f64 * 1e9).ceil() as u64;
+            if elapsed_ns >= settle_ns {
+                return b;
+            }
+            let (d, _) = spring.spring_state(d0, 0.0, elapsed_ns as f32 * 1e-9).unwrap();
+            (b + d).clamp(a.min(b), a.max(b))
+        };
+        let l = sample(from.x, to.x);
+        let t = sample(from.y, to.y);
+        let r = sample(from.max_x(), to.max_x());
+        let b = sample(from.max_y(), to.max_y());
+        Rect::new(l, t, (r - l).max(0.0), (b - t).max(0.0))
     }
 
-    fn near(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
-
-    fn assert_swapping(frame: &BarFrame, from: Rect, to: Rect, elapsed: u64, label: &str) {
+    fn assert_morphing(frame: &BarFrame, from: Rect, to: Rect, elapsed: u64, label: &str) {
+        let expected_r = expected_morph_rect(from, to, elapsed);
+        assert_eq!(frame.faces.len(), 1, "{label}: strictly one glass surface: {:?}", frame.faces);
+        let (rect, _, opacity, scale) = frame.faces[0];
+        assert_eq!(opacity, 1.0, "{label}: glass stays fully opaque");
+        assert_eq!(scale, [1.0, 1.0], "{label}: glass never scales in");
+        assert!(frame.surfaces_first, "{label}: glass surface paints beneath all content");
+        assert!(same_rect(rect, expected_r), "{label}: rect {rect:?} follows menu_switch expected {expected_r:?}");
         let into = incoming_opacity(elapsed);
-        let swapping = elapsed < swap_ns(from, to);
-        let surfaces = if swapping && !same_rect(from, to) { vec![(from, outgoing_surface(elapsed)), (to, into)] } else { vec![(to, 1.0)] };
-        assert!(frame.faces.len() == surfaces.len() && frame.faces.iter().zip(&surfaces).all(|((r, o), (er, eo))| same_rect(*r, *er) && near(*o, *eo)),
-            "{label}: surfaces {:?}, expected {surfaces:?}", frame.faces);
-        let expected = if swapping { vec![1.0, into, 1.0 - into] } else { vec![1.0] };
-        for (text, _, opacity) in frame.shown_texts() {
-            assert!(expected.iter().any(|o| near(*o, opacity)), "{label}: {text:?} at {opacity}, expected one of {expected:?}");
+        let crossfading = elapsed < morph_open_ns();
+        let expected_ops = if crossfading { vec![1.0, into, 1.0 - into] } else { vec![1.0] };
+        for (text, _, op) in frame.shown_texts() {
+            assert!(expected_ops.iter().any(|e| near(*e, op)), "{label}: {text:?} at {op}, expected one of {expected_ops:?}");
+        }
+        if !same_rect(from, to) && !same_rect(rect, to) {
+            assert!(
+                frame.texts.iter().filter(|(_, _, op, _, _)| *op > 0.0).all(|(_, _, _, _, clipped)| *clipped),
+                "{label}: morphing bar clips contents to the moving surface: {:?}", frame.texts
+            );
         }
     }
 
@@ -6066,47 +6110,117 @@ mod tests {
     }
 
     #[test]
-    fn a_brush_ready_within_400ms_crossfades_once_from_the_old_settings_and_same_brush_edits_do_not_fade() {
+    fn brush_switch_morphs_one_glass_surface_on_menu_switch_and_crossfades_contents() {
         let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
-        let [a, b, ..] = rig.brushes()[..] else { panic!("two brushes") };
-        let _ = rig.select(a, false, 10_000_000);
-        let old = rig.settled_bar(500_000_000);
+        let mut t = 10_000_000;
+        let bars = settled_bars(&mut rig, &mut t);
+        let (diff_a, diff_b) = bars.windows(2)
+            .find_map(|w| ((w[0].1.width - w[1].1.width).abs() > 40.0).then_some((w[0].0, w[1].0)))
+            .expect("two brushes with different bar widths");
+
+        let _ = rig.select(diff_a, false, t);
+        let old = rig.settled_bar(t + 500_000_000);
         let band = bar_band(old, rig.vp);
-        let t0 = 1_000_000_000;
-        let _ = rig.select(b, true, t0);
+        let t0 = t + 1_000_000_000;
+        let _ = rig.select(diff_b, true, t0);
         let new = a11y_bounds(&mut rig.host, "settings-bar").expect("new settings bar").1;
-        let frames: Vec<_> = (0..=100u64).map(|i| {
+        let mut prev_w = old.width;
+        let growing = new.width > old.width;
+        for i in 0..=40u64 {
             let elapsed = i * BAR_FRAME_NS;
             if elapsed == 300_000_000 {
                 rig.s.renderer_mut().unready = false;
                 let _ = rig.publish(t0 + elapsed);
             }
-            (elapsed, rig.frame(t0 + elapsed, band))
-        }).collect();
-        for (elapsed, frame) in &frames {
-            assert_eq!(frame.loading, None, "+{elapsed}: a brush ready within 400ms never builds the loading face");
-            assert_swapping(frame, old, new, *elapsed, &format!("+{elapsed}"));
+            let frame = rig.frame(t0 + elapsed, band);
+            assert_eq!(frame.loading, None, "+{elapsed}: a brush ready within 400ms never builds loading");
+            assert_morphing(&frame, old, new, elapsed, &format!("diff +{elapsed}"));
+            let w = frame.faces[0].0.width;
+            if growing {
+                assert!(w >= prev_w - 0.1 && w <= new.width + 0.1, "+{elapsed}: width grows monotonically");
+            } else {
+                assert!(w <= prev_w + 0.1 && w >= new.width - 0.1, "+{elapsed}: width shrinks monotonically");
+            }
+            prev_w = w;
         }
 
         let bar = rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).cloned().expect("settings bar");
         let hidden = bar.entries.iter().position(|e| e.visible).expect("a visible setting");
-        let entries = bar.entries.iter().enumerate().map(|(i, e)| layer_ui::BarEntry { id: e.id.to_string(), visible: e.visible && i != hidden }).collect();
-        for (t, action) in [
+        let entries = bar.entries.iter().enumerate()
+            .map(|(i, e)| layer_ui::BarEntry { id: e.id.to_string(), visible: e.visible && i != hidden })
+            .collect();
+        for (edit_t, action) in [
             (t0 + 2_000_000_000, UiAction::SetToolSetting { id: "size".into(), value: 40.0 }),
             (t0 + 3_000_000_000, UiAction::Customize { action: layer_ui::CustomizationAction::SetBarSettings { key: bar.key.as_deref().unwrap().to_owned(), entries } }),
         ] {
-            rig.s.dispatch(action).unwrap();
-            let _ = rig.publish(t);
+            let _ = rig.dispatch(action, edit_t);
             for i in 0..=20u64 {
-                let frame = rig.frame(t + i * BAR_FRAME_NS, band);
-                assert!(matches!(frame.faces[..], [(_, opacity)] if opacity == 1.0), "+{}: an edit on the same brush does not fade: {frame:?}", i * BAR_FRAME_NS);
+                let frame = rig.frame(edit_t + i * BAR_FRAME_NS, band);
+                assert!(matches!(frame.faces[..], [(_, _, 1.0, [1.0, 1.0])]), "+{}: same-brush edit keeps one opaque face", i * BAR_FRAME_NS);
+                assert!(frame.shown_texts().all(|(_, _, op)| near(op, 1.0)), "+{}: same-brush edit does not crossfade", i * BAR_FRAME_NS);
             }
         }
         assert!(rig.settled_bar(t0 + 4_000_000_000).width < new.width, "hiding a setting narrows the same face");
+
+        let mut same_rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
+        let mut st = 10_000_000;
+        let same_bars = settled_bars(&mut same_rig, &mut st);
+        let settled_texts = |rig: &mut BarRig, id: u32, at: u64| {
+            let _ = rig.select(id, false, at);
+            let bar = rig.settled_bar(at + 500_000_000);
+            let frame = rig.frame(at + 500_000_000, bar_band(bar, rig.vp));
+            (bar, frame.texts[0].3, frame.shown_texts().map(|(text, rect, _)| (text.to_owned(), rect)).collect::<Vec<_>>())
+        };
+        let (same_b, bar, rest, old_texts, new_texts) = same_bars.windows(2).filter(|w| same_rect(w[0].1, w[1].1)).find_map(|w| {
+            st += 2_000_000_000;
+            let (_, _, new_texts) = settled_texts(&mut same_rig, w[1].0, st);
+            let (bar, rest, old_texts) = settled_texts(&mut same_rig, w[0].0, st + 1_000_000_000);
+            let shared = old_texts.iter().filter(|text| new_texts.contains(text)).count();
+            (shared > 0 && shared < new_texts.len()).then_some((w[1].0, bar, rest, old_texts, new_texts))
+        }).expect("two brushes with the same settings width sharing some settings");
+        let shared: Vec<_> = old_texts.iter().filter(|text| new_texts.contains(text)).collect();
+        let same_band = bar_band(bar, same_rig.vp);
+        let same_t0 = st + 3_000_000_000;
+        let _ = same_rig.select(same_b, false, same_t0);
+        for elapsed in (0..=morph_open_ns() + 2 * BAR_FRAME_NS).step_by(BAR_FRAME_NS as usize / 2) {
+            let frame = same_rig.frame(same_t0 + elapsed, same_band);
+            assert_morphing(&frame, bar, bar, elapsed, &format!("same +{elapsed}"));
+            assert!(frame.texts.iter().all(|text| text.3 == rest), "+{elapsed}: shared-width texts neither scale nor move");
+            for (text, rect) in &shared {
+                let shown: Vec<_> = frame.shown_texts().filter(|(t, r, _)| t == text && same_rect(*r, *rect)).map(|(_, _, o)| o).collect();
+                assert_eq!(shown, [1.0], "+{elapsed}: shared {text:?} stays drawn once at full opacity");
+            }
+        }
     }
 
     #[test]
-    fn a_long_brush_load_crossfades_to_loading_at_400ms_and_back_when_ready_after_at_least_500ms() {
+    fn tool_switch_and_loading_bar_morph_one_surface_across_width_changes() {
+        let mut tool_rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+        let mut t = 10_000_000;
+        let widest = settled_bars(&mut tool_rig, &mut t).into_iter()
+            .max_by(|x, y| x.1.width.total_cmp(&y.1.width))
+            .expect("widest brush").0;
+        let _ = tool_rig.select(widest, false, t);
+        let brush_r = tool_rig.settled_bar(t + 500_000_000);
+        let band = bar_band(brush_r, tool_rig.vp);
+        let t0 = t + 1_000_000_000;
+        let _ = tool_rig.dispatch(UiAction::Invoke { command: CommandId::Fill }, t0);
+        let fill_r = a11y_bounds(&mut tool_rig.host, "settings-bar").expect("fill settings bar").1;
+        assert!((fill_r.width - brush_r.width).abs() > 40.0, "Fill bar {fill_r:?} differs in width from Brush {brush_r:?}");
+        for i in 0..=30u64 {
+            let elapsed = i * BAR_FRAME_NS;
+            let frame = tool_rig.frame(t0 + elapsed, band);
+            assert_morphing(&frame, brush_r, fill_r, elapsed, &format!("brush->fill +{elapsed}"));
+        }
+        let t1 = t0 + 500_000_000;
+        let _ = tool_rig.dispatch(UiAction::Invoke { command: CommandId::Brush }, t1);
+        let back_r = a11y_bounds(&mut tool_rig.host, "settings-bar").expect("brush bar back").1;
+        for i in 0..=30u64 {
+            let elapsed = i * BAR_FRAME_NS;
+            let frame = tool_rig.frame(t1 + elapsed, band);
+            assert_morphing(&frame, fill_r, back_r, elapsed, &format!("fill->brush +{elapsed}"));
+        }
+
         let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::BRUSH_LOADING_MIN_SHOWN_NS);
         for ready_after in [600_000_000u64, 1_200_000_000] {
             let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
@@ -6132,178 +6246,395 @@ mod tests {
                 (elapsed, rig.frame(t0 + elapsed, band))
             }).collect();
             let label = format!("ready after {}ms", ready_after / 1_000_000);
-            let loading = frames.iter().find(|(elapsed, _)| *elapsed == show + 300_000_000).and_then(|(_, f)| f.faces.first().copied()).expect("settled loading face").0;
+            let loading = frames.iter().find(|(elapsed, _)| *elapsed == show + 300_000_000)
+                .and_then(|(_, f)| f.faces.first().map(|face| face.0))
+                .expect("settled loading face");
             for (elapsed, frame) in &frames {
                 let at = format!("{label} +{elapsed}");
                 if *elapsed < show {
                     assert_eq!(frame.loading, None, "{at}: loading stays hidden for the first 400ms");
-                    assert_swapping(frame, old, settings, *elapsed, &at);
+                    assert_morphing(frame, old, settings, *elapsed, &at);
                 } else if *elapsed < hide {
-                    assert_swapping(frame, settings, loading, elapsed - show, &at);
+                    assert_morphing(frame, settings, loading, elapsed - show, &at);
                     assert!(near(frame.loading.unwrap_or(0.0), incoming_opacity(elapsed - show)),
-                        "{at}: the loading face fades in and stays until ready and at least 500ms: {frame:?}");
+                        "{at}: loading fades in and stays until ready and >= 500ms: {frame:?}");
                 } else {
-                    assert_swapping(frame, loading, settings, elapsed - hide, &at);
+                    assert_morphing(frame, loading, settings, elapsed - hide, &at);
                     let fading = Some(1.0 - incoming_opacity(elapsed - hide)).filter(|o| *o > 0.0);
-                    assert!(frame.loading.zip(fading).map_or(frame.loading == fading, |(o, e)| near(o, e)), "{at}: the loading face fades out and is gone: {frame:?}");
+                    assert!(frame.loading.zip(fading).map_or(frame.loading == fading, |(o, e)| near(o, e)),
+                        "{at}: loading fades out and disappears: {frame:?}");
                 }
             }
         }
     }
 
     #[test]
-    fn a_retiring_settings_bar_face_keeps_presses_off_the_canvas_leaves_the_new_face_live_and_reduced_motion_swaps_faces_at_once() {
+    fn filter_controls_morph_one_surface_across_width_and_two_row_height_changes() {
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+        let _ = rig.publish(10_000_000);
+        let brush_r = rig.settled_bar(500_000_000);
+        let t0 = 1_000_000_000;
+        let _ = rig.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "levels".into() } }, t0);
+        let levels_r = a11y_bounds(&mut rig.host, "settings-bar").expect("levels two-row filter bar").1;
+        assert!(levels_r.height > 100.0 && brush_r.height < 50.0, "levels {levels_r:?} is two-row vs brush {brush_r:?}");
+        let band = bar_band(brush_r.union(levels_r), rig.vp);
+        let mut prev_h = brush_r.height;
+        let mut prev_rad = f32::INFINITY;
+        for i in 0..=30u64 {
+            let elapsed = i * BAR_FRAME_NS;
+            let frame = rig.frame(t0 + elapsed, band);
+            assert_morphing(&frame, brush_r, levels_r, elapsed, &format!("brush->levels +{elapsed}"));
+            let (rect, rad, _, _) = frame.faces[0];
+            assert!(rect.height >= prev_h - 0.1 && rect.height <= levels_r.height + 0.1, "+{elapsed}: height grows monotonically");
+            assert!(rad <= prev_rad + 0.1, "+{elapsed}: pill radius morphs smoothly down to panel radius");
+            (prev_h, prev_rad) = (rect.height, rad);
+        }
+
+        let t1 = t0 + 500_000_000;
+        let _ = rig.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }, t1);
+        let blur_r = a11y_bounds(&mut rig.host, "settings-bar").expect("gaussian blur filter bar").1;
+        assert!(blur_r.height < 50.0, "gaussian_blur {blur_r:?} is single-row");
+        for i in 0..=30u64 {
+            let elapsed = i * BAR_FRAME_NS;
+            let frame = rig.frame(t1 + elapsed, band);
+            assert_morphing(&frame, levels_r, blur_r, elapsed, &format!("levels->blur +{elapsed}"));
+        }
+
+        let t2 = t1 + 500_000_000;
+        let _ = rig.s.discard_filter_trial();
+        let _ = rig.publish(t2);
+        let back_r = a11y_bounds(&mut rig.host, "settings-bar").expect("brush bar after cancel").1;
+        for i in 0..=30u64 {
+            let elapsed = i * BAR_FRAME_NS;
+            let frame = rig.frame(t2 + elapsed, band);
+            assert_morphing(&frame, blur_r, back_r, elapsed, &format!("blur->brush +{elapsed}"));
+        }
+    }
+
+    #[test]
+    fn mid_morph_retargeting_and_reversal_preserve_continuity_without_jump() {
+        let open = morph_open_ns();
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+        let mut t = 10_000_000;
+        let bars = settled_bars(&mut rig, &mut t);
+        let (a, b) = bars.windows(2)
+            .find_map(|w| ((w[0].1.width - w[1].1.width).abs() > 40.0).then_some((w[0].0, w[1].0)))
+            .expect("two brushes with different bar widths");
+        let rest_ids: Vec<u32> = bars.iter().map(|&(id, _)| id).filter(|&id| id != a && id != b).collect();
+        let (c, d) = (rest_ids[0], rest_ids[1]);
+
+        let _ = rig.select(a, false, t);
+        let rect_a = rig.settled_bar(t + 500_000_000);
+        let band = bar_band(rect_a, rig.vp);
+
+        let rev_t0 = t + 1_000_000_000;
+        let _ = rig.select(b, false, rev_t0);
+        let mid_t = rev_t0 + 5 * BAR_FRAME_NS;
+        let before_rev = rig.frame(mid_t, band);
+        assert_eq!(before_rev.faces.len(), 1);
+        let mid_rect = before_rev.faces[0].0;
+        let _ = rig.select(a, false, mid_t);
+        let after_rev = rig.frame(mid_t, band);
+        assert_eq!(after_rev.faces.len(), 1);
+        assert!(same_rect(after_rev.faces[0].0, mid_rect), "reversal has zero rect jump: {:?} vs {:?}", after_rev.faces[0].0, mid_rect);
+        let mut prev_w = mid_rect.width;
+        let back_growing = rect_a.width > mid_rect.width;
+        for step in 1..=35u64 {
+            let f = rig.frame(mid_t + step * BAR_FRAME_NS, band);
+            assert_eq!(f.faces.len(), 1);
+            assert_eq!(f.faces[0].2, 1.0);
+            let w = f.faces[0].0.width;
+            if back_growing {
+                assert!(w >= prev_w - 0.1 && w <= rect_a.width + 0.1, "reversal grows monotonically without overshoot");
+            } else {
+                assert!(w <= prev_w + 0.1 && w >= rect_a.width - 0.1, "reversal shrinks monotonically without overshoot");
+            }
+            prev_w = w;
+        }
+        let rev_done = rig.frame(mid_t + 400_000_000, band);
+        assert!(same_rect(rev_done.faces[0].0, rect_a), "reversal settles cleanly on a");
+
+        let settled_labels = |rig: &mut BarRig, at: u64, band: Rect| -> Vec<String> {
+            let f = rig.frame(at, band);
+            f.shown_texts().map(|(text, _, _)| text.to_owned()).collect()
+        };
+        let _ = rig.select(a, false, mid_t + 600_000_000);
+        let labels_a = settled_labels(&mut rig, mid_t + 1_100_000_000, band);
+        let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Fill }, mid_t + 1_200_000_000);
+        let labels_b = settled_labels(&mut rig, mid_t + 1_700_000_000, band);
+        let _ = rig.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }, mid_t + 1_800_000_000);
+        let labels_c = settled_labels(&mut rig, mid_t + 2_300_000_000, band);
+        let _ = rig.s.discard_filter_trial();
+        let _ = rig.publish(mid_t + 2_400_000_000);
+        let only_a: Vec<_> = labels_a.iter().filter(|l| !labels_b.contains(l) && !labels_c.contains(l)).cloned().collect();
+        let only_b: Vec<_> = labels_b.iter().filter(|l| !labels_a.contains(l) && !labels_c.contains(l)).cloned().collect();
+        let only_c: Vec<_> = labels_c.iter().filter(|l| !labels_a.contains(l) && !labels_b.contains(l)).cloned().collect();
+        assert!(!only_a.is_empty() && !only_b.is_empty() && !only_c.is_empty(),
+            "distinct labels for third-switch opacity checks: a={only_a:?} b={only_b:?} c={only_c:?}");
+
+        let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Brush }, mid_t + 2_500_000_000);
+        let _ = rig.select(a, false, mid_t + 2_600_000_000);
+        let _ = rig.settled_bar(mid_t + 3_100_000_000);
+        let early_t0 = mid_t + 3_200_000_000;
+        let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Fill }, early_t0);
+        let early_t1 = early_t0 + 2 * BAR_FRAME_NS;
+        let x_early = incoming_opacity(early_t1 - early_t0);
+        assert!(x_early <= 0.5);
+        let pre_early = rig.frame(early_t1, band);
+        let _ = rig.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }, early_t1);
+        let at_early = rig.frame(early_t1, band);
+        assert_eq!(at_early.faces.len(), 1);
+        assert!(same_rect(at_early.faces[0].0, pre_early.faces[0].0), "x<=0.5 switch has zero rect jump");
+        assert!(only_a.iter().all(|l| at_early.shown_texts().any(|(t, _, o)| t == l && near(o, 1.0 - x_early))),
+            "x<=0.5 keeps a fading out at 1-x: {at_early:?}");
+        assert!(only_b.iter().all(|l| at_early.shown_texts().all(|(t, _, _)| t != l)),
+            "x<=0.5 drops less-visible b: {at_early:?}");
+        assert!(only_c.iter().all(|l| at_early.shown_texts().any(|(t, _, o)| t == l && near(o, x_early))),
+            "x<=0.5 brings c in at x: {at_early:?}");
+
+        let _ = rig.s.discard_filter_trial();
+        let _ = rig.publish(early_t1 + 400_000_000);
+        let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Brush }, early_t1 + 500_000_000);
+        let _ = rig.select(a, false, early_t1 + 600_000_000);
+        let _ = rig.settled_bar(early_t1 + 1_100_000_000);
+        let late_t0 = early_t1 + 1_200_000_000;
+        let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Fill }, late_t0);
+        let late_t1 = late_t0 + 6 * BAR_FRAME_NS;
+        let x_late = incoming_opacity(late_t1 - late_t0);
+        assert!(x_late > 0.5);
+        let pre_late = rig.frame(late_t1, band);
+        let _ = rig.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }, late_t1);
+        let at_late = rig.frame(late_t1, band);
+        assert_eq!(at_late.faces.len(), 1);
+        assert!(same_rect(at_late.faces[0].0, pre_late.faces[0].0), "x>0.5 switch has zero rect jump");
+        assert!(only_b.iter().all(|l| at_late.shown_texts().any(|(t, _, o)| t == l && near(o, x_late))),
+            "x>0.5 promotes b to outgoing at x: {at_late:?}");
+        assert!(only_c.iter().all(|l| at_late.shown_texts().any(|(t, _, o)| t == l && near(o, 1.0 - x_late))),
+            "x>0.5 starts c at 1-x: {at_late:?}");
+        assert!(only_a.iter().all(|l| at_late.shown_texts().all(|(t, _, _)| t != l)),
+            "x>0.5 drops less-visible a: {at_late:?}");
+        let late_dur = ((open as f64) * f64::from(x_late)).round() as u64;
+        let mid_late = rig.frame(late_t1 + late_dur / 2, band);
+        assert_eq!(mid_late.faces.len(), 1);
+        assert_eq!(mid_late.faces[0].2, 1.0);
+        let b_mid = mid_late.shown_texts().find(|(t, _, _)| *t == only_b[0].as_str()).map(|(_, _, o)| o).expect("b still fading out");
+        let c_mid = mid_late.shown_texts().find(|(t, _, _)| *t == only_c[0].as_str()).map(|(_, _, o)| o).expect("c fading in");
+        assert!(b_mid > 0.0 && b_mid < x_late && near(b_mid + c_mid, 1.0), "b fades out as c fades in summing to 1: b={b_mid} c={c_mid}");
+        let done_late = rig.frame(late_t1 + late_dur + BAR_FRAME_NS, band);
+        assert!(only_b.iter().all(|l| done_late.shown_texts().all(|(t, _, _)| t != l)), "b finishes fading out after open*x");
+        assert!(only_c.iter().all(|l| done_late.shown_texts().any(|(t, _, o)| t == l && near(o, 1.0))), "c finishes opaque after open*x");
+
+        let _ = rig.s.discard_filter_trial();
+        let _ = rig.publish(late_t1 + 500_000_000);
+        let _ = rig.dispatch(UiAction::Invoke { command: CommandId::Brush }, late_t1 + 600_000_000);
+        let _ = rig.select(a, false, late_t1 + 700_000_000);
+        let _ = rig.settled_bar(late_t1 + 1_200_000_000);
+        let t0 = late_t1 + 1_300_000_000;
+        let _ = rig.select(b, false, t0);
+        let t1 = t0 + 4 * BAR_FRAME_NS;
+        let pre_c = rig.frame(t1, band);
+        assert_eq!(pre_c.faces.len(), 1);
+        let _ = rig.select(c, false, t1);
+        let at_c = rig.frame(t1, band);
+        assert_eq!(at_c.faces.len(), 1);
+        assert!(same_rect(at_c.faces[0].0, pre_c.faces[0].0), "b->c retarget has zero rect jump");
+        let into = incoming_opacity(t1 - t0);
+        assert!(at_c.shown_texts().all(|(_, _, o)| near(o, 1.0) || near(o, into) || near(o, 1.0 - into)),
+            "mid-crossfade retarget continues cleanly: {at_c:?}");
+
+        let t2 = t0 + open + 3 * BAR_FRAME_NS;
+        let pre_d = rig.frame(t2, band);
+        let _ = rig.select(d, false, t2);
+        let at_d = rig.frame(t2, band);
+        assert_eq!(at_d.faces.len(), 1);
+        assert!(same_rect(at_d.faces[0].0, pre_d.faces[0].0), "c->d retarget has zero rect jump");
+        for cur in (t2..=t2 + 400_000_000).step_by(BAR_FRAME_NS as usize) {
+            let f = rig.frame(cur, band);
+            assert!(matches!(f.faces[..], [(_, _, 1.0, [1.0, 1.0])]), "+{cur}: single opaque face throughout retargets");
+        }
+        let settled = rig.frame(t2 + 400_000_000, band);
+        let last = a11y_bounds(&mut rig.host, "settings-bar").expect("settings bar").1;
+        assert!(same_rect(settled.faces[0].0, last), "only d remains");
+        assert_eq!(rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref()), Some(format!("brush/{d}").as_str()));
+    }
+
+    #[test]
+    fn morphing_bar_keeps_new_controls_live_blocks_canvas_under_surface_updates_a11y_and_respects_reduced_motion() {
         let show = layer_ui::BRUSH_LOADING_SHOW_DELAY_NS;
+        let min_shown = layer_ui::BRUSH_LOADING_MIN_SHOWN_NS;
         let t0 = 1_000_000_000;
         let tap = |rig: &mut BarRig, p: [f32; 2], t: u64| -> Vec<UiAction> {
             let down = rig.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, p, rig.vp, t));
             let up = rig.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, p, rig.vp, t + 1));
             down.into_ui_actions().chain(up.into_ui_actions()).collect()
         };
-        let [a, b] = {
+        let [narrow_b, wide_b] = {
             let mut probe = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
             let bars = settled_bars(&mut probe, &mut 10_000_000);
-            let widest = bars.iter().max_by(|x, y| x.1.width.total_cmp(&y.1.width)).expect("settled bars").0;
-            [bars.iter().map(|bar| bar.0).find(|&id| id != widest).expect("another brush"), widest]
+            let widest = bars.iter().max_by(|x, y| x.1.width.total_cmp(&y.1.width)).expect("widest").0;
+            let narrowest = bars.iter().min_by(|x, y| x.1.width.total_cmp(&y.1.width)).expect("narrowest").0;
+            [narrowest, widest]
         };
         let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
-        let _ = rig.select(a, false, 10_000_000);
-        let old = rig.settled_bar(500_000_000);
-        let band = bar_band(old, rig.vp);
-        let _ = rig.select(b, true, t0);
-        let settings = a11y_bounds(&mut rig.host, "settings-bar").expect("new settings bar").1;
+        let _ = rig.select(narrow_b, false, 10_000_000);
+        let narrow_r = rig.settled_bar(500_000_000);
+        let band = bar_band(narrow_r, rig.vp);
+        let _ = rig.select(wide_b, true, t0);
+        let settings = a11y_bounds(&mut rig.host, "settings-bar").expect("wide settings bar").1;
         let fit = rig.snap.settings_bar_fit.as_ref().clone().expect("settings bar fit");
         let controls: Vec<[f32; 2]> = fit.items.iter().map(|entry| {
             let r = layer_ui_kit::bounds_to_rect(entry.bounds).translate(settings.x, settings.y);
-            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+            center(r)
         }).collect();
         let owned_by_bar = |hits: &[Option<String>]| hits.iter().map(|h| h.as_deref().is_some_and(|h| h.contains("SettingsBar"))).collect::<Vec<_>>();
-        let swapping = rig.frame(t0 + 30_000_000, band);
-        assert!(swapping.texts.iter().any(|(_, _, opacity, _)| *opacity < 1.0), "the old and new settings crossfade: {swapping:?}");
-        let beneath: Vec<_> = controls.iter().copied().filter(|&p| old.contains(p)).collect();
-        assert!(!beneath.is_empty() && owned_by_bar(&rig.host.hit_probe(&beneath)).iter().all(|&owned| owned), "the new settings take input under the retiring ones");
-        let edited = tap(&mut rig, beneath[0], t0 + 31_000_000);
-        assert!(edited.iter().any(|a| matches!(a, UiAction::Control { .. })), "a tap on the new settings under the retiring ones edits them: {edited:?}");
+
+        let growing = rig.frame(t0 + BAR_FRAME_NS, band);
+        assert_eq!(growing.faces.len(), 1);
+        let grow_sample = growing.faces[0].0;
+        assert!(grow_sample.width < settings.width - 10.0, "bar is mid-growth: {grow_sample:?} -> {settings:?}");
+        let grow_built = rig.build(t0 + BAR_FRAME_NS);
+        let grow_wing = [settings.x + 6.0, settings.y + settings.height * 0.5];
+        assert!(!grow_sample.contains(grow_wing) && settings.contains(grow_wing), "wing lies inside destination but outside current growing surface");
+        assert!(grow_built.scene.hit_regions.opaque_at(grow_wing), "growing bar blocks canvas over destination rect");
+        let far_outside = [settings.x - 20.0, settings.y + settings.height * 0.5];
+        assert!(!grow_built.scene.hit_regions.opaque_at(far_outside), "points outside sample U destination reach canvas");
+        assert!(owned_by_bar(&rig.host.hit_probe(&controls)).iter().all(|&owned| owned), "new controls are live from frame 0");
+        let edited = tap(&mut rig, controls[0], t0 + BAR_FRAME_NS + 1_000_000);
+        assert!(edited.iter().any(|a| matches!(a, UiAction::Control { .. })), "tapping new control mid-morph edits it: {edited:?}");
 
         let _ = rig.frame(t0 + show, band);
-        let crossfade = rig.frame(t0 + show + 30_000_000, band);
-        assert!(crossfade.faces.len() == 2 && crossfade.loading.is_some_and(|o| o < 1.0), "settings and loading crossfade: {crossfade:?}");
-        let loading = a11y_bounds(&mut rig.host, "brush-loading-bar").expect("loading face").1;
-        assert!(a11y_bounds(&mut rig.host, "settings-bar").is_none(), "the retiring settings leave the accessibility tree");
-        let outside: Vec<_> = controls.into_iter().filter(|p| !loading.expand(4.0).contains(*p)).collect();
-        assert!(!outside.is_empty(), "some settings controls lie outside the loading face");
-        assert!(owned_by_bar(&rig.host.hit_probe(&outside)).iter().all(|&owned| !owned), "the retiring settings take no input");
-        let retiring = rig.build(t0 + show + 30_000_000);
-        assert!(outside.iter().all(|&p| retiring.scene.hit_regions.opaque_at(p)), "a press on the retiring settings never reaches the canvas");
-        for (i, &p) in outside.iter().enumerate() {
-            let actions = tap(&mut rig, p, t0 + show + 40_000_000 + i as u64 * 2);
-            assert!(actions.is_empty(), "a tap on a retiring control does nothing: {actions:?}");
+        let shrinking = rig.frame(t0 + show + 3 * BAR_FRAME_NS, band);
+        assert_eq!(shrinking.faces.len(), 1);
+        let shrink_sample = shrinking.faces[0].0;
+        let loading = a11y_bounds(&mut rig.host, "brush-loading-bar").expect("loading a11y").1;
+        assert!(a11y_bounds(&mut rig.host, "settings-bar").is_none(), "retiring settings leave the a11y tree");
+        assert!(shrink_sample.width < settings.width - 12.0 && shrink_sample.width > loading.width + 12.0,
+            "bar is mid-shrink: {settings:?} -> {shrink_sample:?} -> {loading:?}");
+        let shrink_built = rig.build(t0 + show + 3 * BAR_FRAME_NS);
+        let still_under = [shrink_sample.x + 4.0, shrink_sample.y + shrink_sample.height * 0.5];
+        let uncovered = [settings.x + 4.0, settings.y + settings.height * 0.5];
+        assert!(shrink_sample.contains(still_under) && !loading.contains(still_under));
+        assert!(settings.contains(uncovered) && !shrink_sample.contains(uncovered));
+        assert!(shrink_built.scene.hit_regions.opaque_at(still_under), "shrinking bar blocks canvas under current surface");
+        assert!(!shrink_built.scene.hit_regions.opaque_at(uncovered), "shrinking bar yields exterior points to canvas immediately");
+        let retiring_controls: Vec<_> = controls.iter().copied().filter(|p| !loading.expand(4.0).contains(*p)).collect();
+        assert!(!retiring_controls.is_empty());
+        assert!(owned_by_bar(&rig.host.hit_probe(&retiring_controls)).iter().all(|&owned| !owned), "retiring controls take no input");
+        for (i, &p) in retiring_controls.iter().enumerate() {
+            assert!(tap(&mut rig, p, t0 + show + 3 * BAR_FRAME_NS + 2_000_000 + i as u64 * 2).is_empty(), "retiring control tap does nothing");
         }
-        let _ = rig.frame(t0 + show + swap_ns(settings, loading), band);
-        let faded = rig.build(t0 + show + swap_ns(settings, loading));
-        assert!(outside.iter().all(|&p| !faded.scene.hit_regions.opaque_at(p)), "once the retiring settings fade out the canvas takes the press");
+
+        rig.s.renderer_mut().unready = false;
+        let _ = rig.publish(t0 + show + min_shown - 50_000_000);
+        let back_t = t0 + show + min_shown;
+        let _ = rig.frame(back_t, band);
+        let regrow = rig.frame(back_t + BAR_FRAME_NS, band);
+        assert!(regrow.faces[0].0.width < settings.width - 10.0);
+        let regrow_built = rig.build(back_t + BAR_FRAME_NS);
+        assert!(regrow_built.scene.hit_regions.opaque_at(grow_wing), "loading->settings growth blocks full destination rect");
 
         let mut reduced = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, true);
-        let _ = reduced.select(a, false, 10_000_000);
-        let band = bar_band(reduced.settled_bar(500_000_000), reduced.vp);
-        let _ = reduced.select(b, true, t0);
-        let swapped = reduced.frame(t0, band);
-        assert!(matches!(swapped.faces[..], [(r, 1.0)] if same_rect(r, settings)), "reduced motion swaps settings at once: {swapped:?}");
-        let revealed = reduced.frame(t0 + show, band);
-        assert!(matches!(revealed.faces[..], [(_, 1.0)]) && revealed.loading == Some(1.0), "reduced motion shows loading at once: {revealed:?}");
+        let _ = reduced.select(narrow_b, false, 10_000_000);
+        let rband = bar_band(reduced.settled_bar(500_000_000), reduced.vp);
+        let _ = reduced.select(wide_b, true, t0);
+        let swapped = reduced.frame(t0, rband);
+        assert!(matches!(swapped.faces[..], [(r, _, 1.0, [1.0, 1.0])] if same_rect(r, settings)), "reduced motion swaps in one frame");
+        let revealed = reduced.frame(t0 + show, rband);
+        assert!(matches!(revealed.faces[..], [(_, _, 1.0, [1.0, 1.0])]) && revealed.loading == Some(1.0), "reduced motion shows loading in one frame");
     }
 
     #[test]
-    fn rapid_brush_changes_keep_the_glass_opaque_and_end_on_the_last_brush() {
-        let open = layer_ui_kit::CAPY_METRICS.motion.popup().open.as_nanos() as u64;
-        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
-        let [a, b, c, d, ..] = rig.brushes()[..] else { panic!("four brushes") };
-        let _ = rig.select(a, false, 10_000_000);
-        let rest = rig.settled_bar(500_000_000);
-        let band = bar_band(rest, rig.vp);
-        let check = |rig: &mut BarRig, from: u64, to: u64| for t in (from..=to).step_by(BAR_FRAME_NS as usize) {
-            let frame = rig.frame(t, band);
-            assert!(frame.faces.len() <= 2 && frame.coverage(center(rest)) >= 0.999, "+{t}: no stale face stays and the glass never thins: {frame:?}");
+    fn settled_bars_match_fresh_render_in_light_and_dark_on_desktop_and_phone() {
+        let extract_bar = |built: &crate::BuiltScene, band: Rect| -> Vec<String> {
+            let scene = &built.scene;
+            scene.display_list.commands.iter().filter_map(|cmd| {
+                let world = cmd.world_bounds(&scene.transforms);
+                if world.is_empty() || band.intersect(world).is_empty() {
+                    return None;
+                }
+                let op = scene.effects.effective_opacity(cmd.effect());
+                let scale = scene.transforms.world_scale(cmd.transform());
+                let mut clips = Vec::new();
+                let mut c = cmd.clip();
+                while let Some(id) = c {
+                    let Some(node) = scene.clips.get(id) else { break };
+                    clips.push((node.rect.to_array().map(f32::to_bits), node.radii.0.map(f32::to_bits), node.shape));
+                    c = node.parent;
+                }
+                let mut normalized = cmd.clone();
+                let (tx, clip, eff) = normalized.properties_mut();
+                (*tx, *clip, *eff) = (ctk_scene::TransformId::ROOT, None, ctk_scene::EffectId::ROOT);
+                Some(format!("{normalized:?}@{:?}x{:?}@{:?}#{clips:?}", world.to_array().map(f32::to_bits), scale.map(f32::to_bits), op.to_bits()))
+            }).collect()
         };
-        let t0 = 1_000_000_000;
-        let _ = rig.select(b, false, t0);
-        let t1 = t0 + 4 * BAR_FRAME_NS;
-        check(&mut rig, t0, t1);
-        let _ = rig.select(c, false, t1);
-        let into = incoming_opacity(t1 - t0);
-        let switched = rig.frame(t1, band);
-        assert!(switched.shown_texts().all(|(_, _, o)| near(o, 1.0) || near(o, into) || near(o, 1.0 - into)),
-            "a change while b fades in fades c in from where b was: {switched:?}");
-        let t2 = t0 + open + 3 * BAR_FRAME_NS;
-        check(&mut rig, t1, t2);
-        let _ = rig.select(d, false, t2);
-        let restarted = rig.frame(t2, band);
-        assert!(restarted.shown_texts().all(|(_, _, o)| o == 1.0), "a later change starts d from the settled settings: {restarted:?}");
-        check(&mut rig, t2, t2 + 400_000_000);
-        let settled = rig.frame(t2 + 400_000_000, band);
-        let last = a11y_bounds(&mut rig.host, "settings-bar").expect("settings bar").1;
-        assert!(matches!(settled.faces[..], [(r, 1.0)] if same_rect(r, last)), "only d's settings remain: {settled:?}");
-        assert_eq!(rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref()), Some(format!("brush/{d}").as_str()));
-    }
 
-    #[test]
-    fn a_brush_switch_with_the_same_bar_width_keeps_the_bar_and_the_shared_settings_still_and_crossfades_the_rest() {
-        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
-        let mut t = 10_000_000;
-        let bars = settled_bars(&mut rig, &mut t);
-        let settled_texts = |rig: &mut BarRig, id: u32, t: u64| {
-            let _ = rig.select(id, false, t);
-            let bar = rig.settled_bar(t + 500_000_000);
-            let frame = rig.frame(t + 500_000_000, bar_band(bar, rig.vp));
-            (bar, frame.texts[0].3, frame.shown_texts().map(|(text, rect, _)| (text.to_owned(), rect)).collect::<Vec<_>>())
-        };
-        let (b, bar, rest, old_texts, new_texts) = bars.windows(2).filter(|w| same_rect(w[0].1, w[1].1)).find_map(|w| {
-            t += 2_000_000_000;
-            let (_, _, new_texts) = settled_texts(&mut rig, w[1].0, t);
-            let (bar, rest, old_texts) = settled_texts(&mut rig, w[0].0, t + 1_000_000_000);
-            let shared = old_texts.iter().filter(|text| new_texts.contains(text)).count();
-            (shared > 0 && shared < new_texts.len()).then_some((w[1].0, bar, rest, old_texts, new_texts))
-        }).expect("two brushes with the same settings layout that share some settings and differ in others");
-        let shared: Vec<_> = old_texts.iter().filter(|text| new_texts.contains(text)).collect();
-        let band = bar_band(bar, rig.vp);
-        let t0 = t + 3_000_000_000;
-        let _ = rig.select(b, false, t0);
-        for elapsed in (0..=swap_ns(bar, bar) + 2 * BAR_FRAME_NS).step_by(BAR_FRAME_NS as usize / 2) {
-            let frame = rig.frame(t0 + elapsed, band);
-            assert!(frame.coverage(center(bar)) >= 0.999, "+{elapsed}: the bar's glass never thins: {frame:?}");
-            assert!(matches!(frame.worlds[..], [(r, [1.0, 1.0])] if same_rect(r, bar)), "+{elapsed}: one surface stays in place: {frame:?}");
-            assert!(frame.texts.iter().all(|text| text.3 == rest), "+{elapsed}: the settings neither scale nor move: {frame:?}");
-            assert!(frame.surfaces_first, "+{elapsed}: the surface is painted beneath both settings: {frame:?}");
-            assert_swapping(&frame, bar, bar, elapsed, &format!("+{elapsed}"));
-            for (text, rect) in &shared {
-                let shown: Vec<_> = frame.shown_texts().filter(|(t, r, _)| t == text && same_rect(*r, *rect)).map(|(_, _, o)| o).collect();
-                assert_eq!(shown, [1.0], "+{elapsed}: {text:?}, shown by both brushes, stays drawn once at full strength");
-            }
-        }
-    }
+        for (label, platform, vp) in [
+            ("desktop", Platform::Gtk, [1400.0f32, 900.0]),
+            ("phone", Platform::Android, [390.0, 844.0]),
+        ] {
+            for dark in [false, true] {
+                let mut morphed = BarRig::new_for(platform, vp, true, layer_ui::SettingsBarPosition::BottomCenter, dark, false);
+                let _ = morphed.publish(10_000_000);
+                let brushes = morphed.brushes();
+                let target_brush = brushes[0];
+                let _ = morphed.select(target_brush, false, 100_000_000);
+                let brush_r = morphed.settled_bar(600_000_000);
+                let brush_band = bar_band(brush_r, vp);
+                let morphed_brush = extract_bar(&morphed.build(600_000_000), brush_band);
 
-    #[test]
-    fn a_brush_switch_to_another_bar_width_keeps_the_overlap_opaque_and_scales_the_new_bar_in() {
-        let enter_scale = layer_ui_kit::CAPY_METRICS.motion.popup().scale;
-        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
-        let mut t = 10_000_000;
-        let bars = settled_bars(&mut rig, &mut t);
-        let (a, b) = bars.windows(2).find_map(|w| ((w[0].1.width - w[1].1.width).abs() > 40.0).then_some((w[0].0, w[1].0))).expect("two brushes with different bar widths");
-        let _ = rig.select(a, false, t);
-        let old = rig.settled_bar(t + 500_000_000);
-        let band = bar_band(old, rig.vp);
-        let t0 = t + 1_000_000_000;
-        let _ = rig.select(b, false, t0);
-        let new = a11y_bounds(&mut rig.host, "settings-bar").expect("new settings bar").1;
-        let overlap = center(old.intersect(new));
-        for elapsed in (0..=swap_ns(old, new) + 2 * BAR_FRAME_NS).step_by(BAR_FRAME_NS as usize / 2) {
-            let frame = rig.frame(t0 + elapsed, band);
-            if elapsed == 0 {
-                assert!(matches!(frame.worlds[..], [(_, [1.0, 1.0]), (_, s)] if s == [enter_scale; 2]), "the new bar starts at the menu's enter scale: {frame:?}");
+                let mut fresh = BarRig::new_for(platform, vp, true, layer_ui::SettingsBarPosition::BottomCenter, dark, true);
+                let _ = fresh.select(target_brush, false, 100_000_000);
+                let fresh_brush = extract_bar(&fresh.build(600_000_000), brush_band);
+                assert!(!fresh_brush.is_empty(), "{label} dark={dark}: brush bar commands non-empty");
+                assert_eq!(morphed_brush, fresh_brush, "{label} dark={dark}: settled brush bar matches fresh render");
+
+                let _ = morphed.dispatch(UiAction::Invoke { command: CommandId::Fill }, 700_000_000);
+                let fill_r = morphed.settled_bar(950_000_000);
+                let fill_band = bar_band(fill_r, vp);
+                let morphed_fill = extract_bar(&morphed.build(950_000_000), fill_band);
+                let _ = fresh.dispatch(UiAction::Invoke { command: CommandId::Fill }, 700_000_000);
+                let fresh_fill = extract_bar(&fresh.build(950_000_000), fill_band);
+                assert!(!fresh_fill.is_empty(), "{label} dark={dark}: tool bar commands non-empty");
+                assert_eq!(morphed_fill, fresh_fill, "{label} dark={dark}: settled tool bar matches fresh render");
+
+                let _ = morphed.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "levels".into() } }, 1_000_000_000);
+                let levels_r = morphed.settled_bar(1_500_000_000);
+                let levels_band = bar_band(levels_r, vp);
+                let morphed_levels = extract_bar(&morphed.build(1_500_000_000), levels_band);
+                let _ = fresh.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "levels".into() } }, 1_000_000_000);
+                let fresh_levels = extract_bar(&fresh.build(1_500_000_000), levels_band);
+                assert!(!fresh_levels.is_empty(), "{label} dark={dark}: levels filter bar non-empty");
+                assert_eq!(morphed_levels, fresh_levels, "{label} dark={dark}: settled levels filter bar matches fresh render");
+
+                let _ = morphed.s.discard_filter_trial();
+                let _ = morphed.publish(2_000_000_000);
+                let _ = morphed.settled_bar(2_500_000_000);
+                let _ = fresh.s.discard_filter_trial();
+                let _ = fresh.publish(2_000_000_000);
+                let _ = fresh.settled_bar(2_500_000_000);
+                let _ = morphed.dispatch(UiAction::Invoke { command: CommandId::Brush }, 2_600_000_000);
+                let _ = morphed.settled_bar(2_900_000_000);
+                let _ = fresh.dispatch(UiAction::Invoke { command: CommandId::Brush }, 2_600_000_000);
+                let _ = fresh.settled_bar(2_900_000_000);
+
+                let show = layer_ui::BRUSH_LOADING_SHOW_DELAY_NS;
+                morphed.s.renderer_mut().unready = true;
+                let _ = morphed.publish(3_000_000_000);
+                let _ = morphed.host.tick_timers(3_000_000_000 + show);
+                let _ = morphed.build(3_000_000_000 + show);
+                let morphed_load_built = morphed.build(3_000_000_000 + show + 400_000_000);
+                let (_, load_r) = a11y_bounds(&mut morphed.host, "brush-loading-bar").expect("settled loading bar");
+                let load_band = bar_band(load_r, vp);
+
+                fresh.s.renderer_mut().unready = true;
+                let _ = fresh.publish(3_000_000_000);
+                let _ = fresh.host.tick_timers(3_000_000_000 + show);
+                let fresh_load_built = fresh.build(3_000_000_000 + show + 400_000_000);
+                let morphed_load = extract_bar(&morphed_load_built, load_band);
+                let fresh_load = extract_bar(&fresh_load_built, load_band);
+                assert!(!fresh_load.is_empty(), "{label} dark={dark}: loading bar non-empty");
+                assert_eq!(morphed_load, fresh_load, "{label} dark={dark}: settled loading bar matches fresh render");
             }
-            assert!(frame.coverage(overlap) >= 0.999, "+{elapsed}: the glass never thins where the bars overlap: {frame:?}");
-            assert!(frame.surfaces_first, "+{elapsed}: both surfaces are painted beneath both settings: {frame:?}");
-            assert_swapping(&frame, old, new, elapsed, &format!("+{elapsed}"));
         }
     }
 

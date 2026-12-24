@@ -1166,9 +1166,17 @@ pub fn canvas_bar_editor_opener(bar: Option<Rect>, viewport: [f32; 2]) -> Rect {
     )
 }
 
-pub fn paint_canvas_bar_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
-    header_pill(ctx, theme, CapySurface::HeaderWorkspaces, rect, Radii::uniform(rect.height.min(CANVAS_BAR_HEIGHT) * 0.5));
+pub fn canvas_bar_surface_radius(rect: Rect) -> f32 {
+    rect.height.min(CANVAS_BAR_HEIGHT) * 0.5
+}
+
+pub fn paint_canvas_bar_surface_with_radius<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radius: f32) {
+    header_pill(ctx, theme, CapySurface::HeaderWorkspaces, rect, Radii::uniform(radius));
     ctx.record_damage(rect);
+}
+
+pub fn paint_canvas_bar_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
+    paint_canvas_bar_surface_with_radius(ctx, theme, rect, canvas_bar_surface_radius(rect));
 }
 
 pub fn brush_loading_bar_size(label: &str, theme: &CapyTheme, with_progress: bool) -> [f32; 2] {

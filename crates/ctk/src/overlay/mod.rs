@@ -1,5 +1,4 @@
 pub mod dialog;
-mod face_swap;
 mod fade;
 pub mod group;
 pub mod inline_nav;
@@ -7,6 +6,7 @@ pub mod menu;
 pub mod popover;
 pub mod shared_element;
 pub mod stack;
+mod surface_morph;
 pub mod toast;
 pub mod tooltip;
 
@@ -21,7 +21,7 @@ pub use dialog::{
     DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageSlideClock, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, SearchResultsScroll,
     dialog_key,
 };
-pub use face_swap::{FaceSwap, SwapFace};
+pub use surface_morph::{MorphFace, MorphSample, RectMorph, SurfaceMorph};
 pub use fade::PopupFade;
 pub use group::{PopupGroup, PopupTrigger, TriggerPress};
 pub use inline_nav::{InlineMenuKey, InlineMenuNav};

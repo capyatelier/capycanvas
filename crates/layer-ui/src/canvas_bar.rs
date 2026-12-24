@@ -1325,18 +1325,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn settings_bar_source(&self) -> Option<settings::SettingsBarSource> {
-        self.settings_bar_source_inner(false)
-    }
-
-    fn settings_bar_source_inner(&self, ignore_bar_toggle: bool) -> Option<settings::SettingsBarSource> {
         if let Some(filter) = self.filter_settings_bar() {
             return Some(filter);
         }
-        if !ignore_bar_toggle && !self.tool_settings_bar_shown() {
+        if !self.tool_settings_bar_shown() {
             return None;
         }
-        let phone = self.phone_layout().is_some()
-            || (ignore_bar_toggle && self.state.phone.platform.is_some_and(|p| p.presents_phone_layout()));
+        let phone = self.phone_layout().is_some();
         if (self.state.workspace.layout.fixed_settings() || phone)
             && let Some((key, entries)) = self.state.settings_bar_items()
         {
@@ -1403,27 +1398,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 0
             };
-            let next_ref = (!suppressed
-                && self.state.phone.platform.is_some_and(|p| p.presents_phone_layout()))
-                .then(|| self.settings_bar_source_inner(true))
-                .flatten()
-                .map(|source| Box::new(CanvasBarView {
-                    context: CanvasBarContext { generation: 0, kind: CanvasBarKind::Settings },
-                    key: Some(source.key.into()),
-                    label: Some(source.label),
-                    items: source.items,
-                    entries: source.entries,
-                    completion: source.completion,
-                    resettable: source.resettable,
-                    placement: CanvasBarPlacement::BottomEdge,
-                    anchor: None,
-                }));
-            let ref_changed = if self.state.phone.settings_bar_reference != next_ref {
-                self.state.phone.settings_bar_reference = next_ref;
-                regions::LAYOUT
-            } else {
-                0
-            };
             let removed = self.state.settings_bar.take().is_some();
             if removed {
                 if self.state.phone.sheet == Some(crate::PhoneSheetKind::SettingsBar) {
@@ -1433,9 +1407,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 retired |= self.invalidate_controls(control_offers::SurfaceMask::SETTINGS_BAR);
                 self.sync_phone_bound_sliders();
             }
-            return retired | ref_changed | if removed { regions::SETTINGS_BAR } else { 0 };
+            return retired | if removed { regions::SETTINGS_BAR } else { 0 };
         };
-        let ref_cleared = if self.state.phone.settings_bar_reference.take().is_some() { regions::LAYOUT } else { 0 };
         let mut trial = FilterBarKey::from_trial(self);
         let mut measure_hash = settings_measure_hash(source.items.iter().chain(&source.completion));
         let key_same = self.canvas_bar.settings_key.as_ref().is_some_and(|prev| {
@@ -1492,7 +1465,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && bar.completion == source.completion
                 && bar.resettable == source.resettable
         }) {
-            return retired | ref_cleared;
+            return retired;
         }
         self.state.settings_bar = Some(CanvasBarView {
             context,
@@ -1507,7 +1480,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         self.sync_bar_offers(CanvasBarSlot::Settings);
         self.sync_phone_bound_sliders();
-        retired | ref_cleared | regions::SETTINGS_BAR
+        retired | regions::SETTINGS_BAR
     }
 
     pub fn brush_loading(&self) -> Option<BrushLoadingView> {

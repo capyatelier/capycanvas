@@ -279,8 +279,6 @@ pub struct PhoneState {
     #[serde(skip)]
     pub(crate) workspace_switch_seq: u64,
     #[serde(skip)]
-    pub settings_bar_reference: Option<Box<crate::CanvasBarView>>,
-    #[serde(skip)]
     pub(crate) bound_sliders: Option<[bool; 2]>,
 }
 
@@ -349,8 +347,6 @@ pub struct PhoneBarView {
     pub capy: std::sync::Arc<str>,
     pub menu: std::sync::Arc<str>,
     pub tool_settings_bar: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings_bar_reference: Option<Box<crate::CanvasBarView>>,
 }
 
 pub(crate) fn slider_fills(tool_settings: &[crate::ToolSetting], diameter: f32, opacity: f32) -> [f32; 2] {
@@ -387,16 +383,12 @@ impl crate::UiState {
         let grid = self.effective_phone_grid();
         let tiles = self.phone_tiles_for_grid(&grid);
         let tools = tiles.iter().filter_map(|tile| tile.tile.clone()).collect();
-        let settings_bar_reference = self.settings_bar.is_none()
-            .then(|| self.phone.settings_bar_reference.clone())
-            .flatten();
         Some(PhoneBarView {
             tiles,
             tools,
             capy: self.localization.text(crate::MessageId::WORKSPACE_HEADER_CAPY),
             menu: self.localization.text(crate::MessageId::MENU_MAIN_MENU),
             tool_settings_bar: grid.tool_settings_bar,
-            settings_bar_reference,
         })
     }
 

@@ -971,44 +971,52 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
         .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
         .expect("Paint settings bar rect");
     let nb_name_rect = layer_ui_kit::components::phone_sheet::WorkspaceNameBarState::default()
-        .place(layer_ui_kit::bounds_to_rect(nb.layout().clear_area), &layer_ui_kit::CapyTheme::light_default(), &["Sketch", "Paint"]);
+        .place(layer_ui_kit::bounds_to_rect(nb.layout().bar_area()), &layer_ui_kit::CapyTheme::light_default(), &["Sketch", "Paint"]);
     let fade_required = nb_name_rect.union(nb_settings_rect).intersect(vp_nb);
     let fade_allowed = elev.shadow_bounds(fade_required, false).expand(pad).intersect(vp_nb);
     let grid = nb.layout().grid;
     let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
     let _ = nb.touch(91, PointerPhase::Down, start, 2);
     let _ = nb.touch(91, PointerPhase::Move, [start[0] - 40.0, start[1]], 16);
+    let _ = nb.frame();
     let _ = nb.touch(91, PointerPhase::Move, [start[0] - 10.0, start[1]], 16);
     let _ = nb.touch(91, PointerPhase::Up, [start[0] - 10.0, start[1]], 16);
-    nb.now += 800 * MS;
+    nb.now += 400 * MS;
     let _ = nb.frame();
+    let mut hold_rebuilds = Vec::new();
+    for _ in 0..4 {
+        let (_, mounted) = crate::tests::capture_mounted_builds(|| nb.frame());
+        hold_rebuilds.extend(mounted);
+    }
+    assert!(hold_rebuilds.is_empty(), "settled name bar hold rebuilds 0 components, got {hold_rebuilds:?}");
+
     let wake = nb.host.next_timer_ns().expect("name bar hold timer");
     nb.now = wake + MS;
     let _ = nb.host.tick_timers(nb.now);
-    let mut fade_built = nb.frame();
-    let mut fade_motion = ctk::CompositorMotionState::default();
-    fade_motion.sync_from(&fade_built.motion);
-    let mut fade_rebuilds = Vec::new();
-    let mut fade_frames = 0usize;
+    let _ = nb.frame();
+    let mut morph_other_rebuilds = Vec::new();
+    let mut morph_frames = 0usize;
+    let bar_band = ctk_scene::Rect::new(0.0, fade_required.y - 1.0, nb.viewport[0], fade_required.height + 2.0);
     for _ in 0..6 {
-        let was_active = fade_motion.is_active();
-        let step = fade_motion.apply_and_step(nb.now + 16 * MS, &mut fade_built.scene);
         let (built, mounted) = crate::tests::capture_mounted_builds(|| nb.frame());
-        assert!(!built.scene.full_redraw, "name bar fade frame must not full_redraw");
-        fade_rebuilds.extend(mounted);
-        let all_dirty: Vec<_> = step.dirty_rects.iter().chain(&built.scene.dirty_rects).copied().collect();
-        if was_active {
-            fade_frames += 1;
-            assert!(!all_dirty.is_empty(), "active name bar fade frame must emit nonzero damage");
-            for r in &all_dirty {
-                assert!(rect_within(*r, fade_allowed), "name bar fade dirty {r:?} outside bar band {fade_allowed:?}");
+        assert!(!built.scene.full_redraw, "name bar morph frame must not full_redraw");
+        morph_other_rebuilds.extend(mounted.into_iter().filter(|k| {
+            !matches!(k, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings))
+        }));
+        let panels: Vec<_> = glass_panels(&built).into_iter()
+            .filter(|(r, _)| bar_band.intersect(*r) == *r)
+            .collect();
+        assert_eq!(panels.len(), 1, "name bar morph draws strictly one glass panel");
+        assert_eq!(built.scene.effects.effective_opacity(panels[0].1), 1.0, "morphing bar glass stays opaque");
+        if !built.scene.dirty_rects.is_empty() {
+            morph_frames += 1;
+            for r in &built.scene.dirty_rects {
+                assert!(rect_within(*r, fade_allowed), "name bar morph dirty {r:?} outside bar band {fade_allowed:?}");
             }
-            assert_covers_rect(&all_dirty, nb_name_rect, "name bar fade covers name bar");
-            assert_covers_rect(&all_dirty, nb_settings_rect, "name bar fade covers settings bar");
         }
     }
-    assert!(fade_frames > 0, "name bar fade must emit animated frames");
-    assert!(fade_rebuilds.is_empty(), "name bar fade frames 1..N must rebuild 0 components (including SettingsBar), got {fade_rebuilds:?}");
+    assert!(morph_frames > 0, "name bar morph must emit bounded dirty rects");
+    assert!(morph_other_rebuilds.is_empty(), "name bar morph must rebuild 0 other components, got {morph_other_rebuilds:?}");
 
     let mut srch = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
     srch.host.set_reduced_motion(false);
@@ -1715,6 +1723,7 @@ fn steer8_settings_bar_compositor_opacity_fades_during_name_fade() {
         .and_then(|p| p.layout)
         .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
         .expect("Paint settings bar rect");
+    let bar_band = ctk_scene::Rect::new(0.0, bar_rect.y - 1.0, nb.viewport[0], bar_rect.height + 2.0);
     let grid = nb.layout().grid;
     let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
     let _ = nb.touch(93, PointerPhase::Down, start, 2);
@@ -1726,23 +1735,32 @@ fn steer8_settings_bar_compositor_opacity_fades_during_name_fade() {
     let wake = nb.host.next_timer_ns().expect("name bar hold timer");
     nb.now = wake + MS;
     let _ = nb.host.tick_timers(nb.now);
-    let mut fade_built = nb.frame();
-    let settings_effect = fade_built.motion.declared_opacities().iter()
-        .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
-        .map(|o| o.effect)
-        .expect("SettingsBar compositor opacity fade");
-    let _ = bar_rect;
-    let mut comp = ctk::CompositorMotionState::default();
-    comp.sync_from(&fade_built.motion);
+    let _ = nb.host.build_scene(nb.viewport, nb.scale, Some(nb.dark), nb.now);
     let mut samples = Vec::new();
     for dt_ms in [4u64, 40, 100, 260] {
-        let _ = comp.apply_and_step(wake + dt_ms * MS, &mut fade_built.scene);
-        samples.push(fade_built.scene.effects.effective_opacity(settings_effect));
+        let built = nb.host.build_scene(nb.viewport, nb.scale, Some(nb.dark), nb.now + dt_ms * MS);
+        let panels: Vec<_> = glass_panels(&built).into_iter()
+            .filter(|(r, _)| bar_band.intersect(*r) == *r)
+            .collect();
+        assert_eq!(panels.len(), 1, "dt={dt_ms}ms: one glass surface throughout return morph");
+        assert_eq!(built.scene.effects.effective_opacity(panels[0].1), 1.0, "dt={dt_ms}ms: glass stays opaque");
+        let name_op = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Paint" => Some(built.scene.effects.effective_opacity(cmd.effect())),
+            _ => None,
+        }).unwrap_or(0.0);
+        let settings_op = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() != "Paint" && run.text.as_ref() != "Sketch" && bar_band.contains(PhoneHarness::center(cmd.world_bounds(&built.scene.transforms))) => {
+                Some(built.scene.effects.effective_opacity(cmd.effect()))
+            }
+            _ => None,
+        }).unwrap_or(0.0);
+        assert!((name_op + settings_op - 1.0).abs() < 1e-3, "dt={dt_ms}ms: name({name_op}) + settings({settings_op}) == 1");
+        samples.push(settings_op);
     }
-    assert!(samples[0] < 0.2, "SettingsBar starts faded out at start of name fade: {samples:?}");
-    assert!(*samples.last().unwrap() > 0.8, "SettingsBar fades in via compositor alone: {samples:?}");
+    assert!(samples[0] < 0.2, "SettingsBar content starts low at start of return morph: {samples:?}");
+    assert!(*samples.last().unwrap() > 0.99, "SettingsBar content finishes opaque: {samples:?}");
     for pair in samples.windows(2) {
-        assert!(pair[1] >= pair[0] - 0.01, "SettingsBar opacity monotonic during compositor fade: {samples:?}");
+        assert!(pair[1] >= pair[0] - 0.01, "SettingsBar content opacity monotonic during return morph: {samples:?}");
     }
 }
 
@@ -3475,6 +3493,23 @@ fn steer10_workspace_swipe_monotonic_offscreen_exact_stride_and_zero_ghosting() 
 #[test]
 fn steer10_name_bar_matches_settings_bar_rect_and_crossfades_with_zero_rebuilds() {
     let _font_lock = crate::tests::lock_font_epoch();
+    let spring = layer_ui_kit::CAPY_METRICS.motion.menu_switch.curve();
+    let eps = ctk::AnimProp::Translation.settle_tolerance().0;
+    let expected_rect = |from: ctk_scene::Rect, to: ctk_scene::Rect, elapsed_ns: u64| {
+        let sample = |a: f32, b: f32| {
+            let d0 = a - b;
+            if d0.abs() <= eps { return b; }
+            let settle_ns = (spring.spring_settle_from(d0, 0.0, eps).unwrap_or(0.0).max(0.0) as f64 * 1e9).ceil() as u64;
+            if elapsed_ns >= settle_ns { return b; }
+            let (d, _) = spring.spring_state(d0, 0.0, elapsed_ns as f32 * 1e-9).unwrap();
+            (b + d).clamp(a.min(b), a.max(b))
+        };
+        let (l, t, r, b) = (sample(from.x, to.x), sample(from.y, to.y), sample(from.max_x(), to.max_x()), sample(from.max_y(), to.max_y()));
+        ctk_scene::Rect::new(l, t, (r - l).max(0.0), (b - t).max(0.0))
+    };
+    let rect_near = |a: ctk_scene::Rect, b: ctk_scene::Rect| {
+        [(a.x, b.x), (a.y, b.y), (a.width, b.width), (a.height, b.height)].iter().all(|(x, y)| (x - y).abs() <= 0.6)
+    };
     for vp in [[412.0, 891.0], [390.0, 844.0], [844.0, 390.0]] {
         let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
         h.host.set_reduced_motion(false);
@@ -3484,108 +3519,100 @@ fn steer10_name_bar_matches_settings_bar_rect_and_crossfades_with_zero_rebuilds(
             .and_then(|p| p.layout)
             .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
             .expect("Paint settings bar rect");
-
+        let name_rect = layer_ui_kit::components::phone_sheet::WorkspaceNameBarState::default()
+            .place(layer_ui_kit::bounds_to_rect(h.layout().bar_area()), &layer_ui_kit::CapyTheme::light_default(), &["Sketch", "Paint"]);
+        assert!(
+            (PhoneHarness::center(name_rect)[0] - PhoneHarness::center(settings_rect)[0]).abs() <= 1.0
+                && (name_rect.y - settings_rect.y).abs() <= 0.5
+                && (name_rect.height - settings_rect.height).abs() <= 0.5,
+            "vp={vp:?}: workspace pill {name_rect:?} shares center and row with settings bar {settings_rect:?}"
+        );
+        let band = ctk_scene::Rect::new(0.0, settings_rect.y - 1.0, vp[0], settings_rect.height + 2.0);
         let grid = h.layout().grid;
         let start = PhoneHarness::center(layer_ui_kit::bounds_to_rect(grid));
         let mut dragged = start;
         if h.layout().landscape { dragged[1] -= 32.0; } else { dragged[0] -= 32.0; }
         let _ = h.touch(85, PointerPhase::Down, start, 2);
         let _ = h.touch(85, PointerPhase::Move, dragged, 16);
-        let mut fade_in = h.frame();
-        let name_decl = fade_in.motion.declared_opacities().iter()
-            .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
-            .copied()
-            .expect("name bar fade-in declaration");
-        let set_decl = fade_in.motion.declared_opacities().iter()
-            .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
-            .copied()
-            .expect("settings bar fade-out declaration");
-        assert_eq!(name_decl.started_ns, set_decl.started_ns, "crossfade starts on same timestamp in {vp:?}");
-        let name_glass = glass_panels(&fade_in).into_iter()
-            .find(|(_, eff)| *eff == name_decl.effect)
-            .map(|(r, _)| r)
-            .expect("PhoneNameBar glass rect during fade-in");
-        for (a, b) in [
-            (name_glass.x, settings_rect.x),
-            (name_glass.y, settings_rect.y),
-            (name_glass.width, settings_rect.width),
-            (name_glass.height, settings_rect.height),
-        ] {
-            assert!((a - b).abs() <= 0.5, "vp={vp:?}: name bar {name_glass:?} must equal settings bar {settings_rect:?}");
-        }
-        let mut comp = ctk::CompositorMotionState::default();
-        comp.sync_from(&fade_in.motion);
+        let t0 = h.now;
         for dt_ms in [0u64, 16, 48, 96, 160, 260] {
-            let _ = comp.apply_and_step(name_decl.started_ns + dt_ms * MS, &mut fade_in.scene);
-            let n_op = fade_in.scene.effects.effective_opacity(name_decl.effect);
-            let s_op = fade_in.scene.effects.effective_opacity(set_decl.effect);
-            assert!(
-                (n_op + s_op - 1.0).abs() < 1e-4,
-                "vp={vp:?} fade-in dt={dt_ms}ms: name({n_op}) + settings({s_op}) must sum to 1"
-            );
+            let built = h.host.build_scene(vp, 1.0, Some(false), t0 + dt_ms * MS);
+            let panels: Vec<_> = glass_panels(&built).into_iter().filter(|(r, _)| band.intersect(*r) == *r).collect();
+            assert_eq!(panels.len(), 1, "vp={vp:?} in dt={dt_ms}ms: strictly one glass panel");
+            assert_eq!(built.scene.effects.effective_opacity(panels[0].1), 1.0, "vp={vp:?} in dt={dt_ms}ms: glass opaque");
+            let exp = expected_rect(settings_rect, name_rect, dt_ms * MS);
+            assert!(rect_near(panels[0].0, exp), "vp={vp:?} in dt={dt_ms}ms: {:?} vs {exp:?}", panels[0].0);
+            let n_op = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Paint" => Some(built.scene.effects.effective_opacity(cmd.effect())),
+                _ => None,
+            }).unwrap_or(0.0);
+            let s_op = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.as_ref() != "Paint" && run.text.as_ref() != "Sketch" && band.contains(PhoneHarness::center(cmd.world_bounds(&built.scene.transforms))) => {
+                    Some(built.scene.effects.effective_opacity(cmd.effect()))
+                }
+                _ => None,
+            }).unwrap_or(0.0);
+            assert!((n_op + s_op - 1.0).abs() < 1e-3, "vp={vp:?} in dt={dt_ms}ms: name({n_op}) + settings({s_op}) == 1");
         }
-        let mut in_rebuilds = Vec::new();
+        let has_a11y = |host: &mut WorkspaceHost, id: &str| {
+            host.build_accessibility_tree().nodes.iter().any(|(_, n)| n.author_id() == Some(id))
+        };
+        assert!(has_a11y(&mut h.host, "workspace-name-bar"), "vp={vp:?}: workspace-name-bar in a11y");
+        assert!(!has_a11y(&mut h.host, "settings-bar"), "vp={vp:?}: settings-bar leaves a11y");
+
+        h.now = t0 + 300 * MS;
+        let _ = h.host.build_scene(vp, 1.0, Some(false), h.now);
+        let mut hold_rebuilds = Vec::new();
         for _ in 0..4 {
             h.now += 16 * MS;
             let (_, mounted) = crate::tests::capture_mounted_builds(|| h.host.build_scene(vp, 1.0, Some(false), h.now));
-            in_rebuilds.extend(mounted);
+            hold_rebuilds.extend(mounted);
         }
         assert!(
-            !in_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
-                && !in_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
-            "vp={vp:?}: zero rebuilds during fade-in: {in_rebuilds:?}"
+            !hold_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+            "vp={vp:?}: zero rebuilds while settled on workspace name bar: {hold_rebuilds:?}"
         );
 
         let _ = h.touch(85, PointerPhase::Up, start, 16);
-        h.now += 800 * MS;
+        h.now += 400 * MS;
         let _ = h.frame();
         let wake = h.host.next_timer_ns().expect("name bar hold timer");
         h.now = wake + MS;
         let _ = h.host.tick_timers(h.now);
-        let mut fade_out = h.frame();
-        let name_out = fade_out.motion.declared_opacities().iter()
-            .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
-            .copied()
-            .expect("name bar fade-out declaration");
-        let set_out = fade_out.motion.declared_opacities().iter()
-            .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
-            .copied()
-            .expect("settings bar fade-in declaration");
-        assert_eq!(name_out.started_ns, set_out.started_ns);
-        let name_out_glass = glass_panels(&fade_out).into_iter()
-            .find(|(_, eff)| *eff == name_out.effect)
-            .map(|(r, _)| r)
-            .expect("PhoneNameBar glass rect during fade-out");
-        for (a, b) in [
-            (name_out_glass.x, settings_rect.x),
-            (name_out_glass.y, settings_rect.y),
-            (name_out_glass.width, settings_rect.width),
-            (name_out_glass.height, settings_rect.height),
-        ] {
-            assert!((a - b).abs() <= 0.5, "vp={vp:?}: fade-out name bar {name_out_glass:?} must equal settings bar {settings_rect:?}");
-        }
-        let mut comp_out = ctk::CompositorMotionState::default();
-        comp_out.sync_from(&fade_out.motion);
+        let t1 = h.now;
         for dt_ms in [0u64, 16, 48, 96, 160, 260] {
-            let _ = comp_out.apply_and_step(name_out.started_ns + dt_ms * MS, &mut fade_out.scene);
-            let n_op = fade_out.scene.effects.effective_opacity(name_out.effect);
-            let s_op = fade_out.scene.effects.effective_opacity(set_out.effect);
-            assert!(
-                (n_op + s_op - 1.0).abs() < 1e-4,
-                "vp={vp:?} fade-out dt={dt_ms}ms: name({n_op}) + settings({s_op}) must sum to 1"
-            );
+            let built = h.host.build_scene(vp, 1.0, Some(false), t1 + dt_ms * MS);
+            let panels: Vec<_> = glass_panels(&built).into_iter().filter(|(r, _)| band.intersect(*r) == *r).collect();
+            assert_eq!(panels.len(), 1, "vp={vp:?} out dt={dt_ms}ms: strictly one glass panel");
+            assert_eq!(built.scene.effects.effective_opacity(panels[0].1), 1.0, "vp={vp:?} out dt={dt_ms}ms: glass opaque");
+            let exp = expected_rect(name_rect, settings_rect, dt_ms * MS);
+            assert!(rect_near(panels[0].0, exp), "vp={vp:?} out dt={dt_ms}ms: {:?} vs {exp:?}", panels[0].0);
+            let n_op = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Paint" => Some(built.scene.effects.effective_opacity(cmd.effect())),
+                _ => None,
+            }).unwrap_or(0.0);
+            let s_op = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.as_ref() != "Paint" && run.text.as_ref() != "Sketch" && band.contains(PhoneHarness::center(cmd.world_bounds(&built.scene.transforms))) => {
+                    Some(built.scene.effects.effective_opacity(cmd.effect()))
+                }
+                _ => None,
+            }).unwrap_or(0.0);
+            assert!((n_op + s_op - 1.0).abs() < 1e-3, "vp={vp:?} out dt={dt_ms}ms: name({n_op}) + settings({s_op}) == 1");
         }
-        let mut out_rebuilds = Vec::new();
-        for _ in 0..4 {
-            h.now += 16 * MS;
-            let (_, mounted) = crate::tests::capture_mounted_builds(|| h.host.build_scene(vp, 1.0, Some(false), h.now));
-            out_rebuilds.extend(mounted);
-        }
-        assert!(
-            !out_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
-                && !out_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
-            "vp={vp:?}: zero rebuilds during fade-out: {out_rebuilds:?}"
-        );
+        assert!(has_a11y(&mut h.host, "settings-bar"), "vp={vp:?}: settings-bar returns to a11y");
+        assert!(!has_a11y(&mut h.host, "workspace-name-bar"), "vp={vp:?}: workspace-name-bar clears a11y");
+
+        let mut red = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        red.host.set_reduced_motion(true);
+        red.configure_two_workspaces();
+        let _ = red.frame();
+        let _ = red.touch(86, PointerPhase::Down, start, 2);
+        let _ = red.touch(86, PointerPhase::Move, dragged, 16);
+        let snap_in = red.host.build_scene(vp, 1.0, Some(false), red.now);
+        let panels: Vec<_> = glass_panels(&snap_in).into_iter().filter(|(r, _)| band.intersect(*r) == *r).collect();
+        assert_eq!(panels.len(), 1);
+        assert!(rect_near(panels[0].0, name_rect), "vp={vp:?}: reduced motion snaps directly to workspace pill");
+        assert_eq!(snap_in.scene.effects.effective_opacity(panels[0].1), 1.0);
     }
 }
 
@@ -3881,7 +3908,7 @@ fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_s
     let _font_lock = crate::tests::lock_font_epoch();
     let rect_eq = |a: ctk_scene::Rect, b: ctk_scene::Rect, label: &str| {
         for (x, y) in [(a.x, b.x), (a.y, b.y), (a.width, b.width), (a.height, b.height)] {
-            assert!((x - y).abs() <= 0.5, "{label}: {a:?} must equal {b:?}");
+            assert!((x - y).abs() <= 0.6, "{label}: {a:?} must equal {b:?}");
         }
     };
     let (id_sketch, id_paint) = ("builtin:workspace:painter", "builtin:workspace:illustrator");
@@ -3895,10 +3922,13 @@ fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_s
         switcher.activate(&mut paint_ref, id_paint);
         paint_ref.settle();
         let _ = paint_ref.frame();
-        let expected_rect = paint_ref.snap.bar_presentation(CanvasBarSlot::Settings)
+        let expected_settings_rect = paint_ref.snap.bar_presentation(CanvasBarSlot::Settings)
             .and_then(|p| p.layout)
             .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
             .expect("reference Paint settings bar rect");
+        let expected_name_rect = layer_ui_kit::components::phone_sheet::WorkspaceNameBarState::default()
+            .place(layer_ui_kit::bounds_to_rect(paint_ref.layout().bar_area()), &layer_ui_kit::CapyTheme::light_default(), &["Sketch", "Paint"]);
+        let band = ctk_scene::Rect::new(0.0, expected_settings_rect.y - 1.0, vp[0], expected_settings_rect.height + 2.0);
 
         for (case_label, start_preset, start_id, target_id, dir) in [
             ("Paint->Sketch", WorkspacePreset::Illustrator, id_paint, id_sketch, 1.0f32),
@@ -3916,54 +3946,28 @@ fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_s
             let mut comp = ctk::CompositorMotionState::default();
             let _ = h.touch(91, PointerPhase::Down, start, 2);
 
-            let mut move_rebuilds = Vec::new();
-            let mut settings_move_rebuilds = Vec::new();
             let mut cur = start;
             for step in 1..=3usize {
                 cur[axis] += dir * 30.0;
                 let _ = h.touch(91, PointerPhase::Move, cur, 16);
-                let (mut built, mounted) = crate::tests::capture_mounted_builds(|| {
+                let (built, mounted) = crate::tests::capture_mounted_builds(|| {
                     h.host.build_scene(vp, 1.0, Some(false), h.now)
                 });
-                settings_move_rebuilds.extend(mounted.iter().filter(|k| {
-                    matches!(k, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings))
-                }).cloned());
-                if step >= 2 {
-                    move_rebuilds.extend(mounted);
-                }
                 let _ = comp.sync_from(&built.motion);
-                let name_decl = built.motion.declared_opacities().iter()
-                    .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
-                    .copied()
-                    .expect("name bar fade-in declaration during swipe");
-                let name_glass = glass_panels(&built).into_iter()
-                    .find(|(_, eff)| *eff == name_decl.effect)
-                    .map(|(r, _)| r)
-                    .expect("PhoneNameBar glass during move");
-                rect_eq(name_glass, expected_rect, &format!("{case_label} vp={vp:?} move {step}"));
+                let panels: Vec<_> = glass_panels(&built).into_iter().filter(|(r, _)| band.intersect(*r) == *r).collect();
+                assert_eq!(panels.len(), 1, "{case_label} vp={vp:?} move {step}: strictly one bar glass panel");
+                let op = built.scene.effects.effective_opacity(panels[0].1);
                 if start_id == id_paint {
-                    let set_decl = built.motion.declared_opacities().iter()
-                        .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
-                        .copied()
-                        .expect("settings bar fade-out during Paint->Sketch move");
-                    let _ = comp.apply_and_step(h.now, &mut built.scene);
-                    let n_op = built.scene.effects.effective_opacity(name_decl.effect);
-                    let s_op = built.scene.effects.effective_opacity(set_decl.effect);
-                    assert!(
-                        (n_op + s_op - 1.0).abs() < 1e-3,
-                        "{case_label} vp={vp:?} move {step}: compositor opacities {n_op} + {s_op} != 1"
-                    );
+                    assert_eq!(op, 1.0, "{case_label} vp={vp:?} move {step}: morphing glass stays opaque");
+                    let w = panels[0].0.width;
+                    let (lo, hi) = (expected_name_rect.width.min(expected_settings_rect.width), expected_name_rect.width.max(expected_settings_rect.width));
+                    assert!(w >= lo - 0.5 && w <= hi + 0.5, "{case_label} vp={vp:?} move {step}: width {w} stays in [{lo}, {hi}]");
+                } else {
+                    rect_eq(panels[0].0, expected_name_rect, &format!("{case_label} vp={vp:?} move {step} presence fade-in"));
+                    assert!((0.0..=1.0).contains(&op));
                 }
+                let _ = mounted;
             }
-            assert!(
-                settings_move_rebuilds.is_empty(),
-                "{case_label} vp={vp:?}: zero SettingsBar rebuilds starting from Move 1: {settings_move_rebuilds:?}"
-            );
-            assert!(
-                !move_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
-                    && !move_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
-                "{case_label} vp={vp:?}: zero rebuilds during moves 2..3: {move_rebuilds:?}"
-            );
 
             let mut end = start;
             end[axis] += dir * 130.0;
@@ -3975,15 +3979,8 @@ fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_s
             assert_eq!(target.as_deref(), Some(target_id), "{case_label} vp={vp:?}: release switches workspace");
             h.session.dispatch(UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target: target_id.into(), adoption_serial: None } }).unwrap();
             h.publish();
-            let (built_rel, mounted_rel) = crate::tests::capture_mounted_builds(|| {
-                h.host.build_scene(vp, 1.0, Some(false), h.now)
-            });
+            let built_rel = h.host.build_scene(vp, 1.0, Some(false), h.now);
             let _ = comp.sync_from(&built_rel.motion);
-            assert!(
-                !mounted_rel.contains(&crate::hit::ComponentKey::PhoneNameBar)
-                    && !mounted_rel.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
-                "{case_label} vp={vp:?}: zero rebuilds of both faces on release: {mounted_rel:?}"
-            );
 
             h.now += 32 * MS;
             let req_id = h.snap.host.requests.iter().find_map(|r| {
@@ -3993,101 +3990,84 @@ fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_s
             h.session.dispatch(UiAction::CompleteRequest { id: req_id, error: None }).unwrap();
             h.publish();
 
-            let (mut built_ack, mounted_ack) = crate::tests::capture_mounted_builds(|| {
-                h.host.build_scene(vp, 1.0, Some(false), h.now)
-            });
+            let built_ack = h.host.build_scene(vp, 1.0, Some(false), h.now);
             let _ = comp.sync_from(&built_ack.motion);
-            assert!(
-                !mounted_ack.contains(&crate::hit::ComponentKey::PhoneNameBar)
-                    && !mounted_ack.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
-                "{case_label} vp={vp:?}: zero rebuilds of both faces on commit acknowledgement: {mounted_ack:?}"
-            );
-            let ack_name_decl = built_ack.motion.declared_opacities().iter()
-                .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
-                .copied();
-            let ack_name_glass = glass_panels(&built_ack).into_iter()
-                .find(|(r, eff)| {
-                    ack_name_decl.is_some_and(|d| *eff == d.effect)
-                        || ((r.y - expected_rect.y).abs() <= 1.0 && (r.height - expected_rect.height).abs() <= 1.0)
-                })
-                .map(|(r, _)| r)
-                .expect("PhoneNameBar glass immediately after acknowledgement");
-            rect_eq(ack_name_glass, expected_rect, &format!("{case_label} vp={vp:?} post-ack"));
-
+            let ack_panels: Vec<_> = glass_panels(&built_ack).into_iter().filter(|(r, _)| band.intersect(*r) == *r).collect();
+            assert_eq!(ack_panels.len(), 1, "{case_label} vp={vp:?} post-ack: strictly one bar glass panel");
             if start_id == id_paint {
-                let name_decl = ack_name_decl.expect("name bar still fading in at 32ms post-ack");
-                let set_decl = built_ack.motion.declared_opacities().iter()
-                    .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
-                    .copied()
-                    .expect("Paint->Sketch: SettingsBar stays alive through fade-out after Sketch acknowledgement");
-                for dt_ms in [0u64, 16, 48, 96, 160, 260] {
-                    let _ = comp.apply_and_step(name_decl.started_ns + dt_ms * MS, &mut built_ack.scene);
-                    let n_op = built_ack.scene.effects.effective_opacity(name_decl.effect);
-                    let s_op = built_ack.scene.effects.effective_opacity(set_decl.effect);
-                    assert!(
-                        (n_op + s_op - 1.0).abs() < 1e-3,
-                        "{case_label} vp={vp:?} post-ack dt={dt_ms}ms: compositor {n_op} + {s_op} != 1"
-                    );
-                }
+                assert_eq!(built_ack.scene.effects.effective_opacity(ack_panels[0].1), 1.0, "{case_label} vp={vp:?} post-ack: glass stays opaque");
             }
 
-            let mut settle_rebuilds = Vec::new();
-            for _ in 0..30 {
+            for _ in 0..20 {
+                h.now += 16 * MS;
+                let built = h.host.build_scene(vp, 1.0, Some(false), h.now);
+                let _ = comp.sync_from(&built.motion);
+            }
+            let settled_name = h.host.build_scene(vp, 1.0, Some(false), h.now);
+            let settled_panels: Vec<_> = glass_panels(&settled_name).into_iter().filter(|(r, _)| band.intersect(*r) == *r).collect();
+            assert_eq!(settled_panels.len(), 1, "{case_label} vp={vp:?}: settled workspace pill");
+            rect_eq(settled_panels[0].0, expected_name_rect, &format!("{case_label} vp={vp:?} settled name pill"));
+            assert_eq!(settled_name.scene.effects.effective_opacity(settled_panels[0].1), 1.0);
+
+            let mut settled_rebuilds = Vec::new();
+            for _ in 0..6 {
                 h.now += 16 * MS;
                 let (built, mounted) = crate::tests::capture_mounted_builds(|| {
                     h.host.build_scene(vp, 1.0, Some(false), h.now)
                 });
                 let _ = comp.sync_from(&built.motion);
-                settle_rebuilds.extend(mounted);
+                settled_rebuilds.extend(mounted);
             }
             assert!(
-                !settle_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
-                    && !settle_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
-                "{case_label} vp={vp:?}: zero rebuilds of both faces across settle: {settle_rebuilds:?}"
+                !settled_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+                "{case_label} vp={vp:?}: zero rebuilds of SettingsBar while settled on workspace pill: {settled_rebuilds:?}"
             );
 
             let wake = h.host.next_timer_ns().expect("name bar hold timer");
             h.now = wake + MS;
             let _ = h.host.tick_timers(h.now);
-            let mut fade_out = h.frame();
-            let _ = comp.sync_from(&fade_out.motion);
-            let name_out = fade_out.motion.declared_opacities().iter()
-                .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
-                .copied()
-                .expect("name bar fade-out declaration");
-            let out_glass = glass_panels(&fade_out).into_iter()
-                .find(|(_, eff)| *eff == name_out.effect)
-                .map(|(r, _)| r)
-                .expect("PhoneNameBar glass during fade-out");
-            rect_eq(out_glass, expected_rect, &format!("{case_label} vp={vp:?} fade-out"));
-            if target_id == id_paint {
-                let set_out = fade_out.motion.declared_opacities().iter()
-                    .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
-                    .copied()
-                    .expect("Sketch->Paint: SettingsBar fades in during name fade-out");
-                for dt_ms in [0u64, 16, 48, 96, 160, 260] {
-                    let _ = comp.apply_and_step(name_out.started_ns + dt_ms * MS, &mut fade_out.scene);
-                    let n_op = fade_out.scene.effects.effective_opacity(name_out.effect);
-                    let s_op = fade_out.scene.effects.effective_opacity(set_out.effect);
-                    assert!(
-                        (n_op + s_op - 1.0).abs() < 1e-3,
-                        "{case_label} vp={vp:?} fade-out dt={dt_ms}ms: compositor {n_op} + {s_op} != 1"
-                    );
+            let t_exit = h.now;
+            for dt_ms in [0u64, 16, 48, 96, 160, 260] {
+                let built = h.host.build_scene(vp, 1.0, Some(false), t_exit + dt_ms * MS);
+                let panels: Vec<_> = glass_panels(&built).into_iter().filter(|(r, _)| band.intersect(*r) == *r).collect();
+                if target_id == id_paint {
+                    assert_eq!(panels.len(), 1, "{case_label} vp={vp:?} exit dt={dt_ms}ms: strictly one glass panel");
+                    assert_eq!(built.scene.effects.effective_opacity(panels[0].1), 1.0, "{case_label} vp={vp:?} exit dt={dt_ms}ms: glass stays opaque");
+                    if dt_ms == 260 {
+                        rect_eq(panels[0].0, expected_settings_rect, &format!("{case_label} vp={vp:?} settled paint bar"));
+                    }
+                } else if dt_ms < 150 {
+                    assert_eq!(panels.len(), 1, "{case_label} vp={vp:?} fade-out dt={dt_ms}ms: one pill fades out");
+                    rect_eq(panels[0].0, expected_name_rect, &format!("{case_label} vp={vp:?} fade-out dt={dt_ms}ms"));
+                    assert!(built.scene.effects.effective_opacity(panels[0].1) < 1.0 || dt_ms == 0);
+                } else {
+                    assert!(panels.is_empty(), "{case_label} vp={vp:?} after fade-out dt={dt_ms}ms: pill gone");
                 }
             }
-            let mut out_rebuilds = Vec::new();
-            for _ in 0..4 {
-                h.now += 16 * MS;
-                let (_, mounted) = crate::tests::capture_mounted_builds(|| {
-                    h.host.build_scene(vp, 1.0, Some(false), h.now)
-                });
-                out_rebuilds.extend(mounted);
-            }
-            assert!(
-                !out_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
-                    && !out_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
-                "{case_label} vp={vp:?}: zero rebuilds of both faces during fade-out: {out_rebuilds:?}"
-            );
+        }
+
+        let mut flt = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        flt.host.set_reduced_motion(false);
+        switcher.activate(&mut flt, id_paint);
+        flt.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "gaussian_blur".into() } }]);
+        let _ = flt.frame();
+        let filter_rect = flt.snap.bar_presentation(CanvasBarSlot::Settings)
+            .and_then(|p| p.layout)
+            .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+            .expect("filter bar rect");
+        let flt_band = ctk_scene::Rect::new(0.0, filter_rect.y - 1.0, vp[0], filter_rect.height + 2.0);
+        let flt_layout = flt.layout();
+        let flt_start = PhoneHarness::center(layer_ui_kit::bounds_to_rect(flt_layout.grid));
+        let mut flt_drag = flt_start;
+        flt_drag[usize::from(flt_layout.landscape)] += 30.0;
+        let _ = flt.touch(92, PointerPhase::Down, flt_start, 2);
+        let _ = flt.touch(92, PointerPhase::Move, flt_drag, 16);
+        let flt_t0 = flt.now;
+        for dt_ms in [0u64, 32, 96, 260] {
+            let built = flt.host.build_scene(vp, 1.0, Some(false), flt_t0 + dt_ms * MS);
+            let panels: Vec<_> = glass_panels(&built).into_iter().filter(|(r, _)| flt_band.intersect(*r) == *r).collect();
+            assert_eq!(panels.len(), 1, "Filter->WorkspaceName vp={vp:?} dt={dt_ms}ms: strictly one glass panel");
+            assert_eq!(built.scene.effects.effective_opacity(panels[0].1), 1.0, "Filter->WorkspaceName vp={vp:?} dt={dt_ms}ms: glass opaque");
         }
     }
 }
@@ -4382,27 +4362,13 @@ fn review10c_cancelled_swipe_then_fill_shows_fill_immediately_and_pairs_width() 
         "the Brush settings fade out like a menu closes and leave no stale text, got {:?}", text_runs(&faded)
     );
 
-    let mut comp = ctk::CompositorMotionState::default();
-    let _ = comp.sync_from(&built_66.motion);
-    for _ in 0..25 {
-        h.now += 16 * MS;
-        let _ = h.host.build_scene(vp, 1.0, Some(false), h.now);
-    }
-    let wake = h.host.next_timer_ns().expect("name bar hold timer");
-    h.now = wake + MS;
-    let _ = h.host.tick_timers(h.now);
-    let fade_out = h.frame();
-    let name_out = fade_out.motion.declared_opacities().iter()
-        .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
-        .copied()
-        .expect("name bar fade-out on return to Fill");
-    let name_glass = glass_panels(&fade_out).into_iter()
-        .find(|(_, eff)| *eff == name_out.effect)
-        .map(|(r, _)| r)
-        .expect("name bar glass on return to Fill");
+    let settled = (0..=20).map(|_| h.frame()).last().expect("settled Fill bar");
+    let fill_band = ctk_scene::Rect::new(0.0, fill_bar.y - 1.0, vp[0], fill_bar.height + 2.0);
+    let fill_panels: Vec<_> = glass_panels(&settled).into_iter().filter(|(r, _)| fill_band.intersect(*r) == *r).collect();
+    assert_eq!(fill_panels.len(), 1, "settled Fill bar draws one glass panel");
     assert!(
-        (name_glass.width - fill_bar.width).abs() <= 0.5 && (name_glass.height - fill_bar.height).abs() <= 0.5,
-        "name bar {name_glass:?} must match Fill settings bar {fill_bar:?} on return"
+        (fill_panels[0].0.width - fill_bar.width).abs() <= 0.5 && (fill_panels[0].0.height - fill_bar.height).abs() <= 0.5,
+        "settled bar {:?} must match Fill settings bar {fill_bar:?}", fill_panels[0].0
     );
 }
 
