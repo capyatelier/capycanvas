@@ -946,6 +946,10 @@ impl AcceptedInputs {
         inputs.tiles.iter().all(|(key,_,_,_)|self.iter().any(|input|input.read.as_ref().is_some_and(|read|read.key.matches(key))))
             && inputs.decisions.0.iter().all(|(address,(raw,choices))|self.decisions.0.get(address).is_some_and(|(kind,held)|raw==kind && choices.iter().zip(held).all(|(a,b)|match (a,b) {(None,None)=>true,(Some(a),Some(b))=>a.matches(b),_=>false})))
     }
+    pub(crate) fn decoding_image(&self,source:&Arc<SourceImage>,coordinate:[u32;2])->bool {
+        let key=Key::Image(Arc::downgrade(source),coordinate);
+        self.leases.iter().filter_map(|input|input.read.as_ref()).any(|read|read.key.matches(&key) && !read.source().ready())
+    }
     pub(crate) fn retain(&mut self,inputs:&Inputs) {
         self.leases.retain(|input|input.read.as_ref().is_some_and(|read|inputs.tiles.iter().any(|(key,_,_,_)|read.key.matches(key))));
         self.placements.retain(&inputs.placements);

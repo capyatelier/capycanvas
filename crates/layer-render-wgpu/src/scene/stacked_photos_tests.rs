@@ -130,9 +130,10 @@ const PHOTO:[u32;2]=[1024,768];
 const PHOTO_TILES:u64=28*4*3;
 
 struct Open {frames:usize,idle:usize}
-fn progress(r:&WgpuRasterizer)->(u64,u64,(usize,usize,u64),u64,u64,u64) {
+fn progress(r:&WgpuRasterizer)->[u64;9] {
     let counts=crate::test_support::PassCounts::snapshot();
-    (r.source_tiles.borrow().misses,r.moving_images.tile_builds,r.scene.as_ref().map_or((0,0,0),|scene|scene.object_results.work_progress()),counts.composite_commits,counts.unit_acceptances,r.navigator.revision)
+    let (tasks,complete,steps)=r.scene.as_ref().map_or((0,0,0),|scene|scene.object_results.work_progress());
+    [r.source_tiles.borrow().misses,r.moving_images.tile_builds,r.moving_images.published().into(),tasks as u64,complete as u64,steps,counts.composite_commits,counts.unit_acceptances,r.navigator.revision]
 }
 fn open_photos(doc:&layer_core::Document,budget:u64)->(WgpuRasterizer,Open) {
     let frame=fit_frame(doc,[560,420]);
@@ -144,6 +145,12 @@ fn open_photos(doc:&layer_core::Document,budget:u64)->(WgpuRasterizer,Open) {
     let (mut open,mut first)=(Open {frames:0,idle:0},true);
     loop {
         r.poll_startup().unwrap();r.poll_pending(frame.view).unwrap();
+        if !first && r.next_frame()!=layer_render::FrameDemand::Work {
+            if r.settled() {return (r,open);}
+            assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),"an idle open waits on inputs whose completion never woke it: terms {:?} census {:?} held {}",
+                r.outstanding_terms(),r.scene.as_ref().map(|scene|scene.tiers.schedule.census()),r.source_results.len());
+            continue;
+        }
         let before=progress(&r);
         let next=if first {frame} else {FramePacket {composite_all:false,reset_layers:false,..frame}};
         if r.can_submit() && let std::task::Poll::Ready(result)=r.submit_when_ready(next,None) {
@@ -153,11 +160,7 @@ fn open_photos(doc:&layer_core::Document,budget:u64)->(WgpuRasterizer,Open) {
         }
         r.wait_idle().unwrap();
         assert!(std::time::Instant::now()<deadline,"the photo open settles within a minute: {} frames, {} without progress",open.frames,open.idle);
-        if first {std::thread::sleep(std::time::Duration::from_millis(1));continue;}
-        if r.next_frame()==layer_render::FrameDemand::Work {continue;}
-        if r.settled() {return (r,open);}
-        assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),"an idle open waits on inputs whose completion never woke it: terms {:?} census {:?} held {}",
-            r.outstanding_terms(),r.scene.as_ref().map(|scene|scene.tiers.schedule.census()),r.source_results.len());
+        if first {std::thread::sleep(std::time::Duration::from_millis(1));}
     }
 }
 

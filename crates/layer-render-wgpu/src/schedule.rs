@@ -237,7 +237,7 @@ impl Schedule {
         let mut core = self.0.lock().unwrap();
         let Core { entries, active, .. } = &mut *core;
         active.iter().filter_map(|(_, id)| entries.get_mut(id).filter(|entry| entry.owner == owner).map(|entry| {
-            entry.blocked=entry.seat_wait.as_ref().map(|_|Input::Residency);
+            entry.blocked=None;
             entry.tag
         })).collect()
     }
@@ -264,20 +264,18 @@ impl Schedule {
     }
     pub(crate) fn wait_for_seat(&self,group:&Group,wait:Option<UnitWait>) {
         if let Some(entry)=self.0.lock().unwrap().entries.get_mut(&group.id) {
-            entry.blocked=wait.as_ref().map(|_|Input::Residency);
-            entry.seat_wait=wait;
+            (entry.blocked,entry.seat_wait)=(None,wait);
         }
     }
     pub(crate) fn block(&self, group: &Group, input: Input) {
-        if let Some(entry) = self.0.lock().unwrap().entries.get_mut(&group.id)
-            && entry.blocked!=Some(Input::Residency) {entry.blocked=Some(input);}
+        if let Some(entry) = self.0.lock().unwrap().entries.get_mut(&group.id) {entry.blocked=Some(input);}
     }
     pub(crate) fn hold(&self, owner: u64, input: Input) {
         let mut core = self.0.lock().unwrap();
         let Core { entries, active, .. } = &mut *core;
         for (_, id) in active.iter() { if let Some(entry) = entries.get_mut(id).filter(|entry| entry.owner == owner) { entry.blocked = Some(input); } }
     }
-    pub(crate) fn demand(&self, owner: u64, class: impl Fn(u64)->Option<Class>, waits: impl Fn(Input) -> bool, observe: impl Fn(&UnitWait) -> Turn) -> Option<Outstanding> {
+    pub(crate) fn demand(&self, owner: u64, class: impl Fn(u64)->Option<Class>, waits: impl Fn(Option<Input>) -> Option<Input>, observe: impl Fn(&UnitWait) -> Turn) -> Option<Outstanding> {
         let (stop, blocked) = {
             let core = self.0.lock().unwrap();
             let blocked = core.admitted(owner).map(|entry| (entry.tag,entry.class,entry.blocked,entry.seat_wait.clone())).collect::<Vec<_>>();
@@ -289,10 +287,9 @@ impl Schedule {
             };
             (stop, blocked)
         };
-        let blocked = blocked.into_iter().filter_map(|(tag,rank,input,wait)| match (input,wait) {
-            (Some(Input::Residency),Some(wait))=>seat_turn(&wait,class(tag).unwrap_or(rank),&observe).outstanding(),
-            (Some(input),_) if waits(input)=>Some(Outstanding::Blocked(input)),
-            _=>Some(Outstanding::Runnable),
+        let blocked = blocked.into_iter().filter_map(|(tag,rank,input,wait)| match wait {
+            Some(wait)=>seat_turn(&wait,class(tag).unwrap_or(rank),&observe).outstanding(),
+            None=>Some(waits(input).map_or(Outstanding::Runnable,Outstanding::Blocked)),
         }).collect::<Vec<_>>();
         if blocked.contains(&Outstanding::Runnable) {return Some(Outstanding::Runnable);}
         stop.and_then(|wait|wait.map_or(Some(Outstanding::Runnable),|wait|observe(&wait).outstanding()))

@@ -162,7 +162,6 @@ fn a_window_cannot_restore_its_paid_source_seats_without_room() {
     submit_encoded(&mut r,|r,encoder| {
         track_batch(encoder,&cache.in_flight,&task.valid);
         cache.prepare_inputs(r,None,task,true).unwrap();
-        cache.block_task(task);
         assert!(cache.schedule.seat_wait(task.group.as_ref().unwrap()).is_none(),
             "a task does not park on room while another task's GPU receipt holds the source pins");
     });
@@ -170,7 +169,6 @@ fn a_window_cannot_restore_its_paid_source_seats_without_room() {
     assert!(!cache.in_flight());
     cache.prepare_inputs(&mut r,None,task,true).unwrap();
     assert!(!task.holds_part && task.seats.is_empty(),"an uncached input cannot use a seat whose charge is still in the cache");
-    cache.block_task(task);
     assert_ne!(cache.demand(&r,|_|false),Some(crate::frame_demand::Outstanding::Runnable));
     display.set_limit(u64::MAX,0);
     assert_eq!(cache.demand(&r,|_|false),Some(crate::frame_demand::Outstanding::Runnable));
@@ -200,7 +198,6 @@ fn promoted_window_reconsiders_its_parked_seat(rewant:bool) {
     assert_eq!(display.headroom(Class::Visible),page);
     cache.prepare_inputs(&mut r,None,&mut task,true).unwrap();
     assert!(task.seats.is_empty());
-    cache.block_task(&task);
     assert!(matches!(cache.schedule.seat_wait(task.group.as_ref().unwrap()),Some(UnitWait::Parked(_))));
     cache.tasks.insert(0,task);
     assert_eq!(cache.demand(&r,|_|false),None,"unchanged Prefetch does not request another turn");

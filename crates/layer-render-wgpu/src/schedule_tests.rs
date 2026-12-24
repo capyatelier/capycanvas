@@ -73,7 +73,7 @@ impl World {
             _ => true,
         }
     }
-    fn demand(&self) -> Option<Outstanding> { Outstanding::either(self.schedule.demand(0, |_|None, |input| self.waits(input), Self::observe), self.schedule.demand(1, |_|None, |input| self.waits(input), Self::observe)) }
+    fn demand(&self) -> Option<Outstanding> { Outstanding::either(self.schedule.demand(0, |_|None, |input| input.filter(|&input| self.waits(input)), Self::observe), self.schedule.demand(1, |_|None, |input| input.filter(|&input| self.waits(input)), Self::observe)) }
     fn parked(&self) -> bool { matches!(self.schedule.0.lock().unwrap().stop, Some(Stop::Memory(..))) }
     fn step(&mut self) -> Option<bool> {
         self.tick += 1;
@@ -228,7 +228,7 @@ fn randomized_admission_keeps_the_working_set_progresses_and_completes_obligatio
 fn a_blocked_head_stops_lower_admission_and_preempts_admitted_lower_groups() {
     let world = World::new(7, 16 * MIB);
     let tier = world.tier.clone();
-    let waits = |_| true;
+    let waits = |input| input;
     let low = world.schedule.want(0, 0, Class::Refinement, false, Closure { bytes: 8 * MIB, seats: 0, seat: MIB }, world.epoch);
     world.schedule.admit(world.epoch, World::observe, u64::MAX, |class, bytes, _| tier.admit(class, bytes));
     assert!(world.schedule.admitted(&low));
@@ -322,17 +322,17 @@ fn a_running_seat_refusal_survives_another_groups_runnable_turn() {
     world.schedule.budget(&first,|budget|budget.release_seat(None));
     let blocked=tier.admit(Class::Authored,MIB).err().expect("the live cache still occupies the seat's room");
     world.schedule.wait_for_seat(&first,Some(UnitWait::parked(blocked,Allowance::Fresh)));
-    assert_eq!(world.schedule.demand(0, |_|None,|_|true,World::observe),Some(Outstanding::Runnable));
+    assert_eq!(world.schedule.demand(0, |_|None,|input|input,World::observe),Some(Outstanding::Runnable));
     assert_eq!(world.schedule.runnable(0),vec![1,2]);
     world.schedule.block(&second,Input::Gpu);
-    assert_eq!(world.schedule.demand(0, |_|None,|_|true,World::observe),Some(Outstanding::Blocked(Input::Gpu)));
+    assert_eq!(world.schedule.demand(0, |_|None,|input|input,World::observe),Some(Outstanding::Blocked(Input::Gpu)));
     world.schedule.hold(0,Input::Gpu);
-    assert_eq!(world.schedule.demand(0, |_|None,|_|true,World::observe),Some(Outstanding::Blocked(Input::Gpu)));
+    assert_eq!(world.schedule.demand(0, |_|None,|input|input,World::observe),Some(Outstanding::Blocked(Input::Gpu)));
     world.schedule.runnable(0);
     world.schedule.block(&second,Input::Gpu);
-    assert_eq!(world.schedule.demand(0, |_|None,|_|true,World::observe),Some(Outstanding::Blocked(Input::Gpu)));
+    assert_eq!(world.schedule.demand(0, |_|None,|input|input,World::observe),Some(Outstanding::Blocked(Input::Gpu)));
     drop(cache);
-    assert_eq!(world.schedule.demand(0, |_|None,|_|true,World::observe),Some(Outstanding::Runnable));
+    assert_eq!(world.schedule.demand(0, |_|None,|input|input,World::observe),Some(Outstanding::Runnable));
 }
 
 #[test]

@@ -70,10 +70,10 @@ impl Task {
     }
     fn unfinished(&self) -> bool { !self.complete || !self.valid.load(Ordering::Acquire) }
     fn class(&self)->Class {self.lease.demand().unwrap_or(Class::Prefetch)}
-    fn waits_for(&self) -> Input {
+    fn waits_for(&self) -> Option<Input> {
         let decoding = self.coordinates.as_ref().is_some_and(|slot| slot.lock().unwrap().result.is_none())
-            || self.phase == 1 && self.tile < self.tiles.len() && sources::accepted_image(&self.inputs, &self.job.source, self.tiles[self.tile]).is_ok_and(|read| !read.ready());
-        if decoding { Input::Decode } else { Input::Gpu }
+            || self.phase == 1 && self.tiles.get(self.tile).is_some_and(|&tile| self.inputs.decoding_image(&self.job.source, tile));
+        decoding.then_some(Input::Decode)
     }
     fn use_in(&mut self, frame: u64, tier: &Arc<Tier>) -> Option<Arc<TaskPin>> { (self.used != frame).then(|| { self.used = frame; self.pin(tier) }) }
     fn sync(&mut self, tier: &Arc<Tier>, retains: bool) -> Result<(), GpuRasterError> {
@@ -119,7 +119,7 @@ impl ObjectCache {
     pub(super) fn set_requester(&mut self, class: Class) { self.requester = class; }
     pub(super) fn demand(&self, r: &WgpuRasterizer, waits: impl Fn(Input) -> bool) -> Option<crate::frame_demand::Outstanding> {
         self.schedule.demand(self.owner, |tag|self.tasks.get(&tag).map(Task::class),
-            |input| if input == Input::Gpu { self.in_flight() } else { waits(input) }, |wait| wait.observe(r))
+            |input| input.filter(|&input| waits(input)).or(self.in_flight().then_some(Input::Gpu)), |wait| wait.observe(r))
     }
     fn started(&self, task: &Task) -> bool { Arc::ptr_eq(task.gpu.tier(), &self.working) }
     fn queue_bytes(&self) -> u64 {
@@ -426,11 +426,6 @@ impl ObjectCache {
     fn sync_coordinate_slots(&mut self) {
         self.coordinate_slots.resize(self.coordinates.capacity() as u64*(std::mem::size_of::<CoordinateKey>()+std::mem::size_of::<crate::object_image_mips::CoordinateDestination>()) as u64);
     }
-    fn block_task(&self,task:&Task) {
-        if let Some(group)=&task.group && !self.in_flight() && !self.schedule.has_seat_wait(group) {
-            self.schedule.block(group,task.waits_for());
-        }
-    }
     pub fn advance_with_memory(&mut self, r: &mut WgpuRasterizer, scene:&mut Scene, encoder: &mut crate::submission::CommandEncoder, allowance: impl Fn(Class) -> u64) -> Result<u64, GpuRasterError> {
         let sampler = r.scene_pipelines.objects.clone();
         let epoch = self.gpu.heap().epoch();
@@ -441,27 +436,25 @@ impl ObjectCache {
         }
         for tag in self.schedule.lapsed(self.owner) { if let Some(task) = self.take(tag) { self.retire(task); } }
         self.schedule.admit(epoch, |wait| wait.observe(r), r.memory.display_grant(), |class, bytes, allowance| r.admit_tier(Some(scene), &self.objects, class, bytes, allowance));
+        if self.in_flight() { return Ok(0); }
         let runnable = self.schedule.runnable(self.owner);
         if runnable.is_empty() { return Ok(0); }
         if !r.compilation.require(sampler.pipelines().into_iter().chain([&r.scene_pipelines.constant.2]), startup::DOCUMENT) { self.schedule.hold(self.owner, Input::Compile); return Ok(0); }
-        if self.in_flight.load(Ordering::Acquire) { self.schedule.hold(self.owner, Input::Gpu); return Ok(0); }
         let mut used = 0;
         for tag in runnable {
-            let Some(limit) = self.tasks.get(&tag).map(|task| allowance(task.class())) else { continue; };
-            if used >= limit { continue; }
             let Some(mut task) = self.tasks.remove(&tag) else { continue; };
-            let result = self.advance_task(r, scene, encoder, &sampler, &mut task, limit - used);
+            let limit = allowance(task.class());
+            let result = if used < limit { self.advance_task(r, scene, encoder, &sampler, &mut task, limit - used) } else { Ok(0) };
             if task.complete {
                 task.accumulation = None; task.tiles = Vec::new(); task.coordinates = None; self.vacate(r,Some(scene),&mut task); task.group = None;
                 if let Some(c) = &mut task.collection { c.spare = None; }
                 task.gpu = self.gpu.charge(task.gpu_bytes());
-            } else if matches!(result, Ok(0)) { self.block_task(&task); }
+            } else if let (Some(group), Some(input)) = (&task.group, task.waits_for()) { self.schedule.block(group, input); }
             let synced = task.sync(&self.pinned, self.retains);
             self.tasks.insert(tag, task);
             synced?;
             used += result?;
         }
-        if self.in_flight.load(Ordering::Acquire) { self.schedule.hold(self.owner, Input::Gpu); }
         crate::performance_trace::counter(c"Capy object sampling taps", used);
         Ok(used)
     }
