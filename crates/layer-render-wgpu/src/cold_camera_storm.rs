@@ -293,14 +293,15 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
             if !cfg!(debug_assertions) && matches!(grant,Grant::Desktop) {assert!(timings.last().unwrap()<=&CPU_MAX,"CPU max: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}, cpu={:?}",timings.last());}
             let host=[&r.scene_tiers.ram,&r.scene_tiers.decodes,&r.raster_buffers.working].map(|tier|tier.used());
             let staging=[r.uploads.memory_bytes()[0],r.restore_uploads.memory_bytes()[0]];
-            let physical=r.resident_bytes()-host.iter().sum::<u64>()+staging.iter().sum::<u64>();
+            let [[physical,pinned],[ram,ram_pinned]]=crate::memory::memory_tests::held_memory(r);
             let budget=r.factory.memory_budget().snapshot();
             let limit=budget.devices.iter().map(|device|device.limit_bytes).sum::<u64>();
             let held=format!("display={}, transient={}, raster={}, staging={staging:?}, host={host:?}",r.scene_tiers.display.used(),r.device.transient_display.used(),r.raster_tiers.raster.used());
             let context=format!("{profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}, {held}");
-            overruns[0].observe(&device,[physical,budget.devices.iter().map(|device|device.pinned_bytes).sum(),limit],format_args!("device, {context}"));
-            overruns[1].observe(&device,[budget.ram_physical_bytes,budget.ram_pinned_bytes,budget.ram_limit_bytes],format_args!("RAM, {context}"));
+            overruns[0].observe(&device,[physical,pinned,limit],format_args!("device, {context}"));
+            overruns[1].observe(&device,[ram,ram_pinned,budget.ram_limit_bytes],format_args!("RAM, {context}"));
             trims.observe(r,format_args!("{profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}"));
+            if requested {r.after_present();}
             let _=device.poll(wgpu::PollType::Poll);
             assert!(pollster::block_on(validation.pop()).is_none(),"validation: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}");
             if matches!(live.frame_demand(),layer_render::FrameDemand::Wait|layer_render::FrameDemand::WaitUntil(_)) && !reads.gated() {let _=wakes.recv_timeout(QUIET);}
@@ -327,7 +328,7 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
             assert_eq!(crate::test_support::PassCounts::snapshot().delta(counts).raster_output_misses,0,"accepted output miss after storm: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}");
             let revision=live.document().revision;let owner=live.document().owner;let r=live.backend_mut();
             let view=requested_view;
-            if presenter.needs_present(r,view,[0.18,0.18,0.18,1.]) {presenter.present(r,&output.1,view,[0.18,0.18,0.18,1.]).unwrap();}
+            if presenter.needs_present(r,view,[0.18,0.18,0.18,1.]) {presenter.present(r,&output.1,view,[0.18,0.18,0.18,1.]).unwrap();r.after_present();}
             let presented=crate::test_support::storm_coverage(r,&presenter,view,extent);
             assert!(presented.known,"settled picture has no matching publication witness: {presented:?}");
             let camera=crate::test_support::coverage_hash(&(view.document_to_surface.map(f32::to_bits),[view.width_px,view.height_px]));

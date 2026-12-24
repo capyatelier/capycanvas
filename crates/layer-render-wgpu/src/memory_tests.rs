@@ -99,6 +99,20 @@ pub(crate) fn legacy_scene_renderer(color: layer_core::color::DocumentColor) -> 
     renderer(color, layer_core::DeviceMemoryFacts {budget_bytes:Some(64 << 30),..Default::default()}).unwrap()
 }
 
+pub(crate) fn held_memory(r: &WgpuRasterizer) -> [[u64; 2]; 2] {
+    let budget = r.factory.memory_budget().snapshot();
+    let reported = |kind: Kind| budget.rows[kind as usize].iter().fold([0; 2], |[ram, gpu], row| [ram + row.ram_bytes, gpu + row.gpu_bytes]);
+    let [[window_ram, window], [samples, _]] = [Kind::Other, Kind::DecodedSamples].map(reported);
+    let [uploads, restores] = [r.uploads.memory_bytes(), r.restore_uploads.memory_bytes()];
+    let usage = r.display_usage();
+    let device = [
+        r.display_bytes() + r.device.transient_display.used() + r.raster_tiers.raster.used() + r.uncharged_bytes() + uploads[0] + restores[0] + window,
+        total(usage.held) + r.composition_memory(r.scene.as_deref())[1] + r.retired_display_bytes.used() + r.raster_pins() + uploads[1] + restores[1] + window,
+    ];
+    let shared = if budget.devices.iter().all(|device| device.unified) { device } else { [0; 2] };
+    [device, [usage.ram + r.raster_buffers.memory_bytes()[0] + samples + window_ram + shared[0], r.raster_buffers.working.used() + shared[1]]]
+}
+
 pub(crate) fn legacy_scene_frame(r: &mut WgpuRasterizer, frame: FramePacket<'_>) {
     r.begin_frame_memory(frame);
     r.publish_memory();
