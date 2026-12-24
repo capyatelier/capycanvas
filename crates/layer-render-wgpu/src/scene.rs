@@ -1457,6 +1457,17 @@ impl Scene {
                 data[16..20].copy_from_slice(&[paint_data[9], 1., 0., if paint_data[8]==19. {3.} else {1.}]);
                 data[20..24].copy_from_slice(&[bg.r as f32, bg.g as f32, bg.b as f32, bg.a as f32]);
                 self.jobs.truncate(n - 2);
+            } else if let (Job::Clear(clear, bg), Job::Fold(fold)) = (&self.jobs[n - 2], &self.jobs[n - 1])
+                && *clear == self.pool[input].view
+                && fold.absorbs(clear)
+                && let Some(over) = fold.source_over(Convert::layers(packet))
+            {
+                sources[0] = over.front;
+                if let Some(back) = over.back { sources[1] = back; }
+                source_target = Some(over.source);
+                data[16..20].copy_from_slice(&[over.opacity, 1., 0., if over.preview {3.} else {1.}]);
+                data[20..24].copy_from_slice(&[bg.r as f32, bg.g as f32, bg.b as f32, bg.a as f32]);
+                self.jobs.truncate(n - 2);
             }
         }
         self.jobs.push(Job::Effect {
@@ -1894,7 +1905,7 @@ impl Scene {
             None => None,
         };
         let contribution = r.preview_contribution && packet.blend_space == layer_core::BlendSpace::Perceptual;
-        self.fold(r, output, fold::Layer {base, overlay: overlay.map(|view| (view, contribution)), mask, opacity: layer.opacity, coverage}, Convert::layers(packet))?;
+        self.fold(r, output, fold::Layer {base, overlay: overlay.map(|view| (view, contribution)), mask, opacity: layer.opacity, coverage, source: target}, Convert::layers(packet))?;
         Ok(true)
     }
     fn fold(&mut self, r: &WgpuRasterizer, output: &mut scratch::Lease, layer: fold::Layer, convert: Convert) -> Result<(), GpuRasterError> {

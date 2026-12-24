@@ -16,6 +16,7 @@ pub(super) struct Layer {
     pub mask: Option<(wgpu::TextureView, bool)>,
     pub opacity: f32,
     pub coverage: f32,
+    pub source: SourceTarget,
 }
 impl Layer {
     fn slots(&self) -> usize {
@@ -38,11 +39,19 @@ pub(super) struct Fold {
     origin: [i32; 2],
     clip: [i32; 4],
     pub layers: u64,
+    source: SourceTarget,
+}
+pub(super) struct SourceOver {
+    pub front: wgpu::TextureView,
+    pub back: Option<wgpu::TextureView>,
+    pub preview: bool,
+    pub opacity: f32,
+    pub source: SourceTarget,
 }
 impl Fold {
     fn new(target: wgpu::TextureView, transfer: wgpu::Buffer, convert: Convert) -> Self {
         Self { target, transfer, cleared: None, constant: [0.; 4], backdrop: false, slots: Vec::with_capacity(SLOTS), opacity: [1.; SLOTS], coverage: [1.; SLOTS],
-            convert, output_convert: Convert::None, origin: [0; 2], clip: [0, 0, PAGE_SIZE as i32, PAGE_SIZE as i32], layers: 0 }
+            convert, output_convert: Convert::None, origin: [0; 2], clip: [0, 0, PAGE_SIZE as i32, PAGE_SIZE as i32], layers: 0, source: Default::default() }
     }
     pub fn constant(target: wgpu::TextureView, transfer: wgpu::Buffer, convert: Convert, color: wgpu::Color) -> Self {
         Self { cleared: Some(target.clone()), constant: [color.r, color.g, color.b, color.a].map(|value| value as f32), ..Self::new(target, transfer, convert) }
@@ -72,7 +81,16 @@ impl Fold {
         self.slots[last].1 |= END;
         self.coverage[first] = layer.coverage;
         self.opacity[last] = layer.opacity;
+        self.source = layer.source;
         self.layers += 1;
+    }
+    pub fn source_over(&self, convert: Convert) -> Option<SourceOver> {
+        if self.layers != 1 || self.backdrop || self.convert != convert || self.output_convert != Convert::None || self.coverage[0] != 1.
+            || self.slots.iter().any(|(_, role)| role & (NATIVE | MASK) != 0) { return None; }
+        let ((front, role), back) = self.slots.split_last()?;
+        let preview = role & OVERLAY != 0;
+        if preview && (self.constant != [0.; 4] || convert != Convert::None && role & CONTRIBUTION == 0) { return None; }
+        Some(SourceOver { front: front.clone(), back: back.first().map(|(view, _)| view.clone()), preview, opacity: self.opacity[back.len()], source: self.source })
     }
     pub fn reads(&self, view: &wgpu::TextureView) -> bool { self.slots.iter().any(|(slot, _)| slot == view) }
     pub fn retarget(&mut self, from: &wgpu::TextureView, destination: &wgpu::TextureView, origin: [i64; 2], clip: PixelRect) -> bool {

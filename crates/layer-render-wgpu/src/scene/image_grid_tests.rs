@@ -298,7 +298,7 @@ fn normal_composition_converts_in_its_final_destination() {
         let output = scene.alloc(&r, wgpu::Color::TRANSPARENT).unwrap();
         let mut output = scene.own(output);
         for _ in 0..count {
-            scene.fold(&r, &mut output, fold::Layer { base: Some(image.view.clone()), overlay: None, mask: None, opacity: 0.7, coverage: 1. }, Convert::Encode).unwrap();
+            scene.fold(&r, &mut output, fold::Layer { base: Some(image.view.clone()), overlay: None, mask: None, opacity: 0.7, coverage: 1., source: Default::default() }, Convert::Encode).unwrap();
         }
         let output = scene.keep(output);
         let output = scene.converted(&r, output, Convert::DecodeStore).unwrap();
