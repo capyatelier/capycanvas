@@ -99,23 +99,43 @@ fn transforms_restore_the_previous_tool_and_cancellation_keeps_history() {
     for outline in [false, true] {
         for selection in [false, true] {
             if outline && !selection { continue; }
-            for finish in [CommandId::ApplyTransform, CommandId::CancelTransform, CommandId::Undo, CommandId::ImportImage] {
+            for finish in [CommandId::ApplyTransform, CommandId::CancelTransform, CommandId::ImportImage] {
                 let mut s = filled_selection_session();
                 if !selection { invoke(&mut s, CommandId::Deselect); }
                 invoke(&mut s, CommandId::Pencil);
                 let checkpoint = s.engine.checkpoint();
                 invoke(&mut s, if outline { CommandId::TransformSelectionOutline } else { CommandId::ScaleRotate });
                 let start = s.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
-                s.set_transform_control("transform_x", start + 20.).unwrap();
+                s.dispatch(UiAction::SetToolSetting { id: "transform_x".into(), value: start + 20. }).unwrap();
                 assert!(!s.command(CommandId::Redo).enabled);
                 invoke(&mut s, finish);
                 s.frame(10, 10).unwrap();
                 assert!(!s.operation.active());
                 assert!(s.command(CommandId::Pencil).selected);
-                if matches!(finish, CommandId::CancelTransform | CommandId::Undo) { assert_eq!(s.engine.checkpoint(), checkpoint); }
+                if finish == CommandId::CancelTransform { assert_eq!(s.engine.checkpoint(), checkpoint); }
                 else if outline { assert_ne!(s.engine.document().working.selection, Some(rectangle([100., 100., 300., 300.]))); }
                 else { assert_ne!(s.engine.checkpoint(), checkpoint); }
             }
+
+            let mut s = filled_selection_session();
+            if !selection { invoke(&mut s, CommandId::Deselect); }
+            invoke(&mut s, CommandId::Pencil);
+            let checkpoint = s.engine.checkpoint();
+            invoke(&mut s, if outline { CommandId::TransformSelectionOutline } else { CommandId::ScaleRotate });
+            let start = s.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
+            let start_quad = s.operation.quad();
+            s.dispatch(UiAction::SetToolSetting { id: "transform_x".into(), value: start + 20. }).unwrap();
+            assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+            invoke(&mut s, CommandId::Undo);
+            s.frame(10, 10).unwrap();
+            assert!(s.operation.active());
+            assert_eq!(s.operation.quad(), start_quad);
+            assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+            assert_eq!(s.engine.checkpoint(), checkpoint);
+            invoke(&mut s, CommandId::CancelTransform);
+            s.frame(11, 11).unwrap();
+            assert!(!s.operation.active() && s.command(CommandId::Pencil).selected);
+            assert_eq!(s.engine.checkpoint(), checkpoint);
         }
     }
 }
@@ -2263,4 +2283,616 @@ fn panel_and_toolbar_drags_keep_bars_in_place_and_replace_once_on_drop() {
     s.input(pointer(ContactPhase::Up)).unwrap();
     assert_eq!(s.canvas_bar_hold() % 2, 0);
     let _ = (initial_cmd, initial_settings);
+}
+
+#[test]
+fn reported_transform_resize_rotate_undo_redo_apply_then_one_drawing_undo() {
+    for whole_layer in [false, true] {
+        let mut s = filled_selection_session();
+        if whole_layer {
+            invoke(&mut s, CommandId::Deselect);
+            s.engine.backend_mut().tiled_sources = true;
+        }
+        let before_doc = s.engine.document().clone();
+        let before_undo = s.engine.undo_len();
+        invoke(&mut s, CommandId::ScaleRotate);
+        let opening_quad = s.operation.quad();
+        assert!(!s.command(CommandId::Undo).enabled);
+        assert!(!s.command(CommandId::Redo).enabled);
+
+        let corner = opening_quad[1];
+        pen_at(&mut s, 10, PenPhase::Down, [corner.x, corner.y]);
+        assert!(!s.command(CommandId::Undo).enabled);
+        pen_at(&mut s, 11, PenPhase::Move, [corner.x + 60., corner.y]);
+        pen_at(&mut s, 12, PenPhase::Up, [corner.x + 60., corner.y]);
+        let resized_quad = s.operation.quad();
+        assert_ne!(resized_quad, opening_quad);
+        assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+
+        let top = Point { x: (resized_quad[0].x + resized_quad[1].x) * 0.5, y: (resized_quad[0].y + resized_quad[1].y) * 0.5 };
+        let rot = Point { x: top.x, y: top.y - s.ruler_reach() * 2.5 };
+        pen_at(&mut s, 20, PenPhase::Down, [rot.x, rot.y]);
+        pen_at(&mut s, 21, PenPhase::Move, [rot.x + 80., rot.y + 40.]);
+        pen_at(&mut s, 22, PenPhase::Up, [rot.x + 80., rot.y + 40.]);
+        let rotated_quad = s.operation.quad();
+        assert_ne!(rotated_quad, resized_quad);
+        assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.operation.active());
+        for (a, b) in s.operation.quad().into_iter().zip(resized_quad) { assert!(close(a, b, 0.05)); }
+        assert!(s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.operation.active());
+        for (a, b) in s.operation.quad().into_iter().zip(opening_quad) { assert!(close(a, b, 0.05)); }
+        assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+        assert_eq!(s.command_disabled_reason(CommandId::Undo).as_deref(), Some("Nothing to undo"));
+        assert!(s.dispatch(UiAction::Invoke { command: CommandId::Undo }).is_err());
+        assert!(s.operation.active());
+        assert_eq!(s.engine.undo_len(), before_undo);
+
+        invoke(&mut s, CommandId::Redo);
+        for (a, b) in s.operation.quad().into_iter().zip(resized_quad) { assert!(close(a, b, 0.05)); }
+        assert!(s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+        invoke(&mut s, CommandId::ApplyTransform);
+        if whole_layer && s.content_bounds.baking() {
+            let output = transform_pixels::completed_bake(&transform_pixels::frozen_plan(&s));
+            transform_pixels::bake_reply(&mut s, Ok(layer_render::SnapshotResult::TransformPixels(output)));
+        }
+        s.frame(30, 30).unwrap();
+        assert!(!s.operation.active());
+        assert_eq!(s.engine.undo_len(), before_undo + 1);
+
+        invoke(&mut s, CommandId::Undo);
+        s.frame(31, 31).unwrap();
+        assert_eq!(s.engine.undo_len(), before_undo);
+        assert_live_artwork_eq(s.engine.document(), &before_doc);
+    }
+}
+
+#[test]
+fn transform_steps_branching_reset_drawing_stacks_and_identity_apply() {
+    let mut s = filled_selection_session();
+    invoke(&mut s, CommandId::ScaleRotate);
+    let start_quad = s.operation.quad();
+    s.dispatch(UiAction::SetToolSetting { id: "transform_width".into(), value: 1.5 }).unwrap();
+    invoke(&mut s, CommandId::TransformRotateRight);
+    let after_both = s.operation.quad();
+
+    invoke(&mut s, CommandId::Undo);
+    let after_width = s.operation.quad();
+    assert_ne!(after_width, start_quad);
+    assert_ne!(after_width, after_both);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), start_quad);
+    assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!(s.operation.quad(), after_width);
+    invoke(&mut s, CommandId::TransformFlipHorizontal);
+    let flipped = s.operation.quad();
+    assert!(!s.command(CommandId::Redo).enabled);
+
+    invoke(&mut s, CommandId::ResetTransform);
+    assert_eq!(s.operation.quad(), start_quad);
+    assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), flipped);
+    invoke(&mut s, CommandId::Redo);
+    assert_eq!(s.operation.quad(), start_quad);
+
+    let checkpoint_before_identity = s.engine.checkpoint();
+    let undo_before_identity = s.engine.undo_len();
+    invoke(&mut s, CommandId::ApplyTransform);
+    s.frame(20, 20).unwrap();
+    assert!(!s.operation.active());
+    assert_eq!(s.engine.checkpoint(), checkpoint_before_identity);
+    assert_eq!(s.engine.undo_len(), undo_before_identity);
+
+    let mut fresh = session(Platform::Gtk);
+    fresh.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    let sel = rectangle([100., 100., 260., 260.]);
+    fresh.layer_edit(canvas_bar_selection_edit(fresh.engine.document(), Some(sel))).unwrap();
+    invoke(&mut fresh, CommandId::Undo);
+    assert!(!fresh.engine.can_undo() && fresh.engine.can_redo());
+    invoke(&mut fresh, CommandId::Redo);
+    let before_cancel_undo = fresh.engine.undo_len();
+    invoke(&mut fresh, CommandId::AddLayer);
+    invoke(&mut fresh, CommandId::Undo);
+    assert!(fresh.engine.can_undo() && fresh.engine.can_redo());
+    let draw_checkpoint = fresh.engine.checkpoint();
+    invoke(&mut fresh, CommandId::TransformSelectionOutline);
+    let outline_start = fresh.operation.quad();
+    invoke(&mut fresh, CommandId::TransformRotateRight);
+    assert!(fresh.command(CommandId::Undo).enabled && !fresh.command(CommandId::Redo).enabled);
+    invoke(&mut fresh, CommandId::Undo);
+    assert_eq!(fresh.operation.quad(), outline_start);
+    assert!(!fresh.command(CommandId::Undo).enabled && fresh.command(CommandId::Redo).enabled);
+    invoke(&mut fresh, CommandId::CancelTransform);
+    assert!(!fresh.operation.active());
+    assert_eq!(fresh.engine.checkpoint(), draw_checkpoint);
+    assert_eq!(fresh.engine.undo_len(), before_cancel_undo);
+    assert!(fresh.engine.can_undo() && fresh.engine.can_redo());
+
+    let mut empty_doc = Document::new(layer_core::PortableId::random(), 1000, 1000, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    empty_doc.working.selection = Some(rectangle([40., 40., 180., 180.]));
+    let mut empty_history = launched(UiSession::new(Recorder::default(), empty_doc, [1000, 1000], Platform::Gtk).unwrap());
+    assert!(!empty_history.engine.can_undo() && !empty_history.engine.can_redo());
+    invoke(&mut empty_history, CommandId::TransformSelectionOutline);
+    let empty_start = empty_history.operation.quad();
+    invoke(&mut empty_history, CommandId::TransformRotateRight);
+    assert!(empty_history.command(CommandId::Undo).enabled);
+    invoke(&mut empty_history, CommandId::Undo);
+    assert_eq!(empty_history.operation.quad(), empty_start);
+    assert!(!empty_history.command(CommandId::Undo).enabled && empty_history.command(CommandId::Redo).enabled);
+}
+
+#[test]
+fn transform_steps_gestures_sliders_nudges_and_refusals() {
+    let mut s = filled_selection_session();
+    invoke(&mut s, CommandId::ScaleRotate);
+    let start_quad = s.operation.quad();
+    let corner = start_quad[1];
+
+    pen_at(&mut s, 1, PenPhase::Down, [corner.x, corner.y]);
+    assert!(!s.command(CommandId::Undo).enabled);
+    for step in 1..=6 {
+        pen_at(&mut s, 1 + step, PenPhase::Move, [corner.x + step as f32 * 8., corner.y]);
+        assert!(!s.command(CommandId::Undo).enabled);
+    }
+    pen_at(&mut s, 8, PenPhase::Up, [corner.x + 48., corner.y]);
+    assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+    let published = s.frame(10, 10).unwrap();
+    assert_ne!(published.regions & regions::COMMANDS, 0);
+    let after_drag = s.operation.quad();
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), start_quad);
+    assert!(s.command(CommandId::Redo).enabled);
+
+    pen_at(&mut s, 10, PenPhase::Down, [start_quad[1].x, start_quad[1].y]);
+    assert!(!s.command(CommandId::Redo).enabled);
+    pen_at(&mut s, 11, PenPhase::Up, [start_quad[1].x, start_quad[1].y]);
+    assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+    pen_at(&mut s, 20, PenPhase::Down, [start_quad[1].x, start_quad[1].y]);
+    pen_at(&mut s, 21, PenPhase::Move, [start_quad[1].x + 30., start_quad[1].y]);
+    pen_at(&mut s, 22, PenPhase::Move, [start_quad[1].x, start_quad[1].y]);
+    pen_at(&mut s, 23, PenPhase::Up, [start_quad[1].x, start_quad[1].y]);
+    assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+    pen_at(&mut s, 30, PenPhase::Down, [start_quad[1].x, start_quad[1].y]);
+    pen_at(&mut s, 31, PenPhase::Move, [start_quad[1].x + 40., start_quad[1].y]);
+    pen_at(&mut s, 32, PenPhase::Cancel, [start_quad[1].x + 40., start_quad[1].y]);
+    assert_eq!(s.operation.quad(), start_quad);
+    assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+    let refused_doc = Document::new(layer_core::PortableId::random(), 2048, 2048, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let mut refused_s = launched(UiSession::new(Recorder::default(), refused_doc, [1600, 1000], Platform::Gtk).unwrap());
+    refused_s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    refused_s.fill_selection(rectangle([0., 0., 2048., 2048.])).unwrap();
+    invoke(&mut refused_s, CommandId::Deselect);
+    invoke(&mut refused_s, CommandId::FitCanvas);
+    refused_s.frame(1, 1).unwrap();
+    invoke(&mut refused_s, CommandId::ScaleRotate);
+    let r0_quad = refused_s.operation.quad();
+    invoke(&mut refused_s, CommandId::TransformUniform);
+    invoke(&mut refused_s, CommandId::TransformNearest);
+    refused_s.dispatch(UiAction::SetToolSetting { id: "transform_width".into(), value: 0.00198 }).unwrap();
+    let squeezed_quad = refused_s.operation.quad();
+    refused_s.dispatch(UiAction::SetToolSetting { id: "transform_width".into(), value: 1.0 }).unwrap();
+    let restored_quad = refused_s.operation.quad();
+    invoke(&mut refused_s, CommandId::TransformLanczos);
+    assert!(refused_s.dispatch(UiAction::Invoke { command: CommandId::Undo }).is_err());
+    assert_eq!(refused_s.operation.quad(), restored_quad);
+    assert!(refused_s.command(CommandId::Undo).enabled && !refused_s.command(CommandId::Redo).enabled);
+
+    invoke(&mut refused_s, CommandId::TransformNearest);
+    invoke(&mut refused_s, CommandId::Undo);
+    assert_eq!(refused_s.operation.quad(), squeezed_quad);
+    invoke(&mut refused_s, CommandId::Undo);
+    assert_eq!(refused_s.operation.quad(), r0_quad);
+    assert!(!refused_s.command(CommandId::Undo).enabled && refused_s.command(CommandId::Redo).enabled);
+
+    invoke(&mut refused_s, CommandId::TransformLanczos);
+    pen_at(&mut refused_s, 40, PenPhase::Down, [r0_quad[1].x, r0_quad[1].y]);
+    pen_at(&mut refused_s, 41, PenPhase::Move, [r0_quad[0].x, r0_quad[3].y]);
+    pen_at(&mut refused_s, 42, PenPhase::Up, [r0_quad[0].x, r0_quad[3].y]);
+    assert_eq!(refused_s.operation.quad(), r0_quad);
+    assert!(!refused_s.command(CommandId::Undo).enabled && refused_s.command(CommandId::Redo).enabled);
+
+    pen_at(&mut refused_s, 50, PenPhase::Down, [r0_quad[1].x, r0_quad[1].y]);
+    pen_at(&mut refused_s, 51, PenPhase::Move, [r0_quad[1].x - 200., r0_quad[1].y]);
+    let good_move_quad = refused_s.operation.quad();
+    assert_ne!(good_move_quad, r0_quad);
+    pen_at(&mut refused_s, 52, PenPhase::Up, [r0_quad[0].x, r0_quad[3].y]);
+    assert_eq!(refused_s.operation.quad(), good_move_quad);
+    assert!(refused_s.command(CommandId::Undo).enabled && !refused_s.command(CommandId::Redo).enabled);
+    invoke(&mut refused_s, CommandId::Undo);
+    assert_eq!(refused_s.operation.quad(), r0_quad);
+
+    let angle_ref = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
+    let cid1 = UiSession::<Recorder>::test_contact_id(9101);
+    s.dispatch(ControlInput::down(angle_ref, cid1, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.4), gesture_id: 0 })).unwrap();
+    assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+    s.dispatch(ControlInput::up(cid1, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Up, value: None, gesture_id: 0 })).unwrap();
+    let after_angle = s.operation.quad();
+    assert_ne!(after_angle, start_quad);
+    assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+
+    let width_ref = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "transform_width".into(), value: 1.0 }).unwrap();
+    let cid2 = UiSession::<Recorder>::test_contact_id(9102);
+    s.dispatch(ControlInput::down(width_ref, cid2, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_width".into(), phase: ContactPhase::Down, value: Some(1.0), gesture_id: 0 })).unwrap();
+    s.dispatch(ControlInput::moved(cid2, UiAction::ToolSettingContact { id: "transform_width".into(), phase: ContactPhase::Move, value: Some(1.6), gesture_id: 0 })).unwrap();
+    assert!(s.dispatch(ControlInput::up(cid2, UiAction::ToolSettingContact { id: "transform_width".into(), phase: ContactPhase::Up, value: Some(0.0), gesture_id: 0 })).is_err());
+    assert_eq!(s.operation.quad(), after_angle);
+
+    let angle_ref2 = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
+    let cid3 = UiSession::<Recorder>::test_contact_id(9103);
+    s.dispatch(ControlInput::down(angle_ref2, cid3, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.4), gesture_id: 0 })).unwrap();
+    s.dispatch(ControlInput::moved(cid3, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Move, value: Some(0.9), gesture_id: 0 })).unwrap();
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.operation.active() && s.controls.active_setting.is_none());
+    assert_eq!(s.operation.quad(), after_angle);
+    assert!(s.command(CommandId::Undo).enabled);
+    let late = s.dispatch(ControlInput::moved(cid3, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Move, value: Some(1.2), gesture_id: 0 })).unwrap();
+    assert_eq!(late.regions, 0);
+
+    let angle_ref3 = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
+    let cid4 = UiSession::<Recorder>::test_contact_id(9104);
+    s.dispatch(ControlInput::down(angle_ref3, cid4, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.4), gesture_id: 0 })).unwrap();
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.operation.active() && s.controls.active_setting.is_none());
+    assert_eq!(s.operation.quad(), start_quad);
+
+    let angle_ref4 = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
+    let cid5 = UiSession::<Recorder>::test_contact_id(9105);
+    s.dispatch(ControlInput::down(angle_ref4, cid5, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.5), gesture_id: 0 })).unwrap();
+    invoke(&mut s, CommandId::TransformFlipHorizontal);
+    assert!(s.controls.active_setting.is_none());
+    assert!(s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), start_quad);
+
+    for _ in 0..3 { key(&mut s, "ArrowRight", true, false, false); }
+    assert!(!s.command(CommandId::Undo).enabled);
+    let after_right = s.operation.quad();
+    key(&mut s, "ArrowDown", true, false, false);
+    assert!(!s.command(CommandId::Undo).enabled);
+    key(&mut s, "ArrowRight", false, false, false);
+    assert!(!s.command(CommandId::Undo).enabled);
+    let _after_down = s.operation.quad();
+    key(&mut s, "ArrowDown", false, false, false);
+    assert!(s.command(CommandId::Undo).enabled);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), after_right);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), start_quad);
+
+    key(&mut s, "ArrowLeft", true, false, false);
+    assert!(!s.command(CommandId::Undo).enabled);
+    let after_left = s.operation.quad();
+    s.input(UiInput::Blur).unwrap();
+    assert!(s.command(CommandId::Undo).enabled);
+    assert_eq!(s.operation.quad(), after_left);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), start_quad);
+    let _ = after_drag;
+}
+
+#[test]
+fn transform_steps_targets_modes_warp_live_settings_and_cap() {
+    let mut mask_s = transform_pixels::bake_session(false);
+    invoke(&mut mask_s, CommandId::EditLayerMask);
+    invoke(&mut mask_s, CommandId::ScaleRotate);
+    let mask_start = mask_s.operation.quad();
+    invoke(&mut mask_s, CommandId::TransformRotateRight);
+    assert_ne!(mask_s.operation.quad(), mask_start);
+    invoke(&mut mask_s, CommandId::Undo);
+    assert_eq!(mask_s.operation.quad(), mask_start);
+    invoke(&mut mask_s, CommandId::Redo);
+    assert_ne!(mask_s.operation.quad(), mask_start);
+
+    let mut linked_s = transform_pixels::bake_session(true);
+    invoke(&mut linked_s, CommandId::ScaleRotate);
+    let linked_start = linked_s.operation.quad();
+    invoke(&mut linked_s, CommandId::TransformFlipHorizontal);
+    invoke(&mut linked_s, CommandId::Undo);
+    assert_eq!(linked_s.operation.quad(), linked_start);
+    invoke(&mut linked_s, CommandId::Redo);
+    assert_ne!(linked_s.operation.quad(), linked_start);
+
+    let mut soft_s = filled_selection_session();
+    let words: Vec<u32> = (0..100 * 400).map(|i| if (25..75).contains(&(i % 100)) { 0x8080_8080 } else { 0 }).collect();
+    let soft = layer_core::Selection::pixels(std::sync::Arc::new(layer_core::SelectionPixels::bytes([400, 400], [100, 0, 300, 400], words).unwrap()));
+    soft_s.layer_edit(canvas_bar_selection_edit(soft_s.engine.document(), Some(soft))).unwrap();
+    invoke(&mut soft_s, CommandId::ScaleRotate);
+    let soft_start = soft_s.operation.quad();
+    invoke(&mut soft_s, CommandId::TransformRotateLeft);
+    invoke(&mut soft_s, CommandId::Undo);
+    assert_eq!(soft_s.operation.quad(), soft_start);
+
+    let mut s = filled_selection_session();
+    invoke(&mut s, CommandId::ScaleRotate);
+    let s0_quad = s.operation.quad();
+    let s0_pivot = s.operation.pivot();
+    assert_eq!(s.transform_interpolation(), Some(layer_core::Interpolation::Linear));
+
+    pen_at(&mut s, 1, PenPhase::Down, [s0_pivot.x, s0_pivot.y]);
+    pen_at(&mut s, 2, PenPhase::Move, [s0_pivot.x + 25., s0_pivot.y - 15.]);
+    pen_at(&mut s, 3, PenPhase::Up, [s0_pivot.x + 25., s0_pivot.y - 15.]);
+    let s1_pivot = s.operation.pivot();
+    assert!(!close(s1_pivot, s0_pivot, 1.));
+
+    invoke(&mut s, CommandId::TransformDistort);
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Distort));
+    assert_eq!(s.transform_interpolation(), Some(layer_core::Interpolation::Bicubic));
+    let distort_c0 = s.operation.quad()[0];
+    pen_at(&mut s, 10, PenPhase::Down, [distort_c0.x, distort_c0.y]);
+    pen_at(&mut s, 11, PenPhase::Move, [distort_c0.x - 20., distort_c0.y + 15.]);
+    pen_at(&mut s, 12, PenPhase::Up, [distort_c0.x - 20., distort_c0.y + 15.]);
+    let s3_quad = s.operation.quad();
+
+    invoke(&mut s, CommandId::TransformWarp);
+    let s4_mesh = s.operation.mesh().unwrap();
+    invoke(&mut s, CommandId::WarpSplitVertical);
+    let outer = s.engine.transform_preview().unwrap().targets[0].transform.placement.outer;
+    let split_pt = outer.map(Point { x: 180., y: 200. }).unwrap();
+    pen_at(&mut s, 20, PenPhase::Down, [split_pt.x, split_pt.y]);
+    pen_at(&mut s, 21, PenPhase::Up, [split_pt.x, split_pt.y]);
+    let s5_mesh = s.operation.mesh().unwrap();
+    assert_ne!(s5_mesh.cells(), s4_mesh.cells());
+
+    let outer = s.engine.transform_preview().unwrap().targets[0].transform.placement.outer;
+    let node_pos = outer.map(s5_mesh.node(5).unwrap()).unwrap();
+    pen_at(&mut s, 30, PenPhase::Down, [node_pos.x, node_pos.y]);
+    pen_at(&mut s, 31, PenPhase::Move, [node_pos.x + 18., node_pos.y + 12.]);
+    pen_at(&mut s, 32, PenPhase::Up, [node_pos.x + 18., node_pos.y + 12.]);
+    let s6_mesh = s.operation.mesh().unwrap();
+    assert_ne!(s6_mesh, s5_mesh);
+    assert!(s.operation.selected_nodes().contains(&5));
+
+    let tang = outer.map(s6_mesh.tangent(5, 0).unwrap()).unwrap();
+    pen_at(&mut s, 40, PenPhase::Down, [tang.x, tang.y]);
+    pen_at(&mut s, 41, PenPhase::Move, [tang.x, tang.y + 20.]);
+    pen_at(&mut s, 42, PenPhase::Up, [tang.x, tang.y + 20.]);
+    let s7_mesh = s.operation.mesh().unwrap();
+    assert_ne!(s7_mesh, s6_mesh);
+
+    invoke(&mut s, CommandId::WarpSelectPoints);
+    invoke(&mut s, CommandId::SnapRulers);
+    invoke(&mut s, CommandId::TransformFree);
+    let s8_quad = s.operation.quad();
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Warp));
+    assert_eq!(s.operation.mesh().unwrap(), s7_mesh);
+    assert!(s.command(CommandId::Redo).enabled);
+
+    invoke(&mut s, CommandId::WarpSelectPoints);
+    invoke(&mut s, CommandId::TransformNearest);
+    assert_eq!(s.transform_interpolation(), Some(layer_core::Interpolation::Nearest));
+    assert!(s.command(CommandId::Redo).enabled);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.mesh().unwrap(), s6_mesh);
+    assert!(s.operation.selected_nodes().contains(&5));
+    assert_eq!(s.transform_interpolation(), Some(layer_core::Interpolation::Nearest));
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.mesh().unwrap(), s5_mesh);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.mesh().unwrap(), s4_mesh);
+    assert!(s.operation.selected_nodes().is_empty());
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Distort));
+    for (a, b) in s.operation.quad().into_iter().zip(s3_quad) { assert!(close(a, b, 0.05)); }
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Distort));
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Free));
+    assert!(close(s.operation.pivot(), s1_pivot, 0.1));
+    invoke(&mut s, CommandId::Undo);
+    assert!(close(s.operation.pivot(), s0_pivot, 0.1));
+    assert_eq!(s.operation.quad(), s0_quad);
+    assert!(!s.command(CommandId::Undo).enabled);
+    assert_eq!(s.transform_interpolation(), Some(layer_core::Interpolation::Nearest));
+
+    for _ in 0..8 { invoke(&mut s, CommandId::Redo); }
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Free));
+    for (a, b) in s.operation.quad().into_iter().zip(s8_quad) { assert!(close(a, b, 0.05)); }
+    invoke(&mut s, CommandId::ResetTransform);
+    assert_eq!(s.transform_interpolation(), Some(layer_core::Interpolation::Nearest));
+
+    let mut default_interp = filled_selection_session();
+    invoke(&mut default_interp, CommandId::ScaleRotate);
+    assert_eq!(default_interp.transform_interpolation(), Some(layer_core::Interpolation::Linear));
+    invoke(&mut default_interp, CommandId::TransformDistort);
+    assert_eq!(default_interp.transform_interpolation(), Some(layer_core::Interpolation::Bicubic));
+    invoke(&mut default_interp, CommandId::Undo);
+    assert_eq!(default_interp.transform_interpolation(), Some(layer_core::Interpolation::Linear));
+
+    let mut capped = filled_selection_session();
+    invoke(&mut capped, CommandId::ScaleRotate);
+    let x0 = capped.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
+    for step in 1..=35 {
+        capped.dispatch(UiAction::SetToolSetting { id: "transform_x".into(), value: x0 + step as f32 * 4. }).unwrap();
+    }
+    let mut undos = 0;
+    while capped.command(CommandId::Undo).enabled {
+        invoke(&mut capped, CommandId::Undo);
+        undos += 1;
+    }
+    assert_eq!(undos, 32);
+    assert!(capped.operation.active());
+    let floor_x = capped.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
+    assert!((floor_x - (x0 + 12.)).abs() < 0.05);
+
+    let mut redos = 0;
+    while capped.command(CommandId::Redo).enabled {
+        invoke(&mut capped, CommandId::Redo);
+        redos += 1;
+    }
+    assert_eq!(redos, 32);
+    let top_x = capped.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
+    assert!((top_x - (x0 + 140.)).abs() < 0.05);
+
+    invoke(&mut capped, CommandId::ResetTransform);
+    let reset_x = capped.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
+    assert!((reset_x - x0).abs() < 0.05);
+    invoke(&mut capped, CommandId::Undo);
+    let after_undo_reset = capped.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
+    assert!((after_undo_reset - top_x).abs() < 0.05);
+}
+
+#[test]
+fn transform_steps_touch_keyboard_repeats_bounds_loading_and_deferred_queue() {
+    let mut s = filled_selection_session();
+    let draw_undo = s.engine.undo_len();
+    invoke(&mut s, CommandId::ScaleRotate);
+    let q0 = s.operation.quad();
+    invoke(&mut s, CommandId::TransformRotateRight);
+    let q1 = s.operation.quad();
+    invoke(&mut s, CommandId::TransformFlipHorizontal);
+    let q2 = s.operation.quad();
+
+    finger(&mut s, 1, ContactPhase::Down, [300., 400.], 10);
+    finger(&mut s, 2, ContactPhase::Down, [420., 400.], 12);
+    finger(&mut s, 1, ContactPhase::Up, [300., 400.], 80);
+    finger(&mut s, 2, ContactPhase::Up, [420., 400.], 85);
+    assert_eq!(s.operation.quad(), q1);
+
+    finger(&mut s, 3, ContactPhase::Down, [300., 400.], 200);
+    finger(&mut s, 4, ContactPhase::Down, [420., 400.], 202);
+    finger(&mut s, 5, ContactPhase::Down, [540., 400.], 204);
+    finger(&mut s, 3, ContactPhase::Up, [300., 400.], 260);
+    finger(&mut s, 4, ContactPhase::Up, [420., 400.], 265);
+    finger(&mut s, 5, ContactPhase::Up, [540., 400.], 270);
+    assert_eq!(s.operation.quad(), q2);
+
+    finger(&mut s, 10, ContactPhase::Down, [300., 400.], 1_000);
+    finger(&mut s, 11, ContactPhase::Down, [420., 400.], 1_005);
+    for tick in 1..=12u64 {
+        s.frame(1_000_000_000 + tick * 200_000_000, 1_000_000_000 + tick * 200_000_000).unwrap();
+    }
+    assert_eq!(s.operation.quad(), q0);
+    assert!(s.operation.active() && !s.touch_repeat_pending());
+    assert_eq!(s.engine.undo_len(), draw_undo);
+    finger(&mut s, 10, ContactPhase::Up, [300., 400.], 3_600);
+    finger(&mut s, 11, ContactPhase::Up, [420., 400.], 3_605);
+    assert_eq!(s.operation.quad(), q0);
+    assert!(s.operation.active() && s.engine.undo_len() == draw_undo);
+
+    finger(&mut s, 20, ContactPhase::Down, [300., 400.], 4_000);
+    finger(&mut s, 21, ContactPhase::Down, [420., 400.], 4_005);
+    finger(&mut s, 22, ContactPhase::Down, [540., 400.], 4_010);
+    for tick in 1..=12u64 {
+        s.frame(4_000_000_000 + tick * 200_000_000, 4_000_000_000 + tick * 200_000_000).unwrap();
+    }
+    assert_eq!(s.operation.quad(), q2);
+    assert!(s.operation.active() && !s.touch_repeat_pending());
+    finger(&mut s, 20, ContactPhase::Up, [300., 400.], 6_600);
+    finger(&mut s, 21, ContactPhase::Up, [420., 400.], 6_605);
+    finger(&mut s, 22, ContactPhase::Up, [540., 400.], 6_610);
+    assert_eq!(s.operation.quad(), q2);
+
+    bind(&mut s, "touch.tap.2", "command.Redo");
+    bind(&mut s, "touch.tap.3", "command.Undo");
+    finger(&mut s, 30, ContactPhase::Down, [300., 400.], 7_000);
+    finger(&mut s, 31, ContactPhase::Down, [420., 400.], 7_005);
+    finger(&mut s, 32, ContactPhase::Down, [540., 400.], 7_010);
+    finger(&mut s, 30, ContactPhase::Up, [300., 400.], 7_060);
+    finger(&mut s, 31, ContactPhase::Up, [420., 400.], 7_065);
+    finger(&mut s, 32, ContactPhase::Up, [540., 400.], 7_070);
+    assert_eq!(s.operation.quad(), q1);
+    finger(&mut s, 33, ContactPhase::Down, [300., 400.], 7_200);
+    finger(&mut s, 34, ContactPhase::Down, [420., 400.], 7_205);
+    finger(&mut s, 33, ContactPhase::Up, [300., 400.], 7_260);
+    finger(&mut s, 34, ContactPhase::Up, [420., 400.], 7_265);
+    assert_eq!(s.operation.quad(), q2);
+
+    let send_undo_repeat = |s: &mut UiSession<Recorder>, shift: bool, repeat: bool| {
+        s.input(UiInput::Key {
+            key: "z".into(),
+            latin: Some("z".into()),
+            pressed: true,
+            repeat,
+            modifiers: Modifiers { command: true, shift, ..Modifiers::default() },
+            editing: false,
+            divider: None,
+        }).unwrap()
+    };
+    send_undo_repeat(&mut s, false, false);
+    send_undo_repeat(&mut s, false, true);
+    assert_eq!(s.operation.quad(), q0);
+    let notice_before = s.notice_id();
+    let exhausted = send_undo_repeat(&mut s, false, true);
+    assert!(exhausted.handled && s.operation.active());
+    assert_eq!(s.notice_id(), notice_before);
+    assert_eq!(s.engine.undo_len(), draw_undo);
+
+    send_undo_repeat(&mut s, true, false);
+    send_undo_repeat(&mut s, true, true);
+    assert_eq!(s.operation.quad(), q2);
+    let notice_before = s.notice_id();
+    let exhausted_redo = send_undo_repeat(&mut s, true, true);
+    assert!(exhausted_redo.handled && s.operation.active());
+    assert_eq!(s.notice_id(), notice_before);
+
+    let mut loading = transform_pixels::bake_session(false);
+    invoke(&mut loading, CommandId::AddLayer);
+    invoke(&mut loading, CommandId::AddLayer);
+    invoke(&mut loading, CommandId::Undo);
+    assert!(loading.engine.can_undo() && loading.engine.can_redo());
+    loading.engine.backend_mut().bounds_wait = true;
+    loading.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    assert!(loading.content_bounds.opening_transform());
+    assert!(!loading.command(CommandId::Undo).enabled && !loading.command(CommandId::Redo).enabled);
+    assert!(!loading.defers(&UiAction::Invoke { command: CommandId::Undo }));
+    assert!(!loading.defers(&UiAction::Invoke { command: CommandId::Redo }));
+    key(&mut loading, "Escape", true, false, false);
+    assert!(!loading.content_bounds.opening_transform());
+    assert!(loading.command(CommandId::Undo).enabled && loading.command(CommandId::Redo).enabled);
+
+    loading.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    assert!(loading.content_bounds.opening_transform());
+    loading.engine.backend_mut().bounds_wait = false;
+    reply_bounds(&mut loading, [0., 0., 16., 8.]);
+    assert!(loading.operation.active() && !loading.content_bounds.opening_transform());
+    assert!(!loading.command(CommandId::Undo).enabled && !loading.command(CommandId::Redo).enabled);
+
+    let mut queued = filled_selection_session();
+    let queued_undo_before = queued.engine.undo_len();
+    invoke(&mut queued, CommandId::ScaleRotate);
+    invoke(&mut queued, CommandId::TransformRotateRight);
+    assert!(queued.command(CommandId::Undo).enabled);
+    queued.renderer_mut().settling = true;
+    queued.dispatch(UiAction::Invoke { command: CommandId::TransformFlipHorizontal }).unwrap();
+    assert!(!queued.deferred_edits.is_empty());
+    assert!(queued.has_pending_preview_input());
+    assert!(!queued.command(CommandId::Undo).enabled && !queued.command(CommandId::Redo).enabled);
+    queued.renderer_mut().settling = false;
+    queued.frame(50, 50).unwrap();
+    assert!(queued.deferred_edits.is_empty());
+    assert!(queued.command(CommandId::Undo).enabled);
+    invoke(&mut queued, CommandId::Undo);
+    invoke(&mut queued, CommandId::Undo);
+    assert_eq!(queued.engine.undo_len(), queued_undo_before);
+
+    let mut stale = filled_selection_session();
+    let stale_undo_before = stale.engine.undo_len();
+    let stale_doc = stale.engine.document().clone();
+    stale.renderer_mut().settling = true;
+    stale.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert_eq!(stale.deferred_edits.len(), 1);
+    stale.begin_outline_transform().unwrap();
+    stale.renderer_mut().settling = false;
+    stale.frame(60, 60).unwrap();
+    assert!(stale.deferred_edits.is_empty());
+    assert!(stale.operation.active());
+    assert_eq!(stale.engine.undo_len(), stale_undo_before);
+    assert_live_artwork_eq(stale.engine.document(), &stale_doc);
 }

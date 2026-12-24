@@ -16,7 +16,8 @@ sampling and 64-bit affine transform. Importing while an Object layer is active
 creates a sibling layer. Multiple files create selected sibling layers in the
 provider's order, with shared placement handles.
 
-Apply commits the whole batch as one undo step. Cancel or Undo removes the
+Apply commits the whole batch as one undo step. Undo and Redo step through up
+to 32 placement edits without closing placement. Cancel (Escape) removes the
 provisional layers and restores the previous selection without adding history.
 The placement handles stay with the imported layers until Apply or Cancel.
 Placement clears a pixel selection. Paste Into instead consumes the selection

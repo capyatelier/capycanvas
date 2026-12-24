@@ -170,10 +170,12 @@ fn crop_starts_at_the_canvas_with_its_bar_and_allows_follow_up_edits() {
     assert_eq!(segments.iter().filter(|g| g.marker == 2.).count(), 8, "eight handles");
     assert_eq!(segments.iter().filter(|g| g.marker == 0.).count(), 4, "thirds");
 
-    invoke(&mut s, CommandId::Undo);
-    assert!(!s.cropping(), "Undo cancels the crop");
+    assert!(!s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+    assert_eq!(s.command_disabled_reason(CommandId::Undo).as_deref(), Some("Nothing to undo"));
+    assert_eq!(s.command_disabled_reason(CommandId::Redo).as_deref(), Some("Nothing to redo"));
+    assert!(s.dispatch(UiAction::Invoke { command: CommandId::Undo }).is_err());
+    assert!(s.cropping(), "pristine Undo leaves the crop open");
     assert!(!s.engine.can_undo(), "and changes nothing else");
-    invoke(&mut s, CommandId::Crop);
     let revision = s.engine.document().revision;
     invoke(&mut s, CommandId::CancelTransform);
     s.frame(3, 3).unwrap();
@@ -455,4 +457,178 @@ fn crop_keys_follow_the_shortcuts_table_and_the_photo_workspace_offers_the_tool(
     let crop = tools.iter().position(|c| *c == ToolbarControl::Command { command: CommandId::Crop }).expect("Crop in the Photo toolbar");
     assert_eq!(tools[crop - 1], ToolbarControl::ToolSlot { slot: ToolSlotId::Operation });
     assert_eq!(UiSession::<Recorder>::tool_category(LayerCanvasTool::Crop, Tool::Pen), ToolCategory::MoveTransform);
+}
+
+#[test]
+fn crop_steps_ratio_orientation_straighten_fit_live_delete_and_slider_undo() {
+    let mut s = crop_session();
+    invoke(&mut s, CommandId::AddLayer);
+    invoke(&mut s, CommandId::AddLayer);
+    invoke(&mut s, CommandId::Undo);
+    let draw_undo = s.engine.undo_len();
+    assert!(s.engine.can_undo() && s.engine.can_redo());
+
+    invoke(&mut s, CommandId::Crop);
+    let f0 = crop_frame(&s);
+    assert!(!s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+
+    invoke(&mut s, CommandId::CropRatioSixteenNine);
+    let f_16_9 = crop_frame(&s);
+    assert_ne!(f_16_9, f0);
+    invoke(&mut s, CommandId::CropSwapOrientation);
+    let f_9_16 = crop_frame(&s);
+    assert_ne!(f_9_16, f_16_9);
+
+    invoke(&mut s, CommandId::CropDeleteCroppedPixels);
+    invoke(&mut s, CommandId::CropOverlayGrid);
+    assert!(s.command(CommandId::CropDeleteCroppedPixels).selected);
+    assert!(s.command(CommandId::CropOverlayGrid).selected);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(crop_frame(&s), f_16_9);
+    assert!(s.command(CommandId::CropRatioSixteenNine).selected);
+    assert!(s.command(CommandId::CropDeleteCroppedPixels).selected);
+    assert!(s.command(CommandId::CropOverlayGrid).selected);
+    let shield = s.renderer_mut().crop_overlay.unwrap();
+    near_point(shield.to_crop.map(f_16_9.corners()[2]), Point { x: 1., y: 1. }, 1e-4);
+
+    let corner = f_16_9.corners()[2];
+    crop_drag(&mut s, corner, Point { x: corner.x - 160., y: corner.y - 40. });
+    let constrained = crop_frame(&s);
+    assert!((constrained.size[0] / constrained.size[1] - 16. / 9.).abs() < 1e-2);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(crop_frame(&s), f_16_9);
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(crop_frame(&s), f0);
+    assert!(s.command(CommandId::CropRatioFree).selected);
+    let c0 = f0.corners()[2];
+    crop_drag(&mut s, c0, Point { x: c0.x - 200., y: c0.y - 40. });
+    let free_drag = crop_frame(&s);
+    assert!((free_drag.size[0] - 800.).abs() < 2. && (free_drag.size[1] - 760.).abs() < 2.);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(crop_frame(&s), f0);
+
+    invoke(&mut s, CommandId::CropRatioSixteenNine);
+    invoke(&mut s, CommandId::CropSwapOrientation);
+    let f_port_16_9 = crop_frame(&s);
+    assert!(f_port_16_9.size[1] > f_port_16_9.size[0]);
+    invoke(&mut s, CommandId::CropRatioSquare);
+    let f_sq = crop_frame(&s);
+    assert!((f_sq.size[0] - f_sq.size[1]).abs() < 1e-3);
+    assert!(s.operation.crop.as_ref().unwrap().portrait());
+    s.dispatch(UiAction::SetToolSetting { id: "crop_width".into(), value: 500. }).unwrap();
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(crop_frame(&s), f_sq);
+    assert!(s.command(CommandId::CropRatioSquare).selected);
+    assert!(s.operation.crop.as_ref().unwrap().portrait());
+    assert!(s.command(CommandId::Redo).enabled);
+    invoke(&mut s, CommandId::CropSwapOrientation);
+    assert_eq!(crop_frame(&s), f_sq);
+    assert!(!s.operation.crop.as_ref().unwrap().portrait());
+    assert!(s.command(CommandId::Redo).enabled);
+
+    s.dispatch(UiAction::SetToolSetting { id: "crop_angle".into(), value: 0.2 }).unwrap();
+    let f_typed = crop_frame(&s);
+    assert!((f_typed.angle - 0.2).abs() < 1e-5);
+    invoke(&mut s, CommandId::CropStraighten);
+    crop_drag(&mut s, Point { x: 400., y: 400. }, Point { x: 402., y: 400. });
+    assert_eq!(crop_frame(&s), f_typed);
+    invoke(&mut s, CommandId::CropStraighten);
+    crop_drag(&mut s, Point { x: 200., y: 400. }, Point { x: 700., y: 450. });
+    let f_line = crop_frame(&s);
+    assert_ne!(f_line, f_typed);
+    invoke(&mut s, CommandId::CropStraighten);
+    assert!(s.command(CommandId::CropStraighten).selected);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(crop_frame(&s), f_typed);
+    assert!(!s.command(CommandId::CropStraighten).selected);
+
+    let angle_ref = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "crop_angle".into(), value: 0.0 }).unwrap();
+    let cid1 = UiSession::<Recorder>::test_contact_id(9201);
+    s.dispatch(ControlInput::down(angle_ref, cid1, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Down, value: Some(0.2), gesture_id: 0 })).unwrap();
+    s.dispatch(ControlInput::moved(cid1, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Move, value: Some(-0.3), gesture_id: 0 })).unwrap();
+    assert!((crop_frame(&s).angle + 0.3).abs() < 1e-4);
+    invoke(&mut s, CommandId::Undo);
+    assert!(s.cropping() && s.controls.active_setting.is_none());
+    assert_eq!(crop_frame(&s), f_typed);
+    let late = s.dispatch(ControlInput::moved(cid1, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Move, value: Some(-0.4), gesture_id: 0 })).unwrap();
+    assert_eq!(late.regions, 0);
+
+    let angle_ref2 = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "crop_angle".into(), value: 0.0 }).unwrap();
+    let cid2 = UiSession::<Recorder>::test_contact_id(9202);
+    s.dispatch(ControlInput::down(angle_ref2, cid2, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Down, value: Some(0.2), gesture_id: 0 })).unwrap();
+    s.dispatch(ControlInput::moved(cid2, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Move, value: Some(-0.25), gesture_id: 0 })).unwrap();
+    assert!(s.dispatch(ControlInput::up(cid2, UiAction::ToolSettingContact { id: "crop_angle".into(), phase: ContactPhase::Up, value: Some(1.5), gesture_id: 0 })).is_err());
+    assert_eq!(crop_frame(&s), f_typed);
+
+    invoke(&mut s, CommandId::ResetTransform);
+    let f_reset = crop_frame(&s);
+    assert_eq!(f_reset.angle, 0.);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(crop_frame(&s), f_typed);
+    invoke(&mut s, CommandId::CancelTransform);
+    assert!(!s.cropping());
+    assert_eq!(s.engine.undo_len(), draw_undo);
+    assert!(s.engine.can_undo() && s.engine.can_redo());
+
+    let mut guide_s = crop_session();
+    invoke(&mut guide_s, CommandId::Ruler);
+    let pen = layer_engine::ToolKind::Pen;
+    crop_contact(&mut guide_s, 2, PenPhase::Down, Point { x: 100., y: 400. }, pen);
+    crop_contact(&mut guide_s, 3, PenPhase::Move, Point { x: 400., y: 420. }, pen);
+    crop_contact(&mut guide_s, 4, PenPhase::Up, Point { x: 700., y: 440. }, pen);
+    invoke(&mut guide_s, CommandId::StraightenToGuide);
+    assert!(guide_s.cropping() && crop_frame(&guide_s).angle.abs() > 0.01);
+    assert!(guide_s.command(CommandId::Undo).enabled);
+    invoke(&mut guide_s, CommandId::Undo);
+    assert!(guide_s.cropping() && crop_frame(&guide_s).angle.abs() < 1e-5);
+    assert!(!guide_s.command(CommandId::Undo).enabled && guide_s.command(CommandId::Redo).enabled);
+
+    let mut fit_s = content_session([600, 400]);
+    invoke(&mut fit_s, CommandId::Crop);
+    let fit_f0 = crop_frame(&fit_s);
+    invoke(&mut fit_s, CommandId::CropRatioSquare);
+    let fit_sq = crop_frame(&fit_s);
+    invoke(&mut fit_s, CommandId::CropFitContent);
+    reply_bounds(&mut fit_s, [50., 60., 550., 340.]);
+    let fit_f1 = crop_frame(&fit_s);
+    assert_ne!(fit_f1, fit_sq);
+    assert!(fit_s.command(CommandId::CropRatioFree).selected);
+    let shield = fit_s.renderer_mut().crop_overlay.unwrap();
+    near_point(shield.to_crop.map(fit_f1.corners()[2]), Point { x: 1., y: 1. }, 1e-4);
+    invoke(&mut fit_s, CommandId::Undo);
+    assert_eq!(crop_frame(&fit_s), fit_sq);
+    invoke(&mut fit_s, CommandId::CropFitContent);
+    assert_eq!(crop_frame(&fit_s), fit_f1);
+    invoke(&mut fit_s, CommandId::Undo);
+    assert_eq!(crop_frame(&fit_s), fit_sq);
+
+    let mut stale_fit = content_session([600, 400]);
+    invoke(&mut stale_fit, CommandId::Crop);
+    invoke(&mut stale_fit, CommandId::CropRatioSquare);
+    let before_stale = crop_frame(&stale_fit);
+    stale_fit.engine.backend_mut().bounds_wait = true;
+    invoke(&mut stale_fit, CommandId::CropFitContent);
+    assert!(stale_fit.content_bounds.busy());
+    invoke(&mut stale_fit, CommandId::Undo);
+    assert!(!stale_fit.content_bounds.busy());
+    stale_fit.engine.backend_mut().bounds_wait = false;
+    stale_fit.engine.backend_mut().bounds_reply = Some(Ok(layer_core::Rect { min: Point { x: 10., y: 10. }, max: Point { x: 200., y: 200. } }));
+    stale_fit.frame(20, 20).unwrap();
+    assert_eq!(crop_frame(&stale_fit), fit_f0);
+
+    invoke(&mut stale_fit, CommandId::CropRatioSquare);
+    stale_fit.engine.backend_mut().bounds_wait = true;
+    invoke(&mut stale_fit, CommandId::CropFitContent);
+    assert!(stale_fit.content_bounds.busy());
+    invoke(&mut stale_fit, CommandId::CancelTransform);
+    assert!(!stale_fit.content_bounds.busy());
+    invoke(&mut stale_fit, CommandId::Crop);
+    let reopened = crop_frame(&stale_fit);
+    stale_fit.engine.backend_mut().bounds_wait = false;
+    stale_fit.engine.backend_mut().bounds_reply = Some(Ok(layer_core::Rect { min: Point { x: 10., y: 10. }, max: Point { x: 200., y: 200. } }));
+    stale_fit.frame(21, 21).unwrap();
+    assert_eq!(crop_frame(&stale_fit), reopened);
+    assert_eq!(before_stale.size, [400., 400.]);
 }

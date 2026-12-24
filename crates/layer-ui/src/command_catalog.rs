@@ -1129,7 +1129,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::ExportAgain => l.text(MessageId::COMMANDS_EXPORT_FIRST),
             C::Undo => l.text(MessageId::COMMANDS_NOTHING_TO_UNDO),
             C::Redo if self.vector_paths.drafting() => l.text(MessageId::COMMAND_FINISH_PATH),
-            C::Redo if self.operation.active() || self.objects.placing() => self.operation_refusal(),
+            C::Redo if self.applying_mode() => self.operation_refusal(),
             C::Redo => l.text(MessageId::COMMANDS_NOTHING_TO_REDO),
             C::UndoWorkspace | C::RedoWorkspace if self.state.customization.header_editing => {
                 l.text(MessageId::COMMANDS_FINISH_CUSTOMIZING_THE_TITLE_BAR_FIRST)

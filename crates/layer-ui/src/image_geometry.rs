@@ -80,6 +80,10 @@ pub(super) struct ContentBounds {
 impl ContentBounds {
     pub(super) fn busy(&self) -> bool { self.job.is_some() || self.wet.is_some() || self.baking() }
     pub(super) fn baking(&self) -> bool { self.bake.is_some() || self.remap.is_some() }
+    pub(super) fn opening_transform(&self) -> bool {
+        self.wet.as_ref().is_some_and(|(purpose, ..)| *purpose == ContentUse::Transform)
+            || self.job.as_ref().is_some_and(|job| job.purpose == ContentUse::Transform)
+    }
     pub(super) fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({
             "scan": self.job.as_ref().map(|job| serde_json::json!({
@@ -445,6 +449,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         bake || job.is_some_and(|job| !matches!(job.purpose, ContentUse::PrepareSnap(_)))
     }
 
+    pub(super) fn cancel_crop_fit(&mut self) {
+        if self.content_bounds.job.as_ref().is_some_and(|j| j.purpose == ContentUse::FitContent)
+            || self.content_bounds.wet.as_ref().is_some_and(|(p, _, _)| *p == ContentUse::FitContent)
+        { self.cancel_content_bounds(); }
+    }
+
     pub(super) fn start_layer_transform(&mut self, plan: layer_core::TransformPixelsPlan) -> Result<(), String> {
         self.engine.validate_edit(&plan.output).map_err(error)?;
         let reservation = self.engine.document().memory().admit(plan.worst_case_output_bytes()).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
@@ -608,6 +618,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// Set the crop frame to `rect`, upright and with a free ratio.
     fn fit_crop(&mut self, rect: CanvasRect) -> Result<(), String> {
+        self.retire_held_step_slider();
         let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
         let size = rect.size.map(|v| v as f32);
         session.set_frame(CropFrame {
@@ -617,6 +628,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         self.operation.crop_options.ratio = CropRatio::Free;
         self.layer_interaction.changed = true;
+        self.sync_crop_overlay();
+        let _ = self.settle_open_step();
         Ok(())
     }
 }

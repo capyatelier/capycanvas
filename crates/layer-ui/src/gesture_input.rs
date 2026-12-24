@@ -134,11 +134,15 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn touch_repeat_command(&self) -> Option<CommandId> {
         let trigger = match self.touch.contacts.repeat_fingers() { 2 => "touch.tap.2", 3 => "touch.tap.3", _ => return None };
-        match self.state.settings.gesture_binding(trigger) {
-            "command.Undo" => Some(CommandId::Undo),
-            "command.Redo" => Some(CommandId::Redo),
-            _ => None,
+        let cmd = match self.state.settings.gesture_binding(trigger) {
+            "command.Undo" => CommandId::Undo,
+            "command.Redo" => CommandId::Redo,
+            _ => return None,
+        };
+        if self.local_transform_history(cmd == CommandId::Redo) == Some(super::transform_steps::LocalStepHistory::Disabled) {
+            return None;
         }
+        Some(cmd)
     }
 
     pub(super) fn advance_touch_gestures(&mut self, now_ns: u64) -> Result<UiChange, String> {

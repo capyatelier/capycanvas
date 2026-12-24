@@ -78,6 +78,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn dispatch_spring(&mut self, key: String, action: UiAction, repeat: bool) -> Result<UiChange, String> {
+        if repeat
+            && let UiAction::Invoke { command: cmd @ (CommandId::Undo | CommandId::Redo) } = action
+            && self.local_transform_history(cmd == CommandId::Redo) == Some(super::transform_steps::LocalStepHistory::Disabled)
+        {
+            return Ok(UiChange::default());
+        }
         if let UiAction::Invoke { command } = action
             && let Some(mode) = navigation::command_mode(command)
         {
@@ -157,6 +163,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             change = change.merged(self.release_spring(&key));
         }
         if self.finish_transform_nudge(true)? {
+            change = change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
+        }
+        if self.objects.placing() && self.objects.nudging() && self.finish_object_gesture(true)? {
             change = change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
         }
         Ok(change.merged(self.refresh_selection_modifiers(previous_modifiers)))

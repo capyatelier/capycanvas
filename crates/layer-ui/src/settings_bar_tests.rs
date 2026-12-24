@@ -2236,7 +2236,13 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
             "undo" => { invoke(&mut s, CommandId::Undo); }
             _ => unreachable!(),
         }
-        assert!(!s.operation.active(), "{mode}: transform ended");
+        if mode == "undo" {
+            assert!(s.operation.active(), "undo: transform stays open");
+            assert!(s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3, "undo: held angle reverted to cursor");
+            assert!(!s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+        } else {
+            assert!(!s.operation.active(), "{mode}: transform ended");
+        }
         assert!(s.controls.active_setting.is_none(), "{mode}: nothing left held");
         assert_eq!(s.engine.undo_len(), undo_before, "{mode}: held angle reverted before finishing so no transform committed");
         let late = s.dispatch(ControlInput::cancel(cid)).unwrap();

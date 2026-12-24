@@ -169,6 +169,14 @@ enum CropDrag {
     Line { from: Point, to: Point },
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CropStep { frame: CropFrame, portrait: bool, ratio: CropRatio }
+
+fn crop_frame_equiv(a: CropFrame, b: CropFrame) -> bool {
+    (a.center.x - b.center.x).abs() <= 1e-4 && (a.center.y - b.center.y).abs() <= 1e-4
+        && (a.size[0] - b.size[0]).abs() <= 1e-4 && (a.size[1] - b.size[1]).abs() <= 1e-4 && (a.angle - b.angle).abs() <= 1e-5
+}
+
 pub(super) struct CropSession {
     pub(super) frame: CropFrame,
     portrait: bool,
@@ -176,6 +184,7 @@ pub(super) struct CropSession {
     drag: Option<CropDrag>,
     canvas: [u32; 2],
     previous: LayerCanvasTool,
+    steps: super::transform_steps::Steps<CropStep>,
 }
 impl CropSession {
     pub fn set_frame(&mut self, frame: CropFrame) {
@@ -192,6 +201,10 @@ impl CropSession {
     #[cfg(test)]
     pub fn frame(&self) -> CropFrame {
         self.frame
+    }
+    #[cfg(test)]
+    pub fn portrait(&self) -> bool {
+        self.portrait
     }
 }
 
@@ -247,12 +260,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             drag: None,
             canvas,
             previous,
+            steps: super::transform_steps::Steps::default(),
         });
         self.layer_interaction.tool = LayerCanvasTool::Crop;
         self.state.layer_tools.tool = LayerCanvasTool::Crop;
         self.layer_interaction.changed = true;
         if let Some(aspect) = self.crop_aspect() {
             self.operation.crop.as_mut().unwrap().frame = CropFrame::largest(aspect, 0., canvas);
+        }
+        let ratio = self.operation.crop_options.ratio;
+        if let Some(s) = &mut self.operation.crop {
+            s.steps.seed(CropStep { frame: s.frame, portrait: s.portrait, ratio });
         }
         if let Some(angle) = angle {
             self.set_crop_angle(angle)?;
@@ -261,8 +279,41 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
+    pub(super) fn settle_crop_step(&mut self) -> bool {
+        let ratio = self.operation.crop_options.ratio;
+        let Some(s) = self.operation.crop.as_mut() else { return false };
+        let step = CropStep { frame: s.frame, portrait: s.portrait, ratio };
+        if let Some(cur) = s.steps.current_mut().filter(|cur| crop_frame_equiv(cur.frame, step.frame)) {
+            *cur = step;
+            return false;
+        }
+        s.steps.record_if_changed(|_| false, || step)
+    }
+    pub(super) fn crop_step_state(&self) -> (bool, bool, bool) {
+        self.operation.crop.as_ref().map_or((false, false, false), |s| s.steps.state(|cur| !crop_frame_equiv(cur.frame, s.frame)))
+    }
+    fn apply_crop_step(&mut self, step: CropStep) {
+        self.cancel_crop_fit();
+        let Some(s) = &mut self.operation.crop else { return };
+        (s.frame, s.portrait, s.straighten, s.drag) = (step.frame, step.portrait, false, None);
+        self.operation.crop_options.ratio = step.ratio;
+        self.layer_interaction.changed = true;
+        self.sync_crop_overlay();
+        self.refresh_tools();
+    }
+    pub(super) fn step_crop_history(&mut self, redo: bool) {
+        if let Some(step) = self.operation.crop.as_ref().and_then(|s| s.steps.peek(redo)).copied() {
+            self.apply_crop_step(step);
+            if let Some(s) = &mut self.operation.crop { s.steps.commit(redo); }
+        }
+    }
+    pub(super) fn restore_crop_cursor(&mut self) {
+        if let Some(step) = self.operation.crop.as_ref().and_then(|s| s.steps.current()).copied() { self.apply_crop_step(step); }
+    }
+
     /// Close the crop, applying it as one undo step when `apply`.
     pub(super) fn finish_crop(&mut self, apply: bool) -> Result<(), String> {
+        self.cancel_crop_fit();
         let Some(session) = self.operation.crop.as_ref() else {
             return Ok(());
         };
@@ -312,6 +363,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if command == CommandId::Crop {
             return self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Crop });
         }
+        if CropRatio::of(command).is_some() || command == CommandId::CropSwapOrientation {
+            self.retire_held_step_slider();
+            self.cancel_crop_fit();
+        }
         let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
         let (canvas, angle, [w, h]) = (session.canvas, session.frame.angle, session.frame.size);
         let options = &mut self.operation.crop_options;
@@ -345,6 +400,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn reset_crop(&mut self) -> Result<(), String> {
         self.require_idle()?;
+        self.retire_held_step_slider();
+        self.cancel_crop_fit();
         let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
         session.straighten = false;
         session.frame = CropFrame::canvas(session.canvas);
@@ -363,6 +420,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !angle.is_finite() || angle.abs() > FRAC_PI_4 + 1e-4 {
             return Err("Straighten turns the image by at most 45°".into());
         }
+        self.cancel_crop_fit();
         let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
         let [w, h] = session.frame.size;
         let canvas = session.canvas;
@@ -411,6 +469,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if id == "crop_angle" {
             return self.set_crop_angle(value);
         }
+        self.cancel_crop_fit();
         let aspect = self.crop_aspect();
         let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
         let axis = usize::from(id == "crop_height");
@@ -424,6 +483,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn crop_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {
+        if event.phase == PenPhase::Down { self.cancel_crop_fit(); }
         let reach = self.ruler_reach();
         let modifiers = self.interaction.modifiers;
         let Some(session) = &mut self.operation.crop else {
@@ -655,6 +715,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err("Select a straight guide first".into());
         };
         let angle = tilt((end.y - start.y).atan2(end.x - start.x));
+        self.retire_held_step_slider();
         self.begin_crop(Some(angle))
     }
 

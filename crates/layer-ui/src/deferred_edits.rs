@@ -638,12 +638,33 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Action(UiAction::FileDrop { id: pending, .. }) if *pending == id))
     }
     pub(super) fn mode_apply_pending(&self) -> bool {
-        self.applying_mode() || self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Action(action) if mode_command(action) == Some(CommandId::ApplyTransform)))
+        self.applying_mode()
+            || self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Action(action)
+                if self.deferred_action_preview(action).and_then(mode_command) == Some(CommandId::ApplyTransform)))
     }
     pub(super) fn discard_mode_actions(&mut self) {
         for edit in std::mem::take(&mut self.deferred_edits) { self.release_deferred(&edit); }
     }
+    pub(super) fn has_pending_preview_input(&self) -> bool {
+        self.deferred_edits.iter().any(|edit| {
+            !self.deferred_edit_retired(edit)
+                && match &edit.input {
+                    EditInput::Pen { .. } => true,
+                    EditInput::Action(action) => self.deferred_action_preview(action).is_some_and(|a| {
+                        let a = a.unscoped();
+                        configures_transform(a)
+                            || matches!(a, UiAction::TransformReference { .. } | UiAction::ToolSettingContact { .. } | UiAction::SetToolSetting { .. } | UiAction::ResetToolSetting { .. })
+                            || mode_command(a).is_some()
+                    }),
+                }
+        })
+    }
     fn deferrable(&self, action: &UiAction) -> bool {
+        if let Some(cmd @ (CommandId::Undo | CommandId::Redo)) = self.deferred_action_preview(action).and_then(mode_command)
+            && self.local_transform_history(cmd == CommandId::Redo).is_some()
+        {
+            return false;
+        }
         let action = action.unscoped();
         if self.mode_apply_pending() && matches!(mode_command(action), Some(CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo)) { return false; }
         let configures_brush = configures_brush(action);
@@ -869,6 +890,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             match edit.input {
                 EditInput::Action(action) => {
                     if edit.palm_guarded && self.action_is_palm_guarded(&action) {
+                        if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }
+                        continue;
+                    }
+                    if let Some(cmd @ (CommandId::Undo | CommandId::Redo)) = self.deferred_action_preview(&action).and_then(mode_command)
+                        && self.local_transform_history(cmd == CommandId::Redo).is_some()
+                    {
                         if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }
                         continue;
                     }

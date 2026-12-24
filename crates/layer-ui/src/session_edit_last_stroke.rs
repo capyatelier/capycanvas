@@ -879,7 +879,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.phone.slider = Some((control, before, self.state.toolbar_context()));
             if change.regions == 0 { change = self.changed(regions::BRUSH, false); }
         }
+        let refresh_step = self.is_step_setting(&setting_id);
         self.controls.active_setting = Some(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap_instance, kind });
+        if refresh_step && self.refresh_commands() {
+            change = change.merged(self.changed(regions::COMMANDS, false));
+        }
         Ok(change)
     }
 
@@ -906,8 +910,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 SettingEditKind::Setting { brush_preset, .. } => {
                     let is_brush = brush_preset.is_some();
+                    let is_step = self.is_step_setting(&setting_id);
                     let (mut r, wake, _) = self.apply_tool_setting(setting_id, v, false)?;
-                    if is_brush && self.refresh_commands() { r |= regions::COMMANDS; }
+                    if (is_brush || is_step) && self.refresh_commands() { r |= regions::COMMANDS; }
                     Ok(if r != 0 || wake { self.changed(r, wake) } else { UiChange::default() })
                 }
             };
@@ -934,7 +939,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let is_drying = edit.setting_id == "drying_time";
                 match value {
                     Some(v) => {
-                        let (mut r, wake, save) = self.apply_tool_setting(edit.setting_id, v, true)?;
+                        let is_step = self.is_step_setting(&edit.setting_id);
+                        let (mut r, wake, save) = match self.apply_tool_setting(edit.setting_id, v, true) {
+                            Ok(applied) => applied,
+                            Err(err) => {
+                                if is_step { let _ = self.restore_step_cursor(); }
+                                return Err(err);
+                            }
+                        };
                         if save || (is_drying && self.state.settings.watercolor_drying != WatercolorDrying::timed(before_value)) {
                             self.request_settings_save()?;
                             r |= regions::HOST | regions::SETTINGS;
@@ -995,8 +1007,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             SettingEditKind::Setting { brush_preset: None, before_value, .. } => {
                 let is_drying = edit.setting_id == "drying_time";
-                let _ = self.apply_tool_setting(edit.setting_id, before_value, false);
-                if is_drying { regions::BRUSH | regions::SETTINGS } else { regions::BRUSH | regions::DOCUMENT }
+                if self.is_step_setting(&edit.setting_id) {
+                    let _ = self.restore_step_cursor();
+                    let mut r = regions::BRUSH | regions::DOCUMENT;
+                    if self.refresh_commands() { r |= regions::COMMANDS; }
+                    r
+                } else {
+                    let _ = self.apply_tool_setting(edit.setting_id, before_value, false);
+                    if is_drying { regions::BRUSH | regions::SETTINGS } else { regions::BRUSH | regions::DOCUMENT }
+                }
             }
         }
     }

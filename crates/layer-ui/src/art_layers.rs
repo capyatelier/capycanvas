@@ -2355,7 +2355,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// survives; only its current handle drag is rolled back.
     pub(super) fn cancel_layer_contact(&mut self) -> Result<bool, String> {
         if self.objects.placing() {
-            return self.finish_object_gesture(false);
+            return if self.objects.dragging() { self.finish_object_gesture(false) } else { Ok(false) };
         }
         if self.operation.active() {
             return self.cancel_transform_drag();

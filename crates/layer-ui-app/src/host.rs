@@ -2833,13 +2833,16 @@ impl WorkspaceHost {
         let doc_changed = self.state.snapshot.as_deref().is_some_and(|s| s.document.document_file.epoch != next.document.document_file.epoch);
         let cancel_settings_bar = matches!(captured, Some(ComponentKey::Panel(slot, Panel::ToolSettings)) if slot.is_settings_bar())
             && self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, command_editor)) != Some(active_bar_ctx(&next, command_editor));
+        let cancel_revoked_surface = matches!(captured, Some(ComponentKey::Panel(slot, panel))
+            if crate::panel_ctx::panel_control_surface(slot, panel, command_editor)
+                .is_some_and(|surface| self.state.snapshot.as_deref().is_some_and(|s| s.controls.surface_revocation(surface) != next.controls.surface_revocation(surface))));
         self.components.clear_double_click_if(|owner| workspace_changed
             || (bar_changed && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar()))
             || (toolbar_context_changed && matches!(owner, ComponentKey::PhoneSliders | ComponentKey::BrushSettings))
             || (brush_preset_changed && matches!(owner, ComponentKey::BrushSettings))
             || (doc_changed && matches!(owner, ComponentKey::Panel(_, Panel::Layers | Panel::Color | Panel::Proof | Panel::Properties | Panel::Adjustments | Panel::Navigator | Panel::Palettes))));
         let mut toolbar_changed = false;
-        if cancel_workspace || cancel_toolbar || cancel_settings_bar {
+        if cancel_workspace || cancel_toolbar || cancel_settings_bar || cancel_revoked_surface {
             let mut canceled = WindowOutcome::default();
             let focused = self.components.focused_node();
             ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut canceled,

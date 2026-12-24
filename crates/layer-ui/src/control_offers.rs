@@ -171,6 +171,7 @@ impl Offers {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ControlOffers {
     pub(crate) surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
+    pub(crate) revocations: [u64; ControlSurface::COUNT],
     pub phone_sliders: [Option<SliderBinding>; 2],
     pub toolbar_sliders: [Option<SliderBinding>; 2],
     pub toolbar_slider_fallbacks: [Option<SliderFallback>; 2],
@@ -196,6 +197,7 @@ impl ControlOffers {
     }
     pub fn surface(&self, surface: ControlSurface) -> Option<&Offers> { self.surfaces[surface.index()].as_deref() }
     pub fn surface_revision(&self, surface: ControlSurface) -> Option<u64> { self.surface(surface).map(|o| o.revision) }
+    pub fn surface_revocation(&self, surface: ControlSurface) -> u64 { self.revocations[surface.index()] }
     pub fn resolve_phone_slider(&self, index: usize) -> Option<&SliderBinding> { self.phone_sliders.get(index)?.as_ref() }
     pub fn resolve_toolbar_slider(&self, binding: ToolbarNumericBinding) -> Option<&SliderBinding> { self.toolbar_sliders[usize::from(binding == ToolbarNumericBinding::BrushStrength)].as_ref() }
     pub fn resolve_toolbar_slider_fallback(&self, binding: ToolbarNumericBinding) -> Option<&SliderFallback> { self.toolbar_slider_fallbacks[usize::from(binding == ToolbarNumericBinding::BrushStrength)].as_ref() }
@@ -395,6 +397,7 @@ impl LastTap { fn at(key: u64) -> Self { Self { presented: key, left: key } } }
 pub(crate) struct ControlOfferStore {
     pub adoption_serial: u64, pub brush_settings_serial: u64, pub crop_serial: u64,
     pub surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
+    revocations: [u64; ControlSurface::COUNT],
     revoked_mask: u32,
     last_serial_by_stream: Vec<(u64, u64)>,
     last_tap: Option<LastTap>,
@@ -407,6 +410,7 @@ impl Default for ControlOfferStore {
     fn default() -> Self {
         Self {
             adoption_serial: 1, brush_settings_serial: 0, crop_serial: 0, surfaces: Default::default(),
+            revocations: [0; ControlSurface::COUNT],
             revoked_mask: u32::MAX, last_serial_by_stream: Vec::new(), last_tap: None, active_setting: None, active_effect: None, active_brush_curve: None,
         }
     }
@@ -573,7 +577,12 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn invalidate_controls(&mut self, mask: u32) -> u32 {
         self.controls.revoked_mask |= mask;
-        for s in ControlSurface::ALL { if mask & s.bit() != 0 { self.controls.surfaces[s.index()] = None; } }
+        for s in ControlSurface::ALL {
+            if mask & s.bit() != 0 {
+                self.controls.surfaces[s.index()] = None;
+                self.controls.revocations[s.index()] = self.controls.revocations[s.index()].wrapping_add(1);
+            }
+        }
         self.cancel_active_controls_in(mask)
     }
     pub(crate) fn cancel_controls_on_surface(&mut self, surface: ControlSurface) -> u32 { self.cancel_active_controls_in(surface.bit()) }
@@ -929,7 +938,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         };
         let phone_sliders = bind(&surfaces[ControlSurface::PhoneRails.index()], p_pair, true);
         let toolbar_sliders = bind(&surfaces[ControlSurface::Toolbar.index()], t_pair, true);
-        next.controls = ControlOffers { surfaces, phone_sliders, toolbar_sliders, toolbar_slider_fallbacks };
+        next.controls = ControlOffers { surfaces, revocations: self.controls.revocations, phone_sliders, toolbar_sliders, toolbar_slider_fallbacks };
         if !next.tool_menus.is_empty() {
             let mut menus: Vec<_> = next.tool_menus.iter().cloned().collect();
             let changed = menus.iter_mut().flat_map(|(_, m)| &mut m.sections).fold(false, |c, s| c | wrap_tool_menu_items(s, &next.controls));

@@ -95,6 +95,8 @@ pub(crate) use screen_status::screen_headroom_text;
 pub(crate) mod figures;
 #[path = "operation.rs"]
 pub(crate) mod operation;
+#[path = "transform_steps.rs"]
+mod transform_steps;
 #[path = "liquify.rs"]
 mod liquify;
 #[path = "crop.rs"]
@@ -3441,24 +3443,34 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::CloneFlipVertical
             | CommandId::CloneResetOffset => self.clone_command_enabled(id),
             CommandId::Undo => {
-                let (can_undo, _, _) = self.provisional_history_state();
-                self.canvas_contact_idle()
-                    && (self.filter_trial.is_some()
-                        || self.operation.placing()
-                        || self.objects.placing()
-                        || self.cropping()
-                        || self.applying_mode()
-                        || self.vector_paths.drafting()
-                        || can_undo)
+                if self.filter_trial.is_none()
+                    && let Some(local) = self.local_transform_history(false)
+                {
+                    self.canvas_contact_idle() && !matches!(local, transform_steps::LocalStepHistory::Disabled)
+                } else {
+                    let (can_undo, _, _) = self.provisional_history_state();
+                    self.canvas_contact_idle()
+                        && (self.filter_trial.is_some()
+                            || self.operation.placing()
+                            || self.mode_apply_pending()
+                            || self.vector_paths.drafting()
+                            || can_undo)
+                }
             }
             CommandId::Redo => {
-                let (_, can_redo, _) = self.provisional_history_state();
-                self.canvas_contact_idle()
-                    && (self.filter_trial.is_some()
-                        || (!self.operation.active()
-                            && !self.objects.placing()
-                            && !self.vector_paths.drafting()
-                            && can_redo))
+                if self.filter_trial.is_none()
+                    && let Some(local) = self.local_transform_history(true)
+                {
+                    self.canvas_contact_idle() && matches!(local, transform_steps::LocalStepHistory::Redo)
+                } else {
+                    let (_, can_redo, _) = self.provisional_history_state();
+                    self.canvas_contact_idle()
+                        && (self.filter_trial.is_some()
+                            || (!self.operation.active()
+                                && !self.objects.placing()
+                                && !self.vector_paths.drafting()
+                                && can_redo))
+                }
             }
             CommandId::SelectAll => self.require_action_idle().is_ok(),
             CommandId::Deselect | CommandId::InvertSelection => {
@@ -3841,7 +3853,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.sync_workspace_view();
         let retired = self.retire_stale_scoped_color_contact();
         if let Ok(change) = &mut result {
-            change.regions |= retired;
+            change.regions |= retired | self.settle_open_step();
             change.canvas_wake |= retired & regions::DOCUMENT != 0;
         }
         result
@@ -5644,6 +5656,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return self.dispatch_tool_setting_contact(id, phase, value, gesture_id);
             }
             UiAction::SetToolSetting { id, value } => {
+                if self.step_setting_held() { self.retire_held_step_slider(); }
                 let (regions, wake, save) = self.apply_tool_setting(id, value, true)?;
                 save_settings |= save;
                 (regions, wake)
@@ -6394,6 +6407,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if layer_tool { let _ = self.cancel_layer_gesture(); }
                 self.notify(error);
             }
+            if layer_tool && matches!(event.phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel) {
+                let settled = if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) { self.settle_open_step() } else { 0 };
+                if settled != 0 || self.refresh_commands() {
+                    self.defer_publication(UiChange { regions: regions::COMMANDS, ..Default::default() });
+                }
+            }
             self.input_pending = true;
             return Ok(());
         }
@@ -7031,7 +7050,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_tools();
             return Ok((DOCUMENT | BRUSH | COMMANDS, true));
         }
-        if self.objects.placing() && matches!(command, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo) {
+        if self.objects.placing() && matches!(command, CommandId::ApplyTransform | CommandId::CancelTransform | CommandId::ResetTransform) {
             if command == CommandId::ResetTransform { self.reset_object_session()?; }
             else { self.finish_object_placement(command == CommandId::ApplyTransform)?; }
             return Ok((BRUSH | DOCUMENT | COMMANDS, true));
@@ -7574,6 +7593,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Undo | CommandId::Redo => {
                 let redo = command == CommandId::Redo;
                 if !redo && self.remove_vector_path_point()? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
+                if let Some(local) = self.local_transform_history(redo) {
+                    return Ok(self.invoke_local_step_history(local)?);
+                }
                 if self.operation.active() || self.applying_mode() {
                     if redo {
                         return Err(self.operation_refusal().to_string().into());

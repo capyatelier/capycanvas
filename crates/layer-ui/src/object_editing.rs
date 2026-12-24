@@ -30,7 +30,9 @@ struct Gesture {
     pivot: bool,
 }
 
-struct Placement { insert: Edit, inverse: Edit, objects: Vec<ImageObjectHandle>, previous: LayerCanvasTool }
+#[derive(Clone)]
+struct PlacementStep { affines: Vec<Affine64>, frame: Option<Frame>, pivot: Option<[f64; 2]> }
+struct Placement { insert: Edit, inverse: Edit, objects: Vec<ImageObjectHandle>, previous: LayerCanvasTool, steps: super::transform_steps::Steps<PlacementStep> }
 
 #[derive(Default)]
 pub(super) struct ObjectEditing {
@@ -44,7 +46,12 @@ pub(super) struct ObjectEditing {
 }
 impl ObjectEditing {
     pub fn dragging(&self) -> bool { self.gesture.as_ref().is_some_and(|gesture| gesture.nudge.is_none()) }
+    pub fn nudging(&self) -> bool { self.gesture.as_ref().is_some_and(|gesture| gesture.nudge.is_some()) }
+    pub fn busy(&self) -> bool { self.gesture.is_some() }
     pub fn placing(&self) -> bool { self.placement.is_some() }
+    pub fn placement_step_state(&self) -> (bool, bool, bool) {
+        self.placement.as_ref().map_or((false, false, false), |p| p.steps.state(|_| false))
+    }
     pub fn snapping(&self) -> Option<&(Snapping, [f64; 2])> { self.gesture.as_ref().and_then(|gesture| gesture.snapping.as_ref()) }
 }
 
@@ -307,6 +314,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.objects.placing() {
             if let Some(commit) = commit {
                 self.engine.preview_edit(commit).map_err(error)?;
+                let doc = self.engine.document();
+                self.objects.frame = Some((doc.selected_objects(), doc.revision, gesture.frame.moved(gesture.delta)));
+            } else if apply && gesture.pivot {
+                let doc = self.engine.document();
+                self.objects.frame = Some((doc.selected_objects(), doc.revision, gesture.frame));
+            }
+            if (apply && self.settle_open_step() != 0) || self.refresh_commands() {
+                self.defer_publication(UiChange { regions: regions::COMMANDS, ..Default::default() });
             }
             return Ok(true);
         }
@@ -532,13 +547,47 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(reservation) = reservation { self.engine.preview_reserved_edit(insert.clone(), reservation) }
         else { self.engine.preview_edit(insert.clone()) }.map_err(error)?;
         let layer = objects.first().and_then(|object| self.engine.document().scene().object_owner(*object));
-        self.objects.placement = Some(Placement { insert, inverse, objects, previous: self.layer_interaction.tool });
+        self.objects.placement = Some(Placement { insert, inverse, objects, previous: self.layer_interaction.tool, steps: Default::default() });
         self.objects.layer_move = false;
         self.engine.backend_mut().prepare_moving_layer(layer);
         self.object_tool(LayerCanvasTool::Transform)?;
         self.objects.changed = true;
         self.refresh_document();
+        let (doc, pivot) = (self.engine.document(), self.session_frame().map(|f| f.pivot));
+        if let Some(p) = &mut self.objects.placement {
+            let affines = p.objects.iter().filter_map(|h| Some(doc.scene().object(*h)?.affine)).collect();
+            p.steps.seed(PlacementStep { affines, frame: None, pivot });
+        }
         self.refresh_commands();
+        Ok(())
+    }
+    pub(super) fn settle_placement_step(&mut self) -> bool {
+        let (doc, pivot) = (self.engine.document(), self.session_frame().map(|f| f.pivot));
+        let frame = self.objects.frame.as_ref().filter(|(s, r, _)| *r == doc.revision && *s == doc.selected_objects()).map(|(_, _, f)| *f);
+        let Some(p) = &mut self.objects.placement else { return false };
+        let objects = &p.objects;
+        p.steps.record_if_changed(
+            |cur| cur.affines.len() == objects.len()
+                && objects.iter().zip(&cur.affines).all(|(&h, a)| doc.scene().object(h).is_some_and(|o| o.affine.0.iter().zip(a.0).all(|(x, y)| (x - y).abs() <= 1e-6)))
+                && match (cur.pivot, pivot) { (Some(a), Some(b)) => (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6, (None, None) => true, _ => false },
+            || PlacementStep { affines: objects.iter().filter_map(|h| Some(doc.scene().object(*h)?.affine)).collect(), frame, pivot },
+        )
+    }
+    pub(super) fn step_placement_history(&mut self, redo: bool) -> Result<(), String> {
+        let Some((objects, step)) = self.objects.placement.as_ref().and_then(|p| Some((p.objects.clone(), p.steps.peek(redo)?.clone()))) else { return Ok(()) };
+        let doc = self.engine.document();
+        let mut changed = false;
+        let affines: Vec<_> = objects.iter().zip(&step.affines).map(|(&h, &affine)| {
+            changed |= doc.scene().object(h).ok_or("Unknown image")?.affine != affine;
+            self.engine.backend().preflight_image_object_affine(doc.scene(), h, affine, self.engine.view()).map_err(error)?;
+            Ok((h, affine))
+        }).collect::<Result<_, String>>()?;
+        if changed { self.engine.preview_edit(doc.set_image_object_affines_edit(&affines).map_err(error)?).map_err(error)?; }
+        let doc = self.engine.document();
+        self.objects.frame = step.frame.map(|frame| (doc.selected_objects(), doc.revision, frame));
+        self.objects.changed = true;
+        if let Some(p) = &mut self.objects.placement { p.steps.commit(redo); }
+        self.refresh_document();
         Ok(())
     }
     pub(super) fn finish_object_placement(&mut self, apply: bool) -> Result<(), String> {

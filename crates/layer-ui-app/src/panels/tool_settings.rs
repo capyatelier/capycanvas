@@ -3627,7 +3627,16 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(!host.has_active_drag() && !host.has_pointer_capture(), "{finish}: nothing left held");
-            assert!(snap.bar_view(CanvasBarSlot::Command).is_none(), "{finish}: Transform closed");
+            if finish == "undo" {
+                assert!(snap.bar_view(CanvasBarSlot::Command).is_some(), "undo: Transform stays open");
+                assert!(s.state().tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3, "undo: angle restored to cursor");
+                let late_mv = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [angle_slider.x + angle_slider.width * 0.9, sy], viewport, 140));
+                let late_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [angle_slider.x + angle_slider.width * 0.9, sy], viewport, 150));
+                sync_bounds(&mut s, &mut host, &mut snap, &mut rev, late_mv.into_ui_actions().chain(late_up.into_ui_actions()).collect());
+                assert!(s.state().tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3, "undo: late slider pointer ignored");
+            } else {
+                assert!(snap.bar_view(CanvasBarSlot::Command).is_none(), "{finish}: Transform closed");
+            }
             assert_eq!(s.command(CommandId::Undo).label, undo_before, "{finish}: no transform step committed");
         }
 

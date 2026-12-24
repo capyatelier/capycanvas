@@ -113,6 +113,9 @@ impl Geometry {
         let pose = Projective::from_affine(self.pose.affine(center(self.frame)));
         self.inner.map_or(Some(pose), |inner| inner.then(pose))
     }
+    fn pivot_doc(&self) -> Point {
+        self.pose.affine(center(self.frame)).map(self.pivot)
+    }
 }
 struct WarpSplit {
     axes: [bool; 2],
@@ -138,6 +141,38 @@ struct ResolvedTransform {
     roots: Vec<OccurrenceHandle>,
     has_pixels: bool,
 }
+#[derive(Clone)]
+pub(crate) struct TransformStep {
+    mode: TransformMode,
+    geometry: Geometry,
+}
+
+impl TransformStep {
+    fn from_geometry(mode: TransformMode, g: &Geometry) -> Self {
+        Self { mode, geometry: Geometry { interpolation: None, nodes: BTreeSet::new(), ..g.clone() } }
+    }
+    fn matches(&self, mode: TransformMode, g: &Geometry) -> bool {
+        let eq_p = |a: Point, b: Point| (a.x - b.x).abs() <= 1e-4 && (a.y - b.y).abs() <= 1e-4;
+        let eq_proj = |a: Option<Projective>, b: Option<Projective>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let (sa, sb) = (if a.0[8].abs() > 1e-6 { a.0[8] } else { 1. }, if b.0[8].abs() > 1e-6 { b.0[8] } else { 1. });
+                (0..9).all(|i| (a.0[i] / sa - b.0[i] / sb).abs() <= 1e-5)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        self.mode == mode
+            && eq_p(self.geometry.frame.min, g.frame.min) && eq_p(self.geometry.frame.max, g.frame.max)
+            && eq_p(self.geometry.pivot_doc(), g.pivot_doc())
+            && eq_proj(self.geometry.outer(), g.outer())
+            && match (&self.geometry.mesh, &g.mesh) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || **a == **b,
+                _ => false,
+            }
+    }
+}
+
 struct Transaction {
     placement: Option<Placement>,
     previous: LayerCanvasTool,
@@ -166,6 +201,7 @@ struct Transaction {
     layer_move: bool,
     keep_source: bool,
     reference: CanvasAnchor,
+    steps: super::transform_steps::Steps<TransformStep>,
 }
 #[derive(Default)]
 pub(super) struct Operation {
@@ -236,6 +272,14 @@ impl Operation {
     pub(super) fn shear(&self) -> f32 {
         self.current.as_ref().map_or(0., |t| t.geometry.pose.shear)
     }
+    #[cfg(test)]
+    pub(super) fn pivot(&self) -> Point {
+        self.current.as_ref().unwrap().pivot()
+    }
+    #[cfg(test)]
+    pub(super) fn selected_nodes(&self) -> &BTreeSet<u32> {
+        &self.current.as_ref().unwrap().geometry.nodes
+    }
     pub fn dragging(&self) -> bool {
         self.current.as_ref().is_some_and(|t| t.drag.is_some())
             || self.crop.as_ref().is_some_and(super::crop::CropSession::dragging)
@@ -245,6 +289,14 @@ impl Operation {
             .as_ref()
             .and_then(|t| t.placement.as_ref())
             .map_or(0, |p| p.count())
+    }
+    pub(super) fn settle_transform_step(&mut self) -> bool {
+        let Some(t) = self.current.as_mut().filter(|t| !t.pixel_move && !t.layer_move) else { return false };
+        let (mode, geometry) = (t.mode, &t.geometry);
+        t.steps.record_if_changed(|cur| cur.matches(mode, geometry), || TransformStep::from_geometry(mode, geometry))
+    }
+    pub(super) fn transform_step_state(&self) -> (bool, bool, bool) {
+        self.current.as_ref().map_or((false, false, false), |t| t.steps.state(|cur| !cur.matches(t.mode, &t.geometry)))
     }
 }
 fn center(b: Rect) -> Point {
@@ -434,6 +486,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             let _ = self.set_transform_mode(TransformMode::Free);
         }
+        if let Some(t) = &mut self.operation.current {
+            let initial = t.capture_step();
+            t.steps.seed(initial);
+        }
         Ok(())
     }
     /// Why a Move drag cannot move the active layer, or with a selection its
@@ -560,7 +616,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.tool = LayerCanvasTool::Transform;
         self.state.layer_tools.tool = LayerCanvasTool::Transform;
         self.layer_interaction.changed = true;
-        self.update_transform()
+        self.update_transform()?;
+        if let Some(t) = &mut self.operation.current {
+            let initial = t.capture_step();
+            t.steps.seed(initial);
+        }
+        Ok(())
     }
     pub(super) fn finish_transform(&mut self, apply: bool) -> Result<(), String> {
         self.require_idle()?;
@@ -924,9 +985,47 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !matches!(id, "transform_x" | "transform_y") { t.keep_pivot(pivot); }
         self.update_transform()
     }
+    fn apply_transform_step(&mut self, step: &TransformStep) -> Result<(), String> {
+        let Some(t) = &mut self.operation.current else { return Ok(()) };
+        let saved = (t.mode, t.geometry.nodes.clone(), t.node, t.split.take());
+        let same_topology = matches!((&t.geometry.mesh, &step.geometry.mesh), (Some(a), Some(b)) if a.cells() == b.cells() && a.breakpoints == b.breakpoints);
+        let limit = step.geometry.mesh.as_ref().map_or(0, |m| m.node_count());
+        let nodes = if same_topology { t.geometry.nodes.iter().copied().filter(|&n| n < limit).collect() } else { BTreeSet::new() };
+        t.mode = step.mode;
+        t.geometry = Geometry { interpolation: t.geometry.interpolation, nodes, ..step.geometry.clone() };
+        t.node = if same_topology { t.node.filter(|&n| n < limit) } else { None };
+        t.drag = None;
+        if let Err(err) = self.update_transform() {
+            if let Some(t) = &mut self.operation.current {
+                (t.mode, t.geometry.nodes, t.node, t.split) = saved;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn step_transform_history(&mut self, redo: bool) -> Result<(), String> {
+        let Some(step) = self.operation.current.as_ref().and_then(|t| t.steps.peek(redo)).cloned() else { return Ok(()) };
+        self.apply_transform_step(&step)?;
+        if let Some(t) = &mut self.operation.current { t.steps.commit(redo); }
+        Ok(())
+    }
+
+    pub(super) fn restore_transform_cursor(&mut self) -> Result<(), String> {
+        let Some(step) = self.operation.current.as_ref().and_then(|t| t.steps.current()).cloned() else { return Ok(()) };
+        self.apply_transform_step(&step)
+    }
+
     pub(super) fn finish_transform_nudge(&mut self, apply: bool) -> Result<bool, String> {
         if self.operation.nudging.take().is_none() { return Ok(false); }
-        if self.operation.moving_layer() { self.finish_layer_placement(apply)?; }
+        if self.operation.moving_layer() {
+            self.finish_layer_placement(apply)?;
+        } else {
+            let settled = if apply { self.settle_open_step() } else { let _ = self.restore_transform_cursor(); 0 };
+            if settled != 0 || self.refresh_commands() {
+                self.defer_publication(UiChange { regions: regions::COMMANDS, ..Default::default() });
+            }
+        }
         Ok(true)
     }
     pub(super) fn transform_nudge(&mut self, key: &str, pressed: bool, allowed: bool, modifiers: Modifiers) -> Result<bool, String> {
@@ -1073,7 +1172,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if let Err(cause) = update { self.notify(cause); }
                     return self.finish_layer_placement(true);
                 }
-                if let Err(cause) = update { self.notify(cause); }
+                if let Err(cause) = update {
+                    self.notify(cause);
+                    if event.phase == PenPhase::Up && !pixel_move && !layer_move {
+                        let _ = self.update_transform();
+                    }
+                }
                 if pixel_move && event.phase == PenPhase::Up {
                     self.engine.commit_transform(None).map_err(error)?;
                     self.cancel_transform()?;
@@ -1091,6 +1195,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn reorient_transform(&mut self, command: CommandId) -> Result<(), String> {
         self.require_idle()?;
+        self.retire_held_step_slider();
         if command == CommandId::ResetTransform && self.cropping() {
             return self.reset_crop();
         }
@@ -1212,7 +1317,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if mode == TransformMode::Warp && t.placement.as_ref().is_some_and(|p| !p.single_leaf()) {
             return Err(self.localization().text(MessageId::COMMANDS_TRANSFORM_SINGLE_WARP).to_string());
         }
-        let _ = self.cancel_active_tool_slider();
+        self.retire_held_step_slider();
         self.operation.current.as_mut().expect("transform").set_mode(mode);
         self.update_transform()
     }
@@ -1250,6 +1355,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn set_warp_cells(&mut self, cells: [u16; 2]) -> Result<(), String> {
         self.require_idle()?;
+        self.retire_held_step_slider();
         let t = self
             .operation
             .current
@@ -1275,6 +1381,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn warp_command(&mut self, command: CommandId) -> Result<(), String> {
         self.require_idle()?;
+        self.retire_held_step_slider();
         if !self.warp_command_available(command) { return Err("Choose a warp grid with room to split".into()); }
         let t = self.operation.current.as_mut().unwrap();
         let mesh = t.geometry.mesh.as_ref().unwrap();
@@ -1533,12 +1640,16 @@ impl Transaction {
             layer_move: false,
             keep_source: false,
             reference: CanvasAnchor::Center,
+            steps: super::transform_steps::Steps::default(),
         }
+    }
+    fn capture_step(&self) -> TransformStep {
+        TransformStep::from_geometry(self.mode, &self.geometry)
     }
     fn pose_affine(&self) -> Affine {
         self.geometry.pose.affine(center(self.geometry.frame))
     }
-    fn pivot(&self) -> Point { self.pose_affine().map(self.geometry.pivot) }
+    fn pivot(&self) -> Point { self.geometry.pivot_doc() }
     fn keep_pivot(&mut self, position: Point) {
         self.geometry.pose.offset = add(self.geometry.pose.offset, sub(position, self.pivot()));
     }
@@ -1692,7 +1803,9 @@ impl Transaction {
     }
     fn reset(&mut self) {
         if self.placement.as_ref().is_some_and(|placement| !placement.single_leaf()) { self.bounds = self.start.frame; }
+        let interpolation = self.geometry.interpolation;
         self.geometry = self.start.clone();
+        self.geometry.interpolation = interpolation;
         self.node = self.geometry.nodes.last().copied();
         self.split = None;
         self.select_points = false;

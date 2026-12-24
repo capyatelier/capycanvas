@@ -118,14 +118,14 @@ fn start_bake(s: &mut UiSession<Recorder>) -> Result<(), String> {
     s.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform }).map(drop)
 }
 
-fn frozen_plan(s: &UiSession<Recorder>) -> layer_core::TransformPixelsPlan {
+pub(super) fn frozen_plan(s: &UiSession<Recorder>) -> layer_core::TransformPixelsPlan {
     match s.engine.backend().snapshot_requests.last().unwrap() {
         layer_render::SnapshotRequest::TransformPixels(plan) => plan.clone(),
         _ => panic!("expected pixel bake request"),
     }
 }
 
-fn completed_bake(plan: &layer_core::TransformPixelsPlan) -> layer_core::Edit {
+pub(super) fn completed_bake(plan: &layer_core::TransformPixelsPlan) -> layer_core::Edit {
     use layer_core::raster::RasterPlane;
     fn complete(edit: &mut layer_core::Edit, color: layer_core::color::DocumentColor, paint: Option<PaintHandle>, coverage: Option<CoverageHandle>) {
         match edit {
@@ -154,7 +154,7 @@ fn corrupt_bake_destination(edit: &mut layer_core::Edit) {
     }
 }
 
-fn bake_reply(s: &mut UiSession<Recorder>, reply: Result<layer_render::SnapshotResult, layer_render::BackendError>) {
+pub(super) fn bake_reply(s: &mut UiSession<Recorder>, reply: Result<layer_render::SnapshotResult, layer_render::BackendError>) {
     s.engine.backend_mut().snapshot_reply = Some(reply);
     s.frame(20, 20).unwrap();
     s.frame(21, 21).unwrap();

@@ -523,7 +523,12 @@ fn placement_inserts_objects_with_one_commit_and_cancel_leaves_no_records() {
     assert_eq!(s.engine.document().scene().object_handle(layer), Some(first));
     assert!(s.engine.document().scene().occurrence(second_layer).is_none());
     s.place_layer_sources(vec![("Third".into(), std::sync::Arc::unwrap_or_clone(source()))], None, None).unwrap();
-    invoke(&mut s, CommandId::Undo);
+    assert!(!s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+    assert_eq!(s.command_disabled_reason(CommandId::Undo).as_deref(), Some("Nothing to undo"));
+    assert_eq!(s.command_disabled_reason(CommandId::Redo).as_deref(), Some("Nothing to redo"));
+    assert!(s.dispatch(UiAction::Invoke { command: CommandId::Undo }).is_err());
+    assert!(s.objects.placing());
+    invoke(&mut s, CommandId::CancelTransform);
     assert!(!s.objects.placing());
     assert_eq!(s.engine.document().scene().object_handle(layer), Some(first));
     assert_eq!(s.engine.document().artwork.objects.len(), 1);
@@ -1252,4 +1257,112 @@ fn palm_guarded_object_refusal_notice_blocks_reveal_mask_before_dismissal() {
     ).unwrap();
     assert!(s.state.notice.is_some(), "guarded Add Mask refusal notice must stay open");
     assert!(s.engine.document().scene().occurrence(layer).unwrap().mask.is_none(), "guarded Add Mask must not add mask or switch target");
+}
+
+#[test]
+fn placement_steps_batch_drag_nudge_turn_flip_original_size_reset_and_refusal() {
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(2 << 30), ..Default::default() });
+    let document = Document::new(PortableId::random(), 1000, 1000, DocumentNames { paint: "Ink".into(), paper: "Paper".into() })
+        .with_memory(layer_core::DocumentMemory::new(budget.clone(), None));
+    let mut s = launched(UiSession::new(Recorder { tiled_sources: true, ..Default::default() }, document, [1000, 1000], Platform::Gtk).unwrap());
+    invoke(&mut s, CommandId::AddLayer);
+    invoke(&mut s, CommandId::AddLayer);
+    invoke(&mut s, CommandId::Undo);
+    let draw_undo = s.engine.undo_len();
+    let before_doc = s.engine.document().clone();
+    assert!(s.engine.can_undo() && s.engine.can_redo());
+
+    let reservation = budget.admit_import(1024 * 1024).unwrap();
+    let s1 = std::sync::Arc::unwrap_or_clone(rgba8_source([200, 100], |x, _| [x as u8, 0, 0, 255]));
+    let s2 = std::sync::Arc::unwrap_or_clone(rgba8_source([100, 80], |_, y| [0, y as u8, 0, 255]));
+    let prepared = crate::PreparedImages::from_parts(vec![("A".into(), s1), ("B".into(), s2)], Some(reservation.clone()), budget.clone(), None);
+    s.place_image_objects(prepared, Some(Point { x: 400., y: 400. }), None, true, false).unwrap();
+    assert!(s.objects.placing() && reservation.active());
+    assert!(!s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+
+    let objs: Vec<_> = s.objects.placement.as_ref().unwrap().objects.clone();
+    assert_eq!(objs.len(), 2);
+    let snap = |s: &UiSession<Recorder>| objs.iter().map(|&h| affine(s, h)).collect::<Vec<_>>();
+    let a0 = snap(&s);
+
+    drag(&mut s, [350., 400.], [390., 420.]);
+    let a1 = snap(&s);
+    assert_ne!(a1, a0);
+    assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+
+    for _ in 0..3 { key(&mut s, "ArrowRight", true, false, false); }
+    assert!(!s.command(CommandId::Undo).enabled);
+    key(&mut s, "ArrowRight", false, false, false);
+    assert!(s.command(CommandId::Undo).enabled);
+    let a2 = snap(&s);
+    assert_ne!(a2, a1);
+
+    key(&mut s, "ArrowDown", true, false, false);
+    assert!(!s.command(CommandId::Undo).enabled);
+    s.input(UiInput::Blur).unwrap();
+    assert!(s.command(CommandId::Undo).enabled);
+    let a3 = snap(&s);
+    assert_ne!(a3, a2);
+
+    invoke(&mut s, CommandId::TransformRotateRight);
+    let a4 = snap(&s);
+    invoke(&mut s, CommandId::TransformFlipHorizontal);
+    let a5 = snap(&s);
+    let corner = s.session_frame().unwrap().unit.map([1., 1.]);
+    drag(&mut s, [corner[0] as f32, corner[1] as f32], [(corner[0] + 60.) as f32, (corner[1] + 40.) as f32]);
+    let a6 = snap(&s);
+    invoke(&mut s, CommandId::PlacementOriginalSize);
+    let a7 = snap(&s);
+    assert_ne!(a7, a6);
+    invoke(&mut s, CommandId::ResetTransform);
+    let a8 = snap(&s);
+    for (x, y) in a8.iter().zip(&a0) { near(*x, *y); }
+
+    s.engine.backend_mut().image_affine_error = Some(layer_render::BackendError("preflight refused"));
+    assert!(s.dispatch(UiAction::Invoke { command: CommandId::Undo }).is_err());
+    for (x, y) in snap(&s).iter().zip(&a8) { near(*x, *y); }
+    assert!(s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled);
+    s.engine.backend_mut().image_affine_error = None;
+
+    for expected in [&a7, &a6, &a5, &a4, &a3, &a2, &a1, &a0] {
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.objects.placing() && reservation.active());
+        for (x, y) in snap(&s).iter().zip(expected) { near(*x, *y); }
+    }
+    assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+    drag(&mut s, [350., 400.], [350., 400.]);
+    assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+    pen_at(&mut s, 60, PenPhase::Down, [350., 400.]);
+    pen_at(&mut s, 61, PenPhase::Move, [380., 400.]);
+    pen_at(&mut s, 62, PenPhase::Cancel, [380., 400.]);
+    assert!(!s.command(CommandId::Undo).enabled && s.command(CommandId::Redo).enabled);
+
+    invoke(&mut s, CommandId::Redo);
+    invoke(&mut s, CommandId::Redo);
+    for (x, y) in snap(&s).iter().zip(&a2) { near(*x, *y); }
+    invoke(&mut s, CommandId::CancelTransform);
+    assert!(!s.objects.placing() && !reservation.active());
+    assert_eq!(budget.snapshot().reserved_bytes, 0);
+    assert_eq!(s.engine.undo_len(), draw_undo);
+    assert!(s.engine.can_undo() && s.engine.can_redo());
+    assert_live_artwork_eq(s.engine.document(), &before_doc);
+
+    let res2 = budget.admit_import(1024 * 1024).unwrap();
+    let s1b = std::sync::Arc::unwrap_or_clone(rgba8_source([200, 100], |x, _| [x as u8, 0, 0, 255]));
+    let s2b = std::sync::Arc::unwrap_or_clone(rgba8_source([100, 80], |_, y| [0, y as u8, 0, 255]));
+    let prep2 = crate::PreparedImages::from_parts(vec![("A".into(), s1b), ("B".into(), s2b)], Some(res2.clone()), budget.clone(), None);
+    s.place_image_objects(prep2, Some(Point { x: 400., y: 400. }), None, true, false).unwrap();
+    let objs2 = s.objects.placement.as_ref().unwrap().objects.clone();
+    drag(&mut s, [350., 400.], [390., 420.]);
+    let after_drag: Vec<_> = objs2.iter().map(|&h| affine(&s, h)).collect();
+    invoke(&mut s, CommandId::TransformRotateRight);
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::ApplyTransform);
+    assert!(!s.objects.placing() && !res2.active());
+    assert_eq!(s.engine.undo_len(), draw_undo + 1);
+    for (&h, &expected) in objs2.iter().zip(&after_drag) { near(affine(&s, h), expected); }
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.undo_len(), draw_undo);
+    assert_live_artwork_eq(s.engine.document(), &before_doc);
 }
