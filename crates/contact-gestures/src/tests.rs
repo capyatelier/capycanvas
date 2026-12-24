@@ -519,7 +519,7 @@ fn canvas_chords_scale_tap_slop_by_peak_count_while_hold_and_transform_start_at_
 }
 
 #[test]
-fn three_finger_scrub_uses_three_slop_transverse_limit_and_sticky_failure() {
+fn three_finger_scrub_limits_sideways_drift_by_slop_and_travel_and_fails_stickily() {
     let ms = 1_000_000u64;
     let policy = Policy::logical(1.0);
     let run = |slop: f32, leg: f32, dy: f32, end_ms: u64| {
@@ -545,15 +545,17 @@ fn three_finger_scrub_uses_three_slop_transverse_limit_and_sticky_failure() {
         (saw_scrub, c.decided())
     };
 
-    assert_eq!(run(8.0, 60.0, 20.0, 400), (true, Some(Intent::Scrub)), "20 pt transverse inside 3*s must clear");
-    assert_eq!(run(8.0, 60.0, 24.0, 400), (true, Some(Intent::Scrub)), "exact 24 pt = 3*s transverse must clear");
-    assert_eq!(run(8.0, 60.0, 24.05, 400), (false, Some(Intent::Transform)), "24+eps transverse fails stickily even on return");
+    assert_eq!(run(8.0, 48.0, 20.0, 400), (true, Some(Intent::Scrub)), "20 pt transverse inside 3*s must clear");
+    assert_eq!(run(8.0, 48.0, 24.0, 400), (true, Some(Intent::Scrub)), "exact 24 pt = 3*s transverse must clear");
+    assert_eq!(run(8.0, 48.0, 24.05, 400), (false, Some(Intent::Transform)), "24+eps transverse fails stickily even on return");
+    assert!(run(8.0, 120.0, 60.0, 400).0, "half of a 120 pt leg may drift sideways");
+    assert!(!run(8.0, 120.0, 60.1, 400).0, "past half of the leg fails stickily");
     assert!(!run(8.0, 15.0, 0.0, 400).0, "15 pt < 2*s leg must not clear");
     assert_eq!(run(8.0, 16.0, 0.0, 400), (true, Some(Intent::Scrub)), "exact 16 pt = 2*s leg must clear");
     assert_eq!(run(12.0, 60.0, 36.0, 400), (true, Some(Intent::Scrub)), "scaled 3*12 = 36 pt transverse must clear");
     assert!(!run(12.0, 60.0, 36.1, 400).0, "scaled 36.1 > 3*12 transverse must fail stickily");
-    assert_eq!(run(8.0, 60.0, 20.0, 2008), (true, Some(Intent::Scrub)), "within 2 s window clears");
-    assert!(!run(8.0, 60.0, 20.0, 2011).0, "past 2 s window rejects");
+    assert_eq!(run(8.0, 48.0, 20.0, 2008), (true, Some(Intent::Scrub)), "within 2 s window clears");
+    assert!(!run(8.0, 48.0, 20.0, 2011).0, "past 2 s window rejects");
 
     let mut active_pair = Contacts::default();
     active_pair.contact(0, Phase::Down, Some([300.0, 400.0]), 10 * ms, policy, true);
@@ -689,6 +691,37 @@ fn a_multi_finger_tap_survives_whole_hand_drift_up_to_its_allowance_in_every_dir
                     assert!(intents.contains(&Intent::Transform) || share < 0.97, "{fingers} fingers {name}: navigation keeps starting at one slop");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_hand_scrubs_along_its_natural_curve_with_three_or_four_fingers() {
+    let home = |i: usize| [300.0 + 75.0 * i as f32, 400.0 - 20.0 * (i % 2) as f32];
+    let sweep = |u: f32, strokes: f32| 0.5 - 0.5 * (u * strokes * std::f32::consts::PI).cos();
+    let scrubs = |intents: Vec<Intent>| intents.iter().filter(|&&intent| intent == Intent::Scrub).count();
+    for slop in [8.0, 24.0] {
+        let size = slop / 8.0;
+        for fingers in 3..=4 {
+            let middle = 300.0 + 37.5 * (fingers - 1) as f32;
+            let swing = |radius: f32, travel: f32, slide: f32, strokes: f32| move |i: usize, u: f32| {
+                let angle = (slide * u.min(0.05) / 0.05 + travel * sweep(u, strokes)) / radius;
+                let (x, y) = (home(i)[0] - middle, home(i)[1] - 400.0 - radius);
+                [size * (middle + x * angle.cos() - y * angle.sin()), size * (400.0 + radius + x * angle.sin() + y * angle.cos())]
+            };
+            for radius in [350.0, 500.0, 900.0, 5000.0] {
+                for travel in [40.0, 80.0, 120.0] {
+                    assert_eq!(scrubs(play(fingers, 640, slop, swing(radius, travel, 0.0, 4.0))), 1, "{fingers} fingers, {travel} px about a joint {radius} px away, slop {slop}");
+                }
+            }
+            assert_eq!(scrubs(play(fingers, 640, slop, swing(500.0, 120.0, 14.0, 4.0))), 1, "{fingers} fingers already sliding as they land");
+            assert_eq!(scrubs(play(fingers, 640, slop, swing(500.0, 120.0, 0.0, 2.0))), 0, "one stroke and back is a pan");
+            for radius in [40.0, 100.0, 180.0] {
+                let circle = |i: usize, u: f32| { let a = u * 3.0 * std::f32::consts::TAU; [size * (home(i)[0] + radius * (a.cos() - 1.0)), size * (home(i)[1] + radius * a.sin())] };
+                assert_eq!(scrubs(play(fingers, 1_500, slop, circle)), 0, "{fingers} fingers circling at {radius} px");
+            }
+            let pinch = |i: usize, u: f32| [size * (middle + (home(i)[0] - middle) * (1.0 - 0.6 * sweep(u, 6.0))), size * home(i)[1]];
+            assert_eq!(scrubs(play(fingers, 1_200, slop, pinch)), 0, "{fingers} fingers pinching in and out");
         }
     }
 }

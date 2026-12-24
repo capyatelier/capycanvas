@@ -624,16 +624,16 @@ fn three_finger_scrub_clears_once_at_every_angle_and_undo_restores_the_layer() {
 }
 
 #[test]
-fn scrub_requires_three_fingers_coherent_travel_and_two_full_reversals() {
+fn scrub_requires_three_or_four_fingers_coherent_travel_and_two_full_reversals() {
     for (count, path) in [
         (2, vec![[60., 0.], [0., 0.], [60., 0.]]),
-        (4, vec![[60., 0.], [0., 0.], [60., 0.]]),
+        (5, vec![[60., 0.], [0., 0.], [60., 0.]]),
         (3, vec![[60., 0.], [120., 0.], [180., 0.]]),
         (3, vec![[60., 0.], [0., 0.]]),
         (3, vec![[10., 0.], [-10., 0.], [10., 0.]]),
         (3, vec![[15., 0.], [0., 0.], [15., 0.]]),
         (3, vec![[60., 0.], [57., 0.], [63., 0.], [60., 0.]]),
-        (3, vec![[60., 0.], [30., 25.], [0., 0.], [60., 0.]]),
+        (3, vec![[60., 0.], [30., 31.], [0., 0.], [60., 0.]]),
         (3, vec![[60., 0.], [60., 60.], [0., 60.], [0., 0.], [60., 0.]]),
     ] {
         let mut s = painted_session();
@@ -744,13 +744,13 @@ fn scrub_respects_layer_locks_and_native_touch_slop() {
 }
 
 #[test]
-fn scrub_transverse_three_slop_allowance_sticky_rejection_and_guard_cases() {
+fn scrub_transverse_allowance_sticky_rejection_and_guard_cases() {
     let is_cleared = |s: &UiSession<Recorder>, painted_cp: u64| {
         s.engine.checkpoint() != painted_cp
             && s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty()
     };
 
-    for (dy, expect_clear) in [(20., true), (24., true), (24.05, false)] {
+    for (dy, expect_clear) in [(20., true), (30., true), (30.05, false)] {
         let mut s = painted_session();
         let painted = s.engine.document().clone();
         let painted_cp = s.engine.checkpoint();
@@ -784,7 +784,7 @@ fn scrub_transverse_three_slop_allowance_sticky_rejection_and_guard_cases() {
         let axis = [angle.cos(), angle.sin()];
         let perp = [-axis[1], axis[0]];
         let along = |d: f32, p: f32| [axis[0] * d + perp[0] * p, axis[1] * d + perp[1] * p];
-        for (perp_d, expect_clear) in [(20., true), (23.9, true), (24.5, false)] {
+        for (perp_d, expect_clear) in [(20., true), (29.9, true), (30.5, false)] {
             let mut s = painted_session();
             let painted = s.engine.document().clone();
             let painted_cp = s.engine.checkpoint();
@@ -1959,6 +1959,27 @@ fn a_tap_whose_whole_hand_drifts_undoes_once_and_puts_the_view_back() {
         finger(&mut s, 11, ContactPhase::Up, home(1), 120);
         assert_ne!(s.engine.checkpoint(), checkpoint, "{mode:?}: the first finger may drift before the second lands");
         assert_eq!(s.state.camera.view(), view, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_curved_scrub_with_three_or_four_fingers_clears_the_layer_once_and_puts_the_view_back() {
+    for mode in FINGER_MODES {
+        for fingers in 3..=4 {
+            let mut s = painted_session();
+            s.state.settings.finger_drawing = mode;
+            let (view, painted) = (s.state.camera.view(), s.engine.document().clone());
+            hand(&mut s, fingers, 0, 640, |id, u| {
+                let angle = 120. * (0.5 - 0.5 * (u * 4. * std::f32::consts::PI).cos()) / 400.;
+                let (x, y) = (75. * id as f32 - 37.5 * (fingers - 1) as f32, -400.);
+                [400. + x * angle.cos() - y * angle.sin(), 800. + x * angle.sin() + y * angle.cos()]
+            });
+            let document = s.engine.document();
+            assert!(document.target_operations(document.working.target.unwrap()).unwrap().is_empty(), "{mode:?} {fingers} fingers");
+            assert_eq!(s.state.camera.view(), view, "{mode:?} {fingers} fingers");
+            invoke(&mut s, CommandId::Undo);
+            assert_live_artwork_eq(s.engine.document(), &painted);
+        }
     }
 }
 

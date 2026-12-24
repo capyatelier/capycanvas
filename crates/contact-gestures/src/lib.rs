@@ -25,6 +25,7 @@ pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
 const SCRUB_WINDOW_NS: u64 = 2_000_000_000;
 const SCRUB_LEG_SLOP_SCALE: f32 = 2.0;
 const SCRUB_TRANSVERSE_SLOP_SCALE: f32 = 3.0;
+const SCRUB_TRANSVERSE_PER_TRAVEL: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TapDevice { Mouse, Pen, Touch }
@@ -451,10 +452,10 @@ impl Contacts {
         if self.chord.moved { self.chord.hold_ns = None; }
         if phase == Phase::Up { return self.up(index, time_ns, policy, control.is_some()); }
         if matches!(self.chord.disposition, Disposition::Rejected | Disposition::Accepted(Intent::Hold | Intent::Scrub)) { return None; }
-        if self.points.len() == 3 && self.chord.scrub.is_some() {
+        if let Some(scrub) = &mut self.chord.scrub {
             if self.chord.last_ns.saturating_sub(self.chord.first_ns) > SCRUB_WINDOW_NS {
                 self.chord.scrub = None;
-            } else if self.chord.scrub.as_mut().is_some_and(|scrub| scrub.update(positions(&self.points).unwrap(), policy.slop)) {
+            } else if scrub.update(&self.points, policy.slop) {
                 self.chord.disposition = Disposition::Accepted(Intent::Scrub);
                 self.chord.scrub = None;
                 self.chord.hold_ns = None;
@@ -525,7 +526,8 @@ impl Contacts {
         let pending = chord.disposition == Disposition::Pending && !chord.moved && chord.timely();
         chord.hold_ns = (pending && count <= 3).then(|| chord.last_down_ns.saturating_add(policy.hold_ns()));
         chord.pair_origin = (!chord.pair_broken && chord.peak <= 2).then(|| positions(&self.points)).flatten();
-        chord.scrub = (pending && chord.peak == 3 && chord.first_up_ns.is_none()).then(|| positions(&self.points)).flatten().map(TouchScrub::new);
+        chord.scrub = (chord.open() && chord.within_tap_travel(policy.slop) && (3..=4).contains(&count) && chord.first_up_ns.is_none())
+            .then(TouchScrub::default);
     }
     fn up(&mut self, index: usize, time_ns: u64, policy: Policy, control_tap: bool) -> Option<Intent> {
         if self.chord.first_up_ns.is_none() && !self.chord.pair_broken { self.chord.pair_at_lift = self.pair_motion(); }
@@ -552,50 +554,45 @@ impl Contacts {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct TouchScrub {
-    origins: [[f32; 2]; 3],
     axis: Option<[f32; 2]>,
-    extremes: [f32; 3],
+    extremes: [f32; 4],
+    reach: f32,
     legs: u8,
     failed: bool,
 }
 impl TouchScrub {
-    fn new(origins: [[f32; 2]; 3]) -> Self {
-        Self { origins, axis: None, extremes: [0.; 3], legs: 0, failed: false }
-    }
-
-    fn update(&mut self, positions: [[f32; 2]; 3], slop: f32) -> bool {
+    fn update(&mut self, fingers: &[Track], slop: f32) -> bool {
         if self.failed { return false; }
         let leg = slop * SCRUB_LEG_SLOP_SCALE;
-        let transverse = slop * SCRUB_TRANSVERSE_SLOP_SCALE;
-        let offsets: [[f32; 2]; 3] = std::array::from_fn(|i| [positions[i][0] - self.origins[i][0], positions[i][1] - self.origins[i][1]]);
+        let offsets = fingers.iter().map(|t| [t.position[0] - t.origin[0], t.position[1] - t.origin[1]]);
         let axis = if let Some(axis) = self.axis { axis } else {
-            let center = offsets.iter().fold([0.; 2], |sum, p| [sum[0] + p[0] / 3., sum[1] + p[1] / 3.]);
-            let length = center[0].hypot(center[1]);
-            if length < leg { return false; }
-            [center[0] / length, center[1] / length]
+            let sum = offsets.clone().fold([0.; 2], |sum, p| [sum[0] + p[0], sum[1] + p[1]]);
+            let length = sum[0].hypot(sum[1]);
+            if length < leg * fingers.len() as f32 { return false; }
+            [sum[0] / length, sum[1] / length]
         };
-        if offsets.iter().any(|p| (p[0] * axis[1] - p[1] * axis[0]).abs() > transverse) {
+        let projected = offsets.clone().map(|p| p[0] * axis[0] + p[1] * axis[1]);
+        self.reach = projected.clone().fold(self.reach, |reach, p| reach.max(p.abs()));
+        let transverse = (slop * SCRUB_TRANSVERSE_SLOP_SCALE).max(self.reach * SCRUB_TRANSVERSE_PER_TRAVEL);
+        if offsets.map(|p| p[0] * axis[1] - p[1] * axis[0]).any(|p| p.abs() > transverse) {
             self.failed = true;
             return false;
         }
-        let projected = offsets.map(|p| p[0] * axis[0] + p[1] * axis[1]);
-        if self.legs == 0 {
-            if projected.iter().all(|p| *p >= leg) {
-                self.axis = Some(axis);
-                self.extremes = projected;
-                self.legs = 1;
-            }
+        let direction = if self.legs == 1 { 1. } else { -1. };
+        let turned = if self.legs == 0 {
+            projected.clone().all(|p| p >= leg)
         } else {
-            let direction = if self.legs == 1 { 1. } else { -1. };
-            for (extreme, current) in self.extremes.iter_mut().zip(projected) {
+            for (extreme, current) in self.extremes.iter_mut().zip(projected.clone()) {
                 if (current - *extreme) * direction > 0. { *extreme = current; }
             }
-            if projected.iter().zip(self.extremes).all(|(current, extreme)| (extreme - current) * direction >= leg) {
-                self.extremes = projected;
-                self.legs += 1;
-            }
+            projected.clone().zip(self.extremes).all(|(current, extreme)| (extreme - current) * direction >= leg)
+        };
+        if turned {
+            self.axis = Some(axis);
+            for (extreme, current) in self.extremes.iter_mut().zip(projected) { *extreme = current; }
+            self.legs += 1;
         }
         self.legs == 3
     }

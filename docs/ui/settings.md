@@ -374,11 +374,14 @@ Touch → Fingers includes separate **Quick pinch to fit** and
 application's input preferences. Turning either off leaves that pinch direction
 as ordinary zoom. The same switches apply to touchscreen and trackpad contacts.
 
-Three fingers scrub to clear the active layer with one Undo step. Move all three
+Three or four fingers scrub to clear the active layer with one Undo step. iPadOS
+keeps four-finger swipes for switching apps. Move all the
 fingers together in any direction, reverse, then reverse again without lifting.
 Each leg travels at least twice the host's touch slop (16 pt at the default
-8 pt slop), each finger stays within three times touch slop (24 pt at 8 pt slop)
-sideways from its starting line, and the gesture finishes within two seconds.
+8 pt slop), and the gesture finishes within two seconds. So that a hand can swing
+in its natural curve, each finger may drift sideways from its starting line by
+three times touch slop (24 pt at 8 pt slop) or half the longest leg, whichever is
+more. Fingers may slide within the tap allowance while they land.
 The canvas may move provisionally while you scrub; once the scrub completes, it
 clears once per contact group, restores the starting view and keeps the
 remaining contacts from moving it (an incomplete or cancelled scrub keeps the
