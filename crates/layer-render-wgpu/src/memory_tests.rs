@@ -642,19 +642,19 @@ fn a_close_whose_lane_waits_on_its_own_reclaim_takes_its_turn_while_the_reclaim_
 }
 
 #[test]
-fn a_held_lane_releases_its_evicted_previous_window_during_poll() {
+fn a_held_lane_releases_its_evicted_parked_window_during_poll() {
     use crate::{frame_demand::Allowance, residency::Class};
     let mut r = renderer(Default::default(), layer_core::DeviceMemoryFacts {
         budget_bytes: Some(1 << 30), ..Default::default()
     }).unwrap();
     r.resize_surface(512, 512).unwrap();
-    let (victim, bytes) = scene::scale::tests::previous_window_reclaim_fixture(&mut r);
+    let (victim, bytes) = scene::scale::tests::parked_window_reclaim_fixture(&mut r);
     r.publish_memory();
     r.factory.memory_budget().flush_reports();
     r.refresh_memory_limits();
     let heap = r.scene_tiers.display.heap().clone();
     assert_eq!(heap.pending(), 0);
-    assert_eq!(heap.reclaim(bytes), bytes, "the previous window is the sole reclaim victim");
+    assert_eq!(heap.reclaim(bytes), bytes, "the parked window is the sole reclaim victim");
     assert_eq!(heap.pending(), bytes);
     assert!(victim.upgrade().unwrap().evicted());
     let reclaim = heap.retiring().unwrap();
@@ -667,7 +667,7 @@ fn a_held_lane_releases_its_evicted_previous_window_during_poll() {
     r.memory.claim(Some(stroke));
     r.hold_lane(blocked, Allowance::Fresh, Some(reclaim.clone()));
     r.memory.claim(None);
-    assert!(r.lane_waits(), "the lane is held by the previous window's reclaim");
+    assert!(r.lane_waits(), "the lane is held by the parked window's reclaim");
 
     r.poll_pending(crate::test_support::view([512; 2])).unwrap();
     complete(&r);

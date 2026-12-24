@@ -2134,12 +2134,12 @@ impl Cache {
         }
         Ok(selection)
     }
-    pub(super) fn ensure_window(&mut self,r:&mut WgpuRasterizer,scene:&Scene,encoder:&mut submission::CommandEncoder)->bool {
+    pub(super) fn ensure_window(&mut self,r:&mut WgpuRasterizer,scene:&Scene,encoder:&mut submission::CommandEncoder)->Result<(),crate::residency::Blocked> {
         let format=self.precision.format();
-        if self.pixels.root().is_some_and(|image|image.texture.format()==format) {return true;}
+        if self.pixels.root().is_some_and(|image|image.texture.format()==format) {return Ok(());}
         let bytes=self.plan.size.map(u64::from).into_iter().product::<u64>()*u64::from(format.block_copy_size(None).unwrap());
         let allowance=self.cell_allowance(r,self.plan.bounds);
-        let reservation=match self.reserve_window(r,scene,bytes,allowance) {Ok(reservation)=>reservation,Err(refusal)=>{self.refuse(self.plan.bounds,&refusal,allowance);return false;}};
+        let reservation=self.reserve_window(r,scene,bytes,allowance).inspect_err(|refusal|self.refuse(self.plan.bounds,refusal,allowance))?;
         let charge=reservation.charge();
         self.end_contact(encoder);
         let retired=self.pixels.take();
@@ -2150,7 +2150,7 @@ impl Cache {
             self.forget_cells();
         }
         self.pixels.ensure_root(r,self.plan,format,"composition window",charge);
-        true
+        Ok(())
     }
     pub(super) fn forget_cells(&self) {
         let mut cells=self.cells.lock().unwrap();
@@ -2544,9 +2544,11 @@ impl Cache {
         cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level)).filter(|(cell,_)|!cell.written())
             .map(|(_,coordinate)|bounds(coordinate,self.plan.level,self.plan.extent).intersect(visible)).fold(outside,PixelRect::union)
     }
-    pub(super) fn holes(&self,visible:PixelRect)->bool {
+    pub(super) fn holes(&self,visible:PixelRect)->bool {self.any_cell(visible,|cell|!cell.written())}
+    pub(super) fn covers_any(&self,area:PixelRect)->bool {self.pixels.committed_root().is_some() && self.any_cell(area.intersect(self.plan.bounds),Cell::written)}
+    fn any_cell(&self,area:PixelRect,accepts:impl Fn(&Cell)->bool)->bool {
         self.cells().is_some_and(|(_,cells,_)|cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level))
-            .any(|(cell,coordinate)|!cell.written() && !bounds(coordinate,self.plan.level,self.plan.extent).intersect(visible).is_empty()))
+            .any(|(cell,coordinate)|accepts(cell) && !bounds(coordinate,self.plan.level,self.plan.extent).intersect(area).is_empty()))
     }
     pub(super) fn derive_cells(&self,finer:Option<(&Cache,PixelRect)>) {
         let Some((finer,changed))=finer.filter(|(finer,_)|finer.plan.level>=0 && finer.plan.level<self.plan.level) else {
@@ -4059,7 +4061,7 @@ pub(super) mod query_tests {
         scene.scale_sources.prepare(&renderer,frame,&[]);
         let mut commands=RegionRecords::new(&renderer);
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
-        let write_cells=|cache:&mut Cache,renderer:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords,cells:usize| {
+        let write_cells=|frame:FramePacket<'_>,cache:&mut Cache,renderer:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords,cells:usize| {
             crate::scene::scale::tests::prepare_fixture_frame(renderer,frame,&scene);
             cache.prepare_graph(renderer,frame,&scene).unwrap();
             for coordinate in coordinates(cache.plan.bounds,cache.plan.level).take(cells).collect::<Vec<_>>() {
@@ -4072,28 +4074,29 @@ pub(super) mod query_tests {
             cache.copy_level(&scene,renderer,encoder,commands).unwrap();
         };
         let shown=PixelRect::new(0,0,512,256);
+        let view_over=|area:PixelRect|layer_render::ViewState {width_px:area.width(),height_px:area.height(),document_to_surface:[1.,0.,0.,1.,-(area.min_x() as f32),-(area.min_y() as f32)]};
         for complete in [false,true] {
             let mut cache=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,0,shown),evaluation:Evaluation::Display},document.scene().order().len());
             pollster::block_on(renderer.compilation.prepare_all([&renderer.scene_pipelines.scale.output(renderer.display_precision(frame.scene).format()).reduce_pair])).unwrap();
-            write_cells(&mut cache,&mut renderer,&mut encoder,&mut commands,if complete {usize::MAX} else {1});
+            write_cells(frame,&mut cache,&mut renderer,&mut encoder,&mut commands,if complete {usize::MAX} else {1});
             assert!(cache.picture().is_none() && cache.pixels.committed_root().is_some_and(|root|root.complete()==complete),"complete {complete}: the shown window is no whole picture");
             let plan=display_mips::Plan::window(extent,0,PixelRect::new(1024,512,1536,768));
             let (mut next,replaced)=Cache::select(Some(cache),&renderer,frame,Request {plan,evaluation:Evaluation::Display});
             assert!(replaced && next.pixels.committed_root().is_none(),"complete {complete}: the new window has committed nothing");
             assert_eq!(next.presentable().map(|cache|cache.plan.bounds),Some(shown),"complete {complete}: the replaced window stays presented until the new window commits");
             assert!(next.presented_page(plan.bounds).is_some_and(|page|page.holes),"complete {complete}: the replaced window leaves the new window's area to the stand-in and the floor");
-            write_cells(&mut next,&mut renderer,&mut encoder,&mut commands,1);
-            next.release_previous(&renderer);
+            write_cells(frame,&mut next,&mut renderer,&mut encoder,&mut commands,1);
+            next.release_previous(&renderer,FramePacket {view:view_over(plan.bounds),..frame});
             assert!(next.previous.is_none(),"complete {complete}: the replaced window is released once the new window commits");
             assert_eq!(next.presentable().map(|cache|cache.plan.bounds),Some(plan.bounds),"complete {complete}: the new window presents once it commits");
         }
         let plan=display_mips::Plan::window(extent,1,PixelRect::new(0,0,1024,512));
         let mut shown=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
-        write_cells(&mut shown,&mut renderer,&mut encoder,&mut commands,1);
+        write_cells(frame,&mut shown,&mut renderer,&mut encoder,&mut commands,1);
         assert!(shown.pixels.committed_root().is_some_and(|root|!root.complete()));
         let plan=display_mips::Plan::window(extent,0,PixelRect::new(3072,1024,4096,2048));
         let mut active=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
-        active.overview.as_mut().unwrap().stand_in_for(&renderer,Box::new(shown));
+        active.overview.as_mut().unwrap().stand_in_for(Box::new(shown));
         let before=active.presented_page(PixelRect::full(extent)).unwrap();
         let geometry=crate::test_support::coverage_hash(before.geometry());
         let coverage=before.storm_coverage(frame.view,false);
@@ -4104,6 +4107,25 @@ pub(super) mod query_tests {
         let after=next.presented_page(PixelRect::full(extent)).expect("rebuilding retains the only presented descendant of the old overview");
         assert_eq!(crate::test_support::coverage_hash(after.geometry()),geometry);
         assert_eq!(after.storm_coverage(frame.view,false).presented,coverage.presented);
+        let near=PixelRect::new(0,0,512,512);let view=view_over(near);
+        let mut edited=document.clone();edited.revision+=1;
+        for shown in document.artwork.occurrences.iter().map(|(shown,..)|shown) {edited.artwork.occurrences.get_mut(shown).unwrap().opacity=0.5;}
+        let mut again=edited.clone();again.revision+=1;
+        let [edit,again]=[&edited,&again].map(|document|FramePacket {view,..display_frame(document,0)});
+        for (later,cells) in [(again,1),(edit,usize::MAX)] {
+            let mut partial=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,1,PixelRect::new(0,0,1024,1024)),evaluation:Evaluation::Display},document.scene().order().len());
+            write_cells(frame,&mut partial,&mut renderer,&mut encoder,&mut commands,3);
+            assert!(partial.picture().is_none() && partial.covers_any(near) && !partial.complete);
+            let from=partial.plan.bounds;let plan=display_mips::Plan::window(extent,0,near);
+            let (mut next,_)=Cache::select(Some(partial),&renderer,edit,Request {plan,evaluation:Evaluation::Display});
+            for (packet,cells,shown) in [(edit,1,from),(later,cells,plan.bounds)] {
+                write_cells(packet,&mut next,&mut renderer,&mut encoder,&mut commands,cells);
+                next.release_previous(&renderer,packet);
+                assert_eq!(next.presentable().map(|cache|cache.plan.bounds),Some(shown),
+                    "{cells} finer cells: the fuller picture, one edit behind, stays until the finer window shows as much or is edited");
+            }
+            assert!(next.previous.is_none());
+        }
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);crate::test_support::complete(&renderer);
     }
 

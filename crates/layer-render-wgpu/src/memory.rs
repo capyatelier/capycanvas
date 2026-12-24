@@ -379,6 +379,8 @@ impl WgpuRasterizer {
         };
         if admitted.is_err() && evict {trimmed=self.yield_to_lane(least,display);admitted=self.try_group(least,display,allowance);}
         if admitted.is_err() && self.memory.unified && self.liquify_sources.as_mut().is_some_and(crate::liquify_sources::LiquifySources::release) {admitted=self.try_group(least,display,allowance);}
+        if required && trimmed.is_none() && admitted.as_ref().is_err_and(|blocked|blocked.waiting().is_none_or(crate::residency::Batch::settled))
+            && self.scale_display.as_mut().is_some_and(scene::scale::Cache::release_stand_in) {admitted=self.try_group(least,display,allowance);}
         if admitted.is_err() && required && self.close_overcommits(least.saturating_add(display)) {
             let class=crate::residency::Class::Authored;
             admitted=Ok((self.scene_tiers.display.wanting(class,display).overcommit(),self.raster_tiers.admitted.wanting(class,least).overcommit()));

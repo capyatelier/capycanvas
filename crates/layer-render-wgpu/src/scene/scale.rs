@@ -302,6 +302,7 @@ pub(crate) struct Cache {
     standing: Option<Arc<crate::residency::Lease>>,
     parked_scene: Option<SceneSnapshot>,
     complete: bool,
+    outshone: Option<u64>,
     samples_next: bool,
     contact: bool,
     gesture: Option<contact::Contact>,
@@ -714,7 +715,7 @@ impl Cache {
         };
         if old.plan.extent==plan.extent && old.plan.level==plan.level && old.plan.bounds.intersect(required)==required
             && old.layer_count==packet.scene.order().len() {
-            old.evaluation=evaluation;old.transform=r.transform_preview.clone();old.release_previous(r);
+            old.evaluation=evaluation;old.transform=r.transform_preview.clone();old.release_previous(r,packet);
             old.update_samples_next(packet.view);
             return (old,false);
         }
@@ -724,7 +725,7 @@ impl Cache {
             let (mut next,replaced)=Self::select(old.overview.take().map(|overview|*overview),r,packet,request);
             old.exit_contact();
             let owed=next.owes_absorption();
-            next.retired=next.keep_shown(r,Box::new(old),owed).filter(|old|owed || old.has_direct_cells());
+            next.retired=next.keep_shown(Box::new(old),owed).filter(|old|owed || old.has_direct_cells());
             next.update_samples_next(packet.view);
             return (next,replaced);
         }
@@ -736,7 +737,7 @@ impl Cache {
         if let Some(mut next)=returning.map(|cache|*cache) {
             old.exit_contact();
             next.standing=None;next.parked_scene=None;next.evaluation=evaluation;next.transform=r.transform_preview.clone();next.pivot_edit=old.pivot_edit;next.pointer=old.pointer;
-            if old.complete && old.parks_beside(r,&next) {next.park(Box::new(old).standing_by(r));}
+            if old.complete && old.parks_beside(r,&next) {next.park(r,Box::new(old));}
             else if old.has_direct_cells() {next.retired=Some(Box::new(old));}
             next.update_samples_next(packet.view);
             return (next,true);
@@ -759,11 +760,11 @@ impl Cache {
         let covers_required = |old: &Cache| old.plan.level > plan.level
             && old.pixels.committed_root().is_some_and(|root| root.complete() && root.whole().is_some() && !required.is_empty() && root.image().plan.bounds.intersect(required) == required);
         match old {
-            Some(old) if view && (old.picture().is_some() || covers_required(&old))=>next.stand_in_for(r,old),
+            Some(old) if view && (old.picture().is_some() || covers_required(&old))=>next.stand_in_for(old),
             Some(mut old)=>{
                 next.previous=old.previous.take().filter(|_|view);
                 let owed=next.overview.as_deref().is_some_and(Cache::owes_absorption);
-                if let Some(old)=next.keep_shown(r,old,owed) {
+                if let Some(old)=next.keep_shown(old,owed) {
                     match next.overview.as_deref_mut().filter(|_|owed) {
                         Some(overview)=>overview.retired=Some(old),
                         None=>next.retired=Some(old).filter(|old|old.has_direct_cells()),
@@ -772,7 +773,7 @@ impl Cache {
             },
             None=>{},
         }
-        next.release_previous(r);
+        next.release_previous(r,packet);
         next.update_samples_next(packet.view);
         (next,true)
     }
@@ -784,35 +785,37 @@ impl Cache {
         }
     }
 
-    fn stand_in_for(&mut self,r:&WgpuRasterizer,old:Box<Self>) {
-        self.previous=Some(if old.standing.is_some() {old}else {old.standing_by(r)});
+    fn stand_in_for(&mut self,mut old:Box<Self>) {
+        old.unlink();
+        drop(old.trim_scratch(true));
+        self.previous=Some(old);
     }
+    pub(crate) fn release_stand_in(&mut self)->bool {self.previous.take().is_some()}
     fn clear_paired(&mut self) {
         self.paired.clear();
         if let Some(overview)=self.overview.as_deref_mut() {overview.paired.clear();}
     }
-    fn standing_by(mut self:Box<Self>,r:&WgpuRasterizer)->Box<Self> {
-        self.previous=None;self.neighbour=None;self.parked_scene=None;
-        let lease=r.scene_tiers.display.heap().lease(&Arc::default());lease.offer(self.window_bytes(),0);
-        self.standing=Some(lease);self
-    }
-    fn park(&mut self,mut level:Box<Self>) {
+    fn unlink(&mut self) {self.previous=None;self.neighbour=None;self.parked_scene=None;}
+    fn park(&mut self,r:&WgpuRasterizer,mut level:Box<Self>) {
+        level.unlink();
         drop(level.trim_scratch(true));
         level.parked_scene=self.expected_frame().map(|frame|frame.scene_snapshot());
-        if let Some(lease)=&level.standing {lease.stamp(Class::Prefetch);}
+        let lease=r.scene_tiers.display.heap().lease(&Arc::default());
+        lease.offer(level.window_bytes(),0);lease.stamp(Class::Prefetch);
+        level.standing=Some(lease);
         self.neighbour=Some(level);
     }
 
-    fn keep_shown(&mut self,r:&WgpuRasterizer,mut old:Box<Self>,owed:bool)->Option<Box<Self>> {
+    fn keep_shown(&mut self,mut old:Box<Self>,owed:bool)->Option<Box<Self>> {
         if self.pixels.committed_root().is_some() || self.previous.as_deref().is_some_and(|previous|previous.picture().is_some())
             || old.plan.extent!=self.plan.extent || old.layer_count!=self.layer_count {return Some(old);}
-        if old.pixels.committed_root().is_none() {
+        if old.outshone.is_some() || old.pixels.committed_root().is_none() {
             if self.presentable().is_none() && let Some(geometry)=old.presentable().map(|cache|cache.geometry.clone())
-                && let Some(shown)=old.take_presented_link(&geometry) {self.stand_in_for(r,shown);}
+                && let Some(shown)=old.take_presented_link(&geometry) {self.stand_in_for(shown);}
             return Some(old);
         }
         if owed {return Some(old);}
-        self.stand_in_for(r,old);
+        self.stand_in_for(old);
         None
     }
     fn take_presented_link(&mut self,geometry:&wgpu::Buffer)->Option<Box<Self>> {
@@ -842,7 +845,7 @@ impl Cache {
             geometry,
             layer_count: layers,
             overview, preparing: Vec::new(), declaring: false, distant: false, exact_tile: None,
-            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, neighbour: None, standing: None, parked_scene: None, complete: false, samples_next: true, contact: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
+            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, neighbour: None, standing: None, parked_scene: None, complete: false, outshone: None, samples_next: true, contact: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
             streaming: Default::default(), pivot_waiting: None, pivot_refusal: None, reduction_wait: None, pivot_pending: false, pivot_edit: None, pointer: None, underived: Default::default(), unabsorbed: Default::default(), cohort: Default::default(),
             paired: Vec::new(), pairing: Default::default(), staged: Vec::new(),
         }
@@ -950,6 +953,7 @@ impl Cache {
 
     pub(super) fn held(&self,r:&WgpuRasterizer)->bool {r.vector_motion_split.is_some() && self.pixels.committed_root().is_some()}
     pub(crate) fn presentable(&self) -> Option<&Self> {
+        if let Some(shown)=self.previous.as_deref().filter(|_|self.outshone.is_some()) {return Some(shown);}
         if self.pixels.committed_root().is_some() {return Some(self);}
         self.overview.as_deref().filter(|overview|overview.picture().is_some())
             .or_else(||self.previous.as_deref().and_then(Self::presentable))
@@ -1010,25 +1014,33 @@ impl Cache {
         self.current_picture().into_iter().chain(self.previous.as_deref().and_then(Self::current_picture))
             .filter(|image|image.whole()==Some(blend)).min_by_key(|image|image.image().plan.level)
     }
-    fn release_previous(&mut self,r:&WgpuRasterizer) {
+    fn outshines(&self,next:&Self,view:layer_render::ViewState)->bool {
+        let visible=display_mips::view_bounds(view,self.plan.extent,0).unwrap_or(PixelRect::EMPTY);
+        next.gesture.is_none() && self.cover(visible).is_none() && self.covers_any(next.hole_area(visible))
+    }
+    fn release_previous(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>) {
+        let revision=Some(packet.scene.revision());
+        let unedited=r.transform_preview.is_none() && (self.pixels.committed_root().is_none() || self.outshone==revision);
+        self.outshone=None;
         match self.neighbour.as_deref().filter(|neighbour|neighbour.retained(r) && neighbour.stays_parked_beside(r,self)).and_then(|neighbour|neighbour.standing.as_ref()) {
             Some(lease)=>lease.stamp(Class::Prefetch),
             None=>self.neighbour=None,
         }
-        let Some((previous,lease))=self.previous.as_ref().and_then(|previous|Some((previous,previous.standing.as_ref()?))) else {self.previous=None;return;};
+        let Some(previous)=self.previous.as_deref() else {return;};
         let finer_cover = previous.plan.level > self.plan.level
             && self.overview.as_deref().is_none_or(|overview| previous.plan.level < overview.plan.level)
             && previous.pixels.committed_root().is_some_and(|root| root.complete() && root.whole().is_some() && !root.image().plan.bounds.intersect(self.plan.bounds).is_empty());
-        let lost=self.refused_bytes()>0 || !previous.retained(r);
-        if self.complete && !lost && previous.parks_beside(r,self) {
+        let pictured=self.overview.as_deref().is_some_and(|overview|overview.picture().is_some());
+        let outshone=unedited && !self.complete && !pictured && r.document_floor().is_none() && previous.outshines(self,packet.view);
+        if self.complete && previous.retained(r) && previous.parks_beside(r,self) {
             let level=self.previous.take().expect("a standing previous level");
-            self.park(level);
-        } else if self.complete || (!finer_cover && self.overview.as_deref().is_some_and(|overview|overview.picture().is_some())) || lost
-            || !finer_cover && previous.picture().is_none() && self.pixels.committed_root().is_some() {self.previous=None;}
-        else {lease.stamp(Class::Fallback);}
+            self.park(r,level);
+        } else if self.complete || !finer_cover && !outshone && (pictured || previous.picture().is_none() && self.pixels.committed_root().is_some()) {
+            self.previous=None;
+        } else if outshone {self.outshone=revision;}
     }
     fn retained(&self,r:&WgpuRasterizer)->bool {
-        self.standing.as_ref().is_some_and(|lease|!lease.evicted())
+        self.standing.as_ref().is_none_or(|lease|!lease.evicted())
             && r.memory.retention_grant()>=r.scene_tiers.display.floor().saturating_add(self.window_bytes())
     }
     fn returns_to(&self,r:&WgpuRasterizer,active:&Self,packet:FramePacket<'_>,plan:display_mips::Plan,required:PixelRect)->bool {
@@ -1056,13 +1068,8 @@ impl Cache {
     }
     pub(crate) fn release_evicted(&mut self)->bool {
         let mut released=false;
-        for (window,requires_standing) in [
-            (&mut self.overview,false),
-            (&mut self.retired,false),
-            (&mut self.previous,true),
-            (&mut self.neighbour,true),
-        ] {
-            if window.as_deref().is_some_and(|level|level.standing.as_ref().map_or(requires_standing,|lease|lease.evicted())) {
+        for window in [&mut self.overview,&mut self.retired,&mut self.previous,&mut self.neighbour] {
+            if window.as_deref().is_some_and(|level|level.standing.as_ref().is_some_and(|lease|lease.evicted())) {
                 *window=None;
                 released=true;
             } else if let Some(level)=window {
@@ -1213,7 +1220,7 @@ impl Cache {
     fn render_coarse_preview(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoding: &mut Encoding<'_>) -> Result<bool, GpuRasterError> {
         if self.coverage_complete() { return Ok(false); }
         let result = self.render_graph(scene, r, packet, encoding, Destination::Preview);
-        self.release_previous(r);
+        self.release_previous(r,packet);
         match result {
             Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished) if !scene.pending_pipelines.ready()=>Err(GpuRasterError::NotReady),
             Ok(_) | Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished)=>Ok(self.coverage_complete()),
@@ -1233,7 +1240,7 @@ impl Cache {
                 || packet.dab_batches.iter().any(|batch|batch.stroke_end || matches!(batch.kind,DabBatchKind::RasterOperation(_)))) {
             neighbour.parked_scene=None;
         }
-        self.release_previous(r);
+        self.release_previous(r,packet);
         result
     }
     fn render_caches(
@@ -1301,7 +1308,10 @@ impl Cache {
         }
         self.contact=stroking;
         if self.pixels.root().is_some_and(|image|image.texture.format()!=self.precision.format()) {self.end_held_frame(r,packet)?;}
-        if !self.ensure_window(r,scene,encoder) {self.previous=None;return Err(GpuRasterError::NotReady);}
+        if let Err(refusal)=self.ensure_window(r,scene,encoder) {
+            if refusal.waiting().is_none_or(crate::residency::Batch::settled) {self.release_stand_in();}
+            return Err(GpuRasterError::NotReady);
+        }
         let live=self.gesture.is_some();
         if let Some(reached)=reached.filter(|_|live) && !self.grow_contact(scene,r,packet,encoder,*retained,budget,&reached,from)? {
             self.end_held_frame(r,packet)?;self.end_contact(encoder);self.commit_window(r,encoder)?;
@@ -1727,7 +1737,7 @@ impl Cache {
     }
 
     fn copy_level(&mut self,scene:&Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords)->Result<PixelRect,GpuRasterError> {
-        if !self.ensure_window(r,scene,encoder) {return Err(GpuRasterError::NotReady);}
+        self.ensure_window(r,scene,encoder).map_err(|_|GpuRasterError::NotReady)?;
         let selection=self.select_cells(r,self.plan.bounds,pages::Accuracy::Display,refinement::refining(r),&|_|Class::Visible)?;
         if selection.transition && !selection.complete(self.plan.bounds) {return Ok(PixelRect::EMPTY);}
         let copied=self.copy_cells(r,encoder,commands,selection.copies)?;
@@ -1782,7 +1792,7 @@ impl Cache {
     )->Result<Option<PixelRect>,GpuRasterError> {
         if region.is_empty() || input.plan.level < 0 || self.plan.level < input.plan.level {return Ok(None);}
         let format=self.precision.format();
-        if !self.ensure_window(r,scene,encoder) {return Ok(None);}
+        if self.ensure_window(r,scene,encoder).is_err() {return Ok(None);}
         let output=self.pixels.root().unwrap();
         let [x,y,width,height]=display_mips::texel_rect(region.window_local(output.plan.bounds),self.plan.level);
         #[cfg(test)] crate::test_support::PassCounts {window_reduced_texels:u64::from(width)*u64::from(height),..Default::default()}.record();

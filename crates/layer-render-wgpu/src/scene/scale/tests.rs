@@ -19,20 +19,20 @@ pub(in crate::scene) fn prepare_fixture_frame(r:&WgpuRasterizer,packet:FramePack
     scene.scale_pages.lock().unwrap().set_expected(Arc::new(SignatureFrame::capture(r,packet,Declared::live(r)).unwrap()));
 }
 
-pub(crate) fn previous_window_reclaim_fixture(r: &mut WgpuRasterizer) -> (std::sync::Weak<crate::residency::Lease>, u64) {
+pub(crate) fn parked_window_reclaim_fixture(r: &mut WgpuRasterizer) -> (std::sync::Weak<crate::residency::Lease>, u64) {
     let extent = [2048; 2];
     let request = |level| Request { plan: display_mips::Plan::at(extent, level), evaluation: Evaluation::Display };
     let mut active = Cache::new(r, request(0), 1);
-    let mut previous = Cache::new(r, request(1), 1);
-    let plan = previous.plan;
-    let format = previous.precision.format();
+    let mut parked = Cache::new(r, request(1), 1);
+    let plan = parked.plan;
+    let format = parked.precision.format();
     let pixels = u64::from(plan.size[0]) * u64::from(plan.size[1]);
     let bytes = pixels * u64::from(format.block_copy_size(None).unwrap());
-    previous.pixels.ensure_root(r, plan, format, "previous window", r.scene_tiers.windows.charge(bytes));
-    active.stand_in_for(r, Box::new(previous));
-    let previous = active.previous.as_ref().unwrap();
-    let lease = Arc::downgrade(previous.standing.as_ref().unwrap());
-    let bytes = previous.window_bytes();
+    parked.pixels.ensure_root(r, plan, format, "parked window", r.scene_tiers.windows.charge(bytes));
+    active.park(r, Box::new(parked));
+    let parked = active.neighbour.as_ref().unwrap();
+    let lease = Arc::downgrade(parked.standing.as_ref().unwrap());
+    let bytes = parked.window_bytes();
     r.scale_display = Some(active);
     (lease, bytes)
 }

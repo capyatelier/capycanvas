@@ -232,7 +232,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     r.source_tiles.get_mut().admit_limits(crate::scene::sources::NORMALIZED_PAGE_BYTES);
     let frame = FramePacket { blend_space: layer_core::BlendSpace::Linear, composite_all: false, ..packet(doc.scene(), pair) };
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
-    assert!(cache.ensure_window(&mut r, &scene, &mut enc));
+    cache.ensure_window(&mut r, &scene, &mut enc).unwrap();
     let _ = cache.coverage_snapshot();
     let root = cache.pixels.root().unwrap().clone();
     let (before_token, _) = cache.pixels.take_root_changes(None).unwrap();

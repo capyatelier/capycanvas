@@ -1946,10 +1946,13 @@ impl WgpuRasterizer {
         let document=PixelRect::full(self.document_extent);
         view.map_or(document,|view|display_mips::view_bounds(view,self.document_extent,0).unwrap_or(document))
     }
+    pub(crate) fn document_floor(&self)->Option<&scene::scale::Floor> {
+        self.floor.as_ref().filter(|floor|Some(floor.document())==self.presentation.document)
+    }
     pub(crate) fn presentation_page(&self,view:Option<layer_render::ViewState>)->Option<scene::scale::PresentedPage<'_>> {
         let visible=self.visible_bounds(view);
         let page=self.scale_display.as_ref().and_then(|cache|cache.presented_page(visible));
-        match self.floor.as_ref().filter(|floor|Some(floor.document())==self.presentation.document) {
+        match self.document_floor() {
             Some(floor)=>floor.page(page),
             None=>page,
         }
