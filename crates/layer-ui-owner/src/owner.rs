@@ -17203,12 +17203,7 @@ mod tests {
         gallery_owner.settle(32);
         if gallery_owner.runtime().gallery.state.screen != layer_ui::ScreenMode::Canvas {
             gallery_owner.dispatch(UiAction::Gallery { action: layer_ui::GalleryAction::CreateQuick { preset: None } });
-            for _ in 0..64 {
-                gallery_owner.turn();
-                if gallery_owner.runtime().gallery.state.screen == layer_ui::ScreenMode::Canvas {
-                    break;
-                }
-            }
+            assert!(settle_until(&mut gallery_owner, |o| o.runtime().gallery.state.screen == layer_ui::ScreenMode::Canvas));
             gallery_owner.settle(32);
         }
         gallery_owner.dispatch(UiAction::Preferences {
