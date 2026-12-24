@@ -2343,6 +2343,9 @@ impl Cache {
         self.cells().is_some_and(|(_,cells,_)|cells.cells.iter().all(|cell|cell.derived || !cell.queued && cell.current && cell.shown.as_ref().is_some_and(|shown|shown.exact)))
     }
     pub(super) fn cells_demand(&self,r:&WgpuRasterizer,refining:bool)->Option<crate::frame_demand::Outstanding> {self.demand_where(r,|cell|cell.due(refining))}
+    pub(crate) fn awaits_objects(&self,r:&WgpuRasterizer)->bool {
+        self.cells().is_some_and(|(_store,cells,_)|cells.cells.iter().any(|cell|cell.due(super::refinement::refining(r)) && cell.sleeping()))
+    }
     pub(super) fn stale_demand(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {self.demand_where(r,Cell::outdated)}
     fn demand_where(&self,r:&WgpuRasterizer,owed:impl Fn(&Cell)->bool)->Option<crate::frame_demand::Outstanding> {
         use crate::frame_demand::Outstanding::{Blocked,Runnable};

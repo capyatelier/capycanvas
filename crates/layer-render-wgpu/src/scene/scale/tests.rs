@@ -309,7 +309,7 @@ pub(super) fn assert_only_readers_composed(composed: &[(i32, [u32; 2])], touched
     }
 }
 
-fn frame_demanded(r: &mut WgpuRasterizer, view: layer_render::ViewState, woken: &std::sync::mpsc::Receiver<()>, deadline: std::time::Instant, context: impl std::fmt::Display) -> bool {
+pub(crate) fn frame_demanded(r: &mut WgpuRasterizer, view: layer_render::ViewState, woken: &std::sync::mpsc::Receiver<()>, deadline: std::time::Instant, context: impl std::fmt::Display) -> bool {
     loop {
         r.poll_startup().unwrap();r.poll_pending(view).unwrap();
         match r.next_frame() {

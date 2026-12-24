@@ -70,9 +70,9 @@ fn settle_on_wakes(r: &mut WgpuRasterizer, frame: FramePacket<'_>, wakes: &std::
     for submitted in 1..=limit {
         r.wait_idle().unwrap();
         each(r);
-        if r.next_frame()!=layer_render::FrameDemand::Work {
-            if !r.scene.as_ref().is_some_and(|scene| scene.object_results.pending()) && !r.moving_images_pending() && !r.image_decode_waiting() { return Some(submitted); }
-            wakes.recv_timeout(crate::READBACK_TIMEOUT).expect("object work waiting on a decode or a release must wake the host");
+        if !crate::scene::scale::tests::frame_demanded(r, frame.view, wakes, std::time::Instant::now() + crate::READBACK_TIMEOUT, "object work") {
+            assert!(r.display_published(), "a settled canvas has drawn its objects");
+            return Some(submitted);
         }
         crate::test_support::submit_ready(r, FramePacket { composite_all: false, reset_layers: false, ..frame }).unwrap();
     }

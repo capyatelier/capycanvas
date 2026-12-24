@@ -357,7 +357,7 @@ impl WgpuRasterizer {
                 .then_some(()).and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self)))?;
             emit("moving images", self.moving_images_outstanding())?;
             emit("decodes", gated(self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.pending())))?;
-            emit("objects", if self.moving_layer.is_none() { scene_objects() } else { None })?;
+            emit("objects", if self.moving_layer.is_none() || self.scale_display.as_ref().is_some_and(|cache| cache.awaits_objects(self)) { scene_objects() } else { None })?;
             emit("display", self.scale_display.as_ref().and_then(|cache| cache.outstanding(self)))?;
             emit("display retention", display_retention())?;
             emit("paper shade", self.paper_work_outstanding())?;
