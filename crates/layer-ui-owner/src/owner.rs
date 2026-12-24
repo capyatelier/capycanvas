@@ -17688,4 +17688,330 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn phone_and_web_merged_drawer_swipe_returns_never_activate_search_or_more() {
+        use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
+        use ctk_runtime::platform::{AccessibilityPlatform, LoopSlot, LoopWaker, ShellHandle};
+        use ctk_runtime::router::{ContentEventSink, InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput, dispatch_content_action};
+        use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
+        use layer_ui::{BrushSetFamily, CommandId, DrawerPicker, MessageId, PhoneAction};
+        use layer_ui_app::TargetQuery;
+
+        struct Quiet;
+        impl LoopWaker for Quiet { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        struct QuietJoin;
+        impl ctk_runtime::platform::ShellJoin for QuietJoin { fn join(self: Box<Self>) {} }
+        struct RecordingShell { ime_enabled: Arc<AtomicBool> }
+        impl ShellHandle for RecordingShell {
+            fn send(&self, cmd: ShellCmd) {
+                if let ShellCmd::SetImeState(ime) = cmd {
+                    self.ime_enabled.store(ime.enabled, Ordering::Relaxed);
+                }
+            }
+            fn stop(&self) {}
+        }
+        #[derive(Default)]
+        struct A11yTree {
+            root: Option<accesskit::NodeId>,
+            nodes: std::collections::HashMap<accesskit::NodeId, accesskit::Node>,
+        }
+        impl A11yTree {
+            fn apply(&mut self, update: accesskit::TreeUpdate) {
+                if let Some(tree) = update.tree {
+                    self.root = Some(tree.root);
+                }
+                for (id, node) in update.nodes {
+                    self.nodes.insert(id, node);
+                }
+            }
+            fn live_nodes(&self) -> Vec<&accesskit::Node> {
+                let Some(root) = self.root else { return Vec::new() };
+                let mut out = Vec::new();
+                let mut stack = vec![root];
+                let mut seen = std::collections::HashSet::new();
+                while let Some(id) = stack.pop() {
+                    if !seen.insert(id) { continue; }
+                    if let Some(node) = self.nodes.get(&id) {
+                        out.push(node);
+                        stack.extend(node.children().iter().copied());
+                    }
+                }
+                out
+            }
+            fn button_center(&self, label: &str) -> Option<[f32; 2]> {
+                self.live_nodes().into_iter().find_map(|node| {
+                    (node.role() == accesskit::Role::Button && node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                        .map(|b| [((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32])
+                })
+            }
+            fn has_search_input(&self) -> bool {
+                self.live_nodes().into_iter().any(|n| n.role() == accesskit::Role::SearchInput)
+            }
+        }
+        struct RecordingA11y(Arc<std::sync::Mutex<A11yTree>>);
+        impl AccessibilityPlatform for RecordingA11y {
+            fn is_active(&self) -> bool { true }
+            fn set_focused(&mut self, _: bool) {}
+            fn set_root_bounds(&mut self, _: f64, _: f64) {}
+            fn update_tree(&mut self, update: accesskit::TreeUpdate) {
+                self.0.lock().unwrap().apply(update);
+            }
+        }
+
+        struct SyncPhoneHarness {
+            owner: super::fixture::OwnerFixture,
+            shared: Arc<ctk_runtime::state::SharedState<layer_ui::UiSnapshot>>,
+            ui_tx: CapyUiSender,
+            comp_rx: mpsc::Receiver<CompMsg>,
+            ui_body: Box<dyn ctk_runtime::platform::LoopBody>,
+            router: InputRouter,
+            sink: Arc<dyn ContentEventSink>,
+            a11y: Arc<std::sync::Mutex<A11yTree>>,
+            ime_enabled: Arc<AtomicBool>,
+            web_batch: bool,
+            content_touches: usize,
+        }
+
+        impl SyncPhoneHarness {
+            fn new(web_batch: bool) -> Self {
+                let size = [411u32, 869];
+                let mut owner = if web_batch {
+                    super::fixture::OwnerFixture::web_phone(size)
+                } else {
+                    super::fixture::OwnerFixture::phone_device(size, Default::default())
+                };
+                for _ in 0..3 {
+                    owner.turn();
+                    owner.report_launch_presented();
+                }
+                owner.turn();
+                owner.dispatch(UiAction::SystemMotionChanged { reduced: true });
+                owner.turn();
+
+                let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
+                shared.shell.layout.store(Arc::new(ShellLayout {
+                    geometry_epoch: 1,
+                    size: SurfaceSize::Logical(size),
+                    configured: true,
+                    ..Default::default()
+                }));
+                let waker: Arc<dyn LoopWaker> = Arc::new(Quiet);
+                let (raw_tx, ui_rx) = mpsc::channel();
+                let ui_tx = CapyUiSender::new(raw_tx, Arc::clone(&waker));
+                let captured: Arc<std::sync::Mutex<Option<ctk_runtime::platform::LoopStart>>> = Arc::new(std::sync::Mutex::new(None));
+                let slot_cap = Arc::clone(&captured);
+                let ui_slot = LoopSlot::new(waker, move |start| {
+                    *slot_cap.lock().unwrap() = Some(start);
+                    Ok(Box::new(QuietJoin))
+                });
+                let a11y = Arc::new(std::sync::Mutex::new(A11yTree::default()));
+                let a11y_for_ui = Arc::clone(&a11y);
+                let ime_enabled = Arc::new(AtomicBool::new(false));
+                let (comp_tx, comp_rx) = mpsc::channel();
+                let _join = ctk_runtime::ui::start_ui_loop(
+                    ui_slot,
+                    CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
+                    Arc::clone(&shared),
+                    ui_tx.clone(),
+                    ui_rx,
+                    CompSender::new(comp_tx, Arc::new(Quiet)),
+                    Box::new(move |initial, _, _| {
+                        a11y_for_ui.lock().unwrap().apply(initial);
+                        Box::new(RecordingA11y(Arc::clone(&a11y_for_ui)))
+                    }),
+                    Arc::new(CapyActionSink::new(owner.sender())),
+                    Arc::new(RecordingShell { ime_enabled: Arc::clone(&ime_enabled) }),
+                    Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+                ).unwrap();
+                let ui_body = (captured.lock().unwrap().take().expect("synchronous ui start"))().expect("synchronous ui loop body");
+                ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+                let router = InputRouter::new(
+                    shared.runtime_core(),
+                    CompSender::new(mpsc::channel().0, Arc::new(Quiet)),
+                    ShellUiSender::from_ui_tx(ui_tx.clone()),
+                );
+                let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(
+                    owner.sender(),
+                    Arc::new(crate::capy_app::wayland_pen_device_info),
+                ));
+                let mut h = Self { owner, shared, ui_tx, comp_rx, ui_body, router, sink, a11y, ime_enabled, web_batch, content_touches: 0 };
+                h.owner.settle(32);
+                h.settle();
+                h
+            }
+
+            fn pump_ui_once(&mut self) -> bool {
+                let _ = self.ui_body.handle();
+                let _ = self.ui_body.render();
+                let mut presented = false;
+                while let Ok(message) = self.comp_rx.try_recv() {
+                    if let CompMsg::Scene { frame, .. } = message {
+                        self.shared.ui.present_frame(&frame);
+                        let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+                        presented = true;
+                    }
+                }
+                presented
+            }
+
+            fn settle(&mut self) {
+                for _ in 0..12 {
+                    let mut forwarded = false;
+                    self.owner.turn();
+                    for message in self.owner.ui.try_iter() {
+                        let _ = self.ui_tx.send(message);
+                        forwarded = true;
+                    }
+                    let presented = self.pump_ui_once();
+                    if !forwarded && !presented {
+                        return;
+                    }
+                }
+            }
+
+            fn query(&mut self, target: TargetQuery) -> Option<ctk_scene::Rect> {
+                let (tx, rx) = mpsc::channel();
+                self.ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::BeforeRender)).unwrap();
+                let _ = self.ui_body.handle();
+                rx.try_recv().ok().flatten()
+            }
+
+            fn queue_touch(&mut self, slot: i32, phase: ctk::PointerPhase, pos: [f32; 2], dt_ms: u64) {
+                self.owner.clock.advance_ms(dt_ms);
+                let at_ns = self.owner.clock.now_ns();
+                let input = TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(at_ns) };
+                let sink = &self.sink;
+                let counter = &mut self.content_touches;
+                let mut dispatch = |action: RouterAction| {
+                    if let RouterAction::ContentTouch(items) = &action {
+                        *counter += items.len();
+                    }
+                    dispatch_content_action(Some(sink), action);
+                };
+                if self.web_batch {
+                    self.router.handle(RouterInput::TouchSample { scale: 1.0, contact: input }, &mut dispatch);
+                    self.router.handle(RouterInput::TouchFrame, &mut dispatch);
+                } else {
+                    self.router.handle(RouterInput::Touch { scale: 1.0, contacts: vec![input] }, &mut dispatch);
+                }
+            }
+
+            fn run_path(&mut self, slot: i32, center: [f32; 2], steps: &[(ctk::PointerPhase, [f32; 2], u64)], merged: bool) {
+                for &(phase, delta, dt_ms) in steps {
+                    self.queue_touch(slot, phase, [center[0] + delta[0], center[1] + delta[1]], dt_ms);
+                    if !merged {
+                        let _ = self.pump_ui_once();
+                    }
+                }
+                if merged {
+                    let _ = self.pump_ui_once();
+                }
+                self.settle();
+            }
+        }
+
+        let search_label = Localizer::shared(UiLanguage::English).text(MessageId::BRUSH_LIBRARY_SEARCH).to_string();
+        let more_label = Localizer::shared(UiLanguage::English).text(MessageId::COMMON_MORE).to_string();
+        type Step = (ctk::PointerPhase, [f32; 2], u64);
+        let paths: &[(&str, &[Step], bool)] = &[
+            ("M16 M0 U0", &[
+                (ctk::PointerPhase::Down, [0.0, 0.0], 16),
+                (ctk::PointerPhase::Move, [0.0, -16.0], 5),
+                (ctk::PointerPhase::Move, [0.0, 0.0], 5),
+                (ctk::PointerPhase::Up, [0.0, 0.0], 2),
+            ], false),
+            ("M16 M6 U6", &[
+                (ctk::PointerPhase::Down, [0.0, 0.0], 16),
+                (ctk::PointerPhase::Move, [0.0, -16.0], 5),
+                (ctk::PointerPhase::Move, [0.0, -6.0], 5),
+                (ctk::PointerPhase::Up, [0.0, -6.0], 2),
+            ], false),
+            ("M45 M0 U0", &[
+                (ctk::PointerPhase::Down, [0.0, 0.0], 16),
+                (ctk::PointerPhase::Move, [0.0, -45.0], 5),
+                (ctk::PointerPhase::Move, [0.0, 0.0], 5),
+                (ctk::PointerPhase::Up, [0.0, 0.0], 2),
+            ], false),
+            ("M12 slow M0 U0", &[
+                (ctk::PointerPhase::Down, [0.0, 0.0], 16),
+                (ctk::PointerPhase::Move, [0.0, -12.0], 16),
+                (ctk::PointerPhase::Move, [0.0, 0.0], 180),
+                (ctk::PointerPhase::Up, [0.0, 0.0], 40),
+            ], true),
+        ];
+
+        for web_batch in [false, true] {
+            for merged in [true, false] {
+                for &(target_name, is_editor) in &[("picker-Search", false), ("editor-More", true)] {
+                    for &(path_name, steps, stays_open) in paths {
+                        let case = format!("web={web_batch} merged={merged} {target_name} {path_name}");
+                        let mut h = SyncPhoneHarness::new(web_batch);
+                        if is_editor {
+                            h.owner.dispatch(UiAction::Invoke { command: CommandId::EditBrush });
+                        } else {
+                            h.owner.dispatch(UiAction::Phone {
+                                action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } },
+                            });
+                        }
+                        h.settle();
+                        let label = if is_editor { more_label.as_str() } else { search_label.as_str() };
+                        let center = h.a11y.lock().unwrap().button_center(label)
+                            .unwrap_or_else(|| panic!("{case}: missing button '{label}' in a11y tree"));
+                        assert!(!h.a11y.lock().unwrap().has_search_input(), "{case}: search starts closed");
+                        assert!(h.query(TargetQuery::PopupMenu).is_none(), "{case}: popup starts closed");
+
+                        h.run_path(1, center, steps, merged);
+                        assert_eq!(h.content_touches, 0, "{case}: swipe on header button must not touch canvas");
+                        if is_editor {
+                            assert!(h.query(TargetQuery::PopupMenu).is_none(), "{case}: swipe-return on editor More must not open menu");
+                        } else {
+                            assert!(!h.a11y.lock().unwrap().has_search_input(), "{case}: swipe-return on picker Search must not open search field");
+                            assert!(!h.ime_enabled.load(Ordering::Relaxed), "{case}: swipe-return on picker Search must not request IME");
+                        }
+
+                        if !stays_open && h.a11y.lock().unwrap().button_center(label).is_none() {
+                            if is_editor {
+                                h.owner.dispatch(UiAction::Invoke { command: CommandId::EditBrush });
+                            } else {
+                                h.owner.dispatch(UiAction::Phone {
+                                    action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } },
+                                });
+                            }
+                            h.settle();
+                        }
+                        let next_center = h.a11y.lock().unwrap().button_center(label)
+                            .unwrap_or_else(|| panic!("{case}: button '{label}' mounted for follow-up tap"));
+                        h.run_path(2, next_center, &[
+                            (ctk::PointerPhase::Down, [0.0, 0.0], 16),
+                            (ctk::PointerPhase::Up, [0.0, 0.0], 16),
+                        ], merged);
+                        assert_eq!(h.content_touches, 0, "{case}: follow-up tap must not touch canvas");
+                        if is_editor {
+                            assert!(h.query(TargetQuery::PopupMenu).is_some(), "{case}: still tap on editor More must open menu");
+                        } else {
+                            assert!(h.a11y.lock().unwrap().has_search_input(), "{case}: still tap on picker Search must open search field");
+                            assert!(h.ime_enabled.load(Ordering::Relaxed), "{case}: still tap on picker Search must request IME");
+                        }
+                    }
+                }
+            }
+
+            let mut h = SyncPhoneHarness::new(web_batch);
+            h.owner.dispatch(UiAction::Phone {
+                action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } },
+            });
+            h.settle();
+            let center = h.a11y.lock().unwrap().button_center(&search_label).expect("picker Search button");
+            h.run_path(3, center, &[
+                (ctk::PointerPhase::Down, [0.0, 0.0], 16),
+                (ctk::PointerPhase::Move, [12.0, 0.0], 8),
+                (ctk::PointerPhase::Up, [12.0, 0.0], 8),
+            ], true);
+            assert!(h.a11y.lock().unwrap().has_search_input(), "web={web_batch}: 12 pt horizontal wobble inside bounds+8 on Search must still click once");
+            assert!(h.ime_enabled.load(Ordering::Relaxed), "web={web_batch}: 12 pt horizontal wobble on Search activates IME");
+        }
+    }
 }

@@ -439,7 +439,6 @@ fn sync_accessibility_if_active(
 pub enum UiCoalesceKey {
     Snapshot,
     Viewport,
-    PointerMove(PointerSource),
     PointerHover(Option<PointerSource>),
     MenuMotion(u64),
     Scroll(usize, [u32; 2], bool, KeyModifiers),
@@ -457,9 +456,6 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> ModelMsg for Ui
         Coalesce::MergeAdjacent(match self {
             UiMsg::Snapshot(_) => UiCoalesceKey::Snapshot,
             UiMsg::Viewport(_) => UiCoalesceKey::Viewport,
-            UiMsg::Pointer { phase: PointerPhase::Move, source, .. } => {
-                UiCoalesceKey::PointerMove(*source)
-            }
             UiMsg::PointerHover { source, .. } => UiCoalesceKey::PointerHover(*source),
             UiMsg::MenuPointerMotion { generation, .. } => {
                 UiCoalesceKey::MenuMotion(*generation)
@@ -475,21 +471,6 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> ModelMsg for Ui
 
     fn merge(&mut self, later: Self) {
         match (self, later) {
-            (
-                UiMsg::Pointer { position_logical, modifiers, input_ns, input_seq, .. },
-                UiMsg::Pointer {
-                    position_logical: pos,
-                    modifiers: mods,
-                    input_ns: ns,
-                    input_seq: seq,
-                    ..
-                },
-            ) => {
-                *position_logical = pos;
-                *modifiers = mods;
-                *input_ns = (*input_ns).max(ns);
-                *input_seq = (*input_seq).max(seq);
-            }
             (
                 UiMsg::Scroll { pins, position_logical, delta_logical, gesture, modifiers, input_ns, input_seq, .. },
                 UiMsg::Scroll {
@@ -1521,12 +1502,15 @@ pub(crate) mod tests {
         };
         let primary = PointerSource::Mouse { button: MouseButton::Primary };
         let secondary = PointerSource::Mouse { button: MouseButton::Secondary };
+        let pen = PointerSource::Pen { tool_id: 4 };
         let out: Vec<String> = crate::model::coalesce(vec![
             pointer(PointerPhase::Down, primary, 1.0, 1),
             pointer(PointerPhase::Move, primary, 2.0, 3),
             pointer(PointerPhase::Move, primary, 3.0, 2),
             pointer(PointerPhase::Move, secondary, 4.0, 4),
             pointer(PointerPhase::Up, primary, 4.0, 5),
+            pointer(PointerPhase::Move, pen, 5.0, 6),
+            pointer(PointerPhase::Move, pen, 6.0, 7),
             scroll(12.0, 7),
             scroll(18.0, 6),
             UiMsg::Snapshot(Arc::new(1)),
@@ -1551,7 +1535,7 @@ pub(crate) mod tests {
             },
             UiMsg::PointerHover {
                 position_logical: Some([2.0, 2.0]),
-                source: Some(PointerSource::Pen { tool_id: 4 }),
+                source: Some(pen),
                 modifiers: KeyModifiers::default(),
                 input_ns: 21,
             },
@@ -1571,16 +1555,20 @@ pub(crate) mod tests {
             out,
             [
                 "pointer Down Mouse { button: Primary } [1.0, 0.0] 1 1",
-                "pointer Move Mouse { button: Primary } [3.0, 0.0] 3 3",
+                "pointer Move Mouse { button: Primary } [2.0, 0.0] 3 3",
+                "pointer Move Mouse { button: Primary } [3.0, 0.0] 2 2",
                 "pointer Move Mouse { button: Secondary } [4.0, 0.0] 4 4",
                 "pointer Up Mouse { button: Primary } [4.0, 0.0] 5 5",
+                "pointer Move Pen { tool_id: 4 } [5.0, 0.0] 6 6",
+                "pointer Move Pen { tool_id: 4 } [6.0, 0.0] 7 7",
                 "scroll [5.0, 6.0] [0.0, 30.0] 7 7",
                 "snapshot 2",
                 "viewport [10, 20] 2",
                 "snapshot 3",
                 "pointer Move Touch { id: 1 } [1.0, 0.0] 10 10",
                 "pointer Move Touch { id: 2 } [2.0, 0.0] 11 11",
-                "pointer Move Touch { id: 1 } [4.0, 0.0] 12 12",
+                "pointer Move Touch { id: 1 } [3.0, 0.0] 12 12",
+                "pointer Move Touch { id: 1 } [4.0, 0.0] 9 9",
                 "hover None 20",
                 "hover Some([2.0, 2.0]) 21",
                 "menu 1 [2.0, 2.0]",
