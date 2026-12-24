@@ -185,13 +185,14 @@ pub(crate) enum GalleryDone {
     },
     Opened {
         target: GalleryRef,
-        reload_tab: Option<u64>,
+        reload_tab: Option<(u64, DocumentIdentity)>,
         open_report: bool,
         result: Result<Box<OpenedGalleryDrawing>, String>,
     },
     OpenChecked {
         target: GalleryRef,
         tab_id: u64,
+        tab_identity: DocumentIdentity,
         open_report: bool,
         action: OpenConflictAction,
     },
@@ -3854,11 +3855,11 @@ impl OwnerRuntime {
                 _ => {}
             }
         }
-        if let Some(tab_id) = self.gallery.tab_for_ref(&target) {
-            let (dirty, expected_fp) = self
+        if let Some(tab_id) = self.gallery.tab_for_ref(&target)
+            && let Some((tab_identity, dirty, expected_fp)) = self
                 .drawing_tabs
                 .session_for(&self.session, tab_id)
-                .map_or((false, None), |session| {
+                .map(|session| {
                     let cp = session.document_checkpoint();
                     let is_dirty = session.state().document_file.modified
                         || self
@@ -3866,8 +3867,9 @@ impl OwnerRuntime {
                             .tabs
                             .get(&tab_id)
                             .is_some_and(|tab| tab.schedule.is_dirty(cp));
-                    (is_dirty, session.destination_fingerprint().cloned())
-                });
+                    (DocumentIdentity::of_session(session), is_dirty, session.destination_fingerprint().cloned())
+                })
+        {
             let current_meta = self
                 .gallery
                 .state
@@ -3881,13 +3883,13 @@ impl OwnerRuntime {
                 (Some(_), None) | (None, _) => false,
             };
             if dirty || unchanged {
-                self.gallery.canvas_idle = false;
                 if tab_id != self.drawing_tabs.selected()
                     && let Err(error) = self.select_drawing_tab(&tab_id.to_string())
                 {
                     self.report_tab_switch_failure(error);
                     return;
                 }
+                self.gallery.canvas_idle = false;
                 self.maybe_open_gallery_import_report(open_report);
                 self.show_screen(ScreenMode::Canvas);
                 self.publish_gallery_transition_now();
@@ -3914,6 +3916,7 @@ impl OwnerRuntime {
                             owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::OpenChecked {
                                 target,
                                 tab_id,
+                                tab_identity,
                                 open_report,
                                 action,
                             })));
@@ -3926,7 +3929,7 @@ impl OwnerRuntime {
         self.spawn_gallery_open(target, None, open_report);
     }
 
-    fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<u64>, open_report: bool) {
+    fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<(u64, DocumentIdentity)>, open_report: bool) {
         let (Some(lane), Some(backend)) = (self.gallery.open_lane_after_writes(&target, open_report), &self.gallery.backend) else {
             return;
         };
@@ -4973,11 +4976,33 @@ impl OwnerRuntime {
                         modified_ms,
                         bytes,
                     } = *opened;
-                    let adopted = if let Some(tab_id) = reload_tab
-                        && self.drawing_tabs.order().contains(&tab_id)
-                    {
-                        if tab_id != self.drawing_tabs.selected() {
-                            let _ = self.select_drawing_tab(&tab_id.to_string());
+                    let adopted = if let Some((tab_id, tab_identity)) = reload_tab {
+                        let matches = self
+                            .drawing_tabs
+                            .session_for(&self.session, tab_id)
+                            .is_some_and(|session| DocumentIdentity::of_session(session) == tab_identity);
+                        if !matches {
+                            self.publish_gallery_snapshot();
+                            return;
+                        }
+                        if tab_id != self.drawing_tabs.selected()
+                            && let Err(error) = self.select_drawing_tab(&tab_id.to_string())
+                        {
+                            self.report_tab_switch_failure(error);
+                            self.publish_gallery_snapshot();
+                            return;
+                        }
+                        let tab_dirty = self.session.state().document_file.modified
+                            || self.gallery.tabs.get(&tab_id).is_some_and(|tab| {
+                                tab.schedule.is_dirty(self.session.document_checkpoint())
+                            });
+                        if self.drawing_tabs.selected() != tab_id
+                            || DocumentIdentity::of_session(&self.session) != tab_identity
+                            || self.session.state().document_file.busy
+                            || tab_dirty
+                        {
+                            self.publish_gallery_snapshot();
+                            return;
                         }
                         let replaced = self.adopt_project(document, Some(location.clone()), true);
                         self.drawing_tabs.startup_replaceable = false;
@@ -5028,15 +5053,28 @@ impl OwnerRuntime {
                 }
                 Err(error) => self.surface_host_error(error),
             },
-            GalleryDone::OpenChecked { target, tab_id, open_report, action } => match action {
+            GalleryDone::OpenChecked { target, tab_id, tab_identity, open_report, action } => match action {
                 OpenConflictAction::UseOpenTab | OpenConflictAction::KeepLocalDirty => {
-                    self.gallery.canvas_idle = false;
+                    if !self
+                        .drawing_tabs
+                        .session_for(&self.session, tab_id)
+                        .is_some_and(|session| DocumentIdentity::of_session(session) == tab_identity)
+                    {
+                        self.publish_gallery_snapshot();
+                        return;
+                    }
                     if tab_id != self.drawing_tabs.selected()
                         && let Err(error) = self.select_drawing_tab(&tab_id.to_string())
                     {
                         self.report_tab_switch_failure(error);
+                        self.publish_gallery_snapshot();
                         return;
                     }
+                    if self.drawing_tabs.selected() != tab_id {
+                        self.publish_gallery_snapshot();
+                        return;
+                    }
+                    self.gallery.canvas_idle = false;
                     self.maybe_open_gallery_import_report(open_report);
                     self.show_screen(ScreenMode::Canvas);
                     self.publish_gallery_transition_now();
@@ -5044,7 +5082,7 @@ impl OwnerRuntime {
                     self.reveal_gallery_canvas();
                 }
                 OpenConflictAction::ReloadRemoteDropUndo => {
-                    self.spawn_gallery_open(target, Some(tab_id), open_report);
+                    self.spawn_gallery_open(target, Some((tab_id, tab_identity)), open_report);
                 }
                 OpenConflictAction::DeferOffline => {
                     self.gallery.state.banner = Some(GalleryAccessState::Unreachable);
@@ -19044,6 +19082,114 @@ mod tests {
             cam0.view(),
             "Move Canvas pan and Cancel after returning to tab parked with stationary finger 1 must restore original camera",
         );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_reload_aborts_when_tab_switch_is_refused_during_outside_save() {
+        let (dir, roots) = temp_roots("remote-reload-refused-switch");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let (primary, shared) = (dir.join("documents"), dir.join("shared"));
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let outside_path = shared.join("Outside.capy");
+        write_capy(&outside_path, [600, 400], true);
+
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Alpha", Some([400, 300]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        let alpha_path = primary.join("Alpha.capy");
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.in_flight_writes.is_empty()
+                && alpha_path.exists()
+        }));
+        let alpha_ref = owner_drawing_ref(&owner, "Alpha");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.session().state().document_file.origin.is_gallery()
+                && !o.session().state().document_file.modified
+        }));
+        let tab_alpha = owner.runtime().drawing_tabs.selected();
+
+        owner.send(OwnerMsg::OpenFiles(vec![FileHandle::local(outside_path)]));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && !o.session().state().document_file.origin.is_gallery()
+                && o.runtime().awaiting_document_frame.is_none()
+        }));
+        let tab_outside = owner.runtime().drawing_tabs.selected();
+        let outside_identity = DocumentIdentity::of_session(owner.session());
+        assert_ne!(tab_outside, tab_alpha);
+
+        owner.hold_lane("capy-file-requests", true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.busy), "outside save is in flight");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 3));
+
+        write_capy(&alpha_path, [720, 480], true);
+        std::fs::File::options().write(true).open(&alpha_path).unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RetryFolder });
+        assert!(settle_until(&mut owner, |o| !o.runtime().gallery.listing_in_flight));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.opening.as_ref() == Some(&alpha_ref)));
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.opening.is_none()));
+        owner.settle(32);
+
+        assert_eq!(owner.runtime().drawing_tabs.selected(), tab_outside, "refused reload must keep outside tab selected");
+        assert_eq!(
+            DocumentIdentity::of_session(owner.session()),
+            outside_identity,
+            "refused remote reload must never replace the still-selected outside document"
+        );
+        assert!(
+            !owner.session().state().document_file.origin.is_gallery(),
+            "outside document origin must remain intact after refused remote reload"
+        );
+        assert_eq!(
+            owner.session().engine().document().artwork.paint.iter().count(),
+            3,
+            "unsaved edit made during outside save must survive refused remote reload"
+        );
+        assert!(owner.session().state().document_file.busy, "in-flight outside save must stay busy");
+        assert!(owner.session().state().document_file.modified, "unsaved outside document must stay modified while save is held");
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery, "refused reload must stay in Gallery");
+        assert_eq!(
+            owner.runtime().drawing_tabs.session_for(owner.session(), tab_alpha).unwrap().engine().document().composition().size,
+            [400, 300],
+            "parked tab must stay untouched while reload is refused"
+        );
+
+        owner.hold_lane("capy-file-requests", false);
+        assert!(settle_until(&mut owner, |o| !o.session().state().document_file.busy));
+        assert_eq!(DocumentIdentity::of_session(owner.session()), outside_identity);
+        assert_eq!(owner.session().engine().document().artwork.paint.iter().count(), 3);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha_ref } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.runtime().drawing_tabs.selected() == tab_alpha
+                && o.session().engine().document().composition().size == [720, 480]
+        }));
+        owner.send(OwnerMsg::SelectDrawingTab(tab_outside.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_outside));
+        assert_eq!(DocumentIdentity::of_session(owner.session()), outside_identity);
+        assert_eq!(owner.session().engine().document().artwork.paint.iter().count(), 3);
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
