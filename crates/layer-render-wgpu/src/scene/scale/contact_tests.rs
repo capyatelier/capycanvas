@@ -1,12 +1,10 @@
 use super::*;
+use crate::test_support::max_error;
 
 fn stroke_batch(target:SourceTarget,dab:&layer_render::Dab,start:bool,end:bool)->layer_render::DabBatch {
     layer_render::DabBatch {stroke_start:start,stroke_end:end,..dab_batch(target,crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dab.bounds())}
 }
 fn stroke_dab(x:f32,y:f32)->layer_render::Dab {let mut dab=crate::tests::test_dab([x,y],[0.9,0.1,0.3,1.],0.8);dab.radii=[40.;2];dab}
-fn max_error(actual:&[[f32;4]],expected:&[[f32;4]])->f32 {
-    actual.iter().zip(expected).flat_map(|(a,b)|a.iter().zip(b).map(|(a,b)|(a-b).abs())).fold(0f32,f32::max)
-}
 
 fn view_at(extent:[u32;2],divisor:u32)->layer_render::ViewState {
     let mut view=crate::test_support::view([extent[0]/divisor,extent[1]/divisor]);
@@ -1099,18 +1097,21 @@ fn presets_hold_their_contact_frame_until_pen_up(family:BrushFamily) {
         if let Some(k)=(start+1..frames.len()).find(|k|!(frames[*k].0==frames[k-1].0 && Arc::ptr_eq(&frames[*k].1,&frames[k-1].1) && frames[*k].2)) {
             failures.push(format!("{preset:?} contact frame {k} does not hold the contact's frame"));
         }
-        let shown=display_pixels(engine.backend());
-        if max_error(&shown,&before)==0. {failures.push(format!("{preset:?} paints nothing"));}
-        let error=max_error(&shown,&fresh_view(engine.document()));
-        if error>=1e-4 {failures.push(format!("{preset:?} after pen-up differs from a fresh renderer by {error}"));}
-        for (step,redo) in [("undo",false),("redo",true)] {
-            assert!(if redo {engine.redo().unwrap()}else {engine.undo().unwrap()},"{preset:?} {step}");
-            settle_engine(&mut engine,&mut clock);
-            let error=max_error(&display_pixels(engine.backend()),&fresh_view(engine.document()));
-            if error>=1e-4 {failures.push(format!("{preset:?} after {step} differs from a fresh renderer by {error}"));}
-        }
+        if max_error(&display_pixels(engine.backend()),&before)==0. {failures.push(format!("{preset:?} paints nothing"));}
+        failures.extend(history_errors(preset,&mut engine,&mut clock,&before));
     }
     assert!(failures.is_empty(),"{}",failures.join("\n"));
+}
+fn history_errors(preset:DefaultBrushPreset,engine:&mut layer_engine::CanvasEngine<WgpuRasterizer>,clock:&mut u64,before:&[[f32;4]])->Vec<String> {
+    let painted=fresh_view(engine.document());
+    ["pen-up","undo","redo"].into_iter().filter_map(|step| {
+        if step!="pen-up" {
+            assert!(if step=="redo" {engine.redo().unwrap()}else {engine.undo().unwrap()},"{preset:?} {step}");
+            settle_engine(engine,clock);
+        }
+        let error=max_error(&display_pixels(engine.backend()),if step=="undo" {before}else {&painted});
+        (error>=1e-4).then(||format!("{preset:?} after {step} differs from a fresh renderer by {error}"))
+    }).collect()
 }
 
 #[test]
@@ -1139,14 +1140,8 @@ fn watercolor_presets_settle_into_the_paint_a_fresh_renderer_shows_through_undo_
             std::thread::sleep(std::time::Duration::from_millis(5));
             settle_engine(&mut engine,&mut clock);
         }
-        let error=max_error(&display_pixels(engine.backend()),&fresh_view(engine.document()));
-        assert!(error<1e-4,"{preset:?} after settling differs from a fresh renderer by {error}");
-        for (step,redo) in [("undo",false),("redo",true)] {
-            assert!(if redo {engine.redo().unwrap()}else {engine.undo().unwrap()},"{preset:?} {step}");
-            settle_engine(&mut engine,&mut clock);
-            let error=max_error(&display_pixels(engine.backend()),&fresh_view(engine.document()));
-            assert!(error<1e-4,"{preset:?} after {step} differs from a fresh renderer by {error}");
-        }
+        let errors=history_errors(preset,&mut engine,&mut clock,&before);
+        assert!(errors.is_empty(),"{}",errors.join("\n"));
     }
 }
 
