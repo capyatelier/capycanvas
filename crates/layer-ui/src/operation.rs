@@ -388,8 +388,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn applying_mode(&self) -> bool {
         self.content_bounds.baking() || self.region_tools.applying_transform()
     }
+    pub(super) fn mode_open(&self) -> bool {
+        self.operation.active() || self.objects.placing() || self.vector_paths.drafting()
+    }
     pub fn prepare_document_action(&mut self) -> Result<(), String> {
-        if self.applying_mode() || !self.deferred_edits.is_empty() || !(self.operation.active() || self.objects.placing() || self.vector_paths.drafting()) { return Ok(()); }
+        if self.applying_mode() || !self.deferred_edits.is_empty() || !self.mode_open() { return Ok(()); }
         if self.operation.active() || self.objects.placing() {
             let apply = UiAction::Invoke { command: CommandId::ApplyTransform };
             if !self.defer_document_action(&apply) {

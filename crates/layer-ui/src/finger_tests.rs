@@ -412,6 +412,34 @@ fn finger_withdrawal_preserves_a_preexisting_polygon_or_vector_path_draft() {
 }
 
 #[test]
+fn a_finger_resting_on_an_unfinished_edit_leaves_it_open() {
+    let photo = || {
+        let mut s = UiSession::new(Recorder { tiled_sources: true, ..Default::default() },
+            Document::new(layer_core::authored::PortableId::random(), 200, 150, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }), [800, 600], Platform::Web).unwrap();
+        s.place_layer_source("Photo", Arc::unwrap_or_clone(rgba8_source([20, 10], |_, _| [255; 4])), None).unwrap();
+        s
+    };
+    let selected = |command| {
+        let mut s = filled_selection_session();
+        invoke(&mut s, command);
+        s
+    };
+    for (name, mut s, inside) in [("a placed photo", photo(), [95., 72.]), ("a transform", selected(CommandId::ScaleRotate), [150., 250.]), ("a crop", selected(CommandId::Crop), [150., 250.])] {
+        assert!(s.mode_open(), "{name} is unfinished");
+        let (at, before) = (surface_at(&s, inside), s.transform_document_bounds());
+        finger_sample(&mut s, 5, ContactPhase::Down, [at.x, at.y], 1_000);
+        for ms in (1_016..2_000).step_by(16) { finger_frames(&mut s, ms); }
+        assert!(s.mode_open(), "{name} stays open under a resting finger");
+        assert!(s.eyedropper.picking.previous.is_none(), "{name}: a resting finger picks no color");
+        for i in 1..=8 { finger_sample(&mut s, 5, ContactPhase::Move, [at.x + i as f32 * 10., at.y], 2_000 + i * 8); }
+        finger_sample(&mut s, 5, ContactPhase::Up, [at.x + 80., at.y], 2_080);
+        finger_frames(&mut s, 2_096);
+        assert!(s.mode_open(), "{name} stays open after the drag");
+        assert!(before.is_none() || s.transform_document_bounds() != before, "{name} follows the finger after resting");
+    }
+}
+
+#[test]
 fn finger_anchor_switch_is_a_reversible_contact_and_one_history_step_on_release() {
     let (mut s, layer) = point_edit_session(Platform::Gtk);
     s.state.settings.finger_drawing = FingerDrawing::On;

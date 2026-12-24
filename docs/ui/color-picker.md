@@ -226,7 +226,8 @@ Touch and hold on the canvas starts the same picker with the loupe lifted above
 the finger, so the finger does not hide it. The sampled point and the magnified
 view stay centered on the finger's contact, including when the loupe is clamped
 at a viewport edge; the crosshair at the loupe's center marks that contact. Pen
-and mouse sample at the pointer. Lifting accepts.
+and mouse sample at the pointer. Lifting accepts. A resting finger starts no
+picker while a transform, placed image, crop, path or lasso is unfinished.
 A second finger that lands before the held finger moves past touch slop closes
 the picker without picking a color, and both fingers navigate the canvas. After
 that move, a second finger toggles visible/selected-layer sampling when a

@@ -41,9 +41,7 @@ pub(crate) struct FilterTrialBase {
 
 impl FilterTrialBase {
     fn mode_active<R: CanvasRenderer>(session: &UiSession<R>) -> bool {
-        session.operation.active()
-            || session.objects.placing()
-            || session.vector_paths.drafting()
+        session.mode_open()
             || session.frequency_separation.is_some()
             || session.files.import_report.comparing
     }

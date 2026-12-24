@@ -130,7 +130,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn finger_hold_contact(&self) -> Option<(u64, [f32; 2])> {
-        if self.touch.gestures_only || self.touch.contacts.scope() != 0 { return None; }
+        if self.touch.gestures_only || self.touch.contacts.scope() != 0 || self.mode_open() { return None; }
         self.touch.contacts.single_hold_contact()
     }
 
