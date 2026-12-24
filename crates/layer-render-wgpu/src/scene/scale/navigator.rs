@@ -6,7 +6,7 @@ std::thread_local! {
 }
 
 pub(crate) struct Navigator {
-    cache: Option<Cache>,
+    cache: Option<Box<Cache>>,
     refreshed: f32,
     pub revision: u64,
     contact: Option<u64>,
@@ -61,7 +61,7 @@ impl Navigator {
         Some((scene.owner(),scene.revision()))
     }
     pub fn scale(&self) -> f32 { self.cache.as_ref().map_or(1., |c| display_mips::doc_per_texel(c.plan.level)) }
-    pub fn storage_bytes(&self) -> u64 { self.cache.as_ref().map_or(0, Cache::window_bytes) }
+    pub fn storage_bytes(&self) -> u64 { self.cache.as_deref().map_or(0, Cache::window_bytes) }
     pub(crate) fn release(&mut self) { self.cache = None; self.contact = None; }
 
     pub(in crate::scene) fn prepare(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,pages:Pages,reset:bool)->Result<(),GpuRasterError> {
@@ -74,7 +74,7 @@ impl Navigator {
         let plan=display_mips::Plan::new(packet.document_extent)?;
         if reset || self.cache.as_ref().is_none_or(|cache|cache.plan!=plan) {
             let window=self.cache.as_ref().map(|cache|cache.window);
-            self.cache=Some(Cache::new(r,Request {plan,evaluation:Evaluation::Display},packet.scene.order().len()));
+            self.cache=Some(Box::new(Cache::new(r,Request {plan,evaluation:Evaluation::Display},packet.scene.order().len())));
             if let Some(window)=window {self.cache.as_mut().unwrap().window=window;}
         }
         let cache=self.cache.as_mut().unwrap();
@@ -95,7 +95,7 @@ impl Navigator {
             && root.submission().same(&earlier.submission);
         matches.then_some(earlier.taken)
     }
-    pub(crate) fn cache(&self)->Option<&Cache> {self.cache.as_ref()}
+    pub(crate) fn cache(&self)->Option<&Cache> {self.cache.as_deref()}
     pub(in crate::scene) fn follows(&self,display:&Cache)->bool {self.contact.is_some() && self.contact==display.contact_id()}
     pub(super) fn append_wanted_work(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,windows:&mut Vec<pages::Interest>) {
         if !self.visible { return; }
