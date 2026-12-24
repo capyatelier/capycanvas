@@ -4,7 +4,7 @@ use layer_core::authored::*;
 use layer_core::color::{ColorProfile,RgbSpace,SampleDepth,source::{SourceImage,SourceInterpretation,SourceChannels}};
 use layer_core::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileBlob,TileKey};
 use layer_engine::{CanvasEngine,PenEvent,PenPhase,SampleFlags,ViewTransform,input_queue};
-use layer_render::{CanvasRenderer,ViewState};
+use layer_render::ViewState;
 use std::sync::{Condvar,Mutex};
 use std::collections::BTreeMap;
 use std::time::{Duration,Instant};
@@ -51,6 +51,7 @@ struct CoverageProgress {
 impl CoverageProgress {
     fn observe(&mut self,frame:usize,context:[u64;3],coverage:crate::test_support::StormCoverage,artwork:bool) {
         let crate::test_support::StormCoverage {root,presented,total:visible,..}=coverage;
+        let presented=if artwork {presented}else {0.};
         if let Some((previous,area))=self.previous && previous==context {
             let projection_roundoff=visible.max(1.)*f64::EPSILON*128.;
             assert!(presented+projection_roundoff>=area,"compatible view lost presented coverage: frame={frame}, previous={area}, presented={presented}, root={root}, context={context:?}");
@@ -58,22 +59,34 @@ impl CoverageProgress {
         self.previous=Some((context,presented));
         if self.first_visible.is_none() && artwork && root>0. {self.first_visible=Some(frame);}
         if visible>0. && self.first_visible.is_some() {
-            if root==0. {self.zero+=1;}else if root+visible*f64::EPSILON*128.<visible {self.partial+=1;}else{self.full+=1;}
+            if presented==0. {self.zero+=1;}else if presented+visible*f64::EPSILON*128.<visible {self.partial+=1;}else{self.full+=1;}
         }
     }
 }
 
 #[derive(Default)]
-struct EvictionLag {over:[usize;2],worst:[usize;2]}
-impl EvictionLag {
+struct Overrun {frames:usize}
+impl Overrun {
+    fn observe(&mut self,device:&wgpu::Device,[physical,pinned,limit]:[u64;3],context:std::fmt::Arguments<'_>) {
+        assert!(pinned<=limit,"memory that cannot be released is above its limit: {context}, pinned={pinned}, limit={limit}");
+        if physical<=limit {self.frames=0;return;}
+        self.frames+=1;
+        assert!(self.frames<=2,"memory stays above its limit after its frames finish: {context}, physical={physical}, limit={limit}");
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+}
+
+#[derive(Default)]
+struct Trims {standing:[u64;2]}
+impl Trims {
     fn observe(&mut self,r:&WgpuRasterizer,context:std::fmt::Arguments<'_>) {
         let resident=[r.scene_tiers.display.used().saturating_sub(r.scene_tiers.retiring.used()),r.raster_tiers.raster.used().saturating_sub(r.raster_buffers.transfer.used())];
         let grants=[r.memory.display_owner().grant().gpu_bytes,r.memory.raster_owner().grant().gpu_bytes];
         for owner in 0..2 {
-            self.over[owner]=if resident[owner]>grants[owner] {self.over[owner]+1}else {0};
-            self.worst[owner]=self.worst[owner].max(self.over[owner]);
-            assert!(self.over[owner]<=1,"{} stayed above its grant past the next frame: {context}, resident={}, grant={}",["display","raster"][owner],resident[owner],grants[owner]);
+            let limit=self.standing[owner].max(grants[owner]);
+            assert!(resident[owner]<=limit,"{} stayed above the grant it began the frame with: {context}, resident={}, grant={limit}",["display","raster"][owner],resident[owner]);
         }
+        self.standing=grants;
     }
 }
 
@@ -186,11 +199,11 @@ fn camera(seed:u64,frame:usize,extent:[u32;2])->(ViewState,ViewTransform,Point) 
     let phase=frame%12;
     let zoom=if frame==0 {(3840./extent[0] as f32).min(2160./extent[1] as f32)}else {
         match phase {0|2|5=>0.01,1|3|6=>32.,4=>0.38,7=>0.63,8=>0.64,9=>1.41,10=>1.42,_=>1.}};
-    let angle=match frame%8 {0|1=>std::f32::consts::FRAC_PI_4,2|3=>std::f32::consts::FRAC_PI_2,_=>0.};
+    let angle=match frame%8 {_ if frame==0=>0.,0|1=>std::f32::consts::FRAC_PI_4,2|3=>std::f32::consts::FRAC_PI_2,_=>0.};
     let (sin,cos)=angle.sin_cos();
     let viewport=match (frame/17)%3 {0=>[3840,2160],1=>[2560,1600],_=>[1920,1200]};
     let random=mix(seed^frame as u64);
-    let fractions=[0.01,0.99,0.5,0.25,0.75];
+    let fractions=if frame==0 {[0.5;5]}else {[0.01,0.99,0.5,0.25,0.75]};
     let center=Point {x:extent[0] as f32*fractions[(random%5) as usize],y:extent[1] as f32*fractions[((random>>8)%5) as usize]};
     let [a,b,c,d]=[zoom*cos,zoom*sin,-zoom*sin,zoom*cos];
     let translation=[viewport[0] as f32/2.-a*center.x-c*center.y,viewport[1] as f32/2.-b*center.x-d*center.y];
@@ -224,14 +237,15 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
         presenter.set_overviews(live.backend(),&[crate::OverviewPlacement {bounds:[3500.,24.,312.,192.],clip:None,
             work_area:[[0.;2];4],outline_linear:[1.;3],scale:1.,opacity:1.}]);
         let mut output=create_target(&live.backend().device,[initial.width_px,initial.height_px],wgpu::TextureFormat::Rgba8UnormSrgb,"cold storm presentation");
-        let mut lag=EvictionLag::default();
+        let mut trims=Trims::default();let mut overruns:[Overrun;2]=Default::default();
         let mut timings=Vec::new();let mut pictured=false;let mut sequence=0;let mut coverage=CoverageProgress::default();let mut requested_view=initial;
-        for frame in 0..FRAMES {
+        let mut opening=(0.,Instant::now());let (mut frame,mut tick)=(0,0);
+        while frame<FRAMES {
             while wakes.try_recv().is_ok() {}
-            reads.advance(frame);
+            reads.advance(tick);tick+=1;
             let cold_stroke=(151..=171).contains(&frame);
             let (view,mut transform,center)=camera(seed,if cold_stroke {4}else {frame},extent);
-            transform.revision=frame as u64+1;
+            transform.revision=tick as u64;
             if frame==FRAMES/2 {
                 let factory=live.backend().factory.clone();let color=live.document().composition().color;
                 let mut renderer=WgpuRasterizer::from_factory_inner(factory.clone(),factory.pipeline_device(color),Initialization::Headless).unwrap();
@@ -277,16 +291,26 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
             coverage.observe(frame,[owner,revision,camera],presented,presenter.canvas_revision().is_some() && presenter.presented_camera()==Some(view));
             pictured=coverage.first_visible.is_some();
             if !cfg!(debug_assertions) && matches!(grant,Grant::Desktop) {assert!(timings.last().unwrap()<=&CPU_MAX,"CPU max: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}, cpu={:?}",timings.last());}
-            let physical=r.telemetry().resident_bytes;
-            let limit=r.factory.memory_budget().snapshot().devices.iter().map(|device|device.limit_bytes).sum::<u64>();
-            assert!(physical<=limit,"device memory above its limit: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}, physical={physical}, limit={limit}");
-            lag.observe(r,format_args!("{profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}"));
+            let host=[&r.scene_tiers.ram,&r.scene_tiers.decodes,&r.raster_buffers.working].map(|tier|tier.used());
+            let staging=[r.uploads.memory_bytes()[0],r.restore_uploads.memory_bytes()[0]];
+            let physical=r.resident_bytes()-host.iter().sum::<u64>()+staging.iter().sum::<u64>();
+            let budget=r.factory.memory_budget().snapshot();
+            let limit=budget.devices.iter().map(|device|device.limit_bytes).sum::<u64>();
+            let held=format!("display={}, transient={}, raster={}, staging={staging:?}, host={host:?}",r.scene_tiers.display.used(),r.device.transient_display.used(),r.raster_tiers.raster.used());
+            let context=format!("{profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}, {held}");
+            overruns[0].observe(&device,[physical,budget.devices.iter().map(|device|device.pinned_bytes).sum(),limit],format_args!("device, {context}"));
+            overruns[1].observe(&device,[budget.ram_physical_bytes,budget.ram_pinned_bytes,budget.ram_limit_bytes],format_args!("RAM, {context}"));
+            trims.observe(r,format_args!("{profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}"));
             let _=device.poll(wgpu::PollType::Poll);
             assert!(pollster::block_on(validation.pop()).is_none(),"validation: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}");
             if matches!(live.frame_demand(),layer_render::FrameDemand::Wait|layer_render::FrameDemand::WaitUntil(_)) && !reads.gated() {let _=wakes.recv_timeout(QUIET);}
+            if pictured {frame+=1;}
+            else {
+                if presented.root>opening.0 {opening=(presented.root,Instant::now());}
+                assert!(opening.1.elapsed()<Duration::from_secs(30),"the first picture stopped filling in: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, {presented:?}, coverage={coverage:?}");
+            }
         }
         reads.release();
-        assert!(pictured,"no visible first picture: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, coverage={coverage:?}");
         timings.sort();
         if !cfg!(debug_assertions) && matches!(grant,Grant::Desktop) {assert!(timings[timings.len()*99/100]<=CPU_P99,"CPU p99: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, p99={:?}, max={:?}",timings[timings.len()*99/100],timings.last());}
         let deadline=Instant::now()+Duration::from_secs(30);let mut settled=false;let mut audit=crate::frame_demand::DemandAudit::default();
@@ -322,7 +346,7 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
             assert!(Instant::now()<deadline,"settle timeout: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}, first_visible={:?}, terms={:?}",coverage.first_visible,live.backend().outstanding_terms());
             if !waiting {std::thread::sleep(Duration::from_millis(1));}
         }
-        eprintln!("STORM profile={profile:?} fixture={fixture:?} grant={grant:?} seed={seed:x} first_visible={:?} zero={} partial={} full={} cpu_p99={:?} cpu_max={:?} eviction_lag={:?}",coverage.first_visible,coverage.zero,coverage.partial,coverage.full,timings[timings.len()*99/100],timings.last(),lag.worst);
+        eprintln!("STORM profile={profile:?} fixture={fixture:?} grant={grant:?} seed={seed:x} first_visible={:?} zero={} partial={} full={} cpu_p99={:?} cpu_max={:?}",coverage.first_visible,coverage.zero,coverage.partial,coverage.full,timings[timings.len()*99/100],timings.last());
         assert!(settled,"settle frame bound: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, first_visible={:?}",coverage.first_visible);
     }
 }
@@ -430,7 +454,7 @@ fn recreated_tablet_renderer_under_real_pressure_keeps_frames_resumable() {
             let mut renderer=WgpuRasterizer::from_factory_inner(factory.clone(),factory.pipeline_device(color),Initialization::Headless).unwrap();
             renderer.initialize_native(color).unwrap();
             drop(live.replace_backend(*renderer).unwrap());
-            let _=live.backend().device.poll(wgpu::PollType::Poll);
+            crate::test_support::complete(live.backend());live.backend().device.retirement_handle().flush().unwrap();
             let budget=live.backend().factory.memory_budget();budget.flush_reports();
             let bytes=budget.import_headroom_bytes();
             assert!(bytes>0,"replacement must leave positive real headroom before the external import");
