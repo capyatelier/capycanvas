@@ -15,7 +15,7 @@ pub enum AppPopupKey {
     CanvasBarMenu { context: layer_ui::CanvasBarContext, id: layer_ui::CanvasBarMenuId },
     ColorContext { target: layer_ui::ContextTarget, context: layer_ui::ColorEditContext },
     PanelContext(PanelMenuKey),
-    LayerContext { request: u64, target: layer_ui::LayerContextTarget },
+    LayerContext { request: u64, target: layer_ui::LayerContextTarget, button: bool },
     BrushSettings { item: crate::brush_settings::BrushItem, preset: u32 },
     BrushLibrary { item: crate::brush_library::LibraryItem },
     Dialog(crate::dialogs::DialogItem),
@@ -42,12 +42,20 @@ impl AppPopupKey {
     }
 
     pub(crate) fn menu_class(&self) -> layer_ui_kit::CapyMenu {
+        use crate::brush_settings::BrushItem;
+        use layer_ui_kit::CapyMenu;
         match self {
             Self::PanelContext(key) => key.popup,
-            Self::WorkspaceOptions | Self::WorkspaceOptionsAt => layer_ui_kit::CapyMenu::Visibility,
-            Self::LayerBlend { .. } | Self::GalleryFiles => layer_ui_kit::CapyMenu::ChoiceList,
-            Self::DialogValue(_) => layer_ui_kit::CapyMenu::Value,
-            _ => Default::default(),
+            Self::WorkspaceOptions | Self::WorkspaceOptionsAt => CapyMenu::Visibility,
+            Self::LayerBlend { .. } | Self::GalleryFiles => CapyMenu::ChoiceList,
+            Self::DialogValue(_) => CapyMenu::Value,
+            Self::Application(_) | Self::WorkspaceSwitcher | Self::DrawingSelector | Self::HeaderOverflow { .. }
+            | Self::CanvasBarMenu { .. } | Self::BrushSettings { item: BrushItem::Add | BrushItem::Menu, .. }
+            | Self::LayerContext { button: true, .. } | Self::GalleryMore | Self::GalleryImport | Self::GalleryBulkMore
+            | Self::GalleryPath => CapyMenu::Button,
+            Self::BrushSettings { .. } | Self::Context { .. } | Self::ColorContext { .. } | Self::LayerContext { button: false, .. }
+            | Self::BrushLibrary { .. } | Self::Dialog(_) | Self::GalleryItem | Self::GalleryNew | Self::GalleryEmpty
+            | Self::GallerySidebar | Self::GalleryCapy | Self::TextEdit => CapyMenu::Context,
         }
     }
 

@@ -5569,6 +5569,39 @@ mod tests {
     }
 
     #[test]
+    fn gallery_header_menus_open_as_button_menus_pointing_at_their_button() {
+        for (platform, viewport, parts) in [
+            (Platform::Android, [411.0_f32, 891.0_f32], &[GalleryPart::More][..]),
+            (Platform::Gtk, [1200.0, 800.0], &[GalleryPart::Import][..]),
+        ] {
+            for &part in parts {
+                let view = GalleryView {
+                    screen: ScreenMode::Gallery,
+                    items: vec![sample_drawing("Alpha", false, false)],
+                    capabilities: layer_ui::gallery::GalleryCapabilities { photo_picker: true, ..Default::default() },
+                    ..GalleryView::default()
+                };
+                let mut session = test_session_with_preset(platform, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Illustrator);
+                let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+                let mut host = WorkspaceHost::with_platform(platform);
+                host.set_reduced_motion(true);
+                host.update_snapshot(gallery_snapshot(&base, view), 0);
+                let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+                let button = gallery_part_rect(&host, part);
+                let _ = host.pointer_click(rect_center(button), viewport, 2_000_000_000);
+                let popup = host.active_menu_popup().unwrap_or_else(|| panic!("{platform:?} {part:?} opens its menu")).clone();
+                let ctk::PopupKind::Menu { menu, .. } = &popup.kind else { panic!("{platform:?} {part:?} opens a menu") };
+                assert_eq!(menu.menu_class(), layer_ui_kit::CapyMenu::Button, "{platform:?} {part:?}");
+                let _ = host.build_scene(viewport, 1.0, Some(false), 3_000_000_000);
+                let scene = host.menu_scene(Some(false), 1.0).unwrap();
+                assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Popover { outline, .. }
+                    if outline.pointer.is_some_and(|p| !p.bounds().intersect(button.expand(2.0)).is_empty()))),
+                    "{platform:?} {part:?}: the menu points at its button");
+            }
+        }
+    }
+
+    #[test]
     fn import_offers_photos_then_files_where_the_host_has_a_photo_picker_and_imports_directly_elsewhere() {
         use crate::tests::OutcomeActions;
         let viewport = [744.0_f32, 1133.0_f32];

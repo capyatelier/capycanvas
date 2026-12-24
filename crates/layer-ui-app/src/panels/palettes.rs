@@ -30,7 +30,7 @@ fn search_key() -> u64 { hash_key("palette-search") }
 fn local_node(ctx: &PanelEventCtx<'_>, key: u64) -> NodeId {
     ctx.scoped_node(crate::panel_ctx::panel_button_base_node(Panel::Palettes, &PanelPartKey::Local(key)).unwrap())
 }
-fn palette_selector_key() -> u64 { hash_key((11u8, 0u64)) }
+pub(crate) fn palette_selector_key() -> u64 { hash_key((11u8, 0u64)) }
 pub(crate) fn info_row_key() -> u64 { hash_key((12u8, 0u64)) }
 
 #[derive(Clone, Copy, Debug)]

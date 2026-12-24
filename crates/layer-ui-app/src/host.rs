@@ -994,6 +994,7 @@ struct PendingLayerContext {
     mount: MountId,
     opener: Option<NodeId>,
     overflow: Vec<layer_ui::ContextMenuItem>,
+    button: bool,
 }
 
 pub struct WorkspaceHost {
@@ -2904,7 +2905,7 @@ impl WorkspaceHost {
         let mut model = receipt.clone();
         if !pending.overflow.is_empty() { model.sections.insert(0, pending.overflow); }
         let mut out = WindowOutcome::default();
-        let menu = MenuSource::Frozen(AppPopupKey::LayerContext { request: pending.request, target: pending.target }, model.into());
+        let menu = MenuSource::Frozen(AppPopupKey::LayerContext { request: pending.request, target: pending.target, button: pending.button }, model.into());
         let opened = open_menu(
             &mut self.components, &mut self.state, menu, pending.anchor, now_ns, Some((pending.mount, pending.opener)), &mut out,
         );
@@ -3272,8 +3273,8 @@ impl WorkspaceHost {
                             out.a11y_changed = true;
                         }
                     }
-                    AppIntent::RequestLayerContextMenu { request, target, anchor, mount, opener, overflow } => {
-                        self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow });
+                    AppIntent::RequestLayerContextMenu { request, target, anchor, mount, opener, overflow, button } => {
+                        self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow, button });
                         out.ops.push(ui(UiAction::LayerContextMenu { request, target }));
                     }
                     AppIntent::ScheduleLibrarySpringLoad(target) => {

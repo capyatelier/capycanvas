@@ -1078,7 +1078,7 @@ fn menu_is_live(
         AppPopupKey::ColorContext { context, .. } => snap.color_menu_context.is_some_and(|live| live.edit == *context)
             && same_document(),
         AppPopupKey::PanelContext(scope) => scope.is_live(snap),
-        AppPopupKey::LayerContext { request, target } => {
+        AppPopupKey::LayerContext { request, target, .. } => {
             same_document()
                 && snap.document.document_file.epoch == target.document_epoch
                 && snap.document.layer_tools.editing_layer.as_ref().is_some_and(|l| l.id == target.layer && l.mask_selected == target.mask)

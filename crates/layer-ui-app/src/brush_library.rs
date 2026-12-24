@@ -2266,6 +2266,93 @@ mod tests {
     }
 
     #[test]
+    fn button_menus_open_as_button_menus_pointing_at_their_button_and_context_gestures_as_context_menus() {
+        use crate::brush_settings::BrushItem;
+        use crate::dialogs::DialogItem;
+        use crate::panels::PanelPart;
+        use layer_ui::{CustomizationAction, Panel, PhoneAction};
+        use layer_ui_kit::CapyMenu;
+        use layer_ui_kit::components::form::FormPart;
+
+        enum Opener { Form(BrushItem), Panel(Panel, Option<u64>, fn(&PanelPart) -> bool, bool), SetChip }
+        let menu_button: fn(&PanelPart) -> bool = |part| matches!(part, PanelPart::Menu { key, source, .. }
+            if key.popup == CapyMenu::Button || matches!(source.key(), crate::popup::AppPopupKey::CanvasBarMenu { .. }));
+        let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        for (platform, size) in [(Platform::Android, [411, 891]), (Platform::Gtk, [1600, 960])] {
+            let viewport = size.map(|v| v as f32);
+            let show = |panel| if platform == Platform::Android {
+                vec![UiAction::Phone { action: PhoneAction::Panel { panel } }]
+            } else {
+                vec![UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel, visible: true } }]
+            };
+            for (label, open, opener, class) in [
+                ("brush drawer +", vec![UiAction::Invoke { command: CommandId::BrushLibrary }], Opener::Form(BrushItem::Add), CapyMenu::Button),
+                ("brush editor more", vec![UiAction::Invoke { command: CommandId::EditBrush }], Opener::Form(BrushItem::Menu), CapyMenu::Button),
+                ("Layers +", show(Panel::Layers), Opener::Panel(Panel::Layers, None, menu_button, false), CapyMenu::Button),
+                ("Layers footer more", show(Panel::Layers), Opener::Panel(Panel::Layers, None, |part| matches!(part, PanelPart::LayerFooterMore { .. }), false), CapyMenu::Button),
+                ("layer row secondary click", show(Panel::Layers), Opener::Panel(Panel::Layers, None, |part| matches!(part, PanelPart::LayerRow { .. }), true), CapyMenu::Context),
+                ("Palettes +", show(Panel::Palettes), Opener::Panel(Panel::Palettes, Some(crate::panels::palettes::palette_selector_key()), menu_button, false), CapyMenu::Button),
+                ("tool settings menu button", [vec![UiAction::Invoke { command: CommandId::Fill }], show(Panel::ToolSettings)].concat(), Opener::Panel(Panel::ToolSettings, None, menu_button, false), CapyMenu::Button),
+                ("set chip secondary click", vec![UiAction::Invoke { command: CommandId::BrushLibrary }], Opener::SetChip, CapyMenu::Context),
+            ].into_iter().filter(|(_, _, opener, _)| platform == Platform::Gtk || !matches!(opener, Opener::Panel(Panel::ToolSettings, ..))) {
+                let case = format!("{platform:?} {label}");
+                let mut session = test_session_with_preset(platform, size, WorkspacePreset::Painter);
+                session.set_viewport(viewport, size).unwrap();
+                for action in open { session.dispatch(action).unwrap(); }
+                let mut host = WorkspaceHost::with_platform(platform);
+                host.set_accessibility_active(true);
+                host.set_reduced_motion(true);
+                host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 1), 0);
+                let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000);
+                let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+                let form = |item: DialogItem| {
+                    let node = OverlayPart::Form(FormPart { item, target: FormTarget::Activate }).node().unwrap();
+                    let tree = host.build_accessibility_tree();
+                    let b = tree.nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds())
+                        .unwrap_or_else(|| panic!("{case}: opener shown"));
+                    ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+                };
+                let outcome = match opener {
+                    Opener::Form(item) => host.pointer_click(center(form(DialogItem::Brush(item))), viewport, 2_000_000_000),
+                    Opener::Panel(panel, reveal, pick, secondary) => {
+                        let find = |host: &WorkspaceHost, pick: &dyn Fn(&PanelPart) -> bool| {
+                            let layout = host.latest_layout();
+                            layout.hits.iter().find_map(|(rect, hit)| layout.parts.panel(*hit).is_some_and(|(p, part)| p == panel && pick(&part)).then_some(*rect))
+                                .unwrap_or_else(|| panic!("{case}: button shown"))
+                        };
+                        if let Some(local) = reveal {
+                            let _ = host.pointer_click(center(find(&host, &|part| matches!(part, PanelPart::LocalButton { key } if *key == local))), viewport, 1_500_000_000);
+                            let _ = host.build_scene(viewport, 1.0, Some(false), 1_600_000_000);
+                        }
+                        let at = center(find(&host, &|part| pick(part)));
+                        if secondary { host.secondary_click(at, 2_000_000_000) } else { host.pointer_click(at, viewport, 2_000_000_000) }
+                    }
+                    Opener::SetChip => {
+                        let set = session.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets[0].key;
+                        let at = center(form(DialogItem::Brush(BrushItem::Library(LibraryItem::Set(set)))));
+                        host.secondary_click(at, 2_000_000_000)
+                    }
+                };
+                if host.active_menu_popup().is_none() {
+                    for action in outcome.into_ui_actions() { session.dispatch(action).unwrap(); }
+                    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 2), 2_100_000_000);
+                    let _ = host.build_scene(viewport, 1.0, Some(false), 2_200_000_000);
+                }
+                let popup = host.active_menu_popup().unwrap_or_else(|| panic!("{case}: opens a menu")).clone();
+                let ctk::PopupKind::Menu { menu, .. } = &popup.kind else { panic!("{case}: opens a menu") };
+                assert_eq!(menu.menu_class(), class, "{case}");
+                if class == CapyMenu::Button {
+                    let _ = host.build_scene(viewport, 1.0, Some(false), 3_000_000_000);
+                    let scene = host.menu_scene(Some(false), 1.0).unwrap();
+                    assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Popover { outline, .. }
+                        if outline.pointer.is_some_and(|p| !p.bounds().intersect(popup.anchor_rect.expand(2.0)).is_empty()))),
+                        "{case}: the menu points at its button");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn new_brush_set_command_after_closing_tall_drawer_reveals_rename_in_floating_window() {
         let viewport = [1600.0_f32, 960.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1600, 960], WorkspacePreset::Painter);

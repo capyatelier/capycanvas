@@ -352,11 +352,12 @@ impl LayersPanel {
         let node = ctx.scoped_node(base);
         let overflow = layer_ui::layer_footer_overflow_for(&tools.footer, *width, *scale);
         if let Some(target) = target {
-            return Update::intent(AppIntent::RequestLayerContextMenu { request: ctx.alloc_action_seq(), target: *target, anchor, mount: ctx.panel_mount, opener: Some(node), overflow }).with_focus(node);
+            return Update::intent(AppIntent::RequestLayerContextMenu { request: ctx.alloc_action_seq(), target: *target, anchor, mount: ctx.panel_mount, opener: Some(node), overflow, button: true }).with_focus(node);
         }
         if overflow.is_empty() { return Update::ignored(); }
         let model = ContextMenu { title: snapshot.settings.localization.text(MessageId::WORKSPACE_CONTROL_LAYER_ACTIONS).to_string(), sections: vec![overflow] };
-        let key = crate::popup::PanelMenuKey::new(key, layer_ui::Panel::Layers, snapshot);
+        let mut key = crate::popup::PanelMenuKey::new(key, layer_ui::Panel::Layers, snapshot);
+        key.popup = layer_ui_kit::CapyMenu::Button;
         let menu = crate::popup::MenuSource::Frozen(crate::popup::AppPopupKey::PanelContext(key), model.into());
         Update::intent(menu.open(anchor, Some((ctx.panel_mount, Some(node))))).with_focus(node)
     }
@@ -379,7 +380,7 @@ impl LayersPanel {
             Some(if mask { LayerRowSemantics::control(row, LayerRowControl::Mask) } else { row })
         });
         let target = layer_ui::LayerContextTarget { document_epoch: document, layer, mask };
-        let update = Update::intent(AppIntent::RequestLayerContextMenu { request: ctx.alloc_action_seq(), target, anchor, mount: ctx.panel_mount, opener, overflow: Vec::new() });
+        let update = Update::intent(AppIntent::RequestLayerContextMenu { request: ctx.alloc_action_seq(), target, anchor, mount: ctx.panel_mount, opener, overflow: Vec::new(), button: false });
         if let Some(node) = opener { update.with_focus(node) } else { update }
     }
 
