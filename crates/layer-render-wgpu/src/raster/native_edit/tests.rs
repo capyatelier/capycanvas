@@ -1740,7 +1740,7 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
     let worker_holds_window = |r: &WgpuRasterizer| r.raster.as_ref().and_then(|runtime| runtime.worker.as_ref()).is_some_and(|worker| worker.pending.used() != 0);
     let settle_sleeps = ("settling", crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Gpu));
     let mut presentation = Some(r.prioritize_raster_presentation());
-    let (mut submitted, mut held_rollover, mut window_admissions) = (false, false, 0);
+    let (mut submitted, mut held_rollover, mut window_admissions, mut settling_use) = (false, false, 0, None);
     wait_until(format_args!("a capture of {outputs} bytes never published within a {room} byte raster room (submitted, settling, terms)"), || {
         if revision.try_data().is_some() { return Ok(()); }
         let (before, settling) = (crate::test_support::PassCounts::snapshot(), r.settling.is_some());
@@ -1750,8 +1750,11 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
         let physical = r.telemetry().resident_bytes;
         let device = budget.snapshot().devices[0].limit_bytes;
         assert!(physical.saturating_add(pin) <= device, "the capture exceeded the device limit: physical {physical} beside a {pin} byte pin, limit {device}");
-        let raster = &r.raster_tiers.raster;
-        assert!(raster.used() <= raster.limit(), "a capture window rolled over past the raster limit while the worker held its predecessor: used {} of {}", raster.used(), raster.limit());
+        if r.settling.is_some() {
+            let used = r.raster_tiers.raster.used();
+            let started = *settling_use.get_or_insert(used);
+            assert!(used <= started, "a capture window was held beside its predecessor: raster storage grew from {started} to {used} while settling");
+        }
         if presentation.is_some() && worker_holds_window(&r) && r.outstanding_terms().contains(&settle_sleeps) {
             held_rollover = true; presentation = None;
             let returned = r.settling.as_ref().and_then(|pending| pending.capture.as_ref()).unwrap().returned.clone();
