@@ -3464,15 +3464,17 @@ fn budgeted_scheduler_skipped_tick_contact_frame_injects_and_displays_dabs() {
         damage: skipped_dab.bounds(),
         ..batch(target)
     };
+    assert_eq!(at(&live_pixels(&r, target, [0, 0]), [192, 192])[3], 0.);
     let t2 = t0 + Duration::from_nanos(33_333_334);
     submit_wet_at(&mut r, FramePacket { dabs: &[skipped_dab], dab_batches: &[b3], ..packet(layer.scene(), extent) }, t2);
     assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps_after_tick, "skipped-tick frame must present without stepping");
-    let px = live_pixels(&r, target, [0, 0]);
-    assert!(at(&px, [192, 192])[3] > 0.05, "skipped-tick contact frame must still inject and display its dab");
+    let shown = at(&live_pixels(&r, target, [0, 0]), [192, 192]);
+    assert!(shown[3] > 0., "skipped-tick contact frame must still inject and display its dab");
 
     let t3 = t0 + Duration::from_nanos(50_000_001);
     submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(layer.scene(), extent) }, t3);
     assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps_after_tick + 1, "following frame resumes ticking without starving");
+    assert_eq!(at(&live_pixels(&r, target, [0, 0]), [192, 192]), shown, "the resumed tick owes the dab nothing");
 }
 
 #[test]
