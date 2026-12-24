@@ -2113,7 +2113,7 @@ impl Cache {
             if cells.cells[index].sleeping() {for (lease,_) in &cells.cells[index].waits {lease.stamp(class(region));}selection.held=selection.held.or(hold);continue;}
             let cell=&mut cells.cells[index];
             match expected {
-                Ok(_)=>if cell.wait.as_ref().is_some_and(|wait|!wait.refusing()) {cell.wait=None;},
+                Ok(_)=>{},
                 Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)))=>{
                     cell.wait=Some(crate::frame_demand::UnitWait::pending(&error,crate::frame_demand::Producer::Declaration(frame.declarations())));
                     selection.held=selection.held.or(hold);continue;
@@ -2127,9 +2127,12 @@ impl Cache {
             let exact=(current!=Some(true)).then(||store.get(&exact_key,region,Accuracy::Exact,input_level,class(region)).map(|image|(exact_key.clone(),image,true))).flatten();
             let page=exact.or_else(||(current.is_none() && presented==Accuracy::Display).then(||store.get(&key,region,Accuracy::Display,input_level,class(region))
                 .map(|image|(key.clone(),image,false))).flatten());
-            match page.and_then(|(key,image,exact)|store.recorded(&key,region).map(|recorded|(key,image,exact,recorded))) {
+            let page=page.and_then(|(key,image,exact)|store.recorded(&key,region).map(|recorded|(key,image,exact,recorded)));
+            let resting=page.is_none() && current.is_some_and(|exact|exact || presented==Accuracy::Display);
+            if cell.wait.as_ref().is_some_and(|wait|wait.naming() || !resting && !wait.refusing()) {cell.wait=None;}
+            match page {
                 Some((key,image,exact,recorded))=>selection.copies.push((index,Projection {region,image,key,versions:vec![recorded]},exact)),
-                None if current.is_some_and(|exact|exact || presented==Accuracy::Display)=>{cell.current=true;cell.queued=false;cell.lag=Some(PixelRect::EMPTY);},
+                None if resting=>{cell.current=true;cell.queued=false;cell.lag=Some(PixelRect::EMPTY);},
                 None=>{cell.current=current.is_some();selection.composes.push(region);},
             }
         }

@@ -200,14 +200,11 @@ fn entire_filter_catalog_renders_masks_freezes_and_animates() {
         prepare_analysis(&mut r, &document, target, 0.);
         submit(&mut r, EXTENT, &document, 0., false, true, None);
         let pages = EXTENT[0].div_ceil(PAGE_SIZE) * EXTENT[1].div_ceil(PAGE_SIZE);
-        for step in 0..=pages + 1 {
-            if r.next_frame()!=layer_render::FrameDemand::Work { break; }
-            assert!(step < pages + 1, "{} refinement must finish within one visit per native page", id.id());
-            r.wait_idle().unwrap();
-            submit(&mut r, EXTENT, &document, 0., false, false, None);
-        }
-        assert!(r.next_frame()!=layer_render::FrameDemand::Work, "{} must settle before testing frozen work", id.id());
-        r.wait_idle().unwrap();
+        let context = layer_core::EvaluationContext { elapsed: 0., phases: Vec::new().into() };
+        let view = ViewState { width_px: EXTENT[0], height_px: EXTENT[1], ..test_view() };
+        let mut visits = 0;
+        crate::test_support::submit_settled_observing(&mut r, FramePacket { view, composite_all: false, ..packet(document.scene().with_context(&context), EXTENT) }, |_| visits += 1);
+        assert!(visits <= pages + 2, "{} refines within one visit per native page and sleeps while shaders compile: {visits} visits", id.id());
         let output = image(&mut r);
         assert_ne!(
             output,

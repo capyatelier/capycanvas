@@ -483,7 +483,7 @@ impl Scene {
             let prepared = (0..effect.program.passes.len().max(1)).map(|pass|
                 self.effects.prepare(r, scene, &[handle], effects::Execution::Image(pass), packet.time_seconds,
                     output_grid.level.max(0) as u32, packet.blend_space)).collect::<Result<Vec<_>,_>>()?;
-            if !self.effects.enqueue(&r.compilation,startup::DOCUMENT) { return Err(GpuRasterError::NotReady); }
+            if !self.effects.enqueue(&r.compilation,startup::DOCUMENT) { self.pending_pipelines=self.effects.needs(); return Err(GpuRasterError::NotReady); }
             let input=Convert::filter_input(packet,effect.program.space);
             let previous = if let Some(owner) = scene.effect_owner(handle) {
                 scene.attached_effects(owner).iter().copied().take_while(|h|*h!=handle).filter(|h|scene.visible(*h)).last()
