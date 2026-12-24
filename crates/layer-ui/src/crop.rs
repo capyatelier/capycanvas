@@ -398,18 +398,33 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
+    fn initial_crop_frame(&self, canvas: [u32; 2]) -> CropFrame {
+        match self.crop_aspect() {
+            Some(aspect) => CropFrame::largest(aspect, 0., canvas),
+            None => CropFrame::canvas(canvas),
+        }
+    }
+
+    pub(super) fn crop_default_value(&self, id: &str) -> Option<f32> {
+        let frame = self.initial_crop_frame(self.operation.crop.as_ref()?.canvas);
+        Some(match id {
+            "crop_width" => frame.size[0],
+            "crop_height" => frame.size[1],
+            "crop_angle" => frame.angle,
+            _ => return None,
+        })
+    }
+
     pub(super) fn reset_crop(&mut self) -> Result<(), String> {
         self.require_idle()?;
         self.retire_held_step_slider();
         self.cancel_crop_fit();
         let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
         session.straighten = false;
-        session.frame = CropFrame::canvas(session.canvas);
         session.portrait = session.canvas[1] > session.canvas[0];
         let canvas = session.canvas;
-        if let Some(aspect) = self.crop_aspect() {
-            self.operation.crop.as_mut().unwrap().frame = CropFrame::largest(aspect, 0., canvas);
-        }
+        let frame = self.initial_crop_frame(canvas);
+        self.operation.crop.as_mut().unwrap().frame = frame;
         self.layer_interaction.changed = true;
         self.refresh_tools();
         Ok(())
@@ -692,7 +707,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 CommandId::ApplyTransform,
                 CommandId::CancelTransform,
             ])
-            .map(|command| tool_settings::ToolSettingAction { command, checkable: command.is_toggle() })
+            .map(|command| tool_settings::ToolSettingAction::new(command, command.is_toggle()))
             .collect()
     }
 

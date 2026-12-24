@@ -754,8 +754,8 @@ mod tests {
         name: &str,
         accent: bool,
     ) -> CanvasBarItem {
-        CanvasBarItem {
-            option: ToolOption::Action {
+        let mut item = CanvasBarItem::plain(
+            ToolOption::Action {
                 state: CommandState {
                     id,
                     checkable: false,
@@ -770,14 +770,12 @@ mod tests {
                 },
                 checkable: false,
             },
-            label: Arc::from(""),
-            accent,
-            menu: None,
-            icon: Some(icon),
-            icon_only: true,
-            separated: false,
-            setting: None,
-        }
+            Arc::from(""),
+        );
+        item.accent = accent;
+        item.icon = Some(icon);
+        item.icon_only = true;
+        item
     }
 
     fn phone_menu_test_layout(safe: [f32; 4], touch: [f32; 4]) -> PhoneLayout {
@@ -898,8 +896,8 @@ mod tests {
             key: None,
             resettable: false,
             label: Some("Gaussian Blur".to_owned()),
-            items: vec![CanvasBarItem {
-                option: ToolOption::Choice {
+            items: vec![CanvasBarItem::plain(
+                ToolOption::Choice {
                     id: "filter-scope",
                     label: Arc::from("Scope"),
                     segmented: false,
@@ -908,6 +906,7 @@ mod tests {
                     beside: None,
                     before: None,
                     heading: None,
+                    reset: None,
                     items: vec![layer_ui::ToolSetItem {
                         label: Arc::from("Layer"),
                         icon: "",
@@ -921,14 +920,8 @@ mod tests {
                         changed: false,
                     }],
                 },
-                label: Arc::from("Layer"),
-                accent: false,
-                menu: None,
-                icon: None,
-                icon_only: false,
-                separated: false,
-                setting: None,
-            }],
+                Arc::from("Layer"),
+            )],
             entries: Vec::new(),
             completion: vec![
                 completion_button(CommandId::Crop, "window-close-symbolic", "Cancel", false),

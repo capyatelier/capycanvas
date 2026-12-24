@@ -16,6 +16,17 @@ pub(crate) mod profiles;
 pub struct ToolSettingAction {
     pub command: crate::CommandId,
     pub checkable: bool,
+    pub(crate) reset_default: bool,
+}
+
+impl ToolSettingAction {
+    pub(crate) const fn new(command: crate::CommandId, checkable: bool) -> Self {
+        Self { command, checkable, reset_default: false }
+    }
+    pub(crate) const fn with_default(mut self, reset_default: bool) -> Self {
+        self.reset_default = reset_default;
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -1705,7 +1716,7 @@ pub(crate) fn section_choice(id: &'static str, label: MessageId, section: Messag
     let first = settings.iter().find(|setting| group_order(setting.group_id) >= order)?;
     Some(crate::ToolOption::Choice {
         id, label: localizer.text(label), segmented, labeled: segmented, columns: None, beside: None, before: Some(first.id),
-        heading: (first.group_id != section.key()).then(|| localizer.text(section)), items,
+        heading: (first.group_id != section.key()).then(|| localizer.text(section)), reset: None, items,
     })
 }
 
@@ -2322,7 +2333,7 @@ mod tests {
         for group in &catalog.tool_action_groups {
             assert!(!group.label.is_empty());
             for &command in group.commands {
-                let action=ToolSettingAction { command, checkable:true };
+                let action=ToolSettingAction::new(command, true);
                 let value=serde_json::to_value(action).unwrap();
                 assert_eq!(value["group"],group.id);
                 assert_eq!(value["segmented"],group.segmented);
@@ -2330,13 +2341,13 @@ mod tests {
         }
         for row in &catalog.tool_action_rows {
             for &command in row.commands {
-                let value=serde_json::to_value(ToolSettingAction { command, checkable:false }).unwrap();
+                let value=serde_json::to_value(ToolSettingAction::new(command, false)).unwrap();
                 assert_eq!(value["row"],row.id);
                 assert_eq!(value["icon_only"],row.icon_only);
                 assert_eq!(value["hides_disabled"],row.hides_disabled);
             }
         }
-        let value=serde_json::to_value(ToolSettingAction { command:crate::CommandId::SelectionAntialias,checkable:true }).unwrap();
+        let value=serde_json::to_value(ToolSettingAction::new(crate::CommandId::SelectionAntialias, true)).unwrap();
         assert!(value.get("group").is_none());
         assert!(value.get("row").is_none());
         let metrics=catalog.panel_metrics;

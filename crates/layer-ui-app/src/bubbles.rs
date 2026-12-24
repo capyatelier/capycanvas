@@ -1021,9 +1021,16 @@ mod tests {
         assert!(!resets(&pinch_then_tap), "a ring press a second finger cancels is not a click");
         let _ = tap(&mut host, 6_000);
         let touch_down2 = touch(&mut host, 2, ContactPhase::Down, p_start, 6_150);
-        assert!(resets(&touch_down2), "touch double-tap resets on second press");
-        let touch_tail = [touch(&mut host, 2, ContactPhase::Move, [p_start[0] + 57., p_start[1]], 6_170), touch(&mut host, 2, ContactPhase::Up, p_start, 6_190)].concat();
-        assert!(touch_tail.is_empty(), "matched touch second press drains tail");
+        assert!(!resets(&touch_down2), "drag-capable bubble defers touch double-tap reset until release");
+        let touch_up2 = touch(&mut host, 2, ContactPhase::Up, p_start, 6_190);
+        assert!(resets(&touch_up2), "clean touch second tap resets on release");
+        let _ = tap(&mut host, 7_000);
+        let touch_drag2 = [
+            touch(&mut host, 2, ContactPhase::Down, p_start, 7_150),
+            touch(&mut host, 2, ContactPhase::Move, [p_start[0] + 57., p_start[1]], 7_170),
+            touch(&mut host, 2, ContactPhase::Up, [p_start[0] + 57., p_start[1]], 7_190),
+        ].concat();
+        assert!(!resets(&touch_drag2), "a second touch press that drags past slop does not reset");
         let away = [p_start[0] + 57., p_start[1]];
         let first_wander = [touch(&mut host, 1, ContactPhase::Down, p_start, 9_000), touch(&mut host, 1, ContactPhase::Move, away, 9_020),
             touch(&mut host, 1, ContactPhase::Move, p_start, 9_040), touch(&mut host, 1, ContactPhase::Up, p_start, 9_050), tap(&mut host, 9_150)].concat();

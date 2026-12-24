@@ -222,7 +222,15 @@ impl ToolbarPanel {
             ToolOptionsSlot { style, tiles, axis, rect },
             ctx.theme,
             &ctx.snapshot.settings.localization,
-            |row, r, field| { self.controls.paint_field(ctx, Some(tile_id), row, r, field, Some(&self.gradient)); },
+            |row, r, field| {
+                use layer_ui::CanvasBarFace as F;
+                use layer_ui_kit::components::controls::ToolField as TF;
+                let reset = (!matches!(field, TF::Menu(..) | TF::Count(_) | TF::Gradient(_) | TF::Choices(_) | TF::SelectMenu(_)
+                    | TF::BarChoice { face: F::ChoiceIcon | F::ChoiceWord | F::Checklist, .. }
+                    | TF::BarAction { checkable: false, .. }))
+                    .then(|| ctx.snapshot.controls.resolve_toolbar_option_reset(row)).flatten();
+                ctx.with_bar_reset(reset, |ctx| self.controls.paint_field(ctx, Some(tile_id), row, r, field, Some(&self.gradient)));
+            },
         );
         if more_r.is_empty() { return None; }
         let part = PanelPart::ToolbarTile { tile_id, control: ToolbarControl::ToolOptions { style } };
@@ -1661,7 +1669,7 @@ mod tests {
         let u2 = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [x0, mid_y], vp, 210_000_000));
         assert!(d2.into_ui_actions().chain(u2.into_ui_actions()).any(|a| matches!(
             a,
-            UiAction::Control { input: layer_ui::ControlInput::DoubleTap { source, .. } }
+            UiAction::Control { input: layer_ui::ControlInput::DoubleTap { source, .. } | layer_ui::ControlInput::DoubleTapReset { source, .. } }
             if source.surface == layer_ui::ControlSurface::Toolbar as u32
         )), "double click on Photo Tool Options bar slider resets via Toolbar ControlInput");
 

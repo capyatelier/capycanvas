@@ -160,6 +160,8 @@ pub struct CanvasBarItem {
     pub separated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setting: Option<CanvasBarSetting>,
+    #[serde(skip)]
+    pub(crate) reset_plan: Option<control_offers::ResetPlan>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -251,12 +253,17 @@ pub struct CanvasBarDropdown<'a> {
 }
 
 impl CanvasBarItem {
-    pub(crate) fn plain(option: ToolOption, label: std::sync::Arc<str>) -> Self {
-        Self { option, label, accent: false, menu: None, icon: None, icon_only: false, separated: false, setting: None }
+    pub fn plain(option: ToolOption, label: std::sync::Arc<str>) -> Self {
+        Self { option, label, accent: false, menu: None, icon: None, icon_only: false, separated: false, setting: None, reset_plan: None }
     }
 
     pub(crate) fn with_setting(mut self, id: &str, face: CanvasBarFace, row: CanvasBarRow) -> Self {
         self.setting = Some(CanvasBarSetting { id: id.into(), face, row, dot_roles: Vec::new() });
+        self
+    }
+
+    pub(crate) fn with_reset_plan(mut self, plan: Option<control_offers::ResetPlan>) -> Self {
+        self.reset_plan = plan;
         self
     }
 
@@ -280,9 +287,9 @@ impl CanvasBarItem {
             label: if icon_only { "".into() } else { item.label.clone() },
             option: ToolOption::Choice {
                 id, label: item.label.clone(), segmented: true, labeled: false,
-                columns: None, beside: None, before: None, heading: None, items: vec![item],
+                columns: None, beside: None, before: None, heading: None, reset: None, items: vec![item],
             },
-            accent, menu: None, icon, icon_only, separated: false, setting: None,
+            accent, menu: None, icon, icon_only, separated: false, setting: None, reset_plan: None,
         }
     }
 
@@ -1273,7 +1280,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             };
             let state = self.published_command(id).into_owned();
-            let group = ToolSettingAction { command: id, checkable: state.checkable }.group();
+            let group = ToolSettingAction::new(id, state.checkable).group();
             match (group, items.last_mut().map(|item| &mut item.option)) {
                 (Some(group), Some(ToolOption::Choice { id: current, items, .. })) if *current == group.id() => {
                     items.push(state.choice_item(self.bar_label(id)));
@@ -1288,7 +1295,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             labeled: false,
                             columns: None,
                             beside: None,
-                            before: None, heading: None,
+                            before: None, heading: None, reset: None,
                             items: vec![state.choice_item(self.bar_label(id))],
                         },
                         group.localized_label(self.localization()),
@@ -1333,8 +1340,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let phone = self.phone_layout().is_some();
         if (self.state.workspace.layout.fixed_settings() || phone)
-            && let Some((key, entries)) = self.state.settings_bar_items()
+            && let Some((key, mut entries)) = self.state.settings_bar_items()
         {
+            for entry in &mut entries {
+                if let Some(item) = entry.item.as_mut() && item.reset_plan.is_none() {
+                    item.reset_plan = self.option_reset_plan(&item.option);
+                }
+            }
             let label = self.state.settings_bar_title(key);
             let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
             return Some(settings::SettingsBarSource {
@@ -1590,7 +1602,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         segmented: false, labeled: false,
                         columns: None,
                         beside: None,
-                        before: None, heading: None,
+                        before: None, heading: None, reset: None,
                         items: Vec::new(),
                     },
                 },

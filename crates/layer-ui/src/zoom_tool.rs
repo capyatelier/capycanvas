@@ -47,19 +47,25 @@ impl ZoomToolSettings {
         }
     }
     pub(crate) fn controls(self, localizer: &Localizer) -> Vec<ToolOption> {
-        let choice = |id, label, entries: &[(MessageId, ZoomToolAction, bool, &'static str)]| ToolOption::Choice {
+        let def = Self::default();
+        let def_drag = match def.drag {
+            ZoomDrag::Smooth => ZoomToolAction::Smooth { direction: def.direction },
+            value => ZoomToolAction::Drag { value },
+        };
+        let choice = |id, label, default: ZoomToolAction, entries: &[(MessageId, ZoomToolAction, bool, &'static str)]| ToolOption::Choice {
             id, label: localizer.text(label), segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None,
+            reset: entries.iter().position(|&(_, action, ..)| action == default).map(crate::ChoiceReset::Item),
             items: entries.iter().map(|&(label, action, selected, icon)| ToolSetItem {
                 enabled: true, disabled_reason: None, tooltip: None, label: localizer.text(label), icon, selected,
                 action: UiAction::ZoomTool { action }, tap_action: None, preview: None, changed: false,
             }).collect(),
         };
         vec![
-            choice("zoom-click", MessageId::ZOOM_TOOL_CLICK, &[
+            choice("zoom-click", MessageId::ZOOM_TOOL_CLICK, ZoomToolAction::Click { out: def.zoom_out }, &[
                 (MessageId::ZOOM_TOOL_IN, ZoomToolAction::Click {out:false}, !self.zoom_out, "zoom-in"),
                 (MessageId::ZOOM_TOOL_OUT, ZoomToolAction::Click {out:true}, self.zoom_out, "zoom-out"),
             ]),
-            choice("zoom-drag", MessageId::ZOOM_TOOL_DRAG, &[
+            choice("zoom-drag", MessageId::ZOOM_TOOL_DRAG, def_drag, &[
                 (MessageId::ZOOM_TOOL_LEFT_RIGHT, ZoomToolAction::Smooth {direction:ZoomDirection::Horizontal}, self.drag==ZoomDrag::Smooth && self.direction==ZoomDirection::Horizontal, "zoom-scrub-horizontal"),
                 (MessageId::ZOOM_TOOL_UP_DOWN, ZoomToolAction::Smooth {direction:ZoomDirection::Vertical}, self.drag==ZoomDrag::Smooth && self.direction==ZoomDirection::Vertical, "zoom-scrub-vertical"),
                 (MessageId::ZOOM_TOOL_AREA, ZoomToolAction::Drag {value:ZoomDrag::Area}, self.drag==ZoomDrag::Area, "zoom-area"),

@@ -10,7 +10,7 @@ pub use numeric_labels::NumericLabels;
 pub use session::control_offers;
 pub use session::control_offers::{
     ContactId, ControlInput, ControlOffers, ControlRef, ControlSurface, Offer, Offers,
-    SliderBinding, SliderFallback,
+    SliderBinding, SliderFallback, SettingResetBinding,
 };
 pub mod snapshot;
 pub use snapshot::{NavigatorHandoff, PhoneWorkspacePage, UiSnapshot};

@@ -3459,7 +3459,7 @@ fn review11f_1_size_label_release_outside_never_resets_brush() {
         ("Brush Settings mouse first-release-outside", true, mouse, mouse, true, false),
         ("Brush Settings mouse second-release-outside", true, mouse, mouse, false, false),
         ("Brush Settings touch first-release-outside", true, PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, true, false),
-        ("Brush Settings touch second-release-outside", true, PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, false, true),
+        ("Brush Settings touch second-release-outside", true, PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, false, false),
         ("Tool Settings mouse second-release-outside", false, mouse, mouse, false, false),
     ] {
         let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 960.0], WorkspacePreset::Illustrator);

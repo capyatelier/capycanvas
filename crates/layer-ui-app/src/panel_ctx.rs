@@ -143,6 +143,7 @@ pub(crate) fn paint_mounted_panel_with<'a>(
     {
         let mut pctx = PanelContentContext {
             paint: out.reborrow(), parts: &mut mounted.hits, a11y_bindings: &mut mounted.a11y,
+            bar_resets: &mut mounted.bar_resets, bar_reset: None,
             panel_mount, slot,
             is_primary: s.panels.is_primary(panel_mount), panel, shared: &s.panels.shared,
             snapshot, group, theme, drawers: f.drawers,
@@ -253,6 +254,8 @@ fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'
 pub struct PanelContentContext<'a> {
     pub paint: PaintCtx<'a, LocalHit, ComponentKey>, pub parts: &'a mut PartTable<PanelPart, PanelPartKey>,
     pub(crate) a11y_bindings: &'a mut HashMap<NodeId, A11yBinding>,
+    pub(crate) bar_resets: &'a mut HashMap<u64, layer_ui::SettingResetBinding>,
+    bar_reset: Option<layer_ui::SettingResetBinding>,
     pub panel_mount: MountId, pub slot: PanelSlot, pub is_primary: bool,
     pub panel: Panel, pub shared: &'a PanelSharedData, pub snapshot: &'a UiSnapshot,
     pub(crate) drawers: &'a [crate::drawers::PresentedDrawer],
@@ -346,6 +349,11 @@ impl<'a> PanelContentContext<'a> {
                 | layer_ui::UiAction::Phone { action: layer_ui::PhoneAction::Panel { .. } }
         ) {
             return action;
+        }
+        if let Some(reset) = self.bar_reset
+            && let Some(wrapped) = self.snapshot.controls.wrap_action_in_group(surface, reset.entry_id, action.clone())
+        {
+            return wrapped;
         }
         scope_control_action(&self.snapshot.controls, surface, action, enabled)
     }
@@ -468,8 +476,18 @@ impl<'a> PanelContentContext<'a> {
         let state = self.interaction_for_part(&PanelPartKey::Slider(id.clone()), Some(node));
         (value, fill, readout, state)
     }
+    pub(crate) fn with_bar_reset<R>(&mut self, reset: Option<layer_ui::SettingResetBinding>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.bar_reset, reset);
+        let res = f(self);
+        self.bar_reset = prev;
+        res
+    }
     pub fn register_part(&mut self, part: PanelPart) -> LocalHit {
-        self.parts.register_keyed(self.panel_mount, part.key(), part)
+        let resettable = matches!(part, PanelPart::BarSettingReset { .. } | PanelPart::NumericRange { .. } | PanelPart::LevelsPlot { .. } | PanelPart::Action { .. }
+            | PanelPart::Slider { surface: crate::panels::SliderSurface::Bar | crate::panels::SliderSurface::Track, .. });
+        let hit = self.parts.register_keyed(self.panel_mount, part.key(), part);
+        if resettable && let Some(reset) = self.bar_reset { self.bar_resets.insert(hit.part_key, reset); }
+        hit
     }
     pub fn record(&mut self, kind: ElementKind, rect: Rect, text: Option<&str>) {
         let clip = self.visible_clip();

@@ -191,6 +191,7 @@ struct LevelsDrag {
     role: LevelsMarkerRole,
     rect: Rect,
     contact: Option<layer_ui::ContactId>,
+    reset: Option<layer_ui::SettingResetBinding>,
 }
 
 impl LevelsDrag {
@@ -328,10 +329,18 @@ impl ToolSettingsPanel {
             CursorIcon::Grab
         };
         ctx.push_part_cursor(body, cursor, PanelPart::Local { key: SETTINGS_BAR_SURFACE_KEY });
+        let paint_entry = |ctx: &mut PanelContentContext<'_>, slot: BarEntrySlot, item: &CanvasBarItem| {
+            let excluded = slot.compact
+                || matches!(item.setting.as_ref().map(|s| s.face), None | Some(CanvasBarFace::Count | CanvasBarFace::ChoiceIcon | CanvasBarFace::ChoiceWord | CanvasBarFace::Checklist | CanvasBarFace::ColorSwatch | CanvasBarFace::GradientStrip | CanvasBarFace::CurvePlot | CanvasBarFace::Action))
+                || matches!(&item.option, ToolOption::Action { checkable: false, .. } | ToolOption::Gradient(_))
+                || matches!(&item.option, ToolOption::Property { control, .. } if matches!(control.kind, PropertyKind::Color { .. } | PropertyKind::Choice { .. } | PropertyKind::Curve | PropertyKind::Gradient));
+            let reset = (!excluded).then(|| item.setting_id().and_then(|id| ctx.snapshot.controls.resolve_settings_bar_reset(id))).flatten();
+            ctx.with_bar_reset(reset, |ctx| self.paint_bar_entry(ctx, bar.context, slot, item));
+        };
         for (idx, entry) in fit.items.iter().enumerate() {
             let slot_rect = layer_ui_kit::bounds_to_rect(entry.bounds).translate(body.x, body.y);
             if let Some(item) = bar.items.iter().find(|i| i.setting_id() == Some(entry.id.as_str())) {
-                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: idx }, item);
+                paint_entry(ctx, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: idx }, item);
             }
         }
         let more_r = layer_ui_kit::bounds_to_rect(fit.more).translate(body.x, body.y);
@@ -355,7 +364,7 @@ impl ToolSettingsPanel {
                 if item.separated {
                     paint_canvas_bar_separator(&mut ctx.paint, ctx.theme, slot_rect.x, slot_rect.y, slot_rect.height, 1.0);
                 }
-                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: fit.items.len() + idx }, item);
+                paint_entry(ctx, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: fit.items.len() + idx }, item);
             }
         }
     }
@@ -470,9 +479,16 @@ impl ToolSettingsPanel {
                     super::PanelButtonOptions { role: accesskit::Role::Switch, toggled: Some(entry.visible), icon_only: true, author_id: Some(&eye_author), ..Default::default() },
                 );
                 SettingsBarPopover::paint_row_meta(&mut ctx.paint, ctx.theme, &row, icon, label, entry.visible, drag_id == Some(row_id));
-                if let Some(reset) = &entry.reset {
+                let reset_dot = entry.reset.as_ref().map(|reset| {
                     let after = label_end(ctx, row.label, label);
-                    paint_reset_dot(ctx, label_span, after, reset, hash_key(("settings-bar-setting-reset", entry.id.as_str())), true);
+                    paint_reset_dot(ctx, label_span, after, reset, hash_key(("settings-bar-setting-reset", entry.id.as_str())), true)
+                });
+                let row_reset = ctx.snapshot.controls.resolve_settings_bar_reset(&entry.id);
+                if let Some(binding) = row_reset {
+                    let (left, right) = (if icon.is_some() { row.icon.x } else { row.label.x }, reset_dot.map_or(row.control.x, |d| d.x));
+                    if right > left {
+                        ctx.with_bar_reset(Some(binding), |ctx| ctx.push_part_cursor(Rect { x: left, width: right - left, ..row.row }, CursorIcon::Default, PanelPart::BarSettingReset { entry_id: row_id }));
+                    }
                 }
                 let author = format!("settings-bar-popover-{}", entry.id);
                 let paint_check = |ctx: &mut PanelContentContext<'_>, key: u64, on: bool, enabled: bool, action: UiAction, tip: &str| {
@@ -487,7 +503,7 @@ impl ToolSettingsPanel {
                 if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
                     let tip = reason.unwrap_or(choice.label());
                     if checkable {
-                        paint_check(ctx, hash_key(("settings-bar-popover-check", entry.id.as_str())), choice.selected(), choice.enabled(), choice_action(choice), tip);
+                        ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-check", entry.id.as_str())), choice.selected(), choice.enabled(), choice_action(choice), tip));
                     } else if let Some(btn_icon) = item.icon.or_else(|| choice.icon()) {
                         let key = hash_key(("settings-bar-popover-action", entry.id.as_str()));
                         super::paint_panel_icon_button(
@@ -500,24 +516,18 @@ impl ToolSettingsPanel {
                     }
                 } else {
                     match &item.option {
-                        ToolOption::Numeric(s) => {
-                            self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Number(s, ToolNumberStyle::Inline, None), None);
-                        }
-                        ToolOption::Range { label, bounds: [lo, hi], .. } => {
-                            self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Range(label, [lo, hi], false), None);
-                        }
+                        ToolOption::Numeric(s) => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Number(s, ToolNumberStyle::Inline, None), None)); }
+                        ToolOption::Range { label, bounds: [lo, hi], .. } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Range(label, [lo, hi], false), None)); }
                         ToolOption::Gradient(c) => self.gradient.paint_strip(ctx, GradientBarGeometry::inset(row.control), c, !c.disabled),
                         ToolOption::Property { layer, epoch, trial_serial, control, .. }
                             if !(matches!(control.kind, PropertyKind::Choice { .. }) && control.paper.is_none()) =>
                         {
                             let prop = super::properties::PropertyBinding { layer: *layer, epoch: *epoch, trial_serial: *trial_serial, control, enabled: !control.disabled };
                             match &control.kind {
-                                PropertyKind::Number { numeric } => {
-                                    self.controls.paint_number(ctx, row.control, prop.number(numeric, &control.label, ToolNumberStyle::Inline, false));
-                                }
+                                PropertyKind::Number { numeric } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_number(ctx, row.control, prop.number(numeric, &control.label, ToolNumberStyle::Inline, false))); }
                                 PropertyKind::Toggle => {
                                     let (on, action) = prop.toggle();
-                                    paint_check(ctx, hash_key(("settings-bar-popover-prop-toggle", *layer, control.key.as_str())), on, prop.enabled, action, &control.label);
+                                    ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-prop-toggle", *layer, control.key.as_str())), on, prop.enabled, action, &control.label));
                                 }
                                 PropertyKind::Choice { options } => {
                                     let (chosen, action) = prop.paper(options);
@@ -1127,7 +1137,8 @@ impl PanelModule for ToolSettingsPanel {
                         let Some(PanelPart::LevelsPlot { model }) = part else { return None };
                         let role = model.pick_marker(levels_t_for_x(*hit_rect, ev.pos[0]))?;
                         let contact = ctx.control_surface.map(|_| crate::panels::alloc_contact_id(crate::panels::STREAM_LEVELS));
-                        Some((LevelsDrag { model: (**model).clone(), role, rect: *hit_rect, contact }, ev.pos))
+                        let reset = ctx.parts.bar_reset_for_key(ctx.panel_mount, &PanelPartKey::LevelsPlot(model.layer));
+                        Some((LevelsDrag { model: (**model).clone(), role, rect: *hit_rect, contact, reset }, ev.pos))
                     },
                     ev,
                     || 0,
@@ -1137,16 +1148,31 @@ impl PanelModule for ToolSettingsPanel {
                         let value = d.payload.value_at(ev.pos[0]);
                         let action = d.payload.model.gesture_action(d.payload.role, ContactPhase::Down, value);
                         let intent = match (ctx.control_surface, d.payload.contact) {
-                            (Some(surface), Some(cid)) => AppIntent::from(crate::panels::wrap_contact_action(
-                                surface, ctx.snapshot.map(|s| &s.controls), ctx.snapshot.map_or(0, |s| s.phone_turn_generation),
-                                ContactPhase::Down, cid, action,
+                            (Some(surface), Some(cid)) => AppIntent::from(crate::panels::wrap_contact_action_in_group(
+                                surface, ctx.snapshot.map(|s| &s.controls), d.payload.reset.map(|r| r.entry_id),
+                                ctx.snapshot.map_or(0, |s| s.phone_turn_generation), ContactPhase::Down, cid, action,
                             )),
                             _ => AppIntent::from(action),
                         };
                         Update::intent(intent).with_capture()
                     }),
                     ctk::DirectStep::Move => self.levels_drag.as_ref().map(|d| Update::intent(d.payload.intent(ContactPhase::Move, d.payload.value_at(ev.pos[0])))),
-                    ctk::DirectStep::Up(_) => self.levels_drag.take().map(|d| Update::intent(d.payload.intent(ContactPhase::Up, d.payload.value_at(ev.pos[0]))).with_release()),
+                    ctk::DirectStep::Up(_) => self.levels_drag.take().map(|d| {
+                        let value = d.payload.value_at(ev.pos[0]);
+                        if ev.is_double_click()
+                            && let Some(reset) = d.payload.reset
+                            && ctx.ref_is_live(reset.control)
+                        {
+                            let fallback = d.payload.contact.map(|cid| layer_ui::ControlInput::Up {
+                                id: cid,
+                                action: Box::new(d.payload.model.gesture_action(d.payload.role, ContactPhase::Up, value)),
+                            });
+                            return Update::intent(AppIntent::from(
+                                layer_ui::ControlInput::double_tap_reset(reset.control, fallback),
+                            )).with_release().with_rebuild();
+                        }
+                        Update::intent(d.payload.intent(ContactPhase::Up, value)).with_release()
+                    }),
                     ctk::DirectStep::Cancel => self.levels_drag.take().map(|d| Update::intent(d.payload.intent(ContactPhase::Cancel, d.payload.initial())).with_release()),
                 }
             }
@@ -2457,19 +2483,19 @@ mod tests {
         assert!(toggle_off.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == gaps_off_ref)));
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, toggle_off.into_ui_actions());
         let gaps_on_ref = snap.controls.find_action(layer_ui::ControlSurface::SettingsBar, &UiAction::Invoke { command: CommandId::CloseGapsAuto });
-        let toggle_on = click_center(&mut host, gaps_rect, 295);
+        let toggle_on = click_center(&mut host, gaps_rect, 1_000_000_295);
         assert!(toggle_on.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == gaps_on_ref)));
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, toggle_on.into_ui_actions());
 
         let (source_node, source_rect) = a11y_bounds(&mut host, "settings-bar-selection-source").expect("selection-source menu");
-        let open_menu = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [source_rect.x + 10.0, source_rect.y + 10.0], viewport, 300));
+        let open_menu = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [source_rect.x + 10.0, source_rect.y + 10.0], viewport, 1_000_000_300));
         assert!(open_menu.popup_changed && host.active_menu_popup().is_some());
         let a11y_menu = host.apply_accessibility_action(accesskit::ActionRequest {
             action: accesskit::Action::Click,
             target_tree: accesskit::TreeId::ROOT,
             target_node: source_node,
             data: None,
-        }, 310);
+        }, 1_000_000_310);
         assert!(a11y_menu.popup_changed || host.active_menu_popup().is_some());
 
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
@@ -7591,6 +7617,1253 @@ mod tests {
             let fit = snap.settings_bar_fit.as_ref().as_ref().expect("1280x800 settings_bar_fit");
             let widths: Vec<_> = fit.items.iter().map(|i| (i.id.as_str(), i.bounds.width)).collect();
             assert_eq!(widths, vec![("pull", 177.0), ("charge", 139.0)], "{theme:?}: 1280x800 natural widths unchanged");
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ResetInputDevice { Mouse, Touch, Pen }
+
+    fn preset_host_with<R: layer_render::CanvasRenderer>(
+        renderer: R,
+        doc: Option<layer_core::Document>,
+        platform: Platform,
+        preset: layer_ui::WorkspacePreset,
+        viewport: [f32; 2],
+    ) -> (UiSession<R>, WorkspaceHost, Arc<UiSnapshot>, u64) {
+        let mut s = match doc {
+            Some(d) => UiSession::new_localized(renderer, d, viewport.map(|v| v as u32), platform, Localizer::shared(UiLanguage::English)).unwrap(),
+            None => UiSession::blank_localized(renderer, viewport.map(|v| v as u32), platform, Localizer::shared(UiLanguage::English)).unwrap(),
+        };
+        let layout = preset.layout(platform);
+        let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+        s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
+        s.set_host_attention(true);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_accessibility_active(true);
+        let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+        let snap = Arc::new(UiSnapshot::from_state(s.state(), all, 0).publish_session(&mut s, all, 0));
+        host.update_snapshot(snap.clone(), 1);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1);
+        (s, host, snap, 10_000_000)
+    }
+
+    fn preset_host(
+        platform: Platform,
+        preset: layer_ui::WorkspacePreset,
+        viewport: [f32; 2],
+    ) -> (UiSession<TestRenderer>, WorkspaceHost, Arc<UiSnapshot>, u64) {
+        preset_host_with(TestRenderer, None, platform, preset, viewport)
+    }
+
+    fn sync_host_at<R: layer_render::CanvasRenderer>(
+        s: &mut UiSession<R>,
+        host: &mut WorkspaceHost,
+        snap: &mut Arc<UiSnapshot>,
+        t_ns: &mut u64,
+        vp: [f32; 2],
+        actions: Vec<UiAction>,
+    ) {
+        for action in actions {
+            *t_ns += 1_000_000;
+            let mut change = s.dispatch(action).unwrap();
+            for tick in 1..=3 {
+                let frame = s.frame(*t_ns + tick, *t_ns + tick).unwrap();
+                change.regions |= frame.regions;
+            }
+            *snap = Arc::new(snap.publish_session(s, change, *t_ns));
+        }
+        host.update_snapshot(snap.clone(), *t_ns);
+        for _ in 0..4 {
+            *t_ns += 1_000_000;
+            let built = host.build_scene(vp, 1.0, Some(true), *t_ns);
+            let mut follow = built.actions;
+            if let Some(p) = s.canvas_bar_presentation().copied().filter(|p| p.layout.is_none() && p.suppressed) {
+                follow.push(UiAction::RevealCanvasBar { context: p.context, hold: p.hold });
+            }
+            if follow.is_empty() { break; }
+            for action in follow {
+                *t_ns += 1_000_000;
+                let mut change = s.dispatch(action).unwrap();
+                for tick in 1..=3 {
+                    let frame = s.frame(*t_ns + tick, *t_ns + tick).unwrap();
+                    change.regions |= frame.regions;
+                }
+                *snap = Arc::new(snap.publish_session(s, change, *t_ns));
+            }
+            host.update_snapshot(snap.clone(), *t_ns);
+        }
+    }
+
+    fn tap_once<R: layer_render::CanvasRenderer>(
+        s: &mut UiSession<R>,
+        host: &mut WorkspaceHost,
+        snap: &mut Arc<UiSnapshot>,
+        t_ns: &mut u64,
+        vp: [f32; 2],
+        device: ResetInputDevice,
+        pos: [f32; 2],
+    ) {
+        let d_ns = *t_ns;
+        let u_ns = d_ns + 10_000_000;
+        let (down, up) = match device {
+            ResetInputDevice::Mouse => (
+                host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, vp, d_ns)),
+                host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, vp, u_ns)),
+            ),
+            ResetInputDevice::Touch => (
+                host.touch_event(1, ContactPhase::Down, pos, vp, d_ns),
+                host.touch_event(1, ContactPhase::Up, pos, vp, u_ns),
+            ),
+            ResetInputDevice::Pen => (
+                host.pen_event_with_tool(0, ContactPhase::Down, pos, vp, d_ns),
+                host.pen_event_with_tool(0, ContactPhase::Up, pos, vp, u_ns),
+            ),
+        };
+        *t_ns = u_ns + 10_000_000;
+        let actions: Vec<_> = down.into_ui_actions().chain(up.into_ui_actions()).collect();
+        sync_host_at(s, host, snap, t_ns, vp, actions);
+    }
+
+    fn double_tap_at<R: layer_render::CanvasRenderer>(
+        s: &mut UiSession<R>,
+        host: &mut WorkspaceHost,
+        snap: &mut Arc<UiSnapshot>,
+        t_ns: &mut u64,
+        vp: [f32; 2],
+        device: ResetInputDevice,
+        pos: [f32; 2],
+    ) {
+        *t_ns += 1_000_000_000;
+        tap_once(s, host, snap, t_ns, vp, device, pos);
+        *t_ns += 60_000_000;
+        tap_once(s, host, snap, t_ns, vp, device, pos);
+    }
+
+    fn open_settings_drawer<R: layer_render::CanvasRenderer>(
+        s: &mut UiSession<R>,
+        host: &mut WorkspaceHost,
+        snap: &mut Arc<UiSnapshot>,
+        t_ns: &mut u64,
+        vp: [f32; 2],
+    ) {
+        if a11y_bounds(host, "settings-bar-reset").is_some() { return; }
+        let (_, more_r) = a11y_bounds(host, "settings-bar-more").expect("settings-bar-more button");
+        *t_ns += 1_000_000_000;
+        tap_once(s, host, snap, t_ns, vp, ResetInputDevice::Mouse, [more_r.x + more_r.width * 0.5, more_r.y + more_r.height * 0.5]);
+        *t_ns += 600_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), *t_ns);
+    }
+
+    fn drawer_row_label_pos(host: &mut WorkspaceHost, entry_id: &str) -> [f32; 2] {
+        let (_, eye_r) = a11y_bounds(host, &format!("settings-bar-eye-{entry_id}"))
+            .unwrap_or_else(|| panic!("missing settings-bar-eye-{entry_id}"));
+        [eye_r.max_x() + 24.0, eye_r.y + eye_r.height * 0.5]
+    }
+
+    fn find_slider_rect(host: &WorkspaceHost, in_popover: bool, id: &SliderId) -> Option<Rect> {
+        let mut matches = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, p| match p {
+                PanelPart::Slider { id: sid, surface, .. } if sid == id => Some((*r, *surface)),
+                _ => None,
+            }).flatten()
+        });
+        if in_popover {
+            matches.filter(|(_, s)| *s == crate::panels::SliderSurface::Track).last().map(|(r, _)| r)
+        } else {
+            matches.next().map(|(r, _)| r)
+        }
+    }
+
+    fn find_range_rect(host: &WorkspaceHost, in_popover: bool) -> Option<Rect> {
+        let mut matches = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, p| match p {
+                PanelPart::NumericRange { .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        });
+        if in_popover { matches.last() } else { matches.next() }
+    }
+
+    fn find_levels_rect(host: &WorkspaceHost) -> Option<Rect> {
+        host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, p| match p {
+                PanelPart::LevelsPlot { .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        })
+    }
+
+    fn setting_value<R: layer_render::CanvasRenderer>(s: &UiSession<R>, id: &str) -> f32 {
+        s.state().tool_settings.iter().find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("missing tool setting {id}")).value
+    }
+
+    fn filter_prop_value(snap: &UiSnapshot, key: &str) -> layer_core::EffectValue {
+        snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+            .filter_map(|e| e.item.as_ref())
+            .find_map(|i| match &i.option {
+                ToolOption::Property { control, .. } if control.key == key => Some(control.value.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing filter property {key}"))
+    }
+
+    #[test]
+    fn settings_bar_and_drawer_double_tap_reset_table_across_desktop_and_phone() {
+        let host_configs = [
+            ("desktop-sketch", Platform::Gtk, layer_ui::WorkspacePreset::Painter, [1366.0, 900.0], false),
+            ("desktop-paint", Platform::Gtk, layer_ui::WorkspacePreset::Illustrator, [1366.0, 900.0], false),
+            ("desktop-photo", Platform::Gtk, layer_ui::WorkspacePreset::Photographer, [1366.0, 900.0], false),
+            ("phone-portrait", Platform::Android, layer_ui::WorkspacePreset::Painter, [390.0, 844.0], true),
+            ("phone-landscape", Platform::Android, layer_ui::WorkspacePreset::Painter, [844.0, 390.0], true),
+        ];
+        for (label, platform, preset, vp, is_phone) in host_configs {
+            for device in [ResetInputDevice::Mouse, ResetInputDevice::Touch, ResetInputDevice::Pen] {
+                let (mut s, mut host, mut snap, mut t_ns) = preset_host(platform, preset, vp);
+                let mut setup = Vec::new();
+                if is_phone {
+                    if !s.state().workspace.layout.phone_tool_settings_bar(preset) {
+                        setup.push(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+                    }
+                } else {
+                    if !s.state().workspace.layout.tool_settings_bar {
+                        setup.push(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+                    }
+                    if preset != layer_ui::WorkspacePreset::Painter {
+                        setup.push(UiAction::Customize {
+                            action: CustomizationAction::SetPanelVisible { panel: Panel::ToolSettings, visible: false },
+                        });
+                    }
+                }
+                if !setup.is_empty() {
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, setup);
+                }
+
+                if !is_phone && preset == layer_ui::WorkspacePreset::Photographer {
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                        UiAction::Invoke { command: CommandId::Fill },
+                    ]);
+                    let default_tol = setting_value(&s, "tolerance");
+                    let tol_id = SliderId::ToolSetting("tolerance");
+                    let bar_tol = find_slider_rect(&host, false, &tol_id)
+                        .unwrap_or_else(|| panic!("{label}/{device:?}: missing docked Photo tolerance slider"));
+                    let pill_body = [bar_tol.x + 12.0, bar_tol.y + bar_tol.height * 0.5];
+                    tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, pill_body);
+                    assert!((setting_value(&s, "tolerance") - default_tol).abs() > 0.01, "{label}/{device:?}: single tap moves docked Photo tolerance");
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, pill_body);
+                    assert!((setting_value(&s, "tolerance") - default_tol).abs() < 1e-3, "{label}/{device:?}: docked Photo double tap resets tolerance");
+
+                    let (_, cg_docked) = a11y_bounds(&mut host, "tool-options-close-gaps")
+                        .unwrap_or_else(|| panic!("{label}/{device:?}: missing docked Photo close-gaps"));
+                    let cg_pos = [cg_docked.x + cg_docked.width * 0.5, cg_docked.y + cg_docked.height * 0.5];
+                    let default_cg = s.command(CommandId::CloseGapsAuto).selected;
+                    tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, cg_pos);
+                    assert_ne!(s.command(CommandId::CloseGapsAuto).selected, default_cg, "{label}/{device:?}: single tap flips docked Photo close-gaps");
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, cg_pos);
+                    assert_eq!(s.command(CommandId::CloseGapsAuto).selected, default_cg, "{label}/{device:?}: docked Photo double tap resets close-gaps");
+
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                        UiAction::Effect { action: EffectAction::TryFilter { effect: "edge_detect".into() } },
+                    ]);
+                    let default_inv = filter_prop_value(&snap, "invert");
+                    let (_, inv_r) = a11y_bounds(&mut host, "settings-bar-invert")
+                        .unwrap_or_else(|| panic!("{label}/{device:?}: missing Photo filter invert toggle"));
+                    let inv_pos = [inv_r.x + inv_r.width * 0.5, inv_r.y + inv_r.height * 0.5];
+                    tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, inv_pos);
+                    assert_ne!(filter_prop_value(&snap, "invert"), default_inv, "{label}/{device:?}: single tap flips Photo filter toggle");
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, inv_pos);
+                    assert_eq!(filter_prop_value(&snap, "invert"), default_inv, "{label}/{device:?}: Photo filter bar double tap resets invert");
+                    open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+                    let inv_label = drawer_row_label_pos(&mut host, "invert");
+                    let filter_layer = snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+                        ToolOption::Property { layer, .. } => Some(*layer),
+                        _ => None,
+                    }).unwrap();
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                        UiAction::Effect { action: EffectAction::Set {
+                            layer: filter_layer,
+                            key: "invert".into(),
+                            value: EffectValue::Toggle(true),
+                        } },
+                    ]);
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, inv_label);
+                    assert_eq!(filter_prop_value(&snap, "invert"), default_inv, "{label}/{device:?}: Photo filter drawer label double tap resets invert");
+                    continue;
+                }
+
+                if !is_phone && preset != layer_ui::WorkspacePreset::Painter {
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                        UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::HogFlat as u32 },
+                    ]);
+                    let first_id = snap.bar_view(CanvasBarSlot::Settings)
+                        .and_then(|b| b.items.iter().find_map(|i| match &i.option {
+                            ToolOption::Numeric(f) => Some(f.id),
+                            _ => None,
+                        }))
+                        .unwrap_or_else(|| panic!("{label}/{device:?}: missing brush bar slider"));
+                    let default_val = setting_value(&s, first_id);
+                    let sid = SliderId::ToolSetting(first_id);
+                    let bar_slider = find_slider_rect(&host, false, &sid)
+                        .unwrap_or_else(|| panic!("{label}/{device:?}: missing brush bar slider {first_id}"));
+                    let pill_body = [bar_slider.x + 12.0, bar_slider.y + bar_slider.height * 0.5];
+                    tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, pill_body);
+                    assert!((setting_value(&s, first_id) - default_val).abs() > 0.01, "{label}/{device:?}: single tap moves brush {first_id}");
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, pill_body);
+                    assert!((setting_value(&s, first_id) - default_val).abs() < 1e-2, "{label}/{device:?}: brush bar double tap resets {first_id}");
+
+                    open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+                    let drawer_slider = find_slider_rect(&host, true, &sid)
+                        .unwrap_or_else(|| panic!("{label}/{device:?}: missing brush drawer slider {first_id}"));
+                    let drawer_pos = [drawer_slider.x + drawer_slider.width * 0.85, drawer_slider.y + drawer_slider.height * 0.5];
+                    tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, drawer_pos);
+                    assert!((setting_value(&s, first_id) - default_val).abs() > 0.01, "{label}/{device:?}: single tap moves brush drawer {first_id}");
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, drawer_pos);
+                    assert!((setting_value(&s, first_id) - default_val).abs() < 1e-2, "{label}/{device:?}: brush drawer slider double tap resets {first_id}");
+
+                    sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                        UiAction::Effect { action: EffectAction::TryFilter { effect: "edge_detect".into() } },
+                    ]);
+                    let default_inv = filter_prop_value(&snap, "invert");
+                    let (_, inv_r) = a11y_bounds(&mut host, "settings-bar-invert")
+                        .unwrap_or_else(|| panic!("{label}/{device:?}: missing filter invert toggle"));
+                    let inv_pos = [inv_r.x + inv_r.width * 0.5, inv_r.y + inv_r.height * 0.5];
+                    tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, inv_pos);
+                    assert_ne!(filter_prop_value(&snap, "invert"), default_inv, "{label}/{device:?}: single tap flips filter toggle");
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, inv_pos);
+                    assert_eq!(filter_prop_value(&snap, "invert"), default_inv, "{label}/{device:?}: bar double tap resets filter toggle");
+                    continue;
+                }
+
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                    UiAction::Invoke { command: CommandId::Fill },
+                ]);
+                let default_tol = setting_value(&s, "tolerance");
+                let tol_id = SliderId::ToolSetting("tolerance");
+                let bar_tol = find_slider_rect(&host, false, &tol_id)
+                    .unwrap_or_else(|| panic!("{label}/{device:?}: missing bar tolerance slider"));
+                let pill_body = [bar_tol.x + 12.0, bar_tol.y + bar_tol.height * 0.5];
+                tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, pill_body);
+                assert!((setting_value(&s, "tolerance") - default_tol).abs() > 0.01, "{label}/{device:?}: single tap moves tolerance");
+                double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, pill_body);
+                assert!((setting_value(&s, "tolerance") - default_tol).abs() < 1e-3, "{label}/{device:?}: bar double tap resets tolerance");
+
+                let (_, close_gaps_bar) = a11y_bounds(&mut host, "settings-bar-close-gaps")
+                    .unwrap_or_else(|| panic!("{label}/{device:?}: missing bar close-gaps"));
+                let cg_pos = [close_gaps_bar.x + close_gaps_bar.width * 0.5, close_gaps_bar.y + close_gaps_bar.height * 0.5];
+                let default_cg = s.command(CommandId::CloseGapsAuto).selected;
+                tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, cg_pos);
+                assert_ne!(s.command(CommandId::CloseGapsAuto).selected, default_cg, "{label}/{device:?}: single tap flips close-gaps");
+                double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, cg_pos);
+                assert_eq!(s.command(CommandId::CloseGapsAuto).selected, default_cg, "{label}/{device:?}: bar double tap resets close-gaps");
+
+                open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+                let drawer_tol = find_slider_rect(&host, true, &tol_id)
+                    .unwrap_or_else(|| panic!("{label}/{device:?}: missing drawer tolerance inline slider"));
+                let drawer_tol_pos = [drawer_tol.x + drawer_tol.width * 0.85, drawer_tol.y + drawer_tol.height * 0.5];
+                tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, drawer_tol_pos);
+                assert!((setting_value(&s, "tolerance") - default_tol).abs() > 0.05, "{label}/{device:?}: single tap moves drawer inline slider");
+                double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, drawer_tol_pos);
+                assert!((setting_value(&s, "tolerance") - default_tol).abs() < 1e-3, "{label}/{device:?}: drawer inline slider double tap resets tolerance");
+
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                    UiAction::SetToolSetting { id: "tolerance".into(), value: 0.75 },
+                ]);
+                let tol_label = drawer_row_label_pos(&mut host, "tolerance");
+                double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, tol_label);
+                assert!((setting_value(&s, "tolerance") - default_tol).abs() < 1e-3, "{label}/{device:?}: drawer label double tap resets tolerance");
+
+                let default_smooth = s.command(CommandId::SmoothRegionEdges).selected;
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                    UiAction::Invoke { command: CommandId::SmoothRegionEdges },
+                ]);
+                assert_ne!(s.command(CommandId::SmoothRegionEdges).selected, default_smooth);
+                if let Some((_, smooth_box)) = a11y_bounds(&mut host, "settings-bar-popover-smooth_region_edges") {
+                    double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, [smooth_box.x + smooth_box.width * 0.5, smooth_box.y + smooth_box.height * 0.5]);
+                    assert_eq!(s.command(CommandId::SmoothRegionEdges).selected, default_smooth, "{label}/{device:?}: drawer checkbox double tap resets smooth_region_edges");
+                }
+
+                let default_scope = s.command(CommandId::FillConnected).selected;
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                    UiAction::Invoke { command: CommandId::FillEverywhere },
+                ]);
+                assert_ne!(s.command(CommandId::FillConnected).selected, default_scope);
+                let scope_label = drawer_row_label_pos(&mut host, "fill-scope");
+                double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, scope_label);
+                assert_eq!(s.command(CommandId::FillConnected).selected, default_scope, "{label}/{device:?}: drawer label double tap resets dropdown choice fill-scope");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_bar_reset_covers_brushes_tools_filters_disabled_and_exclusions() {
+        let vp = [1366.0, 900.0];
+        let (mut s, mut host, mut snap, mut t_ns) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Painter, vp);
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::DrawingBrush },
+        ]);
+        let default_size = setting_value(&s, "size");
+        let default_opacity = setting_value(&s, "opacity");
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::SetToolSetting { id: "size".into(), value: (default_size * 2.5).min(200.0) },
+            UiAction::SetToolSetting { id: "opacity".into(), value: 0.25 },
+        ]);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let size_pos = drawer_row_label_pos(&mut host, "size");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, size_pos);
+        assert!((setting_value(&s, "size") - default_size).abs() < 1e-2, "brush drawer label double tap resets size");
+        let op_slider = find_slider_rect(&host, true, &SliderId::ToolSetting("opacity")).expect("drawer opacity slider");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [op_slider.x + op_slider.width * 0.7, op_slider.y + op_slider.height * 0.5]);
+        assert!((setting_value(&s, "opacity") - default_opacity).abs() < 1e-2, "brush drawer slider double click resets opacity");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Layer { action: layer_ui::LayerAction::Tool {
+                tool: layer_ui::LayerCanvasTool::Figure { shape: layer_core::FigureShape::Polygon, paint: layer_core::FigurePaint::Outline },
+            } },
+        ]);
+        let default_corners = setting_value(&s, "figure_corners");
+        let (_, inc_btn) = a11y_bounds(&mut host, "settings-bar-figure_corners-inc").expect("figure_corners + button");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [inc_btn.x + inc_btn.width * 0.5, inc_btn.y + inc_btn.height * 0.5]);
+        assert!((setting_value(&s, "figure_corners") - (default_corners + 2.0)).abs() < 1e-3, "double click on Count + steps by 2, never resets");
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let corners_label = drawer_row_label_pos(&mut host, "figure_corners");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, corners_label);
+        assert!((setting_value(&s, "figure_corners") - default_corners).abs() < 1e-3, "drawer label double tap resets figure_corners");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::TonalSelect },
+            UiAction::Tonal { action: layer_ui::TonalAction::Preset { index: 0 } },
+        ]);
+        let (_, tone0) = a11y_bounds(&mut host, "settings-bar-tonal-tones-0").expect("tonal tone swatch 0");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [tone0.x + tone0.width * 0.5, tone0.y + tone0.height * 0.5]);
+        let after_tone = s.state().tool_extra.iter().find_map(|o| match o {
+            ToolOption::Choice { id: "tonal-tones", items, .. } => items.iter().position(|i| i.selected),
+            _ => None,
+        });
+        assert_eq!(after_tone, Some(4), "double tap on ToneStrip tile resets tonal-tones to Highlights (4)");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::Ruler },
+            UiAction::Invoke { command: CommandId::SnapRulers },
+            UiAction::Invoke { command: CommandId::ShowRulers },
+        ]);
+        assert!(!s.command(CommandId::ShowRulers).selected && !s.command(CommandId::SnapRulers).enabled && !s.command(CommandId::SnapRulers).selected);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let snap_label = drawer_row_label_pos(&mut host, "snap_rulers");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, snap_label);
+        assert!(!s.command(CommandId::SnapRulers).selected, "disabled snap_rulers must never reset");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::Zoom },
+        ]);
+        let (_, zout) = a11y_bounds(&mut host, "settings-bar-zoom-click-1").expect("zoom-click out tile");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [zout.x + zout.width * 0.5, zout.y + zout.height * 0.5]);
+        assert!(!s.state().settings.zoom_tool.zoom_out, "double tap on zoom-click resets zoom_out to false");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } },
+        ]);
+        let hs_layer = snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+            ToolOption::Property { layer, .. } => Some(*layer),
+            _ => None,
+        }).unwrap();
+        let default_hue = filter_prop_value(&snap, "hue");
+        let hue_r = find_slider_rect(&host, false, &SliderId::LayerProperty { layer: hs_layer, key: "hue".into() }).expect("ColorTrack hue slider");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [hue_r.x + hue_r.width * 0.8, hue_r.y + hue_r.height * 0.5]);
+        assert_eq!(filter_prop_value(&snap, "hue"), default_hue, "ColorTrack double tap resets hue");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "levels".into() } },
+        ]);
+        let levels_layer = snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+            ToolOption::Levels(m) => Some(m.layer),
+            _ => None,
+        }).unwrap();
+        let default_black = filter_prop_value(&snap, "black");
+        let default_white = filter_prop_value(&snap, "white");
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::Set { layer: levels_layer, key: "black".into(), value: EffectValue::Number(0.25) } },
+            UiAction::Effect { action: EffectAction::Set { layer: levels_layer, key: "white".into(), value: EffectValue::Number(0.75) } },
+        ]);
+        let levels_r = find_levels_rect(&host).expect("LevelsPlot rect");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [levels_r.x + levels_r.width * 0.5, levels_r.y + levels_r.height * 0.5]);
+        assert_eq!(filter_prop_value(&snap, "black"), default_black, "LevelsPlot double tap resets black");
+        assert_eq!(filter_prop_value(&snap, "white"), default_white, "LevelsPlot double tap resets white");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "paper".into() } },
+        ]);
+        let paper_layer = snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter().filter_map(|e| e.item.as_ref()).find_map(|i| match &i.option {
+            ToolOption::Property { layer, .. } => Some(*layer),
+            _ => None,
+        }).unwrap();
+        let paper_color_default = snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+            .filter_map(|e| e.item.as_ref())
+            .find_map(|i| match &i.option {
+                ToolOption::Property { control, .. } if control.key == "color" => Some(control.default.clone()),
+                _ => None,
+            }).unwrap();
+        let custom_color = EffectValue::Color(s.state().colors.definition());
+        assert_ne!(custom_color, paper_color_default);
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::Set { layer: paper_layer, key: "color".into(), value: custom_color.clone() } },
+        ]);
+        let (_, swatch_bar) = a11y_bounds(&mut host, "settings-bar-color").expect("paper color swatch in bar");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [swatch_bar.x + swatch_bar.width * 0.5, swatch_bar.y + swatch_bar.height * 0.5]);
+        assert_eq!(filter_prop_value(&snap, "color"), custom_color, "color swatch popup opener in bar must NOT reset on double click");
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let (_, swatch_drawer) = a11y_bounds(&mut host, "settings-bar-popover-color").expect("paper color swatch in drawer");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [swatch_drawer.x + swatch_drawer.width * 0.5, swatch_drawer.y + swatch_drawer.height * 0.5]);
+        assert_eq!(filter_prop_value(&snap, "color"), custom_color, "color swatch popup opener in drawer must NOT reset on double click");
+        let color_label = drawer_row_label_pos(&mut host, "color");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, color_label);
+        assert_eq!(filter_prop_value(&snap, "color"), paper_color_default, "drawer label double tap resets paper color to control.default");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::Gradient },
+        ]);
+        let grad_of = |snap: &UiSnapshot| snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+            .filter_map(|e| e.item.as_ref())
+            .find_map(|i| match &i.option {
+                ToolOption::Gradient(c) => Some(c.value.clone()),
+                _ => None,
+            }).unwrap();
+        let default_grad = grad_of(&snap);
+        let epoch = s.state().document_file.epoch;
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::Gradient {
+                target: layer_ui::GradientDestination::Tool { epoch },
+                edit: layer_ui::GradientEdit::Reverse,
+            } },
+        ]);
+        let reversed_grad = grad_of(&snap);
+        assert_ne!(reversed_grad, default_grad);
+        let bar_grad = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, p| matches!(p, PanelPart::GradientBar { .. }).then_some(*r)).flatten()
+        }).expect("bar gradient strip");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [bar_grad.x + bar_grad.width * 0.5, bar_grad.y + bar_grad.height * 0.5]);
+        assert_ne!(grad_of(&snap), default_grad, "gradient strip popup opener in bar must NOT reset on double click");
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let grad_label = drawer_row_label_pos(&mut host, "gradient");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, grad_label);
+        assert_eq!(grad_of(&snap), default_grad, "drawer label double tap resets gradient");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::Fill },
+            UiAction::Invoke { command: CommandId::SelectionEditing },
+        ]);
+        let (_, src_bar) = a11y_bounds(&mut host, "settings-bar-selection-source").expect("dropdown button in bar");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [src_bar.x + src_bar.width * 0.5, src_bar.y + src_bar.height * 0.5]);
+        assert!(s.command(CommandId::SelectionEditing).selected, "dropdown popup opener in bar must NOT reset on double click");
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let (_, src_drawer) = a11y_bounds(&mut host, "settings-bar-popover-selection-source").expect("dropdown button in drawer");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [src_drawer.x + src_drawer.width * 0.5, src_drawer.y + src_drawer.height * 0.5]);
+        assert!(s.command(CommandId::SelectionEditing).selected, "dropdown popup opener in drawer must NOT reset on double click");
+        let src_label = drawer_row_label_pos(&mut host, "selection-source");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, src_label);
+        assert!(matches!(s.state().layer_tools.tool, layer_ui::LayerCanvasTool::Region { source: layer_ui::RegionSource::Auto, .. }),
+            "drawer label double tap resets Fill source to RegionSource::Auto");
+
+        let readout = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, p| match p {
+                PanelPart::NumericReadout { id: SliderId::ToolSetting("tolerance"), bar_track: Some(_), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("bar tolerance readout");
+        let rpos = [readout.x + readout.width * 0.5, readout.y + readout.height * 0.5];
+        for dev in [ResetInputDevice::Mouse, ResetInputDevice::Touch] {
+            double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, dev, rpos);
+            assert!(host.text_input_active(), "{dev:?}: double tap on bar slider number text still enters keyboard edit");
+            let _ = host.key_event(&key_press(KEYSYM_ESCAPE, ""), t_ns + 1_000_000);
+            t_ns += 600_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), t_ns);
+        }
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::DrawingBrush },
+            UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Duplicate },
+            UiAction::SetToolSetting { id: "opacity".into(), value: 0.65 },
+            UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::UpdateDefault },
+            UiAction::SetToolSetting { id: "opacity".into(), value: 0.2 },
+        ]);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let op_label = drawer_row_label_pos(&mut host, "opacity");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, op_label);
+        assert!((setting_value(&s, "opacity") - 0.65).abs() < 1e-2,
+            "brush setting double tap restores saved UpdateDefault value via BrushSettingsAction::ResetSetting");
+    }
+
+    #[test]
+    fn settings_bar_reset_astra_findings_1_to_10() {
+        let vp = [1366.0, 900.0];
+        let (mut s, mut host, mut snap, mut t_ns) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Painter, vp);
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::SelectionIntersect },
+            UiAction::Invoke { command: CommandId::SelectionBrush },
+        ]);
+        assert!(s.command(CommandId::SelectionAdd).selected);
+        let (_, sub_r) = a11y_bounds(&mut host, "settings-bar-selection-mode-1").expect("Selection Brush Subtract tile");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [sub_r.x + sub_r.width * 0.5, sub_r.y + sub_r.height * 0.5]);
+        assert!(s.command(CommandId::SelectionAdd).selected && !s.command(CommandId::SelectionSubtract).selected,
+            "Finding 1: Selection Brush double tap on Subtract resets to Add");
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+        ]);
+        assert!(s.command(CommandId::SelectionIntersect).selected,
+            "Finding 1: Rectangle Select keeps Intersect unchanged");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Layer { action: layer_ui::LayerAction::Tool {
+                tool: layer_ui::LayerCanvasTool::Figure { shape: layer_core::FigureShape::Polygon, paint: layer_core::FigurePaint::Outline },
+            } },
+        ]);
+        let (_, both_r) = a11y_bounds(&mut host, "settings-bar-figure-mode-2").expect("Polygon Both tile");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [both_r.x + both_r.width * 0.5, both_r.y + both_r.height * 0.5]);
+        assert!(matches!(s.state().layer_tools.tool, layer_ui::LayerCanvasTool::Figure { shape: layer_core::FigureShape::Polygon, paint: layer_core::FigurePaint::Outline }),
+            "Finding 2: Polygon double tap on Both starting from Outline returns to Outline");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::Ruler },
+            UiAction::Invoke { command: CommandId::SnapRulers },
+        ]);
+        assert!(!s.command(CommandId::SnapRulers).selected);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let snap_label = drawer_row_label_pos(&mut host, "snap_rulers");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, snap_label);
+        assert!(s.command(CommandId::SnapRulers).selected, "Finding 3: snap_rulers drawer double tap re-enables snapping");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::Clone },
+            UiAction::Invoke { command: CommandId::CloneFlipHorizontal },
+        ]);
+        assert!(s.command(CommandId::CloneFlipHorizontal).selected);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let flip_label = drawer_row_label_pos(&mut host, "clone_flip_horizontal");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, flip_label);
+        assert!(!s.engine().clone_source().flip[0], "Finding 4: horizontal flip returns to false");
+        let aligned_label = drawer_row_label_pos(&mut host, "clone_aligned");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, aligned_label);
+        assert!(s.engine().clone_source().aligned, "Finding 4: resetting already-aligned Clone stays aligned");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::TonalSelect },
+            UiAction::Tonal { action: layer_ui::TonalAction::Preset { index: 7 } },
+            UiAction::SetToolSetting { id: "tonal_upper".into(), value: 4.0 },
+            UiAction::SetToolSetting { id: "tonal_lower".into(), value: 2.0 },
+        ]);
+        assert!((setting_value(&s, "tonal_lower") - 2.0).abs() < 1e-2 && (setting_value(&s, "tonal_upper") - 4.0).abs() < 1e-2);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let tonal_label = drawer_row_label_pos(&mut host, "tonal");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, tonal_label);
+        assert!((setting_value(&s, "tonal_lower") - (-3.5)).abs() < 1e-2 && (setting_value(&s, "tonal_upper") - (-1.5)).abs() < 1e-2,
+            "Finding 5: disjoint tonal resets to [-3.5, -1.5], got [{}, {}]", setting_value(&s, "tonal_lower"), setting_value(&s, "tonal_upper"));
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::SetToolSetting { id: "tonal_upper".into(), value: 4.0 },
+            UiAction::SetToolSetting { id: "tonal_lower".into(), value: 2.0 },
+        ]);
+        let tonal_range = find_range_rect(&host, true).expect("drawer tonal range slider");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [tonal_range.x + tonal_range.width * 0.5, tonal_range.y + tonal_range.height * 0.5]);
+        assert!((setting_value(&s, "tonal_lower") - (-3.5)).abs() < 1e-2 && (setting_value(&s, "tonal_upper") - (-1.5)).abs() < 1e-2,
+            "Finding 5: disjoint tonal range slider double click resets to [-3.5, -1.5], got [{}, {}]", setting_value(&s, "tonal_lower"), setting_value(&s, "tonal_upper"));
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::Fill },
+            UiAction::Invoke { command: CommandId::EdgesGrowShrink },
+            UiAction::SetToolSetting { id: "edge_offset".into(), value: 5.0 },
+        ]);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        let edge_label = drawer_row_label_pos(&mut host, "edge_offset");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, edge_label);
+        assert!(s.command(CommandId::EdgesGrowShrink).selected, "Finding 6: Grow/Shrink stays selected");
+        assert!(setting_value(&s, "edge_offset").abs() < 1e-3, "Finding 6: edge_offset resets to 0, got {}", setting_value(&s, "edge_offset"));
+
+        for device in [ResetInputDevice::Touch, ResetInputDevice::Pen] {
+            for in_drawer in [false, true] {
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+                    UiAction::Invoke { command: CommandId::Fill },
+                    UiAction::SetToolSetting { id: "tolerance".into(), value: 0.4 },
+                ]);
+                if in_drawer {
+                    open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+                } else {
+                    let _ = host.dismiss_transient(None);
+                    let _ = host.build_scene(vp, 1.0, Some(true), t_ns);
+                }
+                let slider = find_slider_rect(&host, in_drawer, &SliderId::ToolSetting("tolerance")).expect("tolerance slider");
+                let start = [slider.x + 12.0, slider.y + slider.height * 0.5];
+                let end = [slider.x + slider.width * 0.75, slider.y + slider.height * 0.5];
+                t_ns += 1_000_000_000;
+                tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, device, start);
+                t_ns += 60_000_000;
+                let (d, m, u) = match device {
+                    ResetInputDevice::Touch => (
+                        host.touch_event(2, ContactPhase::Down, start, vp, t_ns),
+                        host.touch_event(2, ContactPhase::Move, end, vp, t_ns + 16_000_000),
+                        host.touch_event(2, ContactPhase::Up, end, vp, t_ns + 32_000_000),
+                    ),
+                    ResetInputDevice::Pen => (
+                        host.pen_event_with_tool(0, ContactPhase::Down, start, vp, t_ns),
+                        host.pen_event_with_tool(0, ContactPhase::Move, end, vp, t_ns + 16_000_000),
+                        host.pen_event_with_tool(0, ContactPhase::Up, end, vp, t_ns + 32_000_000),
+                    ),
+                    ResetInputDevice::Mouse => unreachable!(),
+                };
+                t_ns += 50_000_000;
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp,
+                    d.into_ui_actions().chain(m.into_ui_actions()).chain(u.into_ui_actions()).collect());
+                let val = setting_value(&s, "tolerance");
+                assert!(val > 0.55, "Finding 7 ({device:?}, drawer={in_drawer}): second press + drag reaches ~0.75, got {val}");
+            }
+        }
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::SelectionFromCenter },
+            UiAction::Invoke { command: CommandId::Fill },
+        ]);
+        assert!(s.dispatch(UiAction::ResetToolSetting { id: "selection_from_center".into() }).is_err(),
+            "Finding 8: direct ResetToolSetting rejects selection_from_center while on Fill");
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+        ]);
+        assert!(s.command(CommandId::SelectionFromCenter).selected, "Finding 8: selection_from_center untouched");
+
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "edge_detect".into() } },
+        ]);
+        let (_, whole_r) = a11y_bounds(&mut host, "settings-bar-filter-scope-1").expect("expanded filter scope Whole image tile");
+        let scope_is = |snap: &UiSnapshot, idx: usize| {
+            snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+                ToolOption::Choice { id: "filter-scope", items, .. } => items.get(idx).map(|c| c.selected),
+                _ => None,
+            })
+        };
+        assert_eq!(scope_is(&snap, 0), Some(true), "Finding 10: fresh Edge Detect starts on Layer");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [whole_r.x + whole_r.width * 0.5, whole_r.y + whole_r.height * 0.5]);
+        assert_eq!(scope_is(&snap, 0), Some(true), "Finding 10: double tap on Whole image resets back to initial Layer");
+
+        tap_once(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [whole_r.x + whole_r.width * 0.5, whole_r.y + whole_r.height * 0.5]);
+        assert_eq!(scope_is(&snap, 1), Some(true));
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } },
+        ]);
+        assert_eq!(scope_is(&snap, 1), Some(true), "Finding 10: second trial inherits WholeImage");
+        let (_, layer_r) = a11y_bounds(&mut host, "settings-bar-filter-scope-0").expect("expanded filter scope Layer tile");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [layer_r.x + layer_r.width * 0.5, layer_r.y + layer_r.height * 0.5]);
+        assert_eq!(scope_is(&snap, 1), Some(true), "Finding 10: double tap on Layer resets back to inherited WholeImage");
+
+        #[derive(Default)]
+        struct PhotoBoundsRenderer { bounds: Option<layer_core::Rect> }
+        impl layer_render::CanvasRenderer for PhotoBoundsRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+            fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn request_content_bounds(&mut self, _: layer_core::ContentBoundsRequest) -> Result<bool, Self::Error> {
+                self.bounds = Some(layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 500.0, y: 500.0 } });
+                Ok(true)
+            }
+            fn take_content_bounds(&mut self) -> Option<Result<layer_core::Rect, Self::Error>> {
+                self.bounds.take().map(Ok)
+            }
+        }
+        let photo_vp = [1600.0, 1000.0];
+        let crop_doc = layer_core::Document::new(
+            layer_core::PortableId::random(), 1440, 1080,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let (mut ps, mut phost, mut psnap, mut pt) = preset_host_with(
+            PhotoBoundsRenderer::default(), Some(crop_doc), Platform::Gtk, layer_ui::WorkspacePreset::Photographer, photo_vp,
+        );
+        sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, vec![
+            UiAction::Invoke { command: CommandId::Crop },
+            UiAction::Invoke { command: CommandId::CropRatioSixteenNine },
+            UiAction::Invoke { command: CommandId::ResetTransform },
+        ]);
+        assert!((setting_value(&ps, "crop_height") - 810.0).abs() < 1.0, "16:9 crop starts at height 810");
+        let ch_slider = find_slider_rect(&phost, false, &SliderId::ToolSetting("crop_height")).expect("Photo docked crop_height slider");
+        double_tap_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, ResetInputDevice::Mouse, [ch_slider.x + 12.0, ch_slider.y + ch_slider.height * 0.5]);
+        assert!((setting_value(&ps, "crop_height") - 810.0).abs() < 1.0 && (setting_value(&ps, "crop_width") - 1440.0).abs() < 1.0,
+            "Finding 9: Crop 16:9 height double tap stays 1440x810, got {}x{}", setting_value(&ps, "crop_width"), setting_value(&ps, "crop_height"));
+        sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, vec![
+            UiAction::Invoke { command: CommandId::CancelTransform },
+            UiAction::Invoke { command: CommandId::SelectAll },
+            UiAction::Invoke { command: CommandId::FillSelection },
+            UiAction::Invoke { command: CommandId::Deselect },
+            UiAction::Invoke { command: CommandId::ScaleRotate },
+        ]);
+        assert!((setting_value(&ps, "transform_x") - 250.0).abs() < 1.0, "Scale/Rotate X starts at 250");
+        let tx_slider = find_slider_rect(&phost, false, &SliderId::ToolSetting("transform_x")).expect("Photo docked transform_x slider");
+        double_tap_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, ResetInputDevice::Mouse, [tx_slider.x + 12.0, tx_slider.y + tx_slider.height * 0.5]);
+        assert!((setting_value(&ps, "transform_x") - 250.0).abs() < 1.0,
+            "Finding 9: Transform X double tap restores 250, got {}", setting_value(&ps, "transform_x"));
+        let distort_r = phost.latest_layout().hits.iter().find_map(|(r, h)| {
+            match phost.latest_layout().parts.panel(*h)? {
+                (_, PanelPart::Action { action: UiAction::Control { input }, .. })
+                    if input.inner_action() == Some(&UiAction::Invoke { command: CommandId::TransformDistort }) => Some(*r),
+                _ => None,
+            }
+        }).expect("Photo docked Distort tile");
+        double_tap_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, ResetInputDevice::Mouse, [distort_r.x + distort_r.width * 0.5, distort_r.y + distort_r.height * 0.5]);
+        assert!(ps.command(CommandId::TransformFree).selected, "Finding 8: Photo docked Distort double click resets to Free");
+        let has_interp_reset = phost.latest_layout().hits.iter().any(|(_, h)| {
+            matches!(phost.latest_layout().parts.panel(*h), Some((_, PanelPart::Menu { .. })))
+                && phost.latest_layout().parts.bar_reset(*h).is_some()
+        });
+        assert!(!has_interp_reset, "Finding 8: Photo docked popup openers carry no reset binding");
+    }
+
+    #[test]
+    fn settings_bar_reset_rework_round2_levels_watercolor_interrupt_transform_and_tonal() {
+        let vp = [1366.0, 900.0];
+        let (mut s, mut host, mut snap, mut t_ns) = preset_host(
+            Platform::Gtk, layer_ui::WorkspacePreset::Painter, vp,
+        );
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "levels".into() } },
+        ]);
+        let levels_layer = snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+            ToolOption::Levels(m) => Some(m.layer),
+            _ => None,
+        }).unwrap();
+        let set_all_levels = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, t_ns: &mut u64| {
+            sync_host_at(s, host, snap, t_ns, vp, vec![
+                UiAction::Effect { action: EffectAction::Set { layer: levels_layer, key: "black".into(), value: EffectValue::Number(0.25) } },
+                UiAction::Effect { action: EffectAction::Set { layer: levels_layer, key: "gamma".into(), value: EffectValue::Number(2.0) } },
+                UiAction::Effect { action: EffectAction::Set { layer: levels_layer, key: "white".into(), value: EffectValue::Number(0.75) } },
+            ]);
+        };
+        let default_black = filter_prop_value(&snap, "black");
+        let default_gamma = filter_prop_value(&snap, "gamma");
+        let default_white = filter_prop_value(&snap, "white");
+
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+        for (key, expected, siblings) in [
+            ("black", default_black.clone(), [("gamma", EffectValue::Number(2.0)), ("white", EffectValue::Number(0.75))]),
+            ("gamma", default_gamma.clone(), [("black", EffectValue::Number(0.25)), ("white", EffectValue::Number(0.75))]),
+            ("white", default_white.clone(), [("black", EffectValue::Number(0.25)), ("gamma", EffectValue::Number(2.0))]),
+        ] {
+            set_all_levels(&mut s, &mut host, &mut snap, &mut t_ns);
+            open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+            let r = find_slider_rect(&host, true, &SliderId::LayerProperty { layer: levels_layer, key: key.into() })
+                .unwrap_or_else(|| panic!("missing Levels drawer slider {key}"));
+            let pos = [r.x + r.width * 0.37, r.y + r.height * 0.5];
+            double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, pos);
+            assert_eq!(filter_prop_value(&snap, key), expected, "Item 1 default order: {key} track double tap resets {key}");
+            for (sib, sib_val) in siblings {
+                assert_eq!(filter_prop_value(&snap, sib), sib_val, "Item 1 default order: {key} reset preserves sibling {sib}");
+            }
+        }
+        host.dismiss_transient(None);
+        set_all_levels(&mut s, &mut host, &mut snap, &mut t_ns);
+        let plot_r = find_levels_rect(&host).expect("Levels plot rect");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [plot_r.x + plot_r.width * 0.5, plot_r.y + plot_r.height * 0.5]);
+        assert_eq!(filter_prop_value(&snap, "black"), default_black, "Item 1 default order: plot resets black");
+        assert_eq!(filter_prop_value(&snap, "gamma"), default_gamma, "Item 1 default order: plot resets gamma");
+        assert_eq!(filter_prop_value(&snap, "white"), default_white, "Item 1 default order: plot resets white");
+
+        let bar_key = snap.bar_view(CanvasBarSlot::Settings).unwrap().key.clone().unwrap();
+        let mut reordered: Vec<BarEntry> = snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+            .map(|e| BarEntry { id: e.id.clone(), visible: e.visible || e.id == "gamma" || e.id == "black" || e.id == "white" })
+            .collect();
+        if let Some(pos) = reordered.iter().position(|e| e.id == "gamma") {
+            let gamma = reordered.remove(pos);
+            reordered.insert(0, gamma);
+        }
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
+            UiAction::Customize { action: CustomizationAction::SetBarSettings { key: bar_key.to_string(), entries: reordered } },
+        ]);
+        for (key, expected, siblings) in [
+            ("gamma", default_gamma.clone(), [("black", EffectValue::Number(0.25)), ("white", EffectValue::Number(0.75))]),
+            ("black", default_black.clone(), [("gamma", EffectValue::Number(2.0)), ("white", EffectValue::Number(0.75))]),
+            ("white", default_white.clone(), [("black", EffectValue::Number(0.25)), ("gamma", EffectValue::Number(2.0))]),
+        ] {
+            set_all_levels(&mut s, &mut host, &mut snap, &mut t_ns);
+            open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
+            let r = find_slider_rect(&host, true, &SliderId::LayerProperty { layer: levels_layer, key: key.into() })
+                .unwrap_or_else(|| panic!("missing reordered Levels slider {key}"));
+            double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [r.x + r.width * 0.37, r.y + r.height * 0.5]);
+            assert_eq!(filter_prop_value(&snap, key), expected, "Item 1 reversed order: {key} track double tap resets {key}");
+            for (sib, sib_val) in siblings {
+                assert_eq!(filter_prop_value(&snap, sib), sib_val, "Item 1 reversed order: {key} reset preserves sibling {sib}");
+            }
+        }
+        host.dismiss_transient(None);
+        set_all_levels(&mut s, &mut host, &mut snap, &mut t_ns);
+        let plot_r2 = find_levels_rect(&host).expect("reordered Levels plot rect");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, [plot_r2.x + plot_r2.width * 0.5, plot_r2.y + plot_r2.height * 0.5]);
+        assert_eq!(filter_prop_value(&snap, "black"), default_black, "Item 1 reversed order: plot resets black");
+        assert_eq!(filter_prop_value(&snap, "gamma"), default_gamma, "Item 1 reversed order: plot resets gamma");
+        assert_eq!(filter_prop_value(&snap, "white"), default_white, "Item 1 reversed order: plot resets white");
+
+        for (label, platform, host_vp, phone_bar) in [
+            ("gtk", Platform::Gtk, vp, false),
+            ("android-portrait", Platform::Android, [390.0, 844.0], true),
+        ] {
+            let (mut ws, mut whost, mut wsnap, mut wt) = preset_host(platform, layer_ui::WorkspacePreset::Painter, host_vp);
+            let mut setup = vec![
+                UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Filbert as u32 },
+                UiAction::SetToolSetting { id: "watercolor_tip".into(), value: f32::from(layer_core::WatercolorTip::Rigger as u8) },
+            ];
+            if phone_bar && !ws.command(CommandId::ShowToolSettingsBar).selected {
+                setup.insert(0, UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+            }
+            sync_host_at(&mut ws, &mut whost, &mut wsnap, &mut wt, host_vp, setup);
+            assert!(wsnap.controls.resolve_settings_bar_reset("watercolor_tip").is_some(), "Item 2 ({label}): watercolor_tip must publish a reset binding");
+            open_settings_drawer(&mut ws, &mut whost, &mut wsnap, &mut wt, host_vp);
+            let tip_label = drawer_row_label_pos(&mut whost, "watercolor_tip");
+            double_tap_at(&mut ws, &mut whost, &mut wsnap, &mut wt, host_vp, ResetInputDevice::Touch, tip_label);
+            let selected_tip = wsnap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+                .filter_map(|e| e.item.as_ref())
+                .find_map(|i| match &i.option {
+                    ToolOption::Choice { id: "watercolor_tip", items, .. } => items.iter().find(|it| it.selected).map(|it| it.action.clone()),
+                    _ => None,
+                });
+            assert_eq!(
+                selected_tip,
+                Some(UiAction::SetToolSetting { id: "watercolor_tip".into(), value: f32::from(layer_core::WatercolorTip::Filbert as u8) }),
+                "Item 2 ({label}): double-tapping Brush shape label restores Filbert",
+            );
+        }
+
+        let (mut is, mut ihost, mut isnap, mut it) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Painter, vp);
+        sync_host_at(&mut is, &mut ihost, &mut isnap, &mut it, vp, vec![
+            UiAction::Invoke { command: CommandId::Fill },
+            UiAction::SetToolSetting { id: "tolerance".into(), value: 0.65 },
+        ]);
+        open_settings_drawer(&mut is, &mut ihost, &mut isnap, &mut it, vp);
+        for (target_name, tol_pos) in [
+            ("track", {
+                let tol_r = find_slider_rect(&ihost, true, &SliderId::ToolSetting("tolerance")).expect("drawer tolerance slider");
+                [tol_r.x + tol_r.width * 0.65, tol_r.y + tol_r.height * 0.5]
+            }),
+            ("label", drawer_row_label_pos(&mut ihost, "tolerance")),
+        ] {
+            sync_host_at(&mut is, &mut ihost, &mut isnap, &mut it, vp, vec![
+                UiAction::SetToolSetting { id: "tolerance".into(), value: 0.65 },
+            ]);
+            open_settings_drawer(&mut is, &mut ihost, &mut isnap, &mut it, vp);
+            let cg_label = drawer_row_label_pos(&mut ihost, "close-gaps");
+            it += 1_000_000_000;
+            tap_once(&mut is, &mut ihost, &mut isnap, &mut it, vp, ResetInputDevice::Touch, tol_pos);
+            let after_tap1 = setting_value(&is, "tolerance");
+            it += 60_000_000;
+            let d2 = ihost.touch_event(91, ContactPhase::Down, tol_pos, vp, it);
+            let d2_actions: Vec<_> = d2.into_ui_actions().collect();
+            assert!(!d2_actions.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::DoubleTapReset { .. } })), "Item 3 ({target_name}): must not reset on second Down");
+            sync_host_at(&mut is, &mut ihost, &mut isnap, &mut it, vp, d2_actions);
+            it += 10_000_000;
+            let md = ihost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, cg_label, vp, it));
+            sync_host_at(&mut is, &mut ihost, &mut isnap, &mut it, vp, md.into_ui_actions().collect());
+            it += 10_000_000;
+            let u2 = ihost.touch_event(91, ContactPhase::Up, tol_pos, vp, it);
+            sync_host_at(&mut is, &mut ihost, &mut isnap, &mut it, vp, u2.into_ui_actions().collect());
+            it += 10_000_000;
+            let mc = ihost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, cg_label, vp, it));
+            sync_host_at(&mut is, &mut ihost, &mut isnap, &mut it, vp, mc.into_ui_actions().collect());
+            assert!(
+                (setting_value(&is, "tolerance") - after_tap1).abs() < 0.05 && (setting_value(&is, "tolerance") - 0.1).abs() > 0.2,
+                "Item 3 ({target_name}): interrupted touch pair must not reset Tolerance on lift, got {}", setting_value(&is, "tolerance"),
+            );
+        }
+
+        #[derive(Default)]
+        struct ReopenBoundsRenderer { bounds: Option<layer_core::Rect> }
+        impl layer_render::CanvasRenderer for ReopenBoundsRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+            fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn request_content_bounds(&mut self, _: layer_core::ContentBoundsRequest) -> Result<bool, Self::Error> {
+                self.bounds = Some(layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 500.0, y: 500.0 } });
+                Ok(true)
+            }
+            fn take_content_bounds(&mut self) -> Option<Result<layer_core::Rect, Self::Error>> { self.bounds.take().map(Ok) }
+        }
+        let photo_vp = [1600.0, 1000.0];
+        let (mut ps, mut phost, mut psnap, mut pt) = preset_host_with(
+            ReopenBoundsRenderer::default(), None, Platform::Gtk, layer_ui::WorkspacePreset::Photographer, photo_vp,
+        );
+        sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, vec![
+            UiAction::Invoke { command: CommandId::SelectAll },
+            UiAction::Invoke { command: CommandId::FillSelection },
+            UiAction::Invoke { command: CommandId::Deselect },
+            UiAction::Invoke { command: CommandId::ScaleRotate },
+            UiAction::Invoke { command: CommandId::TransformDistort },
+            UiAction::Invoke { command: CommandId::CancelTransform },
+            UiAction::Invoke { command: CommandId::ScaleRotate },
+        ]);
+        assert!(ps.command(CommandId::TransformDistort).selected, "Item 4: reopened transform starts in Distort");
+        let tile_rect = |host: &WorkspaceHost, cmd: CommandId| {
+            host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h)? {
+                (_, PanelPart::Action { action: UiAction::Control { input }, .. })
+                    if input.inner_action() == Some(&UiAction::Invoke { command: cmd }) => Some(*r),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing transform tile {cmd:?}"))
+        };
+        let dist_r = tile_rect(&phost, CommandId::TransformDistort);
+        double_tap_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, ResetInputDevice::Mouse, [dist_r.x + dist_r.width * 0.5, dist_r.y + dist_r.height * 0.5]);
+        assert!(ps.command(CommandId::TransformDistort).selected, "Item 4: double-tapping Distort on a Distort-started transform stays Distort");
+        let free_r = tile_rect(&phost, CommandId::TransformFree);
+        double_tap_at(&mut ps, &mut phost, &mut psnap, &mut pt, photo_vp, ResetInputDevice::Mouse, [free_r.x + free_r.width * 0.5, free_r.y + free_r.height * 0.5]);
+        assert!(ps.command(CommandId::TransformDistort).selected, "Item 4: double-tapping Free on a Distort-started transform resets to Distort");
+
+        sync_host_at(&mut is, &mut ihost, &mut isnap, &mut it, vp, vec![
+            UiAction::Invoke { command: CommandId::TonalSelect },
+            UiAction::Tonal { action: layer_ui::TonalAction::Preset { index: 4 } },
+        ]);
+        assert!(isnap.controls.resolve_settings_bar_reset("tonal").is_none(), "Item 6: non-Custom tonal publishes no tonal reset offer");
+        if let Err(err) = is.dispatch(UiAction::Tonal { action: layer_ui::TonalAction::ResetCustom }) {
+            assert!(!err.to_string().contains("Choose Custom tonal range first"), "Item 6: must not return new English error copy: {err}");
+        }
+    }
+
+    fn setup_phone_levels(vp: [f32; 2]) -> (Box<UiSession<TestRenderer>>, Box<WorkspaceHost>, Arc<UiSnapshot>, u64) {
+        let (s, host, mut snap, mut t) = preset_host(Platform::Android, layer_ui::WorkspacePreset::Painter, vp);
+        let (mut s, mut host) = (Box::new(s), Box::new(host));
+        let mut init = vec![UiAction::Effect { action: EffectAction::TryFilter { effect: "levels".into() } }];
+        if !s.command(CommandId::ShowToolSettingsBar).selected {
+            init.insert(0, UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+        }
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t, vp, init);
+        let layer = snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+            ToolOption::Levels(m) => Some(m.layer),
+            _ => None,
+        }).unwrap();
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![
+            UiAction::Effect { action: EffectAction::Set { layer, key: "black".into(), value: EffectValue::Number(0.25) } },
+        ]);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t, vp);
+        (s, host, snap, t)
+    }
+
+    fn setup_phone_fill(vp: [f32; 2]) -> (Box<UiSession<TestRenderer>>, Box<WorkspaceHost>, Arc<UiSnapshot>, u64) {
+        let (s, host, mut snap, mut t) = preset_host(Platform::Android, layer_ui::WorkspacePreset::Painter, vp);
+        let (mut s, mut host) = (Box::new(s), Box::new(host));
+        let mut init = vec![
+            UiAction::Invoke { command: CommandId::Fill },
+            UiAction::SetToolSetting { id: "tolerance".into(), value: 0.65 },
+        ];
+        if !s.command(CommandId::ShowToolSettingsBar).selected {
+            init.insert(0, UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+        }
+        sync_host_at(&mut s, &mut host, &mut snap, &mut t, vp, init);
+        open_settings_drawer(&mut s, &mut host, &mut snap, &mut t, vp);
+        (s, host, snap, t)
+    }
+
+    #[test]
+    fn settings_bar_reset_round3_landscape_levels_label_scroll_clean_cancel_and_interrupt() {
+        let is_reset = |a: &UiAction| matches!(a, UiAction::Control { input: layer_ui::ControlInput::DoubleTapReset { .. } });
+        let ms = 1_000_000u64;
+        let land = [844.0, 390.0];
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_levels(land);
+            let label = drawer_row_label_pos(&mut host, "black");
+            let scroll_key = host.latest_layout().scroll_bindings.iter()
+                .find(|(_, b)| b.max_scroll_y > 0.0 && b.viewport_rect.contains(label))
+                .map(|(k, _)| *k)
+                .expect("landscape Levels drawer list scroll binding");
+            t += 1_000 * ms;
+            let mut resets = 0usize;
+            for (id, phase, pos, dt) in [
+                (11, ContactPhase::Down, label, 0),
+                (11, ContactPhase::Up, label, 30),
+                (12, ContactPhase::Down, label, 60),
+                (12, ContactPhase::Move, [label[0], label[1] - 18.0], 16),
+                (12, ContactPhase::Move, [label[0], label[1] - 48.0], 16),
+                (12, ContactPhase::Move, [label[0], label[1] - 84.0], 16),
+                (12, ContactPhase::Up, [label[0], label[1] - 84.0], 16),
+            ] {
+                t += dt * ms;
+                let acts: Vec<_> = host.touch_event(id, phase, pos, land, t).into_ui_actions().collect();
+                resets += acts.iter().filter(|a| is_reset(a)).count();
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, acts);
+            }
+            assert_eq!(resets, 0, "landscape Black label tap+drag must emit 0 resets");
+            assert_eq!(filter_prop_value(&snap, "black"), EffectValue::Number(0.25), "landscape Black label tap+drag must preserve value");
+            assert!(host.scroll_offset(scroll_key) > 40.0, "landscape Black label tap+drag must scroll list, got {}", host.scroll_offset(scroll_key));
+        }
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_levels(land);
+            let label = drawer_row_label_pos(&mut host, "black");
+            t += 1_000 * ms;
+            let d1: Vec<_> = host.touch_event(21, ContactPhase::Down, label, land, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, d1);
+            t += 30 * ms;
+            let u1: Vec<_> = host.touch_event(21, ContactPhase::Up, label, land, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, u1);
+            t += 60 * ms;
+            let d2: Vec<_> = host.touch_event(22, ContactPhase::Down, label, land, t).into_ui_actions().collect();
+            assert_eq!(d2.iter().filter(|a| is_reset(a)).count(), 0, "landscape Black clean pair must not reset on Down");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, d2);
+            t += 40 * ms;
+            let u2: Vec<_> = host.touch_event(22, ContactPhase::Up, label, land, t).into_ui_actions().collect();
+            assert_eq!(u2.iter().filter(|a| is_reset(a)).count(), 1, "landscape Black clean pair must emit exactly 1 reset on Up");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, u2);
+            assert_eq!(filter_prop_value(&snap, "black"), EffectValue::Number(0.0), "landscape Black clean pair restores default");
+        }
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_levels(land);
+            let label = drawer_row_label_pos(&mut host, "black");
+            t += 1_000 * ms;
+            let d1: Vec<_> = host.touch_event(31, ContactPhase::Down, label, land, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, d1);
+            t += 30 * ms;
+            let u1: Vec<_> = host.touch_event(31, ContactPhase::Up, label, land, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, u1);
+            t += 60 * ms;
+            let d2: Vec<_> = host.touch_event(32, ContactPhase::Down, label, land, t).into_ui_actions().collect();
+            assert_eq!(d2.iter().filter(|a| is_reset(a)).count(), 0, "landscape Black cancel case must not reset on Down");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, d2);
+            t += 40 * ms;
+            let c2: Vec<_> = host.touch_event(32, ContactPhase::Cancel, label, land, t).into_ui_actions().collect();
+            assert_eq!(c2.iter().filter(|a| is_reset(a)).count(), 0, "landscape Black cancelled second contact must emit 0 resets");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, c2);
+            assert_eq!(filter_prop_value(&snap, "black"), EffectValue::Number(0.25));
+        }
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_levels(land);
+            let black_label = drawer_row_label_pos(&mut host, "black");
+            let gamma_label = drawer_row_label_pos(&mut host, "gamma");
+            t += 1_000 * ms;
+            let d1: Vec<_> = host.touch_event(41, ContactPhase::Down, black_label, land, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, d1);
+            t += 30 * ms;
+            let u1: Vec<_> = host.touch_event(41, ContactPhase::Up, black_label, land, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, u1);
+            t += 60 * ms;
+            let d2: Vec<_> = host.touch_event(42, ContactPhase::Down, black_label, land, t).into_ui_actions().collect();
+            assert_eq!(d2.iter().filter(|a| is_reset(a)).count(), 0, "landscape Black interruption must not reset on Down");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, d2);
+            t += 10 * ms;
+            let md: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, gamma_label, land, t)).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, md);
+            t += 10 * ms;
+            let u2: Vec<_> = host.touch_event(42, ContactPhase::Up, black_label, land, t).into_ui_actions().collect();
+            assert_eq!(u2.iter().filter(|a| is_reset(a)).count(), 0, "landscape Black interrupted pair must emit 0 resets on lift");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, u2);
+            t += 10 * ms;
+            let mc: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, gamma_label, land, t)).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, land, mc);
+            assert_eq!(filter_prop_value(&snap, "black"), EffectValue::Number(0.25));
+        }
+    }
+
+    #[test]
+    fn settings_bar_reset_round3_portrait_fill_label_sheet_clean_cancel_and_interrupt() {
+        let is_reset = |a: &UiAction| matches!(a, UiAction::Control { input: layer_ui::ControlInput::DoubleTapReset { .. } });
+        let is_dismiss = |a: &UiAction| matches!(a, UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { .. } });
+        let ms = 1_000_000u64;
+        let port = [390.0, 844.0];
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_fill(port);
+            let label = drawer_row_label_pos(&mut host, "tolerance");
+            t += 1_000 * ms;
+            let mut resets = 0usize;
+            let mut dismissed = false;
+            for (id, phase, pos, dt) in [
+                (51, ContactPhase::Down, label, 0),
+                (51, ContactPhase::Up, label, 30),
+                (52, ContactPhase::Down, label, 60),
+                (52, ContactPhase::Move, [label[0], label[1] + 18.0], 16),
+                (52, ContactPhase::Move, [label[0], label[1] + 48.0], 16),
+                (52, ContactPhase::Move, [label[0], label[1] + 84.0], 16),
+                (52, ContactPhase::Up, [label[0], label[1] + 84.0], 16),
+            ] {
+                t += dt * ms;
+                let acts: Vec<_> = host.touch_event(id, phase, pos, port, t).into_ui_actions().collect();
+                resets += acts.iter().filter(|a| is_reset(a)).count();
+                dismissed |= acts.iter().any(is_dismiss);
+                sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, acts);
+            }
+            assert_eq!(resets, 0, "portrait Fill Tolerance label tap+drag must emit 0 resets");
+            assert!(dismissed, "portrait Fill Tolerance label tap+drag down must drag and dismiss sheet");
+            assert!((setting_value(&s, "tolerance") - 0.65).abs() < 1e-3, "portrait Fill Tolerance label tap+drag must preserve value");
+        }
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_fill(port);
+            let label = drawer_row_label_pos(&mut host, "tolerance");
+            t += 1_000 * ms;
+            let d1: Vec<_> = host.touch_event(61, ContactPhase::Down, label, port, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, d1);
+            t += 30 * ms;
+            let u1: Vec<_> = host.touch_event(61, ContactPhase::Up, label, port, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, u1);
+            t += 60 * ms;
+            let d2: Vec<_> = host.touch_event(62, ContactPhase::Down, label, port, t).into_ui_actions().collect();
+            assert_eq!(d2.iter().filter(|a| is_reset(a)).count(), 0, "portrait Fill Tolerance clean pair must not reset on Down");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, d2);
+            t += 40 * ms;
+            let u2: Vec<_> = host.touch_event(62, ContactPhase::Up, label, port, t).into_ui_actions().collect();
+            assert_eq!(u2.iter().filter(|a| is_reset(a)).count(), 1, "portrait Fill Tolerance clean pair must emit exactly 1 reset on Up");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, u2);
+            assert!((setting_value(&s, "tolerance") - 0.1).abs() < 1e-3, "portrait Fill Tolerance clean pair restores default");
+        }
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_fill(port);
+            let label = drawer_row_label_pos(&mut host, "tolerance");
+            t += 1_000 * ms;
+            let d1: Vec<_> = host.touch_event(71, ContactPhase::Down, label, port, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, d1);
+            t += 30 * ms;
+            let u1: Vec<_> = host.touch_event(71, ContactPhase::Up, label, port, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, u1);
+            t += 60 * ms;
+            let d2: Vec<_> = host.touch_event(72, ContactPhase::Down, label, port, t).into_ui_actions().collect();
+            assert_eq!(d2.iter().filter(|a| is_reset(a)).count(), 0, "portrait Fill Tolerance cancel case must not reset on Down");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, d2);
+            t += 40 * ms;
+            let c2: Vec<_> = host.touch_event(72, ContactPhase::Cancel, label, port, t).into_ui_actions().collect();
+            assert_eq!(c2.iter().filter(|a| is_reset(a)).count(), 0, "portrait Fill Tolerance cancelled second contact must emit 0 resets");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, c2);
+            assert!((setting_value(&s, "tolerance") - 0.65).abs() < 1e-3);
+        }
+
+        {
+            let (mut s, mut host, mut snap, mut t) = setup_phone_fill(port);
+            let tol_label = drawer_row_label_pos(&mut host, "tolerance");
+            let cg_label = drawer_row_label_pos(&mut host, "close-gaps");
+            t += 1_000 * ms;
+            let d1: Vec<_> = host.touch_event(81, ContactPhase::Down, tol_label, port, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, d1);
+            t += 30 * ms;
+            let u1: Vec<_> = host.touch_event(81, ContactPhase::Up, tol_label, port, t).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, u1);
+            t += 60 * ms;
+            let d2: Vec<_> = host.touch_event(82, ContactPhase::Down, tol_label, port, t).into_ui_actions().collect();
+            assert_eq!(d2.iter().filter(|a| is_reset(a)).count(), 0, "portrait Fill Tolerance interruption must not reset on Down");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, d2);
+            t += 10 * ms;
+            let md: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, cg_label, port, t)).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, md);
+            t += 10 * ms;
+            let u2: Vec<_> = host.touch_event(82, ContactPhase::Up, tol_label, port, t).into_ui_actions().collect();
+            assert_eq!(u2.iter().filter(|a| is_reset(a)).count(), 0, "portrait Fill Tolerance interrupted pair must emit 0 resets on lift");
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, u2);
+            t += 10 * ms;
+            let mc: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, cg_label, port, t)).into_ui_actions().collect();
+            sync_host_at(&mut s, &mut host, &mut snap, &mut t, port, mc);
+            assert!((setting_value(&s, "tolerance") - 0.65).abs() < 1e-3);
         }
     }
 }

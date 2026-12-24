@@ -2669,7 +2669,7 @@ mod tests {
         let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
         let choice = |segmented: bool, icon: &'static str| layer_ui::ToolOption::Choice {
             id: "blend", label: "Blend".into(), segmented, labeled: true,
-            columns: None, beside: None, before: None, heading: None,
+            columns: None, beside: None, before: None, heading: None, reset: None,
             items: ["Normal", "Multiply"].into_iter().enumerate().map(|(i, label)| layer_ui::ToolSetItem {
                 enabled: true, disabled_reason: None, tooltip: None, label: label.into(), icon,
                 action: layer_ui::UiAction::Invoke { command: CommandId::Select }, tap_action: None,
@@ -2683,11 +2683,13 @@ mod tests {
             },
             checkable,
         };
-        let item = |option, icon| CanvasBarItem {
-            option, label: "".into(), accent: false, menu: None, icon, icon_only: false, separated: false,
-            setting: Some(layer_ui::CanvasBarSetting {
+        let item = |option, icon| {
+            let mut item = CanvasBarItem::plain(option, "".into());
+            item.icon = icon;
+            item.setting = Some(layer_ui::CanvasBarSetting {
                 id: "blend".into(), face: layer_ui::CanvasBarFace::ChoiceWord, row: layer_ui::CanvasBarRow::Bottom, dot_roles: Vec::new(),
-            }),
+            });
+            item
         };
         let measure = |option: &layer_ui::ToolOption, icon, toolbar, theme: &CapyTheme| measure_option_width(&OptionWidthSpec {
             option, face: Some(layer_ui::CanvasBarFace::ChoiceWord), icon, icon_only: false, label: "",
@@ -2737,20 +2739,16 @@ mod tests {
             }
             b
         };
-        let mk_item = |id: &str, face, option, label: &str| CanvasBarItem {
-            option,
-            label: label.into(),
-            accent: false,
-            menu: None,
-            icon: None,
-            icon_only: matches!(face, layer_ui::CanvasBarFace::ToneStrip),
-            separated: false,
-            setting: Some(layer_ui::CanvasBarSetting {
+        let mk_item = |id: &str, face, option, label: &str| {
+            let mut item = CanvasBarItem::plain(option, label.into());
+            item.icon_only = matches!(face, layer_ui::CanvasBarFace::ToneStrip);
+            item.setting = Some(layer_ui::CanvasBarSetting {
                 id: id.into(),
                 face,
                 row: layer_ui::CanvasBarRow::Bottom,
                 dot_roles: Vec::new(),
-            }),
+            });
+            item
         };
         let short_range = mk_item(
             "tonal",
@@ -2799,6 +2797,7 @@ mod tests {
                     beside: None,
                     before: None,
                     heading: None,
+                    reset: None,
                     items,
                 },
                 "Tones",

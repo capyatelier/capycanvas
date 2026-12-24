@@ -7744,3 +7744,281 @@ fn sibling_live_clips_do_not_erase_declared_motion_damage() {
     assert_eq!(assembly.declared_translations[1].damage, inner_a);
     assert_eq!(assembly.damage, vec![Rect::new(10.0, 10.0, 80.0, 80.0)]);
 }
+
+#[test]
+fn control_tap_with_drag_or_scroll_offers_defers_touch_double_tap_to_release() {
+    use crate::*;
+    struct TwoControls;
+    impl Component for TwoControls {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (u8, PointerPhase, u8);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            match *target {
+                1 => LeafOffers::gestures(GestureOffers::TAP | GestureOffers::drag(DragClaim::Horizontal)).with_tap(TapBinding::CONTROL),
+                _ => LeafOffers::gestures(GestureOffers::TAP).with_tap(TapBinding::CONTROL),
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(Rect::new(0.0, 0.0, 100.0, 40.0), None, 1);
+            paint.hit_raw(Rect::new(0.0, 60.0, 100.0, 40.0), None, 2);
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            let target = hit.map_or(0, |h| h.target);
+            if ev.is_double_click() {
+                return Update::intent((target, ev.phase, ev.click_count())).with_release();
+            }
+            match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(TwoControls);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let hits = assembly.hits;
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut send = |source, phase, pos, t| {
+        let ev = PointerEvent::from_source(source, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+    };
+    let t1 = PointerSource::Touch { id: 1 };
+    let t2 = PointerSource::Touch { id: 2 };
+    assert!(send(t1, PointerPhase::Down, [50.0, 20.0], 100 * ms).is_empty());
+    assert!(send(t1, PointerPhase::Up, [50.0, 20.0], 115 * ms).is_empty());
+    assert!(send(t2, PointerPhase::Down, [50.0, 20.0], 175 * ms).is_empty(), "drag-capable control defers touch double-tap to release");
+    assert_eq!(send(t2, PointerPhase::Up, [50.0, 20.0], 190 * ms), vec![(1, PointerPhase::Up, 2)]);
+
+    assert!(send(t1, PointerPhase::Down, [50.0, 20.0], 1_000 * ms).is_empty());
+    assert!(send(t1, PointerPhase::Up, [50.0, 20.0], 1_015 * ms).is_empty());
+    assert!(send(t2, PointerPhase::Down, [50.0, 20.0], 1_075 * ms).is_empty());
+    assert!(send(t2, PointerPhase::Move, [90.0, 20.0], 1_090 * ms).is_empty());
+    assert!(send(t2, PointerPhase::Up, [90.0, 20.0], 1_105 * ms).is_empty(), "second touch press that drags never double-taps");
+
+    assert!(send(t1, PointerPhase::Down, [50.0, 80.0], 2_000 * ms).is_empty());
+    assert!(send(t1, PointerPhase::Up, [50.0, 80.0], 2_015 * ms).is_empty());
+    assert_eq!(send(t2, PointerPhase::Down, [50.0, 80.0], 2_075 * ms), vec![(2, PointerPhase::Down, 2)], "non-drag tap control keeps UpToDown");
+    assert!(send(t2, PointerPhase::Up, [50.0, 80.0], 2_090 * ms).is_empty());
+}
+
+#[test]
+fn yielding_or_scrollable_child_defers_touch_double_tap_to_release_even_with_tooltip_hold() {
+    use crate::hit::{HitEntry, HitTargeting, ScrollViewportMark as M};
+    use crate::*;
+    const VP_TARGET: u8 = 1;
+    const YIELD_LABEL: u8 = 2;
+    const TOOLTIP_YIELD_LABEL: u8 = 3;
+    const PLAIN_IN_SCROLL: u8 = 4;
+    const STANDALONE_TAP: u8 = 5;
+    const SCROLL_KEY: crate::widget::scrollbar::ScrollAreaKey = crate::widget::scrollbar::ScrollAreaKey(77);
+
+    struct ScrollAndLabels {
+        scroll: ScrollView,
+    }
+    impl Component for ScrollAndLabels {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (u8, PointerPhase, u8);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = crate::widget::scrollbar::ScrollBinding;
+        fn key(&self) -> u8 { 1 }
+        fn holds_for_tooltip(_: &Self::EventCtx<'_>, target: &u8) -> bool { *target == TOOLTIP_YIELD_LABEL }
+        fn scroll_area(ctx: &Self::EventCtx<'_>, target: &u8) -> Option<crate::widget::scrollbar::ScrollBinding> {
+            (*target == VP_TARGET).then_some(*ctx)
+        }
+        fn scroll_view<'a>(&'a mut self, _: &mut Self::EventCtx<'_>, target: &u8) -> Option<&'a mut ScrollView> {
+            (*target == VP_TARGET).then_some(&mut self.scroll)
+        }
+        fn gesture_offers(_: &Self::EventCtx<'_>, target: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            match *target {
+                YIELD_LABEL | TOOLTIP_YIELD_LABEL => LeafOffers::gestures(GestureOffers::TAP_YIELDING_DRAGS).with_tap(TapBinding::CONTROL),
+                PLAIN_IN_SCROLL | STANDALONE_TAP => LeafOffers::gestures(GestureOffers::TAP).with_tap(TapBinding::CONTROL),
+                _ => LeafOffers::NONE,
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut Self::EventCtx<'_>, hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            let target = hit.map_or(0, |h| h.target);
+            if ev.is_double_click() {
+                return Update::intent((target, ev.phase, ev.click_count())).with_release();
+            }
+            match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+    let vp = [200.0, 260.0];
+    let ms = 1_000_000u64;
+    let mut tree = ctk_scene::ScrollTree::default();
+    let scroll_id = tree.push(ctk_scene::ScrollNode {
+        offset: ctk_scene::SyncedScrollOffset::new([0.0, 0.0]),
+        content_size: ctk_scene::Size::new(200.0, 420.0),
+        viewport_size: ctk_scene::Size::new(200.0, 180.0),
+        transform: ctk_scene::TransformId::ROOT,
+    });
+    let binding = crate::widget::scrollbar::ScrollBinding {
+        built_offset_y: 0.0,
+        scroll_id,
+        transform_id: ctk_scene::TransformId::ROOT,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 180.0),
+        max_scroll_y: 240.0,
+        axis: GestureAxis::Vertical,
+    };
+    let mk = |parent, rect, sid, mark, target| HitEntry {
+        parent, rect, radii: ctk_scene::Radii::ZERO, mask: None, window_part: None,
+        pointer_filter: ctk_scene::HitPointerFilter::All, exclusive_touch: false,
+        shape: ctk_scene::ShapeKind::Squircle, cursor: ctk_scene::CursorIcon::Default.into(),
+        opaque: true, scroll_id: sid, scroll_viewport: mark, targeting: HitTargeting::Any, target,
+    };
+    let entries = vec![
+        mk(None, Rect::new(0.0, 0.0, 200.0, 180.0), Some(scroll_id), M::Overflowing, VP_TARGET),
+        mk(Some(0), Rect::new(0.0, 0.0, 200.0, 50.0), Some(scroll_id), M::None, YIELD_LABEL),
+        mk(Some(0), Rect::new(0.0, 60.0, 200.0, 50.0), Some(scroll_id), M::None, TOOLTIP_YIELD_LABEL),
+        mk(Some(0), Rect::new(0.0, 120.0, 200.0, 50.0), Some(scroll_id), M::None, PLAIN_IN_SCROLL),
+        mk(None, Rect::new(0.0, 200.0, 200.0, 50.0), None, M::None, STANDALONE_TAP),
+    ];
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 1);
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(ScrollAndLabels { scroll: ScrollView::new(SCROLL_KEY) });
+    let mut shell: WindowShell<(), crate::widget::scrollbar::ScrollBinding, u8, u8> =
+        WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut send = |source, phase, pos, t| {
+        let ev = PointerEvent::from_source(source, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| binding).intents_vec()
+    };
+    let t1 = PointerSource::Touch { id: 1 };
+    let t2 = PointerSource::Touch { id: 2 };
+    for (idx, (target, y)) in [(YIELD_LABEL, 25.0), (TOOLTIP_YIELD_LABEL, 85.0), (PLAIN_IN_SCROLL, 145.0)].into_iter().enumerate() {
+        let base = (idx as u64 + 1) * 5_000 * ms;
+        assert!(send(t1, PointerPhase::Down, [60.0, y], base).is_empty());
+        assert!(send(t1, PointerPhase::Up, [60.0, y], base + 20 * ms).is_empty());
+        assert!(send(t2, PointerPhase::Down, [60.0, y], base + 80 * ms).is_empty(), "target {target}: defers touch double-tap to release");
+        assert!(send(t2, PointerPhase::Move, [60.0, y - 40.0], base + 100 * ms).is_empty());
+        assert!(send(t2, PointerPhase::Up, [60.0, y - 40.0], base + 120 * ms).is_empty(), "target {target}: vertical drag scrolls instead of double-tapping");
+
+        let clean = base + 2_000 * ms;
+        assert!(send(t1, PointerPhase::Down, [60.0, y], clean).is_empty());
+        assert!(send(t1, PointerPhase::Up, [60.0, y], clean + 20 * ms).is_empty());
+        assert!(send(t2, PointerPhase::Down, [60.0, y], clean + 80 * ms).is_empty(), "target {target}: clean pair does not fire on Down");
+        assert_eq!(send(t2, PointerPhase::Up, [60.0, y], clean + 100 * ms), vec![(target, PointerPhase::Up, 2)], "target {target}: clean pair fires once on Up");
+
+        let cancel = base + 3_500 * ms;
+        assert!(send(t1, PointerPhase::Down, [60.0, y], cancel).is_empty());
+        assert!(send(t1, PointerPhase::Up, [60.0, y], cancel + 20 * ms).is_empty());
+        assert!(send(t2, PointerPhase::Down, [60.0, y], cancel + 80 * ms).is_empty());
+        assert!(send(t2, PointerPhase::Cancel, [60.0, y], cancel + 100 * ms).is_empty(), "target {target}: cancelled second contact never fires");
+    }
+    assert!(send(t1, PointerPhase::Down, [60.0, 225.0], 30_000 * ms).is_empty());
+    assert!(send(t1, PointerPhase::Up, [60.0, 225.0], 30_020 * ms).is_empty());
+    assert_eq!(send(t2, PointerPhase::Down, [60.0, 225.0], 30_080 * ms), vec![(STANDALONE_TAP, PointerPhase::Down, 2)], "plain tap-only control outside scroll keeps UpToDown");
+    assert!(send(t2, PointerPhase::Up, [60.0, 225.0], 30_100 * ms).is_empty());
+}
+
+#[test]
+fn plain_tap_child_under_multi_tap_only_parent_in_fitting_viewport_keeps_up_to_down() {
+    use crate::hit::{HitEntry, HitTargeting, ScrollViewportMark as M};
+    use crate::*;
+    const VP_TARGET: u8 = 1;
+    const MULTI_TAP_PARENT: u8 = 2;
+    const PLAIN_CHILD: u8 = 3;
+    const SCROLL_KEY: crate::widget::scrollbar::ScrollAreaKey = crate::widget::scrollbar::ScrollAreaKey(78);
+
+    struct MultiTapParentWithChild {
+        scroll: ScrollView,
+    }
+    impl Component for MultiTapParentWithChild {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (u8, PointerPhase, u8);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = crate::widget::scrollbar::ScrollBinding;
+        fn key(&self) -> u8 { 1 }
+        fn scroll_area(ctx: &Self::EventCtx<'_>, target: &u8) -> Option<crate::widget::scrollbar::ScrollBinding> {
+            (*target == VP_TARGET).then_some(*ctx)
+        }
+        fn scroll_view<'a>(&'a mut self, _: &mut Self::EventCtx<'_>, target: &u8) -> Option<&'a mut ScrollView> {
+            (*target == VP_TARGET).then_some(&mut self.scroll)
+        }
+        fn gesture_offers(_: &Self::EventCtx<'_>, target: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            match *target {
+                MULTI_TAP_PARENT => GestureOffers::MULTI_TAP.into(),
+                PLAIN_CHILD => LeafOffers::gestures(GestureOffers::TAP).with_tap(TapBinding::CONTROL),
+                _ => LeafOffers::NONE,
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut Self::EventCtx<'_>, hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            let target = hit.map_or(0, |h| h.target);
+            if ev.is_double_click() {
+                return Update::intent((target, ev.phase, ev.click_count())).with_release();
+            }
+            match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let mut tree = ctk_scene::ScrollTree::default();
+    let scroll_id = tree.push(ctk_scene::ScrollNode {
+        offset: ctk_scene::SyncedScrollOffset::new([0.0, 0.0]),
+        content_size: ctk_scene::Size::new(200.0, 180.0),
+        viewport_size: ctk_scene::Size::new(200.0, 180.0),
+        transform: ctk_scene::TransformId::ROOT,
+    });
+    let binding = crate::widget::scrollbar::ScrollBinding {
+        built_offset_y: 0.0,
+        scroll_id,
+        transform_id: ctk_scene::TransformId::ROOT,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 180.0),
+        max_scroll_y: 0.0,
+        axis: GestureAxis::Vertical,
+    };
+    let mk = |parent, rect, sid, mark, target| HitEntry {
+        parent, rect, radii: ctk_scene::Radii::ZERO, mask: None, window_part: None,
+        pointer_filter: ctk_scene::HitPointerFilter::All, exclusive_touch: false,
+        shape: ctk_scene::ShapeKind::Squircle, cursor: ctk_scene::CursorIcon::Default.into(),
+        opaque: true, scroll_id: sid, scroll_viewport: mark, targeting: HitTargeting::Any, target,
+    };
+    let entries = vec![
+        mk(None, Rect::new(0.0, 0.0, 200.0, 180.0), Some(scroll_id), M::Fitting, VP_TARGET),
+        mk(Some(0), Rect::new(0.0, 0.0, 200.0, 120.0), Some(scroll_id), M::None, MULTI_TAP_PARENT),
+        mk(Some(1), Rect::new(10.0, 10.0, 180.0, 50.0), Some(scroll_id), M::None, PLAIN_CHILD),
+    ];
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 1);
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(MultiTapParentWithChild { scroll: ScrollView::new(SCROLL_KEY) });
+    let mut shell: WindowShell<(), crate::widget::scrollbar::ScrollBinding, u8, u8> =
+        WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut send = |source, phase, pos, t| {
+        let ev = PointerEvent::from_source(source, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| binding).intents_vec()
+    };
+    let t1 = PointerSource::Touch { id: 1 };
+    let t2 = PointerSource::Touch { id: 2 };
+    assert!(send(t1, PointerPhase::Down, [60.0, 35.0], 1_000 * ms).is_empty());
+    assert!(send(t1, PointerPhase::Up, [60.0, 35.0], 1_020 * ms).is_empty());
+    assert_eq!(
+        send(t2, PointerPhase::Down, [60.0, 35.0], 1_080 * ms),
+        vec![(PLAIN_CHILD, PointerPhase::Down, 2)],
+        "plain TAP child under MULTI_TAP-only parent in fitting viewport keeps UpToDown",
+    );
+    assert!(send(t2, PointerPhase::Up, [60.0, 35.0], 1_100 * ms).is_empty());
+}

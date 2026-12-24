@@ -34,6 +34,7 @@ pub(crate) enum MountedParts {
 pub(crate) struct MountedPanelParts {
     pub hits: PartTable<PanelPart, PanelPartKey>,
     pub a11y: HashMap<NodeId, A11yBinding>,
+    pub bar_resets: HashMap<u64, layer_ui::SettingResetBinding>,
 }
 
 pub(crate) type ScenePartBuilder = MountedPartBuilder<MountedParts>;
@@ -47,7 +48,7 @@ impl MountedParts {
     }
     pub(crate) fn take_panel(builder: &ScenePartBuilder, m: MountId) -> MountedPanelParts {
         match builder.take_unique(m) {
-            Some(MountedParts::Panel(_, mut t)) => { t.hits.clear(); t.a11y.clear(); t }
+            Some(MountedParts::Panel(_, mut t)) => { t.hits.clear(); t.a11y.clear(); t.bar_resets.clear(); t }
             _ => MountedPanelParts::default(),
         }
     }
@@ -271,6 +272,18 @@ impl ScenePartTables {
     pub(crate) fn panel_hit(&self, mount: MountId, key: &PanelPartKey) -> Option<LocalHit> {
         match self.0.get(&mount)?.as_ref() {
             MountedParts::Panel(_, parts) => parts.hits.lookup_keyed(mount, key),
+            _ => None,
+        }
+    }
+    pub(crate) fn bar_reset(&self, hit: LocalHit) -> Option<layer_ui::SettingResetBinding> {
+        match self.0.get(&hit.mount)?.as_ref() {
+            MountedParts::Panel(_, parts) => parts.bar_resets.get(&hit.part_key).copied(),
+            _ => None,
+        }
+    }
+    pub(crate) fn bar_reset_for_key(&self, mount: MountId, key: &PanelPartKey) -> Option<layer_ui::SettingResetBinding> {
+        match self.0.get(&mount)?.as_ref() {
+            MountedParts::Panel(_, parts) => parts.bar_resets.get(&key.token()).copied(),
             _ => None,
         }
     }

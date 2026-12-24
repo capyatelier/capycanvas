@@ -2290,7 +2290,7 @@ mod tests {
         let loc = Localizer::shared(layer_ui::UiLanguage::English);
         let choice = ToolOption::Choice {
             id: "brush", label: "Brush".into(), segmented: false, labeled: true,
-            columns: None, beside: None, before: None, heading: None,
+            columns: None, beside: None, before: None, heading: None, reset: None,
             items: vec![ToolSetItem {
                 enabled: true, disabled_reason: None, tooltip: None, label: "A very long handwritten brush preset name".into(),
                 icon: "pen", action: layer_ui::UiAction::Invoke { command: layer_ui::CommandId::Pen },
@@ -3236,7 +3236,7 @@ mod tests {
         };
         let modes = ToolOption::Choice {
             id: "selection-mode", label: "Mode".into(), segmented: true, labeled: true,
-            columns: None, beside: None, before: None, heading: None,
+            columns: None, beside: None, before: None, heading: None, reset: None,
             items: vec![
                 item("Replace", "select-replace", true),
                 item("Add", "select-add", false),
@@ -3252,12 +3252,12 @@ mod tests {
 
         let source = ToolOption::Choice {
             id: "selection-source", label: "Lines From".into(), segmented: true, labeled: true,
-            columns: None, beside: None, before: None, heading: None,
+            columns: None, beside: None, before: None, heading: None, reset: None,
             items: vec![item("Ref", "reference", true), item("Vis", "eye", false), item("Edit", "layers", false)],
         };
         let close_gaps = ToolOption::Choice {
             id: "close-gaps", label: "Close Gaps".into(), segmented: true, labeled: true,
-            columns: None, beside: None, before: None, heading: None,
+            columns: None, beside: None, before: None, heading: None, reset: None,
             items: vec![item("Auto", "close-gap", true), item("Off", "close-gap", false)],
         };
 
@@ -3286,7 +3286,7 @@ mod tests {
 
         let zoom_click = ToolOption::Choice {
             id: "zoom-click", label: "Click".into(), segmented: true, labeled: true,
-            columns: None, beside: None, before: None, heading: None,
+            columns: None, beside: None, before: None, heading: None, reset: None,
             items: vec![item("In", "zoom-in", true), item("Out", "zoom-out", false)],
         };
         let small_rect = Rect::new(0.0, 0.0, 1400.0, 36.0);
@@ -3341,12 +3341,12 @@ mod tests {
             ToolOption::Range { id: "range", label: "Range".into(), bounds: [range_lo, range_hi] },
             ToolOption::Choice {
                 id: "blend", label: "Blend".into(), segmented: false, labeled: true,
-                columns: None, beside: None, before: None, heading: None,
+                columns: None, beside: None, before: None, heading: None, reset: None,
                 items: vec![choice_item("Normal", true), choice_item("Multiply", false)],
             },
             ToolOption::Choice {
                 id: "zoom-click", label: "Click".into(), segmented: true, labeled: true,
-                columns: None, beside: None, before: None, heading: None,
+                columns: None, beside: None, before: None, heading: None, reset: None,
                 items: vec![choice_item("In", true), choice_item("Out", false)],
             },
             ToolOption::Checklist {

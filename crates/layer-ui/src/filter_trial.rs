@@ -109,6 +109,7 @@ pub(crate) struct FilterTrial {
     pub properties: LayerPropertiesView,
     pub properties_generation: u64,
     pub bw_channel: u8,
+    pub initial_scope: Option<FilterScope>,
     pub handle_drag: Option<filter_handles::FilterHandleDrag>,
 }
 
@@ -444,6 +445,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.filter_trial_serial = self.filter_trial_serial.wrapping_add(1).max(1);
         self.filter_trial_plan_generation = self.filter_trial_plan_generation.wrapping_add(1).max(1);
         let has_mask = plan.has_mask();
+        let initial_scope = plan.scope;
         self.filter_trial = Some(FilterTrial {
             serial: self.filter_trial_serial,
             plan_generation: self.filter_trial_plan_generation,
@@ -456,6 +458,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             properties: LayerPropertiesView::default(),
             properties_generation: 0,
             bw_channel: 0,
+            initial_scope,
             handle_drag: None,
         });
         self.refresh_trial_properties();

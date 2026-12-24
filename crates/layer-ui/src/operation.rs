@@ -192,6 +192,7 @@ struct Transaction {
     select_points: bool,
     split: Option<WarpSplit>,
     mode: TransformMode,
+    start_mode: TransformMode,
     perspective: bool,
     start: Geometry,
     source: Rect,
@@ -224,6 +225,8 @@ pub(super) struct Operation {
     pub changed: bool,
 }
 impl Operation {
+    pub(super) const DEFAULT_PERSPECTIVE: bool = false;
+    pub(super) fn start_mode(&self) -> Option<TransformMode> { self.current.as_ref().map(|t| t.start_mode) }
     /// A transform or crop session is open. A Move drag of selected pixels
     /// is part of its contact instead.
     pub fn active(&self) -> bool {
@@ -481,15 +484,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.tool = LayerCanvasTool::Transform;
         self.layer_interaction.changed = true;
         self.update_transform()?;
-        if let Some(mode) = self.tools.transform_mode.filter(|&m| m != TransformMode::Free)
-            && self.set_transform_mode(mode).is_err()
-        {
-            let _ = self.set_transform_mode(TransformMode::Free);
+        let mut changed_mode = false;
+        if let Some(mode) = self.tools.transform_mode.filter(|&m| m != TransformMode::Free) {
+            changed_mode = true;
+            if self.set_transform_mode(mode).is_err() {
+                let _ = self.set_transform_mode(TransformMode::Free);
+            }
         }
         if let Some(t) = &mut self.operation.current {
+            t.start_mode = t.mode;
             let initial = t.capture_step();
             t.steps.seed(initial);
         }
+        if changed_mode { self.refresh_tools(); }
         Ok(())
     }
     /// Why a Move drag cannot move the active layer, or with a selection its
@@ -854,6 +861,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && p.transform.fits_source_pages(p.transform.read_source(p.selection.as_ref(), pages, extent), Rect::from_extent(extent))
         })
     }
+    pub(super) fn transform_default_value(&self, id: &str) -> Option<f32> {
+        let t = self.operation.current.as_ref().filter(|t| t.mode != TransformMode::Warp)?;
+        let pose = Pose::identity();
+        let position = t.basis.map(t.start_reference_point());
+        Some(match id {
+            "transform_x" => position.x,
+            "transform_y" => position.y,
+            "transform_width" => pose.scale[0],
+            "transform_height" => pose.scale[1],
+            "transform_angle" => pose.angle,
+            "transform_skew" => pose.shear.atan(),
+            _ => return None,
+        })
+    }
     pub(super) fn transform_controls(&self) -> Vec<tool_settings::ToolSetting> {
         let localizer = self.localization();
         let Some(t) = self.operation.current.as_ref().filter(|t| t.mode != TransformMode::Warp) else {
@@ -1108,7 +1129,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn transform_extra(&self) -> Vec<ToolOption> {
         let Some(t) = self.operation.current.as_ref().filter(|t| !t.pixel_move && !t.layer_move && t.mode != TransformMode::Warp) else { return Vec::new(); };
         vec![ToolOption::Choice { id: "transform-reference", label: self.localization().text(MessageId::TOOLS_TRANSFORM_REFERENCE),
-            segmented: true, labeled: false, columns: Some(3), beside: Some("transform_x"), before: None, heading: None, items: CanvasAnchor::ALL.into_iter().map(|reference| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
+            segmented: true, labeled: false, columns: Some(3), beside: Some("transform_x"), before: None, heading: None,
+            reset: CanvasAnchor::ALL.iter().position(|&r| r == CanvasAnchor::default()).map(crate::ChoiceReset::Item),
+            items: CanvasAnchor::ALL.into_iter().map(|reference| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
                 label: reference.localized_label(self.localization()),
                 icon: "ellipse-fill", preview: None, selected: t.reference == reference,
                 action: UiAction::TransformReference { reference }, tap_action: None, changed: false,
@@ -1612,6 +1635,7 @@ impl Transaction {
     }
     fn new(serial: u64, resolved: ResolvedTransform, selection: Option<Selection>, revision: u64, basis: Affine, bounds: Rect, pose: Pose) -> Self {
         let geometry = Geometry { pose, exact_affine: None, inner: None, mesh: None, frame: bounds, pivot: center(bounds), interpolation: None, nodes: BTreeSet::new() };
+        let mode = TransformMode::Free;
         Self {
             placement: None,
             previous: LayerCanvasTool::Move,
@@ -1630,8 +1654,9 @@ impl Transaction {
             node: None,
             select_points: false,
             split: None,
-            mode: TransformMode::Free,
-            perspective: false,
+            mode,
+            start_mode: mode,
+            perspective: Operation::DEFAULT_PERSPECTIVE,
             start: geometry,
             source: bounds,
             drag: None,
@@ -1639,7 +1664,7 @@ impl Transaction {
             pixel_move: false,
             layer_move: false,
             keep_source: false,
-            reference: CanvasAnchor::Center,
+            reference: CanvasAnchor::default(),
             steps: super::transform_steps::Steps::default(),
         }
     }
@@ -1653,11 +1678,18 @@ impl Transaction {
     fn keep_pivot(&mut self, position: Point) {
         self.geometry.pose.offset = add(self.geometry.pose.offset, sub(position, self.pivot()));
     }
-    fn reference_point(&self) -> Point {
+    fn reference_point_for(&self, corners: [Point; 4]) -> Point {
         let [x, y] = self.reference.cell().map(|v| v as f32 * 0.5);
-        let q = self.corners();
         let mix = |a: Point, b: Point, v: f32| Point { x: a.x + (b.x - a.x) * v, y: a.y + (b.y - a.y) * v };
-        mix(mix(q[0], q[1], x), mix(q[3], q[2], x), y)
+        mix(mix(corners[0], corners[1], x), mix(corners[3], corners[2], x), y)
+    }
+    fn reference_point(&self) -> Point { self.reference_point_for(self.corners()) }
+    fn start_reference_point(&self) -> Point {
+        let corners = match self.mode {
+            TransformMode::Free => [0, 2, 4, 6].map(|i| local_handle(self.geometry.frame, HANDLES[i])),
+            TransformMode::Distort | TransformMode::Warp => quad_of(self.outer_bounds(), self.geometry.inner, Affine::default()),
+        };
+        self.reference_point_for(corners)
     }
     fn outer_bounds(&self) -> Rect {
         self.mapped_mesh().map_or(self.bounds, |mesh| mesh.bounds())

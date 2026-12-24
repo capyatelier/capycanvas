@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TonalAction {
     Preset { index: usize },
+    ResetCustom,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,10 +126,11 @@ impl TonalOptions {
         controls
     }
     pub fn reset_value(&self, id: &str) -> Result<f32, String> {
+        let d = Self::default();
         match id {
-            "tonal_softness" => Ok(1.),
-            "tonal_lower" => Ok((-3.5f32).min(self.custom[1])),
-            "tonal_upper" => Ok((-1.5f32).max(self.custom[0])),
+            "tonal_softness" => Ok(d.softness),
+            "tonal_lower" => Ok(d.custom[0].min(self.custom[1])),
+            "tonal_upper" => Ok(d.custom[1].max(self.custom[0])),
             _ => Err("Unknown tonal setting".into()),
         }
     }
@@ -303,13 +305,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.tonal_active() {
             return Err("Choose Tonal range first".into());
         }
-        let TonalAction::Preset { index } = action;
-        if !TonalOptions::choices(self.engine.document().composition().color.depth.is_float())
-            .any(|(id, ..)| id == index) {
-            return Err("Unknown tone".into());
+        match action {
+            TonalAction::Preset { index } => {
+                if !TonalOptions::choices(self.engine.document().composition().color.depth.is_float())
+                    .any(|(id, ..)| id == index) {
+                    return Err("Unknown tone".into());
+                }
+                self.cancel_tonal();
+                self.selection_tools.options.tonal.tone = index;
+            }
+            TonalAction::ResetCustom => {
+                if self.selection_tools.options.tonal.tone != 7 {
+                    return Err("This setting is not used by the selected tool".into());
+                }
+                self.cancel_tonal();
+                self.selection_tools.options.tonal.custom = TonalOptions::default().custom;
+            }
         }
-        self.cancel_tonal();
-        self.selection_tools.options.tonal.tone = index;
         self.queue_tonal(None)?;
         self.refresh_tools();
         Ok(())
@@ -370,14 +382,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.tonal_active() {
             return Vec::new();
         }
+        let choices: Vec<_> = TonalOptions::choices(self.engine.document().composition().color.depth.is_float()).collect();
+        let def_tone = TonalOptions::default().tone;
+        let reset = choices.iter().position(|&(index, ..)| index == def_tone).map(crate::ChoiceReset::Item);
         vec![ToolOption::Choice {
             id: "tonal-tones",
             label: self.localization().text(MessageId::TOOL_TONAL_TONES),
             segmented: true, labeled: true,
             columns: None,
             beside: None,
-            before: None, heading: None,
-            items: TonalOptions::choices(self.engine.document().composition().color.depth.is_float())
+            before: None, heading: None, reset,
+            items: choices.into_iter()
                 .map(|(index, label, icon)| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
                     label: self.localization().text(label),
                     icon,

@@ -129,7 +129,7 @@ impl ToolPanelRow {
 
 impl UiState {
     fn choice_reset(&self, id: &str) -> Option<ToolPanelReset> {
-        let id = if id == ToolActionGroup::ColorMixing.id() { crate::tool_settings::COLOR_MIXING } else { id };
+        let id = crate::brush_settings::choice_setting_id(id);
         self.changed_choices.iter().find(|(choice, ..)| *choice == id)
             .map(|(_, tooltip, action)| ToolPanelReset { tooltip: tooltip.clone(), action: action.clone() })
     }

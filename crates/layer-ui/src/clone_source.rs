@@ -40,6 +40,13 @@ pub(super) struct SourceDrag {
 
 pub(super) fn clone_disc_contains(c: Point, r: f32, p: Point) -> bool { (p.x - c.x).hypot(p.y - c.y) <= r }
 
+pub(crate) fn retouch_source_command(source: RetouchSource) -> CommandId {
+    match source {
+        RetouchSource::References => CommandId::SelectionReference,
+        RetouchSource::Editing => CommandId::SelectionEditing,
+    }
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     /// A retouching tool paints with the pen.
     pub(super) fn retouching(&self) -> bool {
@@ -200,7 +207,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 CommandId::CloneSourceArm,
             ]
         };
-        commands.iter().map(|&command| tool_settings::ToolSettingAction { command, checkable: command.is_toggle() }).collect()
+        let def_source = retouch_source_command(RetouchSource::default());
+        commands.iter().map(|&command| tool_settings::ToolSettingAction::new(command, command.is_toggle()).with_default(command == def_source)).collect()
     }
 
     pub(super) fn clone_command_enabled(&self, command: CommandId) -> bool {
@@ -215,8 +223,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::CloneFlipHorizontal => self.engine.clone_source().flip[0],
             CommandId::CloneFlipVertical => self.engine.clone_source().flip[1],
             CommandId::CloneSourceArm => self.retouch.armed,
-            CommandId::SelectionReference => self.retouch.source == RetouchSource::References,
-            CommandId::SelectionEditing => self.retouch.source == RetouchSource::Editing,
+            CommandId::SelectionReference | CommandId::SelectionEditing => command == retouch_source_command(self.retouch.source),
             _ => return false,
         };
         on && self.retouching()

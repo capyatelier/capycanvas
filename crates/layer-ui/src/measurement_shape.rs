@@ -33,7 +33,7 @@ fn option(out:&mut Vec<u8>,value:&ToolOption) {
                 model.markers().map(|m| (&m.key, &m.label, m.min, m.max, m.enabled)),
             ));
         }
-        ToolOption::Choice {id,label,labeled,segmented,columns,beside,before,heading,items}=>
+        ToolOption::Choice {id,label,labeled,segmented,columns,beside,before,heading,items,reset:_}=>
             write(out,&(id,label,labeled,segmented,columns,beside,before,heading,tool_items(items))),
         ToolOption::Action {state,checkable}=>write(out,&(state.id,&state.label,state.icon,checkable)),
     }

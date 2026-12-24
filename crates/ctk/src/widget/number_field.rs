@@ -1102,9 +1102,13 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                 RangeSliderOutcome::Changed { values, handle, commit } => {
                     active.fills = values;
                     let idx = usize::from(handle);
+                    let value = active.policies[idx].value_at(f64::from(active.origins[idx]), values[idx]) as f32;
+                    if commit && event.is_double_click() {
+                        return Some(Self::double_tap_reset(active.ids[idx].clone(), None, Some(value), true));
+                    }
                     out.push_intent(NumericControlAction::SetValue {
                         id: active.ids[idx].clone(),
-                        value: active.policies[idx].value_at(f64::from(active.origins[idx]), values[idx]) as f32,
+                        value,
                         phase: if commit { PointerPhase::Up } else { PointerPhase::Move },
                         commit,
                     });
@@ -1852,5 +1856,81 @@ mod tests {
         redo.modifiers.shift = true;
         let _ = ctrls.handle_key(&redo).expect("redo handled");
         assert_eq!(ctrls.editor().unwrap().value(), "64");
+    }
+
+    #[test]
+    fn range_mouse_double_click_drag_keeps_dragged_value_and_clean_double_click_resets() {
+        let policy = LinearNumberPolicy::new(0.0, 1.0, 0.01, 2);
+        let rect = Rect::new(0.0, 0.0, 200.0, 26.0);
+        struct RangeRig {
+            ctrls: NumericControlsState<&'static str, LinearNumberPolicy>,
+            values: [f32; 2],
+            rect: Rect,
+            policy: LinearNumberPolicy,
+        }
+        impl crate::Component for RangeRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = NumericControlAction<&'static str>;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, ev: &PointerEvent, _: Rect) -> crate::LeafOffers {
+                let offers = crate::GestureOffers::drag_control(
+                    ev.source,
+                    crate::GestureOffers::TAP | crate::GestureOffers::drag(crate::DragClaim::Horizontal),
+                );
+                crate::LeafOffers { gestures: offers, tap: Some(crate::TapBinding::CONTROL) }
+            }
+            fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<NumericControlAction<&'static str>> {
+                let crate::ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+                let u = self.ctrls.pointer(ev, 1.0, || Some(NumericTarget::Range(NumericRangeBegin {
+                    ids: ["black", "white"],
+                    rect: self.rect,
+                    values: self.values,
+                    policies: [self.policy, self.policy],
+                    vertical: false,
+                }))).unwrap_or_else(Update::ignored);
+                for intent in u.intents_iter() {
+                    if let NumericControlAction::SetValue { id, value, .. } = intent {
+                        self.values[usize::from(*id == "white")] = *value;
+                    }
+                }
+                u
+            }
+        }
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(rect, true, None, 1, 1);
+        let ms = 1_000_000u64;
+        let dc = crate::dispatch::DoubleClickPolicy { interval_ns: 400 * ms, distance: 4.0 };
+        for (label, s1, s2) in [
+            ("mouse", crate::PointerSource::Mouse { button: MouseButton::Primary }, crate::PointerSource::Mouse { button: MouseButton::Primary }),
+            ("touch", crate::PointerSource::Touch { id: 1 }, crate::PointerSource::Touch { id: 2 }),
+        ] {
+            let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(RangeRig { ctrls: NumericControlsState::new(), values: [0.2, 0.8], rect, policy });
+            let mut send = |source, phase, pos: [f32; 2], ns| {
+                let ev = PointerEvent::from_source(source, phase, pos, [400.0, 400.0], ns).with_device_ns(ns).with_double_click(dc);
+                let hit = hits.routed_hit_scrolled(pos, &[]);
+                comps.route_mounted_pointer(&mut (), &hits, &[], ev, hit).0.intents_vec()
+            };
+            let handle_x = rect.x + RANGE_SLIDER_INSET + 0.2 * (rect.width - RANGE_SLIDER_INSET * 2.0);
+            let _ = send(s1, PointerPhase::Down, [handle_x, 13.0], 100 * ms);
+            let _ = send(s1, PointerPhase::Up, [handle_x, 13.0], 110 * ms);
+            let d2 = send(s2, PointerPhase::Down, [handle_x, 13.0], 170 * ms);
+            assert!(!d2.iter().any(|a| matches!(a, NumericControlAction::DoubleTapReset { .. })), "{label}: second press must not reset on Down: {d2:?}");
+            let _ = send(s2, PointerPhase::Move, [handle_x + 40.0, 13.0], 185 * ms);
+            let up = send(s2, PointerPhase::Up, [handle_x + 40.0, 13.0], 200 * ms);
+            assert!(!up.iter().any(|a| matches!(a, NumericControlAction::DoubleTapReset { .. })), "{label}: dragging second press must not reset: {up:?}");
+            assert!(up.iter().any(|a| matches!(a, NumericControlAction::SetValue { id: "black", value, commit: true, .. } if *value > 0.35)), "{label}: dragged value kept: {up:?}");
+
+            let _ = send(s1, PointerPhase::Down, [handle_x + 40.0, 13.0], 1_000 * ms);
+            let _ = send(s1, PointerPhase::Up, [handle_x + 40.0, 13.0], 1_010 * ms);
+            let d2 = send(s2, PointerPhase::Down, [handle_x + 40.0, 13.0], 1_070 * ms);
+            assert!(!d2.iter().any(|a| matches!(a, NumericControlAction::DoubleTapReset { .. })), "{label}: clean second press waits for release");
+            let up = send(s2, PointerPhase::Up, [handle_x + 40.0, 13.0], 1_085 * ms);
+            assert!(up.iter().any(|a| matches!(a, NumericControlAction::DoubleTapReset { id: "black", .. })), "{label}: clean double tap resets on release: {up:?}");
+        }
     }
 }

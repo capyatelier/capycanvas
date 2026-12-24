@@ -109,6 +109,29 @@ fn size_control() -> NumericControl {
     NumericControl::whole_pixels(1., 131072.)
 }
 impl SelectionOptions {
+    pub(crate) fn mode_command(mode: SelectionMode) -> crate::CommandId {
+        match mode {
+            SelectionMode::New => crate::CommandId::SelectionNew,
+            SelectionMode::Add => crate::CommandId::SelectionAdd,
+            SelectionMode::Subtract => crate::CommandId::SelectionSubtract,
+            SelectionMode::Intersect => crate::CommandId::SelectionIntersect,
+        }
+    }
+    fn field_mut(&mut self, id: &str) -> Option<&mut f32> {
+        Some(match id {
+            "selection_ratio_width" => &mut self.ratio[0],
+            "selection_ratio_height" => &mut self.ratio[1],
+            "selection_feather" => &mut self.feather,
+            "selection_width" => &mut self.size[0],
+            "selection_height" => &mut self.size[1],
+            _ => return None,
+        })
+    }
+    pub(super) fn default_value(id: &str) -> Option<f32> {
+        let mut d = Self::default();
+        d.field_mut(id).copied()
+            .or_else(|| d.brush.fields().into_iter().find_map(|(k, _, v, _)| (k == id).then_some(v)))
+    }
     pub fn validate(&self) -> Result<(), WorkspaceValidationError> {
         self.tonal.validate()?;
         self.brush.validate()?;
@@ -168,14 +191,7 @@ impl SelectionOptions {
     }
     pub fn edit(&mut self, id: &str, value: f32, localizer: &Localizer) -> Result<(), String> {
         let mut next = self.clone();
-        match id {
-            "selection_ratio_width" => next.ratio[0] = value,
-            "selection_ratio_height" => next.ratio[1] = value,
-            "selection_feather" => next.feather = value,
-            "selection_width" => next.size[0] = value,
-            "selection_height" => next.size[1] = value,
-            _ => return Err("Unknown selection setting".into()),
-        }
+        *next.field_mut(id).ok_or("Unknown selection setting")? = value;
         next.validate().map_err(|reason| reason.message(localizer))?;
         *self = next;
         Ok(())

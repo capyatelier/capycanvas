@@ -36,8 +36,11 @@ Shared Rust resolves one logical touch slop, long-press time and double-tap
 time per host (Android `ViewConfiguration` when present, Linux portal drag
 threshold when present, otherwise 8 pt, 400 ms and 300 ms) and drives tap,
 double-tap, hold and drag admission across desktop, web and mobile shells.
-Touch and pen double-taps fire on the second press and drain that contact
-instead of starting a drag or pull; mouse double-clicks keep their OS timing.
+Touch and pen double-taps pair on the second press: on a control that drags,
+scrolls, yields to a drag or sits in a scrolling list or sheet, the double-tap
+commits on the second lift (so a second press that drags or scrolls keeps
+moving instead of firing); a standalone control fires on the second press and
+drains that contact. Mouse double-clicks keep their OS timing.
 Tab selection remains available until input admits a drag.
 
 Saved palette color tiles are an explicit exception: they reorder immediately

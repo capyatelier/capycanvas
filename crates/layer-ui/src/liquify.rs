@@ -144,7 +144,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint
             || self.engine.configured_brush().execution != layer_core::BrushExecution::Liquify { return; }
         self.state.tool_actions.extend([CommandId::LiquifyAdjust, CommandId::LiquifyReset]
-            .map(|command| ToolSettingAction { command, checkable: command == CommandId::LiquifyAdjust }));
+            .map(|command| ToolSettingAction::new(command, command == CommandId::LiquifyAdjust)));
         if let Some(adjustment) = &self.operation.liquify {
             let label_id = MessageId::TOOL_CONTROL_LIQUIFY_AMOUNT;
             self.state.tool_settings.push(ToolSetting { preview: true, id: "liquify_amount", label_id,

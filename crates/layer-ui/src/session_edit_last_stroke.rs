@@ -30,7 +30,7 @@ pub(crate) struct ActiveSettingEdit {
     pub legacy_zero: bool,
     pub surface: ControlSurface,
     pub setting_id: String,
-    pub tap_instance: u64,
+    pub tap: crate::control_offers::BarTap,
     pub kind: SettingEditKind,
 }
 
@@ -801,7 +801,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Err("This setting is not used by the selected tool".into());
                 }
                 if !legacy_zero { self.controls.record_contact(cid); }
-                self.begin_setting_edit(ControlSurface::Toolbar, id, cid, value, legacy_zero, 0)
+                self.begin_setting_edit(ControlSurface::Toolbar, id, cid, value, legacy_zero, crate::control_offers::BarTap::default())
             }
             ContactPhase::Move => {
                 if self.controls.active_setting.as_ref().is_some_and(matches) { return self.step_setting_edit(false, value); }
@@ -826,7 +826,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, tap_instance: u64) -> GateResult<UiChange> {
+    pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, tap: crate::control_offers::BarTap) -> GateResult<UiChange> {
         let _ = self.cancel_active_setting_edit();
         let before = self.state.tool_settings.iter().find(|s| s.id == setting_id).map(|s| s.value)
             .or_else(|| self.bound_brush_setting(&setting_id).map(|s| s.value));
@@ -880,7 +880,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if change.regions == 0 { change = self.changed(regions::BRUSH, false); }
         }
         let refresh_step = self.is_step_setting(&setting_id);
-        self.controls.active_setting = Some(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap_instance, kind });
+        self.controls.active_setting = Some(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap, kind });
         if refresh_step && self.refresh_commands() {
             change = change.merged(self.changed(regions::COMMANDS, false));
         }

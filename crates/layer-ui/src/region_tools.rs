@@ -133,6 +133,29 @@ impl RegionTools {
                 match self.refinement.edges { layer_render::RegionEdges::GrowShrink(value) => value as f32, _ => 0. }),
         ]
     }
+    pub(crate) fn scope_command(scope: FillScope) -> CommandId {
+        match scope { FillScope::Connected => CommandId::FillConnected, FillScope::Everywhere => CommandId::FillEverywhere }
+    }
+    pub(crate) fn fill_areas_command(areas: FillAreas) -> CommandId {
+        match areas {
+            FillAreas::Transparent => CommandId::FillAreasTransparent,
+            FillAreas::TransparentOrWhite => CommandId::FillAreasTransparentOrWhite,
+            FillAreas::AnyColour => CommandId::FillAreasAnyColour,
+        }
+    }
+    pub(crate) fn close_gaps_command(close_gaps: bool) -> CommandId {
+        if close_gaps { CommandId::CloseGapsAuto } else { CommandId::CloseGapsOff }
+    }
+    pub(crate) fn edges_command(edges: layer_render::RegionEdges) -> CommandId {
+        match edges {
+            layer_render::RegionEdges::LineMiddle => CommandId::EdgesLineMiddle,
+            layer_render::RegionEdges::Exact => CommandId::EdgesExact,
+            layer_render::RegionEdges::GrowShrink(_) => CommandId::EdgesGrowShrink,
+        }
+    }
+    pub(super) fn default_value(id: &str) -> Option<f32> {
+        Self::default().fields().into_iter().find_map(|(k, _, _, _, value)| (k == id).then_some(value))
+    }
     pub(super) fn values(&self) -> std::collections::BTreeMap<String, f32> {
         self.fields().into_iter().map(|(id, _, _, _, value)| (id.into(), value)).chain(self.saved_values.clone()).collect()
     }
@@ -437,20 +460,32 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn region_controls(&self) -> Vec<ToolOption> {
         let Some((fill, source, contiguous)) = self.layer_interaction.tool.region() else { return Vec::new(); };
+        let def = RegionTools::default();
+        let def_src = def.source[if self.layer_interaction.tool.encloses() { 2 } else { usize::from(fill) }];
+        let src_reset = super::tool_with_region_source(self.layer_interaction.tool, def_src)
+            .map(|tool| crate::ChoiceReset::Action(UiAction::Layer { action: LayerAction::Tool { tool } }));
         let mut controls = vec![ToolOption::Choice { id: "selection-source", label: self.localization().text(MessageId::TOOL_ACTION_GROUP_LINES_FROM),
-            segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None,
+            segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, reset: src_reset,
             items: [CommandId::SelectionReference, CommandId::SelectionVisible, CommandId::SelectionEditing].into_iter()
                 .map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect() }];
         if self.layer_interaction.tool.encloses() {
-            controls.push(ToolOption::Choice {id:"fill-areas",label:self.localization().text(MessageId::TOOL_ACTION_GROUP_FILL_AREAS),segmented:true,labeled:true,columns:None,beside:None,before:None,heading:None,items:[CommandId::FillAreasTransparent,CommandId::FillAreasTransparentOrWhite,CommandId::FillAreasAnyColour].into_iter().map(|command|{let state=self.command(command);state.choice_item(state.label.clone())}).collect()});
+            let cmds = [CommandId::FillAreasTransparent, CommandId::FillAreasTransparentOrWhite, CommandId::FillAreasAnyColour];
+            let def_cmd = RegionTools::fill_areas_command(def.fill_areas);
+            controls.push(ToolOption::Choice {
+                id: "fill-areas", label: self.localization().text(MessageId::TOOL_ACTION_GROUP_FILL_AREAS),
+                segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None,
+                reset: cmds.iter().position(|&c| c == def_cmd).map(crate::ChoiceReset::Item),
+                items: cmds.into_iter().map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect(),
+            });
         }
-        for (id, label, commands) in [
-            ("close-gaps", MessageId::TOOL_CONTROL_CLOSE_GAPS, &[CommandId::CloseGapsAuto, CommandId::CloseGapsOff][..]),
-            ("region-edges", MessageId::TOOL_CONTROL_GROUP_EDGES, &[CommandId::EdgesLineMiddle, CommandId::EdgesExact, CommandId::EdgesGrowShrink][..]),
+        for (id, label, commands, def_cmd) in [
+            ("close-gaps", MessageId::TOOL_CONTROL_CLOSE_GAPS, &[CommandId::CloseGapsAuto, CommandId::CloseGapsOff][..], RegionTools::close_gaps_command(def.refinement.close_gaps)),
+            ("region-edges", MessageId::TOOL_CONTROL_GROUP_EDGES, &[CommandId::EdgesLineMiddle, CommandId::EdgesExact, CommandId::EdgesGrowShrink][..], RegionTools::edges_command(def.refinement.edges)),
         ] {
             if id == "close-gaps" && (!contiguous || fill && self.region_tools.scope == FillScope::Everywhere) { continue; }
             let beside=(id=="region-edges" && matches!(self.region_tools.refinement.edges,layer_render::RegionEdges::GrowShrink(_))).then_some("edge_offset");
             controls.push(ToolOption::Choice { id, label:self.localization().text(label), segmented:true, labeled:beside.is_none(), columns:None, beside, before:None,heading:None,
+                reset: commands.iter().position(|&c| c == def_cmd).map(crate::ChoiceReset::Item),
                 items:commands.iter().map(|command| {let state=self.command(*command);
                     let label=if matches!(self.layer_interaction.tool,LayerCanvasTool::Region {fill:true,..}) && *command==CommandId::CloseGapsAuto {self.region_tools.gap_reach.map(|reach|NumericControl::whole_pixels(0.,64.).compact_text(f64::from(reach)).into()).unwrap_or_else(||state.label.clone())}else{state.label.clone()};
                     state.choice_item(label)}).collect() });

@@ -112,7 +112,7 @@ impl GestureOffers {
             _ => false,
         }
     }
-    fn from_declared<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, declared: crate::LeafOffers, include_scroll: bool) -> Option<Self> {
+    pub(super) fn from_declared<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, declared: crate::LeafOffers, include_scroll: bool) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
         let tooltip_hold = event.source.is_touch() && !hold && C::holds_for_tooltip(ctx, target);
         let scroll = include_scroll
@@ -137,6 +137,8 @@ impl GestureOffers {
     fn offered_in_path<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect, include_scroll: bool) -> Option<Self> {
         Self::from_declared::<C>(ctx, target, event, C::gesture_offers(ctx, target, event, rect), include_scroll)
     }
+    pub(super) fn has_drag_or_scroll(self) -> bool { self.0 & (Self::DRAG_BITS | Self::SCROLL_MASK) != 0 }
+    pub(super) fn yields_to_competitor(self) -> bool { self.0 & Self::NEEDS_COMPETITOR != 0 }
     fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG_BITS | Self::SCROLL_MASK | Self::MULTI_TAP.0) != 0 }
     fn direct(self) -> bool { self.0 & Self::PRESS != 0 }
     pub const fn is_direct(self) -> bool { self.0 & Self::PRESS != 0 }
@@ -225,6 +227,24 @@ struct PendingScrollParent<C: Component> {
     parent_index: usize,
     decl: ScrollParentDecl,
     viewport: Option<ChainViewport<C>>,
+}
+
+pub(super) struct MountedDownPlan<C: Component> {
+    drag_scroll_source: bool,
+    directional: Option<DirectionalClaim<C>>,
+    path: OfferPath<C>,
+    has_scroll: bool,
+    pending_parent: Option<PendingScrollParent<C>>,
+    direct_press: bool,
+}
+
+impl<C: Component> MountedDownPlan<C> {
+    pub(super) fn has_drag_competitor(&self) -> bool {
+        self.directional.is_some()
+            || self.pending_parent.is_some()
+            || self.has_scroll
+            || self.path.iter().any(|(_, offers)| offers.has_drag_or_scroll())
+    }
 }
 
 pub(super) struct ScrollChain<C: Component> {
@@ -1008,8 +1028,41 @@ impl<C: Component> Components<C> {
         out
     }
 
-    pub(super) fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
-        scrolls: &[crate::ScrollHitOffset], mut event: PointerEvent, current: Option<ComponentHit<C>>, leaf_offers: Option<crate::LeafOffers>,
+    pub(super) fn plan_mounted_down(
+        &mut self, ctx: &mut C::EventCtx<'_>, (hits, scrolls): HitContext<'_, C>,
+        event: &PointerEvent, (leaf, rect): (&RoutedHit<C::Target, C::Key>, Rect),
+        raw_leaf_offers: crate::LeafOffers, ordinary: Option<GestureOffers>,
+    ) -> MountedDownPlan<C> where C::Target: Clone + PartialEq {
+        let drag_scroll_source = crate::allows_drag_scroll(event.source);
+        let directional = C::directional_claim(ctx, leaf, rect, event);
+        let has_raw_parent = hits.hit_path_entries_for(event.pos, scrolls, Some(event.source))
+            .any(|(_, hit, _, _, vp)| !vp.is_viewport() && C::scroll_parent(ctx, &hit.target).is_some());
+        let (mut path, meta) = if directional.is_some() || ordinary.is_some() || drag_scroll_source || has_raw_parent {
+            MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, event, Some(ordinary.unwrap_or(GestureOffers::NONE)))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_scroll = drag_scroll_source && path.iter().any(|(_, offers)| offers.is_scroll_viewport());
+        let direct_press = directional.is_none() && ordinary.is_some_and(GestureOffers::direct);
+        if !direct_press && cfg!(debug_assertions) && drag_scroll_source {
+            assert_scroll_path_valid::<C>(ctx, hits, &path, &meta, has_scroll);
+        }
+        let pending_parent = (!direct_press && has_raw_parent).then(|| {
+            self.discover_scroll_parent(ctx, &path, &meta, (leaf, rect, raw_leaf_offers), event, drag_scroll_source, None)
+        }).flatten();
+        if !direct_press && ordinary.is_none() && let Some(first) = path.first_mut() {
+            first.1 = if !has_scroll && pending_parent.is_none() && C::container_handle(ctx, &leaf.target).is_some() {
+                GestureOffers::TAP | GestureOffers::drag(DragClaim::Both)
+            } else {
+                GestureOffers::TAP
+            };
+        }
+        MountedDownPlan { drag_scroll_source, directional, path, has_scroll, pending_parent, direct_press }
+    }
+
+    pub(super) fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, (hits, scrolls): HitContext<'_, C>,
+        mut event: PointerEvent, current: Option<ComponentHit<C>>, leaf_offers: Option<crate::LeafOffers>,
+        down_plan: Option<MountedDownPlan<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
         let ordinary = current.as_ref().zip(leaf_offers)
@@ -1033,35 +1086,14 @@ impl<C: Component> Components<C> {
             let Some((leaf, rect)) = current.as_ref().filter(|_| phase == Phase::Down && !self.dispatcher.has_lane_capture(lane)) else {
                 return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
             };
-            let drag_scroll_source = crate::allows_drag_scroll(event.source);
-            let directional = C::directional_claim(ctx, leaf, *rect, &event);
             let raw_leaf_offers = leaf_offers.unwrap_or_default();
-            let has_raw_parent = hits.hit_path_entries_for(event.pos, scrolls, Some(event.source))
-                .any(|(_, hit, _, _, vp)| !vp.is_viewport() && C::scroll_parent(ctx, &hit.target).is_some());
-            let (mut path, meta) = if directional.is_some() || ordinary.is_some() || drag_scroll_source || has_raw_parent {
-                MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, &event, Some(ordinary.unwrap_or(GestureOffers::NONE)))
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let has_scroll = drag_scroll_source && path.iter().any(|(_, offers)| offers.is_scroll_viewport());
-            if directional.is_none() && ordinary.is_some_and(GestureOffers::direct) {
-                return self.press_directly(ctx, hits, scrolls, path, event, current);
+            let plan = down_plan.unwrap_or_else(|| self.plan_mounted_down(ctx, (hits, scrolls), &event, (leaf, *rect), raw_leaf_offers, ordinary));
+            if plan.direct_press {
+                return self.press_directly(ctx, hits, scrolls, plan.path, event, current);
             }
-            if cfg!(debug_assertions) && drag_scroll_source {
-                assert_scroll_path_valid::<C>(ctx, hits, &path, &meta, has_scroll);
-            }
-            let pending_parent = has_raw_parent.then(|| {
-                self.discover_scroll_parent(ctx, &path, &meta, (leaf, *rect, raw_leaf_offers), &event, drag_scroll_source, None)
-            }).flatten();
+            let MountedDownPlan { drag_scroll_source, directional, path, has_scroll, pending_parent, .. } = plan;
             if directional.is_none() && ordinary.is_none() && !has_scroll && pending_parent.is_none() {
                 return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
-            }
-            if ordinary.is_none() && let Some(first) = path.first_mut() {
-                first.1 = if !has_scroll && pending_parent.is_none() && C::container_handle(ctx, &leaf.target).is_some() {
-                    GestureOffers::TAP | GestureOffers::drag(DragClaim::Both)
-                } else {
-                    GestureOffers::TAP
-                };
             }
             let has_competitor = directional.is_some()
                 || pending_parent.is_some()

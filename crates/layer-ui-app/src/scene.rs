@@ -352,16 +352,26 @@ impl Component for CapyComponent {
                     Some(serial) => T::CONTROL.keyed(ctk::hash_key(("trial-bar", *hit, serial))),
                     None => T::CONTROL,
                 };
+                let bar_reset = layout.parts.bar_reset(*hit);
+                let tap_owner = ctx.snapshot().and_then(|s| if ctx.state().panels.slot_for(hit.mount).is_some_and(PanelSlot::is_settings_bar) {
+                    s.controls.settings_bar_tap_owner
+                } else {
+                    s.controls.toolbar_tap_owner
+                });
+                let bar_track_tap = |r: layer_ui::SettingResetBinding| T::CONTROL.within(layer_ui::SettingResetBinding::TRACK_FINGER_DIST, ctk::DEFAULT_DOUBLE_CLICK_DIST).keyed(ctk::hash_key(("bar-reset", hit.mount, tap_owner, r.entry_id)));
+                let bar_label_tap = |r: layer_ui::SettingResetBinding| T::CONTROL.keyed(ctk::hash_key(("bar-reset", hit.mount, tap_owner, r.entry_id)));
+                let bar_action_tap = |r: layer_ui::SettingResetBinding| T::CONTROL.keyed(ctk::hash_key(("bar-reset", hit.mount, tap_owner, r.entry_id, part.key().token())));
                 let (mut gestures, tap) = match part {
+                    P::BarSettingReset { .. } => (R::button_in_scroll(ev.source), bar_reset.map(bar_label_tap)),
                     P::NumericLabel { .. } => (Some(G::TAP), Some(bar_tap())),
                     P::ScrollArea { .. } => (Some(G::NONE), None),
-                    P::Slider { vertical, surface: surface @ (crate::panels::SliderSurface::Track | crate::panels::SliderSurface::Bar), .. } => (
+                    P::Slider { vertical, surface: crate::panels::SliderSurface::Track | crate::panels::SliderSurface::Bar, .. } => (
                         if in_settings_bar { R::bar_slider(ev.source) } else { R::slider(ev.source, *vertical) },
-                        (*surface == crate::panels::SliderSurface::Bar).then(bar_tap),
+                        bar_reset.map(bar_track_tap),
                     ),
                     P::NumericRange { vertical, .. } => (
                         if in_settings_bar { R::bar_slider(ev.source) } else { R::slider(ev.source, *vertical) },
-                        None,
+                        bar_reset.map(bar_track_tap),
                     ),
                     P::Slider { id, vertical, surface: crate::panels::SliderSurface::Scrub, .. } => {
                         let tap = match id {
@@ -382,13 +392,14 @@ impl Component for CapyComponent {
                         });
                         (R::scrub_slider(ev.source, *vertical), tap)
                     }
-                    P::NumericReadout { bar_track, .. } => {
+                    P::NumericReadout { id, bar_track, .. } => {
+                        let readout_tap = || T::CONTROL.keyed(ctk::hash_key(("bar-readout", hit.mount, id, trial_serial)));
                         if ctx.state().panels.is_editing_part(hit.mount, part, ctx.focused()) {
                             (R::text_selection(ev.source), Some(T::TEXT))
                         } else if in_settings_bar && bar_track.is_some() {
-                            (R::bar_slider(ev.source), Some(bar_tap()))
+                            (R::bar_slider(ev.source), Some(readout_tap()))
                         } else {
-                            (R::readout(ev.source, bar_track.is_some()), bar_track.is_some().then(bar_tap))
+                            (R::readout(ev.source, bar_track.is_some()), bar_track.is_some().then(readout_tap))
                         }
                     }
                     P::LayerRenameInput { .. } => (
@@ -399,7 +410,8 @@ impl Component for CapyComponent {
                         if ctx.state().panels.is_editing_part(hit.mount, part, ctx.focused()) { R::text_selection(ev.source) } else { Some(G::TAP_YIELDING_DRAGS) },
                         Some(T::TEXT),
                     ),
-                    P::GradientBar { .. } | P::LevelsPlot { .. } => (R::plot_x(ev.source), None),
+                    P::GradientBar { .. } => (R::plot_x(ev.source), None),
+                    P::LevelsPlot { .. } => (R::plot_x(ev.source), bar_reset.map(bar_track_tap)),
                     P::CurvePlot { .. } | P::NumericDial { .. } | P::NavigatorOverview => (
                         Some(G::direct_surface()),
                         match part {
@@ -461,7 +473,7 @@ impl Component for CapyComponent {
                     P::ToolChoice { .. } => (Some(R::pull_out()), None),
                     P::BarReorderGrip { .. } => (Some(R::grab_handle(ev.source)), None),
                     P::Action { action, .. } if matches!(action.unscoped(), layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }) => (R::sweep_toggle(ev.source), None),
-                    p if p.is_button() || matches!(p, P::Menu { .. }) => (R::button_in_scroll(ev.source), None),
+                    p if p.is_button() || matches!(p, P::Menu { .. }) => (R::button_in_scroll(ev.source), bar_reset.map(bar_action_tap)),
                     _ => return L::NONE,
                 };
                 if panel == Panel::Layers && matches!(part, P::LayerRow { .. } | P::ScrollArea { .. })

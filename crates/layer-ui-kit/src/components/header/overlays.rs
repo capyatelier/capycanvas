@@ -2976,8 +2976,8 @@ mod tests {
             key: None,
             resettable: false,
             label: Some("Blur".to_owned()),
-            items: vec![CanvasBarItem {
-                option: ToolOption::Choice {
+            items: vec![CanvasBarItem::plain(
+                ToolOption::Choice {
                     id: "filter-scope",
                     label: std::sync::Arc::from("Scope"),
                     segmented: false,
@@ -2986,6 +2986,7 @@ mod tests {
                     beside: None,
                     before: None,
                     heading: None,
+                    reset: None,
                     items: vec![layer_ui::ToolSetItem {
                         label: std::sync::Arc::from("Layer"),
                         icon: "",
@@ -2999,38 +3000,31 @@ mod tests {
                         changed: false,
                     }],
                 },
-                label: std::sync::Arc::from("Layer"),
-                accent: false,
-                menu: None,
-                icon: None,
-                icon_only: false,
-                separated: false,
-                setting: None,
-            }],
+                std::sync::Arc::from("Layer"),
+            )],
             entries: Vec::new(),
-            completion: vec![CanvasBarItem {
-                option: ToolOption::Action {
-                    state: CommandState {
-                        id: CommandId::Crop,
+            completion: vec![{
+                let mut item = CanvasBarItem::plain(
+                    ToolOption::Action {
+                        state: CommandState {
+                            id: CommandId::Crop,
+                            checkable: false,
+                            icon: Some("window-close-symbolic"),
+                            label: std::sync::Arc::from("Cancel"),
+                            enabled: true,
+                            disabled_reason: None,
+                            selected: false,
+                            shortcut: String::new(),
+                            tooltip: "Cancel".to_owned(),
+                            bindings: Vec::new(),
+                        },
                         checkable: false,
-                        icon: Some("window-close-symbolic"),
-                        label: std::sync::Arc::from("Cancel"),
-                        enabled: true,
-                        disabled_reason: None,
-                        selected: false,
-                        shortcut: String::new(),
-                        tooltip: "Cancel".to_owned(),
-                        bindings: Vec::new(),
                     },
-                    checkable: false,
-                },
-                label: std::sync::Arc::from(""),
-                accent: false,
-                menu: None,
-                icon: Some("window-close-symbolic"),
-                icon_only: true,
-                separated: false,
-                setting: None,
+                    std::sync::Arc::from(""),
+                );
+                item.icon = Some("window-close-symbolic");
+                item.icon_only = true;
+                item
             }],
             placement: CanvasBarPlacement::BottomEdge,
             anchor: None,

@@ -29,11 +29,14 @@ impl Default for SelectionBrushOptions {
     }
 }
 impl SelectionBrushOptions {
+    pub(crate) fn mode_command(subtract: bool) -> CommandId {
+        if subtract { CommandId::SelectionSubtract } else { CommandId::SelectionAdd }
+    }
     pub fn validate(&self) -> Result<(), NumericError> {
         for (_, label, value, numeric) in self.fields() { numeric.validate(value, label)?; }
         Ok(())
     }
-    fn fields(&self) -> [(&'static str, MessageId, f32, NumericControl); 3] {
+    pub(super) fn fields(&self) -> [(&'static str, MessageId, f32, NumericControl); 3] {
         [
             (
                 "selection_brush_size",

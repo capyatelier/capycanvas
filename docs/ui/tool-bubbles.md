@@ -135,9 +135,10 @@ everything rests.
   set the value; its name and value show below the halo while dragging. A
   double click or double tap on an arc resets its setting to the default
   (`BubbleAction::ResetRing`, the toolbar sliders' `ResetToolSetting`); touch
-  and pen double-taps fire on the second press within the resolved double-tap
-  window (40–300 ms after the first lift), and mouse double-clicks follow the
-  platform's double-click timing. A halo
+  and pen double-taps pair on the second press within the resolved double-tap
+  window (40–300 ms after the first lift) and commit on the second lift so a
+  second press that drags along the arc still adjusts it, and mouse
+  double-clicks follow the platform's double-click timing. A halo
   stays open while painting and until the bubble is tapped or another tool is
   chosen.
 - **Which settings:** each brush starts with its primary settings. Its hold menu
@@ -422,9 +423,9 @@ panels are absent from the dock.
   moving more than the resolved touch slop first cancels it. It opens the bubble's menu; moving after the hold closes
   the menu and continues as a drag from the pressed part.
 - **Contacts:** on drag start map the hit: `Ring` sends `Ring` Down, Move, Up
-  (or `ResetRing` on the second press of a touch or pen double-tap within the
-  resolved double-tap window, draining that contact through release, or on the
-  second release of a mouse double-click); `Item` sends `Choose` and
+  (or `ResetRing` on the second lift of a touch or pen double-tap paired on
+  the second press within the resolved double-tap window, or on the second
+  release of a mouse double-click); `Item` sends `Choose` and
   enlarges the item under the contact; `Bead` sends `Beads`; `Face`, `Half`
   and handled `Card` points wait: a release without moving is `Tap`, moving is
   `Drag` with the `Bubble` grab. `Wheel` and `Pill` go to their own widgets; a

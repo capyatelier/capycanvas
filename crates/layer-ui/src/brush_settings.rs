@@ -1484,9 +1484,13 @@ pub(crate) fn choice_default(option: &ToolOption, brush: &BrushSnapshot, default
     Some((id, changed, tooltip))
 }
 
+pub(crate) fn choice_setting_id(id: &str) -> &str {
+    if id == crate::ToolActionGroup::ColorMixing.id() { tool_settings::COLOR_MIXING } else { id }
+}
+
 pub(crate) fn default_item<'a>(option: &'a ToolOption, defaults: &BrushSnapshot) -> Option<&'a crate::ToolSetItem> {
     let ToolOption::Choice { id, items, .. } = option else { return None };
-    let default = tool_settings::value(defaults, id)?;
+    let default = tool_settings::value(defaults, choice_setting_id(id))?;
     items.iter().find(|item| choice_value(&item.action) == Some(default))
 }
 
@@ -2066,6 +2070,7 @@ fn tip_well_view(
                 beside: None,
                 before: None,
                 heading: None,
+                reset: None,
                 items,
             },
             changed: order_changed,

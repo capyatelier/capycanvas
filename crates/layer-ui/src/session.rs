@@ -493,6 +493,15 @@ fn transform_choice(command: CommandId) -> Option<TransformChoice> {
     })
 }
 
+pub(super) fn tool_with_region_source(tool: LayerCanvasTool, source: RegionSource) -> Option<LayerCanvasTool> {
+    Some(match tool {
+        LayerCanvasTool::EncloseFill { .. } => LayerCanvasTool::EncloseFill { source },
+        LayerCanvasTool::PaintUnfilled { .. } => LayerCanvasTool::PaintUnfilled { source },
+        LayerCanvasTool::Region { fill, .. } => LayerCanvasTool::Region { fill, source },
+        tool => tool.selection_tool()?.canvas_tool(source),
+    })
+}
+
 pub(super) fn vector_eraser(command: CommandId) -> Option<crate::settings::VectorEraser> {
     use crate::settings::VectorEraser;
     Some(match command {
@@ -3586,19 +3595,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::SelectionBrushPressure && self.selection_tools.options.brush.pressure_size)
             || (id == CommandId::Select && selection.is_some())
             || selection.is_some_and(|tool| tool.command() == id)
-            || matches!((id, selection_mode),
-                (CommandId::SelectionNew, SelectionMode::New) | (CommandId::SelectionAdd, SelectionMode::Add)
-                | (CommandId::SelectionSubtract, SelectionMode::Subtract) | (CommandId::SelectionIntersect, SelectionMode::Intersect))
-            || (id == CommandId::FillConnected && self.region_tools.scope == FillScope::Connected)
-            || (id == CommandId::FillEverywhere && self.region_tools.scope == FillScope::Everywhere)
-            || matches!((id,self.region_tools.fill_areas),(CommandId::FillAreasTransparent,FillAreas::Transparent)|(CommandId::FillAreasTransparentOrWhite,FillAreas::TransparentOrWhite)|(CommandId::FillAreasAnyColour,FillAreas::AnyColour))
+            || id == SelectionOptions::mode_command(selection_mode)
+            || id == region_tools::RegionTools::scope_command(self.region_tools.scope)
+            || id == region_tools::RegionTools::fill_areas_command(self.region_tools.fill_areas)
             || (id == CommandId::StopAtColors && self.region_tools.stop_at_colors)
-            || (id == CommandId::CloseGapsAuto && self.region_tools.refinement.close_gaps)
-            || (id == CommandId::CloseGapsOff && !self.region_tools.refinement.close_gaps)
-            || matches!((id,self.region_tools.refinement.edges),
-                (CommandId::EdgesLineMiddle, layer_render::RegionEdges::LineMiddle)
-                | (CommandId::EdgesExact, layer_render::RegionEdges::Exact)
-                | (CommandId::EdgesGrowShrink, layer_render::RegionEdges::GrowShrink(_)))
+            || id == region_tools::RegionTools::close_gaps_command(self.region_tools.refinement.close_gaps)
+            || id == region_tools::RegionTools::edges_command(self.region_tools.refinement.edges)
             || (id == CommandId::SmoothRegionEdges && self.region_tools.refinement.smooth_edges)
             || (id == CommandId::SelectionAntialias && self.selection_tools.options.antialias)
             || (id == CommandId::SelectionConstrainAngles && self.selection_tools.options.constrain_angles)
@@ -5577,12 +5579,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH | COLOR_PREVIEW, true)
             }
             UiAction::ResetToolSetting { id } => {
-                if id == "liquify_amount" { return Ok(self.dispatch(UiAction::SetToolSetting { id, value: 1. })?); }
-                if id == "drying_time" {
-                    if !self.tool_setting_offered(&id) {
-                        return Err("This setting is not used by the selected tool".into());
-                    }
-                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value: WatercolorDrying::DEFAULT_SECONDS })?);
+                if id == "liquify_amount" {
+                    let value = brush_settings::special_setting_default(&id).ok_or("This setting has no default")?;
+                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
                 }
                 if crate::brush_settings::TipTarget::for_setting(&id).is_some_and(|(_, order)| order) {
                     return self.brush_settings_action(crate::BrushSettingsAction::ResetSetting { id });
@@ -5590,55 +5589,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
-                if let Some(axis) = id.strip_prefix("crop_") {
-                    let canvas = self.engine.document();
-                    let value = match axis {
-                        "width" => canvas.composition().size[0] as f32,
-                        "height" => canvas.composition().size[1] as f32,
-                        _ => 0.,
-                    };
-                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
+                let value = self.tool_numeric_default(&id).ok_or("This setting has no default")?;
+                let stored = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
+                if tool_settings::is_second_tip_setting(&stored) {
+                    self.edit_brush([(stored.as_str(), value)])?;
+                    return Ok(self.changed(BRUSH, false));
                 }
-                let defaults = if id.starts_with("transform_") {
-                    let value = match id.as_str() {
-                        "transform_width" | "transform_height" => 1.,
-                        _ => 0.,
-                    };
-                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
-                } else if id.starts_with("tonal_") {
-                    let value=self.selection_tools.options.tonal.reset_value(&id)?;
-                    return Ok(self.dispatch(UiAction::SetToolSetting {id,value})?);
-                } else if let Some(value) = figures::FigureOptions::default_value(&id) {
-                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
-                } else if id.starts_with("selection_") {
-                    let options = SelectionOptions {
-                        constraint: self.selection_tools.options.constraint,
-                        ..Default::default()
-                    };
-                    let mut fields = options.controls(&self.state.localization);
-                    fields.extend(options.edge_controls(&self.state.localization));
-                    fields
-                } else if self.layer_interaction.tool.region().is_some() && id != "opacity"
-                    || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }) {
-                    region_tools::RegionTools::default().controls(&self.state.localization)
-                } else {
-                    let preset = if matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) && id == "size" {
-                        self.vector_figure_pen().unwrap_or(self.state.brush.preset)
-                    } else {
-                        self.state.brush.preset
-                    };
-                    let brush = self.tools.type_defaults(preset)?;
-                    let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
-                    let value = tool_settings::value(&brush, &id).ok_or("This setting has no default")?;
-                    if tool_settings::is_second_tip_setting(&id) {
-                        self.edit_brush([(id.as_str(), value)])?;
-                        return Ok(self.changed(BRUSH, false));
-                    }
-                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
-                };
-                let value = defaults.iter().find(|f| f.id == id)
-                    .ok_or("This setting has no default")?.value;
-                return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
+                return Ok(self.dispatch(UiAction::SetToolSetting { id: stored, value })?);
             }
             UiAction::TransformReference { reference } => { self.set_transform_reference(reference)?; (BRUSH, false) }
             UiAction::Tonal { action } => {self.tonal_action(action)?;(BRUSH | COMMANDS,true)}
@@ -7500,12 +7457,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     CommandId::SelectionEditing => RegionSource::Editing,
                     _ => RegionSource::Reference,
                 };
-                let tool = match self.layer_interaction.tool {
-                    LayerCanvasTool::EncloseFill { .. } => LayerCanvasTool::EncloseFill { source },
-                    LayerCanvasTool::PaintUnfilled {..} => LayerCanvasTool::PaintUnfilled {source},
-                    LayerCanvasTool::Region { fill, .. } => LayerCanvasTool::Region { fill, source },
-                    tool => tool.selection_tool().ok_or("Choose a region tool first")?.canvas_tool(source),
-                };
+                let tool = tool_with_region_source(self.layer_interaction.tool, source).ok_or("Choose a region tool first")?;
                 self.layer_action(LayerAction::Tool { tool })?;
                 if source == RegionSource::Reference && self.engine.document().scene().references().is_empty() { self.notify_missing_reference(); }
                 Ok((BRUSH | COMMANDS, false))
@@ -8267,6 +8219,82 @@ impl<R: CanvasRenderer> UiSession<R> {
         tool_settings::shown(&self.bound_brush_settings(), id).cloned()
     }
 
+    pub(crate) fn tool_numeric_default(&self, id: &str) -> Option<f32> {
+        if let Some(value) = brush_settings::special_setting_default(id) { return Some(value); }
+        if id.starts_with("crop_") { return self.crop_default_value(id); }
+        if id.starts_with("transform_") { return self.transform_default_value(id); }
+        if id.starts_with("tonal_") { return self.selection_tools.options.tonal.reset_value(id).ok(); }
+        if let Some(value) = figures::FigureOptions::default_value(id) { return Some(value); }
+        if id.starts_with("selection_") { return SelectionOptions::default_value(id); }
+        if self.layer_interaction.tool.region().is_some() && id != "opacity"
+            || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. })
+        {
+            return region_tools::RegionTools::default_value(id);
+        }
+        let preset = if matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) && id == "size" {
+            self.vector_figure_pen().unwrap_or(self.state.brush.preset)
+        } else {
+            self.state.brush.preset
+        };
+        let brush = self.tools.setting_defaults_in(preset, layer_core::color::RgbSpace::Srgb).ok()?;
+        let stored = tool_settings::stored(id, self.engine.configured_brush());
+        tool_settings::value(&brush, stored)
+    }
+
+    pub(crate) fn option_reset_plan(&self, option: &ToolOption) -> Option<control_offers::ResetPlan> {
+        use {CommandId as C, control_offers::ResetPlan};
+        match option {
+            ToolOption::Action { state, checkable } if *checkable && state.enabled => {
+                let (reg, rlr, op, zm, sel, cl) = (
+                    region_tools::RegionTools::default(), rulers::RulerInteraction::default(),
+                    operation::Operation::default(), zoom_tool::ZoomToolSettings::default(),
+                    SelectionOptions::default(), layer_core::CloneSource::default(),
+                );
+                let target = match state.id {
+                    C::SmoothRegionEdges => reg.refinement.smooth_edges, C::StopAtColors => reg.stop_at_colors,
+                    C::ShowRulers => rlr.visible, C::SnapRulers => rlr.snapping,
+                    C::MoveLeaveCopy => op.leave_copy, C::TransformSnapping => op.snapping,
+                    C::TransformUniform => op.aspect, C::TransformPerspective => operation::Operation::DEFAULT_PERSPECTIVE,
+                    C::CenterZoomClicks => zm.center_clicked_point, C::SelectionAntialias => sel.antialias,
+                    C::SelectionFixedRatio => sel.constraint == SelectionConstraint::Ratio,
+                    C::SelectionFixedSize => sel.constraint == SelectionConstraint::Size,
+                    C::SelectionFromCenter => sel.from_center, C::SelectionConstrainAngles => sel.constrain_angles,
+                    C::SelectionBrushPressure => sel.brush.pressure_size,
+                    C::CloneAligned => cl.aligned, C::CloneFlipHorizontal => cl.flip[0], C::CloneFlipVertical => cl.flip[1],
+                    C::CropDeleteCroppedPixels => crop::CropOptions::default().delete,
+                    _ => return None,
+                };
+                Some(ResetPlan::toggle_to(state.id, target))
+            }
+            ToolOption::Numeric(field) => {
+                if self.brush_editable()
+                    && brush_settings::special_setting_default(field.id).is_none()
+                    && !(field.id == "size" && self.selected_vector_outline_width().is_some())
+                {
+                    Some(ResetPlan::Action(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: field.id.into() } }))
+                } else {
+                    self.tool_numeric_default(field.id).map(|value| ResetPlan::Action(UiAction::SetToolSetting { id: field.id.into(), value }))
+                }
+            }
+            ToolOption::Range { id: "tonal", .. } => (self.tonal_active() && self.selection_tools.options.tonal.tone == 7)
+                .then_some(ResetPlan::Action(UiAction::Tonal { action: TonalAction::ResetCustom })),
+            ToolOption::Gradient(c) if !c.disabled => c.gradient.as_ref().map(|g| ResetPlan::Action(g.destination.edit_action(GradientEdit::Reset, None))),
+            ToolOption::Choice { id, items, reset, .. } => match reset {
+                Some(crate::ChoiceReset::Item(i)) => items.get(*i).filter(|item| item.enabled).map(|item| ResetPlan::Action(item.action.clone())),
+                Some(crate::ChoiceReset::Action(action)) if items.iter().any(|item| item.enabled) => Some(ResetPlan::Action(action.clone())),
+                None if self.brush_editable() => {
+                    let defaults = self.paint_setting_defaults()?;
+                    brush_settings::default_item(option, &defaults).filter(|item| item.enabled)?;
+                    Some(ResetPlan::Action(UiAction::BrushSettings {
+                        action: BrushSettingsAction::ResetSetting { id: brush_settings::choice_setting_id(id).into() },
+                    }))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(super) fn apply_tool_setting(&mut self, id: String, value: f32, record_history: bool) -> GateResult<(u32, bool, bool)> {
         use regions::{BRUSH, COMMANDS, DOCUMENT, SETTINGS};
         if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None, 0)? {
@@ -8620,10 +8648,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.vector_transform_active = self.layer_interaction.vector_transform_return.is_some();
         self.selection_tools.options.tonal.adapt_to_document(self.engine.document().composition().color.depth.is_float());
         self.state.tool_actions = if self.content_bounds.baking() {
-            vec![ToolSettingAction { command: CommandId::CancelTransform, checkable: false }]
+            vec![ToolSettingAction::new(CommandId::CancelTransform, false)]
         } else if self.cropping() {
             self.crop_actions()
         } else if self.operation.active() {
+            let start_mode = self.operation.start_mode();
             [
                 CommandId::TransformFree,
                 CommandId::TransformDistort,
@@ -8666,9 +8695,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 _ => true,
             })
-            .map(|command| ToolSettingAction {
-                command,
-                checkable: command.is_toggle(),
+            .map(|command| {
+                let default = matches!(transform_choice(command), Some(TransformChoice::Mode(mode)) if Some(mode) == start_mode);
+                ToolSettingAction::new(command, command.is_toggle()).with_default(default)
             })
             .collect()
         } else if self.retouching() {
@@ -8691,18 +8720,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .chain(turning.into_iter().flatten())
                 .chain(arranging.then_some(CommandId::ScaleOutlineWidths))
                 .chain(editing_points.then_some([CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath]).into_iter().flatten())
-                .map(|command| ToolSettingAction {
-                    command,
-                    checkable: command.is_toggle(),
-                })
+                .map(|command| ToolSettingAction::new(command, command.is_toggle()))
                 .collect()
         };
         self.sync_retouch();
         self.prepare_region_tools();
         if self.layer_interaction.tool.region().is_some_and(|(fill, _, _)| fill) {
-            self.state.tool_actions.push(ToolSettingAction { command: CommandId::SmoothRegionEdges, checkable: true });
+            self.state.tool_actions.push(ToolSettingAction::new(CommandId::SmoothRegionEdges, true));
             if matches!(self.layer_interaction.tool, LayerCanvasTool::Region { fill: true, .. }) {
-                self.state.tool_actions.extend([CommandId::FillConnected, CommandId::FillEverywhere].map(|command| ToolSettingAction { command, checkable: true }));
+                let def_scope = region_tools::RegionTools::scope_command(region_tools::RegionTools::default().scope);
+                self.state.tool_actions.extend([CommandId::FillConnected, CommandId::FillEverywhere]
+                    .map(|command| ToolSettingAction::new(command, true).with_default(command == def_scope)));
             }
         }
         if let Some(tool) = self.layer_interaction.tool.selection_tool() {
@@ -8712,17 +8740,22 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else if tool == SelectionTool::Polygon {
                 &[CommandId::SelectionConstrainAngles, CommandId::RemoveSelectionPoint, CommandId::CompleteSelection, CommandId::CancelSelection]
             } else { &[] };
+            let def_mode = if tool == SelectionTool::Brush {
+                painted_selections::SelectionBrushOptions::mode_command(painted_selections::SelectionBrushOptions::default().subtract)
+            } else {
+                SelectionOptions::mode_command(SelectionOptions::default().mode)
+            };
             self.state.tool_actions = if tool == SelectionTool::Brush {
                 [CommandId::SelectionAdd, CommandId::SelectionSubtract, CommandId::SelectionBrushPressure].into_iter()
-                    .map(|command| ToolSettingAction { command, checkable: true }).collect()
+                    .map(|command| ToolSettingAction::new(command, true).with_default(command == def_mode)).collect()
             } else { [CommandId::SelectionNew, CommandId::SelectionAdd, CommandId::SelectionSubtract,
                 CommandId::SelectionIntersect, CommandId::SelectionAntialias].into_iter().chain(commands.iter().copied())
                 .filter(|c|tool!=SelectionTool::Tonal || *c!=CommandId::SelectionAntialias)
-                .map(|command| ToolSettingAction { command, checkable: command.is_toggle() }).collect() };
+                .map(|command| ToolSettingAction::new(command, command.is_toggle()).with_default(command == def_mode)).collect() };
         }
 
         if self.layer_interaction.tool == LayerCanvasTool::Zoom {
-            self.state.tool_actions = vec![ToolSettingAction {command:CommandId::CenterZoomClicks, checkable:true}];
+            self.state.tool_actions = vec![ToolSettingAction::new(CommandId::CenterZoomClicks, true)];
         }
         self.state.color_picker.layer = self.eyedropper.layer;
         self.eyedropper.editor &= self.eyedropper.picking.previous.is_some();
@@ -8805,9 +8838,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         if self.state.key_settings.is_some() {
             if self.state.command_available(CommandId::EditLastStroke) {
-                self.state.tool_actions.push(ToolSettingAction { command: CommandId::EditLastStroke, checkable: true });
+                self.state.tool_actions.push(ToolSettingAction::new(CommandId::EditLastStroke, true));
             }
-            self.state.tool_actions.extend([CommandId::EditBrush, CommandId::ResetBrush].map(|command| ToolSettingAction { command, checkable: false }));
+            self.state.tool_actions.extend([CommandId::EditBrush, CommandId::ResetBrush].map(|command| ToolSettingAction::new(command, false)));
         }
         self.state.brush_changed = self.state.key_settings.is_some() && self.tools.has_changes(self.state.brush.preset);
         if self.layer_interaction.tool.selection_tool().is_some() && !self.selection_brush_active() {
@@ -8819,7 +8852,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.tool_settings.extend(edges);
         }
         if !self.layer_interaction.tool.encloses() && self.layer_interaction.tool.region().is_some_and(|(_, source, _)| self.lines_from(source) == RegionSource::Reference) {
-            self.state.tool_actions.push(ToolSettingAction { command: CommandId::StopAtColors, checkable: true });
+            self.state.tool_actions.push(ToolSettingAction::new(CommandId::StopAtColors, true));
         }
         self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else { self.tonal_extra() };
         self.state.changed_choices = self.changed_choices();
@@ -8862,7 +8895,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map(|setting| setting.id);
             self.state.tool_extra.push(crate::ToolOption::Choice {
                 id: choice.id, label: self.state.localization.text(choice.label), segmented: false,
-                labeled: false, columns: None, beside: None, before, heading: None, items,
+                labeled: false, columns: None, beside: None, before, heading: None, reset: None, items,
             });
         }
         if !self.brush_settings.as_ref().is_some_and(|s| s.picker.is_some_and(DrawerPicker::is_tool_picker)) {

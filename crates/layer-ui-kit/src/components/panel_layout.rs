@@ -337,7 +337,7 @@ mod tests {
         setting.numeric.kind = layer_ui::NumericKind::Slider;
         let slider = ToolPanelRow::Number(layer_ui::ToolPanelNumber { setting, entry: layer_ui::ToolPanelEntry::Slider, reset: None });
         let segmented = ToolPanelRow::Option(layer_ui::ToolOption::Choice { id: "taper", label: "Taper type".into(), segmented: true, labeled: true,
-            columns: None, beside: None, before: None, heading: None, items: vec![] }, None);
+            columns: None, beside: None, before: None, heading: None, reset: None, items: vec![] }, None);
         let dropdown = ToolPanelRow::Dropdown { id: "mode", label: "Mode".into(), items: vec![], reset: None };
         let rows = [slider.clone(), slider.clone(), segmented, slider, dropdown];
         for (name, m) in drawer_metrics_cases() {

@@ -1428,7 +1428,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect();
         ToolOption::Choice {
             id: tool_settings::COLOR_MIXING, label: self.state.localization.text(MessageId::TOOL_ACTION_GROUP_COLOR_MIXING),
-            segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, items,
+            segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items,
         }
     }
 
@@ -1569,7 +1569,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|option| matches!(option, ToolOption::Choice { id: tool_settings::TAPER, .. }))
             .cloned().collect::<Vec<_>>();
         let localization = &self.state.localization;
-        let dropdown = |id, label, segmented, items| ToolOption::Choice { id, label, segmented, labeled: true, columns: None, beside: None, before: None, heading: None, items };
+        let dropdown = |id, label, segmented, items| ToolOption::Choice { id, label, segmented, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items };
         let item = |id: &'static str, label, value: u8, selected| crate::ToolSetItem { enabled: true, disabled_reason: None, tooltip: None, label: localization.text(label), icon: "",
             action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, tap_action: None, selected, preview: None, changed: false };
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);

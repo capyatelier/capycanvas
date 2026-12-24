@@ -52,9 +52,11 @@ application on one shell each.
   ctk delivers every press at once and keeps one-finger taps, drags and holds
   with it. A leaf declares double-tap participation beside `gesture_offers` via
   `LeafOffers::tap`, and `ctk` delivers `click_count` and the first origin on
-  the real `PointerEvent`: touch and pen discrete double-taps fire on the
-  second press (40–300 ms after the first lift, or the host's resolved window)
-  and drain that contact through release, while mouse keeps its OS rules. A
+  the real `PointerEvent`: touch and pen discrete double-taps pair on the
+  second press (40–300 ms after the first lift, or the host's resolved window):
+  controls that drag, scroll, yield to a drag or sit in a scrolling list or
+  sheet commit on the second lift, while standalone controls fire on the second
+  press and drain that contact through release; mouse keeps its OS rules. A
   second finger cancels the press and makes the contacts a chord
   when it lands within the multi-tap window, or later when both fingers share
   a target that offers a pinch. What such a control does on press must be

@@ -141,6 +141,12 @@ impl ToolbarNumericBinding {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChoiceReset {
+    Item(usize),
+    Action(UiAction),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[expect(clippy::large_enum_variant, reason = "Tool option publications retain inline range fields without allocating")]
 pub enum ToolOption {
@@ -176,6 +182,8 @@ pub enum ToolOption {
         before: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         heading: Option<std::sync::Arc<str>>,
+        #[serde(skip)]
+        reset: Option<ChoiceReset>,
         items: Vec<ToolSetItem>,
     },
     Action {
@@ -187,6 +195,10 @@ pub enum ToolOption {
 impl ToolOption {
     pub fn anchor(&self) -> Option<&'static str> {
         match self { Self::Choice { beside, before, .. } => beside.or(*before), _ => None }
+    }
+    pub(crate) fn with_choice_reset(mut self, choice_reset: Option<ChoiceReset>) -> Self {
+        if let Self::Choice { reset, .. } = &mut self { *reset = choice_reset; }
+        self
     }
     /// Values, selection and presentation copy do not invalidate native editors.
     pub fn same_schema(&self, other: &Self) -> bool {
@@ -321,14 +333,20 @@ impl UiState {
             for (index, item) in items.iter_mut().enumerate() { item.selected = index == selected; }
         }
         (items.len() > 1).then_some(ToolOption::Choice {
-            id, label, segmented, labeled: false, columns: None, beside: None, before: None, heading: None, items,
+            id, label, segmented, labeled: false, columns: None, beside: None, before: None, heading: None, reset: None, items,
         })
     }
 
     pub(crate) fn grouped_action_choice(&self, group: ToolActionGroup, joined: &[(&ToolSettingAction, &CommandState)]) -> Option<ToolOption> {
-        let items = joined.iter().filter(|(action, _)| action.group() == Some(group))
-            .map(|(_, state)| state.choice_item(state.label.clone())).collect();
+        let mut default_item = None;
+        let mut items = Vec::new();
+        for &(action, state) in joined {
+            if action.group() != Some(group) { continue; }
+            if action.reset_default { default_item = Some(items.len()); }
+            items.push(state.choice_item(state.label.clone()));
+        }
         Self::choice_option(group.id(), group.localized_label(&self.localization), group.segmented(), items)
+            .map(|opt| opt.with_choice_reset(default_item.map(ChoiceReset::Item)))
     }
 
     pub(crate) fn setting_entries<'a>(&self, settings: impl IntoIterator<Item = &'a ToolSetting>, pair_tonal: bool) -> Vec<SettingEntry<'a>> {
@@ -351,18 +369,28 @@ impl UiState {
     pub(crate) fn tool_setting_options(&self) -> Vec<ToolOption> {
         let mut options = Vec::new();
         if let LayerCanvasTool::Figure { shape, .. } = self.layer_tools.tool {
-            let modes = self.tool_set.subtools.iter().filter(|item| matches!(
+            let modes: Vec<_> = self.tool_set.subtools.iter().filter(|item| matches!(
                 item.action,
                 UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: s, .. } } } if s == shape
             )).cloned().collect();
-            options.extend(Self::choice_option("figure-mode", self.localization.text(MessageId::TOOL_CONTROL_OUTLINE_OR_FILL), true, modes));
+            let default = modes.iter().position(|item| matches!(
+                item.action,
+                UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { paint, .. } } }
+                    if paint == layer_core::FigurePaint::default()
+            )).map(ChoiceReset::Item);
+            options.extend(Self::choice_option("figure-mode", self.localization.text(MessageId::TOOL_CONTROL_OUTLINE_OR_FILL), true, modes)
+                .map(|opt| opt.with_choice_reset(default)));
         }
-        let eraser_modes = self.tool_set.subtools.iter().filter(|item| matches!(
+        let eraser_modes: Vec<_> = self.tool_set.subtools.iter().filter(|item| matches!(
             item.action,
             UiAction::Invoke { command: CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection }
         )).cloned().collect();
+        let eraser_default = eraser_modes.iter().position(|item| matches!(
+            item.action,
+            UiAction::Invoke { command } if crate::session::vector_eraser(command) == Some(crate::settings::VectorEraser::default())
+        )).map(ChoiceReset::Item);
         if let Some(choice) = Self::choice_option("vector-eraser-mode", self.localization.text(MessageId::COMMAND_ERASER), true, eraser_modes) {
-            return vec![choice];
+            return vec![choice.with_choice_reset(eraser_default)];
         }
         let joined = self.joined_tool_actions();
         let mut seen_groups = Vec::new();

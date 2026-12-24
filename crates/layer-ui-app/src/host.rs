@@ -835,7 +835,19 @@ impl<'a> CapyEventCtx<'a> {
 
     pub(crate) fn click_panel_hit(&mut self, hit: LocalHit, event: &ctk::PointerEvent) -> Option<ctk::Update<AppIntent>> {
         let snap = self.snapshot_arc();
-        let (declared, fallback) = match self.parts().panel(hit) {
+        let part = self.parts().panel(hit);
+        if let Some(reset) = self.parts().bar_reset(hit) {
+            if matches!(part, Some((_, PanelPart::BarSettingReset { .. }))) {
+                if !self.ref_is_live(reset.control) { return Some(ctk::Update::consumed()); }
+                let action = if event.is_double_click() { layer_ui::ControlInput::double_tap_reset(reset.control, None) } else { layer_ui::ControlInput::tap(reset.control) };
+                return Some(ctk::Update::intent(AppIntent::from(action)).with_rebuild());
+            }
+            if event.is_double_click() && let Some((_, PanelPart::Action { action, .. })) = &part && self.ref_is_live(reset.control) {
+                let fb = match action { UiAction::Control { input } => Some(input.clone()), _ => None };
+                return Some(ctk::Update::intent(AppIntent::from(layer_ui::ControlInput::double_tap_reset(reset.control, fb))).with_rebuild());
+            }
+        }
+        let (declared, fallback) = match part {
             Some((panel, PanelPart::ToolbarTile { tile_id, control })) => {
                 let raw = UiAction::ActivateTile { panel, tile: tile_id };
                 let fb = snap.as_deref()
@@ -2824,8 +2836,10 @@ impl WorkspaceHost {
                 Some((_, crate::panels::tool_settings::BarPopoverTarget::CommandGroup { .. }))
             )
         });
-        let bar_changed = self.state.snapshot.as_deref().is_some_and(|s| {
-            active_bar_ctx(s, false) != active_bar_ctx(&next, false) || active_bar_ctx(s, true) != active_bar_ctx(&next, true)
+        let bar_tap_changed = self.state.snapshot.as_deref().is_some_and(|s| {
+            s.controls.settings_bar_tap_owner != next.controls.settings_bar_tap_owner
+                || active_bar_ctx(s, false).is_some() != active_bar_ctx(&next, false).is_some()
+                || active_bar_ctx(s, true) != active_bar_ctx(&next, true)
         });
         let brush_preset_changed = self.state.snapshot.as_deref().is_some_and(|s| {
             s.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset)) != next.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset))
@@ -2837,7 +2851,7 @@ impl WorkspaceHost {
             if crate::panel_ctx::panel_control_surface(slot, panel, command_editor)
                 .is_some_and(|surface| self.state.snapshot.as_deref().is_some_and(|s| s.controls.surface_revocation(surface) != next.controls.surface_revocation(surface))));
         self.components.clear_double_click_if(|owner| workspace_changed
-            || (bar_changed && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar()))
+            || (bar_tap_changed && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar()))
             || (toolbar_context_changed && matches!(owner, ComponentKey::PhoneSliders | ComponentKey::BrushSettings))
             || (brush_preset_changed && matches!(owner, ComponentKey::BrushSettings))
             || (doc_changed && matches!(owner, ComponentKey::Panel(_, Panel::Layers | Panel::Color | Panel::Proof | Panel::Properties | Panel::Adjustments | Panel::Navigator | Panel::Palettes))));

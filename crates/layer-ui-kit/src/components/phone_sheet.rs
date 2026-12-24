@@ -2033,8 +2033,8 @@ mod tests {
     #[test]
     fn filter_footer_mounts_fitted_scope_and_completion_controls() {
         let theme = CapyTheme::dark_default();
-        let scope = layer_ui::CanvasBarItem {
-            option: layer_ui::ToolOption::Choice {
+        let scope = layer_ui::CanvasBarItem::plain(
+            layer_ui::ToolOption::Choice {
                 id: "filter-scope",
                 label: std::sync::Arc::from("Scope"),
                 segmented: false,
@@ -2043,6 +2043,7 @@ mod tests {
                 beside: None,
                 before: None,
                 heading: None,
+                reset: None,
                 items: vec![layer_ui::ToolSetItem {
                     label: std::sync::Arc::from("Layer"),
                     tooltip: None,
@@ -2056,37 +2057,31 @@ mod tests {
                     changed: false,
                 }],
             },
-            label: std::sync::Arc::from("Layer"),
-            accent: false,
-            menu: None,
-            icon: None,
-            icon_only: false,
-            separated: false,
-            setting: None,
-        };
-        let btn = |id: CommandId, icon: &'static str, name: &str, accent: bool| layer_ui::CanvasBarItem {
-            option: layer_ui::ToolOption::Action {
-                state: layer_ui::CommandState {
-                    id,
+            std::sync::Arc::from("Layer"),
+        );
+        let btn = |id: CommandId, icon: &'static str, name: &str, accent: bool| {
+            let mut item = layer_ui::CanvasBarItem::plain(
+                layer_ui::ToolOption::Action {
+                    state: layer_ui::CommandState {
+                        id,
+                        checkable: false,
+                        icon: Some(icon),
+                        label: std::sync::Arc::from(name),
+                        enabled: true,
+                        disabled_reason: None,
+                        selected: false,
+                        shortcut: String::new(),
+                        tooltip: name.to_owned(),
+                        bindings: Vec::new(),
+                    },
                     checkable: false,
-                    icon: Some(icon),
-                    label: std::sync::Arc::from(name),
-                    enabled: true,
-                    disabled_reason: None,
-                    selected: false,
-                    shortcut: String::new(),
-                    tooltip: name.to_owned(),
-                    bindings: Vec::new(),
                 },
-                checkable: false,
-            },
-            label: std::sync::Arc::from(""),
-            accent,
-            menu: None,
-            icon: Some(icon),
-            icon_only: true,
-            separated: false,
-            setting: None,
+                std::sync::Arc::from(""),
+            );
+            item.accent = accent;
+            item.icon = Some(icon);
+            item.icon_only = true;
+            item
         };
         let bar = CanvasBarView {
             context: layer_ui::CanvasBarContext { generation: 1, kind: layer_ui::CanvasBarKind::Settings },

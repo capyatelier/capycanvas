@@ -30,7 +30,7 @@ const SCRUB_TRANSVERSE_SLOP_SCALE: f32 = 3.0;
 pub enum TapDevice { Mouse, Pen, Touch }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TapClock { DownToDown, UpToDown, UpToUp }
+pub enum TapClock { DownToDown, UpToDown, UpToUp, UpToDownOnRelease }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TapSlop { None, Strict(f32), Inclusive(f32) }
@@ -109,7 +109,7 @@ impl<K> TapSequence<K> {
         }
         let matched = self.seed.as_ref().filter(|s| Self::matches_seed(s, &key, device, pos, time_ns, spec))
             .map(|s| (s.count.saturating_add(1), s.first));
-        if spec.clock == TapClock::UpToUp {
+        if matches!(spec.clock, TapClock::UpToUp | TapClock::UpToDownOnRelease) {
             if matched.is_none() { self.seed = None; }
             self.pending = Some(Self::new_pending(key, device, source_id, pos, time_ns, 1, spec));
             return None;
@@ -152,12 +152,13 @@ impl<K> TapSequence<K> {
             return TapRelease::empty();
         }
         if p.spec.clock == TapClock::DownToDown { return TapRelease { hit: None, seed: None, drop_seed_on_reject: true }; }
-        if p.spec.clock == TapClock::UpToUp
-            && let Some(seed) = self.seed.as_ref().filter(|s| Self::matches_seed(s, &p.key, p.device, p.down_pos, time_ns, p.spec))
-        {
-            let hit = TapHit { count: seed.count.saturating_add(1), first: seed.first, down: p.down_pos };
-            self.seed = None;
-            return TapRelease { hit: Some(hit), seed: None, drop_seed_on_reject: false };
+        if matches!(p.spec.clock, TapClock::UpToUp | TapClock::UpToDownOnRelease) {
+            let match_ns = if p.spec.clock == TapClock::UpToUp { time_ns } else { p.down_ns };
+            if let Some(seed) = self.seed.as_ref().filter(|s| Self::matches_seed(s, &p.key, p.device, p.down_pos, match_ns, p.spec)) {
+                let hit = TapHit { count: seed.count.saturating_add(1), first: seed.first, down: p.down_pos };
+                self.seed = None;
+                return TapRelease { hit: Some(hit), seed: None, drop_seed_on_reject: false };
+            }
         }
         if self.seed.as_ref().is_some_and(|s| time_ns < s.time_ns) { self.seed = None; return TapRelease::empty(); }
         TapRelease { hit: None, seed: Some(TapSeed { key: p.key, device: p.device, first: p.down_pos, time_ns, count: p.next_count }), drop_seed_on_reject: false }

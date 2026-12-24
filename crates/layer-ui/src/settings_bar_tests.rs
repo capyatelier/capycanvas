@@ -457,6 +457,7 @@ fn command_bar_single_choice_group_keeps_its_submenu_in_more() {
                 beside: None,
                 before: None,
                 heading: None,
+                reset: None,
                 items: vec![choice],
             },
             "Mode".into(),
@@ -3704,4 +3705,77 @@ fn settings_bar_shrink_sheds_idle_readout_padding_before_shrinking_below_tight_f
         vec![("pull", 173.), ("charge", 120.)],
         "slider idle readout padding sheds before a sibling non-slider choice pill shrinks"
     );
+}
+
+#[test]
+fn settings_bar_reset_engine_sync_for_rulers_clone_and_enclose_fill() {
+    let mut s = sketch_session();
+    let mut seq = 1u64;
+    let mut pen_at = |s: &mut UiSession<Recorder>, phase: PenPhase, [x, y]: [f32; 2]| {
+        let m = s.state.camera.document_to_surface();
+        let mut e = event(s, seq, phase, if matches!(phase, PenPhase::Up | PenPhase::Cancel) { 0. } else { 0.8 });
+        e.surface_position = layer_core::Point { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] };
+        let ts = e.timestamp_ns;
+        s.pen(e);
+        s.frame(ts, ts).unwrap();
+        if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
+            s.frame(ts + 100_000_000, ts + 100_000_000).unwrap();
+        }
+        seq += 1;
+    };
+    let double_tap_reset = |s: &mut UiSession<Recorder>, id: &str| {
+        let binding = s.test_controls().resolve_settings_bar_reset(id)
+            .unwrap_or_else(|| panic!("expected reset binding for {id}"));
+        s.dispatch(ControlInput::tap(binding.control)).unwrap();
+        s.dispatch(ControlInput::double_tap_reset(binding.control, None)).unwrap();
+    };
+
+    invoke(&mut s, CommandId::Ruler);
+    pen_at(&mut s, PenPhase::Down, [400., 450.]);
+    pen_at(&mut s, PenPhase::Move, [800., 450.]);
+    pen_at(&mut s, PenPhase::Up, [800., 450.]);
+    assert_eq!(s.engine.document().rulers().count(), 1);
+    s.rulers.selected = None;
+    s.refresh_tools();
+    s.changed(regions::DOCUMENT | regions::COMMANDS, false);
+    invoke(&mut s, CommandId::SnapRulers);
+    assert!(!s.command(CommandId::SnapRulers).selected);
+    double_tap_reset(&mut s, "snap_rulers");
+    assert!(s.command(CommandId::SnapRulers).selected);
+    invoke(&mut s, CommandId::DrawingBrush);
+    pen_at(&mut s, PenPhase::Down, [600., 452.]);
+    assert!(s.engine.active_ruler_constraint().is_some(), "Finding 3: engine snaps to ruler 2px off guide");
+    pen_at(&mut s, PenPhase::Cancel, [600., 452.]);
+
+    invoke(&mut s, CommandId::SelectAll);
+    invoke(&mut s, CommandId::FillSelection);
+    invoke(&mut s, CommandId::Deselect);
+    invoke(&mut s, CommandId::Clone);
+    invoke(&mut s, CommandId::SelectionEditing);
+    pen_at(&mut s, PenPhase::Down, [520., 460.]);
+    pen_at(&mut s, PenPhase::Move, [540., 460.]);
+    pen_at(&mut s, PenPhase::Up, [540., 460.]);
+    let orig_offset = s.engine.clone_source().offset.expect("Finding 4: aligned stroke establishes offset");
+    invoke(&mut s, CommandId::CloneFlipHorizontal);
+    assert!(s.command(CommandId::CloneFlipHorizontal).selected);
+    double_tap_reset(&mut s, "clone_flip_horizontal");
+    let after_flip = s.engine.clone_source();
+    assert!(!after_flip.flip[0], "Finding 4: horizontal flip returns to false");
+    let restored = after_flip.offset.expect("Finding 4: aligned offset preserved");
+    assert!((restored[0] - orig_offset[0]).abs() < 1e-2 && (restored[1] - orig_offset[1]).abs() < 1e-2,
+        "Finding 4: offset restored from {:?} to {:?}", orig_offset, restored);
+    double_tap_reset(&mut s, "clone_aligned");
+    assert!(s.engine.clone_source().aligned && s.engine.clone_source().offset == Some(restored),
+        "Finding 4: resetting already-aligned Clone preserves offset");
+
+    invoke(&mut s, CommandId::EncloseFill);
+    invoke(&mut s, CommandId::FillAreasAnyColour);
+    pen_at(&mut s, PenPhase::Down, [400., 400.]);
+    pen_at(&mut s, PenPhase::Move, [460., 420.]);
+    assert!(s.test_controls().resolve_settings_bar_reset("fill-areas").is_none(),
+        "Finding 8: fill-areas offers no reset during active enclosure");
+    assert!(s.dispatch(UiAction::ResetToolSetting { id: "fill-areas".into() }).is_err(),
+        "Finding 8: direct ResetToolSetting rejects fill-areas during active enclosure");
+    assert!(s.command(CommandId::FillAreasAnyColour).selected, "Finding 8: fill-areas stays AnyColour during enclosure");
+    pen_at(&mut s, PenPhase::Cancel, [460., 420.]);
 }

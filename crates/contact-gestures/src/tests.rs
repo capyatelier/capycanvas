@@ -600,3 +600,46 @@ fn a_fast_pinch_quick_pinches_while_the_last_finger_keeps_moving_after_the_first
     }
     assert!(results.iter().all(|(_, intent)| *intent == Some(Intent::QuickPinch { outward: false })), "{results:?}");
 }
+
+#[test]
+fn up_to_down_on_release_confirms_clean_lift_and_yields_to_drag_or_hold() {
+    let ms = 1_000_000u64;
+    let spec = TapSpec {
+        clock: TapClock::UpToDownOnRelease,
+        min_gap_ns: MIN_DOUBLE_TAP_NS,
+        max_gap_ns: DEFAULT_DOUBLE_TAP_NS,
+        max_hold_ns: DEFAULT_HOLD_MS as u64 * ms,
+        distance: 24.0,
+        inclusive_distance: false,
+        slop: TapSlop::Inclusive(DEFAULT_SLOP),
+        max_count: 2,
+    };
+    for device in [TapDevice::Touch, TapDevice::Pen] {
+        let mut seq = TapSequence::new();
+        assert!(seq.down(1u64, device, 1, [10.0, 10.0], 100 * ms, spec).is_none());
+        assert!(seq.up(device, 1, [10.0, 10.0], 120 * ms, true).is_none());
+        assert!(seq.down(1u64, device, 2, [12.0, 10.0], 180 * ms, spec).is_none());
+        assert_eq!(seq.up(device, 2, [12.0, 10.0], 200 * ms, true).map(|h| h.count), Some(2));
+
+        let mut dragged = TapSequence::new();
+        dragged.down(1u64, device, 1, [10.0, 10.0], 100 * ms, spec);
+        dragged.up(device, 1, [10.0, 10.0], 120 * ms, true);
+        assert!(dragged.down(1u64, device, 2, [10.0, 10.0], 180 * ms, spec).is_none());
+        dragged.moved(device, 2, [40.0, 10.0], 195 * ms);
+        assert!(dragged.up(device, 2, [40.0, 10.0], 210 * ms, true).is_none());
+
+        let mut held = TapSequence::new();
+        held.down(1u64, device, 1, [10.0, 10.0], 100 * ms, spec);
+        held.up(device, 1, [10.0, 10.0], 120 * ms, true);
+        assert!(held.down(1u64, device, 2, [10.0, 10.0], 180 * ms, spec).is_none());
+        assert!(held.up(device, 2, [10.0, 10.0], 600 * ms, true).is_none());
+
+        let mut cleared = TapSequence::new();
+        assert!(cleared.down(1u64, device, 1, [10.0, 10.0], 100 * ms, spec).is_none());
+        assert!(cleared.up(device, 1, [10.0, 10.0], 120 * ms, true).is_none());
+        assert!(cleared.down(1u64, device, 2, [10.0, 10.0], 180 * ms, spec).is_none());
+        cleared.clear_seed();
+        assert!(cleared.seed_key().is_none());
+        assert_eq!(cleared.up(device, 2, [10.0, 10.0], 200 * ms, true), None);
+    }
+}

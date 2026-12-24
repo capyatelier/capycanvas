@@ -261,10 +261,10 @@ impl<K: PartialEq, T: PartialEq> PartialEq for TapTarget<K, T> {
     }
 }
 
-pub(super) enum TapObservation<M> {
-    Continue(PointerEvent, Option<LeafOffers>),
+enum TapObservation<C: Component> {
+    Continue(PointerEvent, Option<LeafOffers>, Option<gestures::MountedDownPlan<C>>),
     DirectText(PointerEvent),
-    Handled((Update<M>, CaptureTransition)),
+    Handled((Update<C::Msg>, CaptureTransition)),
 }
 
 struct InteractionState<K, T> {
@@ -1521,15 +1521,16 @@ impl<C: Component> Components<C> {
             caught
         } else {
             let event = pending_event.unwrap();
-            match self.observe_raw_tap(ctx, event, hit.as_ref()) {
+            let mounted_hits = mounted.then_some(hits_and_scrolls).flatten();
+            match self.observe_raw_tap(ctx, mounted_hits, event, hit.as_ref()) {
                 TapObservation::Handled(mut out) => {
                     if !mouse_stop.ops.is_empty() { mouse_stop.merge(out.0); out.0 = mouse_stop; }
                     self.sync_contact(lane);
                     return out;
                 }
                 TapObservation::DirectText(ev) => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
-                TapObservation::Continue(ev, leaf_offers) => match hits_and_scrolls {
-                    Some((hits, scrolls)) if mounted => self.route_mounted_pointer_inner(ctx, hits, scrolls, ev, hit, leaf_offers),
+                TapObservation::Continue(ev, leaf_offers, down_plan) => match hits_and_scrolls {
+                    Some(hits) if mounted => self.route_mounted_pointer_inner(ctx, hits, ev, hit, leaf_offers, down_plan),
                     _ => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
                 },
             }
@@ -1554,7 +1555,7 @@ impl<C: Component> Components<C> {
         Some((Update::consumed(), CaptureTransition::Unchanged))
     }
 
-    fn observe_raw_tap(&mut self, ctx: &mut C::EventCtx<'_>, event: PointerEvent, current: Option<&ComponentHit<C>>) -> TapObservation<C::Msg>
+    fn observe_raw_tap(&mut self, ctx: &mut C::EventCtx<'_>, mounted_hits: Option<HitContext<'_, C>>, event: PointerEvent, current: Option<&ComponentHit<C>>) -> TapObservation<C>
     where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
         let slot = lane.index();
@@ -1563,25 +1564,41 @@ impl<C: Component> Components<C> {
                 if let Some((dev, id)) = event.source.tap_device_and_id() {
                     self.interaction.clicks[slot].moved(dev, id, event.pos, event.device_ns);
                 }
-                TapObservation::Continue(event, None)
+                TapObservation::Continue(event, None, None)
             }
-            PointerPhase::Cancel | PointerPhase::Leave => { self.interaction.clicks[slot].clear(); TapObservation::Continue(event, None) }
-            PointerPhase::Up => TapObservation::Continue(event, None),
+            PointerPhase::Cancel | PointerPhase::Leave => { self.interaction.clicks[slot].clear(); TapObservation::Continue(event, None, None) }
+            PointerPhase::Up => TapObservation::Continue(event, None, None),
             PointerPhase::Down => {
                 let leaf_offers = current.map(|(leaf, rect)| C::gesture_offers(ctx, &leaf.target, &event, *rect));
                 if self.gestures[slot].is_some() || self.dispatcher.has_lane_capture(lane) {
                     self.interaction.clicks[slot].clear();
-                    return TapObservation::Continue(event, leaf_offers);
+                    return TapObservation::Continue(event, leaf_offers, None);
                 }
-                let (Some((dev, id)), Some((leaf, rect)), Some(binding)) = (
+                let (Some((dev, id)), Some((leaf, rect)), Some(offers), Some(binding)) = (
                     event.source.tap_device_and_id(),
                     current,
+                    leaf_offers,
                     leaf_offers.and_then(|offers| offers.tap),
                 ) else {
                     self.interaction.clicks[slot].clear();
-                    return TapObservation::Continue(event, leaf_offers);
+                    return TapObservation::Continue(event, leaf_offers, None);
                 };
-                let spec = binding.resolve_spec(event.source, event.viewport, event.policy, event.double_click);
+                let mut spec = binding.resolve_spec(event.source, event.viewport, event.policy, event.double_click);
+                let mut down_plan = None;
+                if spec.clock == contact_gestures::TapClock::UpToDown && binding.role == TapRole::Control {
+                    let ordinary = GestureOffers::from_declared::<C>(ctx, &leaf.target, &event, offers, true);
+                    let yields_or_drags = offers.gestures.is_some_and(GestureOffers::yields_to_competitor)
+                        || ordinary.is_some_and(GestureOffers::has_drag_or_scroll)
+                        || mounted_hits.is_some_and(|hits| {
+                            let plan = self.plan_mounted_down(ctx, hits, &event, (leaf, *rect), offers, ordinary);
+                            let competes = plan.has_drag_competitor();
+                            down_plan = Some(plan);
+                            competes
+                        });
+                    if yields_or_drags {
+                        spec.clock = contact_gestures::TapClock::UpToDownOnRelease;
+                    }
+                }
                 let key = TapTarget { owner: leaf.owner.clone(), target: leaf.target.clone(), key: binding.key, role: binding.role };
                 if !self.touch_is_palm_guarded(&event) {
                     for other in ContactLane::ALL {
@@ -1593,7 +1610,7 @@ impl<C: Component> Components<C> {
                     }
                 }
                 let Some(hit) = self.interaction.clicks[slot].down(key.clone(), dev, id, event.pos, event.device_ns, spec) else {
-                    return TapObservation::Continue(event, leaf_offers);
+                    return TapObservation::Continue(event, leaf_offers, down_plan);
                 };
                 if binding.role == TapRole::Text { return TapObservation::DirectText(event.with_tap_hit(hit.count, hit.first, hit.down)); }
                 if let Some(handled) = self.deliver_discrete_double_tap(ctx, leaf, *rect, &event, hit, binding.key) {
@@ -1601,7 +1618,7 @@ impl<C: Component> Components<C> {
                     return TapObservation::Handled((handled, CaptureTransition::Unchanged));
                 }
                 self.interaction.clicks[slot].decline_down(key, dev, id, event.pos, event.device_ns, spec);
-                TapObservation::Continue(event, leaf_offers)
+                TapObservation::Continue(event, leaf_offers, down_plan)
             }
         }
     }

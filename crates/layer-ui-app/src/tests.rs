@@ -25757,8 +25757,8 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let knob_b = [k0.x + k0.width * 0.5, k0.y + k0.height * 0.5 + 4.0];
         let _ = tap(&mut host, finger, knob_a, vp, 2_000 * ms, 2_020 * ms);
         let (d_same, u_same) = tap(&mut host, finger2, knob_b, vp, 2_200 * ms, 2_450 * ms);
-        assert!(d_same.iter().any(is_wrapped_reset));
-        assert!(!u_same.iter().any(is_any_reset));
+        assert!(!d_same.iter().any(is_any_reset));
+        assert!(u_same.iter().any(is_wrapped_reset));
     }
 
     {
@@ -25805,8 +25805,8 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let (d1, u1) = tap(&mut host, finger, center, vp, 1_000 * ms, 1_020 * ms);
         for a in d1.into_iter().chain(u1) { session.dispatch(a).unwrap(); }
         let (d_f, u_f) = tap(&mut host, finger2, off10, vp, 1_200 * ms, 1_450 * ms);
-        assert!(d_f.iter().any(|a| is_curve_remove(a, Some(layer_ui::CURVE_PICK_RADIUS_FINGER))));
-        assert!(!u_f.iter().any(is_any_curve_remove));
+        assert!(!d_f.iter().any(is_any_curve_remove));
+        assert!(u_f.iter().any(|a| is_curve_remove(a, Some(layer_ui::CURVE_PICK_RADIUS_FINGER))));
         for a in d_f.into_iter().chain(u_f) { session.dispatch(a).unwrap(); }
         let after = &session.state().layer_properties.controls.iter().find(|c| c.key == key).unwrap().value;
         assert_eq!(*after, layer_core::EffectValue::Curve(vec![[0.0, 0.0], [1.0, 1.0]]));
@@ -25857,8 +25857,8 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let (d1, u1) = tap(&mut host, finger, center, vp, 1_000 * ms, 1_020 * ms);
         for a in d1.into_iter().chain(u1) { session.dispatch(a).unwrap(); }
         let (d_f, u_f) = tap(&mut host, finger2, off10, vp, 1_200 * ms, 1_450 * ms);
-        assert!(d_f.iter().any(|a| is_remove(a, Some(layer_ui::CURVE_PICK_RADIUS_FINGER))));
-        assert!(!u_f.iter().any(is_any_remove));
+        assert!(!d_f.iter().any(is_any_remove));
+        assert!(u_f.iter().any(|a| is_remove(a, Some(layer_ui::CURVE_PICK_RADIUS_FINGER))));
         for a in d_f.into_iter().chain(u_f) { session.dispatch(a).unwrap(); }
         let after = &session.state().brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve.points;
         assert_eq!(*after, vec![[0.0, 0.0], [1.0, 1.0]]);
@@ -26936,11 +26936,16 @@ fn non_slider_brush_setting_label_double_click_and_touch_double_tap_reset() {
     let _ = host.dispatch_pointer(PointerEvent::from_source(f1, PointerPhase::Down, pt, vp, 1_000 * ms).with_device_ns(1_000 * ms));
     let _ = host.dispatch_pointer(PointerEvent::from_source(f1, PointerPhase::Up, pt, vp, 1_010 * ms).with_device_ns(1_010 * ms));
     let t_down2 = host.dispatch_pointer(PointerEvent::from_source(f2, PointerPhase::Down, pt, vp, 1_150 * ms).with_device_ns(1_150 * ms));
-    let _ = host.dispatch_pointer(PointerEvent::from_source(f2, PointerPhase::Up, pt, vp, 1_160 * ms).with_device_ns(1_160 * ms));
+    let t_up2 = host.dispatch_pointer(PointerEvent::from_source(f2, PointerPhase::Up, pt, vp, 1_160 * ms).with_device_ns(1_160 * ms));
     assert!(
-        t_down2.ui_actions().any(is_reset),
-        "touch double-tap on changed non-slider brush label must reset color_mixing at Down2: {:?}",
+        !t_down2.ui_actions().any(is_reset),
+        "touch double-tap on yielding brush label must defer reset until lift: {:?}",
         t_down2.ui_actions().collect::<Vec<_>>()
+    );
+    assert!(
+        t_up2.ui_actions().any(is_reset),
+        "touch double-tap on changed non-slider brush label must reset color_mixing at Up2: {:?}",
+        t_up2.ui_actions().collect::<Vec<_>>()
     );
 
     let outside = [label_r.x + label_r.width + 6.0, pt[1]];

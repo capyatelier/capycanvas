@@ -897,7 +897,7 @@ fn bar_choice_option(
     items: Vec<ToolSetItem>,
 ) -> ToolOption {
     ToolOption::Choice {
-        id, label, segmented, labeled, columns: None, beside: None, before: None, heading: None, items,
+        id, label, segmented, labeled, columns: None, beside: None, before: None, heading: None, reset: None, items,
     }
 }
 
@@ -938,10 +938,12 @@ fn gradient_sub_item(control: Option<&PropertyControl>, id: &str, localizer: &Lo
             let icon = Some(color_mix_icon(gradient.interpolation));
             let label: std::sync::Arc<str> = g.interpolation_label.as_str().into();
             let option = bar_choice_option("gradient-interpolation", label.clone(), false, true, items);
-            Some(
-                CanvasBarItem { icon, ..CanvasBarItem::plain(option, label) }
-                    .with_setting("gradient-interpolation", CanvasBarFace::ChoiceWord, CanvasBarRow::Bottom),
-            )
+            let default_interp = match &control.default {
+                layer_core::EffectValue::Gradient(def) => def.interpolation,
+                _ => layer_core::GradientDefinition::default().interpolation,
+            };
+            let reset = enabled.then(|| control_offers::ResetPlan::Action(g.destination.edit_action(GradientEdit::Interpolation { value: default_interp }, None)));
+            Some(CanvasBarItem { icon, ..CanvasBarItem::plain(option, label) }.with_setting("gradient-interpolation", CanvasBarFace::ChoiceWord, CanvasBarRow::Bottom).with_reset_plan(reset))
         }
         "gradient-remove-stop" => GradientTrack::movable_stop(g.selected, gradient.stops.len()).then(|| {
             action_item("gradient-remove-stop", localizer.text(MessageId::NATIVE_COLOR_REMOVE_STOP), "minus", GradientEdit::remove_stop(g.selected))
@@ -1331,7 +1333,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let entries: Vec<SettingsBarEntry> = resolved
             .into_iter()
             .map(|entry| {
-                let item = bind_setting_item(&mut options, &entry.id, loc);
+                let item = bind_setting_item(&mut options, &entry.id, loc).map(|mut item| {
+                    if item.reset_plan.is_none() {
+                        item.reset_plan = self.option_reset_plan(&item.option);
+                    }
+                    item
+                });
                 SettingsBarEntry::bound(entry, item, &self.state)
             })
             .collect();
@@ -1558,20 +1565,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                         view.controls.iter().find(|c| c.key == want)
                     };
                     match (find("black"), find("gamma"), find("white")) {
-                        (Some(black), Some(gamma), Some(white)) => Some(CanvasBarItem {
-                            icon: Some("levels"),
-                            ..CanvasBarItem::plain(
-                                ToolOption::Levels(Box::new(LevelsBarModel {
-                                    layer,
-                                    epoch,
-                                    trial_serial: Some(serial),
-                                    black: levels_marker_from_control(black, [0.0, 1.0], enabled),
-                                    gamma: levels_marker_from_control(gamma, [LEVELS_GAMMA_MIN, LEVELS_GAMMA_MAX], enabled),
-                                    white: levels_marker_from_control(white, [0.0, 1.0], enabled),
-                                })),
-                                loc.text(MessageId::RESOURCES_FILTER_LEVELS),
-                            )
-                        }.with_setting("filter-levels", CanvasBarFace::LevelsPlot, CanvasBarRow::Upper)),
+                        (Some(black), Some(gamma), Some(white)) => Some({
+                            let model = LevelsBarModel {
+                                layer,
+                                epoch,
+                                trial_serial: Some(serial),
+                                black: levels_marker_from_control(black, [0.0, 1.0], enabled),
+                                gamma: levels_marker_from_control(gamma, [LEVELS_GAMMA_MIN, LEVELS_GAMMA_MAX], enabled),
+                                white: levels_marker_from_control(white, [0.0, 1.0], enabled),
+                            };
+                            let resets: Vec<_> = model.markers().into_iter().filter(|m| m.enabled)
+                                .map(|m| UiAction::Effect { action: EffectAction::Reset { layer, key: m.key.clone() } }).collect();
+                            CanvasBarItem {
+                                icon: Some("levels"),
+                                ..CanvasBarItem::plain(ToolOption::Levels(Box::new(model)), loc.text(MessageId::RESOURCES_FILTER_LEVELS))
+                            }.with_setting("filter-levels", CanvasBarFace::LevelsPlot, CanvasBarRow::Upper)
+                                .with_reset_plan((!resets.is_empty()).then_some(control_offers::ResetPlan::Compound(resets)))
+                        }),
                         _ => None,
                     }
                 }
@@ -1586,10 +1596,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .collect();
                     let label: std::sync::Arc<str> = view.resource_label.as_deref().unwrap_or("").into();
                     let caption: std::sync::Arc<str> = view.resource_name.as_deref().unwrap_or(label.as_ref()).into();
+                    let reset_plan = items.iter()
+                        .find(|i| i.enabled && matches!(i.action, UiAction::Effect { action: EffectAction::LookupPreset { preset: None, .. } }))
+                        .map(|i| control_offers::ResetPlan::Action(i.action.clone()));
                     (!items.is_empty()).then(|| CanvasBarItem {
                         icon: Some("color_lookup"),
                         ..CanvasBarItem::plain(bar_choice_option("filter-resource", label, false, true, items), caption)
-                    }.with_setting("filter-resource", CanvasBarFace::ChoiceWord, CanvasBarRow::Bottom))
+                    }.with_setting("filter-resource", CanvasBarFace::ChoiceWord, CanvasBarRow::Bottom).with_reset_plan(reset_plan))
                 }
                 sub @ ("gradient-reverse" | "gradient-interpolation" | "gradient-remove-stop" | "gradient-reset") => {
                     gradient_sub_item(gradient_control, sub, loc)
@@ -1616,13 +1629,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 i == selected, enabled && !control.disabled, Some(opt.clone()),
                             )).collect();
                             let label: std::sync::Arc<str> = control.label.as_str().into();
+                            let reset_plan = (enabled && !control.disabled).then(|| control_offers::ResetPlan::Action(
+                                UiAction::Effect { action: EffectAction::Reset { layer, key: control.key.clone() } },
+                            ));
                             return CanvasBarItem {
                                 icon: Some("gradient"), icon_only: true,
                                 ..CanvasBarItem::plain(bar_choice_option("style", label.clone(), true, false, items), label)
-                            }.with_setting("style", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom);
+                            }.with_setting("style", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom).with_reset_plan(reset_plan);
                         }
                         let mut control = control.clone();
                         control.disabled |= !enabled;
+                        let reset_plan = if control.disabled {
+                            None
+                        } else if matches!(control.kind, PropertyKind::Gradient) {
+                            control.gradient.as_ref().map(|g| control_offers::ResetPlan::Action(g.destination.edit_action(GradientEdit::Reset, None)))
+                        } else {
+                            Some(control_offers::ResetPlan::Action(UiAction::Effect { action: EffectAction::Reset { layer, key: control.key.clone() } }))
+                        };
                         let label: std::sync::Arc<str> = control.label.as_str().into();
                         let icon_only = matches!(face, CanvasBarFace::Toggle | CanvasBarFace::ColorSwatch | CanvasBarFace::ChoiceIcon);
                         let option = if matches!(control.kind, PropertyKind::Gradient) {
@@ -1630,7 +1653,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         } else {
                             ToolOption::Property { layer, epoch, trial_serial: Some(serial), curve_white: view.curve_white, control: Box::new(control) }
                         };
-                        CanvasBarItem { icon: Some(icon), icon_only, ..CanvasBarItem::plain(option, label) }.with_setting(id, face, row)
+                        CanvasBarItem { icon: Some(icon), icon_only, ..CanvasBarItem::plain(option, label) }
+                            .with_setting(id, face, row)
+                            .with_reset_plan(reset_plan)
                     })
                 },
             };
@@ -1671,11 +1696,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 scope_item(FilterScope::Layer, loc.text(MessageId::RESOURCES_FILTER_SCOPE_LAYER), "layer-one", trial.plan.availability.layer_enabled(), &trial.plan.availability.layer_reason),
                 scope_item(FilterScope::WholeImage, loc.text(MessageId::RESOURCES_FILTER_SCOPE_WHOLE_IMAGE), "layers", trial.plan.availability.whole_enabled(), &trial.plan.availability.whole_reason),
             ];
+            let reset_plan = trial.initial_scope.and_then(|initial| {
+                let target = UiAction::Effect { action: EffectAction::TrialScope { serial, scope: initial } };
+                scope_items.iter().find(|i| i.enabled && i.action == target)
+                    .map(|i| control_offers::ResetPlan::Action(i.action.clone()))
+            });
             let icon = Some(if trial.plan.scope == Some(FilterScope::Layer) { "layer-one" } else { "layers" });
             items.push(CanvasBarItem {
                 icon, icon_only: true, separated: true,
                 ..CanvasBarItem::plain(bar_choice_option("filter-scope", scope_label.clone(), true, false, scope_items), scope_label)
-            }.with_setting("filter-scope", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom));
+            }.with_setting("filter-scope", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom).with_reset_plan(reset_plan));
         }
 
         let mut cancel = bar_action_item(
