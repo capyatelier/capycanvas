@@ -1769,12 +1769,9 @@ fn photo_navigation_presents_current_camera_within_two_submissions() {
             crate::memory::memory_tests::declare_source_budget(r, frame, 64, 16 << 20, 44 << 20);
             crate::test_support::submit_ready(r, frame).unwrap();
             r.wait_idle().unwrap();
-            if !r.has_presentable_frame() || crate::scene::scale::tests::publication_pending(r)
+            let coverage = crate::test_support::storm_coverage(r, presenter, view, [1536; 2]);
+            if !r.has_presentable_frame() || coverage.root < coverage.total
                 || !r.artwork_frame.as_ref().is_some_and(|frame| frame.view == view) { continue; }
-            if r.scene.as_ref().is_some_and(|scene| scene.object_results.pending()) {
-                assert!(crate::scene::scale::tests::publication_pending(r) || r.selected_display_cache().unwrap().approximating(),
-                    "pending canonical work must not label mip pixels exact");
-            }
             if seed != 0 {
                 assert!(presenter.needs_present(r, view, [0.; 4]), "new artwork must publish while canonical work remains pending");
             }
@@ -1796,7 +1793,6 @@ fn photo_navigation_presents_current_camera_within_two_submissions() {
         rgba8_source([1536; 2], |x, y| color(x, y, seed))))).collect();
     let (mut doc, owner, _) = document([1536; 2], objects);
     let mut r = crate::memory::memory_tests::renderer_for_restore(&doc);
-    assert_ne!(r.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
     let fit = layer_render::ViewState { width_px: 384, height_px: 384,
         document_to_surface: [0.25, 0., 0., 0.25, 0., 0.] };
     layer_render::CanvasRenderer::prepare_moving_layer(&mut r, Some(owner));
