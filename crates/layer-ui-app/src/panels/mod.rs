@@ -431,11 +431,16 @@ pub(crate) fn bind_button_target(
         }
         if let Some(toggled) = options.toggled { node.set_toggled(ctk::a11y::toggled(toggled)); }
         if options.has_popup { node.set_has_popup(accesskit::HasPopup::Menu); }
-        if options.enabled && options.context_menu { node.add_action(accesskit::Action::ShowContextMenu); }
+        if options.context_menu { node.add_action(accesskit::Action::ShowContextMenu); }
         node
     };
-    if options.enabled {
-        ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon())), options.hit_shape,
+    if options.enabled || options.context_menu {
+        let spec = if options.enabled {
+            crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon()))
+        } else {
+            crate::panel_ctx::MountedFocus::None.control(node, ctk_scene::CursorIcon::Default)
+        };
+        ctx.bind_control(rect, part, spec, options.hit_shape,
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
         ctx.parts.declare_tip(&key, label);
         if options.icon_only { ctx.parts.mark_icon_tip(&key); }

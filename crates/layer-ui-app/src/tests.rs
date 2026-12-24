@@ -4150,10 +4150,20 @@ fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_
     let release = host.dispatch_pointer_for_scene(mouse(ctk::PointerPhase::Up, 1_000_000), 1, None);
     assert!(release.ui_actions().next().is_none(), "releasing the presented Undo must respect its new disabled state");
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+    host.record_submitted_scene(2);
+    host.ack_scene_presented(2);
     assert!(host.group_revision(group).unwrap() > initial);
-    assert!(!host.latest_layout().hits.iter().any(|(_, hit)| matches!(host.latest_layout().parts.panel(*hit),
+    assert!(host.latest_layout().hits.iter().any(|(_, hit)| matches!(host.latest_layout().parts.panel(*hit),
         Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == panel && t == tile_id)),
-        "disabled command must retire the previously clickable tile hit");
+        "disabled command tile keeps its hit target for editing");
+    let tree = host.build_accessibility_tree();
+    let undo_node = &tree.nodes.iter().find(|(id, _)| *id == crate::a11y::toolbar_tile_node_id(panel, tile_id)).unwrap().1;
+    assert!(undo_node.is_disabled() && !undo_node.supports_action(accesskit::Action::Click));
+    assert!(undo_node.supports_action(accesskit::Action::ShowContextMenu));
+    let click_down = host.dispatch_pointer(mouse(ctk::PointerPhase::Down, 1_500_000));
+    let click_up = host.dispatch_pointer(mouse(ctk::PointerPhase::Up, 1_600_000));
+    assert!(click_down.into_ui_actions().chain(click_up.into_ui_actions()).next().is_none(),
+        "disabled command tile must not activate when clicked");
 
     let settled = host.group_revision(group).unwrap();
     let equal = next.publish_session(&mut session, UiChange { regions: regions::COMMANDS, ..next.change }, 4);

@@ -154,7 +154,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
 }
 
 #[derive(Clone, Copy)]
-pub enum MountedFocus { Button, Numeric, NumericText, Text }
+pub enum MountedFocus { None, Button, Numeric, NumericText, Text }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MountedHitShape { Rect, Circle, Shaped(ShapeKind, Radii), Mask(ctk_scene::HitMask) }
@@ -196,6 +196,7 @@ impl MountedFocus {
     pub fn register_in_rect<O: Copy + Eq + Hash>(
         self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, hit: crate::LocalHit, node: NodeId, rect: Option<Rect>,
     ) {
+        if matches!(self, Self::None) { return; }
         let scroll_reveal = rect.zip(ctx.scroll).and_then(|(r, sc)| {
             ctx.out.scrolls.get(sc.scroll_id).map(|node| {
                 let start = sc.axis.along([r.x - sc.viewport.x, r.y - sc.viewport.y]);

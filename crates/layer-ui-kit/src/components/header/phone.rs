@@ -549,16 +549,17 @@ fn bind_grid_tile<O: Copy + Eq + std::hash::Hash>(
 ) -> Interaction {
     let has_variants = tile_view.tile.as_ref().is_some_and(|view| view.has_variants);
     let enabled = tile_view.enabled || has_variants;
-    let offered = grid_offers.is_some_and(|offers| offers.offers_phone_tile(tile_view.id));
-    if !offered {
+    let Some(offers) = grid_offers else {
         return Interaction::NONE.with(Interaction::DISABLED, !enabled);
-    }
+    };
+    let offered = offers.offers_phone_tile(tile_view.id);
+    let interactive = enabled && offered;
     let owner = controls.owner;
     let part = PhonePart::Tile(tile_view.id);
-    controls
-        .button(part, true)
+    let state = controls
+        .button(part, interactive)
         .bind(out, owner, rect, ButtonParent::Children(children), || {
-            match tile_view.kind {
+            let mut node = match tile_view.kind {
                 PhoneTileKind::Capy => {
                     toggle_button("phone-capy", tile_view.label.as_str(), rect, tile_view.selected, enabled)
                 }
@@ -590,8 +591,15 @@ fn bind_grid_tile<O: Copy + Eq + std::hash::Hash>(
                     }
                     node
                 }
-            }
-        })
+            };
+            node.add_action(accesskit::Action::ShowContextMenu);
+            node
+        });
+    if interactive {
+        state
+    } else {
+        Interaction::NONE.with(Interaction::DISABLED, !enabled)
+    }
 }
 
 #[cfg(test)]

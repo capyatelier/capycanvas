@@ -18430,3 +18430,249 @@ fn phone_select_and_fill_and_shape_sheets_show_their_titles_in_light_and_dark() 
         }
     }
 }
+
+#[test]
+fn disabled_and_enabled_toolbar_tiles_open_edit_menu_anchored_to_tile_without_running_on_tap() {
+    use layer_ui::{ContextTarget, MessageId};
+    use crate::panels::PanelPart;
+
+    let redo_control = ToolbarControl::Command { command: CommandId::Redo };
+    let phone_presets = [
+        ("Sketch (Painter)", WorkspacePreset::Painter),
+        ("Paint (Illustrator)", WorkspacePreset::Illustrator),
+        ("Photo (Photographer)", WorkspacePreset::Photographer),
+    ];
+
+    for (name, preset) in phone_presets {
+        let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, preset);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+        let picker_id = h.snap.tool_picker.as_ref().expect("phone Insert Tools picker").id;
+        h.apply([
+            UiAction::Customize {
+                action: CustomizationAction::PickerSelect {
+                    id: picker_id,
+                    control: redo_control,
+                    selected: true,
+                },
+            },
+            UiAction::Customize { action: CustomizationAction::ConfirmTools { id: picker_id } },
+        ]);
+        let _ = h.frame();
+        let redo_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| t.kind == PhoneTileKind::Control(redo_control))
+            .map(|t| t.id)
+            .unwrap_or_else(|| panic!("{name}: added Redo tile"));
+
+        let layout = h.layout();
+        let phone_cases: Vec<(&str, u32, ctk_scene::Rect, bool)> = {
+            let bar = h.snap.phone_bar.as_deref().expect("phone bar");
+            let enabled_idx = bar.tiles.iter().position(|t| {
+                t.enabled && t.kind.removable() && matches!(t.kind, PhoneTileKind::Control(_))
+            }).unwrap_or_else(|| panic!("{name}: expected an enabled removable phone control tile"));
+            let disabled_idx = bar.tiles.iter().position(|t| t.id == redo_id).expect("added Redo tile");
+            assert!(!bar.tiles[disabled_idx].enabled, "{name}: Redo must be disabled when redo stack is empty");
+            vec![
+                ("enabled", bar.tiles[enabled_idx].id, layer_ui_kit::bounds_to_rect(layout.tiles[enabled_idx]), true),
+                ("disabled", bar.tiles[disabled_idx].id, layer_ui_kit::bounds_to_rect(layout.tiles[disabled_idx]), false),
+            ]
+        };
+
+        let remove_label = h.session.localization().text(MessageId::WORKSPACE_REMOVE_TOOL_MENU);
+        let insert_label = h.session.localization().text(MessageId::WORKSPACE_INSERT_TOOLS_MENU);
+
+        for (label, tile_id, tile_rect, expect_enabled) in phone_cases {
+            let center = PhoneHarness::center(tile_rect);
+
+            let tap_actions = h.tap(center);
+            if expect_enabled {
+                assert!(
+                    !tap_actions.is_empty() || h.host.active_menu_popup().is_some(),
+                    "{name} {label}: tapping enabled tile should activate or open menu",
+                );
+                let _ = h.host.close_menu_popup();
+                h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+                let _ = h.frame();
+            } else {
+                assert!(
+                    tap_actions.is_empty() && h.host.active_menu_popup().is_none(),
+                    "{name} {label}: tapping disabled tile must never run its command: {tap_actions:?}",
+                );
+            }
+
+            let touch_id = if expect_enabled { 11 } else { 12 };
+            assert!(h.touch(touch_id, PointerPhase::Down, center, 2).consumed);
+            let due = h.host.next_timer_ns().unwrap_or_else(|| panic!("{name} {label}: hold timer"));
+            h.now = due;
+            let ticked = h.host.tick_timers(due);
+            assert!(ticked.popup_changed, "{name} {label}: long-press must open context menu");
+            let popup = h.host.active_menu_popup().unwrap_or_else(|| panic!("{name} {label}: context menu open"));
+            let popup_target = match &popup.kind {
+                ctk::PopupKind::Menu { menu, .. } => menu.context_target(),
+                _ => None,
+            };
+            assert_eq!(
+                popup_target,
+                Some(ContextTarget::PhoneTile { tile: tile_id }),
+                "{name} {label}: menu target must be the pressed tile, not fallback grid",
+            );
+            assert!(
+                popup.items.iter().any(|i| i.label == remove_label.as_ref()
+                    && matches!(i.action, Some(UiAction::Phone { action: PhoneAction::RemoveTool { tile, .. } }) if tile == tile_id)),
+                "{name} {label}: long-press menu must offer Remove Tool for tile {tile_id}",
+            );
+            assert!(
+                popup.items.iter().any(|i| i.label == insert_label.as_ref()
+                    && matches!(i.action, Some(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(b), .. } }) if b == tile_id)),
+                "{name} {label}: long-press menu must offer Insert Tools… before tile {tile_id}",
+            );
+            assert_eq!(
+                popup.anchor_rect, tile_rect,
+                "{name} {label}: popover anchor must equal pressed tile rect",
+            );
+            let _ = h.touch(touch_id, PointerPhase::Up, center, 16);
+            assert!(h.host.close_menu_popup());
+        }
+    }
+
+    let vp = [1440.0_f32, 900.0_f32];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let panel = Panel::Toolbar;
+    let redo_id = match session.state().workspace.layout.panel(panel).unwrap().tiles().iter()
+        .find(|t| t.control == redo_control)
+        .map(|t| t.id)
+    {
+        Some(id) => id,
+        None => {
+            session.dispatch(UiAction::Customize {
+                action: CustomizationAction::InsertTools { panel, before: None },
+            }).unwrap();
+            let picker_id = session.state().customization.picker.as_ref().expect("desktop Insert Tools picker").id;
+            session.dispatch(UiAction::Customize {
+                action: CustomizationAction::PickerSelect {
+                    id: picker_id,
+                    control: redo_control,
+                    selected: true,
+                },
+            }).unwrap();
+            session.dispatch(UiAction::Customize {
+                action: CustomizationAction::ConfirmTools { id: picker_id },
+            }).unwrap();
+            session.state().workspace.layout.panel(panel).unwrap().tiles().iter()
+                .find(|t| t.control == redo_control)
+                .map(|t| t.id)
+                .expect("desktop added Redo tile")
+        }
+    };
+    let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    host.set_reduced_motion(true);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(vp, 1.0, Some(false), 0);
+
+    let desktop_cases: Vec<(&str, u32, ctk_scene::Rect, bool)> = {
+        let cfg = snap.layout.workspace.layout.panel(panel).unwrap();
+        let group_id = snap.layout.workspace.layout.panel_group(panel).unwrap();
+        let resolved = host.latest_layout().resolved.as_ref().expect("resolved desktop layout");
+        let group = resolved.groups.iter().find(|g| g.id == group_id).expect("toolbar group");
+        let tile_layout = group.tiles.as_ref().expect("toolbar tile layout");
+        let body = layer_ui_kit::bounds_to_rect(group.body());
+        let tile_rect_for = |wanted: u32| -> ctk_scene::Rect {
+            cfg.tiles().iter().zip(tile_layout.tiles.iter())
+                .find(|(t, _)| t.id == wanted)
+                .map(|(_, b)| layer_ui_kit::bounds_to_rect(*b).translate(body.x, body.y))
+                .expect("desktop tile rect")
+        };
+        let enabled_tile = cfg.tiles().iter().find(|t| {
+            t.control.slider().is_none()
+                && !matches!(t.control, ToolbarControl::Divider | ToolbarControl::ToolOptions { .. })
+                && snap.toolbar_tile(panel, t.id, t.control).is_some_and(|v| v.enabled)
+        }).expect("enabled desktop toolbar tile");
+        let disabled_view = snap.toolbar_tile(panel, redo_id, ToolbarControl::Command { command: CommandId::Redo }).expect("Redo tile view");
+        assert!(!disabled_view.enabled, "desktop Redo must be disabled when redo stack is empty");
+        vec![
+            ("enabled", enabled_tile.id, tile_rect_for(enabled_tile.id), true),
+            ("disabled", redo_id, tile_rect_for(redo_id), false),
+        ]
+    };
+
+    let remove_label = session.localization().text(MessageId::WORKSPACE_REMOVE_TOOL_MENU);
+    let insert_label = session.localization().text(MessageId::WORKSPACE_INSERT_TOOLS_MENU);
+    let mut now = 100 * MS;
+
+    for (label, tile_id, tile_rect, expect_enabled) in desktop_cases {
+        let center = PhoneHarness::center(tile_rect);
+
+        now += 16 * MS;
+        let down = host.dispatch_pointer(PointerEvent::from_source(
+            PointerSource::Touch { id: 20 }, PointerPhase::Down, center, vp, now,
+        ));
+        now += 16 * MS;
+        let up = host.dispatch_pointer(PointerEvent::from_source(
+            PointerSource::Touch { id: 20 }, PointerPhase::Up, center, vp, now,
+        ));
+        let tap_actions: Vec<_> = down.into_ui_actions().chain(up.into_ui_actions()).collect();
+        if expect_enabled {
+            assert!(
+                !tap_actions.is_empty() || host.active_menu_popup().is_some(),
+                "desktop {label}: tapping enabled tile should activate or open menu",
+            );
+            let _ = host.close_menu_popup();
+        } else {
+            assert!(
+                tap_actions.is_empty() && host.active_menu_popup().is_none(),
+                "desktop {label}: tapping disabled tile must never run its command: {tap_actions:?}",
+            );
+            let mouse_down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center, vp, now + MS));
+            let mouse_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, center, vp, now + 2 * MS));
+            assert!(
+                mouse_down.into_ui_actions().chain(mouse_up.into_ui_actions()).next().is_none(),
+                "desktop {label}: clicking disabled tile must never run its command",
+            );
+        }
+
+        now += 100 * MS;
+        assert!(host.dispatch_pointer(PointerEvent::from_source(
+            PointerSource::Touch { id: 21 }, PointerPhase::Down, center, vp, now,
+        )).consumed);
+        let due = host.next_timer_ns().unwrap_or_else(|| panic!("desktop {label}: hold timer"));
+        now = due;
+        let ticked = host.tick_timers(due);
+        assert!(ticked.popup_changed, "desktop {label}: long-press must open context menu");
+        let popup = host.active_menu_popup().unwrap_or_else(|| panic!("desktop {label}: context menu open"));
+        let popup_target = match &popup.kind {
+            ctk::PopupKind::Menu { menu, .. } => menu.context_target(),
+            _ => None,
+        };
+        assert_eq!(
+            popup_target,
+            Some(ContextTarget::Tile { panel, tile: tile_id }),
+            "desktop {label}: menu target must be the pressed tile",
+        );
+        assert!(
+            popup.items.iter().any(|i| i.label == remove_label.as_ref()
+                && matches!(i.action, Some(UiAction::Customize { action: CustomizationAction::RemoveTool { panel: p, tile } }) if p == panel && tile == tile_id)),
+            "desktop {label}: long-press menu must offer Remove Tool for tile {tile_id}",
+        );
+        assert!(
+            popup.items.iter().any(|i| i.label == insert_label.as_ref()
+                && matches!(i.action, Some(UiAction::Customize { action: CustomizationAction::InsertTools { panel: p, before: Some(b) } }) if p == panel && b == tile_id)),
+            "desktop {label}: long-press menu must offer Insert Tools… before tile {tile_id}",
+        );
+        assert_eq!(
+            popup.anchor_rect, tile_rect,
+            "desktop {label}: popover anchor must equal pressed tile rect",
+        );
+        let _ = host.dispatch_pointer(PointerEvent::from_source(
+            PointerSource::Touch { id: 21 }, PointerPhase::Up, center, vp, now + 16 * MS,
+        ));
+        assert!(host.close_menu_popup());
+        assert!(
+            host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+                host.latest_layout().parts.panel(*hit),
+                Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == panel && t == tile_id
+            )),
+            "desktop {label}: tile hit must stay registered for editing",
+        );
+    }
+}

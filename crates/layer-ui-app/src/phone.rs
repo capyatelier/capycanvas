@@ -2764,6 +2764,9 @@ fn wrap_phone_tile(ctx: &CapyEventCtx<'_>, tile: &layer_ui::PhoneTileView) -> Up
 fn activate_tile(ctx: &mut CapyEventCtx<'_>, tile_id: u32, hit: LocalHit, rect: Rect, event: &PointerEvent) -> Update<AppIntent> {
     let Some(snap) = ctx.snapshot_arc() else { return Update::consumed() };
     let Some(tile_view) = snap.phone_bar.as_deref().and_then(|bar| bar.tiles.iter().find(|t| t.id == tile_id)) else { return Update::consumed() };
+    if !tile_view.enabled && !tile_view.tile.as_ref().is_some_and(|v| v.has_variants) {
+        return Update::consumed();
+    }
     if let PhoneTileKind::Control(_) = tile_view.kind {
         let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile_id) };
         let view = tile_view.tile.as_ref();

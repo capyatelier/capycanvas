@@ -160,9 +160,13 @@ impl PanelModule for ToolbarPanel {
                 .and_then(|d| d.source());
             let part = PanelPart::ToolbarTile { tile_id: tile.id, control: tile.control };
             let tile_node = ctx.scoped_node(toolbar_tile_node_id(group.active, tile.id));
-            let state = ctx.interaction_for(&part, Some(tile_node))
-                .with(Interaction::SELECTED, view.choice.selected)
-                .with(Interaction::DISABLED, !view.enabled);
+            let state = if view.enabled || view.has_variants {
+                ctx.interaction_for(&part, Some(tile_node))
+            } else {
+                Interaction::NONE
+            }
+            .with(Interaction::SELECTED, view.choice.selected)
+            .with(Interaction::DISABLED, !view.enabled);
             let button = ToolbarButton { key: ctk::hash_key((group.active, tile.id)), rect: r, style: tile_style, state, drawer_source };
             ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, &view.choice, colors, record));
             bind_toolbar_tile(ctx, group.active, r, tile.id, view);
