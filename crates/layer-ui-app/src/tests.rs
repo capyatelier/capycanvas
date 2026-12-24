@@ -1115,12 +1115,16 @@ fn double_clicking_a_tool_button_runs_its_declared_action_within_the_double_clic
         _ => None,
     }).expect("a navigation tile declares its double-click");
     let buttons = [
-        (item(picker), UiAction::ColorPicker { action: ColorPickerAction::Settings { anchor: DrawerAnchor::Header { id: picker } } }),
         (item(navigation), UiAction::DoubleClickTool { control: hand }),
         tile,
+        (item(picker), UiAction::ColorPicker { action: ColorPickerAction::Settings { anchor: DrawerAnchor::Header { id: picker } } }),
     ];
     let mut now = 0;
-    for (rect, double) in buttons {
+    for (seq, (rect, double)) in (2..).zip(buttons) {
+        session.dispatch(UiAction::SetZoom { zoom: 3.1 }).unwrap();
+        session.dispatch(UiAction::SetRotation { rotation: 0.5 }).unwrap();
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., seq), now);
+        host.build_scene(viewport, 1.0, Some(true), now);
         let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
         let mut click = |gap: u64| {
             now += gap;
@@ -1131,9 +1135,19 @@ fn double_clicking_a_tool_button_runs_its_declared_action_within_the_double_clic
             UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } | layer_ui::ControlInput::DoubleTap { action, .. } } => *action,
             other => other,
         }).collect::<Vec<_>>();
-        let first = unwrap(click(1_000_000_000));
-        assert!(!first.is_empty() && !first.contains(&double), "a single click activates: {first:?}");
-        assert_eq!(unwrap(click(100_000_000)), std::slice::from_ref(&double), "a second click within the interval runs the declared action");
+        let first = click(1_000_000_000);
+        assert!(!first.is_empty() && !unwrap(first.clone()).contains(&double), "a single click activates: {first:?}");
+        for action in first { session.dispatch_user_action(action).unwrap(); }
+        let second = click(100_000_000);
+        assert_eq!(unwrap(second.clone()), std::slice::from_ref(&double), "a second click within the interval sends the declared action");
+        for action in second { session.dispatch_user_action(action).unwrap(); }
+        let state = session.state();
+        let ran = match &double {
+            UiAction::ColorPicker { action: ColorPickerAction::Settings { anchor } } =>
+                state.layer_tools.tool.picks_color() && state.customization.drawer.as_ref().is_some_and(|d| d.anchor == *anchor),
+            _ => (state.camera.zoom - 3.1).abs() > 1e-2 || (state.camera.rotation - 0.5).abs() > 1e-3,
+        };
+        assert!(ran, "{double:?} must run: tool {:?}, zoom {}, rotation {}", state.layer_tools.tool, state.camera.zoom, state.camera.rotation);
         let late = [unwrap(click(1_000_000_000)), unwrap(click(ctk::DEFAULT_DOUBLE_CLICK_NS + 50_000_000))];
         assert!(late.iter().all(|actions| !actions.contains(&double)), "clicks further apart stay single: {late:?}");
     }

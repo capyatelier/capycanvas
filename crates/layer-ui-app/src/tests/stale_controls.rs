@@ -4288,3 +4288,114 @@ fn proof_panel_stale_actions_and_mid_drag_ticks_do_not_mutate_another_document()
     assert_ne!(doc_b.engine().document().output().sdr, doc_b_sdr);
     assert_ne!(doc_b.engine().checkpoint(), doc_b_checkpoint);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DoubleClickPlace { Toolbar, TitleBar, Phone(WorkspacePreset) }
+
+fn double_click_harness(controls: &[layer_ui::ToolbarControl], place: DoubleClickPlace, viewport: [f32; 2], setup: impl IntoIterator<Item = UiAction>) -> (ReproHarness, Vec<[f32; 2]>) {
+    use layer_ui::{HeaderItem, HeaderZone, PhoneTileKind};
+    let (platform, preset) = match place {
+        DoubleClickPlace::Phone(preset) => (Platform::Android, preset),
+        _ => (Platform::Gtk, WorkspacePreset::Illustrator),
+    };
+    let mut h = ReproHarness::new(platform, viewport, preset);
+    let mut ws = h.session.state().workspace.clone();
+    match place {
+        DoubleClickPlace::Toolbar => { ws.layout.add_toolbar(None, "Double click", controls).unwrap(); }
+        DoubleClickPlace::TitleBar => { ws.layout.header.add(HeaderZone::Right, None, &controls.iter().map(|&control| HeaderItem::Tool { control }).collect::<Vec<_>>()).unwrap(); }
+        DoubleClickPlace::Phone(preset) => ws.layout.insert_phone_tools(preset, None, controls).unwrap(),
+    }
+    h.session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+    h.apply_user(setup);
+    h.present(1);
+    let state = h.session.state();
+    let layout = h.host.latest_layout();
+    let point = |control| ReproHarness::center(layout.hits.iter().find_map(|(r, hit)| match place {
+        DoubleClickPlace::Toolbar => layout.parts.with_panel(*hit, |_, part| matches!(part, PanelPart::ToolbarTile { control: c, .. } if *c == control).then_some(*r)).flatten(),
+        DoubleClickPlace::TitleBar => matches!(layout.parts.header(*hit), Some(crate::header::HeaderPart::Item { id, .. })
+            if state.workspace.layout.header.entries().any(|e| e.id == id && e.item == HeaderItem::Tool { control })).then_some(*r),
+        DoubleClickPlace::Phone(_) => matches!(layout.parts.phone(*hit), Some(PhonePart::Tile(id))
+            if state.effective_phone_grid().tiles.iter().any(|t| t.id == id && t.kind == PhoneTileKind::Control(control))).then_some(*r),
+    }).unwrap_or_else(|| panic!("{control:?} on {place:?}")));
+    let points = controls.iter().map(|&control| point(control)).collect();
+    (h, points)
+}
+
+fn double_click_source(place: DoubleClickPlace, touch: u64) -> PointerSource {
+    match place {
+        DoubleClickPlace::Phone(_) => PointerSource::Touch { id: touch },
+        _ => PointerSource::Mouse { button: ctk::MouseButton::Primary },
+    }
+}
+
+#[test]
+fn every_declared_tool_double_click_runs_on_toolbar_tiles_title_bar_items_and_phone_tiles() {
+    use layer_ui::{LayerCanvasTool, ToolbarControl};
+    let command = |command| ToolbarControl::Command { command };
+    let places = [DoubleClickPlace::Toolbar, DoubleClickPlace::TitleBar]
+        .into_iter().chain(WorkspacePreset::ALL.map(DoubleClickPlace::Phone));
+    for place in places {
+        for control in [command(CommandId::Hand), command(CommandId::Zoom), command(CommandId::RotateView), ToolbarControl::ColorPicker, command(CommandId::Eyedropper)] {
+            for presented_between in [false, true] {
+                let viewport = if matches!(place, DoubleClickPlace::Phone(_)) { [390.0, 844.0] } else { [1440.0, 960.0] };
+                let (mut h, points) = double_click_harness(&[control], place, viewport, [UiAction::SetZoom { zoom: 3.1 }, UiAction::SetRotation { rotation: 0.5 }]);
+                let pt = points[0];
+                for a in h.tap_scene(double_click_source(place, 1), pt, 1) { h.dispatch_user(a); }
+                let first_tool = h.session.state().layer_tools.tool;
+                let seq = if presented_between { h.publish(); h.present(2); 2 } else { 1 };
+                h.now += 80 * MS;
+                let second = h.tap_scene(double_click_source(place, 2), pt, seq);
+                assert!(second.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::DoubleTap { .. } })), "{control:?} on {place:?}: {second:?}");
+                for a in second { h.dispatch_user(a); }
+                let state = h.session.state();
+                let ran = match first_tool {
+                    LayerCanvasTool::Hand => state.camera.zoom < 2.5,
+                    LayerCanvasTool::Zoom => (state.camera.zoom - 1.0).abs() < POLICY_EPS_SMALL,
+                    LayerCanvasTool::RotateView => state.camera.rotation.abs() < POLICY_EPS_SMALL,
+                    tool => tool.picks_color() && state.layer_tools.tool.picks_color() && state.customization.drawer.is_some(),
+                };
+                assert!(ran, "{control:?} on {place:?} (presented between: {presented_between}): the double click after {first_tool:?} must run, got tool {:?}, zoom {}, rotation {}, drawer {:?}",
+                    state.layer_tools.tool, state.camera.zoom, state.camera.rotation, state.customization.drawer.as_ref().map(|d| d.anchor));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_double_click_pairs_only_with_its_own_tile_as_the_first_click_left_it() {
+    use layer_ui::{DrawerAnchor, HeaderItem, ToolbarControl};
+    let eyedropper = ToolbarControl::Command { command: CommandId::Eyedropper };
+    let hand = ToolbarControl::Command { command: CommandId::Hand };
+    let mouse = double_click_source(DoubleClickPlace::TitleBar, 0);
+
+    let desktop = [1440.0, 960.0];
+    let (mut h, points) = double_click_harness(&[eyedropper, hand], DoubleClickPlace::TitleBar, desktop, [UiAction::SetZoom { zoom: 3.1 }]);
+    let pt = points[0];
+    let hand_id = h.session.state().workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool { control: hand }).unwrap().id;
+    for a in h.tap_scene(mouse, pt, 1) { h.dispatch_user(a); }
+    assert!(h.session.state().layer_tools.tool.picks_color());
+    h.publish();
+    let offers = h.snap.controls.surface(ControlSurface::WorkspaceTiles).unwrap();
+    let raw = UiAction::ActivateHeaderItem { id: hand_id };
+    let double = UiAction::DoubleClickTool { control: hand };
+    let forged = ControlInput::double_tap(
+        offers.find_tile_double_click(DrawerAnchor::Header { id: hand_id }, &double).unwrap(),
+        double,
+        Some(ControlInput::Activate { source: offers.find_action(&raw).unwrap(), action: Box::new(raw) }),
+    );
+    h.dispatch_user(forged);
+    assert!(!h.session.state().layer_tools.tool.picks_color(), "a double click on another tile is a single click, which ends picking");
+    assert!((h.session.state().camera.zoom - 3.1).abs() < POLICY_EPS_MED, "Hand must not fit the canvas, got {}", h.session.state().camera.zoom);
+
+    let (mut h, points) = double_click_harness(&[eyedropper], DoubleClickPlace::TitleBar, desktop, []);
+    let pt = points[0];
+    for a in h.tap_scene(mouse, pt, 1) { h.dispatch_user(a); }
+    h.apply_user([UiAction::Invoke { command: CommandId::Brush }]);
+    h.present(2);
+    h.now += 80 * MS;
+    let second = h.tap_scene(mouse, pt, 2);
+    assert!(second.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::DoubleTap { .. } })), "{second:?}");
+    for a in second { h.dispatch_user(a); }
+    assert!(h.session.state().layer_tools.tool.picks_color(), "the unpaired second click picks the Eyedropper again");
+    assert!(h.session.state().customization.drawer.is_none(), "a tile changed by something other than the first click must not pair");
+}
