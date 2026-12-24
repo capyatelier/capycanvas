@@ -169,6 +169,49 @@ fn stopped(brush: &BrushSnapshot) -> (DabGenerator, Vec<Dab>) {
     (generator, output)
 }
 
+#[test]
+fn swept_strokes_keep_their_width_where_the_pen_rests_before_lifting() {
+    for preset in [
+        DefaultBrushPreset::GPen,
+        DefaultBrushPreset::RoughGPen,
+        DefaultBrushPreset::MaruPen,
+    ] {
+        for strength in [0., 0.5] {
+            for end in [130., 170., 210., 250.] {
+                let mut brush = default_brush(preset);
+                brush.diameter = 180.;
+                brush.stabilization.strength = strength;
+                let mut generator = DabGenerator::default();
+                generator.reset_for_stroke(StrokeId(1), &brush);
+                let mut dabs = Vec::new();
+                let mut time = 0;
+                let mut sample = |x, pressure, dabs: &mut Vec<Dab>| {
+                    generator.append(point(x, 100., pressure, time), &brush, dabs);
+                    time += 5_000;
+                };
+                for i in 0..=100 {
+                    sample(20. + (end - 20.) * i as f32 / 100., 0.85, &mut dabs);
+                }
+                for _ in 0..100 {
+                    sample(end, 0.85, &mut dabs);
+                }
+                for i in (0..10).rev() {
+                    sample(end, 0.085 * i as f32, &mut dabs);
+                }
+                generator.finish(&brush, &mut dabs);
+                let reach = |dab: &Dab| dab.center.x + dab.radii[0];
+                let stopped = dabs.iter().map(reach).fold(0., f32::max);
+                let widest = dabs.iter().map(|dab| dab.radii[0]).fold(0., f32::max);
+                assert!(
+                    stopped >= end + widest - 1.5,
+                    "{preset:?} smoothing={strength} end={end}: reaches {stopped}, needs {}",
+                    end + widest
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn lift_now(
     generator: &DabGenerator,
     brush: &BrushSnapshot,

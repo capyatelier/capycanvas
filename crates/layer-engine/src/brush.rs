@@ -467,8 +467,6 @@ impl DabGenerator {
         self.breakup.as_deref().map_or_else(|| BreakupResponse::new(brush, self.diameter_scale), |b| b.response)
     }
 
-    fn preserves_rest_boundary(&self, brush: &BrushSnapshot) -> bool { self.breakup.is_some() || self.presses_at_rest(brush) }
-
     fn presses_at_rest(&self, brush: &BrushSnapshot) -> bool {
         (self.pooling || brush.taper.mode == layer_core::TaperMode::Auto) && brush.plain_dry_ink_contact()
     }
@@ -476,7 +474,7 @@ impl DabGenerator {
     #[cold]
     #[inline(never)]
     fn flush_pending_before_rest(&mut self, last: DynamicPoint, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
-        if self.preserves_rest_boundary(brush) && self.evaluation.last.is_none_or(|s| last.stroke_distance > s.stroke_distance) {
+        if self.evaluation.last.is_none_or(|s| last.stroke_distance > s.stroke_distance) {
             self.place_stamp(last, brush, output, damage);
         }
     }
@@ -1589,7 +1587,7 @@ impl DabGenerator {
                 self.append_swept(last, current, brush, output, &mut damage);
             } else if watercolor_due {
                 self.distance_until_next = self.place_stamp(current, brush, output, &mut damage);
-            } else if self.preserves_rest_boundary(brush) {
+            } else if brush.plain_dry_ink_contact() {
                 let next = self.handle_stationary_rest(last, current.point.elapsed_micros, brush, output, &mut damage);
                 if self.breakup.is_some() {
                     current.set_breakup(next);
