@@ -1808,6 +1808,37 @@ mod tests {
     }
 
     #[test]
+    fn published_menus_match_freshly_built_ones_after_every_command_and_panel_change() {
+        use crate::{ApplicationMenu, CommandId, CustomizationAction, Panel, UiAction};
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let mut snap = UiSnapshot::from_state(session.state(), all, 0).publish_session(&mut session, all, 0);
+        let panels = [true, false].into_iter().flat_map(|visible| Panel::ALL.iter().map(move |&panel| UiAction::Customize {
+            action: CustomizationAction::SetPanelVisible { panel, visible },
+        }));
+        let commands = CommandId::ALL.iter().map(|&command| UiAction::Invoke { command });
+        let mut stale = Vec::new();
+        for (seq, action) in panels.chain(commands).enumerate() {
+            let step = format!("{action:?}");
+            let Ok(change) = session.dispatch(action) else { continue };
+            snap = snap.publish_session(&mut session, change, seq as u64 + 1);
+            for menu in ApplicationMenu::ALL.into_iter().chain([ApplicationMenu::Primary]) {
+                let fresh = session.application_menu(menu);
+                if format!("{:?}", snap.application_menu(menu)) != format!("{:?}", Some(&fresh)) {
+                    stale.push(format!("{menu:?} after {step} (regions {:#x})", change.regions));
+                }
+            }
+        }
+        assert!(stale.is_empty(), "{} stale menus:\n{}", stale.len(), stale.join("\n"));
+    }
+
+    #[test]
     fn publish_session_refreshes_window_and_primary_menu_panel_checkmarks_on_layout_change() {
         use crate::{ApplicationMenu, ContextMenuItem, CustomizationAction, Panel, UiAction};
         fn find_panel_item(sections: &[Vec<ContextMenuItem>], target: Panel) -> Option<(Option<bool>, Option<UiAction>)> {
