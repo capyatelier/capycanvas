@@ -18166,6 +18166,110 @@ fn configuring_the_first_tab_of_a_right_column_joins_it_to_the_configuration_col
 }
 
 #[test]
+fn animated_panel_configuration_keeps_shell_and_join_within_expansion_bounds() {
+    use ctk_scene::{DrawCmd, Rect};
+    let viewport = [1440.0_f32, 900.0_f32];
+    let inside = |inner: Rect, outer: Rect| {
+        inner.x >= outer.x - 0.5
+            && inner.y >= outer.y - 0.5
+            && inner.max_x() <= outer.max_x() + 0.5
+            && inner.max_y() <= outer.max_y() + 0.5
+    };
+    let check_frame = |host: &WorkspaceHost, frame: &crate::host::BuiltScene, label: &str| {
+        let Some((expansion, _)) = host.latest_layout().expansion.clone() else {
+            return None;
+        };
+        let outer = Rect::new(
+            expansion.bounds.x,
+            expansion.bounds.y,
+            expansion.bounds.width,
+            expansion.bounds.height,
+        );
+        let config = Rect::new(
+            expansion.bounds.x + expansion.configuration.x,
+            expansion.bounds.y + expansion.configuration.y,
+            expansion.configuration.width,
+            expansion.configuration.height,
+        );
+        let tx = host.surface_transform(crate::property_nodes::PropertyTarget::Group(expansion.group));
+        for cmd in &frame.scene.display_list.commands {
+            let (rect, cmd_tx, clip) = match cmd {
+                DrawCmd::QuadSdf { rect, transform, clip, .. }
+                | DrawCmd::GlassPanel { rect, transform, clip, .. }
+                | DrawCmd::ShadowSdf { rect, transform, clip, .. }
+                | DrawCmd::StrokeQuad { rect, transform, clip, .. }
+                | DrawCmd::ConcaveFillet { rect, transform, clip, .. } => (*rect, *transform, *clip),
+                _ => continue,
+            };
+            if cmd_tx != tx || rect.is_empty() {
+                continue;
+            }
+            let clipped_inside = clip
+                .and_then(|id| frame.scene.clips.get(id))
+                .is_some_and(|node| inside(node.rect, outer));
+            assert!(
+                inside(rect, outer) || clipped_inside,
+                "{label}: draw cmd {rect:?} (clip={clip:?}) escaped expansion bounds {outer:?}"
+            );
+        }
+        Some((outer, config, expansion.concave_join))
+    };
+
+    for (panel, expect_join) in [(Panel::Navigator, true), (Panel::Color, false)] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let closed = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        session
+            .dispatch(UiAction::Customize {
+                action: layer_ui::CustomizationAction::ShowAllControls { panel },
+            })
+            .unwrap();
+        let open = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::clone(&closed), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+        host.update_snapshot(Arc::clone(&open), 0);
+        let mut saw_mid_open = false;
+        let mut settled_info = None;
+        for t_ms in [16_u64, 50, 100, 150, 1_000] {
+            let frame = host.build_scene(viewport, 1.0, Some(true), t_ms * 1_000_000);
+            if let Some((outer, config, concave_join)) = check_frame(&host, &frame, &format!("{panel:?} open@{t_ms}ms")) {
+                assert_eq!(concave_join, expect_join, "{panel:?}: unexpected concave_join");
+                if !inside(config, outer) {
+                    saw_mid_open = true;
+                } else if t_ms == 1_000 {
+                    settled_info = Some((outer, config, frame));
+                }
+            }
+        }
+        assert!(saw_mid_open, "{panel:?}: expected at least one intermediate opening frame with config extending past outer");
+        let (_, settled_config, settled_frame) = settled_info.expect("settled open frame");
+        let has_full_shell = settled_frame.scene.display_list.commands.iter().any(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, .. } | DrawCmd::GlassPanel { rect, .. } => {
+                (rect.x - settled_config.x).abs() < 1.0
+                    && (rect.y - settled_config.y).abs() < 1.0
+                    && (rect.width - settled_config.width).abs() < 1.0
+                    && (rect.height - settled_config.height).abs() < 1.0
+            }
+            _ => false,
+        });
+        assert!(has_full_shell, "{panel:?}: settled shell must cover full config rect {settled_config:?}");
+
+        host.update_snapshot(Arc::clone(&closed), 1_000_000_000);
+        let mut saw_mid_close = false;
+        for t_ms in [1_016_u64, 1_050, 1_100] {
+            let frame = host.build_scene(viewport, 1.0, Some(true), t_ms * 1_000_000);
+            if let Some((outer, config, _)) = check_frame(&host, &frame, &format!("{panel:?} close@{t_ms}ms"))
+                && !inside(config, outer)
+            {
+                saw_mid_close = true;
+            }
+        }
+        assert!(saw_mid_close, "{panel:?}: expected at least one intermediate closing frame with config extending past outer");
+    }
+}
+
+#[test]
 fn configuration_fields_under_the_checks_drive_the_brush_colour_and_layer_like_gtk() {
     use layer_ui::{CustomizationAction, PanelControl};
     let viewport = [1440.0_f32, 900.0_f32];
