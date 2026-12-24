@@ -1538,6 +1538,7 @@ fn moving_layer_crossing_identity_keeps_the_prepared_source() {
 #[test]
 fn deferred_transform_preview_samples_the_final_surface_without_scratch_images() {
     let mut doc = document_at([1025, 513]);
+    paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new((rgba8_source([1025, 513], |x, y| [(x / 5) as u8, (y / 3) as u8, 80, 255])).into()));
     add_fill(&mut doc, layer_core::color::RgbColor::WHITE);
     let extent = [641, 385];
     composition_mut(&mut doc).size[0] = extent[0]; composition_mut(&mut doc).size[1] = extent[1];
@@ -1588,11 +1589,15 @@ fn deferred_transform_preview_samples_the_final_surface_without_scratch_images()
                 }}
                 value.map(|c| c / count)
             }).collect();
-            let mut errors: Vec<_> = actual.iter().zip(&expected).map(|(a,b)| a.iter().zip(b).map(|(a,b)| (a-b).abs()).fold(0., f32::max)).collect();
-            errors.sort_by(f32::total_cmp);
-            let mean = errors.iter().sum::<f32>() / errors.len() as f32;
-            let p99 = errors[errors.len() * 99 / 100];
-            assert!(mean < 0.004 && p99 < 0.04);
+            let mean = actual.iter().zip(&expected).map(|(a,b)| a.iter().zip(b).map(|(a,b)| (a-b).abs()).fold(0., f32::max)).sum::<f32>() / actual.len() as f32;
+            assert!(mean < 0.004, "{placement:?} at {camera:?}: mean {mean}");
+            let (width, height) = (frame.view.width_px as usize, frame.view.height_px as usize);
+            for (i, shown) in actual.iter().enumerate() { for (c, shown) in shown.iter().enumerate() {
+                let (x, y) = (i % width, i / width);
+                let near = (y.saturating_sub(1)..(y + 2).min(height)).flat_map(|y| expected[y * width + x.saturating_sub(1)..y * width + (x + 2).min(width)].iter().map(|pixel| pixel[c]));
+                let (low, high) = near.fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), n| (low.min(n), high.max(n)));
+                assert!((low - 0.02..=high + 0.02).contains(shown), "{placement:?} at {camera:?}: pixel {x},{y} channel {c} shows {shown} where the final surface has {low}..={high} within a pixel");
+            }}
         }
     }
 }
