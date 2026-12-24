@@ -1171,6 +1171,50 @@ fn a_cell_waits_for_its_own_shaders_after_another_cell_finds_its_shaders_ready()
 }
 
 #[test]
+fn a_zoomed_view_asks_for_no_frames_while_its_photo_waits_for_a_shader() {
+    use crate::frame_demand::{Input,Outstanding};
+    let photographed=|extent| {
+        let mut doc=document_at(extent);let ink=doc.scene().order()[0];
+        let photo=ImageObject::new(layer_core::authored::Image::new(rgba8_source(extent,|x,y|[(y%251) as u8,90,(x%239) as u8,160])));
+        let object=doc.artwork.objects.insert(PortableId::random(),photo).unwrap();
+        let above=doc.artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(object),"Photo")).unwrap();
+        set_root_entries(&mut doc,vec![ink,above]);
+        (doc,ink)
+    };
+    let view=layer_render::ViewState {width_px:512,height_px:384,document_to_surface:[1.,0.,0.,1.,-256.,-128.]};
+    let ((warm,warm_ink),(doc,ink))=(photographed([1281,1281]),photographed([1537,1025]));
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (signal,woken)=std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move||{let _=signal.send(());}));
+    let submit=|r:&mut WgpuRasterizer,doc:&Document,first:bool| {
+        crate::test_support::submit_ready(r,FramePacket {view,composite_all:first,reset_layers:first,..packet(doc.scene(),doc.composition().size)}).unwrap();
+        crate::test_support::complete(r);
+    };
+    let settle=|r:&mut WgpuRasterizer,doc:&Document| {
+        let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
+        while frame_demanded(r,view,&woken,deadline,"a zoomed view of a photo") {submit(r,doc,false);}
+    };
+    layer_render::CanvasRenderer::set_working_layer(&mut r,Some(warm_ink));
+    submit(&mut r,&warm,true);settle(&mut r,&warm);
+    let paused=r.hold_compiles();
+    r.scene_pipelines.objects.preview=crate::object_sampling::ObjectSampler::new(&r.device).preview;
+    layer_render::CanvasRenderer::set_working_layer(&mut r,Some(ink));
+    submit(&mut r,&doc,true);
+    let mut frames=1;
+    loop {
+        r.poll_startup().unwrap();r.poll_pending(view).unwrap();
+        if r.next_frame()==layer_render::FrameDemand::Work {
+            submit(&mut r,&doc,false);frames+=1;
+            assert!(frames<=32,"the view asks for frames that wait for a shader: {:?}",r.outstanding_terms());
+        } else if r.outstanding_terms().iter().all(|(_,state)|*state==Outstanding::Blocked(Input::Compile)) {break;}
+        else {woken.recv_timeout(READBACK_TIMEOUT).expect("the photo's decodes wake the view");}
+    }
+    assert!(!r.settled(),"the photo is still waiting for its shader");
+    drop(paused);settle(&mut r,&doc);
+    assert!(r.display_published(),"the photo appears once its shader is compiled");
+}
+
+#[test]
 fn a_selected_layer_leaves_no_display_demand_that_its_frames_never_attempt() {
     for objects in [false,true] {
         let mut doc=document_at([1537,1025]);let extent=doc.composition().size;

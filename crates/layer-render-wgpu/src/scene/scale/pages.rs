@@ -2639,6 +2639,13 @@ impl Cache {
             .map(|(cell,coordinate)|Awaited {area:bounds(coordinate,self.plan.level,self.plan.extent),wait:cell.wait.clone(),waits:cell.waits.clone()}).collect());
         Pairing {held,live}
     }
+    pub(super) fn follow_pairs(&self,finer:&Cache,regions:&[PixelRect]) {
+        if regions.is_empty() {return;}
+        let (wait,waits)=finer.cells().and_then(|(_store,cells,_)|self.paired.iter().flat_map(|pair|Cells::reached(finer.plan,pair.region))
+            .filter_map(|index|cells.cells.get(index)).find(|cell|cell.wait.is_some() || cell.sleeping())
+            .map(|cell|(cell.wait.clone(),cell.waits.clone()))).unwrap_or_default();
+        for region in regions {self.block(*region,wait.clone());self.sleep(*region,waits.clone());}
+    }
     pub(super) fn awaits_pair(&self,region:PixelRect)->bool {
         let Some(pair)=self.pairing.awaits(region) else {return false;};
         self.block(region,pair.wait.clone());self.sleep(region,pair.waits.clone());

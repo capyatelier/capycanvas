@@ -1383,6 +1383,7 @@ impl Cache {
             let mut staged=None;
             let mut accepted=Vec::new();
             let (mut producing,mut closed)=(None,None::<crate::residency::Blocked>);
+            let mut paired=Vec::new();
             let timed_sources = matches!(destination, Destination::View | Destination::Preview) && !composes.is_empty();
             if timed_sources { r.telemetry.phase_begin(8, &r.device, &r.queue, encoder); }
             let streamed = (|| -> Result<(), GpuRasterError> {
@@ -1419,6 +1420,10 @@ impl Cache {
                             #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
                             if class(region).demanded() {producing=Some(wait.clone());}else {self.pages.lock().unwrap().finish_inputs(&handle);}
                             blocks.push((region,wait));continue;
+                        },
+                        sources::Streamed::Paired=>{
+                            if !class(region).demanded() {self.pages.lock().unwrap().finish_inputs(&handle);}
+                            paired.push(region);continue;
                         },
                         sources::Streamed::Refused(refusal)=>{closed=Some(refusal.clone());refusals.push((region,refusal,allowance));continue;},
                     }
@@ -1549,6 +1554,7 @@ impl Cache {
             if presented==pages::Accuracy::Exact {blocks.extend(composed.iter().map(|region|(*region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady))));}
             let wait=blocks.iter().find_map(|(_,wait)|wait.clone());
             for (region,wait) in blocks {self.block(region,wait);}
+            if let Some((finer,_))=finer {self.follow_pairs(finer,&paired);}
             if !matches!(destination,Destination::Navigator) {for (region,waits) in sleeping {self.sleep(region,waits);}}
             if !refusals.is_empty() {self.cohort=Default::default();}
             for (region,refusal,allowance) in refusals {self.refuse(region,&refusal,allowance);}
@@ -1661,6 +1667,10 @@ impl Cache {
                 sources::Streamed::Waiting(wait)=>{
                     if class.demanded() {producing=Some(wait.clone());}else {self.pages.lock().unwrap().finish_inputs(&handle);}
                     built.blocks.push((region,wait));continue;
+                },
+                sources::Streamed::Paired=>{
+                    if !class.demanded() {self.pages.lock().unwrap().finish_inputs(&handle);}
+                    continue;
                 },
                 sources::Streamed::Refused(refusal)=>{closed=Some(refusal.clone());built.refusals.push((region,refusal,allowance));continue;},
             }

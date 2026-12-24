@@ -604,7 +604,7 @@ impl Cache {
             if !progressed || budget.source_pages(class)==0 {break;}
         }
         if stream.steps.is_empty() {stream.workspace=None;self.cohort.merge(std::mem::take(&mut stream.cohort));return Ok(None);}
-        Ok(if budget.source_pages(class)==0 {None}else {waiting})
+        Ok(if budget.source_pages(class)==0 {None}else {waiting.or(Some(Streamed::Paired))})
     }
     #[expect(clippy::too_many_arguments,reason="A source write names its layer, level page and native coordinate")]
     fn declare_write(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,
@@ -706,7 +706,7 @@ impl Cache {
 
 pub(super) struct SourceWrite {id:SourceTarget,plan:display_mips::Plan,coordinate:[u32;2],region:PixelRect,key:pages::Key,derived:Option<(pages::Key,pages::Held)>,native:super::super::sources::Inputs,scratch:[usize;2]}
 struct Step {page:[u32;2],writes:Vec<SourceWrite>,native:super::super::sources::Inputs,pins:Vec<crate::scene::sources::Lease>,acquired:Option<crate::scene::sources::AcceptedInputs>,bytes:u64}
-pub(super) enum Streamed {Complete,Waiting(Option<crate::frame_demand::UnitWait>),Refused(crate::residency::Blocked)}
+pub(super) enum Streamed {Complete,Waiting(Option<crate::frame_demand::UnitWait>),Paired,Refused(crate::residency::Blocked)}
 #[derive(Clone,PartialEq)]
 pub(super) struct Selection {roots:Vec<graph::Node>,target:Root,detail:cell_plan::Detail}
 #[derive(Default)]
