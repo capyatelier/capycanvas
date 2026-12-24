@@ -322,9 +322,7 @@ fn a_stroke_preview_keeps_exact_cells_it_does_not_reach() {
     let (mut input, consumer) = input_queue(64);
     let brush = layer_core::BrushSnapshot { diameter: 24., ..layer_core::default_brush(DefaultBrushPreset::Pencil) };
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    r.prepare_startup(&doc, &brush, false).unwrap();
-    r.finish_startup_catalog();
-    crate::test_support::wait_startup(&mut r, std::time::Instant::now() + READBACK_TIMEOUT, |progress| progress.complete, format_args!("startup"));
+    crate::test_support::start_up(&mut r, &doc, &brush, false);
     let mut engine = CanvasEngine::new(r, doc, consumer, view, ViewTransform { revision: 0, surface_to_document: [1. / scale, 0., 0., 1. / scale, 0., 0.] }).unwrap();
     engine.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, prediction_horizon_micros: 16_000, ..Default::default() }).unwrap();
     engine.set_brush(brush).unwrap();

@@ -575,9 +575,7 @@ fn a_shown_fill_or_transform_commit_whose_capture_window_misses_with_nothing_evi
             layer_core::DocumentNames {paint: "Ink".into(), paper: "Paper".into()});
         let target = document.active_target().unwrap();
         let mut gpu = renderer(document.composition().color, layer_core::DeviceMemoryFacts {budget_bytes: Some(1 << 30), ..Default::default()}).unwrap();
-        gpu.finish_startup_catalog();
-        gpu.prepare_startup(&document, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), true).unwrap();
-        crate::test_support::wait_startup(&mut gpu, std::time::Instant::now() + std::time::Duration::from_secs(60), |progress| progress.complete, format_args!("fill and transform startup"));
+        crate::test_support::start_up(&mut gpu, &document, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), true);
         let view = layer_render::ViewState {width_px: 512, height_px: 512, document_to_surface: [scale, 0., 0., scale, 0., 0.]};
         let mut engine = CanvasEngine::new(gpu, document, input_queue(8).1, view, ViewTransform {revision: 0, surface_to_document: [1. / scale, 0., 0., 1. / scale, 0., 0.]}).unwrap();
         let fill = |engine: &mut CanvasEngine<WgpuRasterizer>, color: [f32; 4]| RasterOperation {placement: Affine::IDENTITY,
@@ -1260,9 +1258,7 @@ fn a_tablet_budget_below_the_photo_keeps_publishing_strokes_and_their_ink() {
     let mut brush = layer_core::default_brush(layer_core::CONTACT_BRUSH_PRESETS.into_iter().find(|p| *p as u32 == 2).unwrap());
     brush.diameter = 16.;
     let mut gpu = renderer_in_budget(document.composition().color, layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }, budget).unwrap();
-    gpu.prepare_startup(&document, &brush, false).unwrap();
-    gpu.finish_startup_catalog();
-    crate::test_support::wait_startup(&mut gpu, std::time::Instant::now() + std::time::Duration::from_secs(60), |progress| progress.complete, format_args!("startup"));
+    crate::test_support::start_up(&mut gpu, &document, &brush, false);
     let (mut input, consumer) = input_queue(128);
     let scale = (SIZE[0] as f32 / EXTENT[0] as f32).min(SIZE[1] as f32 / EXTENT[1] as f32);
     let [tx, ty] = [0, 1].map(|axis| (SIZE[axis] as f32 - EXTENT[axis] as f32 * scale) * 0.5);
@@ -1361,10 +1357,7 @@ fn changed_resident_color_restores_lazily_under_a_tight_cache_without_losing_his
     document.working.selection = Some(selection.clone());
     let mut gpu = renderer(document.composition().color,
         layer_core::DeviceMemoryFacts { budget_bytes: Some(512 << 20), ..Default::default() }).unwrap();
-    gpu.finish_startup_catalog();
-    gpu.prepare_startup(&document, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), true).unwrap();
-    crate::test_support::wait_startup(&mut gpu, std::time::Instant::now() + std::time::Duration::from_secs(60),
-        |progress| progress.complete, format_args!("selected paint transform startup"));
+    crate::test_support::start_up(&mut gpu, &document, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), true);
     let scale = 0.49;
     let [tx, ty] = [0, 1].map(|axis| (SIZE[axis] as f32 - EXTENT[axis] as f32 * scale) * 0.5);
     let view = layer_render::ViewState { width_px: SIZE[0], height_px: SIZE[1],
@@ -3056,8 +3049,7 @@ fn a_far_edge_panorama_stroke_keeps_its_source_arrays_and_settles_within_870_tic
     doc.working=working;doc.initialize_memory();budget.flush_reports();
     let mut brush=layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);brush.diameter=100.;
     let mut gpu=renderer_in_budget(doc.composition().color,layer_core::DeviceMemoryFacts {budget_bytes:Some(1<<30),unified:true,..Default::default()},budget).unwrap();
-    gpu.prepare_startup(&doc,&brush,false).unwrap();gpu.finish_startup_catalog();
-    crate::test_support::wait_startup(&mut gpu,std::time::Instant::now()+std::time::Duration::from_secs(60),|progress|progress.complete,format_args!("startup"));
+    crate::test_support::start_up(&mut gpu,&doc,&brush,false);
     let camera=|scale:f32,anchor:[f32;2],pan:[f32;2],revision:u64| {
         let position=[0,1].map(|axis|VIEW[axis] as f32/2.-anchor[axis]*SIZE[axis] as f32*scale+pan[axis]);
         (layer_render::ViewState {width_px:VIEW[0],height_px:VIEW[1],document_to_surface:[scale,0.,0.,scale,position[0],position[1]]},
@@ -3243,9 +3235,7 @@ fn a_tablet_ellipse_at_fit_keeps_each_predicted_page_s_display_inputs() {
     let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
     brush.diameter = 1024.;
     let mut gpu = renderer_in_budget(document.composition().color, layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }, budget).unwrap();
-    gpu.prepare_startup(&document, &brush, false).unwrap();
-    gpu.finish_startup_catalog();
-    crate::test_support::wait_startup(&mut gpu, std::time::Instant::now() + std::time::Duration::from_secs(60), |progress| progress.complete, format_args!("startup"));
+    crate::test_support::start_up(&mut gpu, &document, &brush, false);
     let (mut input, consumer) = input_queue(1024);
     let scale = 0.33686f32;
     let [tx, ty] = [0, 1].map(|axis| (SIZE[axis] as f32 - EXTENT[axis] as f32 * scale) * 0.5);

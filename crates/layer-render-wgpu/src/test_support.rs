@@ -1208,8 +1208,16 @@ pub(crate) fn staged_renderer(reference: &WgpuRasterizer, color: layer_core::col
     renderer
 }
 
+pub(crate) fn start_up(renderer: &mut WgpuRasterizer, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) {
+    renderer.startup = Some(crate::startup::Startup::new(renderer.compilation.clone()).unwrap());
+    renderer.finish_startup_catalog();
+    renderer.prepare_startup(document, brush, transform).unwrap();
+    wait_startup(renderer, std::time::Instant::now() + Duration::from_secs(60), |progress| progress.complete, format_args!("startup"));
+}
+
 pub(crate) fn wait_startup(renderer: &mut WgpuRasterizer, deadline: std::time::Instant,
     ready: impl Fn(StartupProgress) -> bool, message: std::fmt::Arguments<'_>) {
+    assert!(renderer.startup.is_some(), "{message}: this renderer has no startup to wait for");
     loop {
         let progress = renderer.poll_startup().unwrap();
         if ready(progress) { return; }
