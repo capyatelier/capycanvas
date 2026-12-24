@@ -15944,18 +15944,26 @@ fn brush_settings_tip_and_texture_tiles_show_their_uploaded_images_with_tips_in_
     }
 }
 
-struct PainterHeader { session: UiSession<DummyRenderer>, host: WorkspaceHost, snap: Arc<UiSnapshot>, tool: [f32; 2], mouse: bool, now: u64 }
+const MOUSE: ctk::PointerSource = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+const PEN: ctk::PointerSource = ctk::PointerSource::Pen { tool_id: 0 };
+const TOUCH: ctk::PointerSource = ctk::PointerSource::Touch { id: 1 };
+type ContactStep = fn(&mut ContactRig, [f32; 2]);
 
-impl PainterHeader {
+struct ContactRig { session: UiSession<DummyRenderer>, host: WorkspaceHost, snap: Arc<UiSnapshot>, source: ctk::PointerSource, now: u64 }
+
+impl ContactRig {
     const VIEWPORT: [f32; 2] = [1200., 900.];
-    fn new(mouse: bool) -> Self {
-        let mut session = test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Painter);
+    const BRUSH: layer_ui::ToolbarControl = layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush };
+    fn painter(source: ctk::PointerSource) -> Self {
+        Self::new(test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Painter), source)
+    }
+    fn new(mut session: UiSession<DummyRenderer>, source: ctk::PointerSource) -> Self {
         let snap = apply_host_measurements(&mut session, Self::VIEWPORT, 1., 1);
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
         host.update_snapshot(snap.clone(), 0);
         host.build_scene(Self::VIEWPORT, 1., Some(true), 0);
-        let tool = host.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush })).expect("brush tool");
-        Self { session, host, snap, tool: [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5], mouse, now: 0 }
+        Self { session, host, snap, source, now: 0 }
     }
     fn at(&self, control: layer_ui::ToolbarControl) -> [f32; 2] {
         let tool = self.host.target_rect(TargetQuery::HeaderTool(control)).expect("header tool");
@@ -15964,10 +15972,51 @@ impl PainterHeader {
     fn drawer(&self) -> Option<layer_ui::DrawerAnchor> { self.session.state().customization.drawer.as_ref().map(|drawer| drawer.anchor) }
     fn contact(&mut self, phase: ContactPhase, at: [f32; 2]) -> Vec<UiAction> {
         self.now += 20_000_000;
-        let out = if self.mouse { self.host.pointer_event(phase, PointerButton::Primary, at, Self::VIEWPORT, self.now) }
-            else { self.host.touch_event(1, phase, at, Self::VIEWPORT, self.now) };
+        let out = self.host.contact(self.source, phase, at, Self::VIEWPORT, self.now);
         self.apply(out)
     }
+    fn wait(&mut self, ns: u64) {
+        self.now += ns;
+        let out = self.host.tick_timers(self.now);
+        self.apply(out);
+    }
+    fn open_brush_drawer(&mut self) {
+        let layout = self.host.latest_layout();
+        let opener = layout.hits.iter().find_map(|(r, hit)| matches!(layout.parts.panel(*hit)?.1,
+            PanelPart::ToolbarTile { control: layer_ui::ToolbarControl::Panel { panel: Panel::Brushes }, .. }).then_some([r.x + r.width * 0.5, r.y + r.height * 0.5]))
+            .unwrap_or_else(|| self.at(Self::BRUSH));
+        while self.drawer().is_none() {
+            self.contact(ContactPhase::Down, opener);
+            self.contact(ContactPhase::Up, opener);
+            self.wait(500_000_000);
+        }
+        self.wait(500_000_000);
+    }
+    fn drawer_brush(&self) -> [f32; 2] {
+        use crate::{brush_library::LibraryItem, brush_settings::BrushItem, dialogs::DialogItem};
+        let layout = self.host.latest_layout();
+        let rect = match self.snap.brush_settings.as_ref().and_then(|view| view.library.as_ref()) {
+            Some(library) => node_bounds(&self.host, dialog_node(DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(library.brushes[0].id))),
+                layer_ui_kit::components::form::FormTarget::Activate)),
+            None => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| (matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Drawer(_), _))
+                && matches!(layout.parts.panel(*hit)?.1, PanelPart::ToolChoice { .. })).then_some(*r)).expect("a brush in the drawer"),
+        };
+        [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+    }
+    fn drag(&mut self, from: [f32; 2], to: [f32; 2]) {
+        self.contact(ContactPhase::Down, from);
+        self.wait(ctk::LONG_PRESS_NS);
+        for step in 1..=8 {
+            let along = step as f32 / 8.;
+            self.contact(ContactPhase::Move, [from[0] + (to[0] - from[0]) * along, from[1] + (to[1] - from[1]) * along]);
+        }
+    }
+    fn escape(&mut self) {
+        self.now += 20_000_000;
+        let escape = self.host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, self.now);
+        self.apply(escape);
+    }
+    fn bubbles(&mut self) -> Vec<([f32; 2], bool)> { self.session.bubble_placements().iter().map(|p| (p.center, p.lifted)).collect() }
     fn apply(&mut self, out: crate::UiEventOutcome) -> Vec<UiAction> {
         let mut actions = Vec::new();
         for op in out.ops {
@@ -15987,49 +16036,108 @@ impl PainterHeader {
 #[test]
 fn chrome_contacts_keep_a_drawer_for_its_anchor_and_another_drawer_tool_and_close_it_elsewhere() {
     use layer_ui::ToolbarControl as T;
-    for mouse in [false, true] {
-        let mut h = PainterHeader::new(mouse);
+    for source in [MOUSE, PEN, TOUCH] {
+        let mut h = ContactRig::painter(source);
+        let tool = h.at(ContactRig::BRUSH);
         for open in [true, false, true] {
-            h.contact(ContactPhase::Down, h.tool);
-            assert!(h.drawer().is_some() != open, "{mouse}: the anchor keeps its drawer at press");
-            h.contact(ContactPhase::Up, h.tool);
-            assert_eq!(h.drawer().is_some(), open, "{mouse}: a tap on the anchor toggles its drawer");
+            h.contact(ContactPhase::Down, tool);
+            assert!(h.drawer().is_some() != open, "{source:?}: the anchor keeps its drawer at press");
+            h.contact(ContactPhase::Up, tool);
+            assert_eq!(h.drawer().is_some(), open, "{source:?}: a tap on the anchor toggles its drawer");
         }
         let brush = h.drawer();
         let sculpt = h.at(T::Command { command: CommandId::Sculpt });
         h.contact(ContactPhase::Down, sculpt);
-        assert_eq!(h.drawer(), brush, "{mouse}: pressing another drawer tool keeps the drawer until it switches");
+        assert_eq!(h.drawer(), brush, "{source:?}: pressing another drawer tool keeps the drawer until it switches");
         h.contact(ContactPhase::Up, sculpt);
-        assert!(h.drawer().is_some_and(|anchor| Some(anchor) != brush), "{mouse}: the other tool's drawer takes over");
+        assert!(h.drawer().is_some_and(|anchor| Some(anchor) != brush), "{source:?}: the other tool's drawer takes over");
         let sculpt_drawer = h.drawer();
         let layers = h.at(T::Panel { panel: Panel::Layers });
         h.contact(ContactPhase::Down, layers);
-        assert_eq!(h.drawer(), sculpt_drawer, "{mouse}: pressing a panel drawer opener keeps the drawer until it switches");
+        assert_eq!(h.drawer(), sculpt_drawer, "{source:?}: pressing a panel drawer opener keeps the drawer until it switches");
         h.contact(ContactPhase::Up, layers);
-        assert!(h.drawer().is_some_and(|anchor| Some(anchor) != sculpt_drawer), "{mouse}: the panel's drawer takes over");
+        assert!(h.drawer().is_some_and(|anchor| Some(anchor) != sculpt_drawer), "{source:?}: the panel's drawer takes over");
         let transform = h.at(T::Command { command: CommandId::ScaleRotate });
         h.contact(ContactPhase::Down, transform);
-        assert_eq!(h.drawer(), None, "{mouse}: other chrome closes the drawer at press");
+        assert_eq!(h.drawer(), None, "{source:?}: other chrome closes the drawer at press");
         h.contact(ContactPhase::Up, transform);
     }
 }
 
 #[test]
 fn a_header_tool_pulled_into_the_canvas_takes_its_bubble() {
-    for mouse in [false, true] {
-        let mut h = PainterHeader::new(mouse);
-        let from = h.tool;
+    for source in [MOUSE, PEN, TOUCH] {
+        let mut h = ContactRig::painter(source);
+        let from = h.at(ContactRig::BRUSH);
         h.contact(ContactPhase::Down, from);
-        assert!(h.contact(ContactPhase::Move, [from[0], from[1] + ctk::GesturePolicy::logical(1.).slop - 1.]).is_empty(), "{mouse}: within the threshold the source keeps the contact");
+        assert!(h.contact(ContactPhase::Move, [from[0], from[1] + ctk::GesturePolicy::logical(1.).slop - 1.]).is_empty(), "{source:?}: within the threshold the source keeps the contact");
         let pulled: Vec<_> = [[from[0], from[1] + 80.], [540., 495.]].into_iter().flat_map(|at| h.contact(ContactPhase::Move, at)).collect();
-        assert!(pulled.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Header { .. }, phase: ContactPhase::Down, .. } })), "{mouse}: {pulled:?}");
-        assert!(h.session.bubble_placements().iter().any(|p| p.lifted), "{mouse}: the bubble follows before release");
+        assert!(pulled.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Header { .. }, phase: ContactPhase::Down, .. } })), "{source:?}: {pulled:?}");
+        assert!(h.session.bubble_placements().iter().any(|p| p.lifted), "{source:?}: the bubble follows before release");
         let released = h.contact(ContactPhase::Up, [600., 535.]);
         assert!(!released.iter().any(|a| {
             matches!(a, UiAction::ActivateHeaderItem { .. })
                 || matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } } if matches!(action.as_ref(), UiAction::ActivateHeaderItem { .. }))
-        }), "{mouse}: a pull is not a click");
+        }), "{source:?}: a pull is not a click");
         assert_eq!(h.session.state().workspace.layout.bubbles.bubbles.len(), 1);
+    }
+}
+
+#[test]
+fn a_bubble_pulled_out_of_a_drawer_follows_its_contact_after_the_drawer_closes() {
+    let choices = |source| {
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        layout.add_toolbar(None, "Drawers", &[layer_ui::ToolbarControl::Panel { panel: Panel::Brushes }]).unwrap();
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Illustrator);
+        session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        ContactRig::new(session, source)
+    };
+    let finishes: [(&str, f32, ContactStep, bool); 4] = [
+        ("cancel", 500., |h, at| { h.contact(ContactPhase::Cancel, at); }, false),
+        ("Escape", 250., |h, at| { h.escape(); h.contact(ContactPhase::Up, at); }, false),
+        ("release", 500., |h, at| { h.contact(ContactPhase::Up, at); }, true),
+        ("another release", 250., |h, at| { h.contact(ContactPhase::Up, at); }, true),
+    ];
+    for source in [MOUSE, PEN, TOUCH] {
+        for (list, mut h, x) in [("brush library", ContactRig::painter(source), 400.), ("tool choices", choices(source), 700.)] {
+            for (finish, y, end, keeps) in finishes {
+                let case = format!("{list}, {source:?}, {finish}");
+                h.open_brush_drawer();
+                h.drag(h.drawer_brush(), [x, y]);
+                assert_eq!(h.drawer(), None, "{case}: the pull closes the drawer");
+                h.wait(500_000_000);
+                let to = [x + 20., y + 10.];
+                h.contact(ContactPhase::Move, to);
+                assert_eq!(h.bubbles(), [(to, true)], "{case}: the bubble stays under the contact");
+                end(&mut h, to);
+                assert_eq!(h.bubbles(), if keeps { vec![(to, false)] } else { Vec::new() }, "{case}: the contact ends the pull");
+                assert!(!h.host.has_active_drag(), "{case}: nothing is still dragging");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_brush_dragged_inside_its_drawer_is_let_go_when_the_drawer_closes_or_a_row_menu_opens() {
+    let interruptions: [(&str, ContactStep); 2] = [
+        ("closed drawer", |h, _| { h.session.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded }).unwrap(); }),
+        ("row menu", |h, at| { let out = h.host.secondary_click(at, h.now); h.apply(out); }),
+    ];
+    for source in [MOUSE, PEN, TOUCH] {
+        for (interruption, interrupt) in interruptions {
+            let mut h = ContactRig::painter(source);
+            h.open_brush_drawer();
+            let from = h.drawer_brush();
+            let to = [from[0], from[1] + 24.];
+            h.drag(from, to);
+            assert!(h.host.has_active_drag(), "{source:?}");
+            interrupt(&mut h, to);
+            h.contact(ContactPhase::Move, to);
+            h.contact(ContactPhase::Up, to);
+            assert!(!h.host.has_active_drag(), "{source:?}, {interruption}: nothing is still dragging");
+            assert_eq!(h.bubbles(), [], "{source:?}, {interruption}");
+        }
     }
 }
 
@@ -16103,15 +16211,13 @@ fn a_tile_drawer_leaves_with_no_exit_motion_when_its_toolbar_starts_a_drag() {
 
 #[test]
 fn a_shortcut_after_escaping_a_header_menu_reaches_the_session() {
-    let mut h = PainterHeader::new(true);
+    let mut h = ContactRig::painter(MOUSE);
     let menu = h.host.target_rect(TargetQuery::MainMenu).expect("main menu");
     let at = [menu.x + menu.width * 0.5, menu.y + menu.height * 0.5];
     h.contact(ContactPhase::Down, at);
     h.contact(ContactPhase::Up, at);
     assert!(h.host.active_menu_popup().is_some());
-    h.now += 20_000_000;
-    let escape = h.host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, h.now);
-    h.apply(escape);
+    h.escape();
     assert!(h.host.active_menu_popup().is_none());
     let reply = h.session.input(layer_ui::UiInput::Key { key: "F11".into(), latin: None, pressed: true, repeat: false,
         modifiers: Default::default(), editing: false, divider: None }).unwrap();

@@ -307,7 +307,6 @@ impl BrushLibraryHost {
             }
             self.rename.close();
             self.renaming_set = None;
-            self.drag = None;
             let remember_phone_filters = view.phone && tp.picker == DrawerPicker::Filters;
             let key = (tp.picker, tp.source.clone());
             let state_key = (tp.picker, tp.source.clone(), view.phone, view.narrow);
@@ -388,7 +387,6 @@ impl BrushLibraryHost {
         self.search.close();
         self.rename.close();
         self.renaming_set = None;
-        self.drag = None;
     }
 
     fn sync_search_state(&mut self, query: &str, reveal: bool, focused: Option<NodeId>, font_size: f32, scale: f32) {
@@ -1395,9 +1393,9 @@ pub(crate) fn tooltip(view: &BrushSettingsView, item: LibraryItem, loc: &Localiz
 pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rect, pos: Option<[f32; 2]>) -> Update<AppIntent> {
     let part = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(f) => Some(*f), _ => None }).flatten());
     let Some(FormPart { item: DialogItem::Brush(BrushItem::Library(lib_item)), .. }) = part else { return Update::consumed() };
-    ctx.state_mut().brush_settings.library.drag = None;
-    let Some(snap) = presented_snap(ctx) else { return Update::consumed() };
-    let Some(lib) = library_view(Some(snap)) else { return Update::consumed() };
+    let mut upd = cancel_drag(ctx).unwrap_or_else(Update::consumed);
+    let Some(snap) = presented_snap(ctx) else { return upd };
+    let Some(lib) = library_view(Some(snap)) else { return upd };
     let loc = &snap.settings.localization;
     let anchor = pos.map_or(rect, ctk::overlay::pointer_anchor);
     let menu = match lib_item {
@@ -1405,8 +1403,8 @@ pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect:
         LibraryItem::Set(set) => lib.set_menu(set, loc),
         _ => None,
     };
-    let Some(menu) = menu else { return Update::consumed() };
-    let upd = open_library_menu(ctx, lib_item, menu, anchor, hit, item_node(lib_item, FormTarget::Activate));
+    let Some(menu) = menu else { return upd };
+    upd.merge(open_library_menu(ctx, lib_item, menu, anchor, hit, item_node(lib_item, FormTarget::Activate)));
     if pos.is_some() { upd.with_release() } else { upd }
 }
 
@@ -1587,15 +1585,25 @@ fn step_swipe<K: Eq + Hash + Copy>(
     }
 }
 
+fn cancel_drag(ctx: &mut CapyEventCtx<'_>) -> Option<Update<AppIntent>> {
+    let drag = ctx.state_mut().brush_settings.library.drag.take()?;
+    let mut upd = Update::intent(AppIntent::ScheduleLibrarySpringLoad(None)).with_rebuild();
+    if let LibraryDrag::BrushReorder { reorder, .. } = drag {
+        let viewport = ctx.layout().viewport;
+        if let Some(cancel) = ctx.state_mut().bubbles.interaction.cancel_pull_intent(reorder.point(), viewport) { upd.push_intent(cancel); }
+    }
+    Some(upd)
+}
+
 fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppIntent> {
-    let Some(snap) = presented_snap(ctx).cloned() else {
-        ctx.state_mut().brush_settings.library.drag = None;
-        return Update::intent(AppIntent::ScheduleLibrarySpringLoad(None)).with_release();
-    };
-    let Some(lib) = library_view(Some(&snap)) else {
-        ctx.state_mut().brush_settings.library.drag = None;
-        return Update::intent(AppIntent::ScheduleLibrarySpringLoad(None)).with_release();
-    };
+    if matches!(ctx.state().brush_settings.library.drag, Some(LibraryDrag::BrushReorder { pulled: true, .. })) {
+        let layout = ctx.layout_arc();
+        let (step, upd) = crate::bubbles::BubblesController::track_pull_in(ctx.state_mut(), &layout, ev);
+        if !matches!(step, ctk::PullStep::Pending | ctk::PullStep::Following) { ctx.state_mut().brush_settings.library.drag = None; }
+        return upd.with_rebuild();
+    }
+    let snap = presented_snap(ctx).cloned();
+    let Some(lib) = library_view(snap.as_ref()) else { return cancel_drag(ctx).map_or_else(Update::ignored, Update::with_release) };
     let external_chip = external_tool_set_chip_at(ctx, ev.pos);
     let panel_bounds = ctx.state().brush_settings.library.panel_bounds.get();
     let list_bounds = ctx.state().brush_settings.library.list_bounds.get();
@@ -1617,23 +1625,16 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
         LibraryDrag::BrushReorder { reorder, from_index, source_set, copy, pulled, drop, spring, .. } => {
             let id = *reorder.source();
             let prev_spring = *spring;
-            if *pulled || (!panel_bounds.contains(ev.pos) && external_chip.is_none()) {
+            if !panel_bounds.contains(ev.pos) && external_chip.is_none() {
                 let layout = ctx.layout_arc();
                 let (step, mut upd) = crate::bubbles::BubblesController::track_pull_in(ctx.state_mut(), &layout, ev);
-                match step {
-                    ctk::PullStep::Pulled => {
-                        *pulled = true;
-                        sync_spring_load(&mut upd, prev_spring, None);
-                        (*drop, *spring) = (None, None);
+                if step != ctk::PullStep::Pending {
+                    sync_spring_load(&mut upd, prev_spring, None);
+                    if step == ctk::PullStep::Pulled {
+                        (*pulled, *drop, *spring) = (true, None, None);
                         ctx.state_mut().brush_settings.library.drag = Some(drag);
-                        return upd.with_rebuild();
                     }
-                    ctk::PullStep::Following => { ctx.state_mut().brush_settings.library.drag = Some(drag); return upd; }
-                    ctk::PullStep::Released | ctk::PullStep::Cancelled | ctk::PullStep::Clicked => {
-                        sync_spring_load(&mut upd, prev_spring, None);
-                        return upd.with_rebuild();
-                    }
-                    ctk::PullStep::Pending => {}
+                    return upd.with_rebuild();
                 }
             }
 
@@ -1757,6 +1758,7 @@ fn handle_brush_row_click(ctx: &mut CapyEventCtx<'_>, lib: &layer_ui::BrushLibra
 }
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppIntent> {
+    if key.keysym == KEYSYM_ESCAPE && let Some(upd) = cancel_drag(ctx) { return upd.with_release(); }
     let focused = ctx.focused();
     let snap = latest_snap(ctx).cloned();
     let Some(view) = snap.as_ref().and_then(|s| s.brush_settings.as_deref()) else { return Update::ignored() };
@@ -1767,16 +1769,6 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
     let Some(search_query) = search_query else { return Update::ignored() };
 
     if key.keysym == KEYSYM_ESCAPE {
-        if let Some(drag) = ctx.state_mut().brush_settings.library.drag.take() {
-            let mut upd = Update::intent(AppIntent::ScheduleLibrarySpringLoad(None)).with_release().with_rebuild();
-            if let LibraryDrag::BrushReorder { reorder, .. } = drag {
-                let viewport = ctx.layout().viewport;
-                if let Some(cancel) = ctx.state_mut().bubbles.interaction.cancel_pull_intent(reorder.point(), viewport) {
-                    upd.push_intent(cancel);
-                }
-            }
-            return upd;
-        }
         if lib.is_some_and(|l| l.renaming_set.is_some()) { return Update::intent(AppIntent::from(lib_action(BrushLibraryAction::CancelRenameSet))); }
         if ctx.state().brush_settings.library.search_open || !search_query.is_empty() {
             let host = &mut ctx.state_mut().brush_settings.library;

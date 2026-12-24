@@ -1184,7 +1184,7 @@ impl<C: Component> Components<C> {
             self.settle_press(lane, &mut g);
             return (upd, tr);
         }
-        let live = g.winner.as_ref().is_none_or(|((hit, _), _)| self.target_is_live(&hit.target));
+        let live = g.winner.as_ref().is_none_or(|((hit, _), _)| self.owner_is_mounted(&hit.target));
         let mut out = Update::consumed();
         let mut transition = CaptureTransition::Unchanged;
         if !live || phase == Phase::Cancel || g.suppressed && g.winner.is_some() {

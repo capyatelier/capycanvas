@@ -123,6 +123,10 @@ pub(crate) fn floating_visible(ctx: &CapyCtx<'_>) -> bool {
 
 fn view(snap: Option<&UiSnapshot>) -> Option<&BrushSettingsView> { snap?.brush_settings.as_deref() }
 
+fn library_takes_input(ctx: &CapyEventCtx<'_>) -> bool {
+    ctx.state().brush_settings.library.has_active_drag() || view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library)
+}
+
 fn field_values(view: &BrushSettingsView) -> Vec<(DialogItem, FormValue<'_>)> {
     let mut values = vec![(item(BrushItem::Search), FormValue::Search(&view.query))];
     if view.naming { values.push((item(BrushItem::Name), FormValue::Text(&view.title))); }
@@ -1466,7 +1470,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         let update = Update::intent(AppIntent::from(brush(BrushSettingsAction::Drag { phase, position: ev.pos, viewport }))).with_rebuild();
         return match step { ctk::DirectStep::Down => update.with_capture(), ctk::DirectStep::Move => update, _ => update.with_release() };
     }
-    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
+    if library_takes_input(ctx) {
         if down && let Some((part, hit)) = pressed.zip(hit)
             && matches!(
                 part.item,
@@ -1573,7 +1577,7 @@ fn can_type_to_search(view: &BrushSettingsView, focused: Option<accesskit::NodeI
 }
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
-    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
+    if library_takes_input(ctx) {
         return crate::brush_library::key(ctx, key);
     }
     if key.keysym == ctk::text_edit::KEYSYM_ESCAPE

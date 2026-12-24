@@ -657,8 +657,9 @@ impl<C: Component> Components<C> {
 
     pub fn mounts(&self) -> &MountRegistry<C::Key> { &self.mounts }
     pub fn target_is_live(&self, target: &C::Target) -> bool {
-        C::target_mount(target).is_none_or(|mount| self.mounts.is_live(mount) && self.input_mounts.contains(&mount))
+        self.owner_is_mounted(target) && C::target_mount(target).is_none_or(|mount| self.input_mounts.contains(&mount))
     }
+    pub(crate) fn owner_is_mounted(&self, target: &C::Target) -> bool { C::target_mount(target).is_none_or(|mount| self.mounts.is_live(mount)) }
     pub fn mount_id(&self, key: &C::Key) -> Option<MountId> { self.mounts.get(key) }
     pub fn focus(&self) -> &FocusManager { &self.focus }
     pub fn focus_mut(&mut self) -> &mut FocusManager { &mut self.focus }
