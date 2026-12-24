@@ -15,6 +15,17 @@ fn renderer(doc:&layer_core::Document)->WgpuRasterizer {
     layer_render::CanvasRenderer::set_working_layer(&mut r,doc.working.occurrence);r
 }
 
+fn submit_decoded(r:&mut WgpuRasterizer,frame:FramePacket<'_>) {
+    crate::test_support::submit_ready(r,frame).unwrap();
+    let idle=FramePacket {dabs:&[],dab_batches:&[],..frame};
+    crate::test_support::wait_until("the tiles a stroke's first frame reads are decoded",|| {
+        let terms=r.outstanding_terms();
+        if !terms.iter().any(|(term,_)|*term=="decodes") {return Ok(());}
+        crate::test_support::submit_ready(r,idle).unwrap();
+        Err(terms)
+    });
+}
+
 #[expect(clippy::too_many_arguments,reason="Each contact case names its document, view, brush, dabs and renderer")]
 fn each_contact_frame_matches_a_fresh_renderer(doc:&layer_core::Document,view:layer_render::ViewState,level:u32,preset:DefaultBrushPreset,dabs:&[layer_render::Dab],
     renderer:&dyn Fn(&layer_core::Document)->WgpuRasterizer,contact:std::ops::Range<usize>,compared:Option<PixelRect>,mut before:impl FnMut(&mut WgpuRasterizer,usize),
@@ -33,7 +44,8 @@ fn each_contact_frame_matches_a_fresh_renderer(doc:&layer_core::Document,view:la
         let time=0.01*(step+1) as f32;
         let next=batch(&dabs[step..=step],step==0);
         let counts=crate::test_support::PassCounts::snapshot();
-        crate::test_support::submit_ready(&mut r,FramePacket {dabs:&dabs[step..=step],dab_batches:std::slice::from_ref(&next),time_seconds:time,..frame}).unwrap();
+        let stroke=FramePacket {dabs:&dabs[step..=step],dab_batches:std::slice::from_ref(&next),time_seconds:time,..frame};
+        if step==0 {submit_decoded(&mut r,stroke);}else {crate::test_support::submit_ready(&mut r,stroke).unwrap();}
         let counts=crate::test_support::PassCounts::snapshot().delta(counts);
         let id=r.scale_display.as_ref().unwrap().contact_id();
         if contact.contains(&step) {assert!(counts.unit_acceptances==0 && id.is_some() && id==held,"frame {step} composes in the contact begun before it: {counts:?}");}
@@ -41,7 +53,7 @@ fn each_contact_frame_matches_a_fresh_renderer(doc:&layer_core::Document,view:la
         let mut fresh=renderer(doc);layer_render::CanvasRenderer::set_working_layer(&mut fresh,doc.working.occurrence);
         crate::test_support::submit_settled(&mut fresh,frame);
         let whole=batch(&dabs[..=step],true);
-        crate::test_support::submit_ready(&mut fresh,FramePacket {dabs:&dabs[..=step],dab_batches:std::slice::from_ref(&whole),time_seconds:time,..frame}).unwrap();
+        submit_decoded(&mut fresh,FramePacket {dabs:&dabs[..=step],dab_batches:std::slice::from_ref(&whole),time_seconds:time,..frame});
         let (shown,expected)=(display_pixels(&r),display_pixels(&fresh));
         let error=match compared {
             Some(region)=>texels_inside(r.scale_display.as_ref().unwrap().plan,region).into_iter().map(|(_,index)|max_error(&shown[index..=index],&expected[index..=index])).fold(0f32,f32::max),
