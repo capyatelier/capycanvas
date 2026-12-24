@@ -605,7 +605,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Navigation with proof or tone guide shown | 90 | | |
 | Gradient drag | 90 | | |
 | Figure or ruler drag | 90 | | |
-| Layer opacity scrub | 90 | **Not met.** 6.9 presented/s, p99 gap 200 ms, with 8 painted layers; the canvas thread spends 154 ms of CPU per frame | 2026-12-24, `c26b205ad4`, `bench_android.py --journeys layer-opacity`, 9 warm passes |
+| Layer opacity scrub | 90 | **Not met.** 10.7 presented/s, p99 gap 122 ms, with 8 painted layers and the top one selected; 9.1 presented/s, p99 gap 134 ms, with the bottom one selected. Before the renderer knew which layer was selected: 6.7 (200 ms) and 4.4 (550 ms) | 2026-12-24, `b8c6af27b5` with and without the selected layer passed on, `bench_android.py --journeys layer-opacity`, 9 warm drags each |
 | Layer reorder drag | 90 | Not yet measured on the ctk client | |
 | Layer row swipe | 90 | Not yet measured on the ctk client | |
 | Workspace-manager row swipe and reorder | 90 | Unmeasured on reference hardware; functional input checks do not qualify moving-frame timing | [Workspace manager](../ui/default-workspaces.md#workspace-manager) |

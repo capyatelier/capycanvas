@@ -499,7 +499,13 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     let path = Arc::new(PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([2., 3.])], false)]).unwrap()), Arc::default()));
     let owner = document.scene().order()[0];
     renderer.set_vector_preview(Some(layer_render::VectorPreview { owner, path: path.clone(), revision: 7 }));
-    renderer.set_vector_motion(Some(layer_render::VectorMotion { owner, items: Arc::new([ItemId(1)].into()), transform: Default::default() }));
+    let items = Arc::new([ItemId(1)].into());
+    renderer.set_vector_motion(Some(layer_render::VectorMotion { owner, items: Arc::clone(&items), transform: Default::default() }));
+    let paths: Arc<[PathItem]> = [PathItem::clone(&path)].into();
+    renderer.set_vector_motion_paths(Some(paths.clone()));
+    let selected = layer_core::authored::VectorItemSelection { layer: owner, items };
+    renderer.set_vector_selection(Some(&selected));
+    renderer.set_working_layer(Some(owner));
     assert!(commands.try_recv().is_err(), "non-ink setters bypassed the Frame");
     overlay_packet(&mut renderer, &document).unwrap();
     let first = queued_frame(&commands);
@@ -511,11 +517,16 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     assert_eq!(first.overlays.clipping, [true, false]);
     assert!(Arc::ptr_eq(&first.overlays.vector_preview.as_ref().unwrap().path, &path));
     assert_eq!(first.overlays.vector_motion.as_ref().unwrap().owner, owner);
+    assert!(Arc::ptr_eq(first.overlays.vector_motion_paths.as_ref().unwrap(), &paths));
+    assert_eq!((first.overlays.vector_selection.as_ref(), first.overlays.working_layer), (Some(&selected), Some(owner)));
     renderer.set_crop_overlay(None);
     renderer.set_selection_overlay(None);
     renderer.set_paper_overlay(None);
     renderer.set_vector_preview(None);
     renderer.set_vector_motion(None);
+    renderer.set_vector_motion_paths(None);
+    renderer.set_vector_selection(None);
+    renderer.set_working_layer(None);
     renderer.set_clipping_preview(false, true);
     assert!(commands.try_recv().is_err());
     overlay_packet(&mut renderer, &document).unwrap();
@@ -527,6 +538,7 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     assert_eq!(second.overlays.paper_generation, 2);
     assert!(second.overlays.selection.is_none() && second.overlays.selection_overlay.is_none());
     assert!(second.overlays.vector_preview.is_none() && second.overlays.vector_motion.is_none());
+    assert!(second.overlays.vector_motion_paths.is_none() && second.overlays.vector_selection.is_none() && second.overlays.working_layer.is_none());
     assert_eq!(second.overlays.clipping, [false, true]);
 }
 

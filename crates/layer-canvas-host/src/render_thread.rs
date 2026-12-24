@@ -739,6 +739,9 @@ struct Overlays {
     paper_generation: u64,
     vector_preview: Option<layer_render::VectorPreview>,
     vector_motion: Option<layer_render::VectorMotion>,
+    vector_motion_paths: Option<Arc<[layer_core::authored::vector::PathItem]>>,
+    vector_selection: Option<layer_core::authored::VectorItemSelection>,
+    working_layer: Option<OccurrenceHandle>,
     clipping: [bool; 2],
 }
 
@@ -2454,6 +2457,19 @@ impl CanvasRenderer for RenderWorker {
         if self.overlays.vector_motion.as_ref().map(key) != motion.as_ref().map(key) {
             Arc::make_mut(&mut self.overlays).vector_motion = motion;
         }
+    }
+    fn set_vector_motion_paths(&mut self, paths: Option<Arc<[layer_core::authored::vector::PathItem]>>) {
+        if self.overlays.vector_motion_paths.as_ref().map(Arc::as_ptr) != paths.as_ref().map(Arc::as_ptr) {
+            Arc::make_mut(&mut self.overlays).vector_motion_paths = paths;
+        }
+    }
+    fn set_vector_selection(&mut self, selection: Option<&layer_core::authored::VectorItemSelection>) {
+        if self.overlays.vector_selection.as_ref() != selection {
+            Arc::make_mut(&mut self.overlays).vector_selection = selection.cloned();
+        }
+    }
+    fn set_working_layer(&mut self, layer: Option<OccurrenceHandle>) {
+        if self.overlays.working_layer != layer { Arc::make_mut(&mut self.overlays).working_layer = layer; }
     }
     fn set_paper_overlay(&mut self, overlay: Option<layer_render::PaperOverlay>) {
         if self.overlays.paper != overlay {
@@ -4582,13 +4598,17 @@ impl Worker {
     }
     fn apply_overlays(&mut self, state: &Arc<Overlays>, #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing) -> Result<(), String> {
         if self.overlays.as_ref().is_some_and(|current| Arc::ptr_eq(current, state)) { return Ok(()); }
-        self.renderer.set_selection_overlay(state.selection_overlay);
-        self.renderer.set_selection_outline(state.selection.as_ref()).map_err(error)?;
-        self.renderer.set_crop_overlay(state.crop);
-        self.renderer.set_vector_preview(state.vector_preview.clone());
-        self.renderer.set_vector_motion(state.vector_motion.clone());
-        self.renderer.set_clipping_preview(state.clipping[0], state.clipping[1]);
-        self.renderer.set_paper_overlay(state.paper.clone());
+        let Overlays { selection, selection_overlay, crop, paper, paper_generation: _, vector_preview, vector_motion, vector_motion_paths, vector_selection, working_layer, clipping } = &**state;
+        self.renderer.set_selection_overlay(*selection_overlay);
+        self.renderer.set_selection_outline(selection.as_ref()).map_err(error)?;
+        self.renderer.set_crop_overlay(*crop);
+        self.renderer.set_vector_preview(vector_preview.clone());
+        self.renderer.set_vector_motion(vector_motion.clone());
+        self.renderer.set_vector_motion_paths(vector_motion_paths.clone());
+        self.renderer.set_vector_selection(vector_selection.as_ref());
+        self.renderer.set_working_layer(*working_layer);
+        self.renderer.set_clipping_preview(clipping[0], clipping[1]);
+        self.renderer.set_paper_overlay(paper.clone());
         #[cfg(any(test, feature = "test-support"))]
         if self.overlays.as_ref().and_then(|current| current.paper.as_ref()) != state.paper.as_ref() { timing.paper_overlay(); }
         self.overlays = Some(state.clone());
