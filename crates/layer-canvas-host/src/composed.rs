@@ -10,6 +10,7 @@ pub struct ComposedChromeState {
     pub elevated_backdrops: Vec<Vec<layer_render_wgpu::BackdropRegion>>,
     pub style: layer_render_wgpu::BackdropBlurStyle,
     pub still: Option<(wgpu::Texture, [f32; 4])>,
+    pub blurs_artwork: bool,
 }
 
 #[derive(Clone)]
@@ -53,6 +54,10 @@ impl ComposedFrame {
 
     pub fn self_contained_ui(&self) -> bool {
         self.covers_canvas || self.hides_content || self.chrome.as_ref().is_some_and(|c| c.still.is_some())
+    }
+
+    pub fn needs_artwork_source(&self) -> bool {
+        !self.covers_canvas && self.chrome.as_ref().is_some_and(|c| c.blurs_artwork && c.still.is_none() && !c.backdrops.is_empty())
     }
 }
 

@@ -736,6 +736,7 @@ struct OwnerRuntime {
     queued_opens: std::collections::VecDeque<Vec<ctk_runtime::services::FileHandle>>,
     brush_assets_swept: bool,
     snapshot: UiSnapshot,
+    shown_snapshot: Arc<UiSnapshot>,
     cursor: CanvasCursor,
     cursor_dirty: bool,
     configured_geometry: bool,
@@ -1496,7 +1497,7 @@ impl OwnerRuntime {
                 self.view_ui_deferred = false;
                 let now_ns = self.now_ns();
                 self.last_ui_notify_slot = self.session.engine().backend().clock.presentation(now_ns);
-                let _ = self.ui_tx.send(UiMsg::Snapshot(Arc::new(self.snapshot.clone())));
+                self.show_snapshot(Arc::new(self.snapshot.clone()));
             }
             let (document, brush) = (self.session.engine().document().clone(), self.session.engine().brush().clone());
             self.session
@@ -1729,6 +1730,7 @@ impl OwnerRuntime {
         if snap.workspace_manager.as_deref() != manager {
             snap.workspace_manager = manager.cloned().map(Arc::new);
         }
+        snap.glass_prepared = self.session.engine().backend().glass_ready();
         let active_doc = self.session.engine().document();
         let active_canvas_size = active_doc.composition().size;
         (snap.navigator_generation, snap.navigator_handoff) = self.host_textures.navigator_snapshot_state();
@@ -1768,7 +1770,23 @@ impl OwnerRuntime {
         self.sync_window_title();
         let arc = Arc::new(self.snapshot.clone());
         self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
-        let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+        self.show_snapshot(arc);
+    }
+
+    fn show_snapshot(&mut self, snapshot: Arc<UiSnapshot>) {
+        self.shown_snapshot = snapshot.clone();
+        let _ = self.ui_tx.send(UiMsg::Snapshot(snapshot));
+    }
+
+    pub(super) fn publish_glass_prepared(&mut self) {
+        let prepared = self.session.engine().backend().glass_ready();
+        self.snapshot.glass_prepared = prepared;
+        if self.shown_snapshot.glass_prepared == prepared {
+            return;
+        }
+        let mut shown = (*self.shown_snapshot).clone();
+        shown.glass_prepared = prepared;
+        self.show_snapshot(Arc::new(shown));
     }
 
     fn workspace_presentation_stale(&self) -> bool {
@@ -1999,7 +2017,7 @@ impl OwnerRuntime {
                 self.deferred_ui_snapshot = false;
                 self.last_ui_notify_slot =
                     self.session.engine().backend().clock.presentation(now_ns);
-                let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+                self.show_snapshot(arc);
             }
             SnapshotDelivery::Defer => {
                 self.deferred_ui_snapshot = true;
@@ -2052,8 +2070,7 @@ impl OwnerRuntime {
         }
         self.deferred_ui_snapshot = false;
         self.last_ui_notify_slot = slot;
-        let arc = Arc::new(self.snapshot.clone());
-        let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+        self.show_snapshot(Arc::new(self.snapshot.clone()));
     }
 
     fn sync_status_activity(&mut self) {
@@ -3158,7 +3175,7 @@ impl OwnerRuntime {
                 self.sync_window_title();
                 let arc = Arc::new(self.snapshot.clone());
                 self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
-                let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+                self.show_snapshot(arc);
             }
         }
         if publish_now {
@@ -3782,6 +3799,7 @@ impl OwnerRuntime {
             backgrounded: false,
             queued_opens: std::collections::VecDeque::new(),
             brush_assets_swept: false,
+            shown_snapshot: Arc::new(initial_snapshot.clone()),
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
             cursor_dirty: false,
@@ -3869,7 +3887,7 @@ impl OwnerRuntime {
         rt.sync_window_title();
         let snap_arc = Arc::new(rt.snapshot.clone());
         rt.shared.model.snapshot.store(Arc::new(Some(snap_arc.clone())));
-        let _ = rt.ui_tx.send(UiMsg::Snapshot(snap_arc));
+        rt.show_snapshot(snap_arc);
         rt.prepare_startup()?;
         Ok(rt)
     }
@@ -4685,6 +4703,7 @@ impl OwnerLoopState {
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.maybe_reveal_gallery_canvas();
+        self.rt.publish_glass_prepared();
         let aim = match outcome {
             FrameOutcome::Sent(aim) | FrameOutcome::Drawn(aim) => aim,
             FrameOutcome::Blocked { engine_ran } => {
@@ -4865,6 +4884,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.maybe_reveal_gallery_canvas();
+        self.rt.publish_glass_prepared();
         self.rt.sync_canvas_cursor();
         self.rt.sync_status_activity();
         self.rt.poll_brush_swatches();
@@ -6244,16 +6264,41 @@ mod tests {
         owner.settle(64);
         let pinch = |phase, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical: [0.; 2], scale, rotation: 0. };
         owner.send(pinch(GesturePhase::Begin, 1.));
-        for scale in [1.1, 1.2] {
-            owner.send(pinch(GesturePhase::Update, scale));
-            owner.turn();
-        }
+        owner.send(pinch(GesturePhase::Update, 1.1));
+        owner.turn();
+        let shown = owner.runtime().shown_snapshot.clone();
+        let _ = owner.ui_messages();
+        owner.send(pinch(GesturePhase::Update, 1.2));
+        owner.turn();
         assert!(owner.runtime().deferred_ui_snapshot);
+        assert_ne!(owner.runtime().snapshot.camera, shown.camera);
+        owner.set_hold_glass(true);
+        owner.turn();
+        assert!(owner.runtime().deferred_ui_snapshot);
+        let sent: Vec<_> = owner.ui_messages().into_iter().filter_map(|msg| match msg { UiMsg::Snapshot(snap) => Some(snap), _ => None }).collect();
+        let [glass_only] = sent.as_slice() else { panic!("one readiness-only snapshot while the pinch is deferred, got {}", sent.len()) };
+        assert!(!glass_only.glass_prepared && shown.glass_prepared);
+        assert_eq!(glass_only.camera, shown.camera, "a readiness change keeps the camera the painter last saw");
+        assert!(Arc::ptr_eq(&glass_only.document, &shown.document) && glass_only.acked_action_seq == shown.acked_action_seq);
+        owner.set_hold_glass(false);
+        owner.turn();
+        owner.send(pinch(GesturePhase::Update, 1.3));
+        owner.turn();
+        let _ = owner.ui_messages();
+        assert_eq!((owner.runtime().shown_snapshot.glass_prepared, owner.runtime().deferred_ui_snapshot), (true, true));
+        owner.set_hold_glass(true);
+        let revision = owner.runtime().session.state().revision;
+        owner.app_mut().rt.publish_snapshot(UiChange { regions: layer_ui::regions::CAMERA, revision, ..Default::default() }, SnapshotSource::Change);
+        assert!(owner.runtime().deferred_ui_snapshot && !owner.runtime().snapshot.glass_prepared);
+        owner.set_hold_glass(false);
+        owner.turn();
         owner.send(pinch(GesturePhase::End, 1.2));
         owner.clock.advance_ms(100);
         owner.turn();
         assert!(!owner.runtime().deferred_ui_snapshot);
         assert_eq!(owner.frame_demand(), Demand::Wait);
+        let delivered: Vec<_> = owner.ui_messages().into_iter().filter_map(|msg| match msg { UiMsg::Snapshot(snap) => Some(snap.glass_prepared), _ => None }).collect();
+        assert!(!delivered.is_empty() && delivered.iter().all(|&prepared| prepared), "a readiness dip that ended before the deferred send is not delivered: {delivered:?}");
     }
 
     #[derive(Default)]

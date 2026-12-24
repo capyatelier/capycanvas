@@ -1805,6 +1805,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             let next = ctk_render::ChromeBackdrop {
                 revision: style.revision, document: style.document, surround: style.surround,
                 blur_levels: style.blur_levels, blur_offset: style.blur_offset, regions, elevated, still,
+                blurs_artwork: style.blurs_artwork,
             };
             match self.last_published_backdrop.as_ref() {
                 Some(prev) if **prev == next => Arc::clone(prev),

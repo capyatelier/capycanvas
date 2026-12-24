@@ -485,7 +485,8 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
     let tile_rect = crate::scene::gallery_tile_paper_rect(state, Some(&snap), resolved, state.last_viewport, key.get(), false, true)
         .map(|r| r.scale_about_center(press_scale));
     let reduced = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
-    state.screen_switch.begin_open(Some((key.get(), tile_rect)), bounds.hero_rect(presented.is_some()), reduced, now_ns, CAPY_METRICS.motion.shared_element());
+    let chrome_ready = crate::host::HostState::glass_prepared(&snap);
+    state.screen_switch.begin_open(Some((key.get(), tile_rect)), bounds.hero_rect(presented.is_some()), reduced, chrome_ready, now_ns, CAPY_METRICS.motion.shared_element());
     state.pending_full_redraw = true;
 }
 
@@ -2845,20 +2846,7 @@ mod tests {
         view.active_drawing = Some(pending.clone());
         view.active_canvas_size = Some([800, 1200]);
         view.active_paper_color = Some([0.96, 0.92, 0.84, 1.0]);
-        view.flight = Some(GalleryFlight {
-            serial: next_test_serial(),
-            dispatch_seq: None,
-            direction: GalleryFlightDirection::Open,
-            target: GalleryFlightTarget::FirstSlot(test_drawing_key(&pending)),
-            phase: GalleryFlightPhase::Adopted,
-            presented: None,
-            whole: None,
-            capture_pending: false,
-            canvas_size: Some([800, 1200]),
-            paper_color: Some([0.96, 0.92, 0.84, 1.0]),
-            instance: Some(1),
-            ready: false,
-        });
+        view.flight = Some(GalleryFlight { paper_color: Some([0.96, 0.92, 0.84, 1.0]), ..first_slot_flight(test_drawing_key(&pending), [800, 1200]) });
         host.update_snapshot(gallery_snapshot(&base, view), create_start);
         assert_eq!(host.transition_hero_whole(), None, "create must not reuse a stale texture");
         assert_eq!(host.transition_hero_presented(), None, "create must not reuse a stale presented texture");
@@ -4162,23 +4150,41 @@ mod tests {
         assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Primary, "the keyed open keeps flying");
     }
 
+    fn sky_picture() -> (GalleryRef, GalleryItem) {
+        let sky = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Sky.png".into()) };
+        let picture = GalleryItem::Importable(layer_ui::gallery::GalleryImportable {
+            id: sky.clone(), stack: None, modified_ms: 1_700_000_000_000, bytes: 4096, cloud: CloudState::Local, preview_size: Some([1600, 900]),
+        });
+        (sky, picture)
+    }
+
+    fn confirm_import(host: &mut WorkspaceHost, base: &UiSnapshot, gallery: &GalleryView, viewport: [f32; 2], scale: f32, now_ns: u64) {
+        let (sky, _) = sky_picture();
+        let prompt = layer_ui::gallery::GalleryImportFilePromptView {
+            dialog: layer_ui::DialogIntent::alert(),
+            confirm: GalleryAction::ConfirmImportFile { id: 1, target: sky.clone() },
+            cancel: GalleryAction::CancelImportFile { id: 1 },
+            title: "Import “Sky.png”?".into(),
+            message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
+            confirm_label: "Import".into(),
+            cancel_label: "Cancel".into(),
+        };
+        owner_answers(host, base, GalleryView { import_file_prompt: Some(prompt), ..gallery.clone() }, now_ns);
+        let _ = host.build_scene(viewport, scale, Some(true), now_ns);
+        let out = host.key_event(&key(KEYSYM_RETURN), now_ns);
+        assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ConfirmImportFile { id: 1, target: sky.clone() }]);
+        owner_answers(host, base, GalleryView { opening: Some(sky), ..gallery.clone() }, now_ns);
+    }
+
     #[test]
     fn a_confirmed_picture_flies_while_it_imports_into_its_new_drawing_and_flies_home_when_the_import_fails() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
         let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let sky = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Sky.png".into()) };
+        let (sky, picture) = sky_picture();
         let sky_key = crate::textures::gallery_thumb_key(&sky);
         let sky_thumb = crate::textures::TextureNamespace::GalleryThumb.texture(1);
-        let picture = GalleryItem::Importable(layer_ui::gallery::GalleryImportable {
-            id: sky.clone(),
-            stack: None,
-            modified_ms: 1_700_000_000_000,
-            bytes: 4096,
-            cloud: CloudState::Local,
-            preview_size: Some([1600, 900]),
-        });
         let gallery = GalleryView {
             screen: ScreenMode::Gallery,
             route: GalleryRoute::Root,
@@ -4197,20 +4203,7 @@ mod tests {
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
             assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ImportFile { target: sky.clone() }]);
             assert_eq!(host.screen_switch().hero_key(), None, "the click asks before importing");
-            let prompt = layer_ui::gallery::GalleryImportFilePromptView {
-                dialog: layer_ui::DialogIntent::alert(),
-                confirm: GalleryAction::ConfirmImportFile { id: 1, target: sky.clone() },
-                cancel: GalleryAction::CancelImportFile { id: 1 },
-                title: "Import “Sky.png”?".into(),
-                message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
-                confirm_label: "Import".into(),
-                cancel_label: "Cancel".into(),
-            };
-            owner_answers(&mut host, &base, GalleryView { import_file_prompt: Some(prompt), ..gallery.clone() }, tap_at);
-            let _ = host.build_scene(viewport, 1.0, Some(true), tap_at);
-            let out = host.key_event(&key(KEYSYM_RETURN), tap_at);
-            assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ConfirmImportFile { id: 1, target: sky.clone() }]);
-            owner_answers(&mut host, &base, importing.clone(), tap_at);
+            confirm_import(&mut host, &base, &gallery, viewport, 1.0, tap_at);
             assert_eq!(host.screen_switch().hero_key(), Some(sky_key), "confirming the import starts the flight");
             assert_eq!(host.transition_hero_whole(), Some(sky_thumb), "the flight carries the picture");
             let _ = host.build_scene(viewport, 1.0, Some(true), frame(40));
@@ -4262,12 +4255,29 @@ mod tests {
         assert!(!host.screen_switch().is_animating(), "the preview dissolves into the imported drawing");
         assert!(!landed.hides_live_canvas, "the imported drawing is shown");
 
-        let (mut host, tile) = tap();
-        owner_answers(&mut host, &base, importing, frame(48));
-        owner_answers(&mut host, &base, gallery.clone(), frame(600));
-        assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Secondary, "a failed import flies home");
-        let _ = host.build_scene(viewport, 1.0, Some(true), frame(2_000));
-        assert!(host.is_gallery_settled(), "the picture lands on its tile {tile:?}");
+        for failed in [false, true] {
+            let (mut host, tile) = tap();
+            owner_answers(&mut host, &base, importing.clone(), frame(48));
+            if failed {
+                let flight = host.snapshot().unwrap().gallery.flight.clone().unwrap();
+                let mut reply = (*base).clone();
+                Arc::make_mut(&mut reply.host).host_error = Some("The picture could not be read.".into());
+                owner_answers(&mut host, &reply, GalleryView { flight: Some(GalleryFlight { phase: GalleryFlightPhase::Failed, ..flight }), ..gallery.clone() }, frame(600));
+            } else {
+                owner_answers(&mut host, &base, gallery.clone(), frame(600));
+            }
+            assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Secondary, "failed={failed}: a picture that does not open flies home");
+            let mut returned_with_panels = false;
+            for ms in (616..2_000).step_by(16) {
+                let built = host.build_scene(viewport, 1.0, Some(true), frame(ms));
+                let sample = switch_sample(&host, frame(ms));
+                let panels_over_picture = sample.hide_live_canvas && sample.primary_chrome_opacity > 0.0;
+                returned_with_panels |= panels_over_picture;
+                assert_eq!(built.glass_still.is_some(), panels_over_picture, "failed={failed} {ms} ms: the panels blur the picture while they show on its way home: {sample:?}");
+            }
+            assert!(returned_with_panels, "failed={failed}");
+            assert!(host.is_gallery_settled(), "failed={failed}: the picture lands on its tile {tile:?}");
+        }
     }
 
     #[test]
@@ -4332,11 +4342,16 @@ mod tests {
 
         assert_eq!(closing.screen_switch().hero_key(), Some(alpha_key), "the flight belongs to the closed drawing");
         assert_eq!(closing.transition_hero_whole(), Some(alpha_thumb), "the flight carries the closed drawing's picture");
+        let mut departed_with_panels = false;
         for ms in [0u64, 50, 100, 160, 240, 320, 400, 480] {
             let t = 2_000_000_000 + ms * 1_000_000;
-            let _ = returning.build_scene(viewport, 1.0, Some(true), t);
-            let _ = closing.build_scene(viewport, 1.0, Some(true), t);
+            let built = [returning.build_scene(viewport, 1.0, Some(true), t), closing.build_scene(viewport, 1.0, Some(true), t)];
             let (home, gone) = (switch_sample(&returning, t), switch_sample(&closing, t));
+            for (built, sample) in built.iter().zip([home, gone]) {
+                let panels_over_picture = sample.hide_live_canvas && sample.primary_chrome_opacity > 0.0;
+                departed_with_panels |= panels_over_picture;
+                assert_eq!(built.glass_still.is_some(), panels_over_picture, "{ms} ms: departing panels blur the departing picture: {sample:?}");
+            }
             assert!(gone.hide_live_canvas, "close at {ms}ms must keep the startup canvas hidden: {gone:?}");
             let (home_rect, gone_rect) = (home.hero_rect.expect("returning flight"), gone.hero_rect.expect("closing flight"));
             for (a, b) in home_rect.to_array().into_iter().zip(gone_rect.to_array()) {
@@ -4345,6 +4360,7 @@ mod tests {
             assert_eq!(gone.hero_opacity, home.hero_opacity, "close at {ms}ms");
         }
 
+        assert!(departed_with_panels);
         let landing = switch_sample(&closing, 2_480_000_000).hero_rect.expect("closing hero near landing");
         let _ = closing.build_scene(viewport, 1.0, Some(true), 2_900_000_000);
         assert!(closing.is_gallery_settled());
@@ -4354,6 +4370,17 @@ mod tests {
                 && (landing.y + landing.height * 0.5 - (painted.y + painted.height * 0.5)).abs() < 8.0,
             "the closed drawing must land on its tile {painted:?}; got {landing:?}"
         );
+    }
+
+    #[test]
+    fn a_closing_drawing_overlay_carries_the_incoming_glass_readiness() {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let startup = apply_host_measurements(&mut session, [1440.0, 900.0], 1.0, 1);
+        let with_glass = |prepared| { let mut snap = (*startup).clone(); snap.glass_prepared = prepared; Arc::new(snap) };
+        for prepared in [false, true] {
+            let mut closing = crate::host::ClosingDocument { shown: with_glass(!prepared), latest: with_glass(!prepared) };
+            assert_eq!(closing.overlay_live(with_glass(prepared)).glass_prepared, prepared);
+        }
     }
 
     fn rename_host() -> (WorkspaceHost, [f32; 2]) {
@@ -6056,7 +6083,7 @@ mod tests {
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
         let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
         for dark in [false, true] {
-            let (mut host, tap_at) = tapped_open(&base, viewport, dark, false);
+            let (mut host, tap_at) = tapped_open(&cold_glass(&base), viewport, dark, false);
             let fills = |scene: &ctk_scene::SceneTransaction, area: ctk_scene::Rect| scene.display_list.commands.iter().position(|cmd|
                 matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, fill, .. } if *rect == area && fill[3] == 1.0) && scene.effects.effective_opacity(cmd.effect()) == 1.0);
             let screen = ctk_scene::Rect::from_size(viewport);
@@ -6067,12 +6094,11 @@ mod tests {
                     matches!(cmd, ctk_scene::DrawCmd::GlassPanel { .. }) && built.scene.effects.effective_opacity(cmd.effect()) > 0.0);
                 (built, switch_sample(host, t), panel)
             };
-            host.note_glass_ready(false, tap_at);
             for ms in (60..=700).step_by(20) {
                 let (built, switch, panel) = build(&mut host, ms);
                 assert!(switch.primary_chrome_opacity == 0.0 && panel.is_none() && built.glass_still.is_none(), "dark={dark} at {ms} ms: panels wait for their glass");
             }
-            host.note_glass_ready(true, tap_at + 700_000_000);
+            prepare_glass(&mut host, true, tap_at + 700_000_000);
             let (fading, switch, panel) = build(&mut host, 780);
             assert!(switch.primary_chrome_opacity > 0.1 && switch.primary_chrome_opacity < 0.9);
             assert!(fills(&fading.scene, screen) < panel && panel.is_some(), "dark={dark}: fading panels lie on the opaque screen that hides the canvas");
@@ -6084,22 +6110,300 @@ mod tests {
             assert!(Arc::ptr_eq(&still, &shown.glass_still.unwrap()), "an unchanged preview is painted once");
 
             assert!(ready_canvas(&mut host, tap_at + 870_000_000));
-            assert!(build(&mut host, 880).0.glass_still.is_none(), "the canvas replaces the preview as soon as it can be drawn");
-            let settled = (890..2_000).step_by(10).map(|ms| build(&mut host, ms)).find(|(_, switch, _)| !switch.active);
+            let frames: Vec<_> = (880..2_000).step_by(10).map(|ms| build(&mut host, ms)).collect();
+            let handoff = frames.iter().position(|(built, ..)| !built.hides_live_canvas).expect("the live canvas replaces the preview");
+            assert!(frames[..handoff].iter().all(|(built, ..)| built.glass_still.is_some()), "dark={dark}: panels blur the preview until the canvas shows");
+            assert!(frames[handoff..].iter().all(|(built, ..)| built.glass_still.is_none()), "dark={dark}: the canvas replaces the preview as soon as it shows");
+            let settled = frames.iter().find(|(_, switch, _)| !switch.active);
             assert!(settled.is_some_and(|(built, ..)| built.scene.full_redraw), "dark={dark}");
         }
+    }
+
+    fn cold_glass(base: &UiSnapshot) -> Arc<UiSnapshot> {
+        let mut cold = base.clone();
+        cold.glass_prepared = false;
+        Arc::new(cold)
+    }
+
+    fn prepare_glass(host: &mut WorkspaceHost, prepared: bool, now_ns: u64) -> bool {
+        let mut snap = (**host.snapshot().unwrap()).clone();
+        snap.glass_prepared = prepared;
+        host.update_snapshot(Arc::new(snap), now_ns)
+    }
+
+    #[test]
+    fn opening_panels_fade_in_once_whatever_the_glass_reports_later() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        for (reduced, replaced_at) in [(false, 0.5), (false, 1.0), (true, 0.5), (true, 1.0)] {
+            let (mut host, tap_at) = tapped_open(&base, viewport, false, reduced);
+            let (mut shown, mut replaced, mut t) = (Vec::new(), None, tap_at);
+            while t < tap_at + 3_000_000_000 {
+                t += 16_000_000;
+                let _ = host.build_scene(viewport, 1.0, Some(false), t);
+                let opacity = switch_sample(&host, t).primary_chrome_opacity;
+                shown.push(opacity);
+                if replaced.is_none() && opacity >= replaced_at {
+                    prepare_glass(&mut host, false, t);
+                    prepare_glass(&mut host, true, t + 8_000_000);
+                    replaced = Some(t);
+                }
+                if replaced.is_some_and(|at| t == at + 160_000_000) { assert!(ready_canvas(&mut host, t)); }
+                if replaced.is_some_and(|at| t == at + 480_000_000) { prepare_glass(&mut host, false, t); }
+            }
+            assert!(replaced.is_some() && !host.screen_switch().is_animating(), "reduced={reduced} at {replaced_at}");
+            assert!(shown.windows(2).all(|w| w[1] >= w[0]) && shown.last() == Some(&1.0), "reduced={reduced} replaced at {replaced_at}: {shown:?}");
+        }
+    }
+
+    const PHONE: [f32; 2] = [390.0, 844.0];
+
+    fn phone_base() -> Arc<UiSnapshot> {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let mut session = test_session_with_preset(Platform::Android, [780, 1688], WorkspacePreset::Painter);
+        apply_host_measurements(&mut session, PHONE, 2.0, 1)
+    }
+
+    fn phone_gallery(base: &Arc<UiSnapshot>, view: GalleryView, reduced: bool) -> WorkspaceHost {
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_reduced_motion(reduced);
+        host.update_snapshot(gallery_snapshot(base, view), 0);
+        let _ = host.build_scene(PHONE, 2.0, Some(true), 1_000_000_000);
+        host
+    }
+
+    fn glass_rails(built: &crate::BuiltScene) -> Vec<f32> {
+        built.scene.display_list.commands.iter()
+            .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
+            .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+            .collect()
+    }
+
+    fn reveal_with_replaced_canvas(host: &mut WorkspaceHost, from: u64, replace_at: f32, adopt: impl FnOnce(&mut WorkspaceHost, u64)) -> (Vec<f32>, Vec<f32>) {
+        let (mut panels, mut rails, mut replaced, mut adopt, mut t) = (Vec::new(), Vec::new(), None, Some(adopt), from);
+        while t < from + 3_000_000_000 {
+            t += 16_000_000;
+            let built = host.build_scene(PHONE, 2.0, Some(true), t);
+            let sample = switch_sample(host, t);
+            let shown = glass_rails(&built);
+            assert!(shown.is_empty() || !sample.hide_live_canvas, "rails over a covered canvas at {t}");
+            assert!(built.glass_still.is_some() || !(sample.hide_live_canvas && sample.primary_chrome_opacity > 0.0), "panels over a covered canvas blur its picture at {t}: {sample:?}");
+            panels.push(sample.primary_chrome_opacity);
+            rails.push(shown.into_iter().fold(0.0, f32::max));
+            if replaced.is_none() && sample.primary_chrome_opacity >= replace_at {
+                if let Some(adopt) = adopt.take() { adopt(host, t); }
+                prepare_glass(host, false, t);
+                replaced = Some(t);
+            }
+            if replaced.is_some_and(|at| t == at + 32_000_000) { prepare_glass(host, true, t); }
+            if replaced.is_some_and(|at| t == at + 160_000_000) { let _ = ready_canvas(host, t); }
+        }
+        assert!(replaced.is_some() && !host.screen_switch().is_animating(), "replaced={replaced:?} panels {panels:?}");
+        (panels, rails)
+    }
+
+    fn assert_revealed_once(what: &str, (panels, rails): (Vec<f32>, Vec<f32>)) {
+        assert!(panels.windows(2).all(|w| w[1] >= w[0]) && panels.last() == Some(&1.0), "{what}: panels {panels:?}");
+        assert!(rails.windows(2).all(|w| w[1] >= w[0]) && rails.last() == Some(&1.0), "{what}: rails {rails:?}");
+    }
+
+    fn canvas_view(drawing: &str, size: [u32; 2], gallery: GalleryView) -> GalleryView {
+        GalleryView {
+            screen: ScreenMode::Canvas,
+            active_drawing: Some(sample_ref(drawing)),
+            active_canvas_size: Some(size),
+            active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+            can_return_to_canvas: true,
+            ..gallery
+        }
+    }
+
+    #[test]
+    fn opening_another_open_tab_reveals_its_panels_and_rails_once() {
+        let base = phone_base();
+        let mut beta = sample_drawing("Beta", true, false);
+        if let GalleryItem::Drawing(d) = &mut beta { d.open_tab = Some(2); }
+        let gallery = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", true, false), beta],
+            active_drawing: Some(sample_ref("Alpha")),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        for reduced in [false, true] {
+            for replace_at in [0.0, 0.5, 1.0] {
+                let mut host = phone_gallery(&base, gallery.clone(), reduced);
+                let tap_at = 2_000_000_000u64;
+                let _ = host.pointer_click(rect_center(gallery_part_rect(&host, item_part(&host, 1))), PHONE, tap_at);
+                owner_answers(&mut host, &base, canvas_view("Beta", [1920, 1080], gallery.clone()), tap_at);
+                assert_revealed_once(&format!("reduced={reduced} replaced at {replace_at}"), reveal_with_replaced_canvas(&mut host, tap_at, replace_at, |_, _| {}));
+            }
+        }
+    }
+
+    fn first_slot_flight(key: DrawingKey, size: [u32; 2]) -> GalleryFlight {
+        GalleryFlight {
+            serial: next_test_serial(),
+            dispatch_seq: None,
+            direction: GalleryFlightDirection::Open,
+            target: GalleryFlightTarget::FirstSlot(key),
+            phase: GalleryFlightPhase::Adopted,
+            presented: None,
+            whole: None,
+            capture_pending: false,
+            canvas_size: Some(size),
+            paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+            instance: Some(1),
+            ready: false,
+        }
+    }
+
+    fn adopted_first_slot(base: &Arc<UiSnapshot>, drawing: &str, size: [u32; 2], reduced: bool) -> (WorkspaceHost, u64) {
+        let gallery = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![sample_drawing("Alpha", false, false)], ..GalleryView::default() };
+        let mut host = phone_gallery(base, gallery.clone(), reduced);
+        let mut items = gallery.items.clone();
+        items.insert(0, sample_drawing(drawing, true, false));
+        let adopted_at = 2_000_000_000u64;
+        host.update_snapshot(gallery_snapshot(base, GalleryView {
+            items,
+            flight: Some(first_slot_flight(test_drawing_key(&sample_ref(drawing)), size)),
+            ..canvas_view(drawing, size, gallery)
+        }), adopted_at);
+        (host, adopted_at)
+    }
+
+    #[test]
+    fn a_new_drawing_reveals_its_panels_and_rails_once() {
+        let base = phone_base();
+        for reduced in [false, true] {
+            for replace_at in [0.0, 0.5, 1.0] {
+                let (mut host, adopted_at) = adopted_first_slot(&base, "Untitled", [800, 1200], reduced);
+                assert!(host.screen_switch().is_animating(), "the new drawing flies from the first slot");
+                assert_revealed_once(&format!("reduced={reduced} replaced at {replace_at}"), reveal_with_replaced_canvas(&mut host, adopted_at, replace_at, |_, _| {}));
+            }
+        }
+    }
+
+    #[test]
+    fn an_imported_picture_reveals_its_panels_and_rails_once() {
+        let base = phone_base();
+        let (sky, picture) = sky_picture();
+        let gallery = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![picture.clone(), sample_drawing("Beta", false, false)], ..GalleryView::default() };
+        for reduced in [false, true] {
+            for replace_at in [0.0, 0.5, 1.0] {
+                let what = format!("reduced={reduced} replaced at {replace_at}");
+                let mut host = phone_gallery(&base, gallery.clone(), reduced);
+                let tap_at = 2_000_000_000u64;
+                let out = host.pointer_click(rect_center(gallery_part_rect(&host, item_part(&host, 0))), PHONE, tap_at);
+                assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ImportFile { target: sky.clone() }]);
+                confirm_import(&mut host, &base, &gallery, PHONE, 2.0, tap_at);
+                assert!(host.screen_switch().is_animating(), "{what}: confirming the import starts the flight");
+                let imported = GalleryView { items: vec![sample_drawing("Sky", true, false), picture.clone(), sample_drawing("Beta", false, false)], ..canvas_view("Sky", [1600, 900], gallery.clone()) };
+                let base = base.clone();
+                assert_revealed_once(&format!("confirmed import, {what}"), reveal_with_replaced_canvas(&mut host, tap_at, replace_at, move |host, t| owner_answers(host, &base, imported, t)));
+            }
+        }
+        for reduced in [false, true] {
+            for replace_at in [0.0, 0.5, 1.0] {
+                let (mut host, adopted_at) = adopted_first_slot(&base, "Photo", [3000, 4000], reduced);
+                assert_revealed_once(&format!("direct import, reduced={reduced} replaced at {replace_at}"), reveal_with_replaced_canvas(&mut host, adopted_at, replace_at, |_, _| {}));
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_read_late_reveals_its_panels_and_rails_once() {
+        let base = phone_base();
+        let gallery = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![sample_drawing("Alpha", false, false)], ..GalleryView::default() };
+        for reduced in [false, true] {
+            for replace_at in [0.5, 1.0] {
+                let mut host = phone_gallery(&base, gallery.clone(), reduced);
+                let tap_at = 2_000_000_000u64;
+                let _ = host.pointer_click(rect_center(gallery_part_rect(&host, item_part(&host, 0))), PHONE, tap_at);
+                owner_answers(&mut host, &base, GalleryView { opening: Some(sample_ref("Alpha")), ..gallery.clone() }, tap_at);
+                let (base, opened) = (base.clone(), canvas_view("Alpha", [1920, 1080], gallery.clone()));
+                assert_revealed_once(&format!("reduced={reduced} read at {replace_at}"), reveal_with_replaced_canvas(&mut host, tap_at, replace_at, move |host, t| owner_answers(host, &base, opened, t)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_tapped_during_the_launch_reveal_and_read_late_blurs_its_picture_until_its_canvas_shows() {
+        let mut launching = (*phone_base()).clone();
+        launching.launch = layer_ui::LaunchView { visible: false, finished: true, revealing: true, frame: None, progress: 1.0 };
+        let base = Arc::new(launching);
+        let gallery = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![sample_drawing("Alpha", false, false)], ..GalleryView::default() };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 1_900_000_000);
+        let _ = host.build_scene(PHONE, 2.0, Some(true), 1_950_000_000);
+        let tap_at = 2_000_000_000u64;
+        let _ = host.pointer_click(rect_center(gallery_part_rect(&host, item_part(&host, 0))), PHONE, tap_at);
+        assert!(host.screen_switch().is_animating(), "a tap during the launch reveal starts the flight");
+        owner_answers(&mut host, &base, GalleryView { opening: Some(sample_ref("Alpha")), ..gallery.clone() }, tap_at);
+        let opened = canvas_view("Alpha", [1920, 1080], gallery);
+        assert_revealed_once("read late during the launch reveal", reveal_with_replaced_canvas(&mut host, tap_at, 1.0, move |host, t| owner_answers(host, &base, opened, t)));
+    }
+
+    #[test]
+    fn a_cold_opening_that_turns_opaque_shows_its_panels_without_waiting_for_glass() {
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let (mut host, tap_at) = tapped_open(&cold_glass(&base), viewport, false, false);
+        let mut opaque = (**host.snapshot().unwrap()).clone();
+        Arc::make_mut(&mut opaque.settings).high_contrast = true;
+        host.update_snapshot(Arc::new(opaque), tap_at + 100_000_000);
+        let shown = (1..40u64).map(|f| {
+            let t = tap_at + 100_000_000 + f * 16_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(false), t);
+            switch_sample(&host, t).primary_chrome_opacity
+        }).collect::<Vec<_>>();
+        assert_eq!(shown.last(), Some(&1.0), "high contrast panels need no glass: {shown:?}");
+    }
+
+    #[test]
+    fn rails_keep_fading_in_through_a_readiness_dip() {
+        let base = phone_base();
+        let (mut host, adopted_at) = adopted_first_slot(&base, "Untitled", [800, 1200], false);
+        let (mut rails, mut dips, mut t) = (Vec::new(), Vec::new(), adopted_at);
+        assert!(ready_canvas(&mut host, adopted_at + 200_000_000));
+        while t < adopted_at + 3_000_000_000 {
+            t += 16_000_000;
+            let shown = glass_rails(&host.build_scene(PHONE, 2.0, Some(true), t)).into_iter().fold(0.0, f32::max);
+            rails.push(shown);
+            let dip_due = match dips.len() { 0 => shown > 0.0 && shown < 1.0, 1 => !host.screen_switch().is_animating() && shown == 1.0, _ => false };
+            if dip_due {
+                prepare_glass(&mut host, false, t);
+                dips.push(t);
+            }
+            if dips.last().is_some_and(|&at| t == at + 32_000_000) { prepare_glass(&mut host, true, t); }
+        }
+        assert_eq!(dips.len(), 2, "dips during and after the fade: {rails:?}");
+        assert!(rails.windows(2).all(|w| w[1] >= w[0]) && rails.last() == Some(&1.0), "rails {rails:?}");
+    }
+
+    #[test]
+    fn restarting_the_canvas_keeps_settled_panels_and_rails() {
+        let base = phone_base();
+        let (mut host, adopted_at) = adopted_first_slot(&base, "Untitled", [800, 1200], false);
+        let _ = reveal_with_replaced_canvas(&mut host, adopted_at, 0.0, |_, _| {});
+        let settled_at = adopted_at + 3_100_000_000;
+        let (panels, rails) = reveal_with_replaced_canvas(&mut host, settled_at, 1.0, |_, _| {});
+        assert!(panels.iter().all(|&p| p == 1.0), "panels {panels:?}");
+        assert!(rails.iter().all(|&r| r == 1.0), "rails {rails:?}");
+
+        let (mut host, adopted_at) = adopted_first_slot(&base, "Untitled", [800, 1200], false);
+        assert!(ready_canvas(&mut host, adopted_at));
+        assert_revealed_once("restart during an opening whose drawing was ready", reveal_with_replaced_canvas(&mut host, adopted_at, 0.5, |_, _| {}));
     }
 
     #[test]
     fn opening_phone_rails_withhold_until_live_canvas_then_fade_in() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let fade_ns = layer_ui_kit::CAPY_METRICS.motion.menu().enter.duration.as_nanos() as u64;
-        let glass_rails = |built: &crate::BuiltScene| -> Vec<f32> {
-            built.scene.display_list.commands.iter()
-                .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
-                .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
-                .collect()
-        };
         let has_slider_a11y = |host: &mut WorkspaceHost| -> bool {
             host.build_accessibility_tree().nodes.iter().any(|(_, node)| {
                 node.author_id().is_some_and(|id| id.starts_with("phone-slider-"))
@@ -6125,15 +6429,14 @@ mod tests {
 
             for dark in [false, true] {
                 for reduced in [false, true] {
-                    let (mut host, tap_at) = tapped_open(&base, viewport, dark, reduced);
-                    host.note_glass_ready(false, tap_at);
+                    let (mut host, tap_at) = tapped_open(&cold_glass(&base), viewport, dark, reduced);
                     for ms in [60u64, 400, 600] {
                         let built = host.build_scene(viewport, 2.0, Some(dark), tap_at + ms * 1_000_000);
                         assert!(glass_rails(&built).is_empty(), "vp={viewport:?} dark={dark} reduced={reduced} {ms}ms: no rails before glass ready");
                         assert_eq!(slider_hits(&host), 0);
                         assert!(!has_slider_a11y(&mut host));
                     }
-                    host.note_glass_ready(true, tap_at + 700_000_000);
+                    prepare_glass(&mut host, true, tap_at + 700_000_000);
                     let still_frame = host.build_scene(viewport, 2.0, Some(dark), tap_at + 860_000_000);
                     assert!(still_frame.hides_live_canvas && still_frame.glass_still.is_some());
                     assert!(glass_rails(&still_frame).is_empty(), "vp={viewport:?} dark={dark} reduced={reduced}: rails must stay withheld on opening still");
@@ -6191,13 +6494,12 @@ mod tests {
                     s.high_contrast = high_contrast;
                     s.palette = s.settings.palette(s.theme, s.platform, None);
                 }
-                let snap = Arc::new(mode_snap);
+                let snap = cold_glass(&mode_snap);
                 let (mut host, tap_at) = tapped_open(&snap, viewport, false, false);
-                host.note_glass_ready(false, tap_at);
-                let _ = host.build_scene(viewport, 2.0, Some(false), tap_at + 400_000_000);
+                assert!(host.build_scene(viewport, 2.0, Some(false), tap_at + 400_000_000).glass_still.is_none(), "opaque panels need no picture to blur");
                 assert_eq!(slider_hits(&host), 0);
                 assert!(ready_canvas(&mut host, tap_at + 450_000_000));
-                host.note_glass_ready(true, tap_at + 450_000_000);
+                prepare_glass(&mut host, true, tap_at + 450_000_000);
                 let mut ready_t = None;
                 for step in 1..200u64 {
                     let t = tap_at + 450_000_000 + step * 10_000_000;
@@ -6261,7 +6563,7 @@ mod tests {
 
         for dark in [false, true] {
             let (mut host, tap_at) = tapped_open(&base, viewport, dark, false);
-            host.note_glass_ready(true, tap_at + 700_000_000);
+            prepare_glass(&mut host, true, tap_at + 700_000_000);
             let still_frame = host.build_scene(viewport, 2.0, Some(dark), tap_at + 860_000_000);
             assert!(still_frame.hides_live_canvas && glass_rails(&still_frame).is_empty());
             assert!(ready_canvas(&mut host, tap_at + 870_000_000));
@@ -6313,7 +6615,7 @@ mod tests {
         }
 
         let (mut reduced_host, tap_at) = tapped_open(&base, viewport, false, true);
-        reduced_host.note_glass_ready(true, tap_at + 700_000_000);
+        prepare_glass(&mut reduced_host, true, tap_at + 700_000_000);
         let _ = reduced_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
         assert!(ready_canvas(&mut reduced_host, tap_at + 870_000_000));
         let mut saw_reduced_low = false;
@@ -6370,7 +6672,7 @@ mod tests {
             }, tap_at);
             (host, tap_at)
         };
-        capture_host.note_glass_ready(true, tap_at + 700_000_000);
+        prepare_glass(&mut capture_host, true, tap_at + 700_000_000);
         let _ = capture_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
         assert!(ready_canvas(&mut capture_host, tap_at + 870_000_000));
         let mut saw_capture_low = false;
@@ -6399,7 +6701,7 @@ mod tests {
         Arc::make_mut(&mut zen_snap.layout).workspace.zen_mode = true;
         let zen_base = Arc::new(zen_snap);
         let (mut zen_host, tap_at) = tapped_open(&zen_base, viewport, false, false);
-        zen_host.note_glass_ready(true, tap_at + 700_000_000);
+        prepare_glass(&mut zen_host, true, tap_at + 700_000_000);
         let _ = zen_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
         assert!(ready_canvas(&mut zen_host, tap_at + 870_000_000));
         let mut saw_zen_low = false;
@@ -6431,7 +6733,7 @@ mod tests {
         }
         let off_base = Arc::new(off_snap);
         let (mut off_host, tap_at) = tapped_open(&off_base, viewport, false, false);
-        off_host.note_glass_ready(true, tap_at + 700_000_000);
+        prepare_glass(&mut off_host, true, tap_at + 700_000_000);
         let _ = off_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
         assert!(ready_canvas(&mut off_host, tap_at + 870_000_000));
         let mut saw_off_low = false;
@@ -6484,7 +6786,7 @@ mod tests {
                 ..GalleryView::default()
             });
             snap.launch = layer_ui::LaunchView { visible: true, finished: false, revealing: false, frame: None, progress: 0.4 };
-            host.note_glass_ready(false, 0);
+            snap.glass_prepared = false;
             host.update_snapshot(Arc::new(snap.clone()), 10_000_000);
             let covered = host.build_scene(viewport, 2.0, Some(true), 20_000_000);
             assert!(glass_rails(&covered).is_empty(), "reduced={reduced}: rails withheld while launch cover is opaque");
@@ -6500,7 +6802,7 @@ mod tests {
             assert!(glass_rails(&waiting_glass).is_empty(), "reduced={reduced}: rails still wait while glass pipelines compile");
 
             let ready_t = cover_gone_t + 50_000_000;
-            assert!(host.note_glass_ready(true, ready_t), "GlassReady(true) must trigger rebuild while rails are withheld");
+            assert!(prepare_glass(&mut host, true, ready_t), "GlassReady(true) must trigger rebuild while rails are withheld");
             let first = host.build_scene(viewport, 2.0, Some(true), ready_t);
             if reduced {
                 assert_eq!(glass_rails(&first), vec![1.0, 1.0]);
@@ -6526,7 +6828,7 @@ mod tests {
             ..GalleryView::default()
         });
         solid_snap.launch = layer_ui::LaunchView { visible: true, finished: false, revealing: false, frame: None, progress: 0.4 };
-        solid_host.note_glass_ready(false, 0);
+        solid_snap.glass_prepared = false;
         solid_host.update_snapshot(Arc::new(solid_snap.clone()), 10_000_000);
         let _ = solid_host.build_scene(viewport, 2.0, Some(true), 20_000_000);
         solid_snap.launch = layer_ui::LaunchView::SETTLED;
@@ -6550,11 +6852,11 @@ mod tests {
             ..GalleryView::default()
         });
         no_cover_snap.launch = layer_ui::LaunchView::SETTLED;
-        no_cover_host.note_glass_ready(false, 0);
+        no_cover_snap.glass_prepared = false;
         no_cover_host.update_snapshot(Arc::new(no_cover_snap), 10_000_000);
         let waiting = no_cover_host.build_scene(viewport, 2.0, Some(true), 20_000_000);
         assert!(glass_rails(&waiting).is_empty(), "cold launch without cover still withholds until glass is ready");
-        assert!(no_cover_host.note_glass_ready(true, 60_000_000));
+        assert!(prepare_glass(&mut no_cover_host, true, 60_000_000));
         let fade_start = no_cover_host.build_scene(viewport, 2.0, Some(true), 60_000_000);
         assert_eq!(glass_rails(&fade_start), vec![0.0, 0.0]);
         let fade_end = no_cover_host.build_scene(viewport, 2.0, Some(true), 60_000_000 + fade_ns);
@@ -7930,7 +8232,7 @@ mod tests {
         snap.acked_action_seq = 10;
         snap.launch = layer_ui::LaunchView::SETTLED;
         host.update_snapshot(Arc::new(snap.clone()), now_ns);
-        host.note_glass_ready(true, now_ns);
+        prepare_glass(&mut host, true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -7969,7 +8271,7 @@ mod tests {
         snap.acked_action_seq = 10;
         snap.launch = layer_ui::LaunchView::SETTLED;
         host.update_snapshot(Arc::new(snap.clone()), now_ns);
-        host.note_glass_ready(true, now_ns);
+        prepare_glass(&mut host, true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);

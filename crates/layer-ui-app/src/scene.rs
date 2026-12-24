@@ -1283,7 +1283,8 @@ pub(crate) fn update_snapshot(
                         let ps = key_val.map_or(1.0, |k| components.press_scale_at(&ComponentKey::Gallery, ("gallery-item", layer_ui_kit::components::gallery::GalleryCardId::for_key(&next.gallery, k)), now_ns));
                         (hero_key, gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, matches!(f.target, Target::FirstSlot(_)), true).map(|r| r.scale_about_center(ps)))
                     });
-                    state.screen_switch.begin_open(element, hero_rect, reduced_motion, now_ns, motion);
+                    let chrome_ready = HostState::glass_prepared(&next);
+                    state.screen_switch.begin_open(element, hero_rect, reduced_motion, chrome_ready, now_ns, motion);
                 }
                 if f.ready { state.screen_switch.note_primary_ready(now_ns); }
             } else {
@@ -1360,6 +1361,7 @@ pub(crate) fn update_snapshot(
         }
     }
 
+    if HostState::glass_prepared(&next) { state.screen_switch.note_chrome_ready(now_ns); }
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {
         let mut out = ctk::WindowOutcome::default();
@@ -1403,6 +1405,7 @@ pub(crate) fn build_scene_inner(
         if let Some(flight) = state.gallery_flight.as_mut() { flight.canvas_bounds = bounds; }
         state.screen_switch.retarget(tile_rect, bounds.hero_rect(has_presented), now_ns, motion_tokens);
     }
+    let glass_prepared = !theme.uses_glass() || snapshot.as_deref().is_some_and(|s| s.glass_prepared);
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
     if !switch_sample.active {
         state.settle_gallery_flight();
@@ -1603,8 +1606,8 @@ pub(crate) fn build_scene_inner(
         && !switch_sample.has_layout_motion() && !switch_sample.awaits_primary && !switch_sample.hide_live_canvas
         && switch_sample.hero_opacity <= POLICY_RAIL_REVEAL_HERO_OPACITY;
     let rail_covering = on_gallery || state.pending_open().is_some() || (switch_sample.active && !reveal_uncovers_rails)
-        || launch.is_some() || (theme.uses_glass() && !state.glass_ready);
-    let rail_ready = on_canvas && !rail_covering && switch_sample.target == ctk::ScreenTarget::Primary;
+        || launch.is_some();
+    let rail_ready = on_canvas && !rail_covering && switch_sample.target == ctk::ScreenTarget::Primary && glass_prepared;
     motion_settled |= state.phone.rail_reveal.sync(rail_covering, rail_ready, now_ns, reduced || !is_phone, CAPY_METRICS.motion.popup());
 
     let mut unmount_out = ctk::WindowOutcome::default();
@@ -1871,7 +1874,9 @@ pub(crate) fn build_scene_inner(
     }
 
     let force_full = snapshot_missing || std::mem::take(&mut state.pending_full_redraw);
-    let glass_still = if switch_sample.awaits_primary && switch_sample.primary_chrome_opacity > 0.0 {
+    let panels_blur = theme.uses_glass() && switch_sample.primary_chrome_opacity > 0.0;
+    let blurs_artwork = panels_blur && launch.is_none();
+    let glass_still = if panels_blur && switch_sample.hide_live_canvas {
         crate::gallery::glass_still(state, &theme, viewport, scale, hero_doc_aspect, hero_backing)
     } else {
         state.glass_still = None;
@@ -2135,6 +2140,7 @@ pub(crate) fn build_scene_inner(
         motion: state.motion.clone(), zen_effect, panels: output,
         a11y_changed: motion_settled || unmount_out.a11y_changed,
         animating: state.is_animating(components), hides_live_canvas: switch_sample.hide_live_canvas, glass_still, actions, effects, chrome: None,
+        blurs_artwork,
     }
 }
 

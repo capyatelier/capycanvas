@@ -194,6 +194,14 @@ enum ComposedPresent {
     Wait,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ComposedRoute {
+    Canvas(ViewState),
+    Ui { draw_held_base: bool },
+    Geometry,
+    Hold,
+}
+
 fn select_composed_present(
     canvas_idle: bool,
     canvas_hidden: bool,
@@ -2888,6 +2896,9 @@ impl DetachedWorker {
     pub fn set_drawing_presented(&self, presented: bool) {
         self.report.presented_drawing.store(presented, Ordering::Release);
     }
+    pub fn set_glass_ready(&self, ready: bool) {
+        self.report.glass_ready.store(ready, Ordering::Release);
+    }
     pub fn hold_picture_until(&self, due: web_time::Instant) {
         publish_host_demand(&self.report, FrameDemand::WaitUntil(due), &self.wake, &Arc::new(ChromeStatus::new(0)));
     }
@@ -3173,10 +3184,7 @@ impl Worker {
             }
             let mut progress = self.renderer.poll_startup().map_err(error)?;
             self.flush_brush_source_deltas(reply)?;
-            let presenter_ready = self.presenter.prepare_chrome(&self.renderer);
-            if self.presenter.glass_ready() && !report.glass_ready.swap(true, Ordering::AcqRel) {
-                wake_canvas(&self.wake, &self.presented_chrome);
-            }
+            let presenter_ready = self.prepare_and_report_glass(report);
             progress.canvas_ready &= presenter_ready;
             progress.brush_ready &= presenter_ready;
             progress.complete &= presenter_ready;
@@ -4024,8 +4032,26 @@ impl Worker {
         self.awaiting_switch_handoff = false;
         self.sync_tab_switch_fading();
     }
+    fn prepare_and_report_glass(&mut self, report: &FrameReport) -> bool {
+        let presenter_ready = self.presenter.prepare_chrome(&self.renderer);
+        let glass_ready = self.presenter.glass_ready();
+        if report.glass_ready.swap(glass_ready, Ordering::AcqRel) != glass_ready {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
+        presenter_ready
+    }
+    fn draws_held_canvas(&self, frame: &ComposedFrame, draw_held: bool) -> bool {
+        draw_held
+            && (!frame.self_contained_ui() || frame.needs_artwork_source())
+            && self.presenter.has_compatible_held(
+                &self.renderer,
+                frame.physical,
+                self.child.buffer_quarter_turns(),
+            )
+    }
     fn holds_ui_surface(&self, frame: &ComposedFrame, draw_held: bool) -> bool {
-        if frame.self_contained_ui() {
+        let needs_source = draw_held && frame.needs_artwork_source();
+        if frame.self_contained_ui() && !needs_source {
             return false;
         }
         if draw_held
@@ -4035,26 +4061,14 @@ impl Worker {
         {
             return true;
         }
-        let has_compatible_held = draw_held
-            && self.presenter.has_compatible_held(
-                &self.renderer,
-                frame.physical,
-                self.child.buffer_quarter_turns(),
-            );
-        !has_compatible_held && (self.awaiting_switch_handoff || self.inherited_surface)
+        !self.draws_held_canvas(frame, draw_held) && (self.awaiting_switch_handoff || self.inherited_surface || needs_source)
     }
     fn ui_alone_plan(&mut self, frame: &ComposedFrame, draw_held: bool) -> UiAlonePlan {
         if self.holds_ui_surface(frame, draw_held) {
             return UiAlonePlan::HoldSurface;
         }
         let (has_still, has_base, has_elevated) = frame_chrome_flags(frame);
-        let has_compatible_held = draw_held
-            && !frame.self_contained_ui()
-            && self.presenter.has_compatible_held(
-                &self.renderer,
-                frame.physical,
-                self.child.buffer_quarter_turns(),
-            );
+        let has_compatible_held = self.draws_held_canvas(frame, draw_held);
         let ready = self.presenter.ui_pipelines_ready(
             &self.renderer,
             has_still,
@@ -4157,36 +4171,37 @@ impl Worker {
         let host_hidden = self.host_frame().is_some_and(|frame| !frame.visible);
         self.renderer.set_compilation_hidden(self.hidden || host_hidden || !self.child.attached());
     }
-    #[cfg(target_arch = "wasm32")]
+    fn composed_route(&mut self, frame: &ComposedFrame, present: ComposedPresent) -> ComposedRoute {
+        match present {
+            ComposedPresent::Canvas(view) => {
+                let (has_still, _, has_elevated) = frame_chrome_flags(frame);
+                if self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated) { ComposedRoute::Canvas(view) } else { ComposedRoute::Hold }
+            }
+            ComposedPresent::Wait => ComposedRoute::Geometry,
+            ComposedPresent::Ui { .. } if frame.revision == self.shown_chrome => ComposedRoute::Hold,
+            ComposedPresent::Ui { draw_held } => match self.ui_alone_plan(frame, draw_held) {
+                UiAlonePlan::Draw { draw_held_base } => ComposedRoute::Ui { draw_held_base },
+                UiAlonePlan::WaitCompile | UiAlonePlan::HoldSurface => ComposedRoute::Hold,
+            },
+        }
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
     fn present_blocked_for_compile(&mut self) -> bool {
-        if self.hidden || !self.child.attached() || self.transition.is_some() {
+        if self.hidden || !self.child.attached() || self.transition.is_some() || self.host_present_spent() {
             return false;
         }
-        if self.pending_present
-            && self.canvas_handoff_ready()
-            && self.presenter.pipelines_ready(&self.renderer)
-            && self.presenter.chrome_ready()
-        {
-            if let Some(frame) = self.composed_chrome().and_then(|c| c.latest()) {
-                let (has_still, _, has_elevated) = frame_chrome_flags(&frame);
-                return self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated);
-            }
-            return true;
-        }
-        let Some(chrome) = self.composed_chrome() else { return false; };
+        let Some(chrome) = self.composed_chrome() else {
+            return self.pending_present
+                && self.canvas_handoff_ready()
+                && self.presenter.pipelines_ready(&self.renderer)
+                && self.presenter.chrome_ready();
+        };
         let Some(frame) = chrome.latest() else { return false; };
-        if frame.revision == self.shown_chrome {
-            return false;
-        }
-        match self.composed_present(chrome.as_ref(), &frame) {
-            ComposedPresent::Canvas(_) => {
-                let (has_still, _, has_elevated) = frame_chrome_flags(&frame);
-                self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated)
-            }
-            ComposedPresent::Ui { draw_held } => {
-                matches!(self.ui_alone_plan(&frame, draw_held), UiAlonePlan::Draw { .. })
-            }
-            ComposedPresent::Wait => false,
+        let present = self.composed_present(chrome.as_ref(), &frame);
+        match self.composed_route(&frame, present) {
+            ComposedRoute::Canvas(_) => self.pending_present || frame.revision != self.shown_chrome,
+            ComposedRoute::Ui { .. } => true,
+            ComposedRoute::Geometry | ComposedRoute::Hold => false,
         }
     }
     fn sync_present_blocked(&mut self) {
@@ -4995,22 +5010,17 @@ impl Worker {
                 self.pending_present = false;
                 return Ok(());
             };
-            match self.composed_present(chrome.as_ref(), &frame) {
-                ComposedPresent::Canvas(view) => {
-                    let (has_still, _, has_elevated) = frame_chrome_flags(&frame);
-                    if self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated) {
-                        self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
-                    }
+            let present = self.composed_present(chrome.as_ref(), &frame);
+            if present == (ComposedPresent::Ui { draw_held: false }) {
+                self.cancel_held_for_hidden_or_idle(chrome.canvas_idle());
+            }
+            match self.composed_route(&frame, present) {
+                ComposedRoute::Canvas(view) => {
+                    self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "bench"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
-                ComposedPresent::Wait => self.pending_present = false,
-                ComposedPresent::Ui { draw_held } => {
-                    if !draw_held {
-                        self.cancel_held_for_hidden_or_idle(chrome.canvas_idle());
-                    }
-                    if frame.revision != self.shown_chrome {
-                        self.present_ui_alone(&chrome, &frame, draw_held)?;
-                    }
-                }
+                ComposedRoute::Ui { draw_held_base } => self.present_ui_alone(&chrome, &frame, draw_held_base)?,
+                ComposedRoute::Geometry => self.pending_present = false,
+                ComposedRoute::Hold => {}
             }
             return Ok(());
         }
@@ -5021,11 +5031,7 @@ impl Worker {
         Ok(())
     }
 
-    fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame, draw_held: bool) -> Result<(), String> {
-        let draw_held_base = match self.ui_alone_plan(frame, draw_held) {
-            UiAlonePlan::Draw { draw_held_base } => draw_held_base,
-            UiAlonePlan::WaitCompile | UiAlonePlan::HoldSurface => return Ok(()),
-        };
+    fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame, draw_held_base: bool) -> Result<(), String> {
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let present_mode = self.presentation.ui_mode(self.canvas_shown());
         let Some(target) = self.acquire_target(view, present_mode)? else { return Ok(()) };

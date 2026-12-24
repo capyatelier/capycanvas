@@ -80,6 +80,7 @@ pub struct ChromeBackdrop {
     pub regions: Vec<BackdropMask>,
     pub elevated: Vec<Vec<BackdropMask>>,
     pub still: Option<(wgpu::Texture, [f32; 4])>,
+    pub blurs_artwork: bool,
 }
 
 #[derive(Clone)]

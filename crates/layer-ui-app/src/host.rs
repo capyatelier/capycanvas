@@ -77,6 +77,7 @@ pub struct BuiltScene {
     pub animating: bool,
     pub hides_live_canvas: bool,
     pub glass_still: Option<Arc<ctk_scene::GlassStill>>,
+    pub blurs_artwork: bool,
     pub actions: Vec<UiAction>, pub effects: Vec<Effect>,
     pub chrome: Option<ChromeChange>,
 }
@@ -406,6 +407,7 @@ impl ClosingDocument {
         presented.change = self.latest.change;
         presented.acked_action_seq = self.latest.acked_action_seq;
         presented.workspace_ready = self.latest.workspace_ready;
+        presented.glass_prepared = self.latest.glass_prepared;
         presented.fullscreen = self.latest.fullscreen;
         presented.settings_open = self.latest.settings_open;
         presented.gallery = self.latest.gallery.clone();
@@ -448,7 +450,6 @@ pub(crate) struct HostState {
     pub(crate) phone: crate::phone::PhoneHostState,
     pub(crate) last_phone_settings_bar_opacity: f32,
     pub(crate) last_phone_sliders_opacity: f32,
-    pub(crate) glass_ready: bool,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
@@ -558,7 +559,6 @@ impl HostState {
             phone: crate::phone::PhoneHostState::new(),
             last_phone_settings_bar_opacity: 1.0,
             last_phone_sliders_opacity: 1.0,
-            glass_ready: true,
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
@@ -616,6 +616,10 @@ impl HostState {
             }
         }
         self.content_dismissal_key.is_some().then_some(self.content_dismissal_gen)
+    }
+    pub(crate) fn glass_prepared(snapshot: &UiSnapshot) -> bool {
+        let settings = &snapshot.settings;
+        snapshot.glass_prepared || !CapyTheme::from_palette(&settings.palette, settings.theme == Theme::Dark).with_high_contrast(settings.high_contrast).uses_glass()
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
         self.layout.theme.unwrap_or_else(|| self.resolved_theme(dark))
@@ -1561,12 +1565,6 @@ impl WorkspaceHost {
             .chain(self.state.closing_document.as_ref().map(|c| c.shown.gallery.texture_gen.min(c.latest.gallery.texture_gen)))
             .filter(|&g| g != 0)
             .min()
-    }
-
-    pub fn note_glass_ready(&mut self, ready: bool, now_ns: u64) -> bool {
-        self.state.glass_ready = ready;
-        self.state.screen_switch.set_chrome_ready(ready, now_ns);
-        self.state.screen_switch.is_animating() || (ready && self.state.phone.rail_reveal.is_withheld())
     }
 
     pub fn navigator_generation(&self) -> u64 {

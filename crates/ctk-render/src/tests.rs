@@ -4503,7 +4503,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
             strength: 1.0, contrast: None, probe: [0., 0., 16., 16.], clip_rect: [0., 0., -1., -1.], clip_radii: [0.; 4], clip_shape: ctk_scene::ShapeKind::Squircle, mesh_id: 0,
         }],
         elevated: Vec::new(),
-        still: None,
+        still: None, blurs_artwork: false,
     });
     chrome.publish(&tex0, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)), false, false);
     let held = chrome.latest().expect("published chrome frame");
@@ -4515,7 +4515,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
         let next = Arc::new(crate::ChromeBackdrop {
             revision: rev, document: [2; 16], surround: [0.8, 0.8, 0.8, 1.0],
             blur_levels: 3, blur_offset: 2.9, regions: Vec::new(), elevated: Vec::new(),
-            still: None,
+            still: None, blurs_artwork: false,
         });
         chrome.publish(&tex1, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(next), false, false);
     }

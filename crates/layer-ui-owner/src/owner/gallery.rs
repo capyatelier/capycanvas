@@ -725,7 +725,6 @@ pub(super) struct OwnerGallery {
     next_poll_ns: u64,
     launch: Launch,
     canvas_idle: bool,
-    glass_ready: bool,
     device_name: String,
     snapshot_gpu: Option<SnapshotGpu>,
     seen_import_reports: SeenImportReports,
@@ -805,7 +804,6 @@ impl OwnerGallery {
             next_poll_ns: 0,
             launch: Launch::Waiting,
             canvas_idle: false,
-            glass_ready: true,
             device_name: resolve_device_name(),
             snapshot_gpu: None,
             seen_import_reports: SeenImportReports::default(),
@@ -1828,10 +1826,6 @@ impl OwnerRuntime {
     }
 
     pub(super) fn maybe_reveal_gallery_canvas(&mut self) {
-        let glass_ready = self.session.engine().backend().glass_ready();
-        if std::mem::replace(&mut self.gallery.glass_ready, glass_ready) != glass_ready {
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::GlassReady(glass_ready), Delivery::Inline));
-        }
         let instance = self.session.engine().document().owner;
         if self.awaiting_document_frame.is_none()
             && self.session.engine().backend().drawing_complete()
@@ -12062,12 +12056,13 @@ mod tests {
         let mut owner = OwnerFixture::with_gallery([800, 600], roots, backend);
         let glass = |owner: &mut OwnerFixture| -> Vec<bool> {
             owner.turn();
-            owner.ui_messages().iter().filter_map(|msg| match msg { UiMsg::App(CapyUiEvent::GlassReady(ready), _) => Some(*ready), _ => None }).collect()
+            owner.ui_messages().iter().filter_map(|msg| match msg { UiMsg::Snapshot(snap) => Some(snap.glass_prepared), _ => None }).collect()
         };
-        assert_eq!(glass(&mut owner), [false], "panels wait while their glass compiles");
+        assert!(glass(&mut owner).iter().all(|prepared| !prepared), "panels wait while their glass compiles");
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
-        assert_eq!(glass(&mut owner), [true]);
+        assert_eq!(glass(&mut owner).last(), Some(&true), "prepared glass reaches the panels without a document change");
+        assert!(glass(&mut owner).is_empty());
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
                 && owner.runtime().gallery.state.screen == ScreenMode::Gallery
@@ -12102,6 +12097,15 @@ mod tests {
             "open flight must stay unready while drawing_presented is false"
         );
         assert!(owner.runtime().awaiting_document_frame.is_some());
+        let shown = owner.runtime().shown_snapshot.clone();
+        for prepared in [false, true] {
+            owner.set_hold_glass(!prepared);
+            let held = glass(&mut owner);
+            assert_eq!(held.last(), Some(&prepared), "glass readiness reaches the panels while the first frame is held");
+            assert!(owner.runtime().awaiting_document_frame.is_some());
+            let latest = owner.runtime().shown_snapshot.clone();
+            assert!(Arc::ptr_eq(&latest.document, &shown.document) && latest.gallery == shown.gallery, "a readiness update keeps the shown drawing");
+        }
 
         owner.set_hold_presented(false);
         for _ in 0..4 {
@@ -19981,7 +19985,6 @@ mod tests {
                 host.update_snapshot(Arc::new(s), now_ns);
             }
         }
-        host.note_glass_ready(true, now_ns);
         now_ns += 1_000_000_000;
         let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(host.is_gallery_settled());
@@ -19997,24 +20000,18 @@ mod tests {
         }));
         let mut canvas_serials = Vec::new();
         for msg in owner.ui_messages() {
-            match msg {
-                UiMsg::Snapshot(snap) => {
-                    if snap.gallery.screen == ScreenMode::Canvas
-                        && let Some(f) = snap.gallery.flight.as_ref()
-                        && canvas_serials.last() != Some(&f.serial)
-                    {
-                        canvas_serials.push(f.serial);
-                    }
-                    let mut s = (*snap).clone();
-                    s.launch = layer_ui::LaunchView::SETTLED;
-                    now_ns += 16_000_000;
-                    host.update_snapshot(Arc::new(s), now_ns);
-                    let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if let UiMsg::Snapshot(snap) = msg {
+                if snap.gallery.screen == ScreenMode::Canvas
+                    && let Some(f) = snap.gallery.flight.as_ref()
+                    && canvas_serials.last() != Some(&f.serial)
+                {
+                    canvas_serials.push(f.serial);
                 }
-                UiMsg::App(CapyUiEvent::GlassReady(ready), _) => {
-                    host.note_glass_ready(ready, now_ns);
-                }
-                _ => {}
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                now_ns += 16_000_000;
+                host.update_snapshot(Arc::new(s), now_ns);
+                let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
             }
         }
         assert_eq!(canvas_serials.len(), 1, "web photo import must enter Canvas with one flight serial, got {canvas_serials:?}");
@@ -20025,20 +20022,13 @@ mod tests {
         owner.set_hold_presented(false);
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.flight.as_ref().is_some_and(|f| f.ready)));
         for msg in owner.ui_messages() {
-            match msg {
-                UiMsg::Snapshot(snap) => {
-                    let mut s = (*snap).clone();
-                    s.launch = layer_ui::LaunchView::SETTLED;
-                    now_ns += 16_000_000;
-                    host.update_snapshot(Arc::new(s), now_ns);
-                }
-                UiMsg::App(CapyUiEvent::GlassReady(ready), _) => {
-                    host.note_glass_ready(ready, now_ns);
-                }
-                _ => {}
+            if let UiMsg::Snapshot(snap) = msg {
+                let mut s = (*snap).clone();
+                s.launch = layer_ui::LaunchView::SETTLED;
+                now_ns += 16_000_000;
+                host.update_snapshot(Arc::new(s), now_ns);
             }
         }
-        host.note_glass_ready(true, now_ns);
         now_ns += 1_000_000_000;
         let settled = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(
@@ -20193,7 +20183,6 @@ mod tests {
                 gallery_snap = Some(arc);
             }
         }
-        host.note_glass_ready(true, now_ns);
         let gallery_snap = gallery_snap.expect("gallery snapshot");
         let key_b = gallery_snap.gallery.key_for(&ref_b).expect("Beta key");
         let b_draw = gallery_snap.gallery.items.iter().find_map(|item| match item {
@@ -20671,7 +20660,6 @@ mod tests {
                 gallery_snap = Some(arc);
             }
         }
-        host.note_glass_ready(true, now_ns);
         let gallery_snap = gallery_snap.expect("gallery snapshot");
         let key_b = gallery_snap.gallery.key_for(&ref_b).expect("Beta key");
         now_ns += 1_000_000_000;
@@ -20806,7 +20794,6 @@ mod tests {
                 host.update_snapshot(Arc::new(s), now_ns);
             }
         }
-        host.note_glass_ready(true, now_ns);
         now_ns += 1_000_000_000;
         let built0 = host.build_scene(vp, 1.0, Some(true), now_ns);
         let png_thumb_req = built0.panels.gallery_thumbs.iter().find(|t| t.id == sky_png).cloned().expect("Sky.png thumb request");
@@ -20952,7 +20939,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         now_ns += 1_000_000_000;
         let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(host.is_gallery_settled());
@@ -21677,7 +21663,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
 
         backend.set_hold_writes(true);
@@ -21772,7 +21757,6 @@ mod tests {
         let mut settled = owner.runtime().snapshot.clone();
         settled.launch = layer_ui::LaunchView::SETTLED;
         host.update_snapshot(Arc::new(settled), now_ns);
-        host.note_glass_ready(true, now_ns);
         let before = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(!before.hides_live_canvas && !host.is_gallery_visible());
 
@@ -21856,7 +21840,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..40 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -21994,7 +21977,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..40 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -22119,7 +22101,6 @@ mod tests {
             last
         };
         let _ = drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..40 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -22265,7 +22246,6 @@ mod tests {
                 host.update_snapshot(Arc::new(s), now_ns);
             }
         }
-        host.note_glass_ready(true, now_ns);
         for _ in 0..40 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -22435,7 +22415,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..40 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -22586,7 +22565,6 @@ mod tests {
                 gallery_snap = Some(arc);
             }
         }
-        host.note_glass_ready(true, now_ns);
         let gallery_snap = gallery_snap.expect("gallery snapshot");
         let key_b = gallery_snap.gallery.key_for(&ref_b).expect("Beta key");
         let b_draw = gallery_snap.gallery.items.iter().find_map(|i| match i {
@@ -22705,7 +22683,6 @@ mod tests {
             last
         };
         let _ = drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..40 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -22810,7 +22787,6 @@ mod tests {
         let mut s = (*canvas_snap).clone();
         s.launch = layer_ui::LaunchView::SETTLED;
         host.update_snapshot(Arc::new(s), now_ns);
-        host.note_glass_ready(true, now_ns);
         let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(!host.is_gallery_visible());
 
@@ -22885,7 +22861,6 @@ mod tests {
                 gallery_snap = Some(arc);
             }
         }
-        host.note_glass_ready(true, now_ns);
         let gallery_snap = gallery_snap.expect("gallery snapshot");
         let b_draw = gallery_snap.gallery.items.iter().find_map(|i| match i {
             GalleryItem::Drawing(d) if d.id == gallery_b => Some(d),
@@ -23002,7 +22977,6 @@ mod tests {
             last
         };
         let _ = drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -23125,7 +23099,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -23242,7 +23215,6 @@ mod tests {
             s.launch = layer_ui::LaunchView::SETTLED;
             host.update_snapshot(Arc::new(s), now_ns);
         }
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -23374,7 +23346,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -23582,7 +23553,6 @@ mod tests {
                 host.update_snapshot(Arc::new(s), now_ns);
             }
         }
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -23681,7 +23651,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -23814,7 +23783,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -23932,7 +23900,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -24049,7 +24016,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -24149,7 +24115,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -24217,7 +24182,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
@@ -24321,7 +24285,6 @@ mod tests {
             }
         };
         drain(&mut owner, &mut host, now_ns);
-        host.note_glass_ready(true, now_ns);
         for _ in 0..80 {
             now_ns += 16_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), now_ns);

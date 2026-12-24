@@ -266,13 +266,12 @@ fn published_snapshot(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSn
         regions: regions::ALL,
         ..Default::default()
     };
-    match prev {
+    let mut snapshot = match prev {
         Some(p) => p.publish_session(session, change, seq),
-        None => {
-            let base = UiSnapshot::from_state(session.state(), change, 0);
-            base.publish_session(session, change, seq)
-        }
-    }
+        None => UiSnapshot::from_state(session.state(), change, 0).publish_session(session, change, seq),
+    };
+    snapshot.glass_prepared = true;
+    snapshot
 }
 
 #[test]
@@ -439,6 +438,7 @@ fn launch_cover_shows_the_chosen_capy_with_a_bar_that_follows_progress_and_bypas
     host.update_snapshot(Arc::new(snap.clone()), 0);
     let start = 1_000;
     let first = host.build_scene(viewport, 1.0, Some(false), start);
+    assert!(!first.blurs_artwork, "panels under the launch cover wait for no artwork");
     assert_eq!(capy(&first), Some(ctk_scene::Rect::new((viewport[0] - size) * 0.5, (viewport[1] - size) * 0.5, size, size)));
     assert!(!first.animating);
     assert_eq!(bar_widths(&first), vec![trough], "an unstarted launch draws only the trough");

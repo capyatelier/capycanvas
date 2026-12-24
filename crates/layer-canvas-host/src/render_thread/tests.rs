@@ -3365,7 +3365,7 @@ fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_dr
     });
     gpu.factory.queue().write_texture(still.as_image_copy(), &[200, 80, 40, 255].repeat(96 * 64),
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(96 * 4), rows_per_image: None }, still.size());
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState { blurs_artwork: false,
         revision: 1, surround: [0., 0., 0., 1.], backdrops: vec![region], elevated_backdrops: Vec::new(), style: Default::default(),
         still: Some((still, [0., 0., 96., 64.])),
     }));
@@ -3376,6 +3376,213 @@ fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_dr
     drop(worker.stop());
     let [_, glass] = *texels.lock().unwrap().take().unwrap().last().unwrap();
     assert!(glass.iter().zip([200, 80, 40, 255]).all(|(got, want)| got.abs_diff(want) <= 1), "glass blurs the still while the drawing has no canvas: {glass:?}");
+}
+
+struct ArtworkGlassWorker {
+    worker: Worker,
+    chrome: Arc<PublishedLayer>,
+    presented: mpsc::Receiver<()>,
+    texels: PresentedTexels,
+    report: Arc<FrameReport>,
+    status: Arc<ChromeStatus>,
+    clock: Arc<BrowserWorkerClock>,
+    now: u64,
+    ui: wgpu::Texture,
+    still: wgpu::Texture,
+    region: layer_render_wgpu::BackdropRegion,
+}
+
+impl ArtworkGlassWorker {
+    const PAINT: [u8; 4] = [36, 200, 60, 255];
+    const STILL: [u8; 4] = [200, 80, 40, 255];
+    const EXTENT: [u32; 2] = [96, 64];
+
+    fn new() -> Self {
+        let color = layer_core::color::DocumentColor::default();
+        let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let chrome = Arc::new(PublishedLayer::default());
+        let (presented_tx, presented) = mpsc::channel();
+        let texels = PresentedTexels::new(std::sync::Mutex::new(Some(Vec::new())));
+        let (owner, _commands, _chrome_rx, _reply) = channels(color);
+        let status = Arc::new(ChromeStatus::new(0));
+        let now = 1_000_000_000;
+        let clock = BrowserWorkerClock::new(now, BROWSER_PERIOD_NS);
+        let host = WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(QuietParent(presented_tx, Arc::default(), Arc::default(), true, Arc::default(), texels.clone())),
+            transition: None,
+            chrome: Some(chrome.clone()),
+            runtime: clock.clone(),
+        };
+        let mut worker = pollster::block_on(Worker::new(
+            host, Arc::new(NoopWake), Arc::default(), status.clone(),
+            WorkerSlots { report: owner.report.clone(), ..WorkerSlots::default() }, color, &localization,
+        )).unwrap();
+        worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+        let texture = |label, usage| worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label), size: wgpu::Extent3d { width: Self::EXTENT[0], height: Self::EXTENT[1], depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: COMPOSED_FORMAT, usage, view_formats: &[],
+        });
+        let (ui, still) = (texture("panels", COMPOSED_USAGE), texture("glass still", COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST));
+        worker.renderer.queue().write_texture(still.as_image_copy(), &Self::STILL.repeat((Self::EXTENT[0] * Self::EXTENT[1]) as usize),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(Self::EXTENT[0] * 4), rows_per_image: None }, still.size());
+        let region = layer_render_wgpu::BackdropRegion::rounded([8., 16., 48., 32.], [4.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE);
+        Self { report: owner.report.clone(), worker, chrome, presented, texels, status, clock, now, ui, still, region }
+    }
+
+    fn publish(&self, revision: u64, still: bool) {
+        *self.chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {
+            blurs_artwork: true, revision, surround: [0., 0., 0., 1.], backdrops: vec![self.region], elevated_backdrops: Vec::new(),
+            style: Default::default(), still: still.then(|| (self.still.clone(), [0., 0., 96., 64.])),
+        }));
+        self.chrome.publish(&self.ui, 0);
+    }
+
+    fn next_serial(&mut self) -> u64 {
+        self.clock.end();
+        self.now += BROWSER_PERIOD_NS;
+        self.clock.begin(self.now, true);
+        self.clock.host_frame().unwrap().serial
+    }
+
+    fn flush(&mut self) -> (usize, usize, Option<[u8; 4]>) {
+        *self.texels.lock().unwrap() = Some(Vec::new());
+        self.worker.flush_present(false, &self.report, &AtomicUsize::new(0)).unwrap();
+        let glass = self.texels.lock().unwrap().take().unwrap().last().map(|[_, glass]| *glass);
+        (std::iter::from_fn(|| self.presented.try_recv().ok()).count(), self.chrome.committed.lock().unwrap().len(), glass)
+    }
+
+    fn compile_until(&mut self, ready: impl Fn(&mut Worker) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready(&mut self.worker) {
+            assert!(std::time::Instant::now() < deadline, "pipelines did not compile");
+            self.worker.renderer.drive_shader_compilation();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn sample_glass(&mut self) -> (bool, u64) {
+        let woken = self.status.wakes();
+        self.worker.prepare_and_report_glass(&self.report);
+        (self.report.glass_ready.load(Ordering::Acquire), self.status.wakes() - woken)
+    }
+
+    fn go_cold(&mut self) -> impl Sized + use<> {
+        let paused = self.worker.renderer.hold_compiles();
+        self.worker.presenter = layer_render_wgpu::ViewportPresenter::for_surface_cold(
+            &self.worker.renderer, self.worker.config.format, self.worker.view_color.surface(),
+        ).unwrap();
+        paused
+    }
+
+    fn draw_paint(&mut self) -> ViewState {
+        let [width, height] = Self::EXTENT;
+        let mut doc = layer_core::Document::new(layer_core::PortableId::random(), width, height,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+        let SourceTarget::Paint(paint) = doc.scene().source_target(doc.scene().order()[0]).unwrap() else { unreachable!() };
+        doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::PaintBase::new(
+            layer_core::color::source::rgba8_source(Self::EXTENT, |_, _| Self::PAINT).into(),
+        ));
+        let view = ViewState { width_px: width, height_px: height, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let packet = FramePacket {
+            time_seconds: 0., view, document_extent: Self::EXTENT, scene: doc.scene(), inspect_mask: None, selection_overlays: None,
+            dabs: &[], dab_batches: &[], restore_rasters: &[], stamp_publication: None, reset_layers: true, commit_rasters: true,
+            composite_all: true, blend_space: Default::default(),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !self.worker.renderer.showing_drawing() {
+            assert!(std::time::Instant::now() < deadline, "the drawing did not show");
+            if self.worker.renderer.can_submit() { let _ = self.worker.renderer.submit_when_ready(packet, None); }
+            self.worker.renderer.wait_idle().unwrap();
+        }
+        view
+    }
+}
+
+fn close_to(got: Option<[u8; 4]>, want: [u8; 4], tolerance: u8) -> bool {
+    got.is_some_and(|got| got.iter().zip(want).all(|(got, want)| got.abs_diff(want) <= tolerance))
+}
+
+fn compiles_within_two_frames(present_due: bool) -> bool {
+    let now = web_time::Instant::now();
+    let mut scheduler = layer_render_wgpu::web_pacer::WebCompileScheduler::new(Arc::new(|| {}));
+    scheduler.declare_required(0, now);
+    (1..=2).any(|serial| scheduler.step_frame(serial, now, 0, present_due).0.is_some())
+}
+
+#[test]
+fn panels_that_blur_artwork_hold_until_their_picture_or_the_live_canvas_can_be_drawn() {
+    let mut glass = ArtworkGlassWorker::new();
+    let paused = glass.go_cold();
+    glass.worker.presenter.prepare_chrome(&glass.worker.renderer);
+    glass.publish(1, true);
+    glass.next_serial();
+    assert_eq!(glass.worker.ui_alone_plan(&glass.chrome.latest().unwrap(), true), UiAlonePlan::WaitCompile);
+    assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "a frame waiting for its pipelines leaves the browser frame to compilation");
+    assert_eq!(glass.flush(), (0, 0, None), "a cold picture neither presents nor acknowledges its panels");
+    drop(paused);
+    glass.compile_until(|worker| worker.presenter.ui_pipelines_ready(&worker.renderer, true, true, false, false, false));
+    assert!(!compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "a drawable picture keeps its browser frame");
+    let (presents, commits, texel) = glass.flush();
+    assert_eq!((presents, commits, glass.worker.shown_chrome), (1, 1, 1));
+    assert!(close_to(texel, ArtworkGlassWorker::STILL, 2), "the panels blur their picture: {texel:?}");
+
+    glass.publish(2, true);
+    assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "a browser frame that already presented reserves nothing more");
+    glass.next_serial();
+    assert!(!compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "the next browser frame is kept for the new panels");
+    assert_eq!(glass.flush().0, 1);
+
+    glass.publish(3, false);
+    glass.next_serial();
+    assert_eq!(glass.worker.ui_alone_plan(&glass.chrome.latest().unwrap(), true), UiAlonePlan::HoldSurface);
+    assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "panels with nothing to blur leave the browser frame to compilation");
+    assert_eq!(glass.flush(), (0, 2, None), "panels with nothing to blur are neither drawn nor acknowledged");
+    glass.publish(4, false);
+    glass.next_serial();
+    assert_eq!(glass.flush(), (0, 2, None));
+
+    let view = glass.draw_paint();
+    glass.worker.last_view = Some(view);
+    glass.worker.pending_present = true;
+    glass.compile_until(|worker| worker.presenter.pipelines_ready(&worker.renderer) && worker.presenter.chrome_ready()
+        && worker.presenter.canvas_glass_ready(&worker.renderer, false, false));
+    glass.compile_until(|worker| {
+        worker.prepare_initial_chrome();
+        worker.renderer.wait_idle().unwrap();
+        worker.chrome.first == FirstChrome::Ready
+    });
+    glass.next_serial();
+    assert!(compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "a drawable canvas whose panels are not granted yet reserves nothing");
+    assert_eq!(glass.flush(), (0, 2, None), "the held panels wait for the grant");
+    assert!(glass.worker.chrome.grant(glass.worker.chrome.requested));
+    assert!(!compiles_within_two_frames(glass.worker.present_blocked_for_compile()), "the granted canvas keeps its browser frame for the unchanged panels");
+    let (presents, commits, texel) = glass.flush();
+    assert_eq!((presents, commits, glass.worker.shown_chrome), (1, 3, 4), "the held panels present once over the live canvas");
+    assert!(close_to(texel, ArtworkGlassWorker::PAINT, 16), "the panels blur the live artwork: {texel:?}");
+}
+
+#[test]
+fn a_replaced_presenter_reports_its_glass_lost_and_ready_again_with_one_wake_for_each_change() {
+    let mut glass = ArtworkGlassWorker::new();
+    glass.compile_until(|worker| worker.presenter.prepare_chrome(&worker.renderer) && worker.presenter.glass_ready());
+    let (ready, _) = glass.sample_glass();
+    assert!(ready);
+    assert_eq!(glass.sample_glass(), (true, 0), "an unchanged report wakes nobody");
+    let paused = glass.go_cold();
+    assert_eq!(glass.sample_glass(), (false, 1), "a replaced presenter reports its glass lost");
+    assert_eq!(glass.sample_glass(), (false, 0));
+    drop(paused);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match glass.sample_glass() {
+            (true, woken) => break assert_eq!(woken, 1, "glass ready again wakes once"),
+            (false, woken) => assert_eq!(woken, 0),
+        }
+        assert!(std::time::Instant::now() < deadline, "the replaced presenter never compiled its glass");
+        glass.worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[test]
@@ -4088,7 +4295,7 @@ fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
         layer_render_wgpu::BackdropRegion::SQUIRCLE,
     )
     .with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
-    let state_rev1 = Arc::new(ComposedChromeState {
+    let state_rev1 = Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0., 0., 0., 1.],
         backdrops: vec![glass_region],
@@ -4096,7 +4303,7 @@ fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
         style: Default::default(),
         still: None,
     });
-    let state_rev2 = Arc::new(ComposedChromeState {
+    let state_rev2 = Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 2,
         surround: [0., 0., 0., 1.],
         backdrops: Vec::new(),
@@ -4230,7 +4437,7 @@ fn startup_chrome_grants_visibility_and_moving_masks_do_not_wake_owner() {
     let make_state = |revision: u64, x: f32, surround: [f32; 4]| {
         let r = layer_render_wgpu::BackdropRegion::rounded([x, 16., 48., 96.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE)
             .with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
-        Arc::new(ComposedChromeState { revision, surround, backdrops: vec![r], elevated_backdrops: Vec::new(), style: Default::default(), still: None })
+        Arc::new(ComposedChromeState { blurs_artwork: false, revision, surround, backdrops: vec![r], elevated_backdrops: Vec::new(), style: Default::default(), still: None })
     };
 
     let layer = Arc::new(MovingMaskLayer::new());
@@ -4334,7 +4541,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
     ).with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
 
     let chrome = Arc::new(OrderLayer::new());
-    chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState {
+    chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1, surround: [0., 0., 0., 1.], backdrops: Vec::new(), elevated_backdrops: Vec::new(), style: Default::default(),
         still: None,
     }));
@@ -4342,7 +4549,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
     while harness.presented_rx.try_recv().is_ok() {}
     *harness.texels.lock().unwrap() = Some(Vec::new());
 
-    chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState {
+    chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 2, surround: [0., 0., 0., 1.], backdrops: vec![glass(128.)], elevated_backdrops: Vec::new(), style: Default::default(),
         still: None,
     }));
@@ -4363,7 +4570,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
     while harness.presented_rx.try_recv().is_ok() {}
     harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
     harness.view.width_px = 160;
-    chrome.publish(&tex_b, 2, Arc::new(ComposedChromeState {
+    chrome.publish(&tex_b, 2, Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 3, surround: [0., 0., 0., 1.], backdrops: vec![glass(160.)], elevated_backdrops: Vec::new(), style: Default::default(),
         still: None,
     }));
@@ -4432,7 +4639,7 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
         [0., 0., 128., 128.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE,
     );
     let chrome = Arc::new(DocLayer::new());
-    chrome.publish(&tex, 0, Arc::new(ComposedChromeState {
+    chrome.publish(&tex, 0, Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1, surround: [0., 0., 0., 1.], backdrops: vec![glass], elevated_backdrops: Vec::new(), style: Default::default(),
         still: None,
     }));
@@ -4440,7 +4647,7 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
     let doc_a = harness.document.clone();
     while harness.presented_rx.try_recv().is_ok() {}
     *harness.texels.lock().unwrap() = Some(Vec::new());
-    chrome.publish(&tex, 0, Arc::new(ComposedChromeState {
+    chrome.publish(&tex, 0, Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 2, surround: [0., 0., 0., 1.], backdrops: vec![glass], elevated_backdrops: Vec::new(), style: Default::default(),
         still: None,
     }));
@@ -4855,7 +5062,7 @@ fn chrome_presents_continue_while_worker_processes_split_wet_preview() {
                 revision: rev,
                 coverage: Vec::new(),
                 glass_fallbacks: Vec::new(),
-                chrome: Some(Arc::new(ComposedChromeState {
+                chrome: Some(Arc::new(ComposedChromeState { blurs_artwork: false,
                     revision: rev,
                     surround: [0., 0., 0., 1.],
                     backdrops: Vec::new(),
@@ -5006,7 +5213,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
                 revision,
                 coverage: Vec::new(),
                 glass_fallbacks: Vec::new(),
-                chrome: Some(Arc::new(crate::composed::ComposedChromeState {
+                chrome: Some(Arc::new(crate::composed::ComposedChromeState { blurs_artwork: false,
                     revision,
                     surround: [0., 0., 0., 1.],
                     backdrops: Vec::new(),
@@ -5331,7 +5538,7 @@ fn cold_gallery_frame_with_elevated_masks_waits_for_blur_pipelines_before_presen
         clip_shape: [0; 4],
         mesh_id: 0,
     };
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.1, 0.1, 0.1, 1.0],
         still: None,
@@ -5625,7 +5832,7 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
 
     let chrome = Arc::new(PublishedLayer::default());
     *chrome.fallbacks.lock().unwrap() = vec![gray_fallback];
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -5793,7 +6000,7 @@ fn tab_switch_ui_only_frames_blur_held_canvas_wait_for_cold_pipelines_and_preser
     )
     .unwrap();
     worker.presenter.adopt_held(Some(held_red));
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 2,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -5873,7 +6080,7 @@ fn switch_handoff_gates_partial_cold_coverage_delays_initial_completion_carries_
     );
 
     let chrome = Arc::new(PublishedLayer::default());
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -5976,7 +6183,7 @@ fn switch_handoff_gates_partial_cold_coverage_delays_initial_completion_carries_
     let (owner, _commands, _chrome_rx, _reply) = channels(color);
     let report = owner.report.clone();
     let chrome_partial = Arc::new(PublishedLayer::default());
-    *chrome_partial.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome_partial.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -6118,7 +6325,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     let (owner, _commands, _chrome_rx, _reply) = channels(color);
     let report = owner.report.clone();
     let chrome = Arc::new(PublishedLayer::default());
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -6197,7 +6404,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
         [8.; 4],
         layer_render_wgpu::BackdropRegion::SQUIRCLE,
     );
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: held_rev + 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -6219,7 +6426,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     drop(_batch);
 
     let e2e_chrome = Arc::new(PublishedLayer::default());
-    *e2e_chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *e2e_chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -6362,7 +6569,7 @@ fn rapid_a_to_b_to_a_within_50ms_never_presents_black_or_flat_glass_during_initi
     ];
     let chrome = Arc::new(PublishedLayer::default());
     *chrome.fallbacks.lock().unwrap() = vec![(panel, flat_fallback_linear)];
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,
@@ -6793,7 +7000,7 @@ fn tab_switch_fade_suppresses_deadlines_when_blocked_hidden_detached_or_unready_
         view_formats: &[],
     });
     let chrome = Arc::new(PublishedLayer::default());
-    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState { blurs_artwork: false,
         revision: 1,
         surround: [0.025, 0.025, 0.025, 1.0],
         still: None,

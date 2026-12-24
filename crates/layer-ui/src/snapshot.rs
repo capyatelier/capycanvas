@@ -215,6 +215,7 @@ pub struct UiSnapshot {
     pub sdr_rendition: layer_core::color::hdr::SdrRendition,
     pub is_float_document: bool,
     pub display_headroom: f32,
+    pub glass_prepared: bool,
     pub proof_mode: crate::ProofMode,
     pub proof_print: Arc<crate::proof_panel::PrintProofView>,
     proof_source: Option<(Arc<layer_core::Output>, PrintProofInputs)>,
@@ -596,6 +597,7 @@ impl UiSnapshot {
             sdr_rendition: layer_core::color::hdr::SdrRendition::default(),
             is_float_document: false,
             display_headroom: 1.0,
+            glass_prepared: false,
             proof_mode: if state.soft_proof {
                 crate::ProofMode::Print
             } else if state.preview_sdr {
@@ -853,6 +855,7 @@ impl UiSnapshot {
             sdr_rendition: self.sdr_rendition,
             is_float_document: self.is_float_document,
             display_headroom: self.display_headroom,
+            glass_prepared: self.glass_prepared,
             proof_mode: if state.soft_proof {
                 crate::ProofMode::Print
             } else if state.preview_sdr {

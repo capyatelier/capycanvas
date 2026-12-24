@@ -32,6 +32,7 @@ pub(super) struct DetachedWorkerPool {
     workers: Mutex<Vec<DetachedWorker>>,
     hold_presented: AtomicBool,
     hold_whole: AtomicBool,
+    hold_glass: AtomicBool,
     presents_launches: AtomicBool,
     disconnect_next_before_startup: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
@@ -44,6 +45,7 @@ impl DetachedWorkerPool {
             workers: Mutex::new(Vec::new()),
             hold_presented: AtomicBool::new(false),
             hold_whole: AtomicBool::new(false),
+            hold_glass: AtomicBool::new(false),
             presents_launches: AtomicBool::new(false),
             disconnect_next_before_startup: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
@@ -80,6 +82,13 @@ impl DetachedWorkerPool {
         }
     }
 
+    pub(super) fn set_hold_glass(&self, held: bool) {
+        self.hold_glass.store(held, Ordering::Release);
+        for worker in self.workers.lock().unwrap().iter() {
+            worker.set_glass_ready(!held);
+        }
+    }
+
     pub(super) fn spawn(
         &self,
         color: layer_core::color::DocumentColor,
@@ -103,6 +112,9 @@ impl DetachedWorkerPool {
         }
         if self.hold_whole.load(Ordering::Acquire) {
             worker.set_drawing_whole(false);
+        }
+        if self.hold_glass.load(Ordering::Acquire) {
+            worker.set_glass_ready(false);
         }
         worker.set_artwork_capture_texture(self.artwork_capture_texture.lock().unwrap().clone());
         if self.presents_launches.load(Ordering::Acquire) {
@@ -130,6 +142,9 @@ impl DetachedWorkerPool {
             }
             if self.hold_whole.load(Ordering::Acquire) {
                 worker.set_drawing_whole(false);
+            }
+            if self.hold_glass.load(Ordering::Acquire) {
+                worker.set_glass_ready(false);
             }
         }
     }
@@ -608,6 +623,13 @@ impl OwnerFixture {
         self.worker.set_drawing_whole(!held);
         if let Some(pool) = &self.detached_pool {
             pool.set_hold_whole(held);
+        }
+    }
+
+    pub(super) fn set_hold_glass(&self, held: bool) {
+        self.worker.set_glass_ready(!held);
+        if let Some(pool) = &self.detached_pool {
+            pool.set_hold_glass(held);
         }
     }
 

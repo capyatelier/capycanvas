@@ -149,7 +149,6 @@ pub enum CapyUiEvent {
     ShowDrawings,
     MenuAction(UiAction),
     NavigatorReady { generation: u64, ready: bool },
-    GlassReady(bool),
     UploadsCancelled(Vec<TextureKey>),
     SnapScreenSwitch,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -169,6 +168,7 @@ pub(crate) struct ChromeStyle {
     pub surround: [f32; 4],
     pub blur: layer_ui::BlurStyle,
     pub document: [u8; 16],
+    pub blurs_artwork: bool,
 }
 
 #[derive(Default)]
@@ -201,6 +201,7 @@ impl CapyChrome {
             regions: Vec::new(),
             elevated: Vec::new(),
             still: None,
+            blurs_artwork: style.blurs_artwork,
         });
         self.latest.store(Arc::new(ChromeRequest {
             revision,
@@ -661,6 +662,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
                         offset: b.blur_offset,
                     },
                     still: b.still.clone(),
+                    blurs_artwork: b.blurs_artwork,
                 });
                 *guard = Some(CachedComposedChrome {
                     backdrop: Arc::clone(b),
@@ -1632,10 +1634,6 @@ impl CtkApp for CapyCtkApp {
                         }
                         AppDirty { rebuild: true, ..Default::default() }
                     }
-                    CapyUiEvent::GlassReady(ready) => AppDirty {
-                        rebuild: self.host.note_glass_ready(ready, now_ns),
-                        ..Default::default()
-                    },
                     CapyUiEvent::SnapScreenSwitch => AppDirty {
                         rebuild: self.host.snap_screen_switch_for_input(),
                         ..Default::default()
@@ -1817,6 +1815,7 @@ impl CtkApp for CapyCtkApp {
                 surround: palette.surround_linear,
                 blur: palette.glass.blur,
                 document: snap.document_id,
+                blurs_artwork: built.blurs_artwork,
             })
         });
         BuiltAppScene {
@@ -2711,6 +2710,7 @@ mod tests {
             seq += 1;
             snap = snap.publish_session(&mut session, c, seq);
         }
+        snap.glass_prepared = true;
         (session, snap, seq)
     }
 
@@ -5425,7 +5425,7 @@ mod tests {
         let doc_a = [0xAA; 16];
         let doc_b = [0xBB; 16];
         let blur = layer_ui::BlurStyle { levels: 3, offset: 2.9 };
-        let style1 = chrome.publish(ChromeStyle { surround: [0.1, 0.2, 0.3, 1.0], blur, document: doc_a });
+        let style1 = chrome.publish(ChromeStyle { surround: [0.1, 0.2, 0.3, 1.0], blur, document: doc_a, blurs_artwork: false });
         let classified = ctk_render::classify_glass(&scene, [128, 64]);
         let backdrop1 = style1.map(|s| Arc::new(ctk_render::ChromeBackdrop {
             regions: classified.masks,
@@ -5455,7 +5455,7 @@ mod tests {
         let mut last_backdrop = None;
         for i in 0..36u32 {
             let next_bd = chrome.publish(ChromeStyle {
-                surround: [0.5 + i as f32 * 0.01, 0.9, 0.9, 1.0], blur, document: doc_b,
+                surround: [0.5 + i as f32 * 0.01, 0.9, 0.9, 1.0], blur, document: doc_b, blurs_artwork: false,
             });
             last_backdrop = next_bd;
         }

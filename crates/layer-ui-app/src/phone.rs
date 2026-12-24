@@ -965,7 +965,7 @@ impl PhoneMenuSwipeHost {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum RailReveal { #[default] Settled, Withheld, Fading(ctk::PopupFade, u64) }
+pub(crate) enum RailReveal { Settled, #[default] Withheld, Fading(ctk::PopupFade, u64) }
 
 impl RailReveal {
     pub(crate) fn is_withheld(self) -> bool { matches!(self, Self::Withheld) }
@@ -1048,7 +1048,7 @@ impl PhoneHostState {
             menu_nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()),
             drawer_scroll: ScrollView::new(OverlayScroll::PhoneDrawer.key()),
             sliders: PhoneEdgeSliderController::new(),
-            rail_reveal: RailReveal::Settled,
+            rail_reveal: RailReveal::Withheld,
             slider_optimistic: Default::default(),
             slider_held_lane: None,
             slider_preview_serial: 0,
