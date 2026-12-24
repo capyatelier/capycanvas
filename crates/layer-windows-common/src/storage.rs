@@ -15,6 +15,7 @@ pub struct Storage {
     roots: StorageRoots,
     isolated: bool,
     instance: Vec<u16>,
+    documents: Option<PathBuf>,
 }
 
 impl Storage {
@@ -24,11 +25,16 @@ impl Storage {
             return Err(format!("Tests store files only in {STORAGE_OVERRIDE}"));
         }
         let roots = StorageRoots::resolve(|| platform(folder))?;
-        Ok(Self { instance: instance(&roots.config), roots, isolated })
+        let documents = roots.test_gallery_override().is_none().then(documents).flatten();
+        Ok(Self { instance: instance(&roots.config), roots, isolated, documents })
     }
 
     pub fn roots(&self) -> &StorageRoots {
         &self.roots
+    }
+
+    pub fn gallery_roots(&self) -> Vec<GalleryFolderRoot> {
+        resolve_gallery_roots(&self.roots, || self.documents.clone())
     }
 
     pub fn isolated(&self) -> bool {
@@ -97,13 +103,27 @@ fn platform(_folder: &str) -> Result<StorageRoots, String> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn documents() -> Option<PathBuf> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) }.ok()?;
-    let text = unsafe { path.to_string() }.ok();
-    unsafe { CoTaskMemFree(Some(path.0 as _)) };
+fn known_folder_path(folder: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let path = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None) }.ok();
+    let text = path.and_then(|path| {
+        let text = unsafe { path.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(path.0 as _)) };
+        text
+    });
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
     text.map(PathBuf::from)
+}
+
+#[cfg(target_os = "windows")]
+pub fn documents() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Documents)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -111,7 +131,21 @@ pub fn documents() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "windows")]
+pub fn downloads() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Downloads)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn downloads() -> Option<PathBuf> {
+    None
+}
+
 pub fn gallery_roots_with(roots: &StorageRoots, documents_dir: Option<PathBuf>) -> Vec<GalleryFolderRoot> {
+    resolve_gallery_roots(roots, || documents_dir)
+}
+
+fn resolve_gallery_roots(roots: &StorageRoots, documents_dir: impl FnOnce() -> Option<PathBuf>) -> Vec<GalleryFolderRoot> {
     if let Some(override_dir) = roots.test_gallery_override() {
         let mut out = vec![GalleryFolderRoot {
             id: FolderId::primary(),
@@ -133,7 +167,7 @@ pub fn gallery_roots_with(roots: &StorageRoots, documents_dir: Option<PathBuf>) 
         return out;
     }
     let fallback = roots.fallback_gallery();
-    let Some(docs) = documents_dir else {
+    let Some(docs) = documents_dir() else {
         return vec![GalleryFolderRoot {
             id: FolderId::primary(),
             role: FolderRole::Primary,
@@ -163,7 +197,7 @@ pub fn gallery_roots_with(roots: &StorageRoots, documents_dir: Option<PathBuf>) 
 }
 
 pub fn gallery_roots(roots: &StorageRoots) -> Vec<GalleryFolderRoot> {
-    gallery_roots_with(roots, documents())
+    resolve_gallery_roots(roots, documents)
 }
 
 pub fn cloud_state_from_win32_attrs(attrs: u32) -> CloudState {
@@ -307,5 +341,14 @@ mod tests {
         let fallback_only = gallery_roots_with(&roots, None);
         assert_eq!(fallback_only.len(), 1);
         assert_eq!(fallback_only[0].kind, GalleryFolderKind::OnDevice);
+
+        let overridden = StorageRoots::within(Path::new("/tmp/capy-win-roots"))
+            .with_gallery_override(PathBuf::from("/tmp/capy-win-roots/gallery"));
+        let isolated = resolve_gallery_roots(&overridden, || {
+            panic!("isolated gallery override must not query shell known folders")
+        });
+        assert_eq!(isolated.len(), 2);
+        assert_eq!(isolated[0].path, PathBuf::from("/tmp/capy-win-roots/gallery"));
+        assert_eq!(isolated[1].path, overridden.fallback_gallery());
     }
 }

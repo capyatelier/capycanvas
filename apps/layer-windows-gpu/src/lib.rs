@@ -127,11 +127,7 @@ mod host {
         }
 
         fn downloads_dir(&self) -> Option<PathBuf> {
-            use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-            let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }.ok()?;
-            let text = unsafe { path.to_string() }.ok();
-            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as _)) };
-            text.map(PathBuf::from)
+            layer_windows_common::storage::downloads()
         }
 
         fn gallery_backend(
@@ -139,7 +135,11 @@ mod host {
             roots: Option<&layer_host::StorageRoots>,
         ) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
             let roots = roots?;
-            let folders = layer_windows_common::storage::gallery_roots(roots);
+            let folders = storage::storage()
+                .ok()
+                .filter(|stored| stored.roots() == roots)
+                .map(layer_windows_common::storage::Storage::gallery_roots)
+                .unwrap_or_else(|| layer_windows_common::storage::gallery_roots(roots));
             let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
             let backend = layer_ui_owner::NativeGalleryBackend::new(folders, cache)
                 .with_trash_root(roots.gallery_trash())
