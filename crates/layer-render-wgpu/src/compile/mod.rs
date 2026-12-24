@@ -325,7 +325,7 @@ impl Drop for Lease {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Needs {
     pub render: Vec<Deferred<wgpu::RenderPipeline>>,
     pub compute: Vec<Deferred<wgpu::ComputePipeline>>,

@@ -309,6 +309,18 @@ pub(super) fn assert_only_readers_composed(composed: &[(i32, [u32; 2])], touched
     }
 }
 
+fn frame_demanded(r: &mut WgpuRasterizer, view: layer_render::ViewState, woken: &std::sync::mpsc::Receiver<()>, deadline: std::time::Instant, context: impl std::fmt::Display) -> bool {
+    loop {
+        r.poll_startup().unwrap();r.poll_pending(view).unwrap();
+        match r.next_frame() {
+            layer_render::FrameDemand::Work=>return true,
+            _ if r.settled()=>return false,
+            _=>assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),
+                "{context} waits without a wake: {:?}",r.outstanding_terms()),
+        }
+    }
+}
+
 fn assert_settled_with(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference: &[[f32; 4]], prepare_fresh: impl FnOnce(&mut WgpuRasterizer)) {
     let revision = r.artwork_revision;
     let pages = page_coordinates(PixelRect::full(frame.document_extent)).count();
@@ -323,17 +335,9 @@ fn assert_settled_with(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference
     r.set_preparation_wake(Arc::new(move||{if let Some(wake)=&forward {wake();}let _=signal.send(());}));
     let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
     let mut visits = 0;
-    'frames: for _ in 0..pages + 3 {
+    for _ in 0..pages + 3 {
         let navigator = r.navigator.revision;
-        loop {
-            r.poll_startup().unwrap();r.poll_pending(frame.view).unwrap();
-            match r.next_frame() {
-                layer_render::FrameDemand::Work=>break,
-                _ if r.settled()=>break 'frames,
-                _=>assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),
-                    "refinement needs a registered completion edge: {:?}",r.outstanding_terms()),
-            }
-        }
+        if !frame_demanded(r, frame.view, &woken, deadline, "refinement") {break;}
         assert!(visits < pages + 1, "refinement must finish within one visit per native page");
         r.wait_idle().unwrap();
         let published = !publication_pending(r);

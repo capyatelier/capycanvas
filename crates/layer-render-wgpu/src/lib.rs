@@ -3787,6 +3787,7 @@ impl WgpuRasterizer {
         struct Subscription<'a>(&'a WgpuRasterizer);
         impl Drop for Subscription<'_> {fn drop(&mut self) {self.0.clear_image_decode_waker();}}
         let _subscription=Subscription(self);
+        if let frame_demand::UnitWait::Input(frame_demand::Producer::Compile(needs),_)=&self.installation {needs.prepare(&self.compilation).await.map_err(GpuRasterError::Color)?;}
         std::future::poll_fn(|cx| {
             self.register_image_decode_waker(cx.waker());
             let waker=cx.waker().clone();

@@ -491,6 +491,12 @@ fn encode_prepared(r:&mut WgpuRasterizer,encoder:&mut crate::submission::Command
 ) -> Result<crate::source_access::RawTile, GpuRasterError> {
     r.source_tiles.get_mut().flush_retired(encoder);
     for pending in &read.pending {pending.set_prepared(Some(pixels.clone()));}
+    let compiling:Vec<_>=read.pending.iter().filter(|pending|!pending.recorded()).flat_map(|pending|std::iter::successors(Some(pending),|pending|pending.dependency()))
+        .filter_map(|pending|pending.pipeline(&r.scene_pipelines.source)).filter(|pipeline|!pipeline.ready()).cloned().collect();
+    if !r.compilation.require(&compiling,startup::VALIDATION) {
+        r.installation=crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Compile(Arc::new(crate::compile::Needs {render:compiling,..Default::default()})));
+        return Err(GpuRasterError::NotReady);
+    }
     if read.pending.iter().any(|pending|!pending.recorded()) && r.source_tiles.borrow().uploads_full(class) {Scene::submit_source_uploads(r,encoder,class)?;}
     inputs.track(encoder);
     if !read.encode(r,encoder,class)? {return Err(GpuRasterError::NotReady);}

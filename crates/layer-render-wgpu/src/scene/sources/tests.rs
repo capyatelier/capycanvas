@@ -1513,17 +1513,37 @@ fn background_uploads_cannot_take_the_upload_floor_reserved_for_visible_work() {
     }
 }
 
+fn hold_decoded_tile(r: &mut WgpuRasterizer, source: &Arc<SourceImage>, use_: SourceUse) {
+    use crate::object_image_mips::{PreparedImageWork, PreparedMipTile};
+    let space = r.device.working_space();
+    let pixels = crate::prepare_image_tile(source, [0, 0], space, &r.device.source_samples, None);
+    r.source_results.push_back((space, PreparedImageWork::Image(PreparedMipTile {
+        class: crate::residency::Class::Visible, use_, id: layer_core::authored::PortableId::random(), source: source.clone(), coordinate: [0, 0], pixels,
+    }), r.scene_tiers.ram.charge(0)));
+}
+
+#[test]
+fn a_decoded_result_whose_shader_is_still_compiling_asks_for_no_frames_until_it_can_install() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let source = scan_source(1, 32);
+    hold_decoded_tile(&mut r, &source, SourceUse::Exact);
+    let paused = r.hold_compiles();
+    let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    for _ in 0..2 { assert!(r.drain_image_decode(&mut encoder).unwrap().is_none(), "a tile whose shader is not compiled is not installed"); }
+    assert_eq!(r.source_results.len(), 1, "the tile is held for its installation");
+    assert!(!r.has_ready_decodes() && r.image_decode_waiting(), "a held tile reads as installable while its shader compiles: {:?}", r.outstanding_terms());
+    drop(paused);
+    pollster::block_on(r.await_image_decode()).unwrap();
+    assert!(r.drain_image_decode(&mut encoder).unwrap().is_some(), "the held tile installs once its shader compiles");
+    Scene::submit_chunk(&mut r, &mut encoder, "test installation").unwrap();
+}
+
 #[test]
 fn a_decoded_result_refused_display_room_is_awaited_until_a_release_lets_it_install() {
-    use crate::{object_image_mips::{PreparedImageWork, PreparedMipTile}, residency::Class};
     let (mut r, _wake) = upload_window_renderer(4 * NORMALIZED_PAGE_BYTES);
     pollster::block_on(r.compilation.prepare_all([&r.scene_pipelines.source.integer])).unwrap();
     let source = scan_source(1, 32);
-    let space = r.device.working_space();
-    let pixels = crate::prepare_image_tile(&source, [0, 0], space, &r.device.source_samples, None);
-    r.source_results.push_back((space, PreparedImageWork::Image(PreparedMipTile {
-        class: Class::Visible, use_: SourceUse::Native, id: layer_core::authored::PortableId::random(), source: source.clone(), coordinate: [0, 0], pixels,
-    }), r.scene_tiers.ram.charge(0)));
+    hold_decoded_tile(&mut r, &source, SourceUse::Native);
     let limit = r.scene_tiers.display.limit();
     r.scene_tiers.display.update_limit(0);
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());

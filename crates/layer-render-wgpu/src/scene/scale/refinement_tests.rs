@@ -724,17 +724,7 @@ fn finish_exact_refinement(r:&mut WgpuRasterizer,frame:FramePacket<'_>,woken:&st
     let (counts,deadline)=(crate::test_support::PassCounts::snapshot(),std::time::Instant::now()+READBACK_TIMEOUT);
     let mut audit=crate::frame_demand::DemandAudit::default();
     while woken.try_recv().is_ok() {}
-    loop {
-        r.poll_startup().unwrap();r.poll_pending(frame.view).unwrap();
-        match r.next_frame() {
-            layer_render::FrameDemand::Work=>{},
-            _ if r.settled()=>break,
-            _=>{
-                assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),
-                    "{context}: exact refinement waits without a wake: {:?}",r.outstanding_terms());
-                continue;
-            },
-        }
+    while frame_demanded(r,frame.view,woken,deadline,context) {
         assert!(std::time::Instant::now()<deadline,"{context}: exact refinement keeps demanding frames: {:?}",r.outstanding_terms());
         audit.begin(r);
         crate::test_support::submit_ready(r,frame).unwrap();r.wait_idle().unwrap();
@@ -1164,6 +1154,23 @@ fn refinement_makes_no_search_for_a_cell_still_owed_its_compose() {
 }
 
 #[test]
+fn a_cell_waits_for_its_own_shaders_after_another_cell_finds_its_shaders_ready() {
+    use crate::frame_demand::{Allowance,Input,Turn};
+    let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut scene=Scene::new(&r).unwrap();
+    let pipeline=r.scene_pipelines.scale.output(wgpu::TextureFormat::Rgba16Float).reduce_phased.clone();
+    let paused=r.hold_compiles();
+    assert!(!r.compilation.require([&pipeline],crate::startup::DOCUMENT));
+    scene.pending_pipelines.compute.push(pipeline.clone());
+    let wait=waiting_on(&scene,&r,0,&GpuRasterError::NotReady).unwrap();
+    scene.pending_pipelines=Default::default();
+    assert_eq!(wait.observe(&r),Turn::Sleep(Input::Compile));
+    drop(paused);
+    pollster::block_on(r.compilation.prepare_all([&pipeline])).unwrap();
+    assert_eq!(wait.observe(&r),Turn::Enter(Allowance::Fresh));
+}
+
+#[test]
 fn a_selected_layer_leaves_no_display_demand_that_its_frames_never_attempt() {
     for objects in [false,true] {
         let mut doc=document_at([1537,1025]);let extent=doc.composition().size;
@@ -1178,19 +1185,22 @@ fn a_selected_layer_leaves_no_display_demand_that_its_frames_never_attempt() {
         layer_render::CanvasRenderer::set_working_layer(&mut r,Some(ink));
         let mut frame=packet(doc.scene(),extent);frame.composite_all=false;
         frame.view=layer_render::ViewState {width_px:512,height_px:384,document_to_surface:[1.,0.,0.,1.,-256.,-128.]};
+        let (signal,woken)=std::sync::mpsc::channel();
+        r.set_preparation_wake(Arc::new(move||{let _=signal.send(());}));
         let mut audit=crate::frame_demand::DemandAudit::default();
         for evicted in [false,true] {
             if evicted {let cache=r.scale_display.as_ref().unwrap();evict_composite_pages(cache,&[cache.plan.bounds]);}
-            let mut settled=false;
-            for step in 0..256 {
+            let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
+            let settled=(0..256).any(|step| {
+                let context=format!("objects={objects}, evicted={evicted}, step={step}");
                 audit.begin(&r);
                 crate::test_support::submit_ready(&mut r,FramePacket {composite_all:step==0,..frame}).unwrap();
                 crate::test_support::complete(&r);
-                audit.end(&r,format_args!("objects={objects}, evicted={evicted}, step={step}"));
-                if r.next_frame()!=layer_render::FrameDemand::Work {settled=true;break;}
-            }
+                audit.end(&r,format_args!("{context}"));
+                !frame_demanded(&mut r,frame.view,&woken,deadline,context)
+            });
             assert!(r.scale_display.as_ref().is_some_and(|cache|cache.overview.is_some()),"the zoomed view keeps an overview");
-            assert!(settled,"objects={objects}, evicted={evicted}: the display settles with a selected layer between other layers");
+            assert!(settled,"objects={objects}, evicted={evicted}: the display settles with a selected layer between other layers: {:?}",r.outstanding_terms());
         }
     }
 }

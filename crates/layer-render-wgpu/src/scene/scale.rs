@@ -495,11 +495,11 @@ fn view_plan(packet: FramePacket<'_>, level: i32) -> Option<display_mips::Plan> 
 }
 
 pub(super) fn waiting_on(scene: &Scene, r: &WgpuRasterizer, declarations: u64, error: &GpuRasterError) -> Option<crate::frame_demand::UnitWait> {
-    use crate::frame_demand::{Allowance, Input, Producer, UnitWait};
+    use crate::frame_demand::{Allowance, Producer, UnitWait};
     match error {
         GpuRasterError::Waiting(waiting) => Some(UnitWait::parked(waiting.need().clone(), Allowance::Fresh)),
         GpuRasterError::NotPublished => Some(UnitWait::input(Producer::Declaration(declarations))),
-        _ if scene.compiling() => Some(UnitWait::input(Producer::Class(Input::Compile))),
+        _ if scene.compiling() => Some(UnitWait::input(Producer::Compile(Arc::new(scene.pending_pipelines.clone())))),
         _ => r.image_decode_waiting().then(|| UnitWait::input(Producer::decode(r))),
     }
 }
