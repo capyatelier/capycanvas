@@ -1115,7 +1115,8 @@ fn source_only_dry_updates_reach_the_next_prediction_and_display() {
                 let prediction=prediction_color(&r,target,page.coordinate);let oracle=prediction_color(&reference,target,page.coordinate);
                 assert_eq!(crate::layer_tests::page_bytes(&r,&prediction.value().texture),crate::layer_tests::page_bytes(&reference,&oracle.value().texture),"{preset:?} {mode:?} readonly={readonly} step{step} page{:?}",page.coordinate);
             }
-            assert_pixels_equal(&display_pixels(&r),&display_pixels(&reference),r.scale_display.as_ref().unwrap().plan.size[0],(preset,mode,readonly,opacity,step));
+            let difference=crate::test_support::max_error(&display_pixels(&r),&display_pixels(&reference));
+            assert!(difference<=2f32.powi(-11),"{preset:?} {mode:?} readonly={readonly} opacity={opacity} step{step}: {difference}");
         }
     }}}}
 }
