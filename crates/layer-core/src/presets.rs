@@ -172,13 +172,14 @@ pub enum DefaultBrushPreset {
     FineDaggerAirbrush = 138,
     BlottyInkFlooded = 139,
     Drafting4H = 140,
+    BlockEraser = 141,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 141] = [
-        Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
+    pub const ALL: [Self; 142] = [
+        Self::GPen, Self::Pencil, Self::Eraser, Self::BlockEraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
         Self::OpaqueGouache, Self::WatercolorWash, Self::LoadedOil, Self::PaletteKnife,
@@ -220,6 +221,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::DeepCharcoal | DefaultBrushPreset::LightCharcoal | DefaultBrushPreset::Chalk
         | DefaultBrushPreset::PastelBlock | DefaultBrushPreset::Crayon => crate::contact_presets::dry_brush(preset),
         DefaultBrushPreset::CharcoalPencil | DefaultBrushPreset::PastelPencil => crate::contact_presets::dry_pencil(preset),
+        DefaultBrushPreset::BlockEraser => crate::contact_presets::block_eraser(),
         DefaultBrushPreset::BristlePaintbrush => crate::contact_presets::bristle_paintbrush(),
         DefaultBrushPreset::GPen
         | DefaultBrushPreset::MaruPen
@@ -1313,9 +1315,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 141);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 142);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 141);
+        assert_eq!(unique.len(), 142);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [

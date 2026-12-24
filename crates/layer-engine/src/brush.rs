@@ -1690,6 +1690,8 @@ impl DabGenerator {
         let radius = self.last_contact.map_or(reference * 0.5, |dab| {
             if bristles {
                 dab.radii[0].max(dab.radii[1])
+            } else if brush.contact.is_some_and(|c| c.rectangular) {
+                0.0
             } else {
                 dab.radii[0].min(dab.radii[1])
             }

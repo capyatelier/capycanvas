@@ -605,6 +605,54 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
     }
 }
 
+#[test]
+fn a_block_eraser_stroke_clears_what_its_rectangle_passes_over() {
+    let radius = 60.;
+    let center = EXTENT.map(|side| side as f32 * 0.5);
+    let pressure = |t: f32| 0.3 + 0.7 * (t / 0.9).min(1.);
+    let at = |t: f32| [center[0] - 110. + 220. * t, center[1] - 45. + 90. * t];
+    for (aspect, angle, hardness, resized) in [(1., 0., 1., false), (2.4, 0., 1., false), (12., 0.4, 1., false), (2.4, -0.5, 0.3, false), (2.4, 0.3, 0.6, true)] {
+        let mut brush = BrushSnapshot { diameter: 2. * radius, aspect, angle_radians: angle, hardness, ..default_brush(DefaultBrushPreset::BlockEraser) };
+        brush.stabilization.strength = 0.;
+        if resized {
+            brush.mappings = std::sync::Arc::from([layer_core::BrushMapping::pressure_size()]);
+        }
+        let mut doc = paint_document(EXTENT, "block");
+        crate::layer_tests::placement::set_source(&mut doc, layer_core::color::source::rgba8_source(EXTENT, |_, _| [40, 40, 40, 255]));
+        let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+        doc.apply(select).unwrap();
+        let (mut input, mut e) = engine(doc, brush, EXTENT, true);
+        e.set_tool(layer_core::StrokeTool::Eraser);
+        settle(&mut e);
+        draw(&mut e, &mut input, &stroke(1, 41, |t| (at(t), if resized { pressure(t) } else { 1. })), 4);
+        let rgba = e.backend_mut().readback_srgb_rgba8().unwrap();
+        let erased = |x: f32, y: f32, t: f32| {
+            let scale = if resized { 0.15 + 0.85 * pressure(t) } else { 1. };
+            let half = [radius * scale, radius * scale / aspect];
+            let [dx, dy] = [x - at(t)[0], y - at(t)[1]];
+            let (sin, cos) = angle.sin_cos();
+            let gap = ((dx * cos + dy * sin).abs() - half[0]).max((dy * cos - dx * sin).abs() - half[1]);
+            (0.5 - gap) / (0.5 + ((1. - hardness) * half[1]).max(1.))
+        };
+        let most_erased = |x: f32, y: f32| {
+            let (mut from, mut to) = (0., 1.);
+            for _ in 0..30 {
+                let third = (to - from) / 3.;
+                if erased(x, y, from + third) < erased(x, y, to - third) { from += third; } else { to -= third; }
+            }
+            let depth = erased(x, y, (from + to) * 0.5).clamp(0., 1.);
+            depth * depth * (3. - 2. * depth)
+        };
+        for y in (0..EXTENT[1]).step_by(4) {
+            for x in (0..EXTENT[0]).step_by(4) {
+                let kept = f32::from(rgba[((y * EXTENT[0] + x) * 4 + 3) as usize]) / 255.;
+                let expected = 1. - most_erased(x as f32 + 0.5, y as f32 + 0.5);
+                assert!((kept - expected).abs() < 0.08, "proportion {aspect}, angle {angle}, hardness {hardness}, resized {resized}: ({x}, {y}) keeps {kept}, expected {expected}");
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {

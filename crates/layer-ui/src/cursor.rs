@@ -206,7 +206,7 @@ impl Cursor {
     pub fn view<R: CanvasRenderer>(
         renderer: &R,
         tip: &BrushTip,
-        corner: f32,
+        corner: Option<f32>,
         dabs: &[Dab],
         camera: &Camera,
         scale: f32,
@@ -275,7 +275,7 @@ impl Cursor {
                 b * dab.center.x + d * dab.center.y + ty,
             ];
             let [a, b, c, d, tx, ty] = transform;
-            if corner > 0. {
+            if let Some(corner) = corner {
                 let rim = corner * dab.radii[0].min(dab.radii[1]);
                 let x = 1. - rim / dab.radii[0].max(0.005);
                 let y = 1. - rim / dab.radii[1].max(0.005);

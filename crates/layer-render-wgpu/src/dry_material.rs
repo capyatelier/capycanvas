@@ -32,6 +32,7 @@ pub(super) fn display_set(coordinate: [u32; 2], sets: usize) -> usize {
     (coordinate[0] as usize % 4 + 4 * (coordinate[1] as usize % 2)) % sets
 }
 pub(super) const BREAKUP: u32 = 1 << 17;
+pub(super) const RECTANGULAR: u32 = 1 << 18;
 pub(super) const AGGREGATE: u32 = 8192;
 pub(super) const FINE_TIP: u32 = 16384;
 pub(super) const COMPLETION: u32 = 65536;
@@ -371,6 +372,7 @@ pub(super) fn contact_flags(contact: Option<layer_core::BrushContact>) -> u32 {
         | (u32::from(c.dry.is_some_and(|d|d.poses.iter().any(|p|p.relief[2]>0.000001))) << 11)
         | (u32::from(c.dry.is_some_and(|d|d.corner>0.)) << 12)
         | (u32::from(c.dry.is_some_and(|d|d.relief_offset!=0.)) << 15)
+        | if c.rectangular { RECTANGULAR } else { 0 }
 }
 
 fn style_entry() -> wgpu::BindGroupLayoutEntry {
@@ -444,7 +446,7 @@ fn variant_flags() -> std::collections::BTreeSet<u32> {
         }
     }
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 4096 == 0).map(|f| f | 32768));
-    flags.extend(flags.clone().into_iter().filter(|f| f & 1 != 0 && f & 64 == 0 && f & 512 == 0).map(|f| f | BREAKUP));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 1 != 0 && f & (64 | 512 | RECTANGULAR) == 0).map(|f| f | BREAKUP));
     flags.extend(flags.clone().into_iter().filter(|f| f & 512 != 0).map(|f| f | 1024));
     flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | AGGREGATE));
@@ -1861,11 +1863,11 @@ mod tests {
     fn contact_presets_keep_the_specialized_variant_set_bounded() {
         assert_eq!(
             preset_contact_flags().into_iter().collect::<Vec<_>>(),
-            vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x2f, 0x35, 0x101, 0x203, 0x843, 0x1043, 0x1843, 0x8843]
+            vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x2f, 0x35, 0x101, 0x203, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
         );
-        assert_eq!(variant_flags().len(), 148);
-        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Multiply).count(), 104);
-        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Other).count(), 104);
+        assert_eq!(variant_flags().len(), 150);
+        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Multiply).count(), 106);
+        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Other).count(), 106);
 
         let quartic_flags = contact_flags(layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil).contact);
         assert_ne!(quartic_flags & 2048, 0);

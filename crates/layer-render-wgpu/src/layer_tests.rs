@@ -633,8 +633,8 @@ fn small_swept_contact_preview_matches_commit_and_preserves_distant_pixels() {
         }).unwrap();
     };
     for preset in layer_core::CONTACT_BRUSH_PRESETS {
-        use layer_core::DefaultBrushPreset::{Eraser, HardEraser, SoftEraser};
-        let erases = matches!(preset, Eraser | HardEraser | SoftEraser);
+        use layer_core::DefaultBrushPreset::{BlockEraser, Eraser, HardEraser, SoftEraser};
+        let erases = matches!(preset, Eraser | BlockEraser | HardEraser | SoftEraser);
         let (base_color, ink_color) = if erases { ([0.7, 0.1, 0.2, 1.], [0., 0., 0., 1.]) } else { ([0.7, 0.1, 0.2, 0.8], [0.1, 0.3, 0.8, 0.7]) };
         let mut base = dab(base_color);
         base.center = Point { x: 512., y: 512. };

@@ -1620,6 +1620,7 @@ impl BrushSnapshot {
 
     pub fn supports_contact_breakup(&self) -> bool {
         self.plain_dry_ink_contact()
+            && !self.contact.is_some_and(|contact| contact.rectangular)
             && self.shape.amplitude_law == AmplitudeLaw::Symmetric
             && self.stabilization.filter != InputFilter::Ordered
     }

@@ -166,6 +166,9 @@ pub struct BrushContact {
     /// stamp's does, instead of along a smooth curve.
     #[serde(default)]
     pub linear_edge: bool,
+    /// The contact is a rectangle instead of an ellipse.
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "std::ops::Not::not")]
+    pub rectangular: bool,
     #[serde(default = "crate::default_one", deserialize_with = "crate::deserialize_or_one")]
     pub ridge: f32,
     #[serde(default = "crate::default_one", deserialize_with = "crate::deserialize_or_one")]
@@ -191,6 +194,7 @@ impl Default for BrushContact {
             pooling: 0.0,
             depletion: 0.0,
             linear_edge: false,
+            rectangular: false,
             ridge: 1.0,
             hair_drag: 1.0,
             breakup: 0.0,
@@ -200,6 +204,11 @@ impl Default for BrushContact {
 }
 
 impl BrushContact {
+    /// How far a flat-sided contact's corners are cut, as a share of its short side.
+    pub fn corner(&self) -> Option<f32> {
+        self.dry.map_or(self.rectangular.then_some(0.0), |dry| (dry.corner > 0.0).then_some(dry.corner))
+    }
+
     pub fn resolved_edge_scale(&self, diameter: f32) -> f32 {
         if self.edge_relative > 0.0 {
             (self.edge_relative * diameter).max(MIN_BLOT_SIZE)
@@ -245,7 +254,8 @@ impl BrushContact {
             || !(0.0..=4.0).contains(&self.hair_drag)
             || !self.breakup_speed.is_finite()
             || !(MIN_BREAKUP_SPEED..=MAX_BREAKUP_SPEED).contains(&self.breakup_speed)
-            || (self.breakup > 0.0 && (self.dry.is_some() || self.bristles.is_some()))
+            || (self.breakup > 0.0 && (self.dry.is_some() || self.bristles.is_some() || self.rectangular))
+            || (self.rectangular && (self.dry.is_some() || self.bristles.is_some()))
         {
             return Err(BrushError::InvalidAdvanced);
         }
@@ -257,6 +267,18 @@ impl BrushContact {
 mod tests {
     use super::*;
     use crate::DefaultBrushPreset;
+
+    #[test]
+    fn a_rectangular_contact_is_saved_only_where_it_is_used_and_stands_alone() {
+        let plain = BrushContact::default();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("rectangular"));
+        let block = crate::default_brush(DefaultBrushPreset::BlockEraser);
+        block.validate().unwrap();
+        let contact = block.contact.unwrap();
+        assert_eq!(serde_json::from_str::<BrushContact>(&serde_json::to_string(&contact).unwrap()).unwrap(), contact);
+        assert!(BrushContact { breakup: 0.5, ..contact }.validate().is_err());
+        assert!(BrushContact { dry: crate::default_brush(DefaultBrushPreset::PastelBlock).contact.unwrap().dry, ..contact }.validate().is_err());
+    }
 
     #[test]
     fn blotty_pen_blots_follow_its_size_and_other_edges_stay_in_pixels() {

@@ -22,6 +22,7 @@ brush-preset-dry-scumble = Sapuan Kering
 brush-preset-dual-texture = Tekstur Ganda
 
 brush-preset-eraser = Penghapus
+brush-preset-block-eraser = Penghapus Balok
 brush-preset-hard-eraser = Penghapus Keras
 brush-preset-soft-eraser = Penghapus Lembut
 
@@ -493,6 +494,7 @@ brush-settings-section-color = Warna
 brush-settings-section-pen = Dinamika
 brush-settings-input-stroke-random = Acak per goresan
 brush-settings-roundness = Kebulatan
+brush-settings-thickness = Ketebalan
 brush-settings-squash-direction = Arah pemipihan
 brush-settings-squash-across = Melintang
 brush-settings-squash-along = Membujur
@@ -610,6 +612,7 @@ tool-setting-about-strength = Seberapa kuat setiap tapukan melengkungkan gambar.
 tool-setting-about-opacity = Membatasi seberapa pekat satu goresan bisa menjadi.
 tool-setting-about-hardness = Seberapa tajam tepi ujung kuas; nilai rendah membuatnya lembut.
 tool-setting-about-roundness = Memipihkan ujung kuas menjadi oval.
+tool-setting-about-thickness = Ketebalan ujung kuas dibandingkan dengan panjangnya.
 tool-setting-about-spacing = Jarak antar tapukan, sebagai bagian dari ukuran kuas.
 tool-setting-about-spacing-jitter = Membuat jarak antar tapukan tidak rata.
 tool-setting-about-count = Berapa banyak tapukan di setiap titik sepanjang goresan.

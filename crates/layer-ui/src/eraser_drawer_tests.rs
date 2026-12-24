@@ -144,30 +144,30 @@ fn eraser_drawer_save_and_restore_preserves_same_brush_draw_and_erase_and_legacy
 #[test]
 fn eraser_drawer_restore_keeps_exact_active_eraser_separate_from_remembered_and_handles_wrong_type() {
     let eraser = DefaultBrushPreset::Eraser as u32;
-    let hard = DefaultBrushPreset::HardEraser as u32;
+    let block = DefaultBrushPreset::BlockEraser as u32;
     let charcoal = DefaultBrushPreset::Charcoal as u32;
     let loc = Localizer::shared(UiLanguage::English);
 
     let mut s = session(Platform::Gtk);
     adopt_preset(&mut s, WorkspacePreset::Illustrator);
-    s.dispatch(UiAction::SelectBrush { id: hard }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: block }).unwrap();
     adopt_preset(&mut s, WorkspacePreset::Painter);
     s.dispatch(UiAction::SelectEraserBrush { id: charcoal }).unwrap();
     assert_eq!(s.tools.eraser, Some(charcoal));
 
     adopt_preset(&mut s, WorkspacePreset::Illustrator);
-    assert_eq!(s.state().brush.preset, hard);
+    assert_eq!(s.state().brush.preset, block);
     assert_eq!(s.state().brush.tool, Tool::Eraser);
     assert_eq!(s.tools.eraser, Some(charcoal));
 
     let saved = s.editing_state();
     assert_eq!(saved.preset, eraser);
-    assert_eq!(saved.eraser_active, Some(hard));
+    assert_eq!(saved.eraser_active, Some(block));
     assert_eq!(saved.tools.eraser, Some(charcoal));
 
     let mut restored = session(Platform::Gtk);
     restored.restore_editing(EditingState::restore(&serde_json::to_string(&saved).unwrap(), &loc)).unwrap();
-    assert_eq!(restored.state().brush.preset, hard);
+    assert_eq!(restored.state().brush.preset, block);
     assert_eq!(restored.state().brush.tool, Tool::Eraser);
     assert_eq!(restored.tools.eraser, Some(charcoal));
 
@@ -566,36 +566,36 @@ fn eraser_drawer_vector_layer_exposes_and_switches_all_three_vector_eraser_modes
 }
 
 #[test]
-fn eraser_drawer_hard_and_soft_presets_and_native_pick_update_remembered_eraser() {
+fn eraser_drawer_block_and_soft_presets_and_native_pick_update_remembered_eraser() {
     use crate::brush_library::{ResolvedLibrary, SetKey};
 
     let eraser = DefaultBrushPreset::Eraser as u32;
-    let hard = DefaultBrushPreset::HardEraser as u32;
+    let block = DefaultBrushPreset::BlockEraser as u32;
     let soft = DefaultBrushPreset::SoftEraser as u32;
     let charcoal = DefaultBrushPreset::Charcoal as u32;
-    assert_eq!((hard, soft), (201, 202));
+    assert_eq!((block, soft), (141, 202));
 
-    for preset in [DefaultBrushPreset::HardEraser, DefaultBrushPreset::SoftEraser] {
+    for preset in [DefaultBrushPreset::BlockEraser, DefaultBrushPreset::SoftEraser] {
         layer_core::default_brush(preset).validate().unwrap();
     }
 
     let mut s = session(Platform::Gtk);
     adopt_preset(&mut s, WorkspacePreset::Painter);
     let resolved = ResolvedLibrary::of(&s.tools);
-    assert_eq!(resolved.brushes_of(SetKey::Builtin(ToolGroup::Eraser)), &[eraser, hard, soft]);
+    assert_eq!(resolved.brushes_of(SetKey::Builtin(ToolGroup::Eraser)), &[eraser, block, soft]);
 
     s.dispatch(UiAction::SelectEraserBrush { id: charcoal }).unwrap();
     assert_eq!(s.tools.eraser, Some(charcoal));
 
-    s.dispatch(UiAction::SelectBrush { id: hard }).unwrap();
-    assert_eq!(s.state().brush.preset, hard);
+    s.dispatch(UiAction::SelectBrush { id: block }).unwrap();
+    assert_eq!(s.state().brush.preset, block);
     assert_eq!(s.state().brush.tool, Tool::Eraser);
-    assert_eq!(s.tools.eraser, Some(hard));
+    assert_eq!(s.tools.eraser, Some(block));
 
     s.dispatch(UiAction::SelectBrush { id: charcoal }).unwrap();
     assert_eq!(s.state().brush.tool, Tool::Pencil);
     invoke(&mut s, CommandId::Eraser);
-    assert_eq!(s.state().brush.preset, hard);
+    assert_eq!(s.state().brush.preset, block);
     assert_eq!(s.state().brush.tool, Tool::Eraser);
 
     s.dispatch(UiAction::SelectBrush { id: soft }).unwrap();
@@ -607,7 +607,7 @@ fn eraser_drawer_hard_and_soft_presets_and_native_pick_update_remembered_eraser(
 #[test]
 fn eraser_drawer_layout_choice_separates_sketch_from_paint_and_photo_and_resolves_on_switch() {
     let eraser = DefaultBrushPreset::Eraser as u32;
-    let hard = DefaultBrushPreset::HardEraser as u32;
+    let block = DefaultBrushPreset::BlockEraser as u32;
     let charcoal = DefaultBrushPreset::Charcoal as u32;
 
     let mut s = session(Platform::Gtk);
@@ -651,13 +651,13 @@ fn eraser_drawer_layout_choice_separates_sketch_from_paint_and_photo_and_resolve
     assert_eq!(s.state().brush.preset, eraser);
     assert_eq!(s.state().brush.tool, Tool::Eraser);
 
-    s.dispatch(UiAction::SelectBrush { id: hard }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: block }).unwrap();
     adopt_preset(&mut s, WorkspacePreset::Painter);
     s.dispatch(UiAction::SelectEraserBrush { id: charcoal }).unwrap();
 
     adopt_preset(&mut s, WorkspacePreset::Photographer);
     assert!(!s.state().workspace.layout.fixed_settings());
-    assert_eq!(s.state().brush.preset, hard);
+    assert_eq!(s.state().brush.preset, block);
     assert_eq!(s.state().brush.tool, Tool::Eraser);
     assert_eq!(s.tools.eraser, Some(charcoal));
 
@@ -673,7 +673,7 @@ fn eraser_drawer_layout_choice_separates_sketch_from_paint_and_photo_and_resolve
 #[test]
 fn eraser_drawer_sketch_paint_photo_sketch_restores_remembered_eraser_keeps_paint_pick_and_restart_exact() {
     let eraser = DefaultBrushPreset::Eraser as u32;
-    let hard = DefaultBrushPreset::HardEraser as u32;
+    let block = DefaultBrushPreset::BlockEraser as u32;
     let soft = DefaultBrushPreset::SoftEraser as u32;
     let charcoal = DefaultBrushPreset::Charcoal as u32;
     let loc = Localizer::shared(UiLanguage::English);
@@ -727,18 +727,18 @@ fn eraser_drawer_sketch_paint_photo_sketch_restores_remembered_eraser_keeps_pain
     assert_eq!(s.state().brush.tool, Tool::Eraser);
     assert!((s.state().brush.diameter - 75.0).abs() < 1e-3);
 
-    s.dispatch(UiAction::SelectBrush { id: hard }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: block }).unwrap();
     adopt_preset(&mut s, WorkspacePreset::Painter);
     s.dispatch(UiAction::SelectEraserBrush { id: charcoal }).unwrap();
     adopt_preset(&mut s, WorkspacePreset::Illustrator);
-    assert_eq!(s.state().brush.preset, hard);
+    assert_eq!(s.state().brush.preset, block);
     assert_eq!(s.tools.eraser, Some(charcoal));
     let saved = s.editing_state();
 
     let mut restarted = session(Platform::Gtk);
     restarted.restore_editing(EditingState::restore(&serde_json::to_string(&saved).unwrap(), &loc)).unwrap();
     adopt_preset(&mut restarted, WorkspacePreset::Painter);
-    assert_eq!(restarted.state().brush.preset, hard);
+    assert_eq!(restarted.state().brush.preset, block);
     assert_eq!(restarted.state().brush.tool, Tool::Eraser);
     assert_eq!(restarted.tools.eraser, Some(charcoal));
 }

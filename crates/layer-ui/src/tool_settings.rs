@@ -822,12 +822,20 @@ fn set_angle_follow(brush: &mut BrushSnapshot, value: u8) -> bool {
     true
 }
 
-fn get_roundness(brush: &BrushSnapshot) -> Option<f32> {
+fn is_rectangular(brush: &BrushSnapshot) -> bool {
+    brush.contact.is_some_and(|contact| contact.rectangular)
+}
+
+fn tip_proportion() -> NumericControl {
+    NumericControl { min: 0.02, soft_min: 0.05, max: 1.0, soft_max: 1.0, ..NumericControl::percent() }
+}
+
+fn get_proportion(brush: &BrushSnapshot) -> Option<f32> {
     has_aspect(brush).then(|| if brush.aspect > 1.0 { 1.0 / brush.aspect } else { brush.aspect })
 }
 
-fn set_roundness(brush: &mut BrushSnapshot, value: f32) -> bool {
-    let Some(current) = get_roundness(brush) else { return false };
+fn set_proportion(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let Some(current) = get_proportion(brush) else { return false };
     if (value - current).abs() <= f32::EPSILON {
         return true;
     }
@@ -1168,6 +1176,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "watercolor_strength"
             | "hardness"
             | "roundness"
+            | "thickness"
             | "angle"
             | "spacing"
             | "spacing_jitter"
@@ -1253,6 +1262,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "opacity" => MessageId::TOOL_SETTING_ABOUT_OPACITY,
         "hardness" => MessageId::TOOL_SETTING_ABOUT_HARDNESS,
         "roundness" => MessageId::TOOL_SETTING_ABOUT_ROUNDNESS,
+        "thickness" => MessageId::TOOL_SETTING_ABOUT_THICKNESS,
         "spacing" => MessageId::TOOL_SETTING_ABOUT_SPACING,
         "spacing_jitter" => MessageId::TOOL_SETTING_ABOUT_SPACING_JITTER,
         "count" => MessageId::TOOL_SETTING_ABOUT_COUNT,
@@ -1735,9 +1745,17 @@ const DEFINITIONS: &[Definition] = &[
         "roundness",
         MessageId::BRUSH_SETTINGS_ROUNDNESS,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        || NumericControl { min: 0.02, soft_min: 0.05, max: 1.0, soft_max: 1.0, ..NumericControl::percent() },
-        get_roundness,
-        set_roundness,
+        tip_proportion,
+        |b| (!is_rectangular(b)).then(|| get_proportion(b)).flatten(),
+        set_proportion,
+    ).editor().neutral(1.0),
+    Definition::custom(
+        "thickness",
+        MessageId::BRUSH_SETTINGS_THICKNESS,
+        Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        tip_proportion,
+        |b| is_rectangular(b).then(|| get_proportion(b)).flatten(),
+        set_proportion,
     ).editor().neutral(1.0),
     Definition::field(
         "spacing",
@@ -2107,7 +2125,7 @@ pub fn shapes_taper(id: &str) -> bool {
 }
 
 pub fn shapes_dab(id: &str) -> bool {
-    matches!(id, "size" | "flow" | "strength" | "watercolor_strength" | "opacity" | "hardness" | "roundness" | "angle" | "grain_depth" | "material_hardness" | "bristle_scale" | "bristle_load")
+    matches!(id, "size" | "flow" | "strength" | "watercolor_strength" | "opacity" | "hardness" | "roundness" | "thickness" | "angle" | "grain_depth" | "material_hardness" | "bristle_scale" | "bristle_load")
 }
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {

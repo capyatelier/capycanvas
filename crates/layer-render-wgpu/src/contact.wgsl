@@ -7,6 +7,69 @@ fn contact_box_limit(local: vec2<f32>, axes: vec2<f32>, boundary: f32) -> f32 {
     return clamp(0.5 - max(outside.x, outside.y), 0.0, 1.0);
 }
 
+fn rectangular_contact() -> bool {
+    return contact_feature(262144u, style.contact_d.z > 0.5);
+}
+
+fn across(direction: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(-direction.y, direction.x);
+}
+
+struct SoftRectangle { half: vec2<f32>, ramp: f32 }
+
+fn soft_rectangle(axes: vec2<f32>, softness: f32, boundary: f32) -> SoftRectangle {
+    let short_side = min(axes.x, axes.y);
+    return SoftRectangle(axes + 0.5 + (boundary - 1.0) * short_side, 0.5 + max(softness * short_side, 1.0));
+}
+
+fn rectangle_depth(rectangle: SoftRectangle, normal: vec2<f32>, point: vec2<f32>) -> f32 {
+    return (dot(abs(normal), rectangle.half) - dot(normal, point)) / ((abs(normal.x) + abs(normal.y)) * rectangle.ramp);
+}
+
+struct RectangleHull { end: SoftRectangle, start: SoftRectangle, point: vec2<f32>, travel: vec2<f32>, turn: vec2<f32> }
+
+fn hull_depth(hull: RectangleHull, normal: vec2<f32>) -> f32 {
+    return max(rectangle_depth(hull.end, normal, hull.point),
+        rectangle_depth(hull.start, rotate(normal, hull.turn.x, -hull.turn.y), rotate(hull.point + hull.travel, hull.turn.x, -hull.turn.y)));
+}
+
+fn middle_corner(rectangle: SoftRectangle, normal: vec2<f32>) -> vec2<f32> {
+    let middle = max(rectangle.half - 0.5 * rectangle.ramp, vec2<f32>(0.0));
+    return select(-middle, middle, normal >= vec2<f32>(0.0));
+}
+
+fn hull_side(hull: RectangleHull, side: vec2<f32>) -> vec2<f32> {
+    var normal = side;
+    for (var i = 0; i < 2; i += 1) {
+        let start_corner = middle_corner(hull.start, rotate(normal, hull.turn.x, -hull.turn.y));
+        let edge = across(hull.travel + middle_corner(hull.end, normal) - rotate(start_corner, hull.turn.x, hull.turn.y));
+        if dot(edge, edge) <= 0.000001 { return normal; }
+        normal = edge * select(-1.0, 1.0, dot(edge, side) >= 0.0);
+    }
+    return normal;
+}
+
+fn swept_rectangle_depth(end: SoftRectangle, start: SoftRectangle, offset: vec2<f32>, motion: vec2<f32>, orientation: vec2<f32>, start_orientation: vec2<f32>) -> f32 {
+    let point = rotate(offset, orientation.x, -orientation.y);
+    let travel = rotate(motion, orientation.x, -orientation.y);
+    let moving = abs(travel.x) + abs(travel.y) > 0.001;
+    let turned = any(start_orientation != orientation);
+    if !turned && all(start.half == end.half) {
+        let faces = (end.half + abs(travel) * 0.5 - abs(point + travel * 0.5)) / end.ramp;
+        let depth = min(faces.x, faces.y);
+        if !moving { return depth; }
+        return min(depth, min(rectangle_depth(end, across(travel), point), rectangle_depth(end, -across(travel), point)));
+    }
+    let hull = RectangleHull(end, start, point, travel, rotate(start_orientation, orientation.x, -orientation.y));
+    var depth = 1.0;
+    for (var way = -1.0; way < 2.0; way += 2.0) {
+        depth = min(depth, min(hull_depth(hull, vec2<f32>(way, 0.0)), hull_depth(hull, vec2<f32>(0.0, way))));
+        if turned { depth = min(depth, min(hull_depth(hull, hull.turn * way), hull_depth(hull, across(hull.turn) * way))); }
+        if moving { depth = min(depth, hull_depth(hull, hull_side(hull, across(travel) * way))); }
+    }
+    return depth;
+}
+
 fn strand_line(column: f32, along: f32) -> f32 {
     let shifted = along + contact_hash(vec2<f32>(column, -1.0));
     let cell = floor(shifted);
@@ -107,7 +170,7 @@ fn evolving_contact_prepared(
     }
     let local = rotate(world - mix(start, center, progress), orientation.x, -orientation.y) / axes;
     let radius = length(local);
-    if radius > CONTACT_REACH { return vec2<f32>(0.0); }
+    if !rectangular_contact() && radius > CONTACT_REACH { return vec2<f32>(0.0); }
     let input = mix(previous_sensors, sensors, progress);
     let pressure = clamp(input.x, 0.0, 1.0);
     let start_pressure = clamp(previous_sensors.x, 0.0, 1.0);
@@ -124,12 +187,22 @@ fn evolving_contact_prepared(
     let edge_aa = vec2<f32>(aa, contact_edge_aa(start_local, start_axes, start_radius));
     if relative_blots() { boundaries = blots_within_reach(boundaries, edge_aa); }
     let boundary = boundaries.x;
-    let feather = max(vec2<f32>(edge_softness(hardness, axes), edge_softness(hardness, start_axes)), edge_aa);
+    let softness = vec2<f32>(edge_softness(hardness, axes), edge_softness(hardness, start_axes));
+    let feather = max(softness, edge_aa);
     var edge = 1.0 - smoothstep(boundaries - feather, boundaries + edge_aa * 0.5, radii_from);
     if contact_feature(256u, style.contact_c.w > 0.5) {
         edge = clamp((boundaries - radii_from) / feather, vec2<f32>(0.0), vec2<f32>(1.0));
     }
-    edge = min(edge, vec2<f32>(contact_box_limit(local, axes, boundary), contact_box_limit(start_local, start_axes, boundaries.y)));
+    if rectangular_contact() {
+        let end_rectangle = soft_rectangle(max(radii, vec2<f32>(0.005)), edge_softness(hardness, radii), boundary);
+        let start_rectangle = soft_rectangle(start_axes, softness.y, boundaries.y);
+        let start_faces = (start_rectangle.half - abs(start_local) * start_axes) / start_rectangle.ramp;
+        edge = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), vec2<f32>(
+            swept_rectangle_depth(end_rectangle, start_rectangle, world - center, motion, rotation, start_orientation),
+            min(start_faces.x, start_faces.y)));
+    } else {
+        edge = min(edge, vec2<f32>(contact_box_limit(local, axes, boundary), contact_box_limit(start_local, start_axes, boundaries.y)));
+    }
     var coverage = vec2<f32>(edge.x, select(0.0, edge.y, contact_uniform() && distance2 > 0.000001));
     if !contact_uniform() {
         var integral_motion = nib_motion;

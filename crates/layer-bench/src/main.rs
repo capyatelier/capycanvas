@@ -425,7 +425,7 @@ impl Canvas {
             ..snapshot.stabilization
         };
         self.engine.set_brush(snapshot).map_err(|e| e.to_string())?;
-        self.engine.set_tool(if matches!(brush.preset, Preset::Eraser | Preset::HardEraser | Preset::SoftEraser) {
+        self.engine.set_tool(if matches!(brush.preset, Preset::Eraser | Preset::BlockEraser | Preset::HardEraser | Preset::SoftEraser) {
             StrokeTool::Eraser
         } else {
             StrokeTool::Brush

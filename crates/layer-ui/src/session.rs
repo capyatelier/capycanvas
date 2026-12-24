@@ -1291,7 +1291,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         cursor::Cursor::view(
             self.engine.backend(),
             if selection_brush { &layer_core::BrushTip::AnalyticEllipse } else { &self.engine.brush().tip },
-            if selection_brush { 0. } else { self.engine.brush().contact.and_then(|c|c.dry).map_or(0.,|d|d.corner) },
+            if selection_brush { None } else { self.engine.brush().contact.and_then(|contact| contact.corner()) },
             &dabs,
             &self.state.camera,
             scale,

@@ -1660,6 +1660,7 @@ simple brushes retain unqualified rows.
 | Chalk (6) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
 | Crayon (43) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
 | Eraser (3) | Simple | 2048 px | 7.1 updates/s (7.0–7.2); gap p99 174.5 ms | 1536 px unmeasured |
+| Block Eraser (141) | Simple | 1536 px | 48.1 fresh updates/s (47.7–48.6); gap p99 32.0 ms. The Hard Eraser it replaces: 27.6 (27.1–27.8); gap p99 49.6 ms (2026-12-24, 2.4:1 tip, photo at Fit, 240 Hz pen, pressure 1) | **Not met** |
 | Airbrush (5) | Simple | 2048 px | 9.7 updates/s (9.7–9.9); gap p99 135.9 ms | 1536 px unmeasured |
 | Marker (7) | Complex | 1024 px | 8.74 updates/s (8.58–9.09); gap p99 297.8 ms | **Not met** |
 | Blotty Pen (33) | Complex | 1024 px | 20.1 updates/s (19.9–20.2); gap p99 90.2 ms | **Not met** |

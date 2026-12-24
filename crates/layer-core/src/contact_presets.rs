@@ -3,7 +3,7 @@ use crate::stamp_presets::{flow, pressure, size, speed};
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 41] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 42] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -39,6 +39,7 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 41] = [
     DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::LeanOilWash,
+    DefaultBrushPreset::BlockEraser,
     DefaultBrushPreset::HardEraser,
     DefaultBrushPreset::PermanentFineMarker,
     DefaultBrushPreset::CharcoalPencil,
@@ -495,6 +496,21 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     }
     brush.contact = Some(model);
     brush
+}
+
+pub(crate) fn block_eraser() -> BrushSnapshot {
+    BrushSnapshot {
+        diameter: 140.0,
+        color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
+        hardness: 1.0,
+        flow: 1.0,
+        aspect: 2.5,
+        seed: 0x424c_4f43,
+        contact: Some(BrushContact { rectangular: true, ..Default::default() }),
+        rendering: BrushRendering { accumulation: BrushAccumulation::Uniform, ..Default::default() },
+        mappings: Arc::from([]),
+        ..Default::default()
+    }
 }
 
 pub(crate) fn dry_pencil(preset: DefaultBrushPreset) -> BrushSnapshot {

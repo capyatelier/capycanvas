@@ -753,6 +753,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "smoothing_strength" | "pressure_smoothing" => "edge-smooth",
         "hardness" | "watercolor_edge_softness" | "selection_brush_hardness" => "hardness",
         "roundness" => "ellipse",
+        "thickness" => "rectangle",
         "material_hardness" => "material-hardness",
         "edge_roughness" => "ink",
         "spacing" | "spacing_jitter" => "brush-spacing",

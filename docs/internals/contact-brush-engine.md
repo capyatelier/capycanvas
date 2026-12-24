@@ -382,6 +382,13 @@ The [Bristle Paintbrush](../development/bristle-paintbrush.md) retains its hair 
 and paint-loading evaluator. These responses are distinct from solid dry-media
 relief; a textured paintbrush is not classified as dry pigment by its texture alone.
 
+`BrushContact::rectangular` sweeps a rectangle instead of an ellipse, for the Block
+Eraser. Coverage follows depth measured along the rectangle's own axes: the
+rectangle shrunk by any amount sweeps the hull of its two ends, so consecutive
+spans meet without notches at every softness. Thickness changes the rectangle's
+short side and costs nothing extra per pixel. Its path keeps bends to a quarter
+pixel, because square corners don't hide the facets that round tips do.
+
 ## Verification
 
 The renderer's `dry_media` integration suite compares elliptical and beveled-block

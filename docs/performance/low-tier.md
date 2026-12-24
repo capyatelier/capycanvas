@@ -2656,6 +2656,7 @@ Marker, Paintbrush, Textured Flat, Dry Scumble and Transparent Glaze were measur
 | Chalk (6) | Simple | 1024 px | 40° writing pose: 30.40–30.76 fresh updates/s; fresh gap p99 ≤213.87 ms | **Not met**; [physical tilt](#physical-tilt-response) |
 | Crayon (43) | Simple | 1024 px | 40° writing pose: 63.87–65.25 fresh updates/s; fresh gap p99 ≤35.63 ms | **Not met**; [physical tilt](#physical-tilt-response) |
 | Eraser (3) | Simple | 1024 px | 29.9 fresh updates/s (29.71–29.95); completion gap p99 44.67–45.06 ms | **Not met** |
+| Block Eraser (141) | Simple | 1024 px | 58.4 fresh updates/s (58.2–58.6); gap p99 22.9 ms. The Hard Eraser it replaces: 41.0 (40.5–41.3); gap p99 32.7 ms (2026-12-24, 2.4:1 tip, 4248 × 2832 photo at Fit, 240 Hz pen, pressure 1; one repeat had 10 of 721 pen samples sent over 2 ms late) | **Not met** |
 | Airbrush (5) | Simple | 1024 px | 18.12 → 20.87 completed and fresh updates/s; worst per-stroke completion and fresh gap p99 119.27 → 67.28 ms (2026-11-29, `b2e95db87` → `72e7f4930`, ABBA, 12 MP at Fit) | **Not met on either build** |
 | Marker (7) | Complex | 1024 px | 2.05 updates/s (1.90–2.20); gap p99 706.2 ms | **Not met** |
 | Blotty Pen (33), 46 px | Complex | 46 px | 160.81 → 160.73 completed and fresh updates/s; completed gap p99 11.93 → 10.71 ms (2026-12-21, `e613802c2e` → `9b3f1723a0`, ABBA, 4248 × 2832 photo at Fit, 240 Hz pen, pressure 1, tilt 50°) | **Met** on both builds |

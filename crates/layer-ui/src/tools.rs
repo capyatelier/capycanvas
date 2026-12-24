@@ -149,7 +149,7 @@ impl ToolGroup {
     }
 }
 
-const RETIRED_PRESETS: [DefaultBrushPreset; 18] = [
+const RETIRED_PRESETS: [DefaultBrushPreset; 19] = [
     DefaultBrushPreset::ShadingPencil,
     DefaultBrushPreset::RealisticPen,
     DefaultBrushPreset::BrushedInk,
@@ -168,6 +168,7 @@ const RETIRED_PRESETS: [DefaultBrushPreset; 18] = [
     DefaultBrushPreset::MixingBrush,
     DefaultBrushPreset::Spray,
     DefaultBrushPreset::TextureBlender,
+    DefaultBrushPreset::HardEraser,
 ];
 
 fn is_retired_preset(preset: DefaultBrushPreset) -> bool {
@@ -341,6 +342,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::OilGlaze, MessageId::BRUSH_PRESET_OIL_GLAZE, ToolGroup::Oil),
     (DefaultBrushPreset::LeanOilWash, MessageId::BRUSH_PRESET_LEAN_OIL_WASH, ToolGroup::Oil),
     (DefaultBrushPreset::Eraser, MessageId::BRUSH_PRESET_ERASER, ToolGroup::Eraser),
+    (DefaultBrushPreset::BlockEraser, MessageId::BRUSH_PRESET_BLOCK_ERASER, ToolGroup::Eraser),
     (DefaultBrushPreset::HardEraser, MessageId::BRUSH_PRESET_HARD_ERASER, ToolGroup::Eraser),
     (DefaultBrushPreset::SoftEraser, MessageId::BRUSH_PRESET_SOFT_ERASER, ToolGroup::Eraser),
     (
@@ -510,6 +512,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             OilFineRound => p!(&["pull", "charge"], &["grain_depth"]),
             OilGlaze => p!(&["opacity", "pull"], &["grain_depth", "charge", "dilution"]),
             LeanOilWash => p!(&["grain_depth"], &["opacity", "roundness", "angle"]),
+            BlockEraser => p!(&["thickness", "angle"], &["hardness", "opacity"]),
             Eraser | HardEraser | SoftEraser | HealingBrush => &profiles::HARDNESS_OPACITY,
             CloneStamp | SpotHealingBrush => &profiles::HARDNESS,
             Airbrush => p!(&["hardness"], &["timed_emission", "opacity", "roundness", T]),
@@ -618,7 +621,8 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 9] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 10] = [
+    DefaultBrushPreset::BlockEraser,
     DefaultBrushPreset::CalligraphyPen,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::FlicksFlecks,
@@ -2660,7 +2664,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 141);
+        assert_eq!(PRESETS.len(), 142);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
