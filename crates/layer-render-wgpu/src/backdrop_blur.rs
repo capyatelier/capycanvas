@@ -812,26 +812,22 @@ impl BlurPlanner {
         };
         self.moving = moved && damage.is_none();
         let old = if damage.is_some() && !(axes_changed && cached_surround) { std::mem::take(&mut self.valid) } else { Vec::new() };
-        let cached_before = |b: &PixelRect| old.iter().any(|v| contains(*v, *b));
-        let (local, stale): (Vec<PixelRect>, Vec<PixelRect>) = damage.into_iter().flatten().partition(|d| {
-            bounds.iter().any(|b| cached_before(b) && !d.expand(reach, extent).intersect(*b).is_empty())
-        });
-        let affected: Vec<PixelRect> = local
-            .iter()
-            .flat_map(|d| bounds.iter().map(move |b| d.expand(reach, extent).intersect(b.expand(2, extent))))
-            .filter(|a| !a.is_empty())
-            .collect();
-        let stale: Vec<PixelRect> = stale.iter().map(|d| d.expand(reach, extent)).collect();
+        let mut changed: Vec<PixelRect> = damage.into_iter().flatten().map(|d| d.expand(reach, extent)).collect();
         let mut valid = Vec::with_capacity(old.len());
         for v in &old {
-            if stale.iter().any(|d| !d.intersect(*v).is_empty()) {
+            if changed.iter().any(|d| !d.intersect(*v).is_empty()) {
                 valid.extend(bounds.iter().filter(|b| contains(*v, **b)).copied());
             } else {
                 valid.push(*v);
             }
         }
         let (cached, fresh): (Vec<PixelRect>, Vec<PixelRect>) = bounds.iter().partition(|b| valid.iter().any(|v| contains(*v, **b)));
-        let changed: Vec<PixelRect> = local.iter().map(|d| d.expand(reach, extent)).collect();
+        changed.retain(|d| cached.iter().any(|b| !d.intersect(*b).is_empty()));
+        let affected: Vec<PixelRect> = changed
+            .iter()
+            .flat_map(|d| cached.iter().map(move |b| d.intersect(b.expand(2, extent))))
+            .filter(|a| !a.is_empty())
+            .collect();
         let whole = Self::work_for(extent, &fresh, reach + slack);
         valid.extend(whole.iter().map(|w| Self::interior(extent, reach, *w)).filter(|v| !v.is_empty()));
         valid.dedup();

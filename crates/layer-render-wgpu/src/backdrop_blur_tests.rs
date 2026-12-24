@@ -2760,3 +2760,30 @@ fn tab_switch_retarget_a_to_b_to_c_preserves_committed_surround_step_coverage() 
         );
     }
 }
+
+#[test]
+fn a_planned_blur_never_keeps_an_area_whose_canvas_changed() {
+    let (extent, reach) = ([160u32, 160], 6);
+    let mark = |outdated: &mut Vec<bool>, area: PixelRect, value: bool| for y in area.min_y()..area.max_y() {
+        outdated[(y * extent[0] + area.min_x()) as usize..(y * extent[0] + area.max_x()) as usize].fill(value);
+    };
+    for seed in 1..400u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = |limit: u32| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state >> 33) as u32 % limit };
+        let mut planner = BlurPlanner::new();
+        let mut outdated = vec![true; (extent[0] * extent[1]) as usize];
+        let mut glass = [PixelRect::new(10, 10, 60, 24), PixelRect::new(100, 20, 150, 140)];
+        for step in 0..12 {
+            if next(3) == 0 { let [x, y] = [next(100), next(130)]; glass[0] = PixelRect::new(x, y, x + 50, y + 14); }
+            let hold = next(4) == 0;
+            let damage: Vec<PixelRect> = (0..next(3)).map(|_| { let [x, y] = [next(120), next(120)]; PixelRect::new(x, y, x + 1 + next(39), y + 1 + next(39)) }).collect();
+            for area in &damage { mark(&mut outdated, area.expand(reach, extent), true); }
+            let plan = planner.plan(extent, reach, layer_core::Affine::IDENTITY, false, false, hold, false, false, (step != 0).then_some(&damage), &glass);
+            for work in &plan.work { mark(&mut outdated, BlurPlanner::interior(extent, reach, *work), false); }
+            for area in glass.iter().filter(|_| !hold) {
+                assert!((area.min_y()..area.max_y()).all(|y| !outdated[(y * extent[0] + area.min_x()) as usize..(y * extent[0] + area.max_x()) as usize].contains(&true)),
+                    "seed {seed} step {step}: {area:?} shows a blur of an earlier canvas");
+            }
+        }
+    }
+}
