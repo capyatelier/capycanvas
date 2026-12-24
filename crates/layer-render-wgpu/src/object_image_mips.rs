@@ -1255,7 +1255,7 @@ pub(crate) mod tests {
         let source=layer_core::color::source::rgba8_source([PAGE_SIZE;2],|_,_|[29,71,83,255]);
         let (_send,results)=std::sync::mpsc::sync_channel(1);
         let mut queue=queued(results,Default::default(),Vec::new(),1);
-        queue.context.cache.set_limit((PAGE_SIZE*PAGE_SIZE*4) as usize);
+        Arc::get_mut(&mut queue.context).unwrap().cache=Arc::new(layer_core::raster::DecodedTileCache::new((PAGE_SIZE*PAGE_SIZE*4) as usize));
         let samples=queue.context.cache.decode_on_worker(&source.tiles[&[0,0]]).unwrap();
         let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([source.as_ref()]),false);
         assert!(queue.request(PortableId::random(),source,[0,0]));let job=queue.pool.dispatch.try_take().unwrap();

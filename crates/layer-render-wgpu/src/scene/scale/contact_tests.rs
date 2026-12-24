@@ -1298,8 +1298,7 @@ fn chill(r:&WgpuRasterizer,doc:&Document,lower:SourceTarget,holes:&[PixelRect])-
     let photo=doc.scene().paint_base(lower).unwrap().image.storage().clone();
     let stored=SourceImage {tiles:photo.tiles.iter().filter(|(tile,_)|holes.iter().any(|hole|!page_rect(**tile).intersect(*hole).is_empty())).map(|(tile,blob)|(*tile,blob.clone())).collect(),..(*photo).clone()};
     let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]),false);
-    let samples=r.device.source_samples.clone();let limit=samples.stats().limit_bytes;
-    samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
+    r.device.source_samples.trim_to(0);
     r.source_tiles.borrow().release_ready();r.source_tiles.borrow_mut().retire_evicted();
     store
 }
@@ -1566,11 +1565,7 @@ fn texel_pair(r: &WgpuRasterizer, x: u32) -> [[f32; 4]; 2] {
 }
 
 fn evict_unused_sources(r: &mut WgpuRasterizer, only: Option<&Arc<layer_core::raster::TileBlob>>) {
-    let samples = r.device.source_samples.clone();
-    let limit = samples.stats().limit_bytes;
-    samples.set_limit(0);
-    samples.trim_unused(usize::MAX);
-    samples.set_limit(limit);
+    r.device.source_samples.trim_to(0);
     match only {
         Some(blob) => r.source_tiles.borrow().release_ready_raster(blob),
         None => r.source_tiles.borrow().release_ready(),
@@ -3102,8 +3097,7 @@ impl Wash {
         }).collect();
         wash.gated=gated.iter().map(|tile|(wash.photo.clone(),*tile)).collect();
         let r=wash.engine.backend_mut();
-        let samples=r.device.source_samples.clone();let limit=samples.stats().limit_bytes;
-        samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
+        r.device.source_samples.trim_to(0);
         r.source_tiles.borrow().release_ready();r.source_tiles.borrow_mut().retire_evicted();
         assert!(wash.clock<600_000_000_000,"the fixture settles within its clock");
         wash.clock=600_000_000_000;

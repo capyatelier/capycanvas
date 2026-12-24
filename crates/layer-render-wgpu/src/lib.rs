@@ -1454,7 +1454,6 @@ impl WgpuRasterizer {
         let (mut device, recipes) = factory.resources(&device);
         let memory = memory::Memory::new(&factory, &device.source_samples);
         device.resource_limit = memory.resource_limit();
-        device.source_samples.set_limit(memory.sample_grant().min(usize::MAX as u64) as usize);
         let scene_tiers = scene::Tiers::new(memory.display_owner());
         if device.analysis_memory.is_root() { device.analysis_memory = residency::Tier::within(&scene_tiers.display); }
         let sampler = recipes.sampler.clone();

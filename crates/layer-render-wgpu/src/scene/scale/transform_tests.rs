@@ -757,9 +757,7 @@ fn selection_standby_waits_for_cold_samples_without_deferring_the_ready_frame() 
     let original=display_pixels(&r);let revision=r.artwork_revision;
     let source=paint_at(&doc,0).base.as_ref().unwrap().image.storage().clone();
     let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([source.as_ref()]),false);
-    let samples=&r.device.source_samples;let limit=samples.stats().limit_bytes;
-    samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
-    crate::test_support::evict_sources(&mut r);
+    crate::test_support::evict_decoded_sources(&mut r);
     assert!(page_coordinates(PixelRect::full(extent)).all(|coordinate|r.source_tiles.borrow().prepared_view(&source,coordinate).is_none()));
     r.prepare_moving_pixels(vec![(id,part)]);frame.composite_all=false;
     r.shader_idle(true,false);

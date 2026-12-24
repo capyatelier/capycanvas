@@ -450,7 +450,7 @@ fn a_fit_push_on_a_selected_photo_layer_restores_without_waiting_on_a_decode_aft
         let mut canvas = Canvas::photo(1024);
         let pressure = (!room).then(|| {
             let r = canvas.engine.backend();
-            r.device.source_samples.set_limit(0);r.device.source_samples.trim_unused(usize::MAX);
+            r.device.source_samples.trim_to(0);
             let budget = r.factory.memory_budget().clone();budget.flush_reports();
             budget.admit_import(budget.import_headroom_bytes().saturating_sub(2 << 20)).expect("the test holds all but 2 MiB of free memory")
         });

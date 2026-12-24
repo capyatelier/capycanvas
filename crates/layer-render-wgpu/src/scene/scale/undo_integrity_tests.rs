@@ -170,10 +170,7 @@ fn pending_restore_after_history(redo:bool,zoom:bool) {
     if redo {assert!(actual.engine.undo().unwrap());actual.settle();assert!(actual.engine.redo().unwrap());actual.settle();}
     if zoom {actual.zoom(1.);actual.settle();}
     let history=actual.engine.retained_tiles();let store=crate::test_support::GatedStore::new(&history,false);
-    {let r=actual.engine.backend_mut();let samples=&r.device.source_samples;let limit=samples.stats().limit_bytes;
-        samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
-        crate::test_support::evict_sources(r);
-    }
+    crate::test_support::evict_decoded_sources(actual.engine.backend_mut());
     assert!(actual.engine.undo().unwrap());if zoom {actual.zoom(0.25);}actual.finish();
     actual.gpen(4,120.,[0.,0.,1.,1.]);let submitted=actual.engine.backend().submitted_updates();
     actual.step();store.gate.entered();actual.step();

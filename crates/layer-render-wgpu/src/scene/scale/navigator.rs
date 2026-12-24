@@ -780,8 +780,7 @@ mod tests {
                         crate::test_support::settle_decodes(r);
                         crate::scene::scale::tests::evict_composite_pages(r.scale_display.as_ref().unwrap(),&[under_the_stroke()]);
                         r.moving_decode=None;r.source_tiles.borrow_mut().invalidate();
-                        let samples=r.device.source_samples.clone();let limit=samples.stats().limit_bytes;
-                        samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
+                        r.device.source_samples.trim_to(0);
                     },
                     Mishap::BlockedCell(blocked) if step==blocked+1=>crate::test_support::settle_decodes(r),
                     _=>{},

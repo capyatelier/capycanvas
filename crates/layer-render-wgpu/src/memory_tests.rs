@@ -916,17 +916,15 @@ fn a_shared_sample_cache_stays_exact_in_the_ledger_while_one_renderer_decodes_an
         assert_eq!(counted, live, "after {step} the ledger counts {counted} decoded sample bytes while {live} are alive");
         counted
     };
-    r.device.source_samples.set_limit(48 * TILE);
     let held = decode(&r, &tiles[..40]);
     check("one renderer decodes");
     drop(decode(&candidate, &tiles[40..56]));
-    check("the other renderer decodes past the limit");
+    check("the other renderer decodes");
     drop(held);
-    candidate.device.source_samples.set_limit(40 * TILE);
-    candidate.device.source_samples.trim_unused(usize::MAX);
+    candidate.device.source_samples.trim_to(40 * TILE);
     check("the other renderer trims");
     drop(decode(&r, &tiles[56..64]));
-    check("one renderer evicts unread samples");
+    check("one renderer decodes after the trim");
     r.shader_idle(true, true);
     r.after_present();
     let held_reader = decode(&r, &tiles[..1]);
@@ -937,18 +935,13 @@ fn a_shared_sample_cache_stays_exact_in_the_ledger_while_one_renderer_decodes_an
     let grant = r.memory.sample_grant();
     assert_eq!(grant, SOURCE_WORKING_BYTES);
     r.after_present();
-    assert!(check("initial lowered grant pass") > grant, "initial bounded pass leaves excess above fixed grant {grant}");
+    assert!(check("lowered grant pass") <= grant, "one pass brings decoded samples within the grant {grant}");
     let before = crate::test_support::PassCounts::snapshot();
-    for step in ["first bounded idle pass", "second bounded idle pass"] {
-        r.after_present();
-        check(step);
-    }
-    assert!(check("converged idle passes") <= grant, "two bounded idle passes converge decoded samples to fixed grant {grant}");
     drop(decode(&r, &tiles[1..2]));
     drop(held_reader);
     r.after_present();
     let counts = crate::test_support::PassCounts::snapshot().delta(before);
-    assert_eq!([counts.grant_encoders, counts.report_syncs], [0, 0], "bounded idle sample maintenance creates no grant encoder or sync");
+    assert_eq!([counts.grant_encoders, counts.report_syncs], [0, 0], "idle sample maintenance creates no grant encoder or sync");
     assert!(check("reaped retired reader") <= grant);
     drop(other);
 }

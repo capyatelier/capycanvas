@@ -27,8 +27,7 @@ fn a_cold_navigator_jump_presents_each_photo_stroke_frame() {
     r.wait_idle().unwrap();
     crate::test_support::settle_decodes(&mut r);
     r.moving_decode=None;r.source_tiles.borrow_mut().invalidate();
-    let samples=r.device.source_samples.clone();let limit=samples.stats().limit_bytes;
-    samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
+    r.device.source_samples.trim_to(0);
     let view=layer_render::ViewState {document_to_surface:[1.,0.,0.,1.,447.85,409.225],..fit};
     let style=crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
     let mut outcomes=Vec::new();

@@ -608,12 +608,11 @@ impl WgpuRasterizer {
         let raster=self.raster_memory_report();self.memory.sync_report(Kind::RasterPool,raster);
         self.memory.sync_report(Kind::Staging,self.staging_memory_report());
         self.factory.memory_budget().flush_reports();
-        let grants=self.memory.grants();let [_,_,ram,uploads]=grants;
+        let grants=self.memory.grants();let [_,_,_,uploads]=grants;
         debug_assert!(self.memory.raster_grant()>=raster.pinned_gpu_bytes);
         self.memory.apply_limits(grants);
         self.sync_display_grant();
-        self.device.source_samples.set_limit(ram.min(usize::MAX as u64) as usize);
-        self.device.source_samples.trim_unused(SOURCE_SLOTS);
+        self.device.source_samples.trim_unused();
         self.source_tiles.get_mut().admit_limits(uploads);
         let (_, _, [upload_limit, restore_limit]) = self.staging_limits(uploads);
         self.uploads.trim_unused(upload_limit);self.restore_uploads.trim_unused(restore_limit);
@@ -962,7 +961,7 @@ impl WgpuRasterizer {
         self.memory_pass(|r| {
             let published = r.publish_memory_with(r.scene.as_deref(), r.scale_display.as_ref());
             let [floor, demand] = r.sample_demand();
-            r.device.source_samples.maintain_demand(floor, demand, SOURCE_SLOTS);
+            r.device.source_samples.maintain_demand(floor, demand);
             if published || r.raster_trimmable() || r.staging_trimmable() {
                 r.memory.invalidate_limits();
             }

@@ -108,9 +108,7 @@ impl Injected {
             Fault::Withheld => {
                 self.gate = Some(crate::test_support::GatedStore::new(&self.withheld, false));
                 crate::test_support::evict_sources(subject);
-                let samples = subject.device.source_samples.clone();
-                let limit = samples.stats().limit_bytes;
-                samples.set_limit(0); samples.trim_unused(usize::MAX); samples.set_limit(limit);
+                subject.device.source_samples.trim_to(0);
                 subject.source_tiles.borrow().release_ready(); subject.source_tiles.borrow_mut().retire_evicted();
             },
             Fault::Grant => self.refused = painted.last().map_or(PixelRect::EMPTY, |dab| {

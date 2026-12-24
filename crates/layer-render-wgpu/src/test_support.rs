@@ -627,6 +627,11 @@ pub(crate) fn evict_sources(r: &mut WgpuRasterizer) {
     r.device.retirement_handle().flush().unwrap();
 }
 
+pub(crate) fn evict_decoded_sources(r: &mut WgpuRasterizer) {
+    r.device.source_samples.trim_to(0);
+    evict_sources(r);
+}
+
 pub(crate) fn complete(r: &WgpuRasterizer) { complete_device(&r.device); }
 
 thread_local! { static PACE: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS]) }; }

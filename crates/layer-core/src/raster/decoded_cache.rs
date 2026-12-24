@@ -3,7 +3,7 @@
 use super::TileBlob;
 use crate::MemoryOwner;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, atomic::{AtomicU64, Ordering}},
 };
 
@@ -30,30 +30,21 @@ struct Entry {
 #[derive(Default)]
 struct State {
     entries: HashMap<u64, Entry>,
-    retired: VecDeque<(Weak<Vec<u8>>, usize)>,
+    retired: Vec<(Weak<Vec<u8>>, usize)>,
     retired_bytes: usize,
     clock: u64,
     stats: DecodedTileCacheStats,
     demand: [u64; 2],
 }
 pub struct DecodedTileCache {
+    limit_bytes: usize,
     state: Mutex<State>,
     owner: OnceLock<MemoryOwner>,
     reported: [AtomicU64; 3],
 }
 impl DecodedTileCache {
     pub fn new(limit_bytes: usize) -> Self {
-        Self {
-            state: Mutex::new(State {
-                stats: DecodedTileCacheStats {
-                    limit_bytes,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            owner: OnceLock::new(),
-            reported: Default::default(),
-        }
+        Self { limit_bytes, state: Default::default(), owner: OnceLock::new(), reported: Default::default() }
     }
     pub fn report_to(&self, owner: impl FnOnce() -> MemoryOwner) -> MemoryOwner { self.owner.get_or_init(owner).clone() }
     pub fn set_demand(&self, floor: u64, demand: u64) {
@@ -69,36 +60,37 @@ impl DecodedTileCache {
         if let Some(owner) = self.owner.get() { owner.report_ram(&self.reported); }
     }
 
-    fn trim_state(state: &mut State, max_entries: usize) -> usize {
-        state.reap(max_entries);
-        let (held, mut freed) = (state.retired_bytes, 0);
-        for _ in 0..max_entries {
-            if state.stats.resident_bytes.saturating_add(held) <= state.stats.limit_bytes { break; }
-            let Some(key) = state.entries.iter().filter(|(_,entry)|Arc::strong_count(&entry.samples)==1)
-                .min_by_key(|(_,entry)|(entry.tile.strong_count()!=0,entry.used)).map(|(&key,_)|key) else { break; };
+    fn limit(&self) -> usize { self.owner.get().map_or(self.limit_bytes, |owner| owner.grant().ram_bytes.min(usize::MAX as u64) as usize) }
+    fn trim_state(state: &mut State, limit: usize) -> usize {
+        state.reap();
+        let (excess, mut freed) = (state.physical().saturating_sub(limit), 0);
+        if excess == 0 { return 0; }
+        let mut unused: Vec<_> = state.entries.iter().filter(|(_,entry)|Arc::strong_count(&entry.samples)==1)
+            .map(|(&key,entry)|(entry.tile.strong_count()!=0,entry.used,key)).collect();
+        unused.sort_unstable();
+        for (_,_,key) in unused {
+            if freed >= excess { break; }
             freed += state.remove(key).samples.capacity();
         }
         freed
     }
-    pub fn set_limit(&self, limit_bytes: usize) { self.state.lock().unwrap().stats.limit_bytes = limit_bytes; }
-    pub fn trim_unused(&self, max_entries: usize) -> usize {
+    pub fn trim_unused(&self) -> usize { self.trim_to(self.limit()) }
+    pub fn trim_to(&self, limit: usize) -> usize {
         let mut state = self.state.lock().unwrap();
-        let freed = Self::trim_state(&mut state, max_entries);
+        let freed = Self::trim_state(&mut state, limit);
         self.report(state);
         freed
     }
-    pub fn maintain_demand(&self, floor: u64, demand: u64, max_entries: usize) {
+    pub fn maintain_demand(&self, floor: u64, demand: u64) {
         let mut state = self.state.lock().unwrap();
         state.demand = [floor, demand];
-        if !state.retired.is_empty() || state.physical() > state.stats.limit_bytes {
-            Self::trim_state(&mut state, max_entries);
-        }
+        Self::trim_state(&mut state, self.limit());
         self.report(state);
     }
     pub fn stats(&self) -> DecodedTileCacheStats {
         let mut state = self.state.lock().unwrap();
-        state.reap(64);
-        let stats = DecodedTileCacheStats { entries: state.entries.len(), physical_bytes: state.physical(), pinned_bytes: state.pinned(), ..state.stats };
+        state.reap();
+        let stats = DecodedTileCacheStats { entries: state.entries.len(), physical_bytes: state.physical(), pinned_bytes: state.pinned(), limit_bytes: self.limit(), ..state.stats };
         self.report(state);
         stats
     }
@@ -130,13 +122,14 @@ impl DecodedTileCache {
         if let Some(entry) = state.entries.get(&key) {
             return Ok(entry.samples.clone());
         }
-        state.reap(1);
-        if bytes > state.stats.limit_bytes {
+        state.reap();
+        let limit = self.limit();
+        if bytes > limit {
             state.track(&samples);
             self.report(state);
             return Ok(samples);
         }
-        while state.stats.resident_bytes > state.stats.limit_bytes - bytes {
+        while state.stats.resident_bytes > limit - bytes {
             // Expired sources retire first; otherwise evict the least recently
             // requested tile. Active readers retain their immutable samples.
             let oldest = *state
@@ -170,13 +163,11 @@ impl State {
         self.retired_bytes.saturating_add(self.entries.values().filter(|entry|Arc::strong_count(&entry.samples)>1).map(|entry|entry.samples.capacity()).sum::<usize>())
     }
     fn track(&mut self, samples:&Arc<Vec<u8>>) {
-        self.retired_bytes+=samples.capacity();self.retired.push_back((Arc::downgrade(samples),samples.capacity()));
+        self.retired_bytes+=samples.capacity();self.retired.push((Arc::downgrade(samples),samples.capacity()));
     }
-    fn reap(&mut self, max_entries:usize) {
-        for _ in 0..max_entries.min(self.retired.len()) {
-            let (samples,bytes)=self.retired.pop_front().unwrap();
-            if samples.strong_count()==0 {self.retired_bytes-=bytes;} else {self.retired.push_back((samples,bytes));}
-        }
+    fn reap(&mut self) {
+        self.retired.retain(|(samples,_)|samples.strong_count()!=0);
+        self.retired_bytes=self.retired.iter().map(|(_,bytes)|bytes).sum();
     }
     fn remove(&mut self, key:u64) -> Entry {
         let entry=self.entries.remove(&key).unwrap();
@@ -219,23 +210,36 @@ mod tests {
     }
 
     #[test]
-    fn shrinking_grants_trims_unused_lru_in_bounded_steps_and_preserves_readers() {
-        let cache=DecodedTileCache::new(3*65536);
-        let a=tile(11);let b=tile(22);let c=tile(33);
-        let held=cache.decode_on_worker(&a).unwrap();cache.decode_on_worker(&b).unwrap();cache.decode_on_worker(&c).unwrap();
-        cache.set_limit(65536);
-        assert_eq!(cache.stats().resident_bytes,3*65536);
-        assert_eq!(cache.trim_unused(0),0);
-        assert_eq!(cache.trim_unused(1),65536);
-        assert!(!cache.state.lock().unwrap().entries.contains_key(&b.owner_identity()));
-        assert_eq!(cache.stats().resident_bytes,2*65536);
-        assert_eq!(cache.trim_unused(1),65536);
-        assert_eq!(cache.stats().physical_bytes,65536);assert_eq!(cache.stats().pinned_bytes,65536);
-        assert!(held.iter().all(|&byte|byte==11));
-        cache.set_limit(0);assert_eq!(cache.trim_unused(8),0);
-        drop(held);assert_eq!(cache.trim_unused(1),65536);assert_eq!(cache.stats().physical_bytes,0);
-        cache.set_limit(65536);assert!(cache.decode_on_worker(&a).unwrap().iter().all(|&byte|byte==11));
+    fn one_trim_meets_a_shrunk_grant_from_the_least_recent_unread_samples() {
+        let cache=DecodedTileCache::new(100*65536);
+        let tiles:Vec<_>=(0..100).map(tile).collect();
+        let held=cache.decode_on_worker(&tiles[0]).unwrap();
+        for tile in &tiles[1..] {cache.decode_on_worker(tile).unwrap();}
+        assert_eq!(cache.trim_to(2*65536),98*65536);
+        let kept=|index:usize|cache.state.lock().unwrap().entries.contains_key(&tiles[index].owner_identity());
+        assert!(kept(0) && kept(99) && !kept(98));
+        assert_eq!(cache.stats().physical_bytes,2*65536);assert_eq!(cache.stats().pinned_bytes,65536);
+        assert_eq!(cache.trim_to(0),65536);assert!(held.iter().all(|&byte|byte==0));
+        drop(held);assert_eq!(cache.trim_to(0),65536);assert_eq!(cache.stats().physical_bytes,0);
+        assert!(cache.decode_on_worker(&tiles[7]).unwrap().iter().all(|&byte|byte==7));
         assert_eq!(cache.stats().resident_bytes,65536);
+    }
+    #[test]
+    fn a_decode_stays_within_a_share_that_just_shrank() {
+        use crate::memory_budget::{MemoryBudget,MemoryClass,MemoryFacts,MemoryOwnerKind,MemoryReport};
+        let budget=MemoryBudget::with_facts(MemoryFacts {override_bytes:Some(1<<30),..Default::default()});
+        let cache=DecodedTileCache::new(0);
+        let samples=cache.report_to(||budget.register_owner(MemoryOwnerKind::DecodedSamples,MemoryClass::Visible,None));
+        cache.set_demand(2*65536,8*65536);
+        let tiles:Vec<_>=(0..9).map(tile).collect();
+        for tile in &tiles[..8] {cache.decode_on_worker(tile).unwrap();}
+        assert_eq!(cache.stats().physical_bytes,8*65536);
+        let picture=budget.register_owner(MemoryOwnerKind::Scene,MemoryClass::Visible,None);
+        let bytes=budget.snapshot().ram_limit_bytes-2*65536;
+        picture.report(MemoryReport {ram_bytes:bytes,pinned_ram_bytes:bytes,demand_ram_bytes:bytes,..Default::default()});
+        assert_eq!(samples.grant().ram_bytes,2*65536);
+        cache.decode_on_worker(&tiles[8]).unwrap();
+        assert_eq!(cache.stats().physical_bytes,2*65536);
     }
     #[test]
     fn removed_and_uncached_samples_remain_physically_charged_until_readers_drop() {
@@ -243,35 +247,13 @@ mod tests {
         let a=tile(41);let b=tile(42);let held=cache.decode_on_worker(&a).unwrap();cache.decode_on_worker(&b).unwrap();
         assert_eq!(cache.stats().resident_bytes,65536);assert_eq!(cache.stats().physical_bytes,2*65536);
         assert_eq!(cache.stats().pinned_bytes,65536);
-        assert_eq!(cache.trim_unused(1),65536);assert!(held.iter().all(|&byte|byte==41));
+        assert_eq!(cache.trim_unused(),65536);assert!(held.iter().all(|&byte|byte==41));
         assert_eq!(cache.stats().physical_bytes,65536);
         drop(held);assert_eq!(cache.stats().physical_bytes,0);
-        cache.set_limit(0);let held=cache.decode_on_worker(&b).unwrap();let clone=held.clone();
+        let cache=DecodedTileCache::new(0);let held=cache.decode_on_worker(&b).unwrap();let clone=held.clone();
         assert_eq!(cache.stats().resident_bytes,0);assert_eq!(cache.stats().physical_bytes,65536);
         assert_eq!(cache.stats().pinned_bytes,65536);drop(held);assert_eq!(cache.stats().physical_bytes,65536);
         drop(clone);assert_eq!(cache.stats().physical_bytes,0);assert_eq!(cache.stats().pinned_bytes,0);
-    }
-
-    #[test]
-    fn samples_trimmed_beyond_one_reap_step_leave_the_physical_charge_at_once() {
-        let cache=DecodedTileCache::new(usize::MAX);
-        let tiles:Vec<_>=(0..100).map(tile).collect();
-        for tile in &tiles {cache.decode_on_worker(tile).unwrap();}
-        cache.set_limit(0);
-        assert_eq!(cache.trim_unused(usize::MAX),100*65536);
-        assert_eq!(cache.stats().physical_bytes,0,"a parked renderer that trims every sample keeps none charged");
-    }
-
-    #[test]
-    fn retired_weak_records_are_reaped_in_bounded_steps() {
-        let cache=DecodedTileCache::new(0);let source=tile(81);
-        let readers:Vec<_>=(0..8).map(|_|cache.decode_on_worker(&source).unwrap()).collect();
-        assert_eq!(cache.state.lock().unwrap().retired.len(),8);drop(readers);
-        assert_eq!(cache.trim_unused(0),0);assert_eq!(cache.state.lock().unwrap().retired.len(),8);
-        cache.trim_unused(2);assert_eq!(cache.state.lock().unwrap().retired.len(),6);
-        cache.trim_unused(3);assert_eq!(cache.state.lock().unwrap().retired.len(),3);
-        cache.trim_unused(3);assert_eq!(cache.state.lock().unwrap().retired.len(),0);
-        assert_eq!(cache.stats().physical_bytes,0);
     }
 
     #[test]

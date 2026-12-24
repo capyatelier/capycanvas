@@ -58,11 +58,7 @@ fn a_real_ui_contact_waiting_eight_seconds_after_undo_keeps_every_sample_and_ras
     let color=replay.session.engine().document().composition().color;
     let (retired,_)=replay.session.replace_renderer(bounded_renderer(color).unwrap()).unwrap();drop(retired);replay.finish();
     let history=actual.session.engine().retained_tiles();let store=crate::test_support::GatedStore::new(&history,false);
-    {
-        let r=actual.session.renderer_mut();let samples=&r.device.source_samples;let limit=samples.stats().limit_bytes;
-        samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
-        crate::test_support::evict_sources(r);
-    }
+    crate::test_support::evict_decoded_sources(actual.session.renderer_mut());
     actual.undo();actual.finish();
     assert!(actual.session.paint_ready(),"this is a real restore gate, not the Recorder-only brush-readiness gate");
     let before=actual.session.engine().metrics();let submitted=actual.session.renderer_mut().submitted_updates();

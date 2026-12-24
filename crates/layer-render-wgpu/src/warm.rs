@@ -35,8 +35,7 @@ impl WgpuRasterizer {
         self.scene_tiers.display.heap().reclaim(self.scene_tiers.display.used());
         self.memory.invalidate_limits();
         self.apply_memory_grants(scene.as_deref_mut(), cache.as_mut(), &mut encoder);
-        self.device.source_samples.set_limit(0);
-        self.device.source_samples.trim_unused(usize::MAX);
+        self.device.source_samples.trim_to(0);
         self.scene = scene;
         while self.warm_bytes() > cap && let (Some(cache), Some(cell)) = (&cache, cells.pop()) { cache.release_warm_cell(cell); }
         self.scale_display = cache;
