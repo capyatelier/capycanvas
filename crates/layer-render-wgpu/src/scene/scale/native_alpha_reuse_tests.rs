@@ -111,7 +111,7 @@ fn compact_contribution_omits_unused_paint_and_matches_bound_source() {
         crate::test_support::submit_ready(&mut r, frame).unwrap();
         let mut dab=crate::tests::test_dab([125.5,126.5],[0.031,0.13,0.29,0.63],0.8);
         dab.radii=[13.25,11.75];
-        let style=crate::layer_tests::preset_style(preset);
+        let style=layer_render::DabStyle {opacity:1.,..crate::layer_tests::preset_style(preset)};
         if let Some(dry)=style.contact.and_then(|c|c.dry) {
             let relief=dry.pose(0.5).relief;
             dab.previous=[dab.radii[0],dab.radii[1],1.,0.];
@@ -718,7 +718,7 @@ fn native_alpha_reuse_idle_preparation_preserves_flags_until_the_next_contact() 
         let shown = display_pixels(&r);
         let before_format = r.scale_display.as_ref().unwrap().texture().format();
         let plan = r.scale_display.as_ref().unwrap().plan;
-        crate::test_support::submit_ready(&mut r, FramePacket { view: crate::test_support::view(extent), composite_all: true, ..frame }).unwrap();
+        crate::test_support::submit_settled(&mut r, FramePacket { view: crate::test_support::view(extent), composite_all: true, ..frame });
         let native = pixels(&r, crate::test_support::document_texture(&r));
         let error = quality(&shown, &native, plan, before_format);
         assert!(error[2] < 2e-5, "{name} preserved idle flags must retain native paint output: {error:?}");

@@ -1227,6 +1227,7 @@ fn deferred_native_outputs_preserve_versions_during_following_frames() {
     let presentation = r.prioritize_raster_presentation();
     rewrite_working(&mut r, &mut layers);
     crate::test_support::submit_ready(&mut r, packet(&layers, false)).unwrap();
+    let outputs = r.raster_buffers.transfer.used();
     let first = layers.clone();
     let page=r.read_layer_color(target(&layers),[0;2],&r.current_raster_version(target(&layers),RasterPlane::Color,[0;2]).unwrap(),None).unwrap().value().texture.clone();
     set_pixel(&r, &page, &[0.; 4]);
@@ -1244,7 +1245,7 @@ fn deferred_native_outputs_preserve_versions_during_following_frames() {
             assert!(root.wait_data().unwrap().tiles.values().all(|t| t.try_backing().is_none()));
         }
     }
-    assert_eq!(r.raster_buffers.transfer.used(), 0);
+    assert_eq!(r.raster_buffers.transfer.used(), 3 * outputs, "three waiting versions hold their outputs and no readback memory");
     drop(presentation);
     assert_eq!(backing(&paint(&first).raster), before);
     assert_eq!(backing(mask_raster(&first)), mask_before);

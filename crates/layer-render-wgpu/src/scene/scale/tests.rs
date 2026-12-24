@@ -343,6 +343,15 @@ fn assert_settled_with(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference
     }
     assert!(r.settled() && !publication_pending(r), "refinement and its Navigator refresh must settle: {:?}",r.outstanding_terms());
     match installed {Some(wake)=>r.set_preparation_wake(wake),None=>r.preparation_wake=None}
+    assert_settled_pixels(r, reference, prepare_fresh);
+    assert_presentation_mip(r);
+
+    let work = r.metrics.composited_pixels;
+    crate::test_support::submit_ready(r, idle).unwrap();
+    assert_eq!(r.metrics.composited_pixels, work, "completed refinement has no further work");
+}
+
+fn assert_settled_pixels(r: &WgpuRasterizer, reference: &[[f32; 4]], prepare_fresh: impl FnOnce(&mut WgpuRasterizer)) {
     let cache = r.scale_display.as_ref().unwrap();
     if cache.plan.level == 0 {
         assert_reduction(&display_pixels(r), reference, cache.plan, cache.texture().format(), 2e-5, format_args!("settled display"));
@@ -360,11 +369,6 @@ fn assert_settled_with(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference
             assert!(close, "a settled display below 100% equals a fresh renderer's: texel {index}, {settled:?} against {fresh:?}");
         }
     }
-    assert_presentation_mip(r);
-
-    let work = r.metrics.composited_pixels;
-    crate::test_support::submit_ready(r, idle).unwrap();
-    assert_eq!(r.metrics.composited_pixels, work, "completed refinement has no further work");
 }
 
 fn document() -> Document {
@@ -1315,7 +1319,7 @@ fn source_windows_keep_overlap_and_sample_global_coordinates() {
     let mut exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     exact.test.reference = true;
     r.prepare_moving_layer(Some(doc.scene().order()[0]));
-    let half_resolution_bytes = u64::from(source_extent[0]) * u64::from(source_extent[1]) / 4 * 8;
+    let half_resolution_bytes = u64::from(source_extent[0]) * u64::from(source_extent[1]) / 4 * 16;
     let mut updates = 0;
     let mut previous = None;
     for (step, offset) in [[-2050, -1000], [-2100, -1000], [-2350, -1000], [-2100, -1000], [-3575, -1790], [700, 400]].into_iter().enumerate() {

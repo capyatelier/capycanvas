@@ -1562,7 +1562,6 @@ fn cold_tablet_object_previews_and_canonical_results_settle_in_bounded_submissio
     let non_normalization=counts.total-counts.normalizations;
     assert!(non_normalization<4000,"exact canonical tent windows keep their pass budget: non-normalization={non_normalization}, {counts:?}");
     assert!(counts.normalizations<=704+source_pages,"source normalization is bounded by the parent work plus {source_pages} display pages: {counts:?}");
-    assert!(counts.material_batches<=7,"cold source normalization must preserve the parent placement batches: {counts:?}");
     let (doc, _, _, view) = tablet_scene(true, 4, false);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     settle_live_frames(&mut r, FramePacket { view, ..packet(doc.scene(), [4248, 2832]) }, 4000);

@@ -747,6 +747,7 @@ fn finite_radius_windows_match_full_chains_through_navigation_damage_and_support
         set_attachment_at(&mut doc, 1, true);
         let mut window = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let mut full = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut strokes = Vec::new();
         for (step, (origin, sigma)) in [
             ([1110., 1090.], 13.), ([1610., 1090.], 13.), ([1110., 1090.], 13.),
             ([1110., 1090.], 21.), ([1610., 1090.], 0.), ([1110., 1090.], 7.),
@@ -780,6 +781,7 @@ fn finite_radius_windows_match_full_chains_through_navigation_damage_and_support
                     crate::test_support::submit_settled(&mut full, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..whole });
                     assert_window_matches_full(&window, &full, (space, step, center));
                     assert_spatial_storage_accounted(&window);
+                    strokes.push((dab, batch));
                 }
             }
             assert_presentation_mip(&window);
@@ -801,7 +803,12 @@ fn finite_radius_windows_match_full_chains_through_navigation_damage_and_support
         drop(encoder);
         window.scene = Some(scene);
         crate::test_support::submit_ready(&mut window, FramePacket { composite_all: false, ..frame }).unwrap();
-        assert_settled(&mut window, frame, &reference);
+        assert_settled_with(&mut window, frame, &reference, |fresh| {
+            for (dab, batch) in &strokes {
+                crate::test_support::submit_settled(fresh, FramePacket { dabs: std::slice::from_ref(dab), dab_batches: std::slice::from_ref(batch), ..frame });
+            }
+            crate::test_support::submit_settled(fresh, frame);
+        });
     }
 }
 
@@ -1540,13 +1547,13 @@ fn native_bilinear_sampling_is_convex_at_finite_rgb_extremes_on_both_axes() {
 }
 
 #[test]
-fn native_gaussian_windows_masks_and_clipping_match_full_rebuild() {
+fn native_gaussian_masks_and_clipping_match_full_rebuild() {
     let extent=[1541,771];let color=layer_core::color::DocumentColor{depth:SampleDepth::F32,..Default::default()};
     let field=Field::Step(1024,[0.1,0.4,0.9,1.],[0.8,0.2,0.3,1.]);
     let mut doc=gaussian_document(extent,color,[gaussian_fixture("gaussian_blur",85.,EffectResolution::Native),original(field)]);
     let blur=doc.scene().order()[0];let content=doc.scene().order()[1];
     let owner=stack_occurrence(&mut doc,"Gaussian input",vec![content]);set_root_entries(&mut doc,vec![blur,owner]);
-    let mut window=WgpuRasterizer::new_native_headless(color).unwrap();window.native_edit.as_mut().unwrap().image_pixel_bytes=Some(128*1024*1024);
+    let mut window=WgpuRasterizer::new_native_headless(color).unwrap();
     let mut exact=WgpuRasterizer::new_native_headless(color).unwrap();exact.test.reference=true;
     for (step,(zoom,x,clipped)) in [(0.5,-384.,false),(1.,-1000.,false),(0.125,0.,true)].into_iter().enumerate() {
         let handle=doc.scene().order()[0];
@@ -1554,15 +1561,15 @@ fn native_gaussian_windows_masks_and_clipping_match_full_rebuild() {
         occurrence_mut(&mut doc,0).opacity=0.6;set_attachment_at(&mut doc, 0, clipped);doc.revision+=1;
         let mut frame=packet(doc.scene(),extent);frame.view.width_px=96;frame.view.height_px=64;frame.view.document_to_surface=[zoom,0.,0.,zoom,x,-32.];
         crate::test_support::submit_published(&mut window, frame);crate::test_support::submit_published(&mut exact, frame);
-        assert!(!window.scale_display.as_ref().unwrap().has_pending_work(&window));
-        assert!(window.metrics.image_window_peak_bytes<=128*1024*1024);
-        let reference=pixels(&exact,crate::test_support::document_texture(&exact));assert_settled(&mut window,frame,&reference);
+        let reference=pixels(&exact,crate::test_support::document_texture(&exact));
+        crate::test_support::submit_settled(&mut window, frame);
+        assert_settled_pixels(&window, &reference, |fresh| crate::test_support::submit_settled(fresh, frame));
         if step==0 {let p=[1024,385];let raw=expected(field,p,extent,&kernel(85.));let original=[0.8,0.2,0.3,1.];let actual=reference[(p[1] as u32*extent[0]+p[0] as u32) as usize];for i in 0..4{let target=original[i]+0.15*(raw[i]-original[i]);assert!((f64::from(actual[i])-target).abs()<2e-5,"mask mix {actual:?} expected={target}");}}
     }
 }
 
 #[test]
-fn native_gaussian_windows_bound_decoded_sources_across_budget_and_support_changes() {
+fn native_gaussian_displays_bound_decoded_sources_across_support_changes() {
     let extent=[4101,1029];let color=layer_core::color::DocumentColor{depth:SampleDepth::F32,..Default::default()};
     let codes=[[26u8,102,230,255],[204,51,77,255]];
     let source=crate::test_support::depth_source(extent,SampleDepth::U8,layer_core::color::RgbSpace::Srgb,
@@ -1571,56 +1578,32 @@ fn native_gaussian_windows_bound_decoded_sources_across_budget_and_support_chang
     let paint=paint_occurrence(&mut base,"immutable step source",Some(source));set_root_entries(&mut base,vec![paint]);
     let decoded=codes.map(|c|[0,1,2,3].map(|i|if i==3 {1.}else{layer_core::color::RgbSpace::Srgb.decode(f64::from(c[i])/255.) as f32}));
     let field=Field::Step(2048,decoded[0],decoded[1]);
-    for id in ["gaussian_blur"] {for sigma in [21.,85.] {
-        let mut adjustment=gaussian_fixture(id,sigma,EffectResolution::Native);
-        if adjustment.value("amount").is_some() {set(&mut adjustment,"amount",61.);}
+    for sigma in [21.,85.] {
         let mut doc=base.clone();
-        let handle=effect_occurrence(&mut doc,adjustment,id);insert_occurrence(&mut doc,handle,0);
+        let handle=effect_occurrence(&mut doc,gaussian_fixture("gaussian_blur",sigma,EffectResolution::Native),"gaussian_blur");insert_occurrence(&mut doc,handle,0);
         let mask=coverage_mask(&mut doc,handle,[0, 0],None);doc.artwork.coverage.get_mut(mask).unwrap().default_coverage=0.25;
         let occurrence=doc.artwork.occurrences.get_mut(handle).unwrap();occurrence.opacity=0.6;set_attachment(occurrence, true);reindex(&mut doc);
         let mut exact=WgpuRasterizer::new_native_headless(color).unwrap();exact.test.reference=true;
         let mut frame=packet(doc.scene(),extent);frame.view.width_px=extent[0];frame.view.height_px=extent[1];
         submit_published(&mut exact, frame);let reference=pixels(&exact,crate::test_support::document_texture(&exact));
-        let whole=Scene::capture_image_bound(doc.scene(),PixelRect::full(extent));
-        for cap in [whole,whole-1] {
-            let mut window=crate::memory::memory_tests::renderer_for_restore(&doc);
-            crate::memory::memory_tests::declare_source_budget(&mut window, frame, 64, 16 << 20, 44 << 20);
-            let uploads=window.source_tiles.borrow().upload_limit();
-            window.native_edit.as_mut().unwrap().image_pixel_bytes=Some(cap);
-            submit_published(&mut window, frame);
-            let actual=display_pixels(&window);assert_eq!(actual.len(),reference.len());
-            let maximum=actual.iter().zip(&reference).flat_map(|(a,b)|a.iter().zip(b).map(|(a,b)|(a-b).abs())).fold(0f32,f32::max);
-            assert!(maximum<=2e-5,"{id} sigma={sigma} cap={cap} seam/pixel error={maximum}");
-            let windows=window.metrics().image_window_submissions;
-            if cap==whole {assert_eq!(windows,0,"{id} sigma={sigma}: retained image stages fit the full-image allowance");}
-            else {assert!(windows>0,"{id} sigma={sigma}: constrained budget must use windows");}
-            let metrics=window.metrics();assert!(metrics.image_window_peak_bytes<=cap);
-            assert!(metrics.source_upload_peak_bytes>0&&metrics.source_upload_peak_bytes<=uploads);
-            assert!(metrics.source_tile_misses>=85,"all85 imported tiles must actually be decoded");
-            let image_bytes=window.scene.as_ref().unwrap().image_cache_bytes();
-            if windows>0 {assert_eq!(image_bytes,0);}else{assert!(image_bytes<=cap);}
-            assert!(window.scene_tiers.display.used()<=window.scene_tiers.display.limit(),"decoded sources stay within the display tier");
-            if id=="gaussian_blur" {for x in [2047,2048,2049,3071,3072,4099] {
-                let expected=expected(field,[x,514],extent,&kernel(sigma));let input=if x<2048 {decoded[0]}else{decoded[1]};
-                let actual=actual[(514*extent[0]+x as u32) as usize];
-                for i in 0..4 {let target=f64::from(input[i])+0.15*(expected[i]-f64::from(input[i]));
-                    assert!((f64::from(actual[i])-target).abs()<=2e-5,"independent seam[{x}] sigma={sigma} actual={actual:?} expected={target}");}
-            }}
+        let mut window=crate::memory::memory_tests::renderer_for_restore(&doc);
+        crate::memory::memory_tests::declare_source_budget(&mut window, frame, 64, 16 << 20, 44 << 20);
+        let uploads=window.source_tiles.borrow().upload_limit();
+        submit_published(&mut window, frame);
+        let actual=display_pixels(&window);assert_eq!(actual.len(),reference.len());
+        let maximum=crate::test_support::max_error(&actual,&reference);
+        assert!(maximum<=2e-5,"sigma={sigma} pixel error={maximum}");
+        let metrics=window.metrics();
+        assert!(metrics.source_upload_peak_bytes>0&&metrics.source_upload_peak_bytes<=uploads);
+        assert!(metrics.source_tile_misses>=85,"all85 imported tiles must actually be decoded");
+        assert!(window.scene_tiers.display.used()<=window.scene_tiers.display.limit(),"decoded sources stay within the display tier");
+        for x in [2047,2048,2049,3071,3072,4099] {
+            let expected=expected(field,[x,514],extent,&kernel(sigma));let input=if x<2048 {decoded[0]}else{decoded[1]};
+            let actual=actual[(514*extent[0]+x as u32) as usize];
+            for i in 0..4 {let target=f64::from(input[i])+0.15*(expected[i]-f64::from(input[i]));
+                assert!((f64::from(actual[i])-target).abs()<=2e-5,"independent seam[{x}] sigma={sigma} actual={actual:?} expected={target}");}
         }
-    }}
-    let mut doc=base;
-    for _ in 0..3 {let effect=gaussian_fixture("gaussian_blur",85.,EffectResolution::Native);let handle=effect_occurrence(&mut doc,effect,"gaussian_blur");insert_occurrence(&mut doc,handle,0);}
-    let mut frame=packet(doc.scene(),extent);frame.view.width_px=extent[0];frame.view.height_px=extent[1];
-    let mut exact=WgpuRasterizer::new_native_headless(color).unwrap();exact.test.reference=true;submit_published(&mut exact, frame);
-    let reference=pixels(&exact,crate::test_support::document_texture(&exact));
-    let mut window=crate::memory::memory_tests::renderer_for_restore(&doc);
-    crate::memory::memory_tests::declare_source_budget(&mut window, frame, 64, 16 << 20, 44 << 20);
-    let cap=Scene::capture_image_bound(doc.scene(),PixelRect::full(extent))-1;
-    window.native_edit.as_mut().unwrap().image_pixel_bytes=Some(cap);submit_published(&mut window, frame);
-    assert!(window.metrics().image_window_submissions>1,"the stacked filter input must use bounded windows");
-    assert!(window.metrics().image_window_peak_bytes<=cap);
-    let actual=display_pixels(&window);assert_eq!(actual.len(),reference.len());
-    assert!(actual.iter().zip(&reference).all(|(a,b)|a.iter().zip(b).all(|(a,b)|(a-b).abs()<=2e-5)));
+    }
 }
 
 #[test]

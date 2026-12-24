@@ -476,6 +476,7 @@ fn one_thousand_discarded_display_attempts_reuse_all_claimed_allocations() {
 #[test]
 fn pending_display_shader_does_not_hide_other_missing_decode_inputs() {
     let mut attempt=Attempt::configured(false,true);
+    attempt.r.scene_pipelines.scale=Pipelines::new(&attempt.r.device);
     let compiler=attempt.r.startup.as_ref().unwrap().compiler.clone();
     let (entered,entry)=std::sync::mpsc::channel();
     let (release,held)=std::sync::mpsc::channel();
@@ -757,32 +758,20 @@ fn a_native_effect_over_more_layers_than_one_source_array_decodes_each_tile_once
 
 #[test]
 fn navigator_keeps_all_refused_units_pending_without_a_false_publication() {
-    let extent=[PAGE_SIZE;2];let doc=document_at(extent);
+    let extent=[PAGE_SIZE;2];let doc=document_at(extent);let frame=frame(&doc,0);
     let mut r=crate::memory::memory_tests::renderer(doc.composition().color,layer_core::DeviceMemoryFacts {unified:true,..Default::default()}).unwrap();
-    r.ensure_document_metadata(extent,doc.scene()).unwrap();r.begin_frame_memory(frame(&doc,0));r.publish_memory();
-    let mut scene=Scene::new(&r).unwrap();scene.begin_frame();scene.scale_sources.prepare(&r,frame(&doc,0),&[]);
-    let mut cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Display},doc.scene().order().len());
-    crate::scene::scale::tests::prepare_fixture_frame(&r,frame(&doc,0),&scene);
-    cache.prepare_graph(&r,frame(&doc,0),&scene).unwrap();
-    r.scene=Some(scene);r.scale_display=Some(cache);
+    r.ensure_document_metadata(extent,doc.scene()).unwrap();r.begin_frame_memory(frame);r.publish_memory();
     let budget=r.factory.memory_budget().clone();budget.flush_reports();
     let pressure=budget.admit_import(budget.import_headroom_bytes()).unwrap();
     let display=r.memory.display_owner();
     assert!(!display.fits_working_through(display.reported().pinned_gpu_bytes+display.working()+1),"the ordinary import must cause genuine working-admission refusal");
-    let mut navigator=Navigator::default();let validation=r.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-    {let mut work=crate::test_support::work(false);navigator.refresh(&mut r,frame(&doc,0),false,&mut encoder,&mut work).unwrap();}
-    assert!(navigator.pending());assert!(navigator.view().is_none());
-    assert_eq!(navigator.revision,0,"no admitted unit means no completed Navigator publication");
-    r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(&r);drop(pressure);
-    let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-    crate::test_support::query_ready(&mut r,&mut encoder,|r,encoder| {
-        r.scene.as_mut().unwrap().begin_frame();
-        {let mut work=crate::test_support::work(false);navigator.refresh(r,frame(&doc,0),false,encoder,&mut work)?;}
-        if navigator.view().is_some() {Ok(())}else {Err(GpuRasterError::NotReady)}
-    });
-    r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(&r);
-    assert_eq!(navigator.revision,1);assert!(navigator.view().is_some());
+    let validation=r.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    crate::test_support::submit_ready(&mut r,frame).unwrap();r.wait_idle().unwrap();
+    assert!(r.navigator.pending());assert!(r.navigator.view().is_none());
+    assert_eq!(r.navigator.revision,0,"no admitted unit means no completed Navigator publication");
+    drop(pressure);
+    crate::test_support::submit_settled(&mut r,frame);
+    assert_eq!(r.navigator.revision,1);assert!(r.navigator.view().is_some());
     assert!(pollster::block_on(validation.pop()).is_none());
 }
 
