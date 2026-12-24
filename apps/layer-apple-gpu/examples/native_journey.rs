@@ -12,13 +12,79 @@ fn main() {}
 #[cfg(target_os = "macos")]
 mod journey {
     use layer_ui_owner::GpuApp;
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenuDelegate};
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenuDelegate, NSTouch, NSTouchPhase, NSTouchType, NSView};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGDataProvider, CGImage, CGWindowImageOption, CGWindowListOption};
-    use objc2_foundation::{NSPoint, NSProcessInfo, NSString};
+    use objc2_foundation::{NSPoint, NSProcessInfo, NSSet, NSSize, NSString};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
+
+    define_class!(
+        #[unsafe(super(NSTouch))]
+        #[name = "JourneyTouch"]
+        #[ivars = (usize, f64)]
+        struct JourneyTouch;
+
+        impl JourneyTouch {
+            #[unsafe(method(type))]
+            fn kind(&self) -> NSTouchType { NSTouchType::Indirect }
+
+            #[unsafe(method_id(identity))]
+            fn identity(&self) -> Retained<AnyObject> {
+                NSString::from_str(&format!("trackpad finger number {}", self.ivars().0)).into()
+            }
+
+            #[unsafe(method(normalizedPosition))]
+            fn normalized_position(&self) -> NSPoint { NSPoint::new(self.ivars().1 + self.ivars().0 as f64 * 0.1, 0.5) }
+
+            #[unsafe(method(deviceSize))]
+            fn device_size(&self) -> NSSize { NSSize::new(453.0, 283.0) }
+        }
+    );
+
+    define_class!(
+        #[unsafe(super(NSEvent))]
+        #[name = "JourneyTouches"]
+        #[ivars = (usize, f64)]
+        struct JourneyTouches;
+
+        impl JourneyTouches {
+            #[unsafe(method(timestamp))]
+            fn timestamp(&self) -> f64 { NSProcessInfo::processInfo().systemUptime() }
+
+            #[unsafe(method_id(touchesMatchingPhase:inView:))]
+            fn touches(&self, _phase: NSTouchPhase, _view: Option<&NSView>) -> Retained<NSSet<NSTouch>> {
+                let &(fingers, x) = self.ivars();
+                let touches: Vec<Retained<NSTouch>> = (0..fingers).map(|finger| {
+                    let touch = JourneyTouch::alloc().set_ivars((finger, x));
+                    let touch: Retained<JourneyTouch> = unsafe { msg_send![super(touch), init] };
+                    touch.into_super()
+                }).collect();
+                NSSet::from_retained_slice(&touches)
+            }
+        }
+    );
+
+    fn trackpad(fingers: usize, x: f64, send: fn(&NSView, &NSEvent)) {
+        dispatch2::run_on_main(move |mtm: MainThreadMarker| {
+            let window = NSApplication::sharedApplication(mtm).windows().firstObject().expect("journey window");
+            let event = JourneyTouches::alloc().set_ivars((fingers, x));
+            let event: Retained<JourneyTouches> = unsafe { msg_send![super(event), init] };
+            send(&window.contentView().expect("content view"), &event);
+        });
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    fn scrub(fingers: usize) {
+        trackpad(fingers, 0.2, |view, event| view.touchesBeganWithEvent(event));
+        for x in [0.3, 0.4, 0.5, 0.4, 0.3, 0.2, 0.3, 0.4, 0.5] {
+            trackpad(fingers, x, |view, event| view.touchesMovedWithEvent(event));
+        }
+        trackpad(fingers, 0.5, |view, event| view.touchesEndedWithEvent(event));
+    }
 
     fn wait_for(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
@@ -136,6 +202,25 @@ mod journey {
         capture(&out.join("stroke.png"))?;
         let stroked = app.query_owner()?.document_revision;
         println!("mouse stroke changed document revision {before} -> {stroked}");
+        scrub(2);
+        std::thread::sleep(Duration::from_millis(500));
+        if app.query_owner()?.document_revision != stroked {
+            return Err("two trackpad fingers changed the drawing".into());
+        }
+        for fingers in [3, 4] {
+            let painted = app.query_owner()?.document_revision;
+            scrub(fingers);
+            wait_for("trackpad scrub", Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.document_revision != painted))?;
+            std::thread::sleep(Duration::from_millis(500));
+            capture(&out.join(format!("scrub-{fingers}.png")))?;
+            println!("{fingers} trackpad fingers cleared the layer");
+            let cleared = app.query_owner()?.document_revision;
+            if !perform_menu_item("Undo") {
+                return Err("the scrub left nothing to undo".into());
+            }
+            wait_for("undo of the scrub", Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.document_revision != cleared))?;
+        }
+        let stroked = app.query_owner()?.document_revision;
         if !perform_menu_item("Undo") {
             return Err("the menu bar has no enabled Undo item".into());
         }

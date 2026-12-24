@@ -375,8 +375,10 @@ Touch → Fingers includes separate **Quick pinch to fit** and
 application's input preferences. Turning either off leaves that pinch direction
 as ordinary zoom. The same switches apply to touchscreen and trackpad contacts.
 
-Three or four fingers scrub to clear the active layer with one Undo step. iPadOS
-keeps four-finger swipes for switching apps. Move all the
+Three or four fingers scrub to clear the active layer with one Undo step. Either
+count works because systems keep some for their own gestures: iPadOS keeps four
+fingers and GNOME three. Windows and the Android tablets of TCL and Lenovo keep
+both while their own gestures are on, and KDE Plasma always keeps both. Move all the
 fingers together in any direction, reverse, then reverse again without lifting.
 Each leg travels at least twice the host's touch slop (16 pt at the default
 8 pt slop), and the gesture finishes within two seconds. So that a hand can swing

@@ -27,7 +27,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSDisplayGamut, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSModalResponseOK,
     NSButton, NSOpenPanel, NSSavePanel, NSCursor, NSViewFrameDidChangeNotification, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
     NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSPointingDeviceType, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowButton, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSTouchPhase, NSTouchType, NSTouchTypeMask, NSWindowButton, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
@@ -45,6 +45,8 @@ pub(crate) struct ViewIvars {
     key_down: RefCell<Option<Retained<NSEvent>>>,
     tablet: RefCell<PencilInput>,
     gesture: RefCell<TrackpadGesture>,
+    trackpad: RefCell<Vec<(Retained<AnyObject>, u64)>>,
+    trackpad_slot: Cell<u64>,
     finger: Cell<bool>,
 }
 
@@ -158,6 +160,26 @@ define_class!(
         #[unsafe(method(rotateWithEvent:))]
         fn rotate_with_event(&self, event: &NSEvent) {
             self.gesture(event, GesturePart::Rotate, 1., -event.rotation().to_radians());
+        }
+
+        #[unsafe(method(touchesBeganWithEvent:))]
+        fn touches_began(&self, event: &NSEvent) {
+            self.trackpad(event, NSTouchPhase::Began, PointerPhase::Down);
+        }
+
+        #[unsafe(method(touchesMovedWithEvent:))]
+        fn touches_moved(&self, event: &NSEvent) {
+            self.trackpad(event, NSTouchPhase::Moved, PointerPhase::Move);
+        }
+
+        #[unsafe(method(touchesEndedWithEvent:))]
+        fn touches_ended(&self, event: &NSEvent) {
+            self.trackpad(event, NSTouchPhase::Ended, PointerPhase::Up);
+        }
+
+        #[unsafe(method(touchesCancelledWithEvent:))]
+        fn touches_cancelled(&self, event: &NSEvent) {
+            self.trackpad(event, NSTouchPhase::Cancelled, PointerPhase::Cancel);
         }
 
         #[unsafe(method(rightMouseDragged:))]
@@ -570,6 +592,34 @@ impl CtkView {
         }
     }
 
+    fn trackpad(&self, event: &NSEvent, matching: NSTouchPhase, phase: PointerPhase) {
+        let time_ns = seconds_to_ns(event.timestamp());
+        for touch in event.touchesMatchingPhase_inView(matching, Some(self)) {
+            if touch.r#type() != NSTouchType::Indirect {
+                continue;
+            }
+            let identity = touch.identity();
+            let slot = {
+                let mut live = self.ivars().trackpad.borrow_mut();
+                let index = live.iter().position(|(known, _)| unsafe { msg_send![&**known, isEqual: &*identity] });
+                match (phase, index) {
+                    (PointerPhase::Down, None) => {
+                        let slot = self.ivars().trackpad_slot.get();
+                        self.ivars().trackpad_slot.set(slot + 1);
+                        live.push((identity, slot));
+                        slot
+                    }
+                    (PointerPhase::Up | PointerPhase::Cancel, Some(index)) => live.swap_remove(index).1,
+                    (_, Some(index)) => live[index].1,
+                    (_, None) => continue,
+                }
+            };
+            let (at, size) = (touch.normalizedPosition(), touch.deviceSize());
+            let position_logical = [(at.x * size.width) as f32, ((1. - at.y) * size.height) as f32];
+            with_state(|state| state.route(RouterInput::TrackpadTouch { slot, phase, position_logical, scale: state.scale(), time_ns }));
+        }
+    }
+
     fn finger(&self, event: &NSEvent, phase: PointerPhase) {
         let sample = (FINGER_SLOT, phase, self.location(event), seconds_to_ns(event.timestamp()));
         with_state(|state| state.touches(vec![sample]));
@@ -922,6 +972,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
     window.setContentMinSize(NSSize::new(f64::from(config.min_size[0]), f64::from(config.min_size[1])));
     let view = CtkView::new(mtm, content);
     view.setWantsLayer(true);
+    view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
     window.setContentView(Some(&view));
     window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
     let center: Retained<AnyObject> = unsafe { msg_send![objc2::class!(NSNotificationCenter), defaultCenter] };

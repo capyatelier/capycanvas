@@ -4076,6 +4076,11 @@ impl OwnerLoopState {
                 }
                 GesturePhase::End => self.rt.pinch_anchor = None,
             },
+            OwnerMsg::TrackpadTouch { id, phase, position_physical, time_ns } => {
+                if let Ok(reply) = self.rt.session.input(UiInput::TrackpadTouch { id, phase, position: position_physical, time_ns }) {
+                    self.rt.apply_pointer_reply(&reply, time_ns);
+                }
+            }
             OwnerMsg::Scroll(scroll) => {
                 if let Ok(change) = crate::owner_state::scroll_canvas(&mut self.rt.session, scroll, self.rt.scale.factor()) {
                     self.rt.note_navigation(change);
@@ -17234,6 +17239,45 @@ mod tests {
         assert_eq!(gallery_owner.session().engine().metrics().committed_strokes, 0);
         drop(gallery_owner);
         let _ = std::fs::remove_dir_all(&gallery_dir);
+    }
+
+    #[test]
+    fn three_or_four_trackpad_fingers_scrub_the_layer_clear_and_a_blur_ends_the_scrub() {
+        use ctk::PointerPhase::{Down, Move, Up};
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        for (fingers, blurred, clears) in [(2, false, false), (3, false, true), (4, false, true), (3, true, false)] {
+            let mut h = PhoneRouterHarness::new(false, [390, 844]);
+            for (phase, x) in [(PenPhase::Down, 150.), (PenPhase::Move, 200.), (PenPhase::Up, 240.)] {
+                h.send_pen(phase, [x, 400.], 0.7);
+            }
+            h.owner.settle(32);
+            h.route(RouterInput::PointerMove {
+                buttons: None, position_logical: [195., 420.], scale: 1., modifiers: Default::default(), time: InputTimestamp::same(h.owner.clock.now_ns()),
+            });
+            let paint = |h: &PhoneRouterHarness| h.owner.session().engine().document().artwork.paint.clone();
+            let painted = paint(&h);
+            let mut send = |phase, x: f32| {
+                h.owner.clock.advance_ms(8);
+                for slot in 0..fingers {
+                    h.route(RouterInput::TrackpadTouch {
+                        slot, phase, position_logical: [x + slot as f32 * 30., 40.], scale: 1., time_ns: h.owner.clock.now_ns(),
+                    });
+                }
+                if blurred && phase == Move && x == 100. {
+                    h.route(RouterInput::WindowFocus { focused: false, scale: 1., time: InputTimestamp::same(h.owner.clock.now_ns()) });
+                }
+                h.settle();
+            };
+            send(Down, 40.);
+            for x in [60., 80., 100., 80., 60., 40., 60., 80., 100.] { send(Move, x); }
+            send(Up, 100.);
+            assert_eq!(paint(&h) != painted, clears, "{fingers} fingers, blurred: {blurred}");
+            if clears {
+                h.owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+                h.settle();
+                assert_eq!(paint(&h), painted, "one Undo brings the layer back");
+            }
+        }
     }
 
     #[test]

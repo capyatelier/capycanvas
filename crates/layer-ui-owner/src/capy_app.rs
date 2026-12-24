@@ -1048,6 +1048,9 @@ impl ContentEventSink for CapyContentSink {
                     rotation,
                 });
             }
+            RoutedContentEvent::TrackpadTouch { id, phase, position_physical, time_ns } => {
+                self.owner.send(OwnerMsg::TrackpadTouch { id, phase: to_contact_phase(phase), position_physical, time_ns });
+            }
             RoutedContentEvent::Scroll(scroll) => self.owner.send(OwnerMsg::Scroll(scroll)),
             RoutedContentEvent::Contact { batch, .. } => {
                 let info = self.resolve_pen_info(batch.device());

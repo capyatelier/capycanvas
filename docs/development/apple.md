@@ -47,9 +47,9 @@ xcrun simctl install SIMULATOR_ID CapyGPU.app && xcrun simctl launch SIMULATOR_I
 `macOS/CapyCanvas.entitlements` and `PrivacyInfo.xcprivacy`. Never launch that
 bundle on a Mac with a released install: it shares the installed app's container.
 
-The `native_journey` example clicks chrome and draws with synthetic AppKit
-mouse events and saves captures of its own window to `CAPY_JOURNEY_OUT`; bundle
-and `open` it the same way.
+The `native_journey` example clicks chrome, draws and scrubs with synthetic
+AppKit mouse events and trackpad touches, and saves captures of its own window to
+`CAPY_JOURNEY_OUT`; bundle and `open` it the same way.
 
 On macOS 26, touch-display drivers such as XP-Pen's XTouchDriver post a finger as
 plain left-mouse events, so the AppKit shell sends ctk a touch for a left-button

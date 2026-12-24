@@ -135,6 +135,12 @@ pub enum RoutedContentEvent {
         scale: f32,
         rotation: f32,
     },
+    TrackpadTouch {
+        id: u64,
+        phase: PointerPhase,
+        position_physical: [f32; 2],
+        time_ns: u64,
+    },
     Scroll(ContentScroll),
     Contact { batch: ContentBatch, route: ContactRoute },
     PenSurfaceContact { batch: ContentBatch },
@@ -368,6 +374,13 @@ pub enum RouterInput {
         gesture_scale: Option<f32>,
         rotation_radians: f32,
     },
+    TrackpadTouch {
+        slot: u64,
+        phase: PointerPhase,
+        position_logical: [f32; 2],
+        scale: f32,
+        time_ns: u64,
+    },
     Key {
         key: ctk::KeyEvent,
         time_ns: u64,
@@ -417,6 +430,12 @@ pub enum RouterAction {
         delta_physical: [f32; 2],
         scale: f32,
         rotation: f32,
+    },
+    ContentTrackpadTouch {
+        id: u64,
+        phase: PointerPhase,
+        position_physical: [f32; 2],
+        time_ns: u64,
     },
     ContentScroll(ContentScroll),
     ContentContact { batch: ContentBatch, route: ContactRoute },
@@ -536,6 +555,8 @@ pub struct InputRouter {
     pen_over_chrome: bool,
     pinch_scale: Option<f32>,
     pinch_ignored: bool,
+    trackpad_touches: HashMap<u64, (u64, [f32; 2])>,
+    trackpad_ignored: bool,
     tooltip_generation: Option<u64>,
     dismissed_menu: Option<u64>,
     dismissed_transient: Option<u64>,
@@ -572,6 +593,8 @@ impl InputRouter {
             pen_over_chrome: false,
             pinch_scale: None,
             pinch_ignored: false,
+            trackpad_touches: HashMap::new(),
+            trackpad_ignored: false,
             tooltip_generation: None,
             dismissed_menu: None,
             dismissed_transient: None,
@@ -765,6 +788,11 @@ impl InputRouter {
 
     fn cancel_pointer_and_pens(&mut self, scale: f32, time: InputTimestamp, emit: &mut dyn FnMut(RouterAction)) {
         self.dispatch(RouterInput::PointerCancel { scale, time }, &mut *emit);
+        for (_, (id, position_physical)) in self.trackpad_touches.drain() {
+            if !self.trackpad_ignored {
+                emit(RouterAction::ContentTrackpadTouch { id, phase: PointerPhase::Cancel, position_physical, time_ns: time.event_ns });
+            }
+        }
         let tools: Vec<u64> = self.pen_captures.keys().copied().collect();
         for tool_id in tools {
             if let Some(capture) = self.pen_captures.get_mut(&tool_id) {
@@ -2348,6 +2376,30 @@ impl InputRouter {
                     rotation: rotation_radians,
                 });
             }
+            RouterInput::TrackpadTouch { slot, phase, position_logical, scale, time_ns } => {
+                let position_physical = position_logical.map(|n| n * scale);
+                match phase {
+                    PointerPhase::Down => {
+                        if self.trackpad_touches.is_empty() {
+                            self.flush_touch(&mut emit);
+                            self.trackpad_ignored = !self.touch_contacts.is_empty() || self.hits_ui(self.pointer_logical);
+                        }
+                        self.trackpad_touches.insert(slot, (self.next_touch_id, position_physical));
+                        self.next_touch_id += 1;
+                    }
+                    _ => match self.trackpad_touches.get_mut(&slot) {
+                        Some((_, last)) => *last = position_physical,
+                        None => return,
+                    },
+                }
+                let (id, _) = self.trackpad_touches[&slot];
+                if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+                    self.trackpad_touches.remove(&slot);
+                }
+                if !self.trackpad_ignored {
+                    emit(RouterAction::ContentTrackpadTouch { id, phase, position_physical, time_ns });
+                }
+            }
             RouterInput::Key { key, time_ns } => {
                 if matches!(key, ctk::KeyEvent::Press { .. } | ctk::KeyEvent::End(ctk::KeyEnd::Released(_))) {
                     self.flush_touch(&mut emit);
@@ -2820,6 +2872,8 @@ pub fn dispatch_content_action(
             scale,
             rotation,
         },
+        RouterAction::ContentTrackpadTouch { id, phase, position_physical, time_ns } =>
+            RoutedContentEvent::TrackpadTouch { id, phase, position_physical, time_ns },
         RouterAction::ContentScroll(scroll) => RoutedContentEvent::Scroll(scroll),
     };
     if let Some(sink) = sink {
@@ -5763,6 +5817,52 @@ mod tests {
         assert!(f.send(pinch(GesturePhase::Begin)).iter().any(|a| matches!(a, RouterAction::ContentPinch { phase: GesturePhase::Begin, .. })),
             "pinch at the same origin reaches the canvas once the menu is dismissed");
         let _ = f.send(pinch(GesturePhase::End));
+    }
+
+    #[test]
+    fn trackpad_fingers_reach_the_canvas_only_when_they_land_over_it_and_are_cancelled_before_a_blur() {
+        use PointerPhase::{Cancel, Down, Move, Up};
+        let mut f = RouterFixture::new();
+        let finger = |slot, phase, x: f32, ms: u64| RouterInput::TrackpadTouch { slot, phase, position_logical: [x, 50.], scale: 2., time_ns: ms * 1_000_000 };
+        let hover = |x: f32| RouterInput::PointerMove { buttons: None, position_logical: [x, 90.], scale: 2., modifiers: KeyModifiers::default(), time: InputTimestamp::same(1) };
+        let sent = |actions: &[RouterAction]| actions.iter().filter_map(|a| match a {
+            RouterAction::ContentTrackpadTouch { id, phase, position_physical, .. } => Some((*id, *phase, *position_physical)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
+        regions.4 = Some(ctk_scene::PresentedMenu {
+            generation: 60,
+            panes: Arc::from([ctk_scene::PresentedMenuPane {
+                id: 1,
+                rows_id: 1,
+                outline: ctk_scene::PopupOutline::rectangular(Rect::new(100.0, 50.0, 140.0, 120.0)),
+                rows: Arc::from([]),
+            }]),
+        });
+        f.shared.ui.set_menu_live(true);
+        f.shared.ui.publish_presented_hits(60, regions);
+
+        let _ = f.send(hover(150.));
+        assert!(sent(&f.send(finger(7, Down, 10., 1))).is_empty(), "fingers that land while the pointer is over a menu leave the canvas alone");
+        let _ = f.send(hover(500.));
+        for (slot, phase) in [(8, Down), (7, Move), (8, Move), (7, Up), (8, Up)] {
+            assert!(sent(&f.send(finger(slot, phase, 20., 2))).is_empty(), "until every finger has lifted");
+        }
+
+        let ids: Vec<u64> = (7..10).map(|slot| {
+            let down = sent(&f.send(finger(slot, Down, slot as f32, 3)));
+            assert_eq!(down.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(), [(Down, [slot as f32 * 2., 100.])]);
+            down[0].0
+        }).collect();
+        let _ = f.send(hover(150.));
+        assert_eq!(sent(&f.send(finger(8, Move, 30., 4))), [(ids[1], Move, [60., 100.])], "a group keeps the canvas it landed on");
+        assert_eq!(sent(&f.send(finger(7, Up, 7., 5))), [(ids[0], Up, [14., 100.])]);
+        let blurred = f.send(RouterInput::WindowFocus { focused: false, scale: 2., time: InputTimestamp::same(6_000_000) });
+        let mut cancelled = sent(&blurred);
+        cancelled.sort_by_key(|c| c.0);
+        assert_eq!(cancelled, [(ids[1], Cancel, [60., 100.]), (ids[2], Cancel, [18., 100.])]);
+        assert!(matches!(blurred.last(), Some(RouterAction::ContentBlur)));
+        assert!(sent(&f.send(finger(8, Move, 40., 7))).is_empty(), "a cancelled finger stays cancelled");
     }
 
     #[test]

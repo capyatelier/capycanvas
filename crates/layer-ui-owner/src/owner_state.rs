@@ -109,6 +109,12 @@ pub enum OwnerMsg {
         scale: f32,
         rotation: f32,
     },
+    TrackpadTouch {
+        id: u64,
+        phase: ContactPhase,
+        position_physical: [f32; 2],
+        time_ns: u64,
+    },
     Scroll(ctk_runtime::router::ContentScroll),
     CanvasGeometry { layout: Arc<ctk_runtime::state::ShellLayout> },
     Dispatch(UiAction, mpsc::Sender<Result<(), String>>),
