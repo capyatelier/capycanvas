@@ -13612,3 +13612,162 @@ fn phone_tapping_filter_row_closes_drawer_and_exposes_canvas_accept_and_cancel_c
         assert_eq!(h.session.state().layers.len(), before_layers + 1, "{label}: filter committed on canvas");
     }
 }
+
+#[test]
+fn phone_filters_reopen_remembers_scroll_and_category_position_while_menus_and_desktop_stay_unchanged() {
+    use crate::panel_ctx::scroll_keys::OverlayScroll;
+    use layer_ui::{BrushLibraryAction, DrawerPicker, DrawerPickerRowKey, DrawerPickerSource, HeaderItem, Panel, ToolbarControl};
+
+    let rows_key = OverlayScroll::BrushLibraryRows.key();
+    let sets_key = OverlayScroll::BrushLibrarySets.key();
+    let menu_key = OverlayScroll::PhoneMenu.key();
+    let max_of = |host: &WorkspaceHost, key: ctk::ScrollAreaKey| {
+        host.direct_scroll_targets().into_iter().find(|t| t.key == key).map(|t| t.max_scroll_y).unwrap_or(0.0)
+    };
+
+    let mut port = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    port.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+    let _ = port.frame();
+    let tp = port.snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().clone();
+    let richest = tp.sets.iter().max_by_key(|s| s.count).expect("richest filter category").key.clone();
+    port.apply([UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: richest.clone() } }]);
+    let _ = port.frame();
+
+    let port_sets_max = max_of(&port.host, sets_key);
+    let rows_max = max_of(&port.host, rows_key);
+    assert!(port_sets_max > 20.0 && rows_max > 40.0, "portrait Filters must scroll both sets ({port_sets_max}) and rows ({rows_max})");
+    let want_port_sets = (port_sets_max * 0.75).round();
+    let want_rows = (rows_max * 0.65).round();
+    port.host.sync_scroll_offset(sets_key, want_port_sets);
+    port.host.sync_scroll_offset(rows_key, want_rows);
+    let _ = port.frame();
+    assert!((port.host.scroll_offset(sets_key) - want_port_sets).abs() < 0.5);
+    assert!((port.host.scroll_offset(rows_key) - want_rows).abs() < 0.5);
+
+    let first_filter_id = match &port.snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().rows[0].key {
+        DrawerPickerRowKey::Filter { id } => id.clone(),
+        _ => panic!("expected filter row"),
+    };
+    port.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: first_filter_id } }]);
+    let _ = port.frame();
+    assert!(port.snap.customization.drawer.is_none(), "portrait pick closed Filters drawer");
+
+    port.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+    let _ = port.frame();
+    assert_eq!(
+        port.snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().source,
+        DrawerPickerSource::Set { key: richest.clone() },
+        "portrait reopen while trial active keeps remembered category",
+    );
+    assert!(
+        (port.host.scroll_offset(rows_key) - want_rows).abs() < 0.5,
+        "portrait reopen while trial active must keep remembered rows scroll {want_rows}, got {}",
+        port.host.scroll_offset(rows_key),
+    );
+    assert!(
+        (port.host.scroll_offset(sets_key) - want_port_sets).abs() < 0.5,
+        "portrait reopen while trial active must keep remembered sets rail scroll {want_port_sets}, got {}",
+        port.host.scroll_offset(sets_key),
+    );
+
+    let _ = port.session.discard_filter_trial();
+    port.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+    let _ = port.frame();
+    port.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+    let _ = port.frame();
+    assert_eq!(
+        port.snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().source,
+        DrawerPickerSource::Set { key: richest.clone() },
+    );
+    assert!((port.host.scroll_offset(rows_key) - want_rows).abs() < 0.5, "portrait reopen after Layers keeps rows scroll");
+    assert!((port.host.scroll_offset(sets_key) - want_port_sets).abs() < 0.5, "portrait reopen after Layers keeps sets rail scroll");
+
+    port.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let _ = port.frame();
+    let menu_max = max_of(&port.host, menu_key);
+    if menu_max > 10.0 {
+        port.host.sync_scroll_offset(menu_key, (menu_max * 0.5).round());
+        let _ = port.frame();
+        assert!(port.host.scroll_offset(menu_key) > 1.0);
+        port.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        let _ = port.frame();
+        port.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let _ = port.frame();
+        assert_eq!(port.host.scroll_offset(menu_key), 0.0, "phone Menu still resets scroll on reopen");
+    }
+
+    let mut land = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Painter);
+    land.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+    let _ = land.frame();
+    land.apply([UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: richest.clone() } }]);
+    let _ = land.frame();
+    let sets_max = max_of(&land.host, sets_key);
+    let land_rows_max = max_of(&land.host, rows_key);
+    assert!(sets_max > 20.0 && land_rows_max > 40.0, "landscape Filters must scroll both sets ({sets_max}) and rows ({land_rows_max})");
+    let want_sets = (sets_max * 0.7).round();
+    let want_land_rows = (land_rows_max * 0.6).round();
+    land.host.sync_scroll_offset(sets_key, want_sets);
+    land.host.sync_scroll_offset(rows_key, want_land_rows);
+    let _ = land.frame();
+
+    let pick_id = match &land.snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().rows[0].key {
+        DrawerPickerRowKey::Filter { id } => id.clone(),
+        _ => panic!("expected filter row"),
+    };
+    land.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: pick_id } }]);
+    let _ = land.frame();
+    assert!(land.snap.customization.drawer.is_none());
+    land.host.set_accessibility_active(true);
+    let _ = land.frame();
+    let apply_r = land.host.build_accessibility_tree().nodes.iter().find_map(|(_, n)| {
+        (n.author_id() == Some("settings-bar-filter-apply"))
+            .then(|| n.bounds())
+            .flatten()
+            .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+    }).expect("landscape Accept button");
+    let apply_acts = land.tap(PhoneHarness::center(apply_r));
+    land.apply(apply_acts);
+    assert!(!land.session.has_filter_trial());
+    land.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+    let _ = land.frame();
+    assert_eq!(
+        land.snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().source,
+        DrawerPickerSource::Set { key: richest },
+        "landscape reopen after pick + apply keeps remembered category",
+    );
+    assert!(
+        (land.host.scroll_offset(sets_key) - want_sets).abs() < 0.5,
+        "landscape reopen must restore sets rail scroll {want_sets}, got {}",
+        land.host.scroll_offset(sets_key),
+    );
+    assert!(
+        (land.host.scroll_offset(rows_key) - want_land_rows).abs() < 0.5,
+        "landscape reopen must restore rows scroll {want_land_rows}, got {}",
+        land.host.scroll_offset(rows_key),
+    );
+
+    let vp = [1200.0_f32, 520.0_f32];
+    let mut desktop = test_session_with_preset(Platform::Gtk, [1200, 520], WorkspacePreset::Painter);
+    let filters_id = desktop.state().workspace.layout.header.entries().find_map(|e| match e.item {
+        HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Adjustments } } => Some(e.id),
+        _ => None,
+    }).unwrap();
+    let _ = apply_host_measurements(&mut desktop, vp, 1.0, 0);
+    desktop.dispatch(UiAction::ActivateHeaderItem { id: filters_id }).unwrap();
+    let snap = apply_host_measurements(&mut desktop, vp, 1.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(vp, 1.0, Some(false), 1_000_000_000);
+    let desktop_sets_max = max_of(&host, sets_key);
+    assert!(desktop_sets_max > 0.0, "expected scrollable desktop sets rail at 520px height, got {desktop_sets_max}");
+    host.sync_scroll_offset(sets_key, desktop_sets_max);
+    let _ = host.build_scene(vp, 1.0, Some(false), 1_050_000_000);
+    desktop.dispatch(UiAction::ActivateHeaderItem { id: filters_id }).unwrap();
+    let closed_snap = apply_host_measurements(&mut desktop, vp, 1.0, 2);
+    host.update_snapshot(closed_snap, 1_100_000_000);
+    desktop.dispatch(UiAction::ActivateHeaderItem { id: filters_id }).unwrap();
+    let reopened_snap = apply_host_measurements(&mut desktop, vp, 1.0, 3);
+    host.update_snapshot(reopened_snap, 1_200_000_000);
+    let _ = host.build_scene(vp, 1.0, Some(false), 2_200_000_000);
+    assert_eq!(host.scroll_offset(sets_key), 0.0, "desktop Filters sets rail behavior unchanged");
+}

@@ -2984,5 +2984,145 @@ fn phone_filter_selection_closes_filters_drawer_and_keeps_trial_while_pickers_an
     assert!(desktop.has_filter_trial());
 }
 
+#[test]
+fn phone_filters_reopen_remembers_last_category_and_search_in_session_while_desktop_is_unchanged() {
+    let active_picker = |s: &UiSession<Recorder>| {
+        let view = s.state.brush_settings.as_ref().and_then(|v| v.drawer_picker.as_deref()).expect("Filters picker view");
+        (view.source.clone(), view.search_query.clone())
+    };
+
+    for platform in [Platform::Android, Platform::Web] {
+        let mut s = phone_session_for(platform, WorkspacePreset::Painter, [411, 891]);
+        s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+        let categories: Vec<std::sync::Arc<str>> = s
+            .state
+            .brush_settings
+            .as_ref()
+            .and_then(|v| v.drawer_picker.as_deref())
+            .expect("Filters picker")
+            .sets
+            .iter()
+            .filter_map(|set| match &set.key {
+                crate::DrawerPickerSetKey::FilterCategory { category } => Some(category.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(categories.len() >= 3, "expected multiple filter categories: {categories:?}");
+        let default_cat = categories[0].clone();
+        let target_cat = categories[categories.len() - 1].clone();
+        let browse_cat = categories[1].clone();
+
+        s.dispatch(UiAction::BrushLibrary {
+            action: crate::BrushLibraryAction::SelectDrawerPickerSet {
+                key: crate::DrawerPickerSetKey::FilterCategory { category: target_cat.clone() },
+            },
+        }).unwrap();
+        assert_eq!(
+            active_picker(&s),
+            (crate::DrawerPickerSource::Set { key: crate::DrawerPickerSetKey::FilterCategory { category: target_cat.clone() } }, String::new()),
+        );
+        let picked_filter = match &s.state.brush_settings.as_ref().unwrap().drawer_picker.as_deref().unwrap().rows[0].key {
+            crate::DrawerPickerRowKey::Filter { id } => id.clone(),
+            _ => panic!("expected filter row"),
+        };
+
+        s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+        assert!(s.state.customization.drawer.is_none());
+        s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+        assert_eq!(
+            active_picker(&s).0,
+            crate::DrawerPickerSource::Set { key: crate::DrawerPickerSetKey::FilterCategory { category: target_cat.clone() } },
+            "{platform:?}: reopening Filters after dismiss returns to last category",
+        );
+
+        let save_count_before = s.state.requests.iter().filter(|r| matches!(r.kind, crate::HostRequestKind::SaveSettings { .. })).count();
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: picked_filter } }).unwrap();
+        assert!(s.state.customization.drawer.is_none(), "{platform:?}: pick closes Filters drawer");
+        assert!(s.has_filter_trial());
+
+        s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+        s.dispatch(UiAction::BrushLibrary {
+            action: crate::BrushLibraryAction::SelectDrawerPickerSet {
+                key: crate::DrawerPickerSetKey::FilterCategory { category: browse_cat.clone() },
+            },
+        }).unwrap();
+        s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+        s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+        assert_eq!(
+            active_picker(&s).0,
+            crate::DrawerPickerSource::Set { key: crate::DrawerPickerSetKey::FilterCategory { category: browse_cat.clone() } },
+            "{platform:?}: reopening Filters while another filter trial is active keeps last browsed category",
+        );
+
+        let serial = s.filter_trial.as_ref().unwrap().serial;
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::ApplyTrial { serial } }).unwrap();
+        s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+        s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+        assert_eq!(
+            active_picker(&s).0,
+            crate::DrawerPickerSource::Set { key: crate::DrawerPickerSetKey::FilterCategory { category: browse_cat.clone() } },
+            "{platform:?}: reopening Filters after applying trial returns to last category",
+        );
+
+        s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::SetSearch { query: "blur".into() } }).unwrap();
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+        assert!(s.state.customization.drawer.is_none());
+        let serial = s.filter_trial.as_ref().unwrap().serial;
+        s.dispatch(UiAction::Effect { action: crate::EffectAction::DiscardTrial { serial } }).unwrap();
+        s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+        assert_eq!(
+            active_picker(&s),
+            (crate::DrawerPickerSource::Search, "blur".to_string()),
+            "{platform:?}: reopening Filters after search pick and cancel restores search view",
+        );
+        let save_count_after = s.state.requests.iter().filter(|r| matches!(r.kind, crate::HostRequestKind::SaveSettings { .. })).count();
+        assert_eq!(save_count_before, save_count_after, "{platform:?}: filter location is session memory only");
+
+        let mut fresh = phone_session_for(platform, WorkspacePreset::Painter, [411, 891]);
+        fresh.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+        assert_eq!(
+            active_picker(&fresh),
+            (crate::DrawerPickerSource::Set { key: crate::DrawerPickerSetKey::FilterCategory { category: default_cat } }, String::new()),
+            "{platform:?}: fresh session starts at default filter category",
+        );
+    }
+
+    let mut desktop = session(Platform::Gtk);
+    adopt_preset(&mut desktop, WorkspacePreset::Painter);
+    desktop.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+    let adj_header_id = desktop
+        .state
+        .workspace
+        .layout
+        .header
+        .entries()
+        .find(|e| e.item == crate::HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Adjustments } })
+        .expect("desktop header Adjustments item")
+        .id;
+    desktop.dispatch(UiAction::MeasureHeader {
+        height: 60.0,
+        items: vec![crate::HeaderItemBounds {
+            id: adj_header_id,
+            bounds: crate::Bounds { x: 80.0, y: 0.0, width: 40.0, height: 60.0 },
+        }],
+        menu: None,
+    }).unwrap();
+    desktop.dispatch(UiAction::ActivateHeaderItem { id: adj_header_id }).unwrap();
+    desktop.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+    desktop.dispatch(UiAction::BrushLibrary {
+        action: crate::BrushLibraryAction::SelectDrawerPickerSet {
+            key: crate::DrawerPickerSetKey::FilterCategory { category: "color".into() },
+        },
+    }).unwrap();
+    desktop.dispatch(UiAction::ActivateHeaderItem { id: adj_header_id }).unwrap();
+    assert!(desktop.state.customization.drawer.is_none());
+    desktop.dispatch(UiAction::ActivateHeaderItem { id: adj_header_id }).unwrap();
+    assert_eq!(
+        active_picker(&desktop).0,
+        crate::DrawerPickerSource::Set { key: crate::DrawerPickerSetKey::FilterCategory { category: "blur".into() } },
+        "desktop Sketch Filters drawer keeps snapping back to active trial category on reopen",
+    );
+}
+
 
 include!("phone_restore_tests.rs");

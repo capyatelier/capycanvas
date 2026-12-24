@@ -545,9 +545,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     crate::DrawerPicker::Filters => {
                         let active_cat = self.filter_active_category();
                         let entry = self.drawer_pickers.entry(picker).or_default();
+                        let phone = self.state.customization.drawer.as_ref().is_some_and(|d| matches!(d.anchor, DrawerAnchor::Phone { .. }));
                         if entry.query.trim().is_empty()
                             && let Some(category) = active_cat
-                            && (entry.set.is_none() || self.filter_trial.is_some())
+                            && (entry.set.is_none() || (!phone && self.filter_trial.is_some()))
                         {
                             entry.set = Some(crate::DrawerPickerSetKey::FilterCategory { category });
                         }

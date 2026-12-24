@@ -165,7 +165,9 @@ pub(crate) struct BrushLibraryHost {
     mount: Cell<Option<MountId>>,
     scroll_by_source: HashMap<LibrarySource, f32>,
     picker_scroll: HashMap<(DrawerPicker, DrawerPickerSource), f32>,
-    last_picker: Option<(DrawerPicker, DrawerPickerSource)>,
+    picker_sets_scroll: HashMap<DrawerPicker, f32>,
+    picker_chips_scroll: HashMap<DrawerPicker, f32>,
+    last_picker: Option<(DrawerPicker, DrawerPickerSource, bool, bool)>,
     open_picker: Option<Option<DrawerPicker>>,
     last_source: Option<LibrarySource>,
     drag: Option<LibraryDrag>,
@@ -197,6 +199,8 @@ impl Default for BrushLibraryHost {
             mount: Cell::new(None),
             scroll_by_source: HashMap::new(),
             picker_scroll: HashMap::new(),
+            picker_sets_scroll: HashMap::new(),
+            picker_chips_scroll: HashMap::new(),
             last_picker: None,
             open_picker: None,
             last_source: None,
@@ -258,12 +262,22 @@ impl BrushLibraryHost {
         }
     }
 
+    fn save_picker_scroll(&mut self) {
+        let Some((picker, source, phone, narrow)) = self.last_picker.take() else { return };
+        self.picker_scroll.insert((picker, source), self.rows_scroll.offset_y());
+        if phone && picker == DrawerPicker::Filters {
+            if narrow {
+                self.picker_chips_scroll.insert(picker, self.chips_scroll.offset_y());
+            } else {
+                self.picker_sets_scroll.insert(picker, self.sets_scroll.offset_y());
+            }
+        }
+    }
+
     pub(crate) fn sync(&mut self, view: Option<&BrushSettingsView>, focused: Option<NodeId>, font_size: f32, scale: f32) {
         self.flush_reveals();
         let Some(view) = view else {
-            if let Some(prev) = self.last_picker.take() {
-                self.picker_scroll.insert(prev, self.rows_scroll.offset_y());
-            }
+            self.save_picker_scroll();
             self.open_picker = None;
             self.scroll_by_source.clear();
             self.last_source = None;
@@ -293,24 +307,29 @@ impl BrushLibraryHost {
             self.rename.close();
             self.renaming_set = None;
             self.drag = None;
+            let remember_phone_filters = view.phone && tp.picker == DrawerPicker::Filters;
             let key = (tp.picker, tp.source.clone());
-            if self.last_picker.as_ref() != Some(&key) {
-                if let Some(prev) = self.last_picker.take() {
-                    self.picker_scroll.insert(prev, self.rows_scroll.offset_y());
+            let state_key = (tp.picker, tp.source.clone(), view.phone, view.narrow);
+            let remembered_rows = self.picker_scroll.get(&key).copied();
+            if self.last_picker.as_ref() != Some(&state_key) {
+                self.save_picker_scroll();
+                self.rows_scroll.sync_offset(remembered_rows.unwrap_or(0.0), None);
+                if remember_phone_filters {
+                    if view.narrow && let Some(chips_x) = self.picker_chips_scroll.get(&tp.picker).copied() {
+                        self.chips_scroll.sync_offset(chips_x, None);
+                    } else if !view.narrow && let Some(sets_y) = self.picker_sets_scroll.get(&tp.picker).copied() {
+                        self.sets_scroll.sync_offset(sets_y, None);
+                    }
                 }
-                let restored = self.picker_scroll.get(&key).copied().unwrap_or(0.0);
-                self.rows_scroll.sync_offset(restored, None);
-                self.last_picker = Some(key);
+                self.last_picker = Some(state_key);
             }
             if reveal {
-                self.pending_chip_reveal.set(true);
-                self.pending_row_reveal.set(true);
+                self.pending_chip_reveal.set(!(remember_phone_filters && view.narrow && self.picker_chips_scroll.contains_key(&tp.picker)));
+                self.pending_row_reveal.set(!(remember_phone_filters && remembered_rows.is_some()));
             }
             return;
         }
-        if let Some(prev) = self.last_picker.take() {
-            self.picker_scroll.insert(prev, self.rows_scroll.offset_y());
-        }
+        self.save_picker_scroll();
         let Some(lib) = view.library.as_deref() else {
             self.save_scroll_for_brush();
             self.close_fields();
@@ -562,14 +581,19 @@ impl BrushLibraryHost {
         let dr = &theme.metrics.drawer;
         let (owner, dialog) = (mount.owner(), mount.dialog());
         let (pad, row_h, stride) = (dr.padding, dr.set_row_height, dr.set_row_height + dr.set_row_gap);
-        let oy = self.sets_scroll.offset_y();
+        let content_h = padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad) + bottom_extra;
+        let oy = if vp.height > 0.0 {
+            let max = (content_h - vp.height).max(0.0);
+            let clamped = self.sets_scroll.offset_y().clamp(0.0, max);
+            if clamped != self.sets_scroll.offset_y() {
+                self.revealed_set_offset.set(Some((clamped, max)));
+            }
+            clamped
+        } else {
+            self.sets_scroll.offset_y()
+        };
         self.pending_chip_reveal.set(false);
-        let area = scroll_area(
-            frame_ctx,
-            OverlayScroll::BrushLibrarySets,
-            vp,
-            padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad) + bottom_extra,
-        );
+        let area = scroll_area(frame_ctx, OverlayScroll::BrushLibrarySets, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibrarySets.key()));
         self.sets_scroll.paint_at(out, theme, area, oy, scroll_hit, |out, _| {
             let w = (vp.width - pad * 2.0).max(0.0);
@@ -1041,9 +1065,14 @@ fn scroll_area<'a>(frame_ctx: &'a CapyCtx<'_>, key: OverlayScroll, viewport: Rec
 }
 
 fn reveal_scroll(pending: bool, out: &Cell<Option<(f32, f32)>>, offset: f32, viewport: f32, content: f32, target: Option<(f32, f32)>) -> f32 {
-    let Some((pos, len)) = target.filter(|_| pending && viewport > 0.0) else { return offset };
+    if viewport <= 0.0 { return offset; }
     let max = (content - viewport).max(0.0);
-    let next = (offset + ctk::widget::reveal_delta(pos, len, offset, viewport)).clamp(0.0, max);
+    let clamped = offset.clamp(0.0, max);
+    let Some((pos, len)) = target.filter(|_| pending) else {
+        if clamped != offset { out.set(Some((clamped, max))); }
+        return clamped;
+    };
+    let next = (clamped + ctk::widget::reveal_delta(pos, len, clamped, viewport)).clamp(0.0, max);
     out.set(Some((next, max)));
     next
 }
