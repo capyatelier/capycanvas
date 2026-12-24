@@ -30,30 +30,50 @@ enum Fields<'a> {
 static DETACHED: std::sync::LazyLock<Node> = std::sync::LazyLock::new(|| Arc::new(Expression::Color([0; 4])));
 impl PartialEq for Expression {
     fn eq(&self, other: &Self) -> bool {
-        let mut pending = vec![(self, other)];
-        while let Some((a, b)) = pending.pop() {
-            if std::ptr::eq(a, b) { continue; }
-            if a.fields() != b.fields() { return false; }
-            for pair in a.links().zip(b.links()) {
-                match pair {
-                    (Some(a), Some(b)) => pending.push((a.as_ref(), b.as_ref())),
-                    (None, None) => {}
-                    _ => return false,
+        if std::ptr::eq(self, other) { return true; }
+        let (mut a, mut b) = (self, other);
+        let mut pending: Vec<(&Self, &Self)> = Vec::new();
+        loop {
+            if !std::ptr::eq(a, b) {
+                if a.fields() != b.fields() { return false; }
+                let mut next = None;
+                for pair in a.links().zip(b.links()) {
+                    match pair {
+                        (Some(la), Some(lb)) => {
+                            if !Arc::ptr_eq(la, lb) {
+                                let pair = (la.as_ref(), lb.as_ref());
+                                if next.is_none() { next = Some(pair); } else { pending.push(pair); }
+                            }
+                        }
+                        (None, None) => {}
+                        _ => return false,
+                    }
                 }
+                if let Some(pair) = next { (a, b) = pair; continue; }
             }
+            let Some(pair) = pending.pop() else { return true; };
+            (a, b) = pair;
         }
-        true
     }
 }
 impl Eq for Expression {}
 const HASHED_NODES: usize = 16;
 impl std::hash::Hash for Expression {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let mut pending = std::collections::VecDeque::from([self]);
-        for _ in 0..HASHED_NODES {
-            let Some(node) = pending.pop_front() else { break };
+        let mut pending: [Option<&Self>; HASHED_NODES] = [None; HASHED_NODES];
+        pending[0] = Some(self);
+        let (mut head, mut tail) = (0usize, 1usize);
+        while head < tail {
+            let node = pending[head].unwrap();
+            head += 1;
             node.fields().hash(state);
-            pending.extend(node.children().map(AsRef::as_ref));
+            if tail < HASHED_NODES {
+                for child in node.children() {
+                    pending[tail] = Some(child.as_ref());
+                    tail += 1;
+                    if tail == HASHED_NODES { break; }
+                }
+            }
         }
     }
 }
@@ -890,5 +910,41 @@ mod object_reuse_tests {
         let mut occurrence=doc.scene().occurrence(owner).unwrap().clone();occurrence.offset[0]=256;
         doc.apply(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences,owner,Some(occurrence)).unwrap())).unwrap();
         let moved=build(&doc,&mut cache);assert!(before!=moved);
+    }
+
+    #[test]
+    fn expression_eq_and_hash_agree_on_nested_branched_and_deep_trees() {
+        use std::hash::{Hash, Hasher};
+        let hash_of = |node: &Node| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            node.hash(&mut hasher);
+            hasher.finish()
+        };
+        let leaf = |v: f32| Expression::color([v, 0.0, 0.0, 1.0]);
+        let pair_a = Arc::new(Expression::Combine { front: leaf(0.25), back: leaf(0.75), blend: 1, flags: 0 });
+        let pair_b = Arc::new(Expression::Combine { front: leaf(0.25), back: leaf(0.75), blend: 1, flags: 0 });
+        let pair_c = Arc::new(Expression::Combine { front: leaf(0.25), back: leaf(0.50), blend: 1, flags: 0 });
+        assert!(pair_a == pair_b);
+        assert_eq!(hash_of(&pair_a), hash_of(&pair_b));
+        assert!(pair_a != pair_c);
+
+        // Deep chain exceeding HASHED_NODES (16) must stay equal and consistent in hash.
+        let deep = |opacity: f32, leaf_v: f32| (0..24).fold(leaf(leaf_v), |acc, i| {
+            Arc::new(Expression::Opacity { input: acc, opacity: (opacity - i as f32 * 0.01).to_bits() })
+        });
+        let deep_a = deep(0.9, 0.1);
+        let deep_b = deep(0.9, 0.1);
+        let deep_c = deep(0.9, 0.2);
+        assert!(deep_a == deep_b);
+        assert_eq!(hash_of(&deep_a), hash_of(&deep_b));
+        assert!(deep_a != deep_c);
+
+        // Same fields with different masked children on Effect must compare unequal.
+        let eff_a = Arc::new(Expression::Effect { input: pair_a.clone(), chain: Vec::new(), masks: vec![Some(leaf(0.1))], radius: Some(0) });
+        let eff_b = Arc::new(Expression::Effect { input: pair_a.clone(), chain: Vec::new(), masks: vec![Some(leaf(0.1))], radius: Some(0) });
+        let eff_c = Arc::new(Expression::Effect { input: pair_a.clone(), chain: Vec::new(), masks: vec![Some(leaf(0.9))], radius: Some(0) });
+        assert!(eff_a == eff_b);
+        assert_eq!(hash_of(&eff_a), hash_of(&eff_b));
+        assert!(eff_a != eff_c);
     }
 }

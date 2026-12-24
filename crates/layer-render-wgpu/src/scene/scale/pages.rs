@@ -360,13 +360,40 @@ impl Cache {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     pub source: Option<SourceTarget>,
-    pub expression: graph::Node,
-    pub extent: [u32; 2],
-    pub color: layer_core::color::DocumentColor,
-    pub blend_space: layer_core::BlendSpace,
     pub level: i32,
     pub coordinate: [u32; 2],
+    pub extent: [u32; 2],
     pub format: wgpu::TextureFormat,
+    pub blend_space: layer_core::BlendSpace,
+    pub color: layer_core::color::DocumentColor,
+    pub expression: graph::Node,
+}
+pub(super) struct Siblings {
+    plan: display_mips::Plan,
+    templates: Vec<Key>,
+}
+impl Siblings {
+    pub(super) fn new(plan: display_mips::Plan, templates: Vec<Key>) -> Self {
+        Self { plan, templates }
+    }
+    pub(super) fn area(&self, key: &Key) -> Option<PixelRect> {
+        if self.templates.is_empty()
+            || key.source.is_some()
+            || key.level != self.plan.level
+            || key.extent != self.plan.extent
+        {
+            return None;
+        }
+        let area = bounds(key.coordinate, self.plan.level, self.plan.extent).intersect(self.plan.bounds);
+        if area.is_empty() { return None; }
+        self.templates.iter().any(|t| {
+            t.extent == key.extent
+                && t.format == key.format
+                && t.blend_space == key.blend_space
+                && t.color == key.color
+                && t.expression == key.expression
+        }).then_some(area)
+    }
 }
 impl Key {
     pub fn plan(&self) -> display_mips::Plan {display_mips::Plan::window(self.extent,self.level,bounds(self.coordinate,self.level,self.extent))}
@@ -950,7 +977,7 @@ impl Store {
     }
     pub(super) fn set_optional(&mut self,key:&Key) {let page=self.pages.get_mut(key).unwrap();page.set_optional(true);self.victims.touch(page);self.victims.compact(&self.pages);self.touch(key);}
     pub(super) fn set_optional_content(&mut self,expression:&graph::Node) {
-        let keys=self.pages.iter().filter(|(key,page)|key.source.is_none() && key.expression==*expression && !page.optional).map(|(key,_)|key.clone()).collect::<Vec<_>>();
+        let keys=self.pages.iter().filter(|(key,page)|key.source.is_none() && !page.optional && key.expression==*expression).map(|(key,_)|key.clone()).collect::<Vec<_>>();
         for key in keys {self.set_optional(&key);}
     }
     pub(super) fn set_visible(&mut self,key:&Key) {if let Some(page)=self.pages.get_mut(key) && page.optional {page.set_optional(false);self.victims.touch(page);self.victims.compact(&self.pages);self.touch(key);}}
@@ -1000,23 +1027,86 @@ impl Store {
         }
         if changed {self.victims.compact(&self.pages);}
     }
-    pub(super) fn recycle(&mut self,missing:&mut Vec<Key>,wanted:u64,window:WindowId,siblings:&[(Key,PixelRect)],required_input_level:u32)->Vec<(Key,Held)> {
-        let expected=self.expected.as_deref();
-        let mut spare=self.pages.iter()
-            .filter(|(key,page)|page.optional && !page.pinned()
-                && !siblings.iter().any(|(sibling,area)|sibling==*key && page.matches(expected,*area,required_input_level)))
-            .map(|(key,page)|(rank(page),key.clone())).collect::<Vec<_>>();
-        spare.sort_by_key(|a| a.0);
-        let (mut recycled,mut covered)=(Vec::new(),0);
-        missing.retain(|key| {
-            let size=key.plan().size;
-            let Some(index)=spare.iter().position(|(_,old)|self.pages[old].image.plan.size==size && self.pages[old].image.texture.format()==key.format).filter(|_|covered<wanted) else {return true;};
-            let Page {image,_charge:charge,..}=self.remove(&spare.remove(index).1);
-            covered+=charge.bytes();
-            let image=Image {plan:key.plan(),..Image::clone(&image)};
-            recycled.push((key.clone(),self.place(key.clone(),window,charge,image)));
-            false
-        });
+    pub(super) fn recycle(
+        &mut self,
+        missing: &mut Vec<Key>,
+        wanted: u64,
+        window: WindowId,
+        siblings: &Siblings,
+        required_input_level: u32,
+    ) -> Vec<(Key, Held)> {
+        if missing.is_empty() || wanted == 0 {
+            return Vec::new();
+        }
+        let expected = self.expected.clone();
+        let mut covered = 0u64;
+        let mut skipped = Vec::new();
+        let mut taken = Vec::new();
+        let mut fulfilled = vec![false; missing.len()];
+        let mut remaining = missing.len();
+        while covered < wanted && remaining > 0 {
+            let Some(victim_window) = self
+                .victims
+                .windows
+                .iter()
+                .filter_map(|(&w, share)| {
+                    let top = share.heap.peek()?;
+                    (!top.rank.0).then_some((top.rank, w))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, w)| w)
+            else {
+                break;
+            };
+            let victim = self.victims.windows.get_mut(&victim_window).unwrap().heap.pop().unwrap();
+            let Some((key, page)) = self
+                .ids
+                .get(&victim.id)
+                .and_then(|key| self.pages.get_key_value(key))
+                .filter(|(_, page)| rank(page) == victim.rank)
+            else {
+                continue;
+            };
+            if !page.optional || page.pinned() {
+                skipped.push((victim_window, victim));
+                continue;
+            }
+            let page_size = page.image.plan.size;
+            let page_format = page.image.texture.format();
+            let Some(slot) = missing.iter().enumerate().position(|(i, want)| {
+                !fulfilled[i] && want.plan().size == page_size && want.format == page_format
+            }) else {
+                skipped.push((victim_window, victim));
+                continue;
+            };
+            if let Some(area) = siblings.area(key)
+                && page.matches(expected.as_deref(), area, required_input_level)
+            {
+                skipped.push((victim_window, victim));
+                continue;
+            }
+            let old_key = key.clone();
+            let Page { image, _charge: charge, .. } = self.remove(&old_key);
+            covered += charge.bytes();
+            taken.push((slot, image, charge));
+            fulfilled[slot] = true;
+            remaining -= 1;
+        }
+        for (w, victim) in skipped {
+            if let Some(share) = self.victims.windows.get_mut(&w) {
+                share.heap.push(victim);
+            }
+        }
+        let mut recycled = Vec::with_capacity(taken.len());
+        for (slot, image, charge) in taken {
+            let new_key = missing[slot].clone();
+            let image = Image { plan: new_key.plan(), ..Image::clone(&image) };
+            recycled.push((new_key.clone(), self.place(new_key, window, charge, image)));
+        }
+        if remaining < missing.len() {
+            let mut iter = fulfilled.into_iter();
+            missing.retain(|_| !iter.next().unwrap());
+        }
         recycled
     }
     fn place(&mut self,key:Key,window:WindowId,charge:crate::residency::Charge,image:Image)->Held {
@@ -5544,5 +5634,80 @@ mod stage2_tests {
             counts.push((display_keys,exact_keys));
         }
         assert_eq!(counts,vec![(2,2),(2,2)],"expected_key counts stay identical between 54 and 204 cells: {counts:?}");
+    }
+
+    #[test]
+    fn recycle_protects_siblings_and_skips_pinned_or_mismatched_optional_pages() {
+        let extent = [1024u32, 256u32];
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let doc = super::super::tests::document_at(extent);
+        let frame = Arc::new(SignatureFrame::from_scene(
+            crate::test_support::packet(doc.scene(), extent),
+            Declared::default(),
+        ).unwrap());
+        let mut store = Store::default();
+        store.set_expected(frame.clone());
+        let window = WindowId::new();
+        let sibling_expr: graph::Node = Arc::new(graph::Expression::Color([0.2f32.to_bits(), 0, 0, 1.0f32.to_bits()]));
+        let other_expr: graph::Node = Arc::new(graph::Expression::Color([0.8f32.to_bits(), 0, 0, 1.0f32.to_bits()]));
+        let make_key = |coord: [u32; 2], expr: graph::Node, format: wgpu::TextureFormat| Key {
+            source: None,
+            level: 0,
+            coordinate: coord,
+            extent,
+            format,
+            blend_space: layer_core::BlendSpace::Linear,
+            color: Default::default(),
+            expression: expr,
+        };
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        let commit_optional = |store: &mut Store, key: Key, enc: &mut submission::CommandEncoder| -> Held {
+            let image = store.claim(&r, key.clone(), u64::MAX, window, Class::Visible).unwrap();
+            let write = store.prepare_write(key.clone(), key.plan().bounds, Accuracy::Display, 0).unwrap();
+            store.commit(write, 1, enc);
+            store.set_optional(&key);
+            image
+        };
+
+        // Sibling inside plan.bounds ([0,0]..[512,256]) must be protected.
+        let sib_in = make_key([0, 0], sibling_expr.clone(), wgpu::TextureFormat::Rgba16Float);
+        let _h_in = commit_optional(&mut store, sib_in.clone(), &mut encoder);
+        // Same expression outside plan.bounds ([2,0]) is recyclable.
+        let sib_out = make_key([2, 0], sibling_expr.clone(), wgpu::TextureFormat::Rgba16Float);
+        let _h_out = commit_optional(&mut store, sib_out.clone(), &mut encoder);
+        // Different expression inside bounds, pinned -> must be skipped and stay trimmable after unpin.
+        let pinned_key = make_key([1, 0], other_expr.clone(), wgpu::TextureFormat::Rgba16Float);
+        let pinned_hold = Some(commit_optional(&mut store, pinned_key.clone(), &mut encoder));
+        // Wrong format (Rgba32Float) -> must be skipped.
+        let wrong_fmt = make_key([3, 0], other_expr.clone(), wgpu::TextureFormat::Rgba32Float);
+        let _h_fmt = commit_optional(&mut store, wrong_fmt.clone(), &mut encoder);
+        r.uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::complete(&r);
+
+        // Release unpinned Held handles so only `pinned_hold` keeps `pinned_key` pinned.
+        drop((_h_in, _h_out, _h_fmt));
+
+        let plan = display_mips::Plan::window(extent, 0, PixelRect::new(0, 0, 512, 256));
+        let siblings = Siblings::new(plan, vec![make_key([0, 0], sibling_expr, wgpu::TextureFormat::Rgba16Float)]);
+        let want = make_key([0, 0], other_expr, wgpu::TextureFormat::Rgba16Float);
+        let mut missing = vec![want.clone()];
+        let recycled = store.recycle(&mut missing, want.bytes(), window, &siblings, 0);
+
+        assert_eq!(recycled.len(), 1, "expected exactly one page recycled");
+        assert!(missing.is_empty(), "missing key should be fulfilled");
+        assert!(store.pages.contains_key(&sib_in), "matching sibling inside plan.bounds must stay");
+        assert!(store.pages.contains_key(&pinned_key), "pinned optional page must be skipped");
+        assert!(store.pages.contains_key(&wrong_fmt), "wrong-format optional page must be skipped");
+        assert!(!store.pages.contains_key(&sib_out), "sibling outside plan.bounds should be recycled");
+
+        // Unpin `pinned_key` and verify it was re-inserted into victims and can now be recycled.
+        drop(pinned_hold);
+        let want2 = make_key([1, 0], Arc::new(graph::Expression::Color([0.4f32.to_bits(), 0, 0, 1.0f32.to_bits()])), wgpu::TextureFormat::Rgba16Float);
+        let mut missing2 = vec![want2.clone()];
+        let recycled2 = store.recycle(&mut missing2, want2.bytes(), window, &siblings, 0);
+        assert_eq!(recycled2.len(), 1);
+        assert!(missing2.is_empty());
+        assert!(!store.pages.contains_key(&pinned_key), "unpinned skipped page must remain recyclable");
     }
 }

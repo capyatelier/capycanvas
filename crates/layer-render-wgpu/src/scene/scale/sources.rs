@@ -148,7 +148,7 @@ impl Cache {
                 store.has(&key,*cell,pages::Accuracy::Display,required_input_level) || store.has(&key,*cell,pages::Accuracy::Exact,0)
             })).collect()
     }
-    pub(super) fn sibling_keys(&self,areas:&[(pages::Key,PixelRect)])->Vec<(pages::Key,PixelRect)> {
+    fn sibling_templates(&self,areas:&[(pages::Key,PixelRect)])->Vec<pages::Key> {
         let halves=self.pivot_halves();
         let mut templates=Vec::<pages::Key>::new();
         for (key,_) in areas {
@@ -163,6 +163,14 @@ impl Cache {
                 if !templates.contains(&template) {templates.push(template);}
             }
         }
+        templates
+    }
+    pub(super) fn siblings(&self,areas:&[(pages::Key,PixelRect)])->pages::Siblings {
+        pages::Siblings::new(self.plan,self.sibling_templates(areas))
+    }
+    #[cfg(test)]
+    pub(super) fn sibling_keys(&self,areas:&[(pages::Key,PixelRect)])->Vec<(pages::Key,PixelRect)> {
+        let templates=self.sibling_templates(areas);
         if templates.is_empty() {return Vec::new();}
         pages::coordinates(self.plan.bounds,self.plan.level).flat_map(|coordinate| {
             let area=pages::bounds(coordinate,self.plan.level,self.plan.extent).intersect(self.plan.bounds);
@@ -348,7 +356,7 @@ impl Cache {
         let display=&r.scene_tiers.display;
         let wanted=(native_bytes+bytes+scratch_bytes).saturating_sub(display.headroom(class).min(display.grant().saturating_sub(display.used())));
         if wanted!=0 && bytes!=0 {
-            let siblings=self.sibling_keys(&areas);
+            let siblings=self.siblings(&areas);
             let required_input_level=self.required_input_level();
             held.extend(self.pages.lock().unwrap().recycle(&mut missing,wanted,self.window,&siblings,required_input_level));
             bytes=missing.iter().map(pages::Key::bytes).sum();
