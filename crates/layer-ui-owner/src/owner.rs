@@ -9110,14 +9110,6 @@ mod tests {
 
         let sheet = h.open_panel(Panel::Color);
         let above = [sheet.x + 40.0, sheet.y - 12.0];
-        for (dy, phase) in [(0.0, Down), (-40.0, Move), (-80.0, Move), (-80.0, Up)] {
-            h.send_touch(&[(0, phase, [above[0], above[1] + dy])]);
-        }
-        let grown = h.query(TargetQuery::Drawer).expect("Color stays open after the edge drag");
-        assert!(h.drawer_open() && grown.height > sheet.height + 40.0, "a drag from just outside grows the sheet: {sheet:?} -> {grown:?}");
-
-        let sheet = h.query(TargetQuery::Drawer).unwrap();
-        let above = [sheet.x + 40.0, sheet.y - 12.0];
         h.send_touch(&[(1, Down, above)]);
         assert!(h.drawer_open(), "the outside press waits for the gesture to decide");
         h.send_touch(&[(1, Up, above)]);
@@ -9159,6 +9151,14 @@ mod tests {
         assert!(h.drawer_open(), "the hold declines the sheet and waits for lift to close");
         h.send_touch(&[(5, Up, [above[0], above[1] - 40.0])]);
         assert!(!h.drawer_open(), "lifting after the hold closes the drawer like a press outside");
+
+        let sheet = h.open_panel(Panel::Color);
+        let above = [sheet.x + 40.0, sheet.y - 12.0];
+        for (dy, phase) in [(0.0, Down), (-40.0, Move), (-80.0, Move), (-80.0, Up)] {
+            h.send_touch(&[(0, phase, [above[0], above[1] + dy])]);
+        }
+        let grown = h.query(TargetQuery::Drawer).expect("Color stays open after the edge drag");
+        assert!(h.drawer_open() && grown.height > sheet.height + 40.0, "a drag from just outside grows the sheet: {sheet:?} -> {grown:?}");
     }
 
     #[test]
@@ -16514,7 +16514,7 @@ mod tests {
     }
 
     #[test]
-    fn phone_layers_properties_scrolled_outside_press_closes_drawer_and_tile_tap_switches_in_one_tap() {
+    fn phone_outside_press_above_a_shrunk_properties_drawer_closes_it_without_painting() {
         use layer_ui::Panel;
         use layer_ui_app::TargetQuery;
 
@@ -16548,7 +16548,15 @@ mod tests {
         h.send_touch(&[(2, ctk::PointerPhase::Up, [205.0, exposed_y + 40.0])]);
         assert!(!h.drawer_open(), "outside press in canvas exposed above shrunk Properties drawer must close Layers drawer");
         assert_eq!(h.owner.runtime().query().document_revision, rev_before, "outside press closing shrunk Properties drawer must not paint (D1)");
+    }
 
+    #[test]
+    fn phone_properties_list_expands_its_drawer_scrolls_and_closes_on_an_outside_press_or_color_tile() {
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
+
+        let mut h = PhoneRouterHarness::new(false, [411, 760]);
+        h.set_finger_drawing(1);
         h.owner.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "levels".into() } });
         h.settle();
         let bw_open = h.open_panel(Panel::Layers);
@@ -16615,6 +16623,7 @@ mod tests {
     #[test]
     fn phone_fill_drawing_off_and_ui_captures_emit_zero_canvas_phases() {
         use layer_ui::{CommandId, Panel, StrokeLifecycle};
+        use layer_ui_app::TargetQuery;
 
         let mut h = PhoneRouterHarness::new(false, [390, 844]);
         h.set_finger_drawing(3);
@@ -16643,23 +16652,18 @@ mod tests {
             h.owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } });
         }
         h.settle();
-        let layers_sheet = h.open_panel(Panel::Layers);
 
-        let ui_probes = [
-            ([layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y + 8.0], [layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y - 40.0]),
-            ([layers_sheet.x + 20.0, layers_sheet.y + 1.0], [layers_sheet.x + 20.0, layers_sheet.y + 45.0]),
-            ([layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y + 90.0], [layers_sheet.x + layers_sheet.width * 0.5, layers_sheet.y + 40.0]),
-            ([layers_sheet.x + layers_sheet.width - 36.0, layers_sheet.y + 24.0], [layers_sheet.x + layers_sheet.width - 36.0, layers_sheet.y + 24.0]),
-        ];
-        for (i, (from, to)) in ui_probes.into_iter().enumerate() {
-            let slot = (10 + i) as i32;
+        for (slot, x, y, dy) in [(10, 0.5, 8.0, -48.0), (11, 0.1, 1.0, 44.0), (12, 0.5, 90.0, -50.0), (13, 0.9, 24.0, 0.0)] {
+            let sheet = match h.query(TargetQuery::Drawer) { Some(sheet) => sheet, None => h.open_panel(Panel::Layers) };
+            let from = [sheet.x + sheet.width * x, sheet.y + y];
+            let to = [from[0], from[1] + dy];
             h.send_touch(&[(slot, ctk::PointerPhase::Down, from)]);
             if from != to {
                 h.send_touch(&[(slot, ctk::PointerPhase::Move, to)]);
             }
             h.send_touch(&[(slot, ctk::PointerPhase::Up, to)]);
+            assert_eq!(h.content_touches, 0, "a drag by {dy} from {from:?} on the sheet at {sheet:?} emits no canvas phases");
         }
-        assert_eq!(h.content_touches, 0, "grip, boundary +1, scroll, and control probes emit zero canvas phases");
         assert_eq!(h.owner.session().engine().metrics().committed_strokes, 0);
 
         let sheet_c = h.open_panel(Panel::Color);
