@@ -1101,9 +1101,9 @@ impl Cache {
         let halves=halves.into_iter().take_while(|key|{let fits=key.bytes()<=room;room=room.saturating_sub(key.bytes());fits}).collect::<Vec<_>>();
         let mut cells=halves.iter().map(|key|key.coordinate).collect::<Vec<_>>();
         cells.dedup();
-        let active=self.graph.parts.as_ref().map(|parts|parts.nodes[1].clone());
+        let active=self.graph.parts.as_ref().and_then(|parts|match *parts.nodes[1] {graph::Expression::Source {id,..}=>Some(id),_=>None});
         self.pages.lock().unwrap().park(|key|halves.contains(key)
-            || key.source.is_some() && Some(&key.expression)==active.as_ref() && key.level==self.plan.level && cells.contains(&key.coordinate));
+            || key.source.is_some() && key.source==active && key.level==self.plan.level && cells.contains(&key.coordinate));
         cells
     }
     pub(crate) fn release_warm_cell(&self,coordinate:[u32;2]) {

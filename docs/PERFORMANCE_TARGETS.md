@@ -239,6 +239,14 @@ measured on low and mid tiers:
   120.9 ms, because the slow gesture's creep to a stop no longer redraws an
   unchanged preview; over its first 5.2 s all three hold within 1.2%. Shared
   misses: pan on both, G-Pen and Pencil 1024 px, Oil Paint 110 px.
+- Refused display work and overview reuse (2026-12-23, `25320c937d` →
+  `9da35ad1fb`, three mirrored passes, median fps / worst p99 ms). MovinkPad 11
+  photo pinch in 79.87/22.41 → 83.88/22.34, pinch out 86.88/22.30 → 86.89/11.54,
+  pan 88.56 on both. TCL photo pan 59.20 → 59.37, pinch in 55.36 → 55.53, pinch
+  out 57.03/33.38 → 56.87/33.43: one frame in 342, which main also read in one
+  pass. Default-canvas pinches hold on both and miss on both (MovinkPad 51.20,
+  TCL 35.35 out). Every MovinkPad default pinch out loses 90–120 ms on both
+  builds soon after it starts, while the app recreates its swapchain.
 
 The tier tables identify the exact frozen builds and measurement conditions.
 Exact GPU bounds queries on the top-tier 61 MP canvas take 95–135 ms for a
