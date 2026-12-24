@@ -71,31 +71,31 @@ fn imported_fit_photos_pin_only_the_visible_demand() {
         AuthoredImage::new(Arc::new(builder.finish().unwrap()))
     };
     let mut doc=layer_core::Document::from_artwork(Artwork::new(extent).unwrap()).unwrap();
-    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut r=crate::memory::memory_tests::renderer(doc.composition().color,layer_core::DeviceMemoryFacts {unified:true,..Default::default()}).unwrap();
     let viewport=[1500,1100];
     let zoom=(viewport[0] as f32/extent[0] as f32).min(viewport[1] as f32/extent[1] as f32);
     let view=layer_render::ViewState {width_px:viewport[0],height_px:viewport[1],
         document_to_surface:[zoom,0.,0.,zoom,(viewport[0] as f32-extent[0] as f32*zoom)/2.,(viewport[1] as f32-extent[1] as f32*zoom)/2.]};
-    let mut settled=Vec::new();
-    for seed in 0..10 {
+    let mut first=None;
+    for seed in 0..12 {
         let at=doc.scene().children(None).len();
         let (_,edit)=doc.create_object_layer_edit("Photo",ImageObject::new(photo(seed)),None,at).unwrap();doc.apply(edit).unwrap();
         let frame=FramePacket {view,..packet(doc.scene(),extent)};
         crate::test_support::submit_ready(&mut r,frame).unwrap();
-        for _ in 0..1000 {
+        crate::test_support::wait_until(format_args!("{} photos settle",seed+1),|| {
             r.wait_idle().unwrap();
-            if r.next_frame()!=layer_render::FrameDemand::Work {break;}
-            crate::test_support::submit_ready(&mut r,FramePacket {composite_all:false,reset_layers:false,..frame}).unwrap();
-        }
+            if r.settled() {return Ok(());}
+            if r.next_frame()==layer_render::FrameDemand::Work {
+                crate::test_support::submit_ready(&mut r,FramePacket {composite_all:false,reset_layers:false,..frame}).unwrap();
+            }
+            Err(r.outstanding_terms())
+        });
         let report=r.current_display_memory_report();
         let photos=seed+1;
-        settled.push([report.gpu_bytes,report.pinned_gpu_bytes]);
-        assert!(report.pinned_gpu_bytes<=settled[0][1]+(32<<20),"{photos} photos: settled pins outgrow the view's demand: {} MiB with one photo, {} MiB now",
-            settled[0][1]>>20,report.pinned_gpu_bytes>>20);
-        assert!(r.next_frame()!=layer_render::FrameDemand::Work,"{photos} photos: the view settles");
+        let first=*first.get_or_insert(report.pinned_gpu_bytes);
+        assert!(report.pinned_gpu_bytes<=first+(32<<20),"{photos} photos: settled pins outgrow the view's demand: {} MiB with one photo, {} MiB now",first>>20,report.pinned_gpu_bytes>>20);
+        assert!(report.gpu_bytes<=r.memory.retention_limit(),"{photos} photos keep {} MiB, above the {} MiB that shared memory retains",report.gpu_bytes>>20,r.memory.retention_limit()>>20);
     }
-    let [plateau,last]=[settled[7][0],settled[9][0]];
-    assert!(last<=plateau+(32<<20),"tracked bytes keep growing once the view's demand is resident: {} MiB with eight photos, {} MiB with ten",plateau>>20,last>>20);
 }
 
 fn noisy_photo(seed:u32,extent:[u32;2],profile:layer_core::color::ColorProfile)->AuthoredImage {
