@@ -811,8 +811,11 @@ fn a_menu_tap_reaches_the_menu_before_a_second_finger_on_the_border_closes_it() 
     popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
     popups.server.roundtrip(123);
     let order = popup_touch_order(&popups.shell);
-    assert!(order.contains(&"dismissed"), "the border touch closes the menu: {order:?}");
-    assert_eq!(order.first(), Some(&"touch"), "the menu sees its tap before the border touch closes it: {order:?}");
+    assert!(!order.is_empty() && order.iter().all(|event| *event == "touch"), "the menu sees its tap, and the border touch waits for its lift: {order:?}");
+    popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[124, ms + 3, 1]);
+    popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    popups.server.roundtrip(125);
+    assert_eq!(popup_touch_order(&popups.shell), ["dismissed"], "lifting the border touch closes the menu");
     popups.close();
 }
 
