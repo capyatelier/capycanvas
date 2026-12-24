@@ -11066,7 +11066,8 @@ fn plain_paint_wet_deposit_matches_generic_bitwise() {
     let tid = target(&doc);
     let paper = doc.paper_binding(tid);
     r.prepare_paper_binding(&paper, crate::startup::BRUSH).unwrap();
-    let plain_brush = default_brush(DefaultBrushPreset::HogFlat);
+    let mut plain_brush = default_brush(DefaultBrushPreset::HogFlat);
+    plain_brush.grain = None;
     let mut zero_grain_brush = plain_brush.clone();
     zero_grain_brush.grain = Some(layer_core::BrushGrain { depth: 0.0, ..Default::default() });
     let plain_style = DabStyle::for_brush(&plain_brush, StrokeTool::Brush);
@@ -16106,7 +16107,6 @@ fn stock_stamp_presets_unchanged_with_new_features_off() {
         (DefaultBrushPreset::Paintbrush, 10808.76_f32, [0.0806_f32, 0.0170, 0.0083, 0.6745], 0.706_f32),
         (DefaultBrushPreset::DryScumble, 6608.13, [0.0083, 0.0083, 0.0073, 0.4100], 0.817),
         (DefaultBrushPreset::TexturedFlat, 10568.52, [0.0131, 0.0131, 0.0131, 0.6885], 0.689),
-        (DefaultBrushPreset::Spotter, 2109.87, [0.0202, 0.0202, 0.0176, 0.9961], 0.000),
         (DefaultBrushPreset::WetRound, 8229.06, [0.0068, 0.0819, 0.2367, 0.4551], 0.451),
     ] {
         let brush = default_brush(preset);

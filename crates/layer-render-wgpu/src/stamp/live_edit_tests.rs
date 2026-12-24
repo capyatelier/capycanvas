@@ -2224,6 +2224,9 @@ fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
     let tiny_pressures: Vec<f32> = (0..=16).map(|i| if i <= 9 { 1.0 } else { 0.1 }).collect();
     let tiny_events = common_events(&tiny_pressures);
     let mut tiny_a = default_brush(DefaultBrushPreset::HogFlat);
+    tiny_a.grain = None;
+    tiny_a.shape = BrushShape { follow_direction: 1.0, ..BrushShape::default() };
+    tiny_a.path = Default::default();
     tiny_a.tip = BrushTip::AnalyticEllipse;
     tiny_a.hardness = 1.0;
     tiny_a.opacity = 1.0;
@@ -2729,6 +2732,8 @@ fn dense_r3_brush(flow: f32) -> BrushSnapshot {
     b.wet_mix = Default::default();
     b.rendering = BrushRendering::default();
     b.grain = None;
+    b.shape = BrushShape { follow_direction: 1.0, ..BrushShape::default() };
+    b.path = Default::default();
     b.tip = BrushTip::AnalyticEllipse;
     b.aspect = 1.0;
     b.angle_radians = 0.0;

@@ -11088,7 +11088,7 @@ mod tests {
 
     #[test]
     fn hover_heading_holds_across_pan_zoom_rotate_and_preserves_hover_independent_down() {
-        let brush = default_brush(DefaultBrushPreset::AllaPrima);
+        let brush = default_brush(DefaultBrushPreset::PaintMarker);
         let angle_of = |d: Dab| d.rotation[1].atan2(d.rotation[0]);
         let angle_diff = |a: f32, b: f32| (a - b).sin().atan2((a - b).cos()).abs();
         let make_ev = |seq: u64, phase: PenPhase, x: f32, y: f32, ms: u64, rev: u64| {
@@ -11204,7 +11204,7 @@ mod tests {
 
     #[test]
     fn hover_heading_resets_at_lift_without_leave_and_matches_fresh_reentry() {
-        let brush = default_brush(DefaultBrushPreset::AllaPrima);
+        let brush = default_brush(DefaultBrushPreset::PaintMarker);
         let (mut prod, mut eng) = engine("hover-lift-reset", 512, 512);
         eng.set_brush(brush.clone()).unwrap();
         let make_ev = |seq: u64, phase: PenPhase, x: f32, y: f32, ms: u64| {

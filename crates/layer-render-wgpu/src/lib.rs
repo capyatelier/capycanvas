@@ -1044,6 +1044,7 @@ fn publishes_brush_outline(id: &AssetId) -> bool {
         && id.0.as_ref() != bristle_table::HAIRS_ASSET
         && id.0.as_ref() != bristle_table::FIELD_ASSET
         && layer_core::paper::paper_id_from_asset(&id.0).is_none()
+        && !layer_core::tip_masks::is_builtin_stroke_texture(&id.0)
 }
 
 struct TipArrayAsset {

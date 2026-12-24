@@ -160,6 +160,90 @@ image_tips! {
     SMARDEN_CRUMB_02_TIP_ASSET = "smarden-crumb-02";
     SMARDEN_CRUMB_03_TIP_ASSET = "smarden-crumb-03";
     SMARDEN_CRUMB_04_TIP_ASSET = "smarden-crumb-04";
+    GOUACHE_R3V2_01_TIP_ASSET = "gouache-r3v2-01";
+    GOUACHE_R3V2_02_TIP_ASSET = "gouache-r3v2-02";
+    GOUACHE_R3V2_03_TIP_ASSET = "gouache-r3v2-03";
+    GOUACHE_R3V2_04_TIP_ASSET = "gouache-r3v2-04";
+    ACRYLIC_ROUND_R3V1_01_TIP_ASSET = "acrylic-round-r3v1-01";
+    ACRYLIC_ROUND_R3V1_02_TIP_ASSET = "acrylic-round-r3v1-02";
+    ACRYLIC_ROUND_R3V1_03_TIP_ASSET = "acrylic-round-r3v1-03";
+    ACRYLIC_ROUND_R3V1_04_TIP_ASSET = "acrylic-round-r3v1-04";
+    THICK_OIL_PAINT_R3V2_01_TIP_ASSET = "thick-oil-paint-r3v2-01";
+    THICK_OIL_PAINT_R3V2_02_TIP_ASSET = "thick-oil-paint-r3v2-02";
+    THICK_OIL_PAINT_R3V2_03_TIP_ASSET = "thick-oil-paint-r3v2-03";
+    THICK_OIL_PAINT_R3V2_04_TIP_ASSET = "thick-oil-paint-r3v2-04";
+    OIL_PAINT_R3V1_01_TIP_ASSET = "oil-paint-r3v1-01";
+    OIL_PAINT_R3V1_02_TIP_ASSET = "oil-paint-r3v1-02";
+    OIL_PAINT_R3V1_03_TIP_ASSET = "oil-paint-r3v1-03";
+    OIL_PAINT_R3V1_04_TIP_ASSET = "oil-paint-r3v1-04";
+    MUNGRISDALE_R3V1_01_TIP_ASSET = "mungrisdale-r3v1-01";
+    MUNGRISDALE_R3V1_02_TIP_ASSET = "mungrisdale-r3v1-02";
+    MUNGRISDALE_R3V1_03_TIP_ASSET = "mungrisdale-r3v1-03";
+    MUNGRISDALE_R3V1_04_TIP_ASSET = "mungrisdale-r3v1-04";
+    PAINTING_KNIFE_R3V2_01_TIP_ASSET = "painting-knife-r3v2-01";
+    PAINTING_KNIFE_R3V2_02_TIP_ASSET = "painting-knife-r3v2-02";
+    PAINTING_KNIFE_R3V2_03_TIP_ASSET = "painting-knife-r3v2-03";
+    PAINTING_KNIFE_R3V2_04_TIP_ASSET = "painting-knife-r3v2-04";
+    SOFT_LAYERED_GOUACHE_R3V2_01_TIP_ASSET = "soft-layered-gouache-r3v2-01";
+    SOFT_LAYERED_GOUACHE_R3V2_02_TIP_ASSET = "soft-layered-gouache-r3v2-02";
+    SOFT_LAYERED_GOUACHE_R3V2_03_TIP_ASSET = "soft-layered-gouache-r3v2-03";
+    SOFT_LAYERED_GOUACHE_R3V2_04_TIP_ASSET = "soft-layered-gouache-r3v2-04";
+    DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_01_TIP_ASSET = "double-loaded-acrylic-flat-r3v2-01";
+    DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_02_TIP_ASSET = "double-loaded-acrylic-flat-r3v2-02";
+    DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_03_TIP_ASSET = "double-loaded-acrylic-flat-r3v2-03";
+    DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_04_TIP_ASSET = "double-loaded-acrylic-flat-r3v2-04";
+    DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_COLOR_01_TIP_ASSET = "double-loaded-acrylic-flat-r3v2-color-01";
+    THRUMPTON_R2_01_TIP_ASSET = "thrumpton-r2-01";
+    THRUMPTON_R2_02_TIP_ASSET = "thrumpton-r2-02";
+    THRUMPTON_R2_03_TIP_ASSET = "thrumpton-r2-03";
+    THRUMPTON_R2_04_TIP_ASSET = "thrumpton-r2-04";
+    BRIGHTLING_R3V1_01_TIP_ASSET = "brightling-r3v1-01";
+    BRIGHTLING_R3V1_02_TIP_ASSET = "brightling-r3v1-02";
+    BRIGHTLING_R3V1_03_TIP_ASSET = "brightling-r3v1-03";
+    BRIGHTLING_R3V1_04_TIP_ASSET = "brightling-r3v1-04";
+    SPOTT_BLOT_01_TIP_ASSET = "spott-blot-01";
+    SPOTT_BLOT_02_TIP_ASSET = "spott-blot-02";
+    SPOTT_BLOT_03_TIP_ASSET = "spott-blot-03";
+    SPOTT_BLOT_04_TIP_ASSET = "spott-blot-04";
+}
+
+macro_rules! stroke_textures {
+    ($($asset:ident = $name:literal;)+) => {
+        $(pub const $asset: &str = concat!("builtin:stroke-texture/", $name, "-v1");)+
+        const STROKE_TEXTURES: &[(&str, &[u8])] =
+            &[$(($asset, include_bytes!(concat!("../../../assets/brushes/textures/", $name, ".png")))),+];
+    };
+}
+
+stroke_textures! {
+    GOUACHE_STROKE_TEXTURE = "gouache";
+    ACRYLIC_ROUND_STROKE_TEXTURE = "acrylic-round";
+    THICK_OIL_PAINT_STROKE_TEXTURE = "thick-oil-paint";
+    OIL_PAINT_STROKE_TEXTURE = "oil-paint";
+    MUNGRISDALE_STROKE_TEXTURE = "mungrisdale";
+    PAINTING_KNIFE_STROKE_TEXTURE = "painting-knife";
+    SOFT_LAYERED_GOUACHE_STROKE_TEXTURE = "soft-layered-gouache";
+    DOUBLE_LOADED_ACRYLIC_FLAT_STROKE_TEXTURE = "double-loaded-acrylic-flat";
+    THRUMPTON_STROKE_TEXTURE = "thrumpton";
+    BRIGHTLING_STROKE_TEXTURE = "brightling";
+    SPOTT_STROKE_TEXTURE = "spott";
+}
+
+pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {
+    STROKE_TEXTURES.iter().map(|(id, _)| *id)
+}
+
+pub fn is_builtin_stroke_texture(asset: &str) -> bool {
+    STROKE_TEXTURES.iter().any(|(id, _)| *id == asset)
+}
+
+pub fn builtin_stroke_texture_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)> {
+    embedded_pixels(STROKE_TEXTURES, asset)
+}
+
+fn embedded_pixels(images: &[(&str, &[u8])], asset: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let (_, png) = images.iter().find(|(id, _)| *id == asset)?;
+    Some(decode_tip_png(png).expect("built-in image"))
 }
 
 const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
@@ -194,10 +278,7 @@ pub fn builtin_tip_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)> {
         LEAF_TIP_ASSET => procedural_leaf(),
         SCATTERED_DOTS_TIP_ASSET => procedural_scattered_dots(),
         WATERCOLOR_TIP_TEXTURE_ASSET => procedural_watercolor_tip(),
-        _ => {
-            let (_, png) = IMAGE_TIPS.iter().find(|(id, _)| *id == asset)?;
-            return Some(decode_tip_png(png).expect("built-in tip image"));
-        }
+        _ => return embedded_pixels(IMAGE_TIPS, asset),
     };
     Some((TIP_MASK_SIZE, TIP_MASK_SIZE, pixels))
 }
@@ -683,6 +764,17 @@ mod tests {
             assert!(hashes.insert(tip_identity(w, h, &pixels)), "{asset} is distinct");
         }
         assert_eq!(BUILTIN_TIP_PREVIEWS.len(), BUILTIN_TIPS.len() * (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
+    }
+
+    #[test]
+    fn builtin_stroke_textures_decode_as_distinct_gray_masks() {
+        let mut hashes = std::collections::BTreeSet::new();
+        for asset in builtin_stroke_textures() {
+            assert!(is_builtin_stroke_texture(asset) && !is_builtin_tip(asset), "{asset}");
+            let (w, h, pixels) = builtin_stroke_texture_pixels(asset).expect("stroke texture pixels");
+            assert_eq!(pixels.len(), (w * h) as usize, "{asset}");
+            assert!(hashes.insert(tip_identity(w, h, &pixels)), "{asset} is distinct");
+        }
     }
 
     #[test]

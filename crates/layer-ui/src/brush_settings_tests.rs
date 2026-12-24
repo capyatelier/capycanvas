@@ -238,6 +238,47 @@ fn override_names_a_build_does_not_know_drop_alone_when_editing_state_loads() {
 }
 
 #[test]
+fn overrides_saved_from_the_earlier_stock_paint_bars_load_onto_the_recipes() {
+    use DefaultBrushPreset::*;
+    let english = Localizer::shared(UiLanguage::English);
+    let saved_bars: [(DefaultBrushPreset, &[&str]); 11] = [
+        (Scumble, &["grain_depth", "angle", "opacity", "spacing"]),
+        (Bright, &["pull", "angle", "charge", "roundness"]),
+        (GouacheFlat, &["grain_depth", "angle", "charge", "dilution", "pull"]),
+        (AcrylicRound, &["pull", "charge", "charge_depletion"]),
+        (Spotter, &["pull", "charge"]),
+        (AllaPrima, &["charge", "pull", "angle", "charge_depletion"]),
+        (HogFlat, &["pull", "charge", "angle", "charge_depletion"]),
+        (Mongoose, &["pull", "angle", "charge", "charge_depletion"]),
+        (PaintingKnife, &["angle", "pull", "charge", "grain_depth", "roundness"]),
+        (SoftLayeredGouache, &["charge", "pull", "angle", "dilution", "grain_depth"]),
+        (DoubleLoadedAcrylicFlat, &["second_strength", "pull", "angle", "charge", "grain_depth"]),
+    ];
+    let mut value = serde_json::to_value(EditingState::default()).unwrap();
+    let mut expected = std::collections::BTreeMap::new();
+    for (preset, bar) in saved_bars {
+        let id = preset as u32;
+        let defaults = layer_core::default_brush(preset);
+        let controls = tool_settings::controls(id, &defaults, &english);
+        let saved: std::collections::BTreeMap<String, f32> = ["size", "opacity"].iter().chain(bar).map(|&setting| {
+            let control = controls.iter().find(|control| control.id == setting).unwrap_or_else(|| panic!("{preset:?} {setting}"));
+            let value = if control.numeric.min as f32 == control.value { control.numeric.max } else { control.numeric.min };
+            (setting.to_string(), value as f32)
+        }).collect();
+        value["tools"]["overrides"][id.to_string()] = serde_json::to_value(&saved).unwrap();
+        expected.insert(id, saved);
+    }
+    let restored = EditingState::restore(&value.to_string(), &english);
+    assert_eq!(restored.tools.overrides, expected);
+    for (id, saved) in &expected {
+        let brush = restored.tools.brush(*id).unwrap();
+        for (setting, &value) in saved {
+            assert_eq!(tool_settings::value(&brush, setting), Some(value), "{id} {setting}");
+        }
+    }
+}
+
+#[test]
 fn blend_mode_and_overlap_choices_edit_the_brush_from_blending() {
     use crate::{BrushSettingsAction, BrushSettingsSection};
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
@@ -799,8 +840,8 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
 
     assert!(s.state.tool_panel_settings().any(|t| t.id == "smoothing_strength"));
     let size_panel = s.state.tool_panel_settings().find(|t| t.id == "size").unwrap();
-    assert_eq!(size_panel.details.inputs, [PenInput::Pressure]);
-    assert_eq!(size_panel.details.pen_tooltip.as_ref(), "Pressure");
+    assert_eq!(size_panel.details.inputs, [PenInput::Pressure, PenInput::Tilt, PenInput::StrokeRandom]);
+    assert_eq!(size_panel.details.pen_tooltip.as_ref(), "Pressure, Tilt, Stroke random");
 
     let subtool_changed = |s: &UiSession<Recorder>| s.state.tool_set.subtools.iter().find(|i| i.selected).unwrap().changed;
     assert!(!subtool_changed(&s));
@@ -1364,7 +1405,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                         if grain.placement == layer_core::GrainPlacement::PerStroke {
                             grain.placement = layer_core::GrainPlacement::CanvasFixed;
                         }
-                        grain.contact_fill = 2.0;
+                        grain.contact_fill = 4.0;
                     }
                 }
                 _ => {}
@@ -3530,8 +3571,10 @@ fn angle_follows_alone_decides_what_turns_the_tip() {
         if !follows.applies(&brush) { continue; }
         let offered = follows.options_for(&brush).iter().any(|(value, _)| *value == 4);
         assert_eq!(offered, brush.is_stamp(), "{preset:?}");
+        let turns_with_stroke = tool_settings::value(&brush, "angle_follow").is_some_and(|follow| follow == 1. || follow == 4.);
+        let direction = if turns_with_stroke { brush.shape.follow_direction } else { 1. };
         let edited = tool_settings::edit_value(&brush, "angle_follow", 4.).unwrap();
-        assert_eq!((edited.shape.follow_direction, edited.shape.initial_direction), (1., offered), "{preset:?}");
+        assert_eq!((edited.shape.follow_direction, edited.shape.initial_direction), (direction, offered), "{preset:?}");
     }
     let mut ordered = layer_core::default_brush(DefaultBrushPreset::HogFlat);
     ordered.stabilization.filter = layer_core::InputFilter::Ordered;
@@ -3888,7 +3931,9 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
 fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fields() {
     use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef, parse_manifest_strict};
     let english = Localizer::shared(UiLanguage::English);
-    let spott = DefaultBrushPreset::Spotter as u32;
+    let grainless = DefaultBrushPreset::PaintMarkerChisel;
+    assert!(layer_core::default_brush(grainless).grain.is_none());
+    let live = grainless as u32;
     let defaults = layer_core::BrushGrain::default();
     let mut settings = std::collections::BTreeMap::new();
     settings.insert("grain_mode".into(), 25.0_f32);
@@ -3933,8 +3978,8 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
         let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
         manifest.brushes.push(PackBrush {
             uid: crate::PortableId::from_bytes([7 + idx as u8; 16]),
-            base: PortableBrushRef::Builtin(DefaultBrushPreset::Spotter),
-            name: "Custom Spott".into(),
+            base: PortableBrushRef::Builtin(grainless),
+            name: "Custom marker".into(),
             set: None,
             settings: settings.clone(),
             colors: Default::default(),
@@ -3952,18 +3997,18 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
         let mut state = session(Platform::Gtk).editing_state();
         let imported = crate::brush_pack::apply_import_pack(
             &mut state.tools,
-            &[ImportPackFilePlan { source_name: "spott.capybrushes".into(), manifest: parsed, notes: vec![] }],
+            &[ImportPackFilePlan { source_name: "marker.capybrushes".into(), manifest: parsed, notes: vec![] }],
             &english,
         ).unwrap();
         let own_id = imported.created_brushes[0];
         if let Some(tex) = texture.clone() {
-            state.tools.textures.insert(spott, tex);
+            state.tools.textures.insert(live, tex);
         }
-        state.tools.overrides.insert(spott, settings.clone());
+        state.tools.overrides.insert(live, settings.clone());
 
         let inspect = |restored: &EditingState, skip: Option<&str>, tag: &str| {
             assert!(restored.tools.brushes.contains_key(&own_id), "{tag} own brush dropped");
-            for (kind, id) in [("own", own_id), ("live", spott)] {
+            for (kind, id) in [("own", own_id), ("live", live)] {
                 let ctx = format!("{tag}/{kind}/tex_on={tex_on}");
                 let snap = restored.tools.brush(id).unwrap();
                 if tex_on {
@@ -4015,16 +4060,16 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
             }
 
             let mut bad_live = serde_json::to_value(&state).unwrap();
-            bad_live["tools"]["overrides"][spott.to_string()][bad_key] = serde_json::json!(bad_val);
+            bad_live["tools"]["overrides"][live.to_string()][bad_key] = serde_json::json!(bad_val);
             let r_live = EditingState::restore(&bad_live.to_string(), &english);
-            let live_snap = r_live.tools.brush(spott).unwrap();
+            let live_snap = r_live.tools.brush(live).unwrap();
             if tex_on {
                 assert_all(live_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live/{bad_key}={bad_val}"));
             } else {
                 assert!(live_snap.grain.is_none());
                 let mut woken = r_live.tools.clone();
-                woken.textures.insert(spott, crate::SavedBrushTexture::DocumentPaper);
-                assert_all(woken.brush(spott).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live-off/{bad_key}={bad_val}"));
+                woken.textures.insert(live, crate::SavedBrushTexture::DocumentPaper);
+                assert_all(woken.brush(live).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live-off/{bad_key}={bad_val}"));
             }
         }
     }

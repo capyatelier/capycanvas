@@ -1332,7 +1332,13 @@ pub(crate) fn paper_tooth_note(
     }
 }
 
+fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> bool {
+    brush.mappings.iter().take(layer_core::MAX_BRUSH_MAPPINGS)
+        .any(|m| m.combine == BrushCombine::Replace && crate::brush_settings::target_setting(m.target) == Some(id))
+}
+
 pub(crate) fn row_enabled(id: &str, brush: &BrushSnapshot) -> bool {
+    if replaced_by_pen(id, brush) { return false; }
     if brush.grain.is_none() { return true; }
     let eg = brush.stamp_grain_eligibility();
     match id {

@@ -90,7 +90,14 @@ pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> 
         let outline = std::sync::Arc::new(layer_render::mask_outline(width, height, width, &pixels));
         Ok(PreparedMask { width, height, pixels: pixels.into(), outline: Some(outline) })
     };
-    tables.into_iter().chain(layer_core::tip_masks::BUILTIN_TIPS.iter().map(move |&asset| (asset, tip)))
+    let texture: Generate = |asset| {
+        let (width, height, pixels) = layer_core::tip_masks::builtin_stroke_texture_pixels(asset).expect("built-in stroke texture");
+        Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
+    };
+    tables
+        .into_iter()
+        .chain(layer_core::tip_masks::BUILTIN_TIPS.iter().map(move |&asset| (asset, tip)))
+        .chain(layer_core::tip_masks::builtin_stroke_textures().map(move |asset| (asset, texture)))
 }
 
 #[cfg(test)]
