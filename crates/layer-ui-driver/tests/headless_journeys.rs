@@ -6362,6 +6362,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         let strip_case = |preset: DefaultBrushPreset, label: &'static str, place: &str, matches_row: bool| {
             let id = preset as u32;
             app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ShowInLibrary { id } }).unwrap();
+            headless.wait_settled(timeout).unwrap();
             let mut row = Err(String::from("not checked"));
             assert!(headless.wait_until(timeout, || {
                 headless.advance_ms(20);
