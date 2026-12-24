@@ -2994,7 +2994,6 @@ impl WorkspaceHost {
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
         if win.suppressed {
-            self.components.clear_double_click();
             return snapped.unwrap_or_default();
         }
         if down && !background_touch {

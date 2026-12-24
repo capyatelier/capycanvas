@@ -3277,3 +3277,348 @@ fn pending_directional_claim_retires_tap_on_axis_travel_and_preserves_off_axis_t
         assert_eq!(evs, vec![Event::Tap(Target::SwipeRow)], "{src:?}: still tap on swipeable row clicks once");
     }
 }
+
+#[test]
+fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
+    use crate::{
+        ClaimProgress, Component, ComponentInput, Components, DirectionalClaim, GestureOffers, LeafOffers, OwnedHits,
+        PalmTouch, PointerEvent, PointerPhase, PointerSource, RoutedHit, TapBinding, Update, WindowShell,
+        dispatch_pointer_event,
+    };
+    use PointerPhase::{Cancel, Down, Move, Up};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Target {
+        Dial,
+        SwipeButton,
+        SwipeRow,
+        DragOwner,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Dial(PointerPhase, u8),
+        ButtonTap,
+        RowTap,
+        DragDown,
+    }
+
+    #[derive(Default)]
+    struct PalmDoubleTapComp;
+
+    impl Component for PalmDoubleTapComp {
+        type Key = u8;
+        type Target = Target;
+        type Msg = Msg;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 0 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, Target, u8>) {}
+
+        fn gesture_offers(_: &(), target: &Target, ev: &PointerEvent, _: Rect) -> LeafOffers {
+            match target {
+                Target::Dial => LeafOffers::tap(TapBinding::CONTROL),
+                Target::SwipeButton => GestureOffers::TAP_YIELDING_DRAGS.into(),
+                Target::SwipeRow => GestureOffers::list_row(ev.source, true).unwrap_or(GestureOffers::TAP).into(),
+                Target::DragOwner => LeafOffers::NONE,
+            }
+        }
+
+        fn directional_claim(_: &(), leaf: &RoutedHit<Target, u8>, _: Rect, down: &PointerEvent) -> Option<DirectionalClaim<Self>> {
+            if leaf.target != Target::SwipeButton {
+                return None;
+            }
+            let origin = down.pos;
+            Some(DirectionalClaim {
+                axes: [false, true],
+                track: Box::new(move |_, ev, axis| {
+                    let dy = (ev.pos[1] - origin[1]).abs();
+                    if axis != contact_gestures::Axis::Vertical {
+                        ClaimProgress::Declined
+                    } else if dy >= 24.0 {
+                        ClaimProgress::Accepted((RoutedHit { owner: 0, target: Target::DragOwner }, Rect::new(0.0, 0.0, 200.0, 200.0)))
+                    } else {
+                        ClaimProgress::Pending
+                    }
+                }),
+            })
+        }
+
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<Target, u8>>, _: Rect, input: ComponentInput<'_, Target, u8>) -> Update<Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            match (hit.map(|h| h.target), ev.phase) {
+                (Some(Target::Dial), Down) => {
+                    let mut upd = Update::consumed();
+                    if ev.is_double_click() {
+                        upd.push_intent(Msg::Dial(Down, ev.click_count()));
+                    } else {
+                        upd = upd.with_capture();
+                    }
+                    upd
+                }
+                (Some(Target::Dial), Up) => {
+                    let mut upd = Update::consumed().with_release();
+                    if ev.activation().is_some() {
+                        upd.push_intent(Msg::Dial(Up, ev.click_count()));
+                    }
+                    upd
+                }
+                (Some(Target::DragOwner), Down) => Update::intent(Msg::DragDown).with_capture(),
+                (Some(Target::SwipeButton), Up) if ev.activation().is_some() => Update::intent(Msg::ButtonTap).with_release(),
+                (Some(Target::SwipeRow), Up) if ev.activation().is_some() => Update::intent(Msg::RowTap).with_release(),
+                (Some(_), Down) => Update::consumed().with_capture(),
+                (Some(_), Up | Cancel | PointerPhase::Leave) => Update::consumed().with_release(),
+                _ => Update::consumed(),
+            }
+        }
+    }
+
+    let vp = [400.0, 400.0];
+    let dial = Rect::new(20.0, 20.0, 80.0, 44.0);
+    let btn = Rect::new(20.0, 140.0, 120.0, 44.0);
+    let row = Rect::new(20.0, 220.0, 160.0, 44.0);
+    let dial_c = center(dial);
+    let btn_c = center(btn);
+    let row_c = center(row);
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(dial, true, None, 0, Target::Dial);
+    hits.push(btn, true, None, 0, Target::SwipeButton);
+    hits.push(row, true, None, 0, Target::SwipeRow);
+    let ms = |n: u64| n * 1_000_000;
+    let pen = PointerSource::Pen { tool_id: 7 };
+    let palm = PointerSource::Touch { id: 99 };
+
+    let run = |mode: &'static str, palm_target: [f32; 2], drift: [f32; 2]| {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(PalmDoubleTapComp);
+        let mut shell = WindowShell::<u8, u8, Target, u8>::new(0, 0, [Target::DragOwner; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut msgs = Vec::new();
+        let mut send = |src, phase, pos, t, palm_flags| {
+            let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t).with_palm(palm_flags);
+            let out = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+            msgs.extend(out.intents_vec());
+            out.suppressed
+        };
+
+        let guarded = PalmTouch { pen_recent: true, controls_ignored: false };
+        let ignored = PalmTouch { pen_recent: true, controls_ignored: true };
+        let moved = [palm_target[0] + drift[0], palm_target[1] + drift[1]];
+
+        send(pen, Down, dial_c, ms(100), PalmTouch::NONE);
+        if mode == "during_tap1_up" || mode == "during_tap1_cancel" {
+            assert!(send(palm, Down, palm_target, ms(110), guarded), "{mode}: palm Down while pen is down must suppress");
+        }
+        send(pen, Up, dial_c, ms(120), PalmTouch::NONE);
+
+        match mode {
+            "during_tap1_up" => {
+                assert!(send(palm, Move, moved, ms(150), guarded), "{mode}: suppressed palm Move must stay suppressed");
+                assert!(send(palm, Up, palm_target, ms(170), guarded), "{mode}: suppressed palm Up must stay suppressed");
+            }
+            "during_tap1_cancel" => {
+                assert!(send(palm, Move, moved, ms(150), guarded), "{mode}: suppressed palm Move must stay suppressed");
+                assert!(send(palm, Cancel, palm_target, ms(170), guarded), "{mode}: suppressed palm Cancel must stay suppressed");
+            }
+            "controls_ignored_up" => {
+                assert!(send(palm, Down, palm_target, ms(140), ignored));
+                assert!(send(palm, Move, moved, ms(160), ignored));
+                assert!(send(palm, Up, palm_target, ms(180), ignored));
+            }
+            "controls_ignored_cancel" => {
+                assert!(send(palm, Down, palm_target, ms(140), ignored));
+                assert!(send(palm, Move, moved, ms(160), ignored));
+                assert!(send(palm, Cancel, palm_target, ms(180), ignored));
+            }
+            "palm_guarded_up" => {
+                send(palm, Down, palm_target, ms(140), guarded);
+                send(palm, Move, moved, ms(160), guarded);
+                send(palm, Move, palm_target, ms(170), guarded);
+                send(palm, Up, palm_target, ms(180), guarded);
+            }
+            "palm_guarded_cancel" => {
+                send(palm, Down, palm_target, ms(140), guarded);
+                send(palm, Move, moved, ms(160), guarded);
+                send(palm, Cancel, palm_target, ms(180), guarded);
+            }
+            "palm_guarded_resting_on_tap2" => {
+                send(palm, Down, palm_target, ms(140), guarded);
+                send(palm, Move, moved, ms(160), guarded);
+            }
+            "same_pen_retires" => {
+                send(pen, Down, palm_target, ms(140), PalmTouch::NONE);
+                send(pen, Move, moved, ms(160), PalmTouch::NONE);
+                send(pen, Move, palm_target, ms(170), PalmTouch::NONE);
+                send(pen, Up, palm_target, ms(180), PalmTouch::NONE);
+            }
+            _ => unreachable!(),
+        }
+
+        send(pen, Down, dial_c, ms(220), PalmTouch::NONE);
+        send(pen, Up, dial_c, ms(240), PalmTouch::NONE);
+        if mode == "palm_guarded_resting_on_tap2" {
+            send(palm, Up, moved, ms(260), guarded);
+        }
+        msgs
+    };
+
+    for (target_name, pos, drift) in [
+        ("swipe_button", btn_c, [0.0, -16.0]),
+        ("swipe_row", row_c, [16.0, 0.0]),
+    ] {
+        for mode in [
+            "during_tap1_up",
+            "during_tap1_cancel",
+            "controls_ignored_up",
+            "controls_ignored_cancel",
+            "palm_guarded_up",
+            "palm_guarded_cancel",
+            "palm_guarded_resting_on_tap2",
+        ] {
+            let msgs = run(mode, pos, drift);
+            assert_eq!(
+                msgs,
+                vec![Msg::Dial(Up, 1), Msg::Dial(Down, 2)],
+                "{target_name} / {mode}: pen double-tap must survive drifting palm without activating palm target",
+            );
+        }
+        let pen_retired = run("same_pen_retires", pos, drift);
+        assert_eq!(
+            pen_retired,
+            vec![Msg::Dial(Up, 1), Msg::Dial(Up, 1)],
+            "{target_name}: pen's own retired swipe between taps must still clear pen double-tap seed",
+        );
+    }
+}
+
+#[test]
+fn non_guarded_tap_bound_press_on_other_control_clears_other_lanes_seed() {
+    use crate::{
+        Component, ComponentInput, Components, GestureOffers, LeafOffers, MouseButton, OwnedHits, PalmTouch,
+        PointerEvent, PointerPhase, PointerSource, RoutedHit, TapBinding, Update, WindowShell,
+        dispatch_pointer_event,
+    };
+    use PointerPhase::{Down, Move, Up};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Target {
+        DialA,
+        DialB,
+        PlainButton,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Tap(Target, PointerPhase, u8),
+    }
+
+    #[derive(Default)]
+    struct CrossLaneComp;
+
+    impl Component for CrossLaneComp {
+        type Key = u8;
+        type Target = Target;
+        type Msg = Msg;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 0 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, Target, u8>) {}
+
+        fn gesture_offers(_: &(), target: &Target, _: &PointerEvent, _: Rect) -> LeafOffers {
+            match target {
+                Target::DialA | Target::DialB => LeafOffers::tap(TapBinding::CONTROL),
+                Target::PlainButton => GestureOffers::TAP.into(),
+            }
+        }
+
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<Target, u8>>, _: Rect, input: ComponentInput<'_, Target, u8>) -> Update<Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            match (hit.map(|h| h.target), ev.phase) {
+                (Some(t @ (Target::DialA | Target::DialB)), Down) => {
+                    let mut upd = Update::consumed();
+                    if ev.is_double_click() {
+                        upd.push_intent(Msg::Tap(t, Down, ev.click_count()));
+                    } else {
+                        upd = upd.with_capture();
+                    }
+                    upd
+                }
+                (Some(t), Up) => {
+                    let mut upd = Update::consumed().with_release();
+                    if ev.activation().is_some() {
+                        upd.push_intent(Msg::Tap(t, Up, ev.click_count()));
+                    }
+                    upd
+                }
+                (Some(_), Down) => Update::consumed().with_capture(),
+                (Some(_), PointerPhase::Cancel | PointerPhase::Leave) => Update::consumed().with_release(),
+                _ => Update::consumed(),
+            }
+        }
+    }
+
+    let vp = [400.0, 400.0];
+    let dial_a = Rect::new(20.0, 20.0, 80.0, 44.0);
+    let dial_b = Rect::new(140.0, 20.0, 80.0, 44.0);
+    let plain = Rect::new(20.0, 120.0, 80.0, 44.0);
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(dial_a, true, None, 0, Target::DialA);
+    hits.push(dial_b, true, None, 0, Target::DialB);
+    hits.push(plain, true, None, 0, Target::PlainButton);
+    let ms = |n: u64| n * 1_000_000;
+    let pen = PointerSource::Pen { tool_id: 7 };
+    let finger = PointerSource::Touch { id: 11 };
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+
+    let run = |intervening: PointerSource, pos: [f32; 2], palm: PalmTouch, expect_double: bool, label: &str| {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(CrossLaneComp);
+        let mut shell = WindowShell::<u8, u8, Target, u8>::new(0, 0, [Target::PlainButton; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut msgs = Vec::new();
+        let mut send = |src, phase, p, t, flags| {
+            let ev = PointerEvent::from_source(src, phase, p, vp, t).with_device_ns(t).with_palm(flags);
+            let out = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+            msgs.extend(out.intents_vec());
+            out.suppressed
+        };
+
+        send(pen, Down, center(dial_a), ms(100), PalmTouch::NONE);
+        send(pen, Up, center(dial_a), ms(120), PalmTouch::NONE);
+
+        send(intervening, Down, pos, ms(150), palm);
+        send(intervening, Up, pos, ms(170), palm);
+
+        send(pen, Down, center(dial_a), ms(220), PalmTouch::NONE);
+        send(pen, Up, center(dial_a), ms(240), PalmTouch::NONE);
+
+        let saw_double = msgs.contains(&Msg::Tap(Target::DialA, Down, 2));
+        assert_eq!(saw_double, expect_double, "{label}: msgs={msgs:?}");
+    };
+
+    run(finger, center(dial_b), PalmTouch::NONE, false, "non-guarded finger on other tap-bound control clears pen seed");
+    run(mouse, center(dial_b), PalmTouch::NONE, false, "mouse on other tap-bound control clears pen seed");
+    run(finger, center(dial_b), PalmTouch { pen_recent: true, controls_ignored: false }, true, "guarded pen_recent finger must not clear pen seed");
+    run(finger, center(dial_b), PalmTouch { pen_recent: true, controls_ignored: true }, true, "suppressed controls_ignored finger must not clear pen seed");
+    run(finger, center(plain), PalmTouch::NONE, true, "non-guarded finger on no-binding control must not clear pen seed");
+
+    let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    c.push(CrossLaneComp);
+    let mut shell = WindowShell::<u8, u8, Target, u8>::new(0, 0, [Target::PlainButton; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let send = |c: &mut Components<CrossLaneComp>, shell: &mut WindowShell<u8, u8, Target, u8>, src, phase, p, t, flags| {
+        let ev = PointerEvent::from_source(src, phase, p, vp, t).with_device_ns(t).with_palm(flags);
+        dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ())
+    };
+    let reused = PointerSource::Touch { id: 42 };
+    let ignored = PalmTouch { pen_recent: true, controls_ignored: true };
+    assert!(send(&mut c, &mut shell, reused, Down, center(dial_b), ms(10), ignored).suppressed);
+    assert!(send(&mut c, &mut shell, reused, Move, [center(dial_b)[0] + 12.0, center(dial_b)[1]], ms(20), ignored).suppressed);
+    let _ = send(&mut c, &mut shell, pen, Down, center(dial_a), ms(100), PalmTouch::NONE);
+    let _ = send(&mut c, &mut shell, pen, Up, center(dial_a), ms(120), PalmTouch::NONE);
+    let fresh_down = send(&mut c, &mut shell, reused, Down, center(dial_b), ms(150), PalmTouch::NONE);
+    assert!(!fresh_down.suppressed, "fresh Down must reset a previously suppressed reused touch id");
+    let fresh_up = send(&mut c, &mut shell, reused, Up, center(dial_b), ms(170), PalmTouch::NONE);
+    assert_eq!(fresh_up.intents_vec(), vec![Msg::Tap(Target::DialB, Up, 1)]);
+    let pen_d2 = send(&mut c, &mut shell, pen, Down, center(dial_a), ms(220), PalmTouch::NONE);
+    assert!(pen_d2.intents_vec().is_empty(), "reused non-guarded Down on other tap-bound control clears pen seed");
+}

@@ -552,7 +552,7 @@ impl<C: Component> Components<C> {
             let update = self.route_input(&hit.owner, ctx, Some(&hit), live_rect, input);
             declined = !update.consumed && update.ops.is_empty();
             if !declined {
-                self.interaction.clicks.clear();
+                self.interaction.clicks[lane.index()].clear();
                 if g.is_direct() {
                     let (cancel, tr) = self.cancel_lane_now(lane, ctx, at.now_ns);
                     out.0.merge(cancel);
@@ -662,7 +662,7 @@ impl<C: Component> Components<C> {
                 let axis = if delta[0].abs() >= delta[1].abs() { Axis::Horizontal } else { Axis::Vertical };
                 if handle.claims.admits(Intent::Drag(axis), 1) { return None; }
                 let grant = handle.grant?;
-                self.interaction.clicks.clear();
+                self.interaction.clicks[lane.index()].clear();
                 let mut out = Update::consumed();
                 if let Some(mut group) = self.gestures[slot].take() {
                     out.merge(group.cancel(ctx, &mut self.entries, &self.index, event.now_ns));
@@ -792,8 +792,8 @@ impl<C: Component> Components<C> {
                 Some((&inner_hit, inner_key, inner_binding.axis)),
             )
         }).flatten();
-        self.interaction.clicks.clear();
-        self.interaction.drained_tap = None;
+        self.interaction.clicks[lane.index()].clear();
+        self.interaction.drained_tap[lane.index()] = None;
         self.captions[lane.index()] = None;
         let mut group = MountedContacts::new(event.source, self.gesture_policy);
         group.winner = Some(((inner_hit.clone(), inner_rect), Intent::Drag(inner_binding.axis)));
@@ -1100,7 +1100,7 @@ impl<C: Component> Components<C> {
             return (Update::ignored(), CaptureTransition::Unchanged);
         };
         if let Some(mut chain) = g.scroll_chain.take() {
-            self.interaction.clicks.clear();
+            self.interaction.clicks[lane.index()].clear();
             let still_valid = match &chain.parent {
                 Some((parent_hit, decl)) => {
                     self.target_is_live(&parent_hit.target)
@@ -1141,7 +1141,7 @@ impl<C: Component> Components<C> {
         let mut out = Update::consumed();
         let mut transition = CaptureTransition::Unchanged;
         if !live || phase == Phase::Cancel || g.suppressed && g.winner.is_some() {
-            self.interaction.clicks.clear();
+            self.interaction.clicks[lane.index()].clear();
             out.merge(g.cancel(ctx, &mut self.entries, &self.index, event.now_ns));
             if self.dispatcher.has_lane_capture(lane) {
                 let leave = live && !g.suppressed && event.is_window_leave();
@@ -1184,7 +1184,7 @@ impl<C: Component> Components<C> {
                 }
                 if g.left || g.tap_retired {
                     self.settle_press(lane, &mut g);
-                    self.interaction.clicks.clear();
+                    self.interaction.clicks[lane.index()].clear();
                 }
                 let leaf_exit = g.paths[0].first().is_some_and(|(_, o)| o.is_exit_or_hold());
                 if phase == Phase::Move {
@@ -1259,7 +1259,7 @@ impl<C: Component> Components<C> {
                 };
             }
             if let Some((pending, winner)) = chain_start {
-                self.interaction.clicks.clear();
+                self.interaction.clicks[lane.index()].clear();
                 if let Some(down) = g.down.take()
                     && let Some((mut chain, begin_upd, begin_tr)) = self.begin_scroll_chain(lane, pending, winner, g.caught_offset.take(), &down, event.now_ns, ctx)
                 {
@@ -1279,7 +1279,7 @@ impl<C: Component> Components<C> {
                 }
             } else if let Some(((hit, rect), intent)) = &g.winner {
                 if g.paths.len() > 1 || *intent != Intent::Tap(1) {
-                    self.interaction.clicks.clear();
+                    self.interaction.clicks[lane.index()].clear();
                 }
                 if g.paths.len() > 1 {
                     if phase == Phase::Move || ended {
@@ -1310,7 +1310,7 @@ impl<C: Component> Components<C> {
             }
         }
         if g.suppressed {
-            self.interaction.clicks.clear();
+            self.interaction.clicks[lane.index()].clear();
         }
         if ended || g.winner.is_some() || g.suppressed { self.settle_press(lane, &mut g); }
         if !ended { self.gestures[lane.index()] = Some(g); }

@@ -28026,3 +28026,91 @@ fn desktop_and_tablet_brush_editor_keep_36px_sliders_and_44x26_switches() {
         let _ = built;
     }
 }
+
+#[test]
+fn pen_double_tap_survives_drifting_palm_touch_through_workspace_host() {
+    use ctk::{PalmTouch, PointerEvent, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let pen = PointerSource::Pen { tool_id: 7 };
+    let palm = PointerSource::Touch { id: 99 };
+
+    let unwrap = |actions: Vec<UiAction>| {
+        actions
+            .into_iter()
+            .map(|a| match a {
+                UiAction::Control {
+                    input: layer_ui::ControlInput::Activate { action, .. } | layer_ui::ControlInput::DoubleTap { action, .. },
+                } => *action,
+                other => other,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for mode in ["pen_recent", "controls_ignored", "during_pen_down"] {
+        let mut session = test_session_with_preset(Platform::Ios, [1400, 900], WorkspacePreset::Illustrator);
+        let mut host = WorkspaceHost::with_platform(Platform::Ios);
+        host.update_snapshot(apply_host_measurements(&mut session, vp, 1.0, 1), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+        let layout = host.latest_layout().clone();
+        let snap = layout.snapshot.clone().unwrap();
+        let (double_rect, double_action) = layout
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+                Some((panel, PanelPart::ToolbarTile { tile_id, control })) => snap
+                    .toolbar_tile(panel, tile_id, control)
+                    .and_then(|view| view.double_click.clone())
+                    .filter(|action| matches!(action, UiAction::DoubleClickTool { .. }))
+                    .map(|action| (*rect, action)),
+                _ => None,
+            })
+            .expect("double-tappable navigation toolbar tile");
+        let palm_rect = layout
+            .hits
+            .iter()
+            .find_map(|(r, h)| {
+                matches!(
+                    layout.parts.panel(*h),
+                    Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }))
+                )
+                .then_some(*r)
+            })
+            .expect("left toolbar size slider");
+
+        let double_c = [double_rect.x + double_rect.width * 0.5, double_rect.y + double_rect.height * 0.5];
+        let palm_c = [palm_rect.x + palm_rect.width * 0.5, palm_rect.y + palm_rect.height * 0.5];
+        let palm_moved = [palm_c[0], palm_c[1] - 24.0];
+        let flags = match mode {
+            "controls_ignored" => PalmTouch { pen_recent: true, controls_ignored: true },
+            _ => PalmTouch { pen_recent: true, controls_ignored: false },
+        };
+
+        let mut send = |src, phase, pos, t, palm_flags| {
+            let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t).with_palm(palm_flags);
+            unwrap(host.dispatch_pointer(ev).into_ui_actions().collect())
+        };
+
+        let _ = send(pen, PointerPhase::Down, double_c, 100 * ms, PalmTouch::NONE);
+        if mode == "during_pen_down" {
+            let _ = send(palm, PointerPhase::Down, palm_c, 110 * ms, flags);
+        }
+        let tap1 = send(pen, PointerPhase::Up, double_c, 120 * ms, PalmTouch::NONE);
+        assert!(!tap1.contains(&double_action), "{mode}: tap 1 must be single: {tap1:?}");
+
+        if mode != "during_pen_down" {
+            let _ = send(palm, PointerPhase::Down, palm_c, 140 * ms, flags);
+        }
+        let _ = send(palm, PointerPhase::Move, palm_moved, 160 * ms, flags);
+        let _ = send(palm, PointerPhase::Up, palm_moved, 180 * ms, flags);
+
+        let mut tap2 = send(pen, PointerPhase::Down, double_c, 220 * ms, PalmTouch::NONE);
+        tap2.extend(send(pen, PointerPhase::Up, double_c, 240 * ms, PalmTouch::NONE));
+        assert!(
+            tap2.contains(&double_action),
+            "{mode}: pen double-tap must fire {double_action:?} despite drifting palm touch, got {tap2:?}",
+        );
+    }
+}
