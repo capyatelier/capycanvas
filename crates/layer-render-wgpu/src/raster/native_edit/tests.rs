@@ -63,6 +63,9 @@ fn stroke(
         flush(engine);
     }
 }
+fn layer_bytes(r: &mut WgpuRasterizer, id: SourceTarget) -> Vec<u8> {
+    crate::test_support::layer_tile_bytes(r, id, [0; 2]).unwrap()
+}
 fn working(r: &WgpuRasterizer, id: SourceTarget) -> BTreeMap<TileKey, Vec<u8>> {
     r.raster_inputs(id,None,|_|true).unwrap()
         .0
@@ -470,20 +473,20 @@ fn native_engine_paint_undo_save_reopen_and_device_replacement_share_canonical_s
             let first = paint(live.document()).raster.clone();
             let native_first = backing(&first);
             assert!(!native_first.is_empty(), "{color:?}");
-            let working_first = working(live.backend(), id);
+            let working_first = layer_bytes(live.backend_mut(), id);
             stroke(&mut live, &mut input, 10, 68.);
             let second = paint(live.document()).raster.clone();
             let native_second = backing(&second);
-            let working_second = working(live.backend(), id);
+            let working_second = layer_bytes(live.backend_mut(), id);
             assert_ne!(native_first, native_second, "{color:?}");
             assert!(live.undo().unwrap());
             flush(&mut live);
             assert_eq!(backing(&paint(live.document()).raster), native_first);
-            assert_eq!(working(live.backend(), id), working_first, "undo {color:?}");
+            assert_eq!(layer_bytes(live.backend_mut(), id), working_first, "undo {color:?}");
             assert!(live.redo().unwrap());
             flush(&mut live);
             assert_eq!(
-                working(live.backend(), id),
+                layer_bytes(live.backend_mut(), id),
                 working_second,
                 "redo {color:?}"
             );
@@ -493,12 +496,13 @@ fn native_engine_paint_undo_save_reopen_and_device_replacement_share_canonical_s
             let loaded = read_document(bytes);
             assert_eq!(loaded.composition().color, color);
             let (mut reopened_input, mut reopened) = engine(loaded);
+            let reopened_id = target(reopened.document());
             assert_eq!(
                 backing(&paint(reopened.document()).raster),
                 native_second
             );
             assert_eq!(
-                working(reopened.backend(), target(reopened.document())),
+                layer_bytes(reopened.backend_mut(), reopened_id),
                 working_second,
                 "reopen {color:?}"
             );
@@ -513,9 +517,9 @@ fn native_engine_paint_undo_save_reopen_and_device_replacement_share_canonical_s
                 backing(&paint(reopened.document()).raster),
                 "continue {color:?}"
             );
-            assert_eq!(working(live.backend(), id), working(reopened.backend(), target(reopened.document())));
+            assert_eq!(layer_bytes(live.backend_mut(), id), layer_bytes(reopened.backend_mut(), reopened_id));
             let checkpoint = live.checkpoint();
-            let before_recovery = working(live.backend(), id);
+            let before_recovery = layer_bytes(live.backend_mut(), id);
             let replacement = WgpuRasterizer::new_native_headless(color).unwrap();
             let retired = live.replace_backend(replacement).unwrap();
             retired.device.destroy();
@@ -524,7 +528,7 @@ fn native_engine_paint_undo_save_reopen_and_device_replacement_share_canonical_s
             assert_eq!(live.checkpoint(), checkpoint);
             assert_eq!(backing(&paint(live.document()).raster), third);
             assert_eq!(
-                working(live.backend(), id),
+                layer_bytes(live.backend_mut(), id),
                 before_recovery,
                 "replacement {color:?}"
             );
@@ -1175,10 +1179,10 @@ fn srgb8_codes_and_coverage_are_independent_through_native_publication() {
         .unwrap();
     };
     submit(&mut r, &layers, true);
-    let samples = working(&r, target(&layers));
+    let samples = layer_bytes(&mut r, target(&layers));
     for (i, (encoded, actual)) in bytes
         .as_chunks::<4>().0.iter()
-        .zip(samples[&key].as_chunks::<16>().0.iter())
+        .zip(samples.as_chunks::<16>().0.iter())
         .enumerate()
     {
         let alpha = encoded[3] as f64 / 255.;
@@ -1260,6 +1264,8 @@ fn pending_native_save_and_immediate_undo_finish_after_presentation_releases_bac
     let mut document = layer_core::Document::new(PortableId::random(), 256, 256, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
     set_color(&mut document,DocumentColor { space: RgbSpace::DisplayP3, depth: SampleDepth::U16 });
     let (mut input, mut live) = engine(document);
+    live.set_brush(layer_core::BrushSnapshot { contact: Some(layer_core::BrushContact::default()), ..Default::default() }).unwrap();
+    flush(&mut live);
     wait_until("the raster must become ready", || live.backend().raster_ready().then_some(()).ok_or(()));
     let presentation = live.backend().prioritize_raster_presentation();
     stroke(&mut live, &mut input, 1, 60.);

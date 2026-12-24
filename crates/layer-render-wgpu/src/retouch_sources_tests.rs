@@ -235,8 +235,7 @@ fn sample(r: &mut WgpuRasterizer, page: [u32; 2], offset: [f32; 2]) -> (Vec<[f32
 }
 
 fn layer_page(r: &mut WgpuRasterizer, layer: SourceTarget, page: [u32; 2]) -> Vec<[f32; 4]> {
-    let tile = submit_encoded(r, |r, encoder| crate::test_support::query_ready(r, encoder, |r, encoder| r.raw_layer_tile(layer, page, crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh, encoder).map(|tile|tile.map(crate::source_access::Sampled::uncertified))));
-    tile.map_or_else(|| vec![[0.; 4]; (PAGE_SIZE * PAGE_SIZE) as usize], |tile| floats(&crate::layer_tests::page_bytes(r, &tile.texture)))
+    crate::test_support::layer_tile_bytes(r, layer, page).map_or_else(|| vec![[0.; 4]; (PAGE_SIZE * PAGE_SIZE) as usize], |bytes| floats(&bytes))
 }
 
 /// `layer`'s pixels, read back page by page.

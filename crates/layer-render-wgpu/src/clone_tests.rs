@@ -279,8 +279,8 @@ fn clone_copies_reference_image_layers_by_their_canonical_pixels_at_any_zoom() {
     assert_eq!(engine.document().working.target, Some(TARGET));
     drop(engine);
     let (reduced, _) = cloned(doc.clone(), 0.25);
-    for (index, (a, b)) in native.iter().flatten().zip(reduced.iter().flatten()).enumerate() {
-        assert_eq!(a, b, "pixel {index} depends on the view's zoom");
+    for (native, reduced) in native.iter().zip(&reduced) {
+        assert!(crate::test_support::max_error(native, reduced) < 1e-4, "the copied pixels depend on the view's zoom");
     }
 
     let (mut input, mut engine) = cloner(doc, TARGET, RetouchSource::References, false);

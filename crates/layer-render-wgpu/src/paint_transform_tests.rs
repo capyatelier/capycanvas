@@ -125,9 +125,7 @@ fn a_standby_beyond_the_preparation_grant_is_skipped_without_allocating() {
         Point { x: 4096., y: 4096. }, Point { x: 0., y: 4096. }]).unwrap();
     document.working.selection = Some(selection.clone());
     let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
-    r.prepare_startup(&document, &brush, false).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    crate::test_support::wait_startup(&mut r, deadline, |p| p.complete, format_args!("Selection startup timed out"));
+    crate::test_support::start_up(&mut r, &document, &brush, false);
     crate::test_support::submit_ready(&mut r, packet(document.scene(), extent)).unwrap();
     let mut transforms = r.transforms.take().unwrap();
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());

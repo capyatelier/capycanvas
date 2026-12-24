@@ -7595,10 +7595,18 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
 
     #[test]
     fn gpu_records_match_shader_layouts() {
-        assert_eq!(mem::size_of::<Dab>(), 128);
-        assert_eq!(mem::size_of::<DabGpu>(), 160);
-        assert_eq!(mem::size_of::<StyleGpu>(), 320);
-        assert_eq!(mem::size_of::<TargetGpu>(), 32);
+        let spans = |source: &str| {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            module.types.iter().filter_map(|(_, declared)| match declared.inner {
+                naga::TypeInner::Struct { span, .. } => Some((declared.name.clone()?, span as usize)),
+                _ => None,
+            }).collect::<std::collections::HashMap<_, _>>()
+        };
+        let brush = spans(include_str!("brush_types.wgsl"));
+        assert_eq!(brush["Dab"], mem::size_of::<DabGpu>());
+        assert_eq!(brush["Style"], mem::size_of::<StyleGpu>());
+        let mask = compose_wgsl(&[include_str!("analytic_coverage.wgsl"), include_str!("brush.wgsl"), include_str!("selection_clip.wgsl")]);
+        assert_eq!(spans(&mask)["Target"], mem::size_of::<TargetGpu>());
     }
 
     #[test]

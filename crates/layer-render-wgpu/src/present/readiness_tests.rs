@@ -365,9 +365,8 @@ fn warm_document_capture_warms_standalone_navigator_overview_pipeline() {
 
 #[test]
 fn optional_picker_completion_repaints_without_parking_the_canvas() {
-    use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let batch = r.compilation.batch();
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
     presenter.set_target_retention(crate::TargetRetention::Kept);
@@ -375,8 +374,7 @@ fn optional_picker_completion_repaints_without_parking_the_canvas() {
     pollster::block_on(r.compilation.prepare_all([&presenter.pipeline].into_iter()
         .chain([&presenter.surround_pipeline, &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline]))).unwrap();
     drop(batch);
-    let compiler=r.compilation.clone();
-    crate::test_support::wait_startup(&mut r,deadline,|_|compiler.pending()==0,format_args!("required viewport requests retire"));
+    crate::test_support::wait_until("required viewport requests retire",||if r.compilation.pending()==0 {Ok(())}else {Err(r.compilation.pending())});
     let batch=r.compilation.batch();
     let wakes = Arc::new(AtomicUsize::new(0));
     let count = wakes.clone();

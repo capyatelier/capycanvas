@@ -1234,7 +1234,7 @@ fn fit_amount_preview_keeps_authored_color_and_matches_full_resolution_commit() 
     placement::paint_mut(&mut doc).raster=RasterRevision::pending();
     crate::test_support::submit_ready(&mut fit,FramePacket{view,dab_batches:&[commit],
         ..crate::test_support::packet(doc.scene(),extent)}).unwrap();
-    let fit_colors=colors(&fit);
+    let fit_colors=source_color_pages(&mut fit,target,extent);
     assert!(fit_colors!=source_colors,"committing Amount must publish full-resolution authored color");
 
     let mut exact=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
@@ -1252,7 +1252,8 @@ fn fit_amount_preview_keeps_authored_color_and_matches_full_resolution_commit() 
     placement::paint_mut(&mut reference).raster=RasterRevision::pending();
     crate::test_support::submit_ready(&mut exact,FramePacket{dab_batches:&[commit],
         ..crate::test_support::packet(reference.scene(),extent)}).unwrap();
-    assert!(fit_colors==colors(&exact),"Fit Amount commit must match native full-resolution color exactly");
+    let exact_colors=source_color_pages(&mut exact,placement::target(&reference),extent);
+    assert!(fit_colors==exact_colors,"Fit Amount commit must match native full-resolution color exactly");
 }
 
 #[test]

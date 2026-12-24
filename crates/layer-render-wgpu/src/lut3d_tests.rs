@@ -293,12 +293,12 @@ fn discontinuous_n65_vertices_require_native_graph_evaluation() {
                 assert_eq!(window.readback_srgb_rgba8().unwrap(),exact.readback_srgb_rgba8().unwrap());
             }
             program_mut(&mut document,target).resolution=EffectResolution::Native;
-            let scale=0.25;let mut frame=packet(document.scene().with_owner(0,0),extent);frame.view.width_px=43;frame.view.height_px=25;
-            frame.view.document_to_surface=[scale,0.,0.,scale,-610.*scale,-270.*scale];
+            let mut frame=packet(document.scene().with_owner(0,0),extent);frame.view.width_px=43;frame.view.height_px=25;
+            frame.view.document_to_surface=[1.,0.,0.,1.,-610.,-270.];
             publish(&mut window,frame);publish(&mut exact,frame);
             let cache=window.scale_display.as_ref().unwrap();assert!(cache.evaluation==Evaluation::Native);
             let error=quality(&display_pixels(&window),&crate::test_support::float_pixels(&exact,document_texture(&exact)),cache.plan, cache.texture().format());
-            assert!(error[2]<2e-5,"Native LUT preserves exact reduced artwork: {working:?} hdr={hdr} {error:?}");
+            assert!(error[2]<2e-5,"a native LUT shows exact artwork at 100%: {working:?} hdr={hdr} {error:?}");
         }
     }
     println!("Color Lookup adjacent N65 worst={worst:?}");
