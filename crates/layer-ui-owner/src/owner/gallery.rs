@@ -2467,8 +2467,7 @@ impl OwnerRuntime {
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
         }
-        self.abandon_content_touches();
-        self.routed_blur();
+        self.release_canvas_input();
         self.return_to_drawing_folder();
         self.gallery.state.rename = None;
         self.gallery.state.select_mode = false;
@@ -19394,6 +19393,72 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_a_drawing_that_is_still_being_captured_lets_go_of_its_finger() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        use layer_ui::{ContactPhase, FingerDrawing, PreferenceAction, PreferenceId, PreferenceValue};
+
+        for (mode, file_opened) in [(FingerDrawing::MoveCanvas, false), (FingerDrawing::On, false), (FingerDrawing::MoveCanvas, true), (FingerDrawing::On, true)] {
+            let context = format!("{mode:?}, file opened: {file_opened}");
+            let (dir, roots) = temp_roots("finger-on-captured-drawing");
+            let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+            let (primary, fallback) = (dir.join("primary"), dir.join("fallback"));
+            std::fs::create_dir_all(&primary).unwrap();
+            std::fs::create_dir_all(&fallback).unwrap();
+            let backend = make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true);
+            let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+            assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+            create_named_drawing(&mut owner, "Other", Some([512, 512]));
+            let other = owner.runtime().drawing_tabs.selected();
+            create_named_drawing(&mut owner, "Left", Some([512, 512]));
+            let left = owner.runtime().drawing_tabs.selected();
+            owner.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::FingerDrawing,
+                    value: PreferenceValue::Choice(FingerDrawing::ALL.iter().position(|choice| *choice == mode).unwrap() as u32),
+                },
+            });
+            owner.settle(32);
+
+            let touch = |owner: &mut OwnerFixture, phase: ContactPhase| {
+                owner.clock.advance_ms(20);
+                let ns = owner.clock.now_ns();
+                owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                    id: 1,
+                    phase,
+                    position_physical: [600.0, 400.0],
+                    time: InputTimestamp::same(ns),
+                    route: ContactRoute::Direct,
+                    gestures_only: false,
+                    cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                    navigation_only: false,
+                }]));
+            };
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            touch(&mut owner, ContactPhase::Down);
+            if file_opened {
+                let opened = layer_core::Document::new(layer_core::PortableId::random(), 512, 512, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+                owner.turn();
+                owner.app_mut().rt.adopt_project(opened, None, false, super::super::SwapPublish::Canvas).unwrap();
+            } else {
+                owner.send(OwnerMsg::SelectDrawingTab(other.to_string()));
+                assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == other));
+            }
+            let parked = owner.runtime().drawing_tabs.entries[&left].parked.as_ref().unwrap();
+            assert!(!parked.has_live_content_touch(), "{context}: the drawing left behind keeps the finger");
+            assert!(owner.runtime().touch_points.is_empty(), "{context}: the finger paints on in the next drawing");
+            touch(&mut owner, ContactPhase::Up);
+            owner.turn();
+
+            owner.send(OwnerMsg::SelectDrawingTab(left.to_string()));
+            assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == left));
+            assert!(!owner.runtime().has_live_content_touch(), "{context}: the drawing comes back with a finger on it");
+            assert!(!owner.session().engine().has_active_stroke(), "{context}: the drawing comes back in the middle of a stroke");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

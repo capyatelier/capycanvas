@@ -2955,7 +2955,11 @@ impl OwnerRuntime {
         debug_assert!(!self.has_live_content_touch());
         self.apply_input(layer_ui::UiInput::Blur);
     }
-    pub(crate) fn abandon_content_touches(&mut self) {
+    pub(super) fn release_canvas_input(&mut self) {
+        self.abandon_content_touches();
+        self.routed_blur();
+    }
+    fn abandon_content_touches(&mut self) {
         let mut live: Vec<(u64, [f32; 2])> = self.touch_points.iter().map(|(&id, &pos)| (id, pos)).collect();
         for (id, pos) in self.session.live_touch_contacts() {
             if !live.iter().any(|(existing, _)| *existing == id) {
@@ -3173,6 +3177,7 @@ impl OwnerRuntime {
     ) -> Result<[u32; 2], String> {
         let canvas_size = project.composition().size;
         let color = project.composition().color;
+        self.release_canvas_input();
         let intent = self.canvas_switch_intent();
         let retired = self.retire_for_switch(intent);
         let renderer = self.spawn_worker_for_color(color, retired)?;
@@ -3211,6 +3216,9 @@ impl OwnerRuntime {
     pub(super) fn select_drawing_tab_without_flush(&mut self, target_id: &str) -> Result<(), String> { self.select_drawing_tab_inner(target_id, false, SwapPublish::Canvas) }
     pub(super) fn select_drawing_tab_inner(&mut self, target_id: &str, flush_outgoing: bool, publish: SwapPublish) -> Result<(), String> {
         let outgoing = self.drawing_tabs.selected();
+        if parse_tab_id(target_id).is_some_and(|target| target != outgoing) {
+            self.release_canvas_input();
+        }
         let intent = self.canvas_switch_intent();
         let geom = self.geometry();
         let env = WorkerSpawnEnv {

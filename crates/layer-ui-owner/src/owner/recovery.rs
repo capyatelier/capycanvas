@@ -390,6 +390,7 @@ impl OwnerRuntime {
     fn adopt_recovered(&mut self, restored: Restored, observed: Option<DestinationFingerprint>) -> Result<u64, String> {
         let Restored { drawing, restore, recovered } = restored;
         let project = restore.document().clone();
+        self.release_canvas_input();
         let intent = self.canvas_switch_intent();
         let transition = self.retire_for_switch(intent);
         let renderer = self.spawn_worker_for_color(project.composition().color, transition)?;
