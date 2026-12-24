@@ -29,9 +29,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         !(self.painted_selections.has_contact()
             || self.input_pending
             || self.engine.has_active_stroke()
-            || (!self.layer_interaction.path.is_empty()
-                && !(self.layer_interaction.tool.selection_tool() == Some(SelectionTool::Polygon)
-                    && !self.selection_tools.contact)))
+            || !self.path_allows_navigation())
     }
 
     pub(super) fn recognize_touch_gesture(&mut self, input: &UiInput) -> Option<(TouchGesture, u64)> {

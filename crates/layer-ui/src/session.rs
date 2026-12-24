@@ -8918,10 +8918,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.layer_interaction.gradient_before.is_none()
             && self.selection_masks.quick_property_gesture.is_none()
             && self.sdr_gesture.is_none()
-            && (self.layer_interaction.path.is_empty() || (navigation
-                && self.layer_interaction.tool.selection_tool() == Some(SelectionTool::Polygon)
-                && !self.selection_tools.contact))
+            && (if navigation { self.path_allows_navigation() } else { self.layer_interaction.path.is_empty() })
             && !self.objects.dragging()
+    }
+    fn path_allows_navigation(&self) -> bool {
+        self.layer_interaction.path.is_empty()
+            || (self.layer_interaction.tool.selection_tool() == Some(SelectionTool::Polygon) && !self.selection_tools.contact)
     }
     fn require_navigation_idle(&self) -> Result<(), String> {
         self.navigation_idle().then_some(()).ok_or_else(|| "Finish the canvas interaction first".into())
