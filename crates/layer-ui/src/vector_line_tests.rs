@@ -3974,7 +3974,8 @@ fn simplify_paths_previews_cancels_and_applies_in_one_undo_step() {
     assert_eq!(view.tolerance, 2.0);
     assert!(s.renderer_mut().vector_motion_paths.is_some(), "Simplify previews live on canvas");
 
-    s.dispatch(UiAction::SimplifyPaths { id: view.id, action: SimplifyPathsAction::Tolerance { tolerance: 6.0 } }).unwrap();
+    let change = s.dispatch(UiAction::SimplifyPaths { id: view.id, action: SimplifyPathsAction::Tolerance { tolerance: 6.0 } }).unwrap();
+    assert_eq!(change.regions, regions::DOCUMENT, "the dialog's value is published with the change");
     assert_eq!(s.state.layer_tools.simplify_paths.as_ref().unwrap().tolerance, 6.0);
     let preview_anchors = s.renderer_mut().vector_motion_paths.as_ref().unwrap()[0].geometry.anchor_count();
     assert!(preview_anchors < 36, "preview reduced points: {preview_anchors}");

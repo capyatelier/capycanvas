@@ -4961,7 +4961,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let value = matches!(action, SelectionAction::ResizeRadius { .. });
                 self.selection_action(action)?;
-                if value { (0, true) } else { (DOCUMENT | BRUSH | COMMANDS, true) }
+                (if value { DOCUMENT } else { DOCUMENT | BRUSH | COMMANDS }, true)
             }
             UiAction::CanvasSize { action, .. } => {
                 if action != CanvasSizeAction::Cancel {
@@ -5011,7 +5011,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.require_idle()?;
                 }
                 self.frequency_separation_action(action)?;
-                (if radius { 0 } else { DOCUMENT | BRUSH | COMMANDS }, true)
+                (if radius { DOCUMENT } else { DOCUMENT | BRUSH | COMMANDS }, true)
             }
             UiAction::SimplifyPaths { action, .. } => {
                 let tolerance = matches!(action, SimplifyPathsAction::Tolerance { .. });
@@ -5019,7 +5019,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.require_idle()?;
                 }
                 self.simplify_paths_action(action)?;
-                (if tolerance { 0 } else { DOCUMENT | BRUSH | COMMANDS }, true)
+                (if tolerance { DOCUMENT } else { DOCUMENT | BRUSH | COMMANDS }, true)
             }
             UiAction::ChooseSnappedShape { index } => {
                 self.require_document_idle()?;
@@ -6769,8 +6769,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.eyedropper.busy()
             || self.region_tools.runnable()
             || self.selection_masks.refine.as_ref().is_some_and(|d| d.unsettled())
-            || self.frequency_separation.as_ref().is_some_and(|d| d.unpublished())
-            || self.vector_simplify.as_ref().is_some_and(|d| d.unpublished())
             || self.painted_selections.busy()
             || self.deferred_edits_runnable()
             || self.content_bounds.busy()
@@ -6889,8 +6887,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= self.poll_document_close();
         if self.tonal_tools.draft.as_ref().is_some_and(|d| d.revision!=self.engine.document().revision) {self.cancel_tonal();}
         self.advance_refine(now_ns)?;
-        changed |= self.advance_frequency_separation(now_ns);
-        changed |= self.advance_simplify_paths(now_ns);
+        changed |= self.advance_frequency_separation();
+        changed |= self.advance_simplify_paths();
         changed |= self.poll_region_tool()?;
         changed |= self.poll_deferred_edits();
         self.settle_straight_line_history();

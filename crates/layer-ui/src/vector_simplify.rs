@@ -32,13 +32,6 @@ pub(super) struct SimplifyDraft {
     latest: Vec<(Position, PathItem)>,
     revision: u64,
     pub(super) view: SimplifyPathsView,
-    unpublished: Option<Option<u64>>,
-}
-
-impl SimplifyDraft {
-    pub(super) fn unpublished(&self) -> bool {
-        self.unpublished.is_some()
-    }
 }
 
 fn simplify_numeric() -> NumericControl {
@@ -110,7 +103,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             latest: changes,
             revision,
             view,
-            unpublished: None,
         });
         self.preview_vector_paths(layer, items, preview.into());
         self.state.layer_tools.simplify_paths = self.simplify_paths_view();
@@ -134,7 +126,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let (preview, changes) = simplified_selection(&draft.original, &draft.positions, f64::from(tolerance));
                     draft.view.tolerance = tolerance;
                     draft.latest = changes;
-                    draft.unpublished = Some(None);
                     let (layer, items) = (draft.layer, draft.items.clone());
                     self.preview_vector_paths(layer, items, preview.into());
                     self.state.layer_tools.simplify_paths = self.simplify_paths_view();
@@ -169,23 +160,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn advance_simplify_paths(&mut self, now_ns: u64) -> u32 {
+    pub(super) fn advance_simplify_paths(&mut self) -> u32 {
         let revision = self.engine.document().revision;
-        let Some(draft) = self.vector_simplify.as_mut() else {
-            return 0;
-        };
-        if draft.revision != revision {
-            self.close_simplify_paths();
-            return regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
-        }
-        let Some(changed) = &mut draft.unpublished else {
-            return 0;
-        };
-        if now_ns.saturating_sub(*changed.get_or_insert(now_ns)) < super::selection_refine::SETTLE_NS {
+        if self.vector_simplify.as_ref().is_none_or(|draft| draft.revision == revision) {
             return 0;
         }
-        draft.unpublished = None;
-        regions::DOCUMENT | regions::BRUSH
+        self.close_simplify_paths();
+        regions::DOCUMENT | regions::BRUSH | regions::COMMANDS
     }
 
     pub(super) fn close_simplify_paths(&mut self) -> Option<SimplifyDraft> {

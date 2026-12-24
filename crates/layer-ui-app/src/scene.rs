@@ -1034,7 +1034,7 @@ pub(crate) fn update_snapshot(
         .and_then(|key| components.mounts().get(&key));
     let panels_rec = state.panels.reconcile_all(&next, state.snapshot.as_deref(), state.last_scale, preferred_rename_mount);
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
-    let mut reconciled = ws_rec || bubble_reconciled;
+    let reconciled = ws_rec || bubble_reconciled;
 
     let zen_now = next.layout.workspace.zen_mode;
     let target = if zen_now { 0.0 } else { 1.0 };
@@ -1088,9 +1088,7 @@ pub(crate) fn update_snapshot(
     if let Some(node) = crate::dialogs::search_focus(state.snapshot.as_deref(), &next, components.focused_node()) {
         components.focus_when_mounted(node);
     }
-    let preview_dialog = matches!(dialog, Some(crate::dialogs::OpenDialog::Refine(_) | crate::dialogs::OpenDialog::Separation(_) | crate::dialogs::OpenDialog::Simplify(_)));
-    let dialog_acked = if preview_dialog { next.document_acked_action_seq } else { next.acked_action_seq };
-    reconciled |= state.dialogs.acknowledge(dialog_acked);
+    state.dialogs.acknowledge(next.acked_action_seq);
     let was_brush_page = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref()).map(|v| v.page);
     let was_brush_open = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref())
         .is_some_and(|v| v.available || v.page == layer_ui::LibraryPage::Library);

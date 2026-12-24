@@ -35,14 +35,6 @@ pub(super) struct SeparationDraft {
     revision: u64,
     filters: SeparationFilters,
     pub(super) view: FrequencySeparationView,
-    /// A value not yet published, and when it last changed; None until the
-    /// next frame.
-    unpublished: Option<Option<u64>>,
-}
-impl SeparationDraft {
-    pub(super) fn unpublished(&self) -> bool {
-        self.unpublished.is_some()
-    }
 }
 
 fn refusal_text(refusal: RetouchLayerRefusal, l: &Localizer) -> std::sync::Arc<str> {
@@ -142,7 +134,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             revision,
             filters,
             view: FrequencySeparationView { id: crate::next_dialog_id(), dialog: crate::DialogIntent::canvas_panel(true), title: "Frequency Separation", label: "Radius", radius, numeric },
-            unpublished: None,
         });
         self.show_separation()?;
         if self.phone_layout().is_some() {
@@ -164,7 +155,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if draft.view.radius != radius {
                     draft.filters = SeparationFilters::new(&self.effect_catalog, radius)?;
                     draft.view.radius = radius;
-                    draft.unpublished = Some(None);
                     self.show_separation()?;
                 }
                 Ok(())
@@ -185,26 +175,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    /// Regions to publish: the rested value, or the dialog closed because the
-    /// drawing changed under it.
-    pub(super) fn advance_frequency_separation(&mut self, now_ns: u64) -> u32 {
-        let doc = self.engine.document();
-        let Some(draft) = self.frequency_separation.as_mut() else {
-            return 0;
-        };
-        if draft.revision != doc.revision {
-            self.close_frequency_separation();
-            self.notify("The drawing changed, so Frequency Separation was closed");
-            return regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
-        }
-        let Some(changed) = &mut draft.unpublished else {
-            return 0;
-        };
-        if now_ns.saturating_sub(*changed.get_or_insert(now_ns)) < super::selection_refine::SETTLE_NS {
+    pub(super) fn advance_frequency_separation(&mut self) -> u32 {
+        let revision = self.engine.document().revision;
+        if self.frequency_separation.as_ref().is_none_or(|draft| draft.revision == revision) {
             return 0;
         }
-        draft.unpublished = None;
-        regions::DOCUMENT | regions::BRUSH
+        self.close_frequency_separation();
+        self.notify("The drawing changed, so Frequency Separation was closed");
+        regions::DOCUMENT | regions::BRUSH | regions::COMMANDS
     }
 
     fn close_frequency_separation(&mut self) -> Option<SeparationDraft> {

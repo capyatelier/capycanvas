@@ -233,6 +233,9 @@ pub fn layer_footer_overflow_for(footer: &[LayerFooterSlot], width: f32, scale: 
     footer.iter().filter(|slot| !slot.shown_for(width, scale)).map(|slot| slot.item.clone()).collect()
 }
 impl LayersView {
+    pub(crate) fn dialogs(&self) -> impl PartialEq + use<'_> {
+        (&self.canvas_size, &self.image_size, &self.selection_resize, &self.frequency_separation, &self.simplify_paths)
+    }
     pub fn presented_rows(&self, rows: &[LayerState]) -> usize { rows.len() + usize::from(self.add_paper.is_some()) }
     pub fn drawer_reveal_row(&self, rows: &[LayerState], epoch: u64, previous: Option<(u64, Option<u64>)>) -> Option<u32> {
         let id = self.editing_layer.as_ref().map(|layer| layer.id);

@@ -149,7 +149,7 @@ mod selection_refine_checks {
         s.frame(1, 1).unwrap();
         let revision = s.state.revision;
         let changed = s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { id, radius: 8. } }).unwrap();
-        assert_eq!(changed.regions, 0, "the panel shows its own value, published once it rests");
+        assert_eq!(changed.regions, regions::DOCUMENT, "the panel's value is published with the change");
         assert_eq!(s.state.layer_tools.selection_resize.as_ref().unwrap().radius, 8.);
         selection_action(&mut s, SelectionAction::ResizeRadius { id, radius: 9. });
         let running = answer_at(&mut s, 0xff, 2, false);
