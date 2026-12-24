@@ -1174,7 +1174,7 @@ pub(crate) fn update_snapshot(
             let canvas = state.gallery_flight.map_or_else(|| Rect::from_size(state.last_viewport), |f| f.canvas_bounds.hero_rect(f.presented.is_some()));
             if let Some(a) = state.gallery_flight.as_mut() { (a.serial, a.dispatch_seq, a.direction, a.phase) = (None, None, Dir::Close, Phase::Adopted); }
             let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, key, false, true);
-            state.screen_switch.begin_close(key, canvas, tile_rect, reduced_motion, now_ns, motion);
+            state.screen_switch.begin_close(Some((key, tile_rect)), canvas, reduced_motion, now_ns, motion);
             state.pending_full_redraw = true;
         };
 
@@ -1184,7 +1184,8 @@ pub(crate) fn update_snapshot(
                 let open_flight = published.filter(|f| f.direction == Dir::Open && f.phase == Phase::Adopted);
                 let prev = state.gallery_flight;
                 let matched_open = prev.is_some_and(|p| p.direction == Dir::Open && open_flight.is_some_and(|f| p.serial == Some(f.serial)));
-                let key_val = open_flight.and_then(|f| f.target.key()).or_else(|| prev.filter(|p| p.direction == Dir::Open).and_then(|p| p.key));
+                let live_canvas_fade = !matched_open && open_flight.is_some_and(|f| matches!(f.target, Target::LiveCanvas));
+                let key_val = (!live_canvas_fade).then(|| open_flight.and_then(|f| f.target.key()).or_else(|| prev.filter(|p| p.direction == Dir::Open).and_then(|p| p.key))).flatten();
                 let hero_key = key_val.map_or(0, layer_ui::gallery::DrawingKey::get);
                 let first_slot = open_flight.is_some_and(|f| matches!(f.target, Target::FirstSlot(_)));
                 let has_open_tab = |snap: &layer_ui::UiSnapshot, key: layer_ui::gallery::DrawingKey| {
@@ -1203,7 +1204,7 @@ pub(crate) fn update_snapshot(
                     (presented, whole, crate::gallery::ActiveGalleryFlight::retain_gen_for(presented.is_some(), whole.is_some(), pinned.is_some(), next.gallery.texture_gen), pinned)
                 };
                 state.gallery_flight = None;
-                let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
+                let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open || live_canvas_fade);
                 let doc_aspect = open_flight.and_then(|f| f.canvas_size).or_else(|| active_document_size(state, Some(&next)))
                     .filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32);
                 state.gallery_flight_thumb = pinned_thumb;
@@ -1212,12 +1213,14 @@ pub(crate) fn update_snapshot(
                     canvas_size: open_flight.and_then(|f| f.canvas_size), paper_color: open_flight.and_then(|f| f.paper_color), doc_aspect, retain_gen,
                     ..crate::gallery::ActiveGalleryFlight::new(Dir::Open, Phase::Adopted, key_val, bounds)
                 });
-                if (reversing || matched_open) && state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Primary {
+                if !live_canvas_fade && (reversing || matched_open) && state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Primary {
                     state.screen_switch.rebind_open(hero_key, bounds.hero_rect(presented.is_some()), now_ns, motion);
                 } else {
-                    let press_scale = components.press_scale_at(&ComponentKey::Gallery, ("gallery-item", hero_key), now_ns);
-                    let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, first_slot, true).map(|r| r.scale_about_center(press_scale));
-                    state.screen_switch.begin_open(hero_key, tile_rect, bounds.hero_rect(presented.is_some()), reduced_motion, now_ns, motion);
+                    let element = (!live_canvas_fade).then(|| {
+                        let press_scale = components.press_scale_at(&ComponentKey::Gallery, ("gallery-item", hero_key), now_ns);
+                        (hero_key, gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, first_slot, true).map(|r| r.scale_about_center(press_scale)))
+                    });
+                    state.screen_switch.begin_open(element, bounds.hero_rect(presented.is_some()), reduced_motion, now_ns, motion);
                 }
                 if open_flight.is_some_and(|f| f.ready) { state.screen_switch.note_primary_ready(now_ns); }
                 (state.gallery_screen_last, state.pending_full_redraw) = (Some(next_screen), true);
@@ -1227,10 +1230,11 @@ pub(crate) fn update_snapshot(
                 let source = departing.as_deref().unwrap_or(&next);
                 let close_flight = published.filter(|f| f.direction == Dir::Close && f.phase == Phase::Adopted);
                 let matched_close = state.gallery_flight.is_some_and(|p| p.direction == Dir::Close && close_flight.is_some_and(|f| p.serial == Some(f.serial)));
-                let key_val = close_flight.and_then(|f| f.target.key());
+                let live_canvas_fade = close_flight.is_some_and(|f| matches!(f.target, Target::LiveCanvas));
+                let key_val = (!live_canvas_fade).then(|| close_flight.and_then(|f| f.target.key())).flatten();
                 let hero_key = key_val.map_or(0, layer_ui::gallery::DrawingKey::get);
                 let clean_fallback = !state.snapshot.as_deref().unwrap_or(&next).document.document_file.modified && !source.document.document_file.modified;
-                let (presented, mut whole, capture_pending) = close_flight.map_or((None, None, false), |f| (f.presented, f.whole, f.capture_pending));
+                let (presented, mut whole, capture_pending) = if live_canvas_fade { (None, None, false) } else { close_flight.map_or((None, None, false), |f| (f.presented, f.whole, f.capture_pending)) };
                 let mut pinned_thumb = None;
                 if presented.is_none() && whole.is_none() && let Some(k) = key_val {
                     (whole, pinned_thumb) = resolve_close_fallback(state, &next.gallery, k, clean_fallback);
@@ -1240,7 +1244,7 @@ pub(crate) fn update_snapshot(
                     state.gallery_scroll.sync_offset(0.0, None);
                 }
                 let bounds = gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, true);
-                let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
+                let element = (!live_canvas_fade).then(|| (hero_key, gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false)));
                 let doc_aspect = close_flight.and_then(|f| f.canvas_size).or_else(|| active_document_size(state, Some(source)))
                     .filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32);
                 state.gallery_flight_thumb = pinned_thumb;
@@ -1251,9 +1255,9 @@ pub(crate) fn update_snapshot(
                 });
                 let close_reduced = reduced_motion || std::mem::take(&mut state.next_close_reduced);
                 if matched_close && state.screen_switch.has_layout_motion() && state.screen_switch.target() == ctk::ScreenTarget::Secondary {
-                    state.screen_switch.retarget(tile_rect, bounds.hero_rect(presented.is_some()), now_ns, motion);
+                    if let Some((_, tile_rect)) = element { state.screen_switch.retarget(tile_rect, bounds.hero_rect(presented.is_some()), now_ns, motion); }
                 } else {
-                    state.screen_switch.begin_close(hero_key, bounds.hero_rect(presented.is_some()), tile_rect, close_reduced, now_ns, motion);
+                    state.screen_switch.begin_close(element, bounds.hero_rect(presented.is_some()), close_reduced, now_ns, motion);
                     if capture_pending { state.screen_switch.await_close_hero(); }
                 }
                 (state.gallery_screen_last, state.pending_full_redraw) = (Some(next_screen), true);

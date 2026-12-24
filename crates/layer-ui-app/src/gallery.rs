@@ -477,7 +477,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
     let tile_rect = crate::scene::gallery_tile_paper_rect(state, Some(&snap), resolved, state.last_viewport, key.get(), false, true)
         .map(|r| r.scale_about_center(press_scale));
     let reduced = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
-    state.screen_switch.begin_open(key.get(), tile_rect, bounds.hero_rect(presented.is_some()), reduced, now_ns, CAPY_METRICS.motion.shared_element());
+    state.screen_switch.begin_open(Some((key.get(), tile_rect)), bounds.hero_rect(presented.is_some()), reduced, now_ns, CAPY_METRICS.motion.shared_element());
     state.pending_full_redraw = true;
 }
 

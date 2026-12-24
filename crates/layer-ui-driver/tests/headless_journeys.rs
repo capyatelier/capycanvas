@@ -9207,3 +9207,277 @@ fn fast_pinch_with_staggered_lifts_quick_pinches_to_fit() {
     headless.close();
     assert!(failures.is_empty(), "fast pinch did not quick-pinch to fit, as (stagger frames, zoom before, settled zoom): {failures:?}");
 }
+
+#[test]
+fn outside_file_leave_fades_gallery_over_live_canvas_through_mid_fade_resize_without_hiding_cards() {
+    use ctk_runtime::services::FileChoice;
+    use layer_ui::gallery::ScreenMode;
+    use layer_ui_owner::FileHandle;
+
+    let sample_rect = |bgra: &[u8], extent: [u32; 2], r: [u32; 4]| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        let x1 = (r[0] + r[2]).min(extent[0]);
+        let y1 = (r[1] + r[3]).min(extent[1]);
+        for y in r[1].min(y1)..y1 {
+            for x in r[0].min(x1)..x1 {
+                let i = ((y * extent[0] + x) * 4) as usize;
+                sum[0] += bgra[i + 2] as f32;
+                sum[1] += bgra[i + 1] as f32;
+                sum[2] += bgra[i] as f32;
+                count += 1.0;
+            }
+        }
+        assert!(count > 0.0, "empty sample rect {r:?} in {extent:?}");
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+
+    let directory = unique_workspaces_dir("outside-canvas-fade");
+    let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+    let outside_path = directory.join("OutsidePattern.png");
+    let (pw, ph) = (512u32, 384u32);
+    let mut pixels = Vec::with_capacity((pw * ph * 4) as usize);
+    for _y in 0..ph {
+        for x in 0..pw {
+            let rgba = if x < pw / 2 { [225u8, 30, 50, 255] } else { [30u8, 215, 60, 255] };
+            pixels.extend_from_slice(&rgba);
+        }
+    }
+    let preview = layer_core::package::preview::Preview::from_rgba([pw, ph], pixels.into()).unwrap();
+    std::fs::write(&outside_path, preview.encoded().as_ref()).unwrap();
+
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1280, 800])
+            .with_refresh_hz(60.)
+            .with_workspaces_dir(roots.workspaces())
+            .with_settings_path(roots.settings())
+            .with_storage_roots(roots.clone()),
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(30);
+    headless.wait_gallery_ready(timeout).unwrap();
+    let app = headless.app();
+    let new_btn = app.target_rect(TargetQuery::GalleryNew).expect("+ New button");
+    headless.pointer_click(rect_center(new_btn));
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_frame();
+        snapshot(&headless).document.new_drawing.is_some()
+    }));
+    let nd_id = snapshot(&headless).document.new_drawing.as_ref().unwrap().id;
+    app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+    app.dispatch(UiAction::NewDrawing {
+        id: nd_id,
+        action: layer_ui::NewDrawingAction::PaperColorValue {
+            color: layer_core::color::RgbColor::new(
+                layer_core::color::RgbSpace::Srgb,
+                [30.0 / 255.0, 95.0 / 255.0, 235.0 / 255.0, 1.0],
+            )
+            .unwrap(),
+        },
+    })
+    .unwrap();
+    for action in [
+        layer_ui::NewDrawingAction::UsePaperColor,
+        layer_ui::NewDrawingAction::Paper,
+        layer_ui::NewDrawingAction::PickPaper { id: Some(layer_core::paper::NO_TEXTURE.into()) },
+        layer_ui::NewDrawingAction::UsePaper,
+        layer_ui::NewDrawingAction::Create,
+    ] {
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
+    }
+    headless.wait_ready(timeout).unwrap();
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_ms(17);
+        headless.sync_shell();
+        app.sync_ui();
+        let s = snapshot(&headless);
+        !s.document.document_file.busy && s.document.document_file.location.is_some()
+    }));
+    app.dispatch(UiAction::Invoke { command: CommandId::CloseDocument }).unwrap();
+    headless.wait_gallery_ready(timeout).unwrap();
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_ms(17);
+        headless.sync_shell();
+        app.sync_ui();
+        snapshot(&headless).gallery.screen == ScreenMode::Gallery
+            && app.target_rect(TargetQuery::GalleryItem(0)).is_some()
+    }));
+
+    headless.services().answer(FileChoice::Selected(vec![FileHandle::local(&outside_path)]));
+    app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_ms(17);
+        headless.sync_shell();
+        app.sync_ui();
+        let s = snapshot(&headless);
+        s.gallery.screen == ScreenMode::Canvas
+            && s.document.document_file.origin == layer_ui::DocumentOrigin::External
+            && !s.document.document_file.busy
+    }));
+    headless.wait_ready(timeout).unwrap();
+    headless.wait_settled(timeout).unwrap();
+    headless.wait_idle(timeout).unwrap();
+
+    let pattern_contrast = |bgra: &[u8], ext: [u32; 2]| -> (f32, [f32; 3], [f32; 3]) {
+        let cx = ext[0] / 2;
+        let cy = ext[1] / 2;
+        let left = sample_rect(bgra, ext, [cx.saturating_sub(110), cy.saturating_sub(20), 60, 40]);
+        let right = sample_rect(bgra, ext, [cx + 50, cy.saturating_sub(20), 60, 40]);
+        let contrast = (left[0] - left[1]) + (right[1] - right[0]);
+        (contrast, left, right)
+    };
+    let (ext0, bgra0) = headless.readback_composed_bgra8().unwrap();
+    let (settled_contrast, left0, right0) = pattern_contrast(&bgra0, ext0);
+    assert!(
+        settled_contrast > 220.0,
+        "external patterned artwork must render vividly before leaving: contrast={settled_contrast:.1} left={left0:?} right={right0:?}"
+    );
+
+    headless.presentation().set_mode(PresentationMode::Manual);
+    headless.sync_shell();
+    app.sync_ui();
+    let step_vblank = || {
+        let _ = layer_ui_driver::wait::wait_until(
+            Duration::from_secs(2),
+            &|| {
+                headless.sync_shell();
+                app.sync_ui();
+            },
+            || headless.presentation().main_frame_callback_pending() || app.ui_settled(),
+        );
+        let prev_canvas = headless.canvas().presents();
+        let prev_ui = app.ui_presents();
+        let ui_wanted = headless.presentation().main_frame_callback_pending();
+        headless.advance_ms(17);
+        headless.tick_vblank_at(headless.controller().clock().now_ns());
+        headless.sync_shell();
+        app.sync_ui();
+        if ui_wanted {
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_secs(2),
+                &|| {
+                    headless.sync_shell();
+                    app.sync_ui();
+                },
+                || app.ui_presents() != prev_ui,
+            );
+            let target_ui = app.ui_presents();
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_secs(2),
+                &|| {
+                    headless.sync_shell();
+                    app.sync_ui();
+                },
+                || {
+                    app.shared.composed_chrome.latest().is_some_and(|frame| {
+                        frame.revision >= target_ui
+                            && frame.feedback != 0
+                            && headless.presentation().committed_main_feedback() >= frame.feedback
+                    })
+                },
+            );
+        } else {
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_millis(40),
+                &|| {},
+                || headless.canvas().presents() != prev_canvas,
+            );
+        }
+        app.sync_ui();
+    };
+
+    app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+    headless.sync_shell();
+    app.sync_ui();
+
+    let mut last_seq = headless.canvas().presents();
+    let mut frames = Vec::new();
+    let mut resized_at = None;
+    let mut settled_frame = None;
+    for step in 0..80 {
+        if step == 5 {
+            headless.resize([1040, 680], 1.0, false);
+            headless.sync_shell();
+            app.sync_ui();
+            resized_at = Some(step);
+        }
+        step_vblank();
+        let seq = headless.canvas().presents();
+        let chrome = app.shared.composed_chrome.latest();
+        let covered = chrome.as_ref().is_some_and(|f| f.covers_canvas);
+        let hides = chrome.as_ref().is_some_and(|f| f.hides_content);
+        if seq != last_seq && let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+            last_seq = seq;
+            frames.push((step, ext, covered, hides, bgra));
+            if covered && ext == [1040, 680] && settled_frame.is_none() {
+                settled_frame = Some(frames.len() - 1);
+                break;
+            }
+        }
+    }
+    let settled_idx = settled_frame.expect("outside-file leave must settle on resized gallery");
+    assert!(resized_at.is_some());
+    assert!(settled_idx >= 5, "expected multi-frame fade before settle, got {settled_idx} frames");
+
+    let card0_rect = app.target_rect(TargetQuery::GalleryItem(0)).expect("unrelated first card rect after settle");
+    let card0_sample = [
+        (card0_rect[0] + card0_rect[2] * 0.25).round() as u32,
+        (card0_rect[1] + card0_rect[3] * 0.2).round() as u32,
+        (card0_rect[2] * 0.5).max(8.0).round() as u32,
+        (card0_rect[3] * 0.35).max(8.0).round() as u32,
+    ];
+    let (_, settled_ext, _, _, ref settled_bgra) = frames[settled_idx];
+    let settled_card0 = sample_rect(settled_bgra, settled_ext, card0_sample);
+    assert!(
+        settled_card0[2] - settled_card0[0] > 80.0,
+        "unrelated first Gallery card must be vivid blue when settled: {settled_card0:?}"
+    );
+
+    let mut saw_pre_resize_artwork = false;
+    let mut saw_post_resize_artwork = false;
+    let mut saw_post_resize_blue_card = false;
+    let mut dropped_below_artwork = false;
+    for (idx, (step, ext, covered, hides, bgra)) in frames.iter().enumerate() {
+        let (contrast, left, right) = pattern_contrast(bgra, *ext);
+        if !*covered {
+            assert!(
+                !*hides,
+                "frame {idx} (step {step}, ext {ext:?}) hid live canvas before Gallery covered it"
+            );
+            if contrast < 8.0 {
+                dropped_below_artwork = true;
+            } else {
+                assert!(
+                    !dropped_below_artwork,
+                    "frame {idx} (step {step}) flashed grey and then restored artwork: contrast={contrast:.1} left={left:?} right={right:?}"
+                );
+            }
+            if idx < 4 {
+                assert!(
+                    contrast > 60.0,
+                    "early outside-file fade frame {idx} (step {step}) lost patterned artwork (grey canvas flash): contrast={contrast:.1} left={left:?} right={right:?}"
+                );
+                saw_pre_resize_artwork = true;
+            } else if *ext == [1040, 680] && idx + 3 < settled_idx && contrast > 8.0 {
+                saw_post_resize_artwork = true;
+            }
+        }
+        if *ext == [1040, 680] && idx >= settled_idx.saturating_sub(6) {
+            let card = sample_rect(bgra, *ext, card0_sample);
+            assert!(
+                card[2] - card[0] > 15.0,
+                "post-resize frame {idx} (step {step}) hid unrelated first card: card={card:?}"
+            );
+            saw_post_resize_blue_card = true;
+        }
+    }
+    assert!(saw_pre_resize_artwork, "must observe patterned artwork on pre-resize fade frames");
+    assert!(saw_post_resize_artwork, "must observe patterned artwork after mid-fade resize until Gallery covers it");
+    assert!(saw_post_resize_blue_card, "must observe unrelated first card visible during post-resize fade");
+
+    headless.close();
+    let _ = std::fs::remove_dir_all(directory);
+}

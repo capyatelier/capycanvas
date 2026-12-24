@@ -1784,6 +1784,7 @@ impl OwnerRuntime {
         };
         if let Some(old_id) = stale_live {
             self.gallery.retire_unused_texture(old_id);
+            self.publish_gallery_snapshot();
         }
         if rev_changed
             && cp == self.session.saved_checkpoint()
@@ -1879,7 +1880,11 @@ impl OwnerRuntime {
             GalleryAction::OpenScreen => self.open_gallery_screen(dispatch_seq),
             GalleryAction::ReturnToCanvas => {
                 if self.gallery.can_return_to_canvas(self.drawing_tabs.order().len()) {
-                    let target = self.gallery.tabs.get(&self.drawing_tabs.selected()).map_or(GalleryFlightTarget::Missing, |t| GalleryFlightTarget::Card(t.key));
+                    let target = self
+                        .gallery
+                        .tabs
+                        .get(&self.drawing_tabs.selected())
+                        .map_or(GalleryFlightTarget::LiveCanvas, |t| GalleryFlightTarget::Card(t.key));
                     self.enter_gallery_canvas(None, dispatch_seq, target);
                 }
             }
@@ -2474,7 +2479,7 @@ impl OwnerRuntime {
                 }
             }
         } else {
-            (GalleryFlightTarget::Missing, None)
+            (GalleryFlightTarget::LiveCanvas, None)
         };
         let serial = self.begin_gallery_close_flight(tab_id, target, dispatch_seq);
         self.show_screen(ScreenMode::Gallery);
@@ -20844,6 +20849,21 @@ mod tests {
         now_ns += 1_000_000_000;
         let cancelled = host.build_scene(vp, 1.0, Some(true), now_ns);
         assert!(!cancelled.hides_live_canvas && !host.is_gallery_visible());
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.live_texture(alpha_key).is_none()));
+        now_ns += 16_000_000;
+        drain(&mut owner, &mut host, now_ns);
+        assert!(host.handle_back_gesture(layer_ui_app::BackGesture::Started, now_ns).consumed);
+        now_ns += 16_000_000;
+        assert!(host.handle_back_gesture(layer_ui_app::BackGesture::Progress(0.4), now_ns).consumed);
+        let dirty_scrub = host.build_scene(vp, 1.0, Some(true), now_ns);
+        assert!(
+            !dirty_scrub.hides_live_canvas,
+            "dirty same-tab Back scrub without verified image must keep live canvas visible"
+        );
+        now_ns += 16_000_000;
+        assert!(host.handle_back_gesture(layer_ui_app::BackGesture::Cancelled, now_ns).consumed);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

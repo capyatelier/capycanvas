@@ -1791,16 +1791,21 @@ impl WorkspaceHost {
             true,
         );
         let active_key = self.state.snapshot.as_deref().and_then(|s| s.gallery.active_key());
+        let outside_file = self.state.snapshot.as_deref()
+            .is_some_and(|s| s.gallery.active_drawing.is_none() && s.gallery.can_return_to_canvas);
         let hero_key = active_key.map_or(0, layer_ui::gallery::DrawingKey::get);
-        let tile_rect = scene::gallery_tile_paper_rect(
-            &self.state,
-            self.state.snapshot.as_deref(),
-            self.state.layout.resolved.as_deref(),
-            self.state.last_viewport,
+        let element = (!outside_file).then(|| (
             hero_key,
-            false,
-            false,
-        );
+            scene::gallery_tile_paper_rect(
+                &self.state,
+                self.state.snapshot.as_deref(),
+                self.state.layout.resolved.as_deref(),
+                self.state.last_viewport,
+                hero_key,
+                false,
+                false,
+            ),
+        ));
         let blocks_gallery_scrub = self.gallery_is_screen()
             || self.popup_takes_keys()
             || self.text_input_active()
@@ -1808,8 +1813,18 @@ impl WorkspaceHost {
             || self.has_mounted_transient();
         let hero_doc_aspect = crate::scene::active_document_size(&self.state, self.state.snapshot.as_deref())
             .map(|[w, h]| w as f32 / h as f32);
-        let install_scrub_flight = |state: &mut HostState| {
-            let matching = state.gallery_flight.as_ref().filter(|f| f.key == active_key);
+        let has_presented = element.is_some()
+            && self.state.gallery_flight.as_ref().is_some_and(|f| f.key == active_key && f.presented.is_some());
+        let install_scrub_flight = |state: &mut HostState| -> Option<(u64, Option<Rect>)> {
+            let Some(elem) = element else {
+                state.clear_gallery_flight();
+                return None;
+            };
+            let keep_flight = state.screen_switch.is_scrubbing()
+                || state.snapshot.as_deref().is_some_and(|s| {
+                    !s.document.document_file.modified || active_key.and_then(|k| s.gallery.live_texture(k)).is_some()
+                });
+            let matching = keep_flight.then(|| state.gallery_flight.as_ref().filter(|f| f.key == active_key)).flatten();
             let (presented, whole, pinned, retain_gen) = match matching {
                 Some(f) if f.presented.is_some() || f.whole.is_some() => (f.presented, f.whole, state.gallery_flight_thumb.clone(), f.retain_gen),
                 _ => active_key.and_then(|k| {
@@ -1823,6 +1838,10 @@ impl WorkspaceHost {
                     })
                 }).unwrap_or((None, None, None, 0)),
             };
+            if presented.is_none() && whole.is_none() {
+                state.clear_gallery_flight();
+                return None;
+            }
             state.gallery_flight_thumb = pinned;
             state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
                 serial: matching.and_then(|f| f.serial), presented, whole,
@@ -1830,16 +1849,16 @@ impl WorkspaceHost {
                 paper_color: state.snapshot.as_deref().and_then(|s| s.gallery.active_paper_color), doc_aspect: hero_doc_aspect, retain_gen,
                 ..crate::gallery::ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Adopted, active_key, bounds)
             });
+            Some(elem)
         };
-        let has_presented = self.state.gallery_flight.as_ref().is_some_and(|f| f.key == active_key && f.presented.is_some());
         match gesture {
             BackGesture::Started | BackGesture::Progress(_) => {
                 if blocks_gallery_scrub {
                     return UiEventOutcome::default();
                 }
                 let progress = match gesture { BackGesture::Progress(p) => p, _ => 0.0 };
-                install_scrub_flight(&mut self.state);
-                self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(has_presented), tile_rect, ctk::ScrubSample { progress, now_ns }, reduced, motion);
+                let scrub_element = install_scrub_flight(&mut self.state);
+                self.state.screen_switch.scrub_close(scrub_element, bounds.hero_rect(has_presented), ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -1865,8 +1884,8 @@ impl WorkspaceHost {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
                 } else {
                     if immediate { self.state.next_close_reduced = true; }
-                    install_scrub_flight(&mut self.state);
-                    self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(has_presented), tile_rect, reduced || immediate, now_ns, motion);
+                    let close_element = install_scrub_flight(&mut self.state);
+                    self.state.screen_switch.begin_close(close_element, bounds.hero_rect(has_presented), reduced || immediate, now_ns, motion);
                 }
                 let dispatch_seq = self.peek_action_seq();
                 let clean_fallback = self.state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified);
