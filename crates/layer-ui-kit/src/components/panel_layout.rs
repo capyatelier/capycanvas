@@ -40,13 +40,22 @@ pub struct ColorPanelStage {
 }
 
 impl ColorPanelStage {
+    fn layout_fit(width: f32, height: Option<f32>, hdr: bool, m: &CapyMetrics) -> Option<layer_ui::ColorPanelFit> {
+        let (min, pad) = (crate::metrics::color::MIN_BODY_SIZE, m.spacing.panel_inset);
+        let inner = |extent: f32| (extent - pad * 2.0).max(min);
+        layer_ui::ColorPanelLayout::fit_scaled(inner(width), height.map(inner), 0.0, hdr, m.drawer.tile_scale)
+    }
+
+    pub fn natural_height(width: f32, hdr: bool, m: &CapyMetrics) -> Option<f32> {
+        Self::layout_fit(width, None, hdr, m).map(|fit| fit.layout.height() + m.spacing.panel_inset * 2.0)
+    }
+
     pub fn fit(body: Rect, hdr: bool, m: &CapyMetrics) -> Option<Self> {
         let min = crate::metrics::color::MIN_BODY_SIZE;
         if body.width < min || body.height < min { return None; }
         let pad = m.spacing.panel_inset;
-        let inner_width = (body.width - pad * 2.0).max(min);
         let inner_height = (body.height - pad * 2.0).max(min);
-        let fit = layer_ui::ColorPanelLayout::fit_scaled(inner_width, Some(inner_height), 0.0, hdr, m.drawer.tile_scale)?;
+        let fit = Self::layout_fit(body.width, Some(body.height), hdr, m)?;
         let height = fit.layout.height();
         let top = pad + ((inner_height - height).max(0.0) * 0.5).min(pad);
         Some(Self { rect: place(body, Span::Center { size: fit.size }, Span::start(top, height)), layout: fit.layout })

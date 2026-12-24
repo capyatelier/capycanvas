@@ -852,12 +852,11 @@ pub fn phone_drawer_natural_height(
     };
     let disclosure_h = drawer_disclosure_footer_height(drawer, metrics, content, Some(col_w));
     let chrome_h = 2.0 * outer_inset + pad_t + pad_b + footer_height.max(0.0);
-    let inset = metrics.spacing.panel_inset;
-    let wheel_open = (leading == Some(Panel::Color))
-        .then(|| layer_ui::ColorPanelLayout::fit((col_w - 2.0 * inset).max(0.0), None, 0.0, hdr))
+    let stage_open = (leading == Some(Panel::Color))
+        .then(|| super::panel_layout::ColorPanelStage::natural_height(col_w, hdr, metrics))
         .flatten()
-        .map(|fit| (fit.layout.wheel[1] + fit.layout.wheel[3] + 2.0 * inset + chrome_h).ceil());
-    Some(layer_ui::SheetFit { natural: (body_h + disclosure_h + chrome_h).ceil(), open: wheel_open })
+        .map(|stage| (stage + chrome_h).ceil());
+    Some(layer_ui::SheetFit { natural: (body_h + disclosure_h + chrome_h).ceil(), open: stage_open })
 }
 
 pub fn resolve_drawer_placement(

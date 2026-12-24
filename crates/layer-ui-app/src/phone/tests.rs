@@ -9526,8 +9526,8 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
                 .then(|| {
                     let inset = metrics.spacing.panel_inset;
                     let col_w = (base.open.width - pad_l - pad_r - 2.0 * outer_inset).max(1.0);
-                    layer_ui::ColorPanelLayout::fit(col_w - 2.0 * inset, None, 0.0, false)
-                        .map(|fit| (fit.layout.wheel[1] + fit.layout.wheel[3] + 2.0 * inset + 2.0 * outer_inset + pad_t + pad_b).ceil())
+                    layer_ui::ColorPanelLayout::fit_scaled(col_w - 2.0 * inset, None, 0.0, false, metrics.drawer.tile_scale)
+                        .map(|fit| (fit.layout.height() + 2.0 * inset + 2.0 * outer_inset + pad_t + pad_b).ceil())
                 })
                 .flatten();
 
@@ -9550,7 +9550,7 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
                 _ if expected_open.is_some() => {
                     assert!(
                         (body.height - policy.stops[1]).abs() <= 2.0,
-                        "{vp_name} {label}: Color should open to its wheel stop {:.1} ({expected_open:?}), got {:.1}",
+                        "{vp_name} {label}: Color should open to its wheel stage stop {:.1} ({expected_open:?}), got {:.1}",
                         policy.stops[1],
                         body.height,
                     );
@@ -18908,15 +18908,16 @@ fn phone_sheet_content_scrolls_to_the_sheet_bottom_and_its_last_row_clears_the_c
 }
 
 #[test]
-fn phone_color_drawer_opens_exactly_to_the_bottom_of_its_full_width_wheel() {
+fn phone_color_drawer_opens_exactly_to_the_bottom_of_its_wheel_stage_with_the_second_colour_in_view() {
     let edges = |top, right, bottom, left| ctk::EdgeInsets { top, right, bottom, left };
     let note10 = ctk::WindowInsets { safe_area: edges(38.0, 0.0, 46.0, 0.0), system_bars: edges(38.0, 0.0, 46.0, 0.0), status_bar_top: 38.0, ..Default::default() };
+    let safari = |safe_area| ctk::WindowInsets { safe_area, ..Default::default() };
     let controls = layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls);
-    let open = |viewport: [f32; 2], preset, dark, panel| {
-        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, preset);
+    let open = |platform, viewport: [f32; 2], scale, insets, preset, dark, panel| {
+        let mut h = PhoneHarness::new(platform, viewport, scale, preset);
         h.dark = dark;
         let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
-        chrome.insets = note10;
+        chrome.insets = insets;
         h.host.set_window_chrome(chrome);
         h.settle();
         h.apply([UiAction::Phone { action: PhoneAction::Panel { panel } }]);
@@ -18925,43 +18926,57 @@ fn phone_color_drawer_opens_exactly_to_the_bottom_of_its_full_width_wheel() {
         let built = h.frame();
         (h, built)
     };
-    for viewport in [[411.0_f32, 869.0], [411.0, 715.0], [411.0, 640.0], [360.0, 780.0], [360.0, 640.0], [844.0, 390.0]] {
+    let android = [[411.0_f32, 869.0], [411.0, 715.0], [411.0, 640.0], [360.0, 780.0], [360.0, 640.0], [844.0, 390.0]].map(|vp| (Platform::Android, vp, 1.0, note10));
+    let iphone11_safari = [
+        ([414.0_f32, 715.0], safari(edges(0.0, 0.0, 0.0, 0.0))),
+        ([414.0, 808.0], safari(edges(0.0, 0.0, 34.0, 0.0))),
+        ([896.0, 370.0], safari(edges(0.0, 48.0, 21.0, 48.0))),
+    ].map(|(vp, insets)| (Platform::Web, vp, 2.0, insets));
+    for (platform, viewport, scale, insets) in android.into_iter().chain(iphone11_safari) {
         for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator] {
             for dark in [false, true] {
-                let ctx = format!("{viewport:?} {} dark={dark}", preset.name());
-                let (h, built) = open(viewport, preset, dark, Panel::Color);
-                let wheel = h.host.latest_layout().hits.iter_entries().find_map(|(stage, _, _, hit)| {
+                let ctx = format!("{platform:?} {viewport:?} {} dark={dark}", preset.name());
+                let (h, built) = open(platform, viewport, scale, insets, preset, dark, Panel::Color);
+                let (stage, wheel) = h.host.latest_layout().hits.iter_entries().find_map(|(stage, _, _, hit)| {
                     h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
-                        crate::panels::PanelPart::ColorWheelStage { wheel, .. } if panel == Panel::Color => Some(wheel.translate(stage.x, stage.y)),
+                        crate::panels::PanelPart::ColorWheelStage { wheel, .. } if panel == Panel::Color => Some((*stage, wheel.translate(stage.x, stage.y))),
                         _ => None,
                     }).flatten()
-                }).unwrap_or_else(|| panic!("{ctx}: painted wheel"));
+                }).unwrap_or_else(|| panic!("{ctx}: painted wheel stage"));
+                let second = layer_ui::ColorPanelLayout::new_scaled(stage.width, controls.drawer.tile_scale)
+                    .map(|layout| ctk_scene::Rect::from_array(layout.background).translate(stage.x, stage.y))
+                    .unwrap_or_else(|| panic!("{ctx}: stage layout"));
                 let sheet = glass_panels(&built).into_iter().map(|(r, _)| r)
                     .filter(|r| r.contains([wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5]))
                     .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
                     .unwrap_or_else(|| panic!("{ctx}: Color sheet"));
-                assert!(
-                    wheel.y >= sheet.y - 0.5 && wheel.max_y() <= sheet.max_y() + 0.5 && wheel.max_x() <= sheet.max_x() + 0.5,
-                    "{ctx}: wheel {wheel:?} is cut by the open sheet {sheet:?}",
-                );
+                let visible = h.host.direct_scroll_targets().into_iter()
+                    .find(|s| s.key == crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key())
+                    .map_or(sheet, |scroll| scroll.viewport_rect.intersect(sheet));
+                for (name, part) in [("wheel stage", stage), ("second colour", second)] {
+                    assert!(
+                        part.x >= visible.x - 0.5 && part.y >= visible.y - 0.5 && part.max_x() <= visible.max_x() + 0.5 && part.max_y() <= visible.max_y() + 0.5,
+                        "{ctx}: {name} {part:?} is cut by the visible open sheet {visible:?}",
+                    );
+                }
                 let layout = h.layout().sheet_layout(false);
                 let landscape = viewport[0] > viewport[1];
                 let (extent, full) = if landscape { (sheet.width, layout.expanded.width) } else { (sheet.height, layout.expanded.height) };
                 assert!(extent <= full + 0.5, "{ctx}: open extent {extent} exceeds the full stop {full}");
                 if !landscape {
-                    let wheel_extent = wheel.max_y() - sheet.y + controls.drawer.padding + layout.content_padding[3];
-                    let expected = if full - wheel_extent <= PhoneLayout::SHEET_STOP_MERGE { full } else { wheel_extent };
-                    assert!((extent - expected).abs() <= 1.0, "{ctx}: open extent {extent}, expected {expected} (wheel ends at {wheel_extent}, full {full})");
+                    let stage_extent = stage.max_y() - sheet.y + controls.drawer.padding + layout.content_padding[3];
+                    let expected = if full - stage_extent <= PhoneLayout::SHEET_STOP_MERGE { full } else { stage_extent };
+                    assert!((extent - expected).abs() <= 1.0, "{ctx}: open extent {extent}, expected {expected} (stage ends at {stage_extent}, full {full})");
                 }
             }
         }
     }
     for viewport in [[411.0_f32, 715.0], [360.0, 640.0]] {
         for panel in [Panel::Layers, Panel::Adjustments, Panel::Sizes, Panel::ToolSettings, Panel::Palettes] {
-            let (h, _) = open(viewport, WorkspacePreset::Painter, false, panel);
+            let (h, _) = open(Platform::Android, viewport, 1.0, note10, WorkspacePreset::Painter, false, panel);
             let kind = h.snap.active_phone_sheet.unwrap_or_else(|| panic!("{viewport:?} {panel:?}: sheet"));
             let fit = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false).map(|(_, fit)| fit);
-            assert_eq!(fit.and_then(|fit| fit.open), None, "{viewport:?} {panel:?}: only the Color wheel sets the open stop");
+            assert_eq!(fit.and_then(|fit| fit.open), None, "{viewport:?} {panel:?}: only the Color wheel stage sets the open stop");
             let body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
                 .unwrap_or_else(|| panic!("{viewport:?} {panel:?}: drawer body"));
             let natural_open = h.layout().sheet_policy(kind, fit.map(|fit| layer_ui::SheetFit::natural(fit.natural)), false).stops[1];
