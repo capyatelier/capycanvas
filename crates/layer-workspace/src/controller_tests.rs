@@ -11,6 +11,7 @@ struct Backend {
     database: RefCell<BrowserDatabase>,
     now: Cell<u64>,
     fail: Cell<bool>,
+    fail_receipt: Cell<bool>,
     fail_preferences: Cell<bool>,
     lose_reply: Cell<bool>,
     deliveries: RefCell<Vec<String>>,
@@ -80,7 +81,9 @@ impl WorkspaceStore for Store {
                 .push(batch.operation_id.clone());
             self.0.database.borrow_mut().prepare_delivery(batch)?;
         }
-        if self.0.fail.get() && (commit || matches!(request, StoreRequest::Receipt { .. })) {
+        if (self.0.fail.get() && (commit || matches!(request, StoreRequest::Receipt { .. })))
+            || (self.0.fail_receipt.get() && matches!(request, StoreRequest::Receipt { .. }))
+        {
             return Err(StoreError::new(ErrorKind::StorageFull, "Storage full"));
         }
         let result = self
@@ -235,8 +238,10 @@ fn discovering_interrupted_changes_publishes_the_recover_status_in_the_same_poll
     f.pump();
     assert_eq!(f.controller.view.interrupted, 1);
     let status = f.controller.view.status.as_ref().unwrap();
-    assert!(!status.error && !status.retry);
-    assert!(matches!(status.action.as_ref().map(|button| &button.action), Some(ManagerAction::RecoverInterrupted)));
+    assert!(!status.error);
+    assert_eq!(status.actions.len(), 1);
+    assert!(matches!(status.actions[0].action, ManagerAction::RecoverInterrupted));
+    assert!(status.actions[0].primary);
 }
 
 fn delete_selected_item_without_reloading(f: &mut Fixture, id: String, page: ManagerPage) {
@@ -1346,7 +1351,7 @@ fn failed_creation_keeps_recovery_visible_and_retries_immutable_delivery() {
     f.backend.fail.set(true);
     f.input(serde_json::json!({"type":"submit","name":"Painting"}));
     assert!(f.controller.view.error.is_some());
-    assert!(f.controller.view.retry);
+    assert!(f.controller.view.status.as_ref().is_some_and(|s| s.actions.iter().any(|b| b.action == ManagerAction::RetryStorage && b.primary)));
     assert_eq!(f.controller.view.id, original);
     assert_eq!(f.controller.manager.switcher_ids(), pins);
     let failed = f.backend.deliveries.borrow().last().unwrap().clone();
@@ -1839,7 +1844,7 @@ fn toolbar_install_is_one_undo_step_and_retry_flushes_without_reinstalling() {
     f.input(serde_json::json!({"type":"submit","name":"Inks"}));
     f.save();
     assert!(f.controller.view.error.is_some());
-    assert!(f.controller.view.retry);
+    assert!(f.controller.view.status.as_ref().is_some_and(|s| s.actions.iter().any(|b| b.action == ManagerAction::RetryStorage && b.primary)));
     assert!(f.controller.view.prompt.is_none());
     let installed = |f: &Fixture| toolbar_names(f).iter().filter(|n| *n == "Inks").count();
     assert_eq!(installed(&f), 1);
@@ -3415,4 +3420,601 @@ fn stale_workspace_commands_across_workspace_switch_drop_silently() {
         assert!(f.controller.view.error.is_none(), "stale {label} must drop silently without error");
         assert_eq!(f.host.session.state().workspace.layout, b_layout, "stale {label} must not preview or alter workspace B's layout");
     }
+}
+
+fn pump_tab(
+    controller: &mut WorkspaceController<Store>,
+    host: &mut layer_host::NativeHost,
+    backend: &Backend,
+) {
+    for _ in 0..20 {
+        controller.tick(&mut host.session, backend.now.get());
+    }
+}
+
+fn status_actions(controller: &WorkspaceController<Store>) -> Vec<(ManagerAction, bool)> {
+    controller
+        .view
+        .status
+        .as_ref()
+        .map(|s| s.actions.iter().map(|b| (b.action.clone(), b.primary)).collect())
+        .unwrap_or_default()
+}
+
+fn new_web_tab(
+    backend: &Rc<Backend>,
+    owner: Option<Owner>,
+    now: u64,
+) -> (WorkspaceController<Store>, layer_host::NativeHost) {
+    let mut host = crate::test_support::uncovered(layer_host::NativeHost::new(Platform::Web).unwrap());
+    host.resize(1200, 900, 1.0).unwrap();
+    host.session.set_gallery_shown(false);
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut controller = match owner {
+        Some(owner) => WorkspaceController::new_owned_localized(Store(backend.clone()), Platform::Web, owner, now, loc, Arc::new(|| {})),
+        None => WorkspaceController::new_localized(Store(backend.clone()), Platform::Web, now, loc, Arc::new(|| {})),
+    };
+    pump_tab(&mut controller, &mut host, backend);
+    (controller, host)
+}
+
+#[test]
+fn alternating_web_tabs_recover_metadata_changes_and_save_next_edit() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+
+    backend.now.set(2_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    a.pump();
+    assert!(a.controller.suspend_settled());
+
+    backend.now.set(2_500);
+    let (mut b, mut b_host) = new_web_tab(&backend, None, 2_500);
+    assert!(b.view.ready);
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+
+    backend.now.set(3_000);
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 3_000).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    assert!(b.suspend_settled());
+
+    backend.now.set(3_500);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_500).unwrap();
+    a.pump();
+    assert!(a.controller.view.error.is_none(), "returning tab A must recover silently: {:?}", a.controller.view.error);
+    assert!(!a.controller.view.owner_lost);
+    assert!(a.controller.view.status.is_none());
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+
+    a.action(serde_json::json!({"type":"invoke","command":"zen_mode"}));
+    a.save();
+    assert!(a.controller.view.error.is_none(), "next local edit after recovery must save: {:?}", a.controller.view.error);
+    assert!(!a.controller.manager.dirty());
+    let stored = pollster::block_on(a.controller.manager.load(&ws)).unwrap();
+    assert!(stored.entity.working.unwrap().zen_mode);
+
+    a.host.session.dispatch(layer_ui::HeaderAction::Edit { editing: true }.action()).unwrap();
+    a.host.session.dispatch(layer_ui::HeaderAction::SetSize { size: layer_ui::HeaderSize::Large }.action()).unwrap();
+    assert!(a.host.session.state().customization.header_editing);
+
+    backend.now.set(4_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 4_000).unwrap();
+    a.pump();
+    assert!(a.controller.suspend_settled());
+
+    backend.now.set(4_500);
+    b.input(&mut b_host.session, WorkspaceInput::Resume, 4_500).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    assert!(b.view.error.is_none());
+    b.input(&mut b_host.session, WorkspaceInput::Form { action: ManagerAction::Rename(ws.clone()) }, 4_500).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    let pid = b.view.prompt_id;
+    b.input(&mut b_host.session, WorkspaceInput::Submit { prompt: pid, name: "Studio Desk".into(), description: None, choice: None }, 4_600).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    assert!(b.view.error.is_none());
+
+    backend.now.set(5_000);
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 5_000).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+
+    backend.now.set(5_500);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 5_500).unwrap();
+    a.pump();
+    assert!(a.controller.view.error.is_none());
+    assert_eq!(a.controller.view.name, "Studio Desk");
+    assert_eq!(a.controller.manager.binding().unwrap().name, "Studio Desk");
+    assert!(a.host.session.state().customization.header_editing, "metadata rebase must leave title-bar draft intact");
+    assert_eq!(a.host.session.state().workspace.layout.header.size, layer_ui::HeaderSize::Large);
+    a.host.session.dispatch(layer_ui::HeaderAction::Cancel.action()).unwrap();
+
+    a.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    assert!(a.controller.manager.has_unsaved_workspace());
+    let held = a.controller.manager.current_record().unwrap().claim.unwrap();
+    let now = backend.now.get();
+    backend.database.borrow_mut().execute(
+        StoreRequest::Release { id: ws.clone(), owner: held.owner, fence: held.fence.to_string() },
+        now,
+    ).unwrap();
+    let peer = WorkspaceManager::new(Store(backend.clone()), Platform::Web);
+    let claimed = pollster::block_on(peer.prepare_switch(&ws, now + 10)).unwrap();
+    peer.activate(claimed);
+    pollster::block_on(peer.rename(&ws, "Studio Desk 2", "", now + 20)).unwrap();
+    pollster::block_on(peer.close()).unwrap();
+
+    backend.now.set(now + OWNER_RENEW_MS);
+    assert!(a.controller.manager.lease_valid(backend.now.get()));
+    a.pump();
+    assert!(a.controller.view.error.is_none(), "fence loss with metadata-only change must rebase even when dirty: {:?}", a.controller.view.error);
+    assert_eq!(a.controller.view.name, "Studio Desk 2");
+    a.save();
+    assert!(a.controller.view.error.is_none());
+    assert!(!a.controller.manager.dirty());
+    let stored = pollster::block_on(a.controller.manager.load(&ws)).unwrap();
+    assert_eq!(stored.entity.metadata.name, "Studio Desk 2");
+    assert_eq!(
+        layer_ui::durable_layout(stored.entity.layout().unwrap()),
+        layer_ui::durable_layout(&a.host.session.state().workspace.layout)
+    );
+}
+
+#[test]
+fn clean_returning_tab_silently_adopts_layout_and_working_changes_from_peer() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+    let initial_layout = a.host.session.state().workspace.layout.clone();
+
+    backend.now.set(2_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    a.pump();
+
+    backend.now.set(2_500);
+    let (mut b, mut b_host) = new_web_tab(&backend, None, 2_500);
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+
+    b_host.dispatch(serde_json::from_value::<UiAction>(serde_json::json!({"type":"move_panel","panel":"toolbar","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}})).unwrap()).unwrap();
+    b.observe(&mut b_host.session, 2_600);
+    b_host.dispatch(serde_json::from_value::<UiAction>(serde_json::json!({"type":"invoke","command":"zen_mode"})).unwrap()).unwrap();
+    b.observe(&mut b_host.session, 2_600);
+    backend.now.set(3_000);
+    pump_tab(&mut b, &mut b_host, &backend);
+    let b_layout = layer_ui::durable_layout(&b_host.session.state().workspace.layout);
+    assert_ne!(b_layout, layer_ui::durable_layout(&initial_layout));
+    assert!(b_host.session.workspace_working_state().zen_mode);
+
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 3_100).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+
+    backend.now.set(3_500);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_500).unwrap();
+    a.pump();
+    assert!(a.controller.view.error.is_none(), "clean tab A must adopt peer layout silently: {:?}", a.controller.view.error);
+    assert!(!a.controller.view.owner_lost);
+    assert!(a.controller.view.status.is_none());
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+    assert_eq!(layer_ui::durable_layout(&a.host.session.state().workspace.layout), b_layout);
+    assert!(a.host.session.workspace_working_state().zen_mode);
+
+    a.action(serde_json::json!({"type":"invoke","command":"zen_mode"}));
+    a.save();
+    assert!(a.controller.view.error.is_none());
+    assert!(!pollster::block_on(a.controller.manager.load(&ws)).unwrap().entity.working.unwrap().zen_mode);
+
+    *backend.fail_renew.borrow_mut() = Some(ErrorKind::Unavailable);
+    backend.now.set(backend.now.get() + OWNER_RENEW_MS);
+    a.pump();
+    assert_eq!(status_actions(&a.controller), vec![(ManagerAction::RetryStorage, true)]);
+    *backend.fail_renew.borrow_mut() = None;
+    backend.now.set(backend.now.get() + OWNER_LEASE_MS + 100);
+    let other = WorkspaceManager::new(Store(backend.clone()), Platform::Web);
+    let claimed = pollster::block_on(other.prepare_switch(&ws, backend.now.get())).unwrap();
+    let mut cap = claimed.entity.capture().unwrap();
+    cap.working.zen_mode = true;
+    other.activate(claimed);
+    other.observe(cap, backend.now.get());
+    pollster::block_on(other.close()).unwrap();
+
+    a.input(serde_json::json!({"type":"retry"}));
+    assert!(a.controller.view.error.is_none(), "Retry must adopt clean changed W: {:?}", a.controller.view.error);
+    assert!(a.host.session.workspace_working_state().zen_mode);
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+}
+
+#[test]
+fn clean_recovery_settles_editing_only_pending_and_preserves_unrelated_failed_toolbar() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+
+    a.input(serde_json::json!({"type":"form","action":{"type":"save_toolbar","value":"toolbar"}}));
+    a.input(serde_json::json!({"type":"submit","name":"My Bar"}));
+    let toolbar_id = a.controller.manager.items().into_iter()
+        .find(|i| i.metadata.kind == ItemKind::Toolbar && i.metadata.name == "My Bar")
+        .unwrap().id;
+    a.input(serde_json::json!({"type":"form","action":{"type":"update_toolbar","value":toolbar_id}}));
+    backend.fail.set(true);
+    a.input(serde_json::json!({"type":"submit","choice":"\"toolbar\""}));
+    assert!(a.controller.manager.has_failed_operation());
+    backend.fail.set(false);
+    a.input(serde_json::json!({"type":"cancel"}));
+
+    let mut editing = a.host.session.editing_state();
+    editing.colors.set_rgba([0.1, 0.7, 0.2, 1.0]).unwrap();
+    a.host.session.restore_editing(editing.clone()).unwrap();
+    a.controller.observe(&mut a.host.session, 2_000);
+    backend.lose_reply.set(true);
+    backend.fail_receipt.set(true);
+    assert!(pollster::block_on(a.controller.manager.save_once()).is_err());
+    backend.fail_receipt.set(false);
+    assert!(!a.controller.manager.has_unsaved_workspace());
+
+    backend.now.set(2_000 + OWNER_LEASE_MS + 100);
+    let other = WorkspaceManager::new(Store(backend.clone()), Platform::Web);
+    let claimed = pollster::block_on(other.prepare_switch(&ws, backend.now.get())).unwrap();
+    let mut cap = claimed.entity.capture().unwrap();
+    cap.working.zen_mode = true;
+    other.activate(claimed);
+    other.observe(cap, backend.now.get());
+    pollster::block_on(other.close()).unwrap();
+
+    backend.now.set(backend.now.get() + 100);
+    a.pump();
+    assert!(!a.controller.view.owner_lost);
+    assert!(a.host.session.workspace_working_state().zen_mode);
+    assert!(a.controller.manager.has_failed_operation(), "unrelated failed toolbar op must stay recoverable");
+    let StoreResponse::Editing { state: stored_editing, .. } = backend.database.borrow_mut()
+        .execute(StoreRequest::Editing { language: UiLanguage::English }, backend.now.get()).unwrap()
+    else { panic!() };
+    assert_eq!(stored_editing.unwrap().colors.foreground.rgba, editing.colors.foreground.rgba);
+}
+
+#[test]
+fn auto_adopt_rechecks_handoff_and_retires_stale_incoming_on_expiry() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+
+    let held = a.controller.manager.current_record().unwrap().claim.unwrap();
+    backend.database.borrow_mut().execute(
+        StoreRequest::Release { id: ws.clone(), owner: held.owner, fence: held.fence.to_string() },
+        2_000,
+    ).unwrap();
+    let other = WorkspaceManager::new(Store(backend.clone()), Platform::Web);
+    let claimed = pollster::block_on(other.prepare_switch(&ws, 2_010)).unwrap();
+    let mut cap = claimed.entity.capture().unwrap();
+    cap.working.zen_mode = true;
+    other.activate(claimed);
+    other.observe(cap, 2_010);
+    pollster::block_on(other.close()).unwrap();
+
+    let (release_claim, claim_gate) = async_channel::bounded(1);
+    *backend.claim_gate.borrow_mut() = Some(claim_gate);
+    backend.now.set(1_000 + OWNER_RENEW_MS);
+    assert!(a.controller.manager.lease_valid(backend.now.get()));
+    a.controller.tick(&mut a.host.session, backend.now.get());
+    a.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    let releases_before = backend.releases.borrow().len();
+    release_claim.try_send(()).unwrap();
+    a.pump();
+    assert!(backend.releases.borrow().len() > releases_before, "obsolete auto-adopt claim must be released");
+    assert!(a.controller.view.owner_lost);
+    assert_eq!(
+        status_actions(&a.controller),
+        vec![(ManagerAction::SaveAsNew, false), (ManagerAction::IgnoreConflict, true)]
+    );
+    assert!(!a.host.session.workspace_working_state().zen_mode, "late local edit must not be overwritten");
+
+    let mut f = Fixture::new();
+    f.host.resize(1200, 900, 1.0).unwrap();
+    let f_ws = f.controller.view.id.clone().unwrap();
+    f.host.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument }).unwrap();
+    assert!(f.host.session.require_workspace_idle().is_err());
+
+    let peer_at = 1_000 + OWNER_LEASE_MS + 100;
+    f.backend.now.set(peer_at);
+    let peer = WorkspaceManager::new(Store(f.backend.clone()), Platform::Web);
+    let peer_ws = pollster::block_on(peer.prepare_switch(&f_ws, peer_at)).unwrap();
+    let mut peer_cap = peer_ws.entity.capture().unwrap();
+    peer_cap.working.zen_mode = true;
+    peer.activate(peer_ws);
+    peer.observe(peer_cap, peer_at);
+    pollster::block_on(peer.close()).unwrap();
+
+    f.backend.now.set(peer_at + 100);
+    f.pump();
+    assert!(f.controller.view.busy, "auto-adopt must wait for idle while holding incoming");
+
+    let expire_at = peer_at + 100 + OWNER_LEASE_MS + 100;
+    f.backend.now.set(expire_at);
+    let holder = WorkspaceManager::new(Store(f.backend.clone()), Platform::Web);
+    let held_ws = pollster::block_on(holder.prepare_switch(&f_ws, expire_at)).unwrap();
+    holder.activate(held_ws);
+
+    f.backend.now.set(expire_at + 100);
+    f.pump();
+    assert!(f.controller.view.error.is_some());
+    assert!(!f.controller.view.busy, "expired stale incoming must retire instead of blocking buttons");
+}
+
+#[test]
+fn dirty_conflict_preserves_decision_across_cancel_and_suspend_and_save_as_new_abandons_pending() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let owner = a.controller.manager.owner.clone();
+    let backend = a.backend.clone();
+
+    let mut editing = a.host.session.editing_state();
+    editing.colors.set_rgba([0.85, 0.2, 0.15, 1.0]).unwrap();
+    a.host.session.restore_editing(editing.clone()).unwrap();
+    a.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    backend.fail.set(true);
+    assert!(pollster::block_on(a.controller.manager.save_once()).is_err());
+    backend.fail.set(false);
+    let staged_batch = match backend.database.borrow_mut().execute(StoreRequest::Pending, backend.now.get()).unwrap() {
+        StoreResponse::Pending(batches) => batches.into_iter().find(|b| b.writes.iter().any(|w| w.id == ws)).unwrap(),
+        _ => panic!(),
+    };
+
+    backend.now.set(1_000 + OWNER_LEASE_MS + 100);
+    let other = WorkspaceManager::new(Store(backend.clone()), Platform::Web);
+    let claimed = pollster::block_on(other.prepare_switch(&ws, backend.now.get())).unwrap();
+    let mut other_capture = claimed.entity.capture().unwrap();
+    let mut layout = other_capture.history.layout().clone();
+    layout.canvas_bar = !layout.canvas_bar;
+    other_capture.history.append(&layout, layer_ui::LayoutChange::CanvasBar);
+    other_capture.working.zen_mode = true;
+    let peer_layout = layer_ui::durable_layout(other_capture.history.layout());
+    other.activate(claimed);
+    other.observe(other_capture, backend.now.get());
+    pollster::block_on(other.close()).unwrap();
+
+    backend.now.set(backend.now.get() + 100);
+    a.pump();
+    assert!(a.controller.view.owner_lost);
+    assert!(a.controller.view.error.is_some());
+    assert_eq!(
+        status_actions(&a.controller),
+        vec![(ManagerAction::SaveAsNew, false), (ManagerAction::IgnoreConflict, true)]
+    );
+    assert_eq!(a.controller.next_tick_ms(), None);
+    assert!(!a.controller.regaining_ownership());
+
+    let claims_before = backend.claims.borrow().len();
+    let releases_before = backend.releases.borrow().len();
+    for step in 1..=3 {
+        backend.now.set(backend.now.get() + OWNER_RENEW_MS * step);
+        a.pump();
+    }
+    assert_eq!(backend.claims.borrow().len(), claims_before, "undecided conflict must not claim in a loop");
+    assert_eq!(backend.releases.borrow().len(), releases_before, "undecided conflict must not release in a loop");
+
+    a.input(serde_json::json!({"type":"form","action":{"type":"save_as_new"}}));
+    a.input(serde_json::json!({"type":"cancel"}));
+    assert!(a.controller.view.error.is_some(), "cancelling Save as New must keep the conflict decision visible");
+    assert_eq!(
+        status_actions(&a.controller),
+        vec![(ManagerAction::SaveAsNew, false), (ManagerAction::IgnoreConflict, true)]
+    );
+
+    let t = backend.now.get() + 100;
+    backend.now.set(t);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, t).unwrap();
+    a.pump();
+    assert!(a.controller.suspend_settled());
+    backend.now.set(t + 100);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, t + 100).unwrap();
+    a.pump();
+    assert_eq!(
+        status_actions(&a.controller),
+        vec![(ManagerAction::SaveAsNew, false), (ManagerAction::IgnoreConflict, true)]
+    );
+
+    let stale_id = a.controller.view.conflict_id;
+    assert_ne!(stale_id, 0);
+    a.controller.input(
+        &mut a.host.session,
+        WorkspaceInput::IgnoreConflict { workspace: "wrong-workspace".into(), conflict: stale_id },
+        backend.now.get(),
+    ).unwrap();
+    a.pump();
+    assert!(a.controller.view.owner_lost);
+    a.controller.input(
+        &mut a.host.session,
+        WorkspaceInput::IgnoreConflict { workspace: ws.clone(), conflict: stale_id + 99 },
+        backend.now.get(),
+    ).unwrap();
+    a.pump();
+    assert!(a.controller.view.owner_lost, "stale conflict_id Ignore must do nothing");
+
+    let (release_ignore_claim, ignore_gate) = async_channel::bounded(1);
+    *backend.claim_gate.borrow_mut() = Some(ignore_gate);
+    let t_ignore = backend.now.get() + 100;
+    backend.now.set(t_ignore);
+    a.controller.input(
+        &mut a.host.session,
+        WorkspaceInput::IgnoreConflict { workspace: ws.clone(), conflict: stale_id },
+        t_ignore,
+    ).unwrap();
+    a.controller.tick(&mut a.host.session, t_ignore);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, t_ignore + 10).unwrap();
+    release_ignore_claim.try_send(()).unwrap();
+    a.pump();
+    assert!(a.controller.suspend_settled(), "Suspend during Ignore must release acquired claim cleanly");
+    assert!(pollster::block_on(a.controller.manager.load(&ws)).unwrap().claim.is_none(), "no stranded lease after Suspend during Ignore");
+
+    backend.now.set(t_ignore + 200);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, t_ignore + 200).unwrap();
+    a.pump();
+    assert!(a.controller.view.error.is_none());
+    assert!(!a.controller.view.owner_lost);
+    assert!(a.controller.view.status.is_none());
+    assert_eq!(a.controller.view.interrupted, 0);
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+    assert_eq!(layer_ui::durable_layout(&a.host.session.state().workspace.layout), peer_layout);
+    assert!(a.host.session.workspace_working_state().zen_mode);
+    let StoreResponse::Editing { state: stored_editing, .. } = backend.database.borrow_mut()
+        .execute(StoreRequest::Editing { language: UiLanguage::English }, backend.now.get()).unwrap()
+    else { panic!() };
+    assert_eq!(stored_editing.unwrap().colors.foreground.rgba, editing.colors.foreground.rgba, "Ignore must preserve palette changes from mixed pending");
+
+    backend.now.set(backend.now.get() + OWNER_RENEW_MS);
+    a.pump();
+    assert!(a.controller.view.status.is_none());
+    backend.now.set(backend.now.get() + 100);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, backend.now.get()).unwrap();
+    a.pump();
+    backend.now.set(backend.now.get() + 100);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, backend.now.get()).unwrap();
+    a.pump();
+    assert!(a.controller.view.status.is_none());
+
+    let StoreResponse::Pending(remaining) = backend.database.borrow_mut().execute(StoreRequest::Pending, backend.now.get()).unwrap() else { panic!() };
+    assert!(!remaining.iter().any(|b| b.operation_id == staged_batch.operation_id), "cancelled batch must be removed from Pending");
+    let replay = backend.database.borrow_mut().execute(StoreRequest::Commit { batch: staged_batch }, backend.now.get());
+    assert_eq!(replay.unwrap_err().kind, ErrorKind::Conflict, "late replay of cancelled batch must fail");
+
+    backend.now.set(backend.now.get() + 100);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, backend.now.get()).unwrap();
+    a.pump();
+    let (reloaded, reloaded_host) = new_web_tab(&backend, Some(owner), backend.now.get() + 100);
+    assert!(reloaded.view.error.is_none());
+    assert!(reloaded.view.status.is_none());
+    assert_eq!(reloaded.view.interrupted, 0);
+    assert_eq!(layer_ui::durable_layout(&reloaded_host.session.state().workspace.layout), peer_layout);
+}
+
+#[test]
+fn save_as_new_resolves_conflict_atomically_across_failure_and_lost_reply() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+
+    let mut editing = a.host.session.editing_state();
+    editing.colors.set_rgba([0.2, 0.35, 0.9, 1.0]).unwrap();
+    a.host.session.restore_editing(editing.clone()).unwrap();
+    a.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    let a_layout = layer_ui::durable_layout(&a.host.session.state().workspace.layout);
+    backend.fail.set(true);
+    assert!(pollster::block_on(a.controller.manager.save_once()).is_err());
+    backend.fail.set(false);
+    let staged_batch = match backend.database.borrow_mut().execute(StoreRequest::Pending, backend.now.get()).unwrap() {
+        StoreResponse::Pending(batches) => batches.into_iter().find(|b| b.writes.iter().any(|w| w.id == ws)).unwrap(),
+        _ => panic!(),
+    };
+
+    backend.now.set(1_000 + OWNER_LEASE_MS + 100);
+    let other = WorkspaceManager::new(Store(backend.clone()), Platform::Web);
+    let claimed = pollster::block_on(other.prepare_switch(&ws, backend.now.get())).unwrap();
+    let mut other_capture = claimed.entity.capture().unwrap();
+    let mut layout = other_capture.history.layout().clone();
+    layout.canvas_bar = !layout.canvas_bar;
+    other_capture.history.append(&layout, layer_ui::LayoutChange::CanvasBar);
+    let b_layout = layer_ui::durable_layout(other_capture.history.layout());
+    other.activate(claimed);
+    other.observe(other_capture, backend.now.get());
+    pollster::block_on(other.close()).unwrap();
+
+    backend.now.set(backend.now.get() + 100);
+    a.pump();
+    assert_eq!(
+        status_actions(&a.controller),
+        vec![(ManagerAction::SaveAsNew, false), (ManagerAction::IgnoreConflict, true)]
+    );
+
+    a.input(serde_json::json!({"type":"form","action":{"type":"save_as_new"}}));
+    backend.fail.set(true);
+    a.input(serde_json::json!({"type":"submit","name":"Kept Copy"}));
+    assert!(a.controller.view.error.is_some());
+    assert_eq!(status_actions(&a.controller), vec![(ManagerAction::RetryStorage, true)]);
+    let StoreResponse::Pending(still_pending) = backend.database.borrow_mut().execute(StoreRequest::Pending, backend.now.get()).unwrap() else { panic!() };
+    assert!(still_pending.iter().any(|b| b.operation_id == staged_batch.operation_id), "failed Save as New must not abandon pending early");
+
+    backend.fail.set(false);
+    backend.lose_reply.set(true);
+    backend.fail_receipt.set(true);
+    a.input(serde_json::json!({"type":"retry"}));
+    assert!(a.controller.view.error.is_some());
+    assert_eq!(status_actions(&a.controller), vec![(ManagerAction::RetryStorage, true)]);
+
+    backend.fail_receipt.set(false);
+    a.input(serde_json::json!({"type":"submit","name":"Kept Copy"}));
+    assert!(a.controller.view.error.is_none());
+    assert!(!a.controller.view.owner_lost);
+    assert_eq!(a.controller.view.name, "Kept Copy");
+    assert_ne!(a.controller.view.id.as_deref(), Some(ws.as_str()));
+    assert_eq!(layer_ui::durable_layout(&a.host.session.state().workspace.layout), a_layout);
+    let copies: Vec<_> = a.controller.manager.items().into_iter().filter(|i| i.metadata.name == "Kept Copy").collect();
+    assert_eq!(copies.len(), 1, "retry after lost reply must create exactly one copy");
+    let stored_w = pollster::block_on(a.controller.manager.load(&ws)).unwrap();
+    assert_eq!(layer_ui::durable_layout(stored_w.entity.layout().unwrap()), b_layout, "peer workspace W must remain unchanged");
+    let StoreResponse::Editing { state: stored_editing, .. } = backend.database.borrow_mut()
+        .execute(StoreRequest::Editing { language: UiLanguage::English }, backend.now.get()).unwrap()
+    else { panic!() };
+    assert_eq!(stored_editing.unwrap().colors.foreground.rgba, editing.colors.foreground.rgba);
+    let StoreResponse::Pending(remaining) = backend.database.borrow_mut().execute(StoreRequest::Pending, backend.now.get()).unwrap() else { panic!() };
+    assert!(!remaining.iter().any(|b| b.operation_id == staged_batch.operation_id));
+    assert_eq!(
+        backend.database.borrow_mut().execute(StoreRequest::Commit { batch: staged_batch }, backend.now.get()).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+}
+
+#[test]
+fn retry_is_offered_only_for_recoverable_storage_failures() {
+    let mut f = Fixture::new();
+    let ws = f.controller.view.id.clone().unwrap();
+    let painter = DEFAULT_WORKSPACES[0].0;
+    f.input(serde_json::json!({"type":"form","action":{"type":"rename","value":painter}}));
+    f.input(serde_json::json!({"type":"submit","name":"Renamed Builtin"}));
+    assert!(f.controller.view.error.is_some());
+    assert!(status_actions(&f.controller).is_empty(), "non-storage refusal must not offer Retry Storage");
+    f.input(serde_json::json!({"type":"cancel"}));
+
+    f.controller.input(
+        &mut f.host.session,
+        WorkspaceInput::Import { path: "/nonexistent/capy-import-missing.capyworkspace".into(), kind: PackageKind::WorkspaceBackup },
+        f.backend.now.get(),
+    ).unwrap();
+    f.pump();
+    assert!(f.controller.view.error.is_some());
+    assert!(status_actions(&f.controller).is_empty(), "failed import file read cannot be replayed by Retry");
+
+    *f.backend.fail_renew.borrow_mut() = Some(ErrorKind::Conflict);
+    f.backend.now.set(f.backend.now.get() + OWNER_RENEW_MS);
+    f.pump();
+    assert_eq!(status_actions(&f.controller), vec![(ManagerAction::RetryStorage, true)], "SQLite busy/locked Conflict (known: None) must offer primary Retry");
+
+    *f.backend.fail_renew.borrow_mut() = Some(ErrorKind::Unavailable);
+    f.backend.now.set(f.backend.now.get() + OWNER_RENEW_MS);
+    f.pump();
+    assert_eq!(status_actions(&f.controller), vec![(ManagerAction::RetryStorage, true)]);
+    *f.backend.fail_renew.borrow_mut() = None;
+    f.backend.now.set(f.backend.now.get() + OWNER_RENEW_MS);
+    f.pump();
+    assert!(f.controller.view.status.is_none());
+
+    f.backend.now.set(f.backend.now.get() + OWNER_LEASE_MS + 100);
+    let other = WorkspaceManager::new(Store(f.backend.clone()), Platform::Web);
+    let taken = pollster::block_on(other.prepare_switch(&ws, f.backend.now.get())).unwrap();
+    other.activate(taken);
+    f.pump();
+    assert!(f.controller.view.owner_lost);
+    assert_eq!(
+        status_actions(&f.controller),
+        vec![(ManagerAction::SaveAsNew, false)],
+        "OwnedElsewhere must not offer Retry Storage and Save as New must not be primary"
+    );
 }

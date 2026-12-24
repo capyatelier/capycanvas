@@ -249,6 +249,7 @@ workspace-action-reset-all-brushes = Atur Ulang Semua Kuas…
 workspace-action-replace-from-library = Ganti dari Pustaka…
 
 workspace-action-retry-storage = Coba Lagi Penyimpanan
+workspace-action-ignore = Abaikan
 
 workspace-manage-toolbars = Kelola Bilah Alat
 
@@ -1035,7 +1036,7 @@ workspace-refusal-open-a-workspace-dialog-first = Buka dialog ruang kerja terleb
 
 workspace-refusal-open-a-workspace-first = Buka ruang kerja terlebih dahulu.
 
-workspace-refusal-ownership-expired-while-a-save-was-awaiting-confirmation = Kepemilikan kedaluwarsa saat simpan menunggu konfirmasi. Perubahan tetap dalam memori. Gunakan Simpan sebagai Ruang Kerja Baru untuk mempertahankannya.
+workspace-refusal-ownership-expired-while-a-save-was-awaiting-confirmation = Perubahan ruang kerja Anda tidak dapat disimpan. Abaikan membuang perubahan itu dan menjaga gambar tetap terbuka. Simpan sebagai Ruang Kerja Baru menyimpannya.
 
 workspace-refusal-replacement-binding-is-unavailable = Penetapan pengganti tidak tersedia.
 
@@ -1069,7 +1070,7 @@ workspace-refusal-this-item-changed-in-another-window = Item ini berubah di jend
 
 workspace-refusal-this-layout-version-is-no-longer-retained = Versi tata letak ini sudah tidak disimpan.
 
-workspace-refusal-this-workspace-changed-while-the-window-was-suspended = Ruang kerja ini berubah saat jendela ditangguhkan. Perubahan tetap dalam memori. Gunakan Simpan sebagai Ruang Kerja Baru untuk mempertahankannya.
+workspace-refusal-this-workspace-changed-while-the-window-was-suspended = Ruang kerja ini berubah di jendela atau tab lain. Abaikan membuang perubahan ruang kerja yang belum disimpan dan menjaga gambar tetap terbuka. Simpan sebagai Ruang Kerja Baru menyimpannya.
 
 workspace-refusal-this-workspace-is-no-longer-available = Ruang kerja ini sudah tidak tersedia.
 

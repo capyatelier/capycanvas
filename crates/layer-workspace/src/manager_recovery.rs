@@ -233,39 +233,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         if let Some(id) = &incoming {
             self.bind_window(&mut recovery, id);
         }
-        match self.publish(recovery.clone()).await {
-            Ok(_) => {}
-            Err(error)
-                if error.known == Some(WorkspaceRefusal::BrushesChangedInAnotherWindow)
-                    || error.kind == ErrorKind::InvalidData =>
-            {
-                let StoreResponse::Editing { state: remote, .. } = self
-                    .execute(StoreRequest::Editing { language: self.localization().language() })
-                    .await?
-                else { return Err(error); };
-                let remote = remote.map(|s| *s).unwrap_or_else(|| layer_ui::EditingState::new_localized(&self.localization()));
-                let failed_id = recovery.operation_id.clone();
-                let mut filtered = recovery;
-                filtered.operation_id = new_id();
-                filtered.abandon_operations.push(failed_id);
-                if let (Some(fields), Some(raw_json)) = (filtered.editing_fields.take(), filtered.editing_json.take())
-                    && let Ok(incoming_val) = serde_json::from_str::<serde_json::Value>(&raw_json)
-                    && let Ok(Some(merged)) = overlay_repaired_editing(&remote, &incoming_val, &fields)
-                    && let (Ok(remote_val), Ok(merged_val)) = (serde_json::to_value(&remote), serde_json::to_value(&merged))
-                {
-                    let kept: Vec<String> = crate::store_rules::changed_editing_paths(&remote_val, &merged_val)
-                        .into_iter()
-                        .filter(|p| !crate::store_rules::is_structural_editing_path(p) && !crate::store_rules::is_brush_generation_path(p))
-                        .collect();
-                    if !kept.is_empty() {
-                        filtered.editing_json = Some(serde_json::to_string(&merged)?);
-                        filtered.editing_fields = Some(kept);
-                    }
-                }
-                self.publish(filtered).await?;
-            }
-            Err(error) => return Err(error),
-        }
+        self.publish_with_editing_repair(recovery, true).await?;
         if restores_editing { self.load_editing().await?; }
         self.forget_operation(operation);
         self.refresh().await?;

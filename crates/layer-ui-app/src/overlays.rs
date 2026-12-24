@@ -257,9 +257,25 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
         OverlayPart::ColorStrip if snap.brush.color_picker.editor => Some(AppIntent::from(UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle })),
         OverlayPart::ImportCompareBack => snap.import_compare.as_deref().map(|bar| AppIntent::from(UiAction::ImportReport { action: layer_ui::ImportReportAction::StopCompare { id: bar.id } })),
         OverlayPart::GalleryImportCancel if snap.gallery.import_progress.is_some() => Some(AppIntent::from(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelImport })),
-        OverlayPart::WorkspaceStatusAction { retry } => {
-            let status = snap.workspace_manager.as_ref()?.status.as_ref()?;
-            let input = if *retry { status.retry.then_some(WorkspaceInput::Retry)? } else { WorkspaceInput::Form { action: status.action.as_ref()?.action.clone() } };
+        OverlayPart::WorkspaceStatusAction { action } => {
+            let view = snap.workspace_manager.as_ref()?;
+            let status = view.status.as_ref()?;
+            let live_ok = ctx.state().snapshot.as_deref().is_none_or(|live| {
+                live.workspace_manager.as_ref()
+                    .and_then(|v| v.status.as_ref())
+                    .is_some_and(|s| s.actions.iter().any(|b| b.enabled && &b.action == action))
+            });
+            if !live_ok || !status.actions.iter().any(|b| b.enabled && &b.action == action) {
+                return None;
+            }
+            let input = match action {
+                layer_ui::ManagerAction::RetryStorage => WorkspaceInput::Retry,
+                layer_ui::ManagerAction::IgnoreConflict => WorkspaceInput::IgnoreConflict {
+                    workspace: view.id.clone()?,
+                    conflict: view.conflict_id,
+                },
+                action => WorkspaceInput::Form { action: action.clone() },
+            };
             Some(AppIntent::from(layer_ui::workspace_input_action(input)))
         }
         _ => None,
@@ -1384,25 +1400,48 @@ mod tests {
     }
 
     #[test]
-    fn workspace_storage_status_offers_retry_and_save_as_new_without_opening_the_manager() {
+    fn workspace_storage_status_offers_typed_actions_with_primary_accent_without_opening_the_manager() {
         use layer_ui::{ManagerAction, ManagerButton, ManagerStatus, WorkspaceCommand, WorkspaceView};
         let mut session = make_session();
         let mut snap = snapshot_of(&mut session);
         let loc = snap.settings.localization.clone();
-        let action = ManagerButton { label: ManagerAction::SaveAsNew.label(&loc), action: ManagerAction::SaveAsNew, enabled: true, primary: false };
+        let theme = layer_ui_kit::CapyTheme::light_default();
+        let accent_fg = theme.palette.accent_fg.0;
+        let standard_fg = theme.palette.text.0;
+        let save_new = ManagerButton::new(&loc, ManagerAction::SaveAsNew, true, false);
+        let ignore = ManagerButton::new(&loc, ManagerAction::IgnoreConflict, true, true);
+        let save_new_label = save_new.label.clone();
+        let ignore_label = ignore.label.clone();
         snap.workspace_manager = Some(Arc::new(WorkspaceView {
-            status: Some(ManagerStatus { text: "Workspace changes could not be saved.".into(), error: true, retry: true, action: Some(action) }),
+            id: Some("ws-1".into()),
+            conflict_id: 7,
+            status: Some(ManagerStatus {
+                text: "This workspace changed in another window or tab.".into(),
+                error: true,
+                actions: vec![save_new, ignore],
+            }),
             ..Default::default()
         }));
         let mut host = WorkspaceHost::new();
         host.set_accessibility_active(true);
-        host.update_snapshot(Arc::new(snap), 0);
+        host.update_snapshot(Arc::new(snap.clone()), 0);
         let built = host.build_scene([1400.0, 900.0], 1.0, Some(false), 1_000);
-        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Workspace changes could not be saved.")));
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "This workspace changed in another window or tab.")));
         assert!(host.active_menu_popup().is_none() && !modal_open(host.snapshot().unwrap()), "a status alone opens no dialog");
         let tree = host.build_accessibility_tree();
+        let buttons: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.author_id() == Some("workspace-status-action")).collect();
+        assert_eq!(buttons.len(), 2);
+        let label_color = |commands: &[DrawCmd], label: &str| {
+            commands.iter().find_map(|c| match c {
+                DrawCmd::TextRun(run) if run.text.as_ref() == label => Some(run.color),
+                _ => None,
+            })
+        };
+        assert_eq!(label_color(&built.scene.display_list.commands, &save_new_label), Some(standard_fg), "Save as New Workspace must not be accent");
+        assert_eq!(label_color(&built.scene.display_list.commands, &ignore_label), Some(accent_fg), "Ignore must be accent");
+
         let mut inputs = Vec::new();
-        for (index, (_, node)) in tree.nodes.iter().filter(|(_, n)| n.author_id() == Some("workspace-status-action")).enumerate() {
+        for (index, (_, node)) in buttons.iter().enumerate() {
             let r = node.bounds().unwrap();
             let pt = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
             let t = 2_000 + index as u64 * 10;
@@ -1412,7 +1451,38 @@ mod tests {
                     UiAction::WorkspaceManager { command: WorkspaceCommand::Input { input } } => Some(input), _ => None,
                 }));
         }
-        assert_eq!(inputs, [WorkspaceInput::Retry, WorkspaceInput::Form { action: ManagerAction::SaveAsNew }]);
+        assert_eq!(
+            inputs,
+            [
+                WorkspaceInput::Form { action: ManagerAction::SaveAsNew },
+                WorkspaceInput::IgnoreConflict { workspace: "ws-1".into(), conflict: 7 },
+            ]
+        );
+
+        let retry = ManagerButton::new(&loc, ManagerAction::RetryStorage, true, true);
+        let retry_label = retry.label.clone();
+        let mut retry_snap = snap;
+        retry_snap.workspace_manager = Some(Arc::new(WorkspaceView {
+            id: Some("ws-1".into()),
+            status: Some(ManagerStatus {
+                text: "Workspace changes couldn't be saved. Try again.".into(),
+                error: true,
+                actions: vec![retry],
+            }),
+            ..Default::default()
+        }));
+        host.update_snapshot(Arc::new(retry_snap), 3_000);
+        let built = host.build_scene([1400.0, 900.0], 1.0, Some(false), 3_000);
+        let tree = host.build_accessibility_tree();
+        let retry_btn = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("workspace-status-action")).unwrap().1.bounds().unwrap();
+        assert_eq!(label_color(&built.scene.display_list.commands, &retry_label), Some(accent_fg), "Retry Storage must be accent for transient storage errors");
+        let pt = [(retry_btn.x0 + retry_btn.x1) as f32 * 0.5, (retry_btn.y0 + retry_btn.y1) as f32 * 0.5];
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 4_000));
+        let retry_inputs: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], 4_001))
+            .into_ui_actions().filter_map(|action| match action {
+                UiAction::WorkspaceManager { command: WorkspaceCommand::Input { input } } => Some(input), _ => None,
+            }).collect();
+        assert_eq!(retry_inputs, [WorkspaceInput::Retry]);
     }
 
     #[test]

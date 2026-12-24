@@ -29,6 +29,7 @@ pub enum ManagerAction {
     New,
     SaveAsNew,
     RetryStorage,
+    IgnoreConflict,
     RecoverInterrupted,
     Switch(String),
     SwitchToWindow(String),
@@ -54,6 +55,7 @@ impl ManagerAction {
             Self::New => localization.text(crate::MessageId::WORKSPACE_ACTION_NEW_WORKSPACE).to_string(),
             Self::SaveAsNew => localization.text(crate::MessageId::WORKSPACE_ACTION_SAVE_AS_NEW_WORKSPACE).to_string(),
             Self::RetryStorage => localization.text(crate::MessageId::WORKSPACE_ACTION_RETRY_STORAGE).to_string(),
+            Self::IgnoreConflict => localization.text(crate::MessageId::WORKSPACE_ACTION_IGNORE).to_string(),
             Self::RecoverInterrupted => localization.text(crate::MessageId::WORKSPACE_ACTION_RECOVER_INTERRUPTED_CHANGES).to_string(),
             Self::Switch(_) => localization.text(crate::MessageId::WORKSPACE_ACTION_SWITCH).to_string(),
             Self::SwitchToWindow(_) => localization.text(crate::MessageId::WORKSPACE_ACTION_SWITCH_TO_WINDOW).to_string(),
@@ -197,8 +199,8 @@ pub struct WorkspaceView {
     pub loading: bool,
     pub dirty: bool,
     pub saving: bool,
-    pub retry: bool,
     pub owner_lost: bool,
+    pub conflict_id: u64,
     pub closing: bool,
     pub closed: bool,
     pub id: Option<String>,
@@ -276,17 +278,22 @@ fn serialize_prompt<S: serde::Serializer>(prompt: &Option<ManagerPrompt>, serial
     prompt.as_ref().map(|prompt| View { dialog:prompt.dialog_intent(),prompt }).serialize(serializer)
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ManagerStatus { pub text: String, pub error: bool, pub retry: bool, pub action: Option<ManagerButton> }
+pub struct ManagerStatus {
+    pub text: String,
+    pub error: bool,
+    pub actions: Vec<ManagerButton>,
+}
 impl WorkspaceView {
-    pub fn present_status(&mut self, localization: &crate::Localizer) {
-        let action=if self.error.is_some() { Some(ManagerAction::SaveAsNew) }
-            else if self.interrupted>0 && !self.busy { Some(ManagerAction::RecoverInterrupted) } else { None };
-        self.status=(self.error.is_some() || action.is_some()).then(|| {
-            let text=self.error.clone().unwrap_or_else(|| action.as_ref().map_or_else(String::new,
-                |action| format!("{} · {}",self.interrupted,action.label(localization))));
-            ManagerStatus {text,error:self.error.is_some(),retry:self.error.is_some(),
-                action:action.map(|action| ManagerButton {label:action.label(localization),action,enabled:true,primary:false})}
-        });
+    pub fn present_status(&mut self, localization: &crate::Localizer, error_actions: Vec<ManagerButton>) {
+        if let Some(text) = self.error.clone() {
+            self.status = Some(ManagerStatus { text, error: true, actions: error_actions });
+        } else if self.interrupted > 0 && !self.busy {
+            let button = ManagerButton::new(localization, ManagerAction::RecoverInterrupted, true, true);
+            let text = format!("{} · {}", self.interrupted, button.label);
+            self.status = Some(ManagerStatus { text, error: false, actions: vec![button] });
+        } else {
+            self.status = None;
+        }
     }
     pub fn dialog_open(&self) -> bool { self.page.is_some() || self.prompt.is_some() }
     pub fn presented(&self) -> bool { self.dialog_open() || self.status.is_some() }
@@ -318,7 +325,7 @@ impl WorkspaceView {
         (!sections.is_empty()).then(|| ContextMenu { title: row.title.clone(), sections })
     }
     pub fn needs_attention(&self) -> bool {
-        self.error.is_some() || self.prompt.is_some() || self.status.as_ref().is_some_and(|status| status.action.is_some())
+        self.error.is_some() || self.prompt.is_some() || self.status.as_ref().is_some_and(|status| !status.actions.is_empty())
     }
 }
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -382,6 +389,10 @@ pub enum WorkspaceInput {
     RefreshSwitcher,
     Focus,
     Retry,
+    IgnoreConflict {
+        workspace: String,
+        conflict: u64,
+    },
     Suspend,
     Close,
     Resume,

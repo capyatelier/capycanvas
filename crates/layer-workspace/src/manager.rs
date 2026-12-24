@@ -21,6 +21,12 @@ struct PendingSave {
     revisions: Option<Vec<String>>,
     editing: Option<Box<layer_ui::EditingState>>,
 }
+#[derive(Debug)]
+pub enum Revalidated {
+    Current,
+    MetadataRebased,
+    Adopt { incoming: Box<StoredEntity>, expected_id: String, expected_generations: Generations },
+}
 #[derive(Default)]
 struct State {
     restored_copy: bool,
@@ -228,6 +234,20 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             (Some(saved), Some(latest)) => &saved.entity != latest || s.editing != s.saved_editing || s.pending.is_some(),
             _ => false,
         }
+    }
+    pub fn saved_generations(&self) -> Option<Generations> { self.state.borrow().saved.as_ref().map(|s| s.generations) }
+    pub fn has_unsaved_workspace(&self) -> bool {
+        let s = self.state.borrow();
+        let Some(saved) = s.saved.as_ref() else { return false; };
+        s.latest.as_ref().is_some_and(|l| &saved.entity != l) || !s.unsaved.is_empty() || self.has_workspace_delivery(&s, &saved.entity.id)
+    }
+    fn has_workspace_delivery(&self, s: &State, id: &str) -> bool {
+        s.pending.as_ref().is_some_and(|p| p.batch.writes.iter().any(|w| w.id == id))
+            || s.failed_operation.iter().chain(&s.older_failed_operations).any(|b| b.writes.iter().any(|w| w.id == id))
+    }
+    pub fn has_failed_resolution(&self) -> bool {
+        let s = self.state.borrow();
+        s.failed_operation.iter().chain(&s.older_failed_operations).any(|b| !b.abandon_operations.is_empty())
     }
     pub fn editing(&self) -> Option<Box<layer_ui::EditingState>> { self.state.borrow().editing.clone() }
     pub fn editing_generation(&self) -> u64 { self.state.borrow().editing_generation }
@@ -505,6 +525,91 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             state.error_operation = None;
         }
     }
+    fn attach_editing_patch(&self, s: &State, batch: &mut CommitBatch, skip_structural: bool) -> Result<Option<Box<layer_ui::EditingState>>> {
+        let Some(editing) = (s.editing != s.saved_editing).then(|| s.editing.clone()).flatten() else { return Ok(None); };
+        let previous = s.saved_editing.as_ref().map(serde_json::to_value)
+            .unwrap_or_else(|| serde_json::to_value(layer_ui::EditingState::new_localized(&self.localization())))?;
+        let fields: Vec<String> = crate::store_rules::changed_editing_paths(&previous, &serde_json::to_value(&editing)?)
+            .into_iter()
+            .filter(|p| !crate::store_rules::is_brush_generation_path(p) && (!skip_structural || !crate::store_rules::is_structural_editing_path(p)))
+            .collect();
+        if fields.is_empty() { return Ok(None); }
+        batch.editing_fields = Some(fields);
+        batch.editing_json = Some(serde_json::to_string(&editing)?);
+        Ok(Some(editing))
+    }
+    async fn settle_editing_only_pending(&self) -> Result<()> {
+        if self.state.borrow().pending.as_ref().is_some_and(|p| p.batch.writes.is_empty()) { self.save_once().await?; }
+        Ok(())
+    }
+    async fn collect_workspace_abandon_ids(&self, workspace_id: &str) -> Result<Vec<String>> {
+        let candidates: Vec<(String, bool)> = {
+            let s = self.state.borrow();
+            let mut ids: Vec<_> = s.pending.iter().filter(|p| p.batch.writes.iter().any(|w| w.id == workspace_id))
+                .map(|p| (p.batch.operation_id.clone(), true)).collect();
+            for b in s.failed_operation.iter().chain(&s.older_failed_operations) {
+                if b.writes.iter().any(|w| w.id == workspace_id) && !ids.iter().any(|(id, _)| id == &b.operation_id) {
+                    ids.push((b.operation_id.clone(), false));
+                }
+            }
+            ids
+        };
+        let mut to_abandon = Vec::new();
+        for (op_id, is_pending) in candidates {
+            match self.execute(StoreRequest::Receipt { operation_id: op_id.clone() }).await? {
+                StoreResponse::Receipt(Some(_)) if is_pending => self.save_once().await?,
+                StoreResponse::Receipt(Some(_)) => {
+                    let _ = self.execute(StoreRequest::Acknowledge { operation_id: op_id.clone() }).await;
+                    self.forget_operation(&op_id);
+                }
+                _ => to_abandon.push(op_id),
+            }
+        }
+        Ok(to_abandon)
+    }
+    pub(crate) async fn publish_with_editing_repair(&self, mut batch: CommitBatch, retry_invalid_data: bool) -> Result<CommitReceipt> {
+        let abandoned = batch.abandon_operations.clone();
+        let receipt = match self.publish(batch.clone()).await {
+            Ok(receipt) => receipt,
+            Err(error) if batch.editing_json.is_some()
+                && (error.known == Some(WorkspaceRefusal::BrushesChangedInAnotherWindow) || (retry_invalid_data && error.kind == ErrorKind::InvalidData)) =>
+            {
+                let StoreResponse::Editing { state: remote, .. } = self.execute(StoreRequest::Editing { language: self.localization().language() }).await?
+                else { return Err(error); };
+                let remote = remote.map(|s| *s).unwrap_or_else(|| layer_ui::EditingState::new_localized(&self.localization()));
+                let failed_id = std::mem::replace(&mut batch.operation_id, new_id());
+                self.forget_operation(&failed_id);
+                batch.abandon_operations.push(failed_id);
+                if let (Some(fields), Some(raw_json)) = (batch.editing_fields.take(), batch.editing_json.take())
+                    && let Ok(incoming_val) = serde_json::from_str::<serde_json::Value>(&raw_json)
+                    && let Ok(Some(merged)) = overlay_repaired_editing(&remote, &incoming_val, &fields)
+                    && let (Ok(remote_val), Ok(merged_val)) = (serde_json::to_value(&remote), serde_json::to_value(&merged))
+                {
+                    let kept: Vec<String> = crate::store_rules::changed_editing_paths(&remote_val, &merged_val).into_iter()
+                        .filter(|p| !crate::store_rules::is_structural_editing_path(p) && !crate::store_rules::is_brush_generation_path(p)).collect();
+                    if !kept.is_empty() {
+                        batch.editing_json = Some(serde_json::to_string(&merged)?);
+                        batch.editing_fields = Some(kept);
+                    }
+                }
+                let receipt = self.publish(batch).await?;
+                let _ = self.reload_tools().await;
+                receipt
+            }
+            Err(error) => return Err(error),
+        };
+        for op in &abandoned { self.forget_operation(op); }
+        let mut state = self.state.borrow_mut();
+        if state.pending.as_ref().is_some_and(|p| abandoned.contains(&p.batch.operation_id)) { state.pending = None; }
+        Ok(receipt)
+    }
+    fn record_editing_receipt(&self, submitted: Option<Box<layer_ui::EditingState>>, receipt: &CommitReceipt) {
+        if let Some(editing) = submitted {
+            let mut state = self.state.borrow_mut();
+            state.saved_editing = Some(editing);
+            if let Some(generation) = receipt.editing_generation { state.editing_generation = state.editing_generation.max(generation); }
+        }
+    }
     fn bind_window(&self, batch: &mut CommitBatch, id: &str) {
         batch
             .bindings
@@ -543,7 +648,8 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         let Some(batch) = batch else {
             return Ok(None);
         };
-        self.flush().await?;
+        let restores_editing = batch.editing_json.is_some();
+        if batch.abandon_operations.is_empty() { self.flush().await?; }
         let incoming = batch
             .bindings
             .iter()
@@ -554,7 +660,8 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         let claims: Vec<_> = batch.writes.iter().filter(|write| !write.create && write.fence != 0)
             .map(|write| (write.id.clone(), write.fence)).collect();
         let metadata: Vec<_> = batch.writes.iter().filter_map(|write| write.metadata.clone().map(|metadata| (write.id.clone(), metadata))).collect();
-        let receipt = self.publish(batch).await?;
+        let receipt = self.publish_with_editing_repair(batch, false).await?;
+        if restores_editing { let _ = self.load_editing().await; }
         for (id, metadata) in metadata { self.apply_metadata_receipt(&id, metadata, &receipt); }
         for (id, fence) in claims {
             if self.active_id().as_ref() != Some(&id) && incoming.as_ref() != Some(&id)
@@ -785,23 +892,18 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         batch.bindings.push((key.into(), Some(id)));
         self.publish(batch).await.map(|_| ())
     }
-    pub(crate) async fn create_and_bind(
-        &self,
-        entity: Entity,
-        name_policy: NamePolicy,
-    ) -> Result<StoredEntity> {
+    pub(crate) async fn create_and_bind(&self, entity: Entity, name_policy: NamePolicy) -> Result<StoredEntity> {
+        self.create_and_bind_with(entity, name_policy, Vec::new(), false).await
+    }
+    async fn create_and_bind_with(&self, entity: Entity, name_policy: NamePolicy, abandon: Vec<String>, with_editing: bool) -> Result<StoredEntity> {
         let id = entity.id.clone();
-        let mut batch = CommitBatch::prepare(
-            self.owner.clone(),
-            vec![Mutation::Create {
-                entity,
-                claim: true,
-                name_policy,
-            }],
-        )?;
+        let mut batch = CommitBatch::prepare(self.owner.clone(), vec![Mutation::Create { entity, claim: true, name_policy }])?;
         self.bind_window(&mut batch, &id);
         batch.pin_workspaces.push(id.clone());
-        self.publish(batch).await?;
+        batch.abandon_operations = abandon;
+        let submitted = if with_editing { self.attach_editing_patch(&self.state.borrow(), &mut batch, true)? } else { None };
+        let receipt = self.publish_with_editing_repair(batch, false).await?;
+        self.record_editing_receipt(submitted, &receipt);
         self.refresh().await?;
         self.refresh_switcher().await?;
         self.load(&id).await
@@ -878,31 +980,12 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                         layout,
                         (saved.entity.working != latest.working).then(|| latest.working.clone()).flatten(),
                     )?] };
-                    let editing = (s.editing != s.saved_editing).then(|| s.editing.clone()).flatten();
-                    let editing_patch = if let Some(editing) = &editing {
-                        let previous = s.saved_editing.as_ref().map(serde_json::to_value)
-                            .unwrap_or_else(|| serde_json::to_value(layer_ui::EditingState::new_localized(&self.localization())))?;
-                        let value = serde_json::to_value(editing)?;
-                        let fields: Vec<String> = crate::store_rules::changed_editing_paths(&previous, &value)
-                            .into_iter()
-                            .filter(|path| !crate::store_rules::is_brush_generation_path(path))
-                            .collect();
-                        (!fields.is_empty()).then(|| (editing.clone(), fields))
-                    } else {
-                        None
-                    };
-                    if mutations.is_empty() && editing_patch.is_none() {
+                    let mut batch = CommitBatch::prepare(self.owner.clone(), mutations)?;
+                    let submitted_editing = self.attach_editing_patch(&s, &mut batch, false)?;
+                    if batch.writes.is_empty() && submitted_editing.is_none() {
                         s.saved_editing = s.editing.clone();
                         None
                     } else {
-                        let mut batch = CommitBatch::prepare(self.owner.clone(), mutations)?;
-                        let submitted_editing = if let Some((editing, fields)) = editing_patch {
-                            batch.editing_fields = Some(fields);
-                            batch.editing_json = Some(serde_json::to_string(&editing)?);
-                            Some(editing)
-                        } else {
-                            None
-                        };
                         let pending = PendingSave { batch, snapshot: latest.clone(), revisions, editing: submitted_editing };
                         s.pending = Some(pending.clone());
                         Some(pending)
@@ -922,13 +1005,15 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 if let Some(saved) = &mut s.saved
                     && saved.entity.id == pending.snapshot.id
                 {
-                    saved.entity = pending.snapshot;
-                    if let Some((_, generations)) = receipt.items.first() { saved.generations = *generations; }
-                    if let Some(revisions) = pending.revisions {
-                        saved.replaced = false;
-                        s.unsaved.retain(|id, _| !revisions.contains(id));
-                        s.written.extend(revisions.iter().cloned());
-                        s.acknowledged.extend(revisions);
+                    if !pending.batch.writes.is_empty() {
+                        saved.entity = pending.snapshot;
+                        if let Some((_, generations)) = receipt.items.first() { saved.generations = *generations; }
+                        if let Some(revisions) = pending.revisions {
+                            saved.replaced = false;
+                            s.unsaved.retain(|id, _| !revisions.contains(id));
+                            s.written.extend(revisions.iter().cloned());
+                            s.acknowledged.extend(revisions);
+                        }
                     }
                     if let Some(submitted) = pending.editing {
                         s.saved_editing = Some(submitted);
@@ -1022,67 +1107,108 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             .is_some_and(|c| c.owner == self.owner && c.expires_at_ms > now)
     }
 
-    /// Resume an expired owner only after a coherent claim proves no intervening
-    /// writes. Dirty memory is preserved; an unresolved old-fence delivery needs
-    /// explicit recovery as a new workspace, never silent payload mutation.
-    pub async fn revalidate_owner(&self, now: u64) -> Result<()> {
-        if self.lease_valid(now) {
-            let before = self.error();
-            self.renew().await?;
-            let mut state = self.state.borrow_mut();
-            if state.error_operation.is_none()
-                && state.error == before
-                && state.error.as_ref().is_some_and(|e| {
-                    matches!(
-                        e.kind,
-                        ErrorKind::Unavailable | ErrorKind::Conflict | ErrorKind::OwnedElsewhere
-                    )
-                })
-            {
-                state.error = None;
-            }
-            return Ok(());
-        }
-        let pending = self.state.borrow().pending.clone();
-        if let Some(pending) = pending {
-            match self
-                .execute(StoreRequest::Receipt {
-                    operation_id: pending.batch.operation_id.clone(),
-                })
-                .await?
-            {
-                StoreResponse::Receipt(Some(_)) => self.save_once().await?,
-                _ => {
-                    return Err(StoreError::known(ErrorKind::Conflict, WorkspaceRefusal::OwnershipExpiredWhileASaveWasAwaitingConfirmation));
-                }
-            }
-        }
-        let saved = self
-            .state
-            .borrow()
-            .saved
-            .clone()
-            .ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
-        let incoming = self.claim(&saved.entity.id).await?;
-        if incoming.generations != saved.generations {
-            self.release(&incoming).await;
-            return Err(StoreError::known(ErrorKind::Conflict, WorkspaceRefusal::ThisWorkspaceChangedWhileTheWindowWasSuspended));
-        }
-        if self.active_id().as_deref() != Some(&saved.entity.id) {
-            self.release(&incoming).await;
-            return Ok(());
-        }
-        let mut state = self.state.borrow_mut();
-        state.saved.as_mut().unwrap().claim = incoming.claim;
-        if state
-            .error
-            .as_ref()
-            .is_some_and(|e| matches!(e.kind, ErrorKind::Conflict | ErrorKind::OwnedElsewhere))
-        {
+    fn clear_ownership_error(state: &mut State) {
+        if state.error.as_ref().is_some_and(|e| matches!(e.kind, ErrorKind::Conflict | ErrorKind::OwnedElsewhere)) {
             state.error = None;
             state.error_operation = None;
         }
-        Ok(())
+    }
+    fn rebase_metadata(state: &mut State, incoming: StoredEntity) {
+        if let Some(saved) = state.saved.as_mut() {
+            saved.claim = incoming.claim.clone();
+            saved.generations = incoming.generations;
+            saved.entity.metadata = incoming.entity.metadata.clone();
+        }
+        if let Some(latest) = state.latest.as_mut() { latest.metadata = incoming.entity.metadata.clone(); }
+        if let Some(item) = state.items.iter_mut().find(|item| item.id == incoming.entity.id) {
+            (item.metadata, item.generations, item.claim) = (incoming.entity.metadata, incoming.generations, incoming.claim);
+        }
+        Self::clear_ownership_error(state);
+    }
+
+    pub async fn revalidate_owner(&self, now: u64) -> Result<Revalidated> {
+        if self.lease_valid(now) {
+            let before = self.error();
+            match self.renew().await {
+                Ok(()) => {
+                    let mut state = self.state.borrow_mut();
+                    if state.error_operation.is_none() && state.error == before
+                        && state.error.as_ref().is_some_and(|e| matches!(e.kind, ErrorKind::Unavailable | ErrorKind::Conflict | ErrorKind::OwnedElsewhere))
+                    { state.error = None; }
+                    return Ok(Revalidated::Current);
+                }
+                Err(error) if error.known == Some(WorkspaceRefusal::ThisItemChangedInAnotherWindow) => {
+                    let mut state = self.state.borrow_mut();
+                    if let Some(saved) = state.saved.as_mut() { saved.claim = None; }
+                    if state.error.as_ref() == Some(&error) && state.error_operation.is_none() { state.error = None; }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.settle_editing_only_pending().await?;
+        let pending = self.state.borrow().pending.clone();
+        if let Some(pending) = pending {
+            match self.execute(StoreRequest::Receipt { operation_id: pending.batch.operation_id.clone() }).await? {
+                StoreResponse::Receipt(Some(_)) => self.save_once().await?,
+                _ => return Err(StoreError::known(ErrorKind::Conflict, WorkspaceRefusal::OwnershipExpiredWhileASaveWasAwaitingConfirmation)),
+            }
+        }
+        let saved = self.state.borrow().saved.clone()
+            .ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
+        let incoming = self.claim(&saved.entity.id).await?;
+        if self.active_id().as_deref() != Some(&saved.entity.id) || self.saved_generations() != Some(saved.generations) {
+            self.release(&incoming).await;
+            return Ok(Revalidated::Current);
+        }
+        if incoming.generations == saved.generations {
+            let mut state = self.state.borrow_mut();
+            state.saved.as_mut().unwrap().claim = incoming.claim;
+            Self::clear_ownership_error(&mut state);
+            return Ok(Revalidated::Current);
+        }
+        if incoming.generations.layout == saved.generations.layout
+            && incoming.generations.working == saved.generations.working
+            && !self.has_workspace_delivery(&self.state.borrow(), &saved.entity.id)
+        {
+            Self::rebase_metadata(&mut self.state.borrow_mut(), incoming);
+            return Ok(Revalidated::MetadataRebased);
+        }
+        if self.has_unsaved_workspace() {
+            self.release(&incoming).await;
+            return Err(StoreError::known(ErrorKind::Conflict, WorkspaceRefusal::ThisWorkspaceChangedWhileTheWindowWasSuspended));
+        }
+        Ok(Revalidated::Adopt { incoming: Box::new(incoming), expected_id: saved.entity.id, expected_generations: saved.generations })
+    }
+    pub(crate) async fn ignore_conflict(&self) -> Result<StoredEntity> {
+        let id = self.active_id().ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
+        self.settle_editing_only_pending().await?;
+        let incoming = self.claim(&id).await?;
+        let outcome: Result<()> = async {
+            PreparedWorkspace::new(incoming.entity.capture()?).map_err(StoreError::workspace)?;
+            let to_abandon = self.collect_workspace_abandon_ids(&id).await?;
+            if !to_abandon.is_empty() {
+                let mut batch = CommitBatch::prepare(self.owner.clone(), Vec::new())?;
+                batch.abandon_operations = to_abandon;
+                let submitted = self.attach_editing_patch(&self.state.borrow(), &mut batch, true)?;
+                let receipt = self.publish_with_editing_repair(batch, false).await?;
+                self.record_editing_receipt(submitted, &receipt);
+            }
+            {
+                let mut state = self.state.borrow_mut();
+                state.unsaved.clear();
+                state.acknowledged.clear();
+                state.written.clear();
+                if let Some(saved) = state.saved.as_ref() { state.latest = Some(saved.entity.clone()); }
+                Self::clear_ownership_error(&mut state);
+            }
+            self.refresh().await?;
+            self.refresh_switcher().await
+        }.await;
+        if let Err(error) = outcome {
+            self.release(&incoming).await;
+            return Err(error);
+        }
+        Ok(incoming)
     }
     pub async fn create_workspace(&self, name: &str, now: u64) -> Result<StoredEntity> {
         validate_name(name.trim())?;
@@ -1162,7 +1288,6 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         };
         Ok(Entity { id, metadata, content: ItemContent::Workspace { history, baseline }, working })
     }
-    /// Conflict recovery never requires overwriting or flushing the old owner.
     pub async fn save_as_new(
         &self,
         capture: WorkspaceCapture,
@@ -1170,17 +1295,25 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         now: u64,
     ) -> Result<StoredEntity> {
         self.observe(capture.clone(), now);
+        let old_id = self.active_id();
+        self.settle_editing_only_pending().await?;
+        let to_abandon = match old_id.as_deref() {
+            Some(id) => self.collect_workspace_abandon_ids(id).await?,
+            None => Vec::new(),
+        };
         let (history, baseline) = match self.complete_current().await {
             Ok(Entity { content: ItemContent::Workspace { history, baseline }, .. }) => (history, *baseline),
             _ => (capture.history.clone().into_history(), capture.history.layout().clone()),
         };
-        self.create_and_bind(
-            Entity::workspace(name, history, capture.working, baseline, now),
-            NamePolicy::Unique,
-        )
-        .await
+        let entity = Entity::workspace(name, history, capture.working, baseline, now);
+        self.create_and_bind_with(entity, NamePolicy::Unique, to_abandon, true).await
     }
 }
+pub(crate) fn is_transient_storage_error(error: &StoreError) -> bool {
+    matches!(error.kind, ErrorKind::Unavailable | ErrorKind::FailedWrite | ErrorKind::StorageFull)
+        || (error.kind == ErrorKind::Conflict && error.known.is_none())
+}
+
 pub(crate) fn overlay_repaired_editing(
     remote: &layer_ui::EditingState,
     incoming_val: &serde_json::Value,

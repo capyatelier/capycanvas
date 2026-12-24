@@ -44,7 +44,7 @@ pub enum OverlayPart<A, I = ()> {
     NoticeAction { notice_id: u64, action_id: NoticeActionId, enabled: bool },
     RestartCanvas,
     CopyError,
-    WorkspaceStatusAction { retry: bool },
+    WorkspaceStatusAction { action: layer_ui::ManagerAction },
     DialogScrim, DialogCard,
     CloseConfirmAction { id: u32, decision: CloseDecision },
     WorkspaceCloseRecoveryAction { discard: bool },
@@ -76,7 +76,13 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::NoticeAction { .. } => Some(ctk::a11y::keyed_node(NOTICE_ACTION_NODE_BASE, self.part_key())),
             Self::RestartCanvas => Some(RESTART_CANVAS_NODE_ID),
             Self::CopyError => Some(COPY_ERROR_NODE_ID),
-            Self::WorkspaceStatusAction { retry } => Some(NodeId(WORKSPACE_STATUS_NODE_BASE + u64::from(*retry))),
+            Self::WorkspaceStatusAction { action } => Some(NodeId(WORKSPACE_STATUS_NODE_BASE + match action {
+                layer_ui::ManagerAction::RetryStorage => 0,
+                layer_ui::ManagerAction::SaveAsNew => 1,
+                layer_ui::ManagerAction::IgnoreConflict => 3,
+                layer_ui::ManagerAction::RecoverInterrupted => 4,
+                _ => 5,
+            })),
             Self::CloseConfirmAction { decision, .. } => Some(match decision {
                 CloseDecision::Cancel => a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
                 CloseDecision::Discard => a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
@@ -115,7 +121,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             }
             Self::RestartCanvas => hash_key(12u8),
             Self::CopyError => hash_key(20u8),
-            Self::WorkspaceStatusAction { retry } => hash_key(("workspace-status", *retry)),
+            Self::WorkspaceStatusAction { action } => hash_key(("workspace-status", std::mem::discriminant(action))),
             Self::Form(part) => hash_key((13u8, part)),
             Self::DialogBody(_) => hash_key(14u8),
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
@@ -296,15 +302,14 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     }
 
     if let Some(status) = view.workspace {
-        let retry = layer_ui::ManagerAction::RetryStorage.label(loc);
-        let parts: Vec<_> = status.retry.then_some((true, retry.as_str())).into_iter()
-            .chain(status.action.as_ref().map(|action| (false, action.label.as_str()))).collect();
-        let specs: Vec<_> = parts.iter().map(|(retry, label)| NoticeActionSpec { label, accent: !retry, enabled: true }).collect();
+        let specs: Vec<_> = status.actions.iter()
+            .map(|action| NoticeActionSpec { label: action.label.as_str(), accent: action.primary, enabled: action.enabled })
+            .collect();
         let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
         let rect = paint_status_banner(out, theme, StatusBanner { message: &status.text, actions: &specs, error: status.error }, placement, |out, idx, rect| {
-            let (retry, label) = parts[idx];
-            controls.button(OverlayPart::WorkspaceStatusAction { retry }, true)
-                .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("workspace-status-action", label, rect))
+            let action = &status.actions[idx];
+            controls.button(OverlayPart::WorkspaceStatusAction { action: action.action.clone() }, action.enabled)
+                .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("workspace-status-action", &action.label, rect))
         });
         out.a11y_owned(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), NodeId(WORKSPACE_STATUS_NODE_BASE + 2), owner,
             || ctk::a11y::label_node("workspace-status", &status.text, rect));

@@ -551,16 +551,27 @@ fn resumed_owner_revalidates_without_losing_dirty_edits_or_overwriting_successor
             })
             .await
             .unwrap();
+        let Revalidated::Adopt { incoming, .. } = m.revalidate_owner(1).await.unwrap() else {
+            panic!("clean resumed owner adopts successor changes");
+        };
+        assert!(!incoming.entity.working.as_ref().unwrap().zen_mode);
+        m.release(&incoming).await;
+        let mut dirty_capture = capture.clone();
+        dirty_capture.working.zen_mode = true;
+        let mut dirty_layout = dirty_capture.history.layout().clone();
+        dirty_layout.canvas_bar = !dirty_layout.canvas_bar;
+        dirty_capture.history.append(&dirty_layout, layer_ui::LayoutChange::CanvasBar);
+        m.observe(dirty_capture.clone(), 2_500);
         assert_eq!(
             m.revalidate_owner(1).await.unwrap_err().kind,
             ErrorKind::Conflict
         );
         let recovered = m
-            .save_as_new(capture.clone(), "Recovered", 3_000)
+            .save_as_new(dirty_capture.clone(), "Recovered", 3_000)
             .await
             .unwrap();
         assert_ne!(recovered.entity.id, id);
-        assert_eq!(recovered.entity.working, Some(capture.working));
+        assert_eq!(recovered.entity.working, Some(dirty_capture.working));
         assert!(!m.load(&id).await.unwrap().entity.working.unwrap().zen_mode);
     });
 }
