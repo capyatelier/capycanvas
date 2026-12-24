@@ -35,7 +35,16 @@ impl Heap {
         retiring.retain(|batch| !batch.settled());
         Batch::joined(retiring.iter().cloned())
     }
-    pub(crate) fn evict(&self, bytes: u64, class: Class) -> u64 { self.mark(bytes, |demand, epoch| demand.current(epoch, class) || demand.outranks(epoch, class)) }
+    pub(crate) fn evict(&self, bytes: u64, class: Class) -> u64 { self.mark(bytes, |demand, epoch| demand.keeps_from(epoch, class)) }
+    pub(crate) fn evictable(&self, class: Class) -> u64 {
+        let (epoch, queue) = (self.epoch(), self.queue.lock().unwrap());
+        let offered = queue.entries.iter().filter_map(|entry| Some((entry.sequence, entry.lease.upgrade()?))).collect::<Vec<_>>();
+        drop(queue);
+        offered.iter().map(|(sequence, lease)| {
+            let state = lease.state.lock().unwrap();
+            if state.offered == Some(*sequence) && !state.guarded() && !state.demand.keeps_from(epoch, class) { state.bytes } else { 0 }
+        }).sum()
+    }
     pub(crate) fn release_stale(&self, bytes: u64) -> u64 { self.mark(bytes, |demand, epoch| demand.protects(epoch, Class::Refinement)) }
     pub(crate) fn reclaim(&self, bytes: u64) -> u64 { self.mark(bytes, |demand, epoch| demand.current(epoch, Class::Fallback)) }
     fn mark(&self, bytes: u64, protected: impl Fn(Demand, u64) -> bool) -> u64 {

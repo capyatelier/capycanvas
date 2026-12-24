@@ -7,4 +7,4 @@ pub(crate) use batch::{Batch, Hold, Search, Wake};
 pub(crate) use demand::Demand;
 pub(crate) use heap::{Heap, Lease, rebuild_value};
 pub(crate) use pin::Pin;
-pub(crate) use tier::{Blocked, Charge, Class, Reservation, Retained, RetentionPin, Tier};
+pub(crate) use tier::{Blocked, Charge, Class, Reservation, Retained, RetentionPin, Room, Tier};

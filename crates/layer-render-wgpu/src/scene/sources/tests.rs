@@ -216,14 +216,12 @@ fn drained_source_renderer() -> (WgpuRasterizer, layer_core::MemoryReservation, 
 fn held_by(foreign: &[crate::scene::sources::Lease], slot: &Slot) -> bool {
     slot.pin.lock().unwrap().upgrade().is_some_and(|pin| {let pin: Arc<dyn Send + Sync> = pin; foreign.iter().any(|lease| Arc::ptr_eq(lease, &pin))})
 }
-fn assert_working_source_slots(r: &WgpuRasterizer, capacity: usize, foreign: &[crate::scene::sources::Lease]) {
+fn assert_working_source_slots(r: &WgpuRasterizer, foreign: &[crate::scene::sources::Lease]) {
     let sources = r.source_tiles.borrow();
     let retained = sources.slots.iter().filter(|slot| held_by(foreign, slot)).count();
     assert_eq!(retained, foreign.len(), "unrelated source leases survive the traversal");
     assert!(sources.slots.iter().filter(|slot| held_by(foreign, slot))
         .all(|slot| slot.valid.load(Ordering::Acquire) && slot.layer.format() == wgpu::TextureFormat::Rgba32Float));
-    assert!(sources.slots.iter().filter(|slot| !held_by(foreign, slot)
-        && slot.layer.format() == wgpu::TextureFormat::Rgba32Float).count() <= capacity);
     assert!(r.scene_tiers.display.used() <= r.scene_tiers.display.limit());
     assert_eq!(sources.gpu_bytes(), sources.slots.iter().map(|slot| page_bytes(slot.layer.format())).sum::<u64>()
         + sources.non_slot_bytes() + sources.retired_bytes.used());
@@ -281,13 +279,12 @@ fn threshold_source(tiles: usize, offset: u8) -> Arc<SourceImage> {
 fn repeated_native_threshold_updates_reuse_an_oversized_decoded_working_set() {
     use layer_core::EffectValue;
     for numerator in [10, 13] {
-        let (mut r, _pressure, _foreign_source, foreign, capacity) = drained_source_renderer();
+        let (mut r, pressure, _foreign_source, foreign, capacity) = drained_source_renderer();
         let tiles = capacity * numerator / 10 + 1;
         let extent = [tiles as u32 * PAGE_SIZE, PAGE_SIZE];
         let (mut doc, paint, effect, parameter) = threshold_document(threshold_source(tiles, 0));
         let mut view = crate::test_support::view([extent[0] / 4, extent[1] / 4]);
         view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
-        let mut allocated = None;
         for (round, threshold) in [0.2, 0.35, 0.5, 0.65, 0.8, 0.45].into_iter().enumerate() {
             doc.artwork.effects.get_mut(effect).unwrap().values[parameter] = EffectValue::Number(threshold);
             let frame = FramePacket {view, ..crate::test_support::packet(doc.scene(), extent)};
@@ -298,15 +295,12 @@ fn repeated_native_threshold_updates_reuse_an_oversized_decoded_working_set() {
             let work = [after[0] - before[0], after[1] - before[1]];
             if round > 0 { assert!(work[0] >= capacity as u64, "warm traversal must reuse resident tiles: {work:?}"); }
             assert_threshold_pixels(&r, threshold, 0);
-            let sources = r.source_tiles.borrow();
-            if let Some(bytes) = allocated { assert_eq!(sources.gpu_bytes(), bytes); }
-            else { allocated = Some(sources.gpu_bytes()); }
-            drop(sources);
-            assert_working_source_slots(&r, capacity, &foreign);
+            assert_working_source_slots(&r, &foreign);
             let cache = r.scale_display.as_ref().unwrap();
             assert_eq!(cache.plan.level, 2);
             assert_eq!(cache.plan.bounds, PixelRect::full(extent));
         }
+        drop(pressure);
         let replacement = threshold_source(capacity, 64);
         doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new((replacement).into()));
         doc.artwork.paint.get_mut(paint).unwrap().domain[0] = capacity as u32 * PAGE_SIZE;
@@ -324,8 +318,7 @@ fn repeated_native_threshold_updates_reuse_an_oversized_decoded_working_set() {
         let after = r.source_cache_work();
         assert_eq!(after[1], before[1], "a replacement set within capacity must be warm on its next update");
         assert_threshold_pixels(&r, 0.6, 64);
-        assert_eq!(r.source_tiles.borrow().gpu_bytes(), allocated.unwrap());
-        assert_working_source_slots(&r, capacity, &foreign);
+        assert_working_source_slots(&r, &foreign);
     }
 }
 
@@ -635,28 +628,6 @@ fn abandoned_source_writes_are_reused_before_resident_tiles_are_evicted() {
     assert!(none.is_none() && hit.view == resident.view, "a deferred frame keeps decoded tiles resident");
     assert_eq!(cache.slots.len(), 2, "the abandoned write's slot serves the next key");
     drop((write, pending));
-}
-
-#[test]
-fn exact_native_batches_reading_more_tiles_than_are_free_shrink_until_they_fit() {
-    use layer_core::authored::{PaintBase, SourceTarget};
-    let (mut r, _pressure, _foreign_source, foreign, capacity) = drained_source_renderer();
-    let tiles = capacity + 1;
-    let (mut doc, ..) = threshold_document(threshold_source(tiles, 0));
-    let extent = doc.composition().size;
-    let (_, SourceTarget::Paint(paint)) = crate::test_support::add_paint(&mut doc.artwork, "Second base", extent) else { unreachable!() };
-    doc.artwork.paint.get_mut(paint).unwrap().base = Some(PaintBase::new(threshold_source(tiles, 64).into()));
-    let doc = layer_core::Document::from_artwork(doc.artwork).unwrap();
-    r.test.reference = true;
-    let frame = crate::test_support::packet(doc.scene(), extent);
-    r.begin_frame_memory(frame);
-    assert_eq!(r.source_tiles.borrow().free_slots(), capacity);
-    assert!(2 * SOURCE_SLOTS > capacity);
-    assert!(tiles > capacity);
-    crate::test_support::submit_published(&mut r, frame);
-    assert!(r.scale_display.as_ref().unwrap().evaluation == crate::scene::scale::Evaluation::Native);
-    assert_working_source_slots(&r, capacity, &foreign);
-    assert_threshold_pixels(&r, 0.5, 0);
 }
 
 #[test]

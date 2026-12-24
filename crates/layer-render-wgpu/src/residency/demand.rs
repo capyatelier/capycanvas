@@ -21,6 +21,7 @@ impl Demand {
     pub(crate) fn outranks(self, epoch: u64, class: Class) -> bool {
         !class.floor_reserved() && self.recent(epoch).is_some_and(|demanded| demanded < class)
     }
+    pub(crate) fn keeps_from(self, epoch: u64, class: Class) -> bool { self.current(epoch, class) || self.outranks(epoch, class) }
     pub(crate) fn class_at(self, epoch: u64) -> Option<Class> { self.0.filter(|(at, ..)| *at == epoch).map(|(_, latest, _)| latest) }
 }
 

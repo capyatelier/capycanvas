@@ -204,6 +204,13 @@ impl Waiting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Turn { Enter(Allowance), Sleep(Input), Dormant, Deliver }
 impl Turn {
+    pub(crate) fn parked(need: &crate::residency::Blocked) -> Self {
+        match need.gained().then(|| need.room()).flatten() {
+            Some(crate::residency::Room::Free) => Self::Enter(Allowance::Spent),
+            Some(crate::residency::Room::Evictable) => Self::Enter(Allowance::Fresh),
+            None => Self::Dormant,
+        }
+    }
     pub(crate) fn outstanding(self) -> Option<Outstanding> {
         match self {
             Self::Enter(_) | Self::Deliver => Some(Outstanding::Runnable),
@@ -247,7 +254,7 @@ impl UnitWait {
             Self::Input(_, allowance) => Turn::Enter(*allowance),
             Self::Parked(need) => {
                 let releasable = wake.is_none_or(|wake| r.device.on_release(need, wake));
-                if releasable && need.gained() && need.fits() { Turn::Enter(Allowance::Spent) } else { Turn::Dormant }
+                if releasable { Turn::parked(need) } else { Turn::Dormant }
             },
             Self::End(_) => Turn::Deliver,
         }

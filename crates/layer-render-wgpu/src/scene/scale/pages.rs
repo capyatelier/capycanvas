@@ -2912,7 +2912,7 @@ pub(super) mod query_tests {
         r.set_preparation_wake(Arc::new(move||{let _=wake.send(());}));
         let display=r.scene_tiers.display.clone();let room=held.bytes();
         assert!(room>0,"the fixture holds room the refused cell needs");
-        let bytes=display.limit()-display.used().saturating_sub(display.yielding())+1;
+        let bytes=display.limit()-display.used().saturating_sub(display.yielding()+display.heap().evictable(Class::Visible))+1;
         let refused=display.blocked(Class::Visible,bytes).expect("the held room refuses the visible unit").alone();
         let main=r.scale_display.as_ref().unwrap();let overview=main.overview.as_deref().unwrap();
         overview.refuse(overview.plan.bounds,&refinement,crate::frame_demand::Allowance::Fresh);
@@ -4709,10 +4709,12 @@ pub(super) mod query_tests {
                 layer_core::color::source::rgba8_source([512,512],|x,y|[((x+80)%251) as u8,((y+140)%239) as u8,220,255]).into()));
             let reopened=zoomed(&doc,extent,2.);
             layer_render::CanvasRenderer::set_navigator_visible(&mut r,true);
+            crate::test_support::evict_sources(&mut r);
             let tight_charge=display.headroom(Class::Navigator).saturating_sub(root_bytes);
             let tight_guard=display.charge(tight_charge);
             crate::test_support::submit_ready(&mut r,reopened).unwrap();
             crate::test_support::complete(&r);
+            let evictable_guard=display.charge(r.source_tiles.borrow().gpu_bytes());
             assert!(drive(&mut r,reopened)<16,"reopened navigator under memory pressure must park without spinning: {:?}",r.outstanding_terms());
             assert!(r.navigator.storage_bytes()>=root_bytes,"reopened navigator allocated its root within headroom");
             assert!(r.navigator.pending(),"reopened navigator stays pending while its cell is refused");
@@ -4720,7 +4722,7 @@ pub(super) mod query_tests {
             assert_eq!(r.next_frame(),layer_render::FrameDemand::Wait,"reopened navigator waits once its cell parks: {:?}",r.outstanding_terms());
             assert!(r.settled(),"reopened navigator settles once its cell parks: {:?}",r.outstanding_terms());
             while woken.try_recv().is_ok() {}
-            drop(tight_guard);
+            drop((tight_guard,evictable_guard));
             r.device.retirement_handle().flush().unwrap();
             assert!(woken.recv_timeout(std::time::Duration::from_secs(1)).is_ok(),"releasing room wakes the reopened navigator");
             assert_eq!(r.next_frame(),layer_render::FrameDemand::Work,"released room schedules reopened navigator work");

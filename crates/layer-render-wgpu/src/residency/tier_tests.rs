@@ -95,6 +95,26 @@ fn a_refusal_behind_this_frames_lasting_claims_fits_once_the_frame_ends() {
 }
 
 #[test]
+fn a_refusal_behind_entries_its_own_frame_used_wakes_and_fits_once_the_frame_ends() {
+    let (edge, owner) = crate::device_poll::windowless();
+    let tier = tier(8, 0);
+    let _entry = tier.charge(6);
+    let lease = tier.heap().lease(&Arc::default());
+    lease.offer(6, 1);
+    tier.begin_frame();
+    lease.stamp(Class::Authored);
+    let blocked = tier.admit(Class::Authored, 4).err().expect("the frame's own entry fills the room");
+    assert!(!blocked.fits(), "the frame still uses the entry");
+    let (send, woken) = mpsc::channel();
+    edge.on_release(&blocked, &(Arc::new(move || { let _ = send.send(()); }) as crate::residency::Wake));
+    tier.heap().begin_frame();
+    tier.end_frame();
+    woken.recv_timeout(Duration::from_secs(1)).expect("the frame's end wakes the refused unit");
+    assert_eq!(crate::frame_demand::Turn::parked(&blocked), crate::frame_demand::Turn::Enter(crate::frame_demand::Allowance::Fresh), "the unit may evict an entry no frame uses any longer");
+    drop(owner);
+}
+
+#[test]
 fn a_capacity_refusal_wakes_once_on_release_without_polling() {
     let (edge, owner) = crate::device_poll::windowless();
     let tier = tier(8, 0);

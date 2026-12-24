@@ -42,8 +42,6 @@ impl Tier {
     fn by_ledger(ledger: layer_core::MemoryOwner) -> Self { Self { ledger: Some(ledger.room()), limit: AtomicU64::new(u64::MAX), ..Default::default() } }
     pub(crate) fn within(parent: &Arc<Self>) -> Arc<Self> { Arc::new(Self { parent: Some(parent.clone()), limit: AtomicU64::new(u64::MAX), heap: parent.heap.clone(), ..Default::default() }) }
     pub(crate) fn heap(&self) -> &Arc<super::Heap> { &self.heap }
-    fn root_used(&self) -> u64 { self.parent.as_ref().map_or_else(|| self.used(), |parent| parent.root_used()) }
-    fn root_evictable(&self, class: Class) -> u64 { self.parent.as_ref().map_or_else(|| self.evictable(class), |parent| parent.root_evictable(class)) }
     pub(crate) fn yielding(&self) -> u64 { self.yielding.load(SeqCst) }
     fn offer(&self, bytes: u64) {
         for tier in self.lineage() { tier.yielding.fetch_add(bytes, SeqCst); }
@@ -63,12 +61,13 @@ impl Tier {
     pub(crate) fn total(&self) -> &AtomicU64 { &self.used }
     pub(crate) fn begin_frame(&self) { self.frame.store(self.used(), SeqCst); }
     pub(crate) fn end_frame(&self) {
-        let used = self.used();
+        let (used, mut refused) = (self.used(), false);
         self.refusals.lock().unwrap().retain_mut(|(ahead, at)| {
             let Some(ahead) = ahead.upgrade() else { return false; };
-            if *at != u64::MAX { ahead.store(at.saturating_sub(used), SeqCst); *at = u64::MAX; }
+            if *at != u64::MAX { ahead.store(at.saturating_sub(used), SeqCst); *at = u64::MAX; refused = true; }
             true
         });
+        if refused { self.release_edge(); }
     }
     pub(crate) fn settle(&self) -> bool {
         let mut settled = false;
@@ -126,10 +125,6 @@ impl Tier {
         bytes == 0 || used.checked_add(bytes).is_some_and(|used| used <= self.available(class))
     }
     fn fits(&self, class: Class, bytes: u64) -> bool { self.fits_after(self.used(), class, bytes) }
-    fn evictable(&self, class: Class) -> u64 { if class == Class::Refinement { 0 } else { self.yielding() } }
-    fn fits_through(&self, class: Class, bytes: u64) -> bool {
-        self.fits_after(self.used().saturating_sub(self.evictable(class)), class, bytes) && self.parent.as_ref().is_none_or(|parent| parent.fits_through(class, bytes))
-    }
     pub(crate) fn charge(self: &Arc<Self>, bytes: u64) -> Charge {
         self.add(bytes);
         Charge { tier: self.clone(), bytes }
@@ -233,6 +228,9 @@ impl Reservation {
     pub(crate) fn charge(self) -> Charge { self.0 }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Room { Free, Evictable }
+
 #[derive(Clone)]
 pub(crate) struct Blocked { tier: Arc<Tier>, class: Class, bytes: u64, ahead: Arc<AtomicU64>, ledger: Option<layer_core::MemoryOwner>, with: Option<Box<Blocked>>, batch: Option<super::Batch>, external: bool, seen: u64 }
 impl std::fmt::Debug for Blocked {
@@ -276,12 +274,20 @@ impl Blocked {
     pub(crate) fn awaiting(self, batch: super::Batch) -> Self { Self { batch: Some(batch), external: true, ..self } }
     pub(crate) fn waiting(&self) -> Option<&super::Batch> { self.batch.as_ref() }
     pub(crate) fn external(&self) -> bool { self.external }
-    pub(crate) fn fits(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn fits(&self) -> bool { self.room().is_some() }
+    pub(crate) fn room(&self) -> Option<Room> {
         if let Some(ledger) = self.tier.root_ledger().filter(|ledger| ledger.apply_reports_quietly()) { self.tier.notify(ledger.clone()); }
-        let bytes = self.need();
-        self.tier.fits_through(self.class, bytes)
-            && self.ledger.as_ref().is_none_or(|ledger| ledger.fits_working_through(self.tier.root_used().saturating_sub(self.tier.root_evictable(self.class)).saturating_add(bytes)))
-            && self.with.as_ref().is_none_or(|with| with.fits())
+        let own = if self.fits_beside(|_| 0) { Room::Free } else if self.class != Class::Refinement {
+            let unused = self.tier.heap.evictable(self.class);
+            self.fits_beside(|tier| tier.yielding() + if tier.is_root() { unused } else { 0 }).then_some(Room::Evictable)?
+        } else { return None; };
+        self.with.as_ref().map_or(Some(own), |with| Some(own.max(with.room()?)))
+    }
+    fn fits_beside(&self, evictable: impl Fn(&Tier) -> u64) -> bool {
+        let (bytes, kept) = (self.need(), |tier: &Tier| tier.used().saturating_sub(evictable(tier)));
+        self.tier.lineage().all(|tier| tier.fits_after(kept(tier), self.class, bytes))
+            && self.ledger.as_ref().is_none_or(|ledger| self.tier.lineage().last().is_some_and(|root| ledger.fits_working_through(kept(root).saturating_add(bytes))))
     }
     pub(crate) fn need(&self) -> u64 { self.bytes.saturating_add(self.ahead.load(SeqCst)) }
     pub(crate) fn refuses(&self, tier: &Arc<Tier>, bytes: u64) -> bool { Arc::ptr_eq(&self.tier, tier) && bytes >= self.need() }

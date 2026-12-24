@@ -58,8 +58,7 @@ impl World {
     }
     fn observe(wait: &UnitWait) -> Turn {
         match wait {
-            UnitWait::Parked(need) if need.gained() && need.fits() => Turn::Enter(Allowance::Spent),
-            UnitWait::Parked(..) => Turn::Dormant,
+            UnitWait::Parked(need) => Turn::parked(need),
             UnitWait::Reclaim(need, _) if need.waiting().is_some_and(|batch| !batch.settled()) => Turn::Sleep(Input::Residency),
             UnitWait::Reclaim(_, allowance) => Turn::Enter(*allowance),
             _ => Turn::Enter(Allowance::Fresh),
