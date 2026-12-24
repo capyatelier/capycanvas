@@ -1258,7 +1258,7 @@ fn gallery_new_opens_the_new_drawing_dialog_where_cancel_stays_and_create_paints
             s.gallery.items.iter().position(|item| matches!(item, GalleryItem::Stack(stack) if stack.name == folder))
         };
         let target = || tile(&snapshot(&headless)).and_then(|index| app.target_rect(TargetQuery::GalleryItem(index)));
-        assert!(headless.wait_until(timeout, || { headless.advance_frame(); target().is_some() }), "{folder} shows as a folder tile");
+        assert!(headless.wait_until(timeout, || { headless.advance_frame(); app.sync_ui(); app.ui_settled() && target().is_some() }), "{folder} shows as a folder tile");
         headless.pointer_click(rect_center(target().unwrap()));
         assert!(settled(&|s| s.gallery.route == shows(path)), "clicking {folder} opens {path}");
     }

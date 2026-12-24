@@ -2779,6 +2779,24 @@ missed frames per run, panel drag 56.89 → 56.84 and default pinch
 
 Raw runs: `/mnt/localssd/titlebar-glass/transition/perf/tcl_9491g/`.
 
+Giving each Gallery drawing one key from creation through save, fading the
+Gallery over an outside file and keeping a closing unsaved drawing on its
+paper, measured 2026-12-24 on the TCL 9491G as a 60 Hz stand-in for the
+MovinkPad 11, which another session held: control `dd8d1955e2` → candidate:
+these changes, dev-perf APKs, blocks A B B A with eight opens and eight closes
+each, light theme, Medium transparency, `Tier-24MP.capy`. Timing is level and
+every recorded flight kept its picture. An earlier revision of these changes
+measured on the MovinkPad 11 (`082ab9aa5f` → `7f366509e0`) gave Gallery open
+54.51 → 54.69 and close 57.53 → 57.58 presents/s.
+
+| Motion | Presents/s, median | New interface frames | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- | --- |
+| Gallery open | 42.50 → 42.74 | 60 → 59 | 116.67 → 116.67 | 116.67 → 116.73 | 1204 → 1211 |
+| Gallery close | 46.75 → 46.32 | 34.5 → 35 | 49.99 → 49.99 | 50.00 → 50.03 | 650 → 665 |
+
+Raw runs: `/mnt/localssd/titlebar-glass/ui17/sol/g-tcl/` and
+`/mnt/localssd/titlebar-glass/ui17/sol/g-movink11/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same

@@ -4819,7 +4819,19 @@ mod tests {
         let viewport = [1280.0, 860.0];
         let (mut app, gallery) = single_drawing_app(viewport, ScreenMode::Gallery);
         let (mut session, mut snap, seq) = measured_presentation_session(viewport);
-        snap.gallery = Arc::new(layer_ui::gallery::GalleryView { screen: ScreenMode::Canvas, ..(*gallery.gallery).clone() });
+        let key = gallery.gallery.active_key().expect("drawing key");
+        let open_flight = Some(layer_ui::gallery::GalleryFlight {
+            instance: Some(1),
+            canvas_size: Some([1920, 1080]),
+            ..layer_ui::gallery::GalleryFlight::new(
+                2,
+                None,
+                layer_ui::gallery::GalleryFlightDirection::Open,
+                layer_ui::gallery::GalleryFlightTarget::Card(key),
+                layer_ui::gallery::GalleryFlightPhase::Adopted,
+            )
+        });
+        snap.gallery = Arc::new(layer_ui::gallery::GalleryView { screen: ScreenMode::Canvas, flight: open_flight, ..(*gallery.gallery).clone() });
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 2_000_000_000 });
         let opening = app.build_scene(viewport, 1.0, 2_000_000_000);
         assert!(opening.animating);

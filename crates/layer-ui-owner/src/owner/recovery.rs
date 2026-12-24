@@ -410,9 +410,9 @@ impl OwnerRuntime {
         session.renderer_mut().present_frames = true;
         let before = self.restored_tab_after(&drawing.key);
         self.drawing_tabs.adopt_session(&mut self.session, session, false, before);
-        self.finish_active_session_swap()?;
         let live = self.drawing_tabs.selected();
         self.register_adopted_gallery_tab(live);
+        self.finish_active_session_swap(super::SwapPublish::Canvas)?;
         let recovery = self.recovery.as_mut().ok_or("Session recovery stopped")?;
         if recovery.active_key.as_deref() == Some(drawing.key.as_str()) {
             recovery.active_recovered_tab = Some(live);

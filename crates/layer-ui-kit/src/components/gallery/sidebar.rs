@@ -29,6 +29,7 @@ pub fn gallery_sidebar_scroll_key() -> ScrollAreaKey {
 }
 
 pub struct GallerySidebarItemSpec<'a> {
+    pub id: u64,
     pub label: &'a str,
     pub subtitle: Option<&'a str>,
     pub count: Option<usize>,
@@ -56,13 +57,13 @@ impl GallerySidebarItemSpec<'_> {
         }
     }
 
-    fn part(&self, index: usize) -> GalleryPart {
+    fn part(&self) -> GalleryPart {
         if self.is_add {
             GalleryPart::SidebarAddFolder
         } else if self.is_trash {
             GalleryPart::SidebarTrash
         } else {
-            GalleryPart::SidebarEntry(index)
+            GalleryPart::SidebarEntry(self.id)
         }
     }
 }
@@ -256,7 +257,7 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     children: &mut Vec<NodeId>,
 ) -> Vec<(GalleryPart, Rect)> {
     let (m, rtl) = (&theme.metrics, content.rtl);
-    let part = item.part(index);
+    let part = item.part();
     let mut parts = vec![(part, row)];
     let author_id = match part {
         GalleryPart::SidebarAddFolder => "gallery-sidebar-add-folder".to_owned(),
@@ -355,7 +356,7 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     }
 
     if let Some(rect) = reconnect {
-        let part = GalleryPart::SidebarReconnect(index);
+        let part = GalleryPart::SidebarReconnect(item.id);
         let state = controls.bind_button(ctx, part, rect, true, children, || {
             button_node(format!("gallery-sidebar-reconnect-{index}"), item.reconnect_label, rect)
         });

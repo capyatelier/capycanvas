@@ -2865,6 +2865,14 @@ impl DetachedWorker {
     pub fn fail(&self, error: &str) {
         let _ = self.replies.send(Reply::Error(error.into()));
     }
+    pub fn received_retain_analyses(&self) -> bool {
+        while let Ok(command) = self.commands.try_recv() {
+            if matches!(command, Command::RetainAnalyses(_)) {
+                return true;
+            }
+        }
+        false
+    }
     pub fn show_drawing(&self) {
         self.report.showing_drawing.store(true, Ordering::Release);
         self.report.presented_drawing.store(true, Ordering::Release);

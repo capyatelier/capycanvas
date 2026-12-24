@@ -96,7 +96,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     drop_active: bool,
     grid_children: &mut Vec<NodeId>,
 ) -> Option<Rect> {
-    let part = GalleryPart::Item(index);
+    let part = GalleryPart::Item(stack.id);
     let node_id = part.node();
     let hit = controls.hit(part);
     let state = ctx
@@ -112,7 +112,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
     );
     let radii = Radii::uniform(tokens.card_radius);
-    ctx.press_surface(("gallery-item", stack.key), front, state, theme.press(), |ctx, state| {
+    ctx.press_surface(("gallery-item", stack.id), front, state, theme.press(), |ctx, state| {
         for (depth, card) in layers.behind.into_iter().enumerate().rev() {
             let Some(card) = card else { continue };
             let picture = stack.cover.and(stack.behind[depth]);
@@ -208,7 +208,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         title_el = title_el.text_wrap(TextWrap::Word);
     }
     title_el.finish();
-    let title_hit = controls.hit(GalleryPart::ItemTitle(index));
+    let title_hit = controls.hit(GalleryPart::ItemTitle(stack.id));
     ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
 
     let detail_y = title_rect.max_y() + 2.0;

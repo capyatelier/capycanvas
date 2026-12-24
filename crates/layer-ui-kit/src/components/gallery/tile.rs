@@ -121,14 +121,17 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     rename: Option<&GalleryRenameSpec<'_>>,
     content: &GalleryScreenContent<'_>,
     drop_active: bool,
+    interactive: bool,
     grid_children: &mut Vec<NodeId>,
 ) -> Option<Rect> {
-    let part = GalleryPart::Item(index);
-    let node_id = part.node();
-    let hit = controls.hit(part);
-    let state = ctx
-        .interaction_for_owned(&controls.owner, &hit, Some(node_id))
-        .with(Interaction::SELECTED, drawing.selected);
+    let id = interactive.then_some(drawing.id).flatten();
+    let part = id.map(GalleryPart::Item);
+    let node_id = part.map(|part| part.node());
+    let hit = part.map(|part| controls.hit(part));
+    let state = hit.zip(node_id).map_or(Interaction::default(), |(hit, node_id)| {
+        ctx.interaction_for_owned(&controls.owner, &hit, Some(node_id))
+            .with(Interaction::SELECTED, drawing.selected)
+    });
     let area = spec.preview_rect_for_cell(cell);
     let preview = spec.drawing_rect_for_cell(cell, drawing.aspect_ratio);
     let caption = Rect::new(
@@ -149,7 +152,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
                         ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
                     }
                     None => {
-                        ctx.declare(preview).fill(tokens.preview_paper).finish();
+                        ctx.declare(preview).fill(drawing.paper_color.map_or(tokens.preview_paper, Color)).finish();
                     }
                 }
                 if matches!(drawing.cloud, CloudState::Evicted | CloudState::Downloading { .. }) {
@@ -162,7 +165,9 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             if drawing.preview_texture.is_none() {
                 ctx.declare(preview).radii(radii).border(tokens.tile_edge).finish();
             }
-            paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
+            if interactive {
+                paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
+            }
         }
 
         let mut badge_x = if content.rtl {
@@ -185,7 +190,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             paint_pill(ctx, tokens, rect, fill, fg, label);
         };
 
-        if drawing.open {
+        if interactive && drawing.open {
             place_badge(ctx, content.open_badge, tokens.open_pill_fill, tokens.open_pill_text);
         }
         if drawing.in_fallback {
@@ -201,7 +206,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             }
         }
 
-        if drawing.has_import_notes {
+        if let Some(id) = id && drawing.has_import_notes {
             let size = gm::IMPORT_NOTE_BADGE_SIZE;
             let mark_x = if content.rtl {
                 preview.x + gm::PILL_INSET
@@ -228,7 +233,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             if ctx.declares_a11y() {
                 let note_node = ctk::a11y::keyed_node(
                     super::GALLERY_NODE_BASE,
-                    ctk::hash_key(("gallery-import-note", index)),
+                    ctk::hash_key(("gallery-import-note", id)),
                 );
                 let label = content.import_notes_badge.to_owned();
                 let author_id = format!("gallery-item-{index}-import-note");
@@ -251,7 +256,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             }
         }
 
-        if content.select_mode {
+        if interactive && content.select_mode {
             let check_x = if content.rtl {
                 preview.x + gm::PILL_INSET
             } else {
@@ -261,35 +266,36 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
             paint_select_check(ctx, tokens, check_rect, drawing.selected);
         }
     };
-    if hidden_for_hero || preview.is_empty() {
-        paint_body(ctx, state);
-    } else {
-        ctx.press_surface(("gallery-item", drawing.key), preview, state, theme.press(), paint_body);
+    match id.filter(|_| !hidden_for_hero && !preview.is_empty()) {
+        Some(id) => ctx.press_surface(("gallery-item", id), preview, state, theme.press(), paint_body),
+        None => paint_body(ctx, state),
     }
 
-    if drop_active {
-        StackDropZone::new(preview).paint(ctx, theme);
-    }
+    if let (Some(hit), Some(node_id)) = (hit, node_id) {
+        if drop_active {
+            StackDropZone::new(preview).paint(ctx, theme);
+        }
 
-    let bound = MountedControl {
-        hit,
-        spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
-        shape: MountedHitShape::Rect,
-    }
-    .bind(ctx, controls.owner, preview, spec.scroll_viewport);
+        let bound = MountedControl {
+            hit,
+            spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
+            shape: MountedHitShape::Rect,
+        }
+        .bind(ctx, controls.owner, preview, spec.scroll_viewport);
 
-    if bound.is_some() && ctx.declares_a11y() {
-        let a11y_label = drawing.a11y_label.to_owned();
-        let selected = drawing.selected;
-        let select_mode = content.select_mode;
-        ctx.a11y_owned_scrolled(None, node_id, controls.owner, cell, spec.scroll_viewport, move || {
-            item_cell_node(format!("gallery-item-{index}"), &a11y_label, cell, selected, select_mode)
-        });
-        grid_children.push(node_id);
-    }
+        if bound.is_some() && ctx.declares_a11y() {
+            let a11y_label = drawing.a11y_label.to_owned();
+            let selected = drawing.selected;
+            let select_mode = content.select_mode;
+            ctx.a11y_owned_scrolled(None, node_id, controls.owner, cell, spec.scroll_viewport, move || {
+                item_cell_node(format!("gallery-item-{index}"), &a11y_label, cell, selected, select_mode)
+            });
+            grid_children.push(node_id);
+        }
 
-    if let Some(rename) = rename {
-        return Some(paint_rename_editor(ctx, controls, theme, tokens, spec, caption, rename, grid_children));
+        if let Some(rename) = rename {
+            return Some(paint_rename_editor(ctx, controls, theme, tokens, spec, caption, rename, grid_children));
+        }
     }
 
     let max_title_lines = if spec.phone { 2 } else { 1 };
@@ -303,8 +309,10 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
         title_el = title_el.text_wrap(TextWrap::Word);
     }
     title_el.finish();
-    let title_hit = controls.hit(GalleryPart::ItemTitle(index));
-    ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
+    if let Some(id) = id {
+        let title_hit = controls.hit(GalleryPart::ItemTitle(id));
+        ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
+    }
 
     let detail_y = title_rect.max_y() + 2.0;
     let detail_h = (caption.max_y() - detail_y).max(0.0);
@@ -338,10 +346,12 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
     content: &GalleryScreenContent<'_>,
     grid_children: &mut Vec<NodeId>,
 ) {
-    let part = GalleryPart::Item(index);
-    let node_id = part.node();
-    let hit = controls.hit(part);
-    let state = ctx.interaction_for_owned(&controls.owner, &hit, Some(node_id));
+    let part = file.id.map(GalleryPart::Item);
+    let node_id = part.map(|part| part.node());
+    let hit = part.map(|part| controls.hit(part));
+    let state = hit.zip(node_id).map_or(Interaction::default(), |(hit, node_id)| {
+        ctx.interaction_for_owned(&controls.owner, &hit, Some(node_id))
+    });
     let area = spec.preview_rect_for_cell(cell);
     let preview = importable_rect(spec, cell, file);
     let caption = Rect::new(
@@ -379,25 +389,26 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
             paint_pill(ctx, tokens, rect, tokens.device_pill_fill, tokens.device_pill_text, file.badge);
         }
     };
-    if preview.is_empty() {
-        paint_body(ctx, state);
-    } else {
-        ctx.press_surface(("gallery-item", file.key), preview, state, theme.press(), paint_body);
+    match file.id.filter(|_| !preview.is_empty()) {
+        Some(id) => ctx.press_surface(("gallery-item", id), preview, state, theme.press(), paint_body),
+        None => paint_body(ctx, state),
     }
 
-    let bound = MountedControl {
-        hit,
-        spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
-        shape: MountedHitShape::Rect,
-    }
-    .bind(ctx, controls.owner, preview, spec.scroll_viewport);
+    if let (Some(hit), Some(node_id)) = (hit, node_id) {
+        let bound = MountedControl {
+            hit,
+            spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
+            shape: MountedHitShape::Rect,
+        }
+        .bind(ctx, controls.owner, preview, spec.scroll_viewport);
 
-    if bound.is_some() && ctx.declares_a11y() {
-        let a11y_label = file.a11y_label.to_owned();
-        ctx.a11y_owned_scrolled(None, node_id, controls.owner, cell, spec.scroll_viewport, move || {
-            item_cell_node(format!("gallery-item-{index}"), &a11y_label, cell, false, false)
-        });
-        grid_children.push(node_id);
+        if bound.is_some() && ctx.declares_a11y() {
+            let a11y_label = file.a11y_label.to_owned();
+            ctx.a11y_owned_scrolled(None, node_id, controls.owner, cell, spec.scroll_viewport, move || {
+                item_cell_node(format!("gallery-item-{index}"), &a11y_label, cell, false, false)
+            });
+            grid_children.push(node_id);
+        }
     }
 
     let max_title_lines = if spec.phone { 2 } else { 1 };

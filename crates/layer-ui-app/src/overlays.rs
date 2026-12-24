@@ -1110,8 +1110,11 @@ fn menu_is_live(
         AppPopupKey::BrushLibrary { .. } => snap.brush_settings.as_ref().is_some_and(|view| view.page == layer_ui::LibraryPage::Library),
         AppPopupKey::Dialog(crate::dialogs::DialogItem::Brush(_)) => snap.brush_settings.is_some(),
         AppPopupKey::Dialog(_) | AppPopupKey::DialogValue(_) => OpenDialog::of(snap).is_some(),
-        AppPopupKey::GalleryItem { index } => {
-            snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery && *index < snap.gallery.items.len()
+        AppPopupKey::GalleryItem | AppPopupKey::GallerySidebar | AppPopupKey::GalleryPath => {
+            snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
+                && opener.and_then(|(_, node)| node).is_some_and(|node| {
+                    crate::gallery::gallery_menu_live(state, snap, key, opener, node)
+                })
         }
         AppPopupKey::GalleryMore
         | AppPopupKey::GalleryFiles
@@ -1119,9 +1122,7 @@ fn menu_is_live(
         | AppPopupKey::GalleryNew
         | AppPopupKey::GalleryBulkMore
         | AppPopupKey::GalleryEmpty
-        | AppPopupKey::GallerySidebar { .. }
-        | AppPopupKey::GalleryCapy
-        | AppPopupKey::GalleryPath => {
+        | AppPopupKey::GalleryCapy => {
             snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
         }
         AppPopupKey::TextEdit => true,
@@ -1921,6 +1922,7 @@ mod tests {
                 has_import_notes: false,
                 importing: false,
             })],
+            ref_keys: Arc::new([(drawing_id.clone(), layer_ui::gallery::DrawingKey::new(1).unwrap())].into()),
             ..GalleryView::default()
         });
         Arc::make_mut(&mut snap.host).notice = Some(Notice {

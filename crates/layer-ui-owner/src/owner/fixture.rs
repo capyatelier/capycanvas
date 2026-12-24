@@ -13,11 +13,27 @@ impl LoopWaker for ManualWaker {
     fn wait_until(&self, _: Option<u64>) {}
 }
 
+struct DisconnectBeforeStartupWaker(Mutex<Option<DetachedWorker>>);
+
+impl LoopWaker for DisconnectBeforeStartupWaker {
+    fn wake(&self) {
+        let mut slot = self.0.lock().unwrap();
+        if slot.as_ref().is_some_and(DetachedWorker::received_retain_analyses)
+            && let Some(worker) = slot.take()
+        {
+            worker.fail("simulated disconnect before Startup");
+            drop(worker);
+        }
+    }
+    fn wait_until(&self, _: Option<u64>) {}
+}
+
 pub(super) struct DetachedWorkerPool {
     workers: Mutex<Vec<DetachedWorker>>,
     hold_presented: AtomicBool,
     hold_whole: AtomicBool,
     presents_launches: AtomicBool,
+    disconnect_next_before_startup: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
     switch_intents: Mutex<Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>>>,
 }
@@ -29,9 +45,14 @@ impl DetachedWorkerPool {
             hold_presented: AtomicBool::new(false),
             hold_whole: AtomicBool::new(false),
             presents_launches: AtomicBool::new(false),
+            disconnect_next_before_startup: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
             switch_intents: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(super) fn disconnect_next_before_startup(&self) {
+        self.disconnect_next_before_startup.store(true, Ordering::Release);
     }
 
     pub(super) fn take_switch_intents(&self) -> Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>> {
@@ -66,7 +87,13 @@ impl DetachedWorkerPool {
         transition: Option<layer_canvas_host::render_thread::CanvasTransition>,
     ) -> RenderWorker {
         self.switch_intents.lock().unwrap().push(transition.as_ref().map(layer_canvas_host::render_thread::CanvasTransition::intent));
-        let (renderer, mut worker) = RenderWorker::detached(color, wake, Arc::new(ManualWaker));
+        let disconnect = self.disconnect_next_before_startup.swap(false, Ordering::AcqRel);
+        let disconnect_waker = disconnect.then(|| Arc::new(DisconnectBeforeStartupWaker(Mutex::new(None))));
+        let waker: Arc<dyn LoopWaker> = match &disconnect_waker {
+            Some(w) => w.clone(),
+            None => Arc::new(ManualWaker),
+        };
+        let (renderer, mut worker) = RenderWorker::detached(color, wake, waker);
         renderer.set_test_surface_extent([1280, 800]);
         worker.hold_contexts();
         worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
@@ -81,7 +108,11 @@ impl DetachedWorkerPool {
         if self.presents_launches.load(Ordering::Acquire) {
             worker.present_launches();
         }
-        self.workers.lock().unwrap().push(worker);
+        if let Some(w) = disconnect_waker {
+            *w.0.lock().unwrap() = Some(worker);
+        } else {
+            self.workers.lock().unwrap().push(worker);
+        }
         renderer
     }
 
@@ -832,6 +863,12 @@ impl OwnerFixture {
         self.detached_pool
             .as_ref()
             .map_or_else(Vec::new, |pool| pool.take_switch_intents())
+    }
+
+    pub(super) fn disconnect_next_spawn_before_startup(&self) {
+        if let Some(pool) = &self.detached_pool {
+            pool.disconnect_next_before_startup();
+        }
     }
 
     pub(super) fn runtime(&self) -> &OwnerRuntime {

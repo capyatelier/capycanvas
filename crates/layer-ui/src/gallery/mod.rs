@@ -124,11 +124,8 @@ pub struct GalleryRef {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DrawingKey(NonZeroU64);
-
 impl DrawingKey {
-    pub const fn new(raw: u64) -> Option<Self> {
-        match NonZeroU64::new(raw) { Some(value) => Some(Self(value)), None => None }
-    }
+    pub const fn new(raw: u64) -> Option<Self> { match NonZeroU64::new(raw) { Some(v) => Some(Self(v)), None => None } }
     pub const fn get(self) -> u64 { self.0.get() }
 }
 
@@ -140,7 +137,6 @@ pub enum GalleryFlightPhase { Pending, Adopted, Refused, Failed }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GalleryFlightTarget { Card(DrawingKey), FirstSlot(DrawingKey), Missing, LiveCanvas }
-
 impl GalleryFlightTarget {
     pub const fn key(self) -> Option<DrawingKey> {
         match self { Self::Card(k) | Self::FirstSlot(k) => Some(k), Self::Missing | Self::LiveCanvas => None }
@@ -300,7 +296,7 @@ pub enum GalleryPathAction {
     OpenSidebar,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GallerySidebarKind {
     Location { folder: Option<FolderId>, removable: bool },
@@ -377,7 +373,7 @@ impl DocumentOrigin {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GalleryRoute {
     #[default]
@@ -586,10 +582,18 @@ impl GalleryImportable {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GallerySaving {
+    #[serde(skip)] pub key: DrawingKey,
+    pub name: String, pub stack: Option<String>, pub folder: FolderId,
+    pub canvas_size: Option<[u32; 2]>, pub modified_ms: u64, pub on_this_device: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GalleryItem {
     Drawing(GalleryDrawing),
+    Saving(GallerySaving),
     Stack(GalleryStack),
     Importable(GalleryImportable),
 }
@@ -599,13 +603,14 @@ impl GalleryItem {
         match self {
             Self::Drawing(drawing) => Some(GalleryItemKey::Drawing { target: drawing.id.clone() }),
             Self::Stack(stack) => Some(GalleryItemKey::Folder { name: stack.path.clone() }),
-            Self::Importable(_) => None,
+            Self::Saving(_) | Self::Importable(_) => None,
         }
     }
 
     pub fn modified_ms(&self) -> u64 {
         match self {
             Self::Drawing(drawing) => drawing.modified_ms,
+            Self::Saving(saving) => saving.modified_ms,
             Self::Stack(stack) => stack.modified_ms,
             Self::Importable(file) => file.modified_ms,
         }
@@ -614,6 +619,7 @@ impl GalleryItem {
     pub fn name(&self) -> &str {
         match self {
             Self::Drawing(drawing) => &drawing.name,
+            Self::Saving(saving) => &saving.name,
             Self::Stack(stack) => &stack.name,
             Self::Importable(file) => file.file_name(),
         }
@@ -623,7 +629,7 @@ impl GalleryItem {
         match self {
             Self::Drawing(drawing) => Some((&drawing.id, drawing.canvas_size)),
             Self::Importable(file) => Some((&file.id, file.preview_size)),
-            Self::Stack(_) => None,
+            Self::Saving(_) | Self::Stack(_) => None,
         }
     }
 }
@@ -891,6 +897,8 @@ pub struct GalleryState {
     pub order: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
     pub unavailable_thumbs: BTreeMap<GalleryRef, (u64, u64)>,
+    #[serde(skip)]
+    pub sort_ranks: BTreeMap<GalleryRef, u64>,
     pub files: GalleryFiles,
 }
 
@@ -921,14 +929,11 @@ pub struct GalleryView {
     pub active_canvas_size: Option<[u32; 2]>,
     pub active_paper_color: Option<[f32; 4]>,
     pub opening: Option<GalleryRef>,
-    #[serde(skip)]
-    pub ref_keys: Arc<BTreeMap<GalleryRef, DrawingKey>>,
-    #[serde(skip)]
-    pub live_textures: BTreeMap<DrawingKey, u64>,
-    #[serde(skip)]
-    pub flight: Option<GalleryFlight>,
-    #[serde(skip)]
-    pub texture_gen: u64,
+    #[serde(skip)] pub ref_keys: Arc<BTreeMap<GalleryRef, DrawingKey>>,
+    #[serde(skip)] pub live_textures: BTreeMap<DrawingKey, u64>,
+    #[serde(skip)] pub paper_colors: BTreeMap<DrawingKey, [f32; 4]>,
+    #[serde(skip)] pub flight: Option<GalleryFlight>,
+    #[serde(skip)] pub texture_gen: u64,
     pub files: GalleryFiles,
 }
 
@@ -936,9 +941,15 @@ impl GalleryView {
     pub fn key_for(&self, id: &GalleryRef) -> Option<DrawingKey> { self.ref_keys.get(id).copied() }
     pub fn active_key(&self) -> Option<DrawingKey> { self.active_drawing.as_ref().and_then(|id| self.key_for(id)) }
     pub fn item_key(&self, item: &GalleryItem) -> Option<DrawingKey> {
-        match item { GalleryItem::Drawing(d) => self.key_for(&d.id), GalleryItem::Importable(f) => self.key_for(&f.id), GalleryItem::Stack(_) => None }
+        match item {
+            GalleryItem::Drawing(d) => self.key_for(&d.id),
+            GalleryItem::Saving(s) => Some(s.key),
+            GalleryItem::Importable(f) => self.key_for(&f.id),
+            GalleryItem::Stack(_) => None,
+        }
     }
     pub fn live_texture(&self, key: DrawingKey) -> Option<u64> { self.live_textures.get(&key).copied() }
+    pub fn paper_color(&self, key: DrawingKey) -> Option<[f32; 4]> { self.paper_colors.get(&key).copied() }
     pub fn borrowed_whole(&self, key: DrawingKey) -> Option<u64> {
         self.flight.as_ref().filter(|f| f.direction == GalleryFlightDirection::Close && f.target.key() == Some(key)).and_then(|f| f.whole)
     }
@@ -1230,6 +1241,9 @@ impl GalleryView {
             return self.selection_context_menu(platform, localization);
         }
         let item = self.items.get(index)?;
+        if matches!(item, GalleryItem::Saving(_)) {
+            return None;
+        }
         let folders = self.available_folder_names();
         Some(build_item_context_menu(
             item,
@@ -1347,6 +1361,7 @@ pub fn gallery_item_a11y_label(item: &GalleryItem, localization: &Localizer) -> 
             }
             None => drawing.name.clone(),
         },
+        GalleryItem::Saving(saving) => saving.name.clone(),
         GalleryItem::Stack(stack) => {
             let mut args = FluentArgs::new();
             args.set("name", stack.name.as_str());
@@ -1809,10 +1824,12 @@ impl GalleryState {
         self.order != before
     }
 
-    pub fn visible_items(&self) -> Vec<GalleryItem> {
+    pub fn visible_items(&self) -> Vec<GalleryItem> { self.visible_items_with_saving(&[]) }
+
+    pub fn visible_items_with_saving(&self, saving: &[GallerySaving]) -> Vec<GalleryItem> {
         match &self.route {
-            GalleryRoute::Root => self.items_at(None),
-            GalleryRoute::Stack { name } => self.items_at(Some(name)),
+            GalleryRoute::Root => self.items_at(None, saving),
+            GalleryRoute::Stack { name } => self.items_at(Some(name), saving),
             GalleryRoute::Trash => {
                 let mut trashed: Vec<_> = self
                     .drawings
@@ -1832,33 +1849,31 @@ impl GalleryState {
         }
     }
 
-    fn items_at(&self, at: Option<&str>) -> Vec<GalleryItem> {
+    pub fn sort_ms_for(&self, id: &GalleryRef, modified_ms: u64) -> u64 {
+        self.sort_ranks.get(id).copied().unwrap_or(0).max(modified_ms)
+    }
+
+    fn items_at(&self, at: Option<&str>, saving: &[GallerySaving]) -> Vec<GalleryItem> {
         let location = self.active_location.as_ref();
         let mut members = self.folder_members(location);
         let mut items: Vec<GalleryItem> =
             self.tile_drawings(location).filter(|d| d.stack.as_deref() == at).cloned().map(GalleryItem::Drawing).collect();
+        items.extend(saving.iter().filter(|s| self.folder_in_location(&s.folder, location) && s.stack.as_deref() == at).cloned().map(GalleryItem::Saving));
         items.extend(self.folder_paths_in(location).into_iter().filter(|path| stack_parent(path) == at).map(|path| {
             let inside = members.remove(path.as_str()).unwrap_or_default();
             GalleryItem::Stack(self.folder_tile(path, inside))
         }));
-        items.sort_by(|a, b| {
-            b.modified_ms()
-                .cmp(&a.modified_ms())
-                .then_with(|| a.name().cmp(b.name()))
-                .then_with(|| a.key().cmp(&b.key()))
-        });
+        let rank = |item: &GalleryItem| match item { GalleryItem::Drawing(d) => self.sort_ms_for(&d.id, d.modified_ms), _ => item.modified_ms() };
+        items.sort_by(|a, b| rank(b).cmp(&rank(a)).then_with(|| a.name().cmp(b.name())).then_with(|| a.key().cmp(&b.key()))
+            .then_with(|| match (a, b) { (GalleryItem::Saving(sa), GalleryItem::Saving(sb)) => sa.key.cmp(&sb.key), _ => std::cmp::Ordering::Equal }));
         let mut items = self.arrange_in(Some(&self.order_scope_at(at)), items);
         items.extend(self.importables_in(at));
         items
     }
 
     fn folder_tile(&self, path: String, mut members: Vec<TileMember<'_>>) -> GalleryStack {
-        members.sort_by(|a, b| {
-            b.modified_ms()
-                .cmp(&a.modified_ms())
-                .then_with(|| a.name().cmp(b.name()))
-                .then_with(|| a.id().cmp(b.id()))
-        });
+        let rank = |m: TileMember<'_>| match m { TileMember::Drawing(d) => self.sort_ms_for(&d.id, d.modified_ms), TileMember::File(f) => f.modified_ms };
+        members.sort_by(|a, b| rank(*b).cmp(&rank(*a)).then_with(|| a.name().cmp(b.name())).then_with(|| a.id().cmp(b.id())));
         let pictures = members.iter().copied().filter(|member| {
             !member.id().is_pending() && !member.drawing().is_some_and(|d| d.importing)
                 && self.unavailable_thumbs.get(member.id()).is_none_or(|&version| version != (member.modified_ms(), member.bytes()))
@@ -1875,7 +1890,7 @@ impl GalleryState {
                 .take(STACK_CARDS - 1)
                 .map(|member| (member.thumb(), member.size()))
                 .collect(),
-            modified_ms: members.first().map_or(0, |member| member.modified_ms()),
+            modified_ms: members.first().map_or(0, |member| rank(*member)),
             has_open_tab: drawings().any(|d| d.open_tab.is_some()),
             has_on_this_device: drawings().any(|d| d.on_this_device),
             path,
@@ -2009,7 +2024,7 @@ impl GalleryState {
         let mut next: Vec<GalleryItemKey> = self.visible_items().iter().filter_map(GalleryItem::key).collect();
         let Some(at) = next.iter().position(|key| *key == folder) else { return false };
         let contents = self.order_scope_at(Some(name));
-        let members: Vec<GalleryItemKey> = self.items_at(Some(name)).iter().filter_map(GalleryItem::key).collect();
+        let members: Vec<GalleryItemKey> = self.items_at(Some(name), &[]).iter().filter_map(GalleryItem::key).collect();
         next.splice(at..=at, members);
         self.order.remove(&contents);
         self.order = std::mem::take(&mut self.order)
@@ -2036,7 +2051,7 @@ impl GalleryState {
                 GalleryItem::Stack(stack) => {
                     self.selected_folders.insert(stack.path);
                 }
-                GalleryItem::Importable(_) => {}
+                GalleryItem::Saving(_) | GalleryItem::Importable(_) => {}
             }
         }
     }
@@ -2238,13 +2253,18 @@ impl GalleryState {
         }
     }
 
-    pub fn view(
+    pub fn view(&self, capabilities: GalleryCapabilities, can_return_to_canvas: bool, localization: &Localizer) -> GalleryView {
+        self.view_with_saving(capabilities, can_return_to_canvas, &[], localization)
+    }
+
+    pub fn view_with_saving(
         &self,
         capabilities: GalleryCapabilities,
         can_return_to_canvas: bool,
+        saving: &[GallerySaving],
         localization: &Localizer,
     ) -> GalleryView {
-        let items = self.visible_items();
+        let items = self.visible_items_with_saving(saving);
         let trash_note = matches!(self.route, GalleryRoute::Trash)
             .then(|| localization.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string());
         let empty = self.listed && items.is_empty() && matches!(self.route, GalleryRoute::Trash);
@@ -2285,6 +2305,7 @@ impl GalleryState {
             opening: None,
             ref_keys: Arc::new(BTreeMap::new()),
             live_textures: BTreeMap::new(),
+            paper_colors: BTreeMap::new(),
             flight: None,
             texture_gen: 0,
             files: self.files,
@@ -2348,6 +2369,7 @@ fn build_item_context_menu(
         ContextMenuItem::command(label, UiAction::Gallery { action })
     };
     match item {
+        GalleryItem::Saving(saving) => ContextMenu { title: saving.name.clone(), sections: Vec::new() },
         GalleryItem::Importable(file) => ContextMenu {
             title: file.file_name().to_owned(),
             sections: vec![vec![cmd(

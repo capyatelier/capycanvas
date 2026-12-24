@@ -33,6 +33,7 @@ impl<F: FnMut(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
 #[derive(Clone, Copy, PartialEq)]
 enum Grid {
     Drawings,
+    Saving,
     Tiles,
     EmptyTrash,
 }
@@ -46,7 +47,7 @@ fn picture(texture: Option<u64>, aspect: Option<f32>) -> GalleryStackPicture {
 
 fn folder(detail: &'static str, path: &'static str, cover: Option<GalleryStackPicture>, behind: [Option<GalleryStackPicture>; 2]) -> GalleryStackSpec<'static> {
     GalleryStackSpec {
-        key: ctk::hash_key(("gallery-stack", path, detail)),
+        id: GalleryCardId::from_raw(ctk::hash_key(("gallery-stack", path, detail)).max(1)).unwrap(),
         title: "Sketchbook",
         detail,
         a11y_label: "Sketchbook",
@@ -151,13 +152,14 @@ impl Bar {
             .path
             .iter()
             .enumerate()
-            .map(|(index, &(label, link))| Crumb { label, link, actionable: !(self.plain_place && index == 0) })
+            .map(|(index, &(label, link))| Crumb { id: index as u64, label, link, actionable: !(self.plain_place && index == 0) })
             .collect();
         let pool = StableTransformPool::new();
         let folder_labels: Vec<String> = (1..=self.sidebar_folders)
             .map(|i| if i == 1 { "Studies".to_owned() } else { format!("Issue {i:02}") })
             .collect();
-        let row = |label, subtitle, count, active, unavailable, depth| GallerySidebarItemSpec {
+        let row = |id, label, subtitle, count, active, unavailable, depth| GallerySidebarItemSpec {
+            id,
             label,
             subtitle,
             count,
@@ -171,20 +173,22 @@ impl Bar {
         };
         let mut sidebar_items = vec![GallerySidebarItemSpec {
             expanded: Some(self.sidebar_expanded),
-            ..row("Capy Canvas", Some("Documents on this device"), Some(24), true, false, 0)
+            ..row(0, "Capy Canvas", Some("Documents on this device"), Some(24), true, false, 0)
         }];
-        sidebar_items.extend(folder_labels.iter().map(|label| row(label.as_str(), None, Some(4), false, false, 1)));
+        sidebar_items.extend(folder_labels.iter().enumerate().map(|(i, label)| row((i + 1) as u64, label.as_str(), None, Some(4), false, false, 1)));
+        let next_id = (self.sidebar_folders + 1) as u64;
         sidebar_items.extend([
-            row("Old sketches", Some("Not connected"), None, false, true, 0),
-            GallerySidebarItemSpec { is_add: true, ..row("Add folder", None, None, false, false, 0) },
-            GallerySidebarItemSpec { is_trash: true, ..row("Recently deleted", None, Some(3), false, false, 0) },
+            row(next_id, "Old sketches", Some("Not connected"), None, false, true, 0),
+            GallerySidebarItemSpec { is_add: true, ..row(next_id + 1, "Add folder", None, None, false, false, 0) },
+            GallerySidebarItemSpec { is_trash: true, ..row(next_id + 2, "Recently deleted", None, Some(3), false, false, 0) },
         ]);
         let drawing = |key, preview_texture| GalleryDrawingSpec {
-            key,
+            id: GalleryCardId::from_raw(key),
             title: "Harbor study",
             detail: "2,400 × 1,600",
             a11y_label: "Harbor study",
             preview_texture,
+            paper_color: None,
             aspect_ratio: Some(1.5),
             open: false,
             in_fallback: false,
@@ -195,11 +199,16 @@ impl Bar {
         };
         let items: Vec<GalleryItemSpec<'_>> = match self.grid {
             Grid::Drawings => (0..4u64).map(|i| GalleryItemSpec::Drawing(drawing(i + 1, None))).collect(),
+            Grid::Saving => vec![GalleryItemSpec::Saving(GalleryDrawingSpec {
+                paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+                open: true,
+                ..drawing(7, None)
+            })],
             Grid::Tiles => tiles_folders().into_iter().map(GalleryItemSpec::Stack).chain([
                 GalleryItemSpec::Drawing(drawing(101, Some(13))),
                 GalleryItemSpec::Drawing(drawing(102, None)),
                 GalleryItemSpec::Importable(GalleryImportableSpec {
-                    key: 201,
+                    id: GalleryCardId::from_raw(201),
                     title: "Harbour at dusk.png",
                     badge: "PNG",
                     a11y_label: "Harbour at dusk.png",
@@ -208,7 +217,7 @@ impl Bar {
                     aspect_ratio: Some(1.5),
                 }),
                 GalleryItemSpec::Importable(GalleryImportableSpec {
-                    key: 202,
+                    id: GalleryCardId::from_raw(202),
                     title: "Poster.psd",
                     badge: "PSD",
                     a11y_label: "Poster.psd",
@@ -792,14 +801,15 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
         restore: "Restore".into(),
         close: "Close".into(),
     };
-    let crumbs = [Crumb { label: "Capy Canvas", link: false, actionable: true }];
+    let crumbs = [Crumb { id: 0, label: "Capy Canvas", link: false, actionable: true }];
     let items = [
         GalleryItemSpec::Drawing(GalleryDrawingSpec {
-            key: 301,
+            id: GalleryCardId::from_raw(301),
             title: "Harbor study",
             detail: "2,400 × 1,600",
             a11y_label: "Harbor study",
             preview_texture: None,
+            paper_color: None,
             aspect_ratio: Some(1.5),
             open: false,
             in_fallback: false,
@@ -1996,22 +2006,22 @@ fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_
     let viewport = [1280.0_f32, 720.0_f32];
     let items = [
         GalleryItemSpec::Drawing(GalleryDrawingSpec {
-            key: 11, title: "Alpha", detail: "1,000 × 1,000", a11y_label: "Alpha",
-            preview_texture: Some(501), aspect_ratio: Some(1.0), open: true, in_fallback: false,
+            id: GalleryCardId::from_raw(11), title: "Alpha", detail: "1,000 × 1,000", a11y_label: "Alpha",
+            preview_texture: Some(501), paper_color: None, aspect_ratio: Some(1.0), open: true, in_fallback: false,
             cloud: CloudState::Local, selected: true, has_import_notes: true, importing: false,
         }),
         GalleryItemSpec::Stack(GalleryStackSpec {
-            key: 22, title: "Folder", detail: "2 drawings", a11y_label: "Folder", path: "Folder",
+            id: GalleryCardId::from_raw(22).unwrap(), title: "Folder", detail: "2 drawings", a11y_label: "Folder", path: "Folder",
             cover: Some(picture(Some(502), Some(1.0))), behind: [Some(picture(Some(503), Some(1.0))), None],
             has_open: true, in_fallback: false, selected: false,
         }),
         GalleryItemSpec::Importable(GalleryImportableSpec {
-            key: 33, title: "Photo.png", badge: "PNG", a11y_label: "Photo.png",
+            id: GalleryCardId::from_raw(33), title: "Photo.png", badge: "PNG", a11y_label: "Photo.png",
             icon: "layer-image-symbolic", preview_texture: Some(504), aspect_ratio: Some(1.0),
         }),
     ];
     let wc = WindowControlLabels { minimize: "Min".into(), maximize: "Max".into(), restore: "Res".into(), close: "Close".into() };
-    let crumbs = [Crumb { label: "Capy", link: false, actionable: false }];
+    let crumbs = [Crumb { id: 0, label: "Capy", link: false, actionable: false }];
     let pool = StableTransformPool::new();
     let content = GalleryScreenContent {
         viewport, safe_area: EdgeInsets::default(), keyboard_height: 0.0, phone: false, rtl: false,
@@ -2224,4 +2234,28 @@ fn phone_root_capy_title_is_one_capy_button_while_desktop_title_stays_window_dra
             assert!(assembly.hits.caption_at(title_pt, &[], None), "desktop rtl={rtl}: title keeps window-drag behaviour");
         }
     }
+}
+
+#[test]
+fn saving_tile_paints_actual_paper_color_in_dark_theme_with_no_controls_hits_or_a11y() {
+    let theme = CapyTheme::dark_default();
+    let white = [1.0_f32, 1.0, 1.0, 1.0];
+    let bar = Bar { grid: Grid::Saving, ..Bar::desktop(1280.0, &[("Capy Canvas", false)]) };
+    let (mounted, assembly, a11y) = bar.mount_scene_a11y(&theme);
+    let preview = mounted.item_rects[0].2;
+    let has_white = assembly.list.commands.iter().any(|cmd| {
+        matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. } if *fill == white && (rect.width - preview.width).abs() < 1.0)
+    });
+    assert!(has_white, "Saving tile must paint white paper in dark theme");
+    let has_open_badge = assembly.list.commands.iter().any(|cmd| {
+        matches!(cmd, DrawCmd::TextRun(run) if run.text.as_ref() == "Open")
+    });
+    assert!(!has_open_badge, "Saving tile must not paint an Open badge");
+    let item_node = GalleryPart::Item(GalleryCardId::from_raw(7).unwrap()).node();
+    assert!(a11y.nodes.iter().all(|(id, _)| *id != item_node), "Saving tile must declare no a11y node");
+    let hit = assembly.hits.hit_test([preview.x + preview.width * 0.5, preview.y + preview.height * 0.5]);
+    assert!(
+        hit.is_none_or(|(_, h, _)| h.part_key == GalleryPart::Background.key()),
+        "Saving tile preview must not register a tile hit: {hit:?}"
+    );
 }

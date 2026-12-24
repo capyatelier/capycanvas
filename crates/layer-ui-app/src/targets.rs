@@ -512,7 +512,11 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::GalleryImport => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::Import)).then_some(*r)),
         Q::GallerySelect => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::SelectToggle)).then_some(*r)),
         Q::GalleryBack => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::Back)).then_some(*r)),
-        Q::GalleryItem(index) => h.iter().find_map(|(r, x)| (p.gallery(*x) == Some(GalleryPart::Item(index))).then_some(*r)),
+        Q::GalleryItem(index) => {
+            let gallery = &layout.snapshot.as_deref()?.gallery;
+            let id = layer_ui_kit::components::gallery::GalleryCardId::for_actionable_item(gallery, gallery.items.get(index)?)?;
+            h.iter().find_map(|(r, x)| (p.gallery(*x) == Some(GalleryPart::Item(id))).then_some(*r))
+        }
         Q::GalleryRenameField => h.iter().find_map(|(r, x)| (p.gallery(*x) == Some(GalleryPart::RenameField)).then_some(*r)),
     }
 }

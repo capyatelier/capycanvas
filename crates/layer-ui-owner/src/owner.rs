@@ -103,6 +103,9 @@ enum SnapshotSource {
     CanvasFrame { external_regions: u32 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapPublish { Canvas, ShowOpened, Caller }
+
 fn classify_snapshot_delivery(
     regions: u32,
     source: SnapshotSource,
@@ -1230,6 +1233,7 @@ fn has_pending_document_request_in<R: CanvasRenderer>(session: &UiSession<R>) ->
         .any(|req| matches!(req.kind, layer_ui::HostRequestKind::Document { .. }))
 }
 
+#[cfg(test)]
 fn close_drawing_tab_with<R: CanvasRenderer>(
     tabs: &mut DrawingTabStore<R>,
     session: &mut Box<UiSession<R>>,
@@ -1767,12 +1771,6 @@ impl OwnerRuntime {
         let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
     }
 
-    fn publish_canvas_tab_swap(&mut self) {
-        if self.awaiting_document_frame.is_some() && !self.gallery.is_gallery_screen() && !self.gallery.awaits_launch_drawing() {
-            self.publish_gallery_transition_now();
-        }
-    }
-
     fn workspace_presentation_stale(&self) -> bool {
         let Some(view) = self.workspaces.as_ref().map(|workspace| &workspace.view) else { return false };
         self.snapshot.workspace_manager.as_deref() != Some(view).filter(|view| view.presented())
@@ -2142,47 +2140,18 @@ impl OwnerRuntime {
     }
 
     fn close_drawing_tab(&mut self, target_id: &str) -> Result<(), String> {
-        let close_open = self.close_state == WindowCloseState::Open;
-        let geom = self.geometry();
-        let env = WorkerSpawnEnv {
-            loop_host: &self.loop_host,
-            services: &self.services,
-            parent: &self.parent,
-            surface_lease: &self.surface_lease,
-            wake: &self.wake,
-            chrome: &self.shared.composed_chrome,
-            localization: &self.localization,
-            recorder: &self.recorder,
-            comp_tx: &self.comp_tx,
-            ui_tx: &self.ui_tx,
-            host_textures: &self.host_textures,
-            #[cfg(any(test, feature = "test-support"))]
-            all_stats: &self.all_stats,
-        };
-        let intent = self.canvas_switch_intent();
-        let Some((switched, change)) = close_drawing_tab_with(
-            &mut self.drawing_tabs,
-            &mut self.session,
-            target_id,
-            close_open,
-            |tabs, session, tid| {
-                tabs.select_tab(
-                    session,
-                    tid,
-                    |active, color| {
-                        let retired = retire_session_for_switch(active, intent);
-                        env.spawn(color, retired)
-                    },
-                    |incoming, prev| configure_incoming_session(incoming, prev, geom),
-                )
-            },
-        )? else {
+        let Some(id) = parse_tab_id(target_id) else { return Ok(()); };
+        if self.close_state != WindowCloseState::Open
+            || !self.drawing_tabs.order().contains(&id)
+            || has_pending_document_request_in(&self.session)
+        {
             return Ok(());
-        };
-        if switched {
-            self.finish_active_session_swap()?;
-            self.publish_canvas_tab_swap();
         }
+        if self.drawing_tabs.selected() != id {
+            self.select_drawing_tab_without_flush(target_id)?;
+            if self.drawing_tabs.selected() != id { return Ok(()); }
+        }
+        let change = self.session.request_document_close()?;
         self.publish_snapshot(change, SnapshotSource::Action);
         self.service_document_close();
         Ok(())
@@ -2562,7 +2531,7 @@ impl OwnerRuntime {
             return;
         }
         match layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone()) {
-            Ok(doc) => match self.adopt_project(doc, None, true) {
+            Ok(doc) => match self.adopt_project(doc, None, true, SwapPublish::Canvas) {
                 Ok(_) => self.take_recovered_tab(closing, false),
                 Err(error) => {
                     self.publish_document_close_reset();
@@ -3131,7 +3100,7 @@ impl OwnerRuntime {
         self.apply_live_edit_dab_change(change);
     }
 
-    fn finish_active_session_swap(&mut self) -> Result<(), String> {
+    fn finish_active_session_swap(&mut self, publish: SwapPublish) -> Result<(), String> {
         self.live_edit_dabs.reset_session();
         self.navigator.shown = None;
         self.navigator.forwarded = (0, 0);
@@ -3158,7 +3127,7 @@ impl OwnerRuntime {
         self.batch_accepted_ns = 0;
         self.needs_present = true;
         self.waiting_for_worker = false;
-        self.prepare_startup()?;
+        let startup = self.prepare_startup();
         let full_change = UiChange {
             revision: self.session.state().revision,
             regions: layer_ui::regions::ALL,
@@ -3175,16 +3144,24 @@ impl OwnerRuntime {
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
         let _ = self.sync_host_measurements();
-        if self.configured_geometry {
+        let publish_now = (publish == SwapPublish::ShowOpened && self.gallery.is_enabled())
+            || ((publish == SwapPublish::Canvas || startup.is_err()) && !self.gallery.is_gallery_screen() && !self.gallery.awaits_launch_drawing());
+        if self.configured_geometry && (startup.is_ok() || publish_now) {
             self.set_awaiting_document_frame(Some(self.session.engine().metrics().frames));
         } else {
             self.set_awaiting_document_frame(None);
-            self.sync_window_title();
-            let arc = Arc::new(self.snapshot.clone());
-            self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
-            let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+            if !self.configured_geometry {
+                self.sync_window_title();
+                let arc = Arc::new(self.snapshot.clone());
+                self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
+                let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+            }
         }
-        Ok(())
+        if publish_now {
+            if self.gallery.is_enabled() { self.show_opened_drawing(); }
+            else if self.awaiting_document_frame.is_some() { self.publish_gallery_transition_now(); }
+        }
+        startup
     }
 
     fn adopt_project(
@@ -3192,6 +3169,7 @@ impl OwnerRuntime {
         project: layer_core::Document,
         location: Option<DocumentLocation>,
         startup_drawing: bool,
+        publish: SwapPublish,
     ) -> Result<[u32; 2], String> {
         let canvas_size = project.composition().size;
         let color = project.composition().color;
@@ -3225,19 +3203,13 @@ impl OwnerRuntime {
             self.clear_gallery_tab_state(previous_selected);
             self.requests.forget_file(previous_selected);
         }
-        self.finish_active_session_swap()?;
+        self.finish_active_session_swap(publish)?;
         Ok(canvas_size)
     }
 
-    fn select_drawing_tab(&mut self, target_id: &str) -> Result<(), String> {
-        self.select_drawing_tab_inner(target_id, true)
-    }
-
-    pub(super) fn select_drawing_tab_without_flush(&mut self, target_id: &str) -> Result<(), String> {
-        self.select_drawing_tab_inner(target_id, false)
-    }
-
-    fn select_drawing_tab_inner(&mut self, target_id: &str, flush_outgoing: bool) -> Result<(), String> {
+    fn select_drawing_tab(&mut self, target_id: &str) -> Result<(), String> { self.select_drawing_tab_inner(target_id, true, SwapPublish::Canvas) }
+    pub(super) fn select_drawing_tab_without_flush(&mut self, target_id: &str) -> Result<(), String> { self.select_drawing_tab_inner(target_id, false, SwapPublish::Canvas) }
+    pub(super) fn select_drawing_tab_inner(&mut self, target_id: &str, flush_outgoing: bool, publish: SwapPublish) -> Result<(), String> {
         let outgoing = self.drawing_tabs.selected();
         let intent = self.canvas_switch_intent();
         let geom = self.geometry();
@@ -3269,18 +3241,17 @@ impl OwnerRuntime {
             if flush_outgoing {
                 self.flush_outgoing_gallery_tab(outgoing);
             }
-            self.finish_active_session_swap()?;
-            self.publish_canvas_tab_swap();
+            self.finish_active_session_swap(publish)?;
         }
         Ok(())
     }
 
     fn close_active_tab(&mut self) -> Result<(), String> {
         let intent = self.canvas_switch_intent();
-        self.close_active_tab_inner(true, intent)
+        self.close_active_tab_inner(true, intent, SwapPublish::Canvas)
     }
 
-    fn close_active_tab_inner(&mut self, flush_gallery: bool, intent: CanvasSwitchIntent) -> Result<(), String> {
+    fn close_active_tab_inner(&mut self, flush_gallery: bool, intent: CanvasSwitchIntent, publish: SwapPublish) -> Result<(), String> {
         let discarded = self.session.discard_filter_trial();
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
@@ -3318,8 +3289,7 @@ impl OwnerRuntime {
         )?;
         if closed {
             self.requests.forget_file(closing);
-            self.finish_active_session_swap()?;
-            self.publish_canvas_tab_swap();
+            self.finish_active_session_swap(publish)?;
             if keep_recovery {
                 self.checkpoint_recovery_soon();
             } else {
@@ -3337,15 +3307,19 @@ impl OwnerRuntime {
             CanvasSwitchIntent::SameDocument
         };
         let retired = self.retire_for_switch(intent);
-        let renderer = self.spawn_worker_for_color(color, retired)?;
+        let mut renderer = self.spawn_worker_for_color(color, retired)?;
+        renderer.finish_startup_catalog()?;
+        renderer.geometry = Some(self.geometry());
+        renderer.present_frames = true;
         let (_, replaced) = self.session.replace_renderer(renderer)?;
         self.session.defer_publication(replaced);
         self.canvas_stopped = false;
-        self.session.renderer_mut().finish_startup_catalog()?;
-        self.session.renderer_mut().geometry = Some(self.geometry());
-        self.session.renderer_mut().present_frames = true;
         self.session.set_host_error(None);
-        self.finish_active_session_swap()
+        let res = self.finish_active_session_swap(SwapPublish::Caller);
+        if self.gallery.is_canvas_idle() {
+            self.set_awaiting_document_frame(None);
+        }
+        res
     }
 
     fn query(&self) -> OwnerQuery {
@@ -4509,7 +4483,8 @@ impl OwnerLoopState {
                     let import = matches!(source, Some(layer_ui::ImportSource::Master | layer_ui::ImportSource::Photo))
                         && self.rt.gallery.is_enabled() && self.rt.requests.platform().capabilities().saves_download;
                     let (location, fingerprint) = if import { (None, None) } else { (location, fingerprint) };
-                    let size = self.rt.adopt_project(project, location.clone(), false)?;
+                    let caller_publishes = self.rt.gallery.is_enabled() && (psd.is_some() || (origin.drawing_name().is_some() && location.is_none()) || import);
+                    let size = self.rt.adopt_project(project, location.clone(), false, if caller_publishes { SwapPublish::Caller } else { SwapPublish::ShowOpened })?;
                     if let Some(psd) = psd {
                         let stem = psd.source_name.rsplit_once('.').map_or(psd.source_name.as_str(), |(stem, _)| stem);
                         self.rt.session.name_new_drawing(stem);
@@ -4532,8 +4507,6 @@ impl OwnerLoopState {
                             }
                             if import {
                                 self.rt.on_pending_import_adopted_gallery(None);
-                            } else {
-                                self.rt.show_opened_drawing();
                             }
                         }
                         psd_change = self.rt.maybe_open_gallery_import_report(false);
@@ -4673,11 +4646,7 @@ impl OwnerLoopState {
             }
             #[cfg(any(test, feature = "bench"))]
             OwnerMsg::OpenProject(project, reply) => {
-                let res = self.rt.adopt_project(*project, None, false);
-                if res.is_ok() {
-                    self.rt.show_opened_drawing();
-                }
-                let _ = reply.send(res);
+                let _ = reply.send(self.rt.adopt_project(*project, None, false, SwapPublish::ShowOpened));
                 *immediate_expedite = true;
             }
             OwnerMsg::Contact { .. } | OwnerMsg::PenSurfaceContact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Shutdown => {}
@@ -15562,6 +15531,27 @@ mod tests {
             android(&mut owner, &mut router, ACTION_CANCEL, 0, &[(11, TOOL_TYPE_FINGER, [540.0, 440.0], t0 + 340 * ms)]);
             assert_eq!(owner.session().state().camera.view(), repl_moved.view(), "cancel after replacement baseline restores to replacement baseline");
         }
+    }
+
+    #[test]
+    fn a_drawing_opened_without_the_gallery_is_published_once_its_canvas_draws() {
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1280, 800], None);
+        owner.report_launch_presented();
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none() && owner.runtime().shared.model.snapshot.load().is_some()));
+        assert!(!owner.runtime().gallery.is_enabled());
+        let shows_opened = |owner: &super::fixture::OwnerFixture| owner.runtime().shared.model.snapshot.load().as_ref().as_ref()
+            .is_some_and(|snap| snap.document.layers.iter().any(|layer| layer.label == "Opened ink"));
+        owner.set_hold_presented(true);
+        let names = layer_core::DocumentNames { paint: "Opened ink".into(), paper: "Paper".into() };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        owner.send(OwnerMsg::OpenProject(Box::new(layer_core::Document::new(layer_core::PortableId::random(), 400, 300, names)), reply_tx));
+        owner.deliver();
+        assert_eq!(reply_rx.recv().unwrap(), Ok([400, 300]));
+        for _ in 0..8 { owner.turn(); }
+        assert!(owner.runtime().awaiting_document_frame.is_some(), "the opened drawing's first frame is still pending");
+        assert!(!shows_opened(&owner), "commands reach the opened drawing only once its canvas can serve them");
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none() && shows_opened(owner)));
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use accesskit::{Action, ActionRequest};
 use layer_ui::GalleryKey;
 use ctk::text_edit::{
-    ImeEvent, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE, KeyPress,
+    ImeEvent, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_PAGE_DOWN,
+    KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE, KeyPress,
 };
 use ctk::widget::ScrollbarTrack;
 use ctk::{
@@ -20,10 +21,10 @@ use layer_ui::gallery::{
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, Platform, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
-    GalleryArrangement, GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec,
+    GalleryArrangement, GalleryBannerSpec, GalleryCardId, GalleryDragGhostSpec, GalleryDrawingSpec,
     GalleryImportProgressSpec, GalleryImportableSpec, GalleryItemSpec, GalleryLayoutSpec, GalleryPart, GalleryRenameSpec,
     GalleryScreenContent, GallerySidebarItemSpec, GalleryStackPicture, GalleryStackSpec, TransitionHeroImages,
-    mount_gallery_screen, paint_transition_hero,
+    gallery_crumb_id, gallery_sidebar_id, mount_gallery_screen, paint_transition_hero,
 };
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui_kit::CAPY_METRICS;
@@ -109,7 +110,9 @@ fn slot_cell(spec: &GalleryLayoutSpec, scroll_offset_y: f32, slots: usize, pos: 
 }
 
 struct GalleryDrag {
-    reorder: ReorderDrag<usize>,
+    snapshot: Arc<GalleryView>,
+    reorder: ReorderDrag<GalleryCardId>,
+    moving: Vec<GalleryCardId>,
     arrangement: Arrangement,
 }
 
@@ -129,8 +132,7 @@ pub(crate) struct GalleryScreenComponent {
     layout: Option<(GalleryLayoutSpec, f32)>,
     drop_target: Option<usize>,
     sidebar_drop_target: Option<usize>,
-    focused_index: Option<usize>,
-    item_rects: Vec<(usize, Rect, Rect)>,
+    item_rects: Vec<(GalleryCardId, Rect, Rect)>,
     bar_parts: Vec<(GalleryPart, Rect)>,
     bottom_bar_parts: Vec<(GalleryPart, Rect)>,
     sidebar_parts: Vec<(GalleryPart, Rect)>,
@@ -152,7 +154,6 @@ impl Default for GalleryScreenComponent {
             layout: None,
             drop_target: None,
             sidebar_drop_target: None,
-            focused_index: None,
             item_rects: Vec::new(),
             bar_parts: Vec::new(),
             bottom_bar_parts: Vec::new(),
@@ -168,7 +169,8 @@ impl Default for GalleryScreenComponent {
 }
 
 fn tile_pickup(gallery: &GalleryView, part: GalleryPart) -> Option<Pickup> {
-    let GalleryPart::Item(index) = part else { return None };
+    let GalleryPart::Item(card_id) = part else { return None };
+    let index = card_id.find_actionable(gallery)?;
     let moves = !matches!(gallery.route, GalleryRoute::Trash) && gallery.items.get(index).and_then(GalleryItem::key).is_some();
     moves.then_some(if gallery.select_mode { Pickup::Immediate } else { Pickup::Hold })
 }
@@ -283,14 +285,15 @@ pub(crate) fn holds_from_mouse(gallery: &GalleryView, part: GalleryPart) -> bool
 }
 
 fn hold_selects(gallery: &GalleryView, part: GalleryPart) -> Option<GalleryItemKey> {
-    let (GalleryPart::Item(index) | GalleryPart::ItemTitle(index)) = part else { return None };
+    let (GalleryPart::Item(card_id) | GalleryPart::ItemTitle(card_id)) = part else { return None };
     if gallery.select_mode {
         return None;
     }
+    let index = card_id.find_actionable(gallery)?;
     match gallery.items.get(index)? {
         GalleryItem::Drawing(d) => Some(GalleryItemKey::Drawing { target: d.id.clone() }),
         GalleryItem::Stack(s) => Some(GalleryItemKey::Folder { name: s.path.clone() }),
-        GalleryItem::Importable(_) => None,
+        GalleryItem::Saving(_) | GalleryItem::Importable(_) => None,
     }
 }
 
@@ -397,8 +400,9 @@ pub(crate) fn sync_rename(state: &mut HostState, gallery: &GalleryView, scale: f
 pub(crate) struct ActiveGalleryFlight {
     pub(crate) serial: Option<u64>, pub(crate) dispatch_seq: Option<u64>,
     pub(crate) direction: layer_ui::gallery::GalleryFlightDirection, pub(crate) phase: layer_ui::gallery::GalleryFlightPhase,
-    pub(crate) key: Option<DrawingKey>, pub(crate) first_slot: bool, pub(crate) presented: Option<(u64, [f32; 4])>,
-    pub(crate) whole: Option<u64>, pub(crate) capture_pending: bool, pub(crate) clean_fallback: bool,
+    pub(crate) target: layer_ui::gallery::GalleryFlightTarget, pub(crate) instance: Option<u64>, pub(crate) settled: bool,
+    pub(crate) presented: Option<(u64, [f32; 4])>,
+    pub(crate) whole: Option<u64>, pub(crate) capture_pending: bool, pub(crate) clean_fallback: bool, pub(crate) reduced: bool,
     pub(crate) canvas_size: Option<[u32; 2]>, pub(crate) paper_color: Option<[f32; 4]>,
     pub(crate) canvas_bounds: layer_ui_kit::components::gallery::CanvasHeroBounds,
     pub(crate) doc_aspect: Option<f32>, pub(crate) retain_gen: u64,
@@ -408,13 +412,18 @@ impl ActiveGalleryFlight {
     pub(crate) const fn new(
         direction: layer_ui::gallery::GalleryFlightDirection,
         phase: layer_ui::gallery::GalleryFlightPhase,
-        key: Option<DrawingKey>,
+        target: layer_ui::gallery::GalleryFlightTarget,
         canvas_bounds: layer_ui_kit::components::gallery::CanvasHeroBounds,
     ) -> Self {
         Self {
-            serial: None, dispatch_seq: None, direction, phase, key, first_slot: false, presented: None, whole: None,
-            capture_pending: false, clean_fallback: false, canvas_size: None, paper_color: None, canvas_bounds, doc_aspect: None, retain_gen: 0,
+            serial: None, dispatch_seq: None, direction, phase, target, instance: None, settled: false, presented: None, whole: None,
+            capture_pending: false, clean_fallback: false, reduced: false, canvas_size: None, paper_color: None, canvas_bounds, doc_aspect: None, retain_gen: 0,
         }
+    }
+
+    pub(crate) const fn key(&self) -> Option<DrawingKey> { self.target.key() }
+    pub(crate) const fn as_visual(self) -> crate::scene::FlightVisual {
+        crate::scene::FlightVisual { direction: self.direction, serial: self.serial, dispatch_seq: self.dispatch_seq, phase: self.phase, target: self.target, settled: self.settled }
     }
 
     pub(crate) fn retain_gen_for(presented: bool, whole: bool, pinned: bool, texture_gen: u64) -> u64 {
@@ -428,9 +437,10 @@ fn tile_picture(state: &HostState, gallery: &GalleryView, id: &GalleryRef, stamp
         let entry = if track { state.gallery_thumbs.get(&tk) } else { state.gallery_thumbs.peek(&tk) };
         entry.filter(|(s, ..)| *s == hash_key(stamp))
     }).flatten();
-    let live = gallery.key_for(id).and_then(|k| gallery.live_texture(k).or_else(|| gallery.borrowed_whole(k)));
-    let pinned = (live.is_none() && !id.is_pending()).then(|| GalleryThumb { id: id.clone(), modified_ms: stamp.0, bytes: stamp.1 });
-    (live.or_else(|| thumb.map(|(_, tex, _)| *tex)), size.or_else(|| thumb.map(|(_, _, sz)| *sz)), pinned)
+    let key = gallery.key_for(id);
+    let (live, borrowed, thumb_tex) = (key.and_then(|k| gallery.live_texture(k)), key.and_then(|k| gallery.borrowed_whole(k)), thumb.map(|(_, tex, _)| *tex));
+    let pinned = (live.is_none() && (thumb_tex.is_some() || borrowed.is_none()) && !id.is_pending()).then(|| GalleryThumb { id: id.clone(), modified_ms: stamp.0, bytes: stamp.1 });
+    (live.or(thumb_tex).or(borrowed), size.or_else(|| thumb.map(|(_, _, sz)| *sz)), pinned)
 }
 
 fn picture(state: &HostState, gallery: &GalleryView, id: &GalleryRef, stamp: (u64, u64), size: Option<[u32; 2]>) -> GalleryStackPicture {
@@ -439,14 +449,12 @@ fn picture(state: &HostState, gallery: &GalleryView, id: &GalleryRef, stamp: (u6
 }
 
 pub(crate) fn item_picture(state: &HostState, gallery: &GalleryView, key: DrawingKey, track: bool) -> (Option<u64>, Option<[u32; 2]>, Option<GalleryThumb>) {
-    gallery.items.iter().find_map(|item| match item {
-        GalleryItem::Drawing(d) if gallery.key_for(&d.id) == Some(key) => {
-            Some(tile_picture(state, gallery, &d.id, (d.modified_ms, d.bytes), d.canvas_size, track))
-        }
-        GalleryItem::Importable(f) if gallery.key_for(&f.id) == Some(key) => {
-            Some(tile_picture(state, gallery, &f.id, (f.modified_ms, f.bytes), f.preview_size, track))
-        }
-        _ => None,
+    gallery.items.iter().find_map(|item| {
+        let (id, size) = item.picture()?;
+        (gallery.key_for(id) == Some(key)).then(|| {
+            let bytes = match item { GalleryItem::Drawing(d) => d.bytes, GalleryItem::Importable(f) => f.bytes, _ => 0 };
+            tile_picture(state, gallery, id, (item.modified_ms(), bytes), size, track)
+        })
     }).unwrap_or_else(|| (gallery.live_texture(key).or_else(|| gallery.borrowed_whole(key)), None, None))
 }
 
@@ -455,19 +463,19 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
     let Some(item) = snap.gallery.items.iter().find(|item| item.picture().is_some_and(|(id, _)| id == target)) else { return };
     let Some(key) = snap.gallery.key_for(target) else { return };
     let (pic_tex, canvas_size, pic_thumb) = item_picture(state, &snap.gallery, key, false);
-    let reversing = state.screen_switch.has_layout_motion() && state.screen_switch.hero_key() == Some(key.get());
+    let reversing = state.screen_switch.has_layout_motion() && state.gallery_flight.is_some_and(|p| !p.settled && p.direction == layer_ui::gallery::GalleryFlightDirection::Close && p.key() == Some(key));
     let (presented, whole, retain_gen, pinned_thumb) = if reversing && let Some(prev) = state.gallery_flight {
         (prev.presented, prev.whole, prev.retain_gen, state.gallery_flight_thumb.clone())
     } else {
-        let rgen = if pic_tex.is_some() && pic_thumb.is_none() { snap.gallery.texture_gen } else { 0 };
-        (None, pic_tex, rgen, pic_thumb)
+        (None, pic_tex, ActiveGalleryFlight::retain_gen_for(false, pic_tex.is_some(), pic_thumb.is_some(), snap.gallery.texture_gen), pic_thumb)
     };
     let doc_aspect = canvas_size.filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32);
     let placeholder = layer_ui_kit::components::gallery::CanvasHeroBounds { clip_rect: Rect::from_size(state.last_viewport), paper_rect: None, rotated_paper: None };
+    state.retire_gallery_flight_serial();
     state.gallery_flight_thumb = pinned_thumb;
     state.gallery_flight = Some(ActiveGalleryFlight {
         dispatch_seq: Some(dispatch_seq), presented, whole, canvas_size, doc_aspect, retain_gen,
-        ..ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Open, layer_ui::gallery::GalleryFlightPhase::Pending, Some(key), placeholder)
+        ..ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Open, layer_ui::gallery::GalleryFlightPhase::Pending, layer_ui::gallery::GalleryFlightTarget::Card(key), placeholder)
     });
     let fallback = state.layout.resolved.is_none().then(|| snap.layout_input.resolve(state.last_viewport));
     let resolved = state.layout.resolved.as_deref().or(fallback.as_ref());
@@ -496,6 +504,7 @@ fn item_a11y_label(item: &GalleryItem, detail: &str, loc: &Localizer) -> String 
             }
             parts.join(", ")
         }
+        GalleryItem::Saving(saving) => saving.name.clone(),
         GalleryItem::Stack(stack) => {
             if detail.is_empty() {
                 stack.name.clone()
@@ -519,7 +528,7 @@ fn rename_index_for(gallery: &GalleryView) -> Option<usize> {
 fn find_drawing_ref(gallery: &GalleryView, index: usize) -> Option<&GalleryRef> {
     match gallery.items.get(index)? {
         GalleryItem::Drawing(d) => Some(&d.id),
-        GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
+        GalleryItem::Saving(_) | GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
     }
 }
 
@@ -560,6 +569,22 @@ fn action_update(action: GalleryAction) -> Update<AppIntent> {
 }
 
 impl GalleryScreenComponent {
+    fn sync_drag(&mut self, gallery: &Arc<GalleryView>) {
+        let Some(drag) = self.drag.as_mut() else { return };
+        if Arc::ptr_eq(&drag.snapshot, gallery) { return; }
+        let moving: Vec<usize> = drag.moving.iter().filter_map(|id| id.find_actionable(gallery)).collect();
+        if (drag.snapshot.select_mode && !gallery.select_mode) || drag.reorder.source().find_actionable(gallery).is_none() || moving.is_empty() {
+            (self.drag, self.drop_target, self.sidebar_drop_target) = (None, None, None);
+            return;
+        }
+        let mut next = Arrangement::lift(gallery, moving, 0, drag.arrangement.motion);
+        next.gap = drag.arrangement.gap.min(next.rest.len());
+        drag.arrangement = next;
+        drag.snapshot = Arc::clone(gallery);
+        (self.drop_target, self.sidebar_drop_target) = (None, None);
+        self.item_rects.clear();
+    }
+
     pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
         let ctx = inputs.current_frame();
         let f = ctx.frame();
@@ -570,6 +595,7 @@ impl GalleryScreenComponent {
         let loc = &snap.settings.localization;
         let phone = f.resolved.is_some_and(|r| r.phone.is_some());
         let rtl = f.chrome.rtl;
+        self.sync_drag(&snap.gallery);
         if let Some(drag) = self.drag.as_mut() {
             drag.settle(f.now_ns);
         }
@@ -583,6 +609,7 @@ impl GalleryScreenComponent {
                         loc.text(MessageId::GALLERY_IMPORT_TILE_PENDING).to_string()
                     }
                     GalleryItem::Drawing(d) => d.canvas_size.map(format_dimensions).unwrap_or_default(),
+                    GalleryItem::Saving(s) => s.canvas_size.map(format_dimensions).unwrap_or_default(),
                     GalleryItem::Stack(s) => gallery.files.folder_count(s, loc),
                     GalleryItem::Importable(file) => file.badge(),
                 };
@@ -591,6 +618,7 @@ impl GalleryScreenComponent {
             })
             .collect();
 
+        let scope = GalleryCardId::scope(gallery);
         let items: Vec<GalleryItemSpec<'_>> = gallery
             .items
             .iter()
@@ -599,11 +627,12 @@ impl GalleryScreenComponent {
                 GalleryItem::Drawing(d) => {
                     let key = gallery.key_for(&d.id);
                     GalleryItemSpec::Drawing(GalleryDrawingSpec {
-                        key: key.map_or(0, DrawingKey::get),
+                        id: key.map(|k| GalleryCardId::for_drawing(scope, k)),
                         title: &d.name,
                         detail,
                         a11y_label: a11y,
                         preview_texture: picture(state, gallery, &d.id, (d.modified_ms, d.bytes), d.canvas_size).texture,
+                        paper_color: key.and_then(|k| gallery.paper_color(k)),
                         aspect_ratio: d.canvas_size.and_then(aspect_of),
                         open: d.open_tab.is_some(),
                         in_fallback: d.on_this_device,
@@ -613,9 +642,14 @@ impl GalleryScreenComponent {
                         importing: d.importing,
                     })
                 }
+                GalleryItem::Saving(s) => GalleryItemSpec::Saving(GalleryDrawingSpec {
+                    id: Some(GalleryCardId::for_drawing(scope, s.key)), title: &s.name, detail, a11y_label: "", preview_texture: gallery.borrowed_whole(s.key),
+                    paper_color: gallery.paper_color(s.key), aspect_ratio: s.canvas_size.and_then(aspect_of),
+                    open: false, in_fallback: s.on_this_device, cloud: layer_ui::gallery::CloudState::Local, selected: false, has_import_notes: false, importing: false,
+                }),
                 GalleryItem::Stack(s) => {
                     GalleryItemSpec::Stack(GalleryStackSpec {
-                        key: hash_key(("gallery-stack", &s.path)),
+                        id: GalleryCardId::for_stack(scope, &s.path),
                         title: &s.name,
                         detail,
                         a11y_label: a11y,
@@ -630,10 +664,9 @@ impl GalleryScreenComponent {
                     })
                 }
                 GalleryItem::Importable(file) => {
-                    let key = gallery.key_for(&file.id);
                     let preview = picture(state, gallery, &file.id, (file.modified_ms, file.bytes), file.preview_size);
                     GalleryItemSpec::Importable(GalleryImportableSpec {
-                        key: key.map_or(0, DrawingKey::get),
+                        id: gallery.key_for(&file.id).map(|k| GalleryCardId::for_drawing(scope, k)),
                         title: file.file_name(),
                         badge: detail,
                         a11y_label: a11y,
@@ -678,6 +711,7 @@ impl GalleryScreenComponent {
             .iter()
             .enumerate()
             .map(|(index, segment)| Crumb {
+                id: gallery_crumb_id(gallery, index),
                 label: &segment.label,
                 link: segment.link.is_some(),
                 actionable: gallery.path_action(index, desktop).is_some(),
@@ -738,9 +772,8 @@ impl GalleryScreenComponent {
             })
         });
 
-        let drag_ghost = self.drag.as_ref().map(|drag| GalleryDragGhostSpec {
-            index: *drag.reorder.source(),
-            rect: drag.reorder.ghost(),
+        let drag_ghost = self.drag.as_ref().and_then(|drag| {
+            Some(GalleryDragGhostSpec { index: drag.reorder.source().find_actionable(gallery)?, rect: drag.reorder.ghost() })
         });
         if self.settling.as_ref().is_some_and(|(settled, _)| !Arc::ptr_eq(settled, &snap.gallery)) {
             self.settling = None;
@@ -765,6 +798,7 @@ impl GalleryScreenComponent {
             .iter()
             .zip(&disclosures)
             .map(|(entry, expanded)| GallerySidebarItemSpec {
+                id: gallery_sidebar_id(&entry.kind),
                 label: &entry.label,
                 subtitle: entry.subtitle.as_deref(),
                 count: entry.count,
@@ -861,7 +895,8 @@ impl GalleryScreenComponent {
             mount_gallery_screen(out, ComponentKey::Gallery, mount, &f.theme, &content)
         });
 
-        self.item_rects = mounted.item_rects.clone();
+        self.item_rects = mounted.item_rects.iter()
+            .filter_map(|&(index, cell, preview)| items.get(index).and_then(GalleryItemSpec::id).map(|id| (id, cell, preview))).collect();
         self.layout = Some((mounted.spec, mounted.scroll_scope.offset_y));
         self.bar_parts = mounted.bar_parts.clone();
         self.bottom_bar_parts = mounted.bottom_bar_parts.clone();
@@ -981,15 +1016,19 @@ impl GalleryScreenComponent {
     ) -> Option<Update<AppIntent>> {
         let snap = ctx.state().snapshot.clone()?;
         let gallery = &snap.gallery;
+        self.sync_drag(gallery);
         if Pickup::Immediate.lifts(event) {
-            let GalleryPart::Item(index) = part? else { return None };
-            if !tile_pickup(gallery, GalleryPart::Item(index)).is_some_and(|pickup| pickup.lifts(event)) {
+            let GalleryPart::Item(source) = part? else { return None };
+            let index = source.find_actionable(gallery)?;
+            if !tile_pickup(gallery, GalleryPart::Item(source)).is_some_and(|pickup| pickup.lifts(event)) {
                 return None;
             }
+            let moving_indices = self.moving_with(gallery, index);
+            let moving: Vec<GalleryCardId> = moving_indices.iter().filter_map(|&i| GalleryCardId::for_actionable_item(gallery, &gallery.items[i])).collect();
             self.motion += 1;
-            let arrangement = Arrangement::lift(gallery, self.moving_with(gallery, index), index, self.motion);
-            let cell = self.item_rects.iter().find(|(placed, _, _)| *placed == index).map_or(grab, |(_, cell, _)| *cell);
-            self.drag = Some(GalleryDrag { reorder: ReorderDrag::pickup(index, event, cell), arrangement });
+            let arrangement = Arrangement::lift(gallery, moving_indices, index, self.motion);
+            let cell = self.item_rects.iter().find(|(placed, _, _)| *placed == source).map_or(grab, |(_, cell, _)| *cell);
+            self.drag = Some(GalleryDrag { snapshot: Arc::clone(gallery), reorder: ReorderDrag::pickup(source, event, cell), moving, arrangement });
             self.settling = None;
             self.drop_target = None;
             return Some(Update::consumed().with_capture().with_rebuild());
@@ -1030,7 +1069,7 @@ impl GalleryScreenComponent {
                     && self.bar_parts.iter().any(|(part, rect)| {
                         let leaves = match part {
                             GalleryPart::Back => true,
-                            GalleryPart::Crumb(index) => gallery.path.get(*index).is_some_and(|s| s.link.is_some()),
+                            GalleryPart::Crumb(id) => find_crumb_index(gallery, *id).and_then(|i| gallery.path.get(i)).is_some_and(|s| s.link.is_some()),
                             _ => false,
                         };
                         leaves && rect.contains(pos)
@@ -1124,10 +1163,11 @@ impl GalleryScreenComponent {
 
     fn find_sidebar_drop_target(&self, gallery: &GalleryView, pos: [f32; 2]) -> Option<usize> {
         for &(part, rect) in &self.sidebar_parts {
-            let GalleryPart::SidebarEntry(idx) = part else { continue };
+            let GalleryPart::SidebarEntry(id) = part else { continue };
             if !rect.contains(pos) {
                 continue;
             }
+            let idx = find_sidebar_index(gallery, id)?;
             let entry = gallery.sidebar.get(idx)?;
             if !entry.unavailable
                 && matches!(entry.kind, GallerySidebarKind::Location { .. } | GallerySidebarKind::Folder { .. })
@@ -1146,7 +1186,8 @@ impl GalleryScreenComponent {
             return None;
         }
         let order = arrangement.order();
-        self.item_rects.iter().find_map(|&(index, cell, preview)| {
+        self.item_rects.iter().find_map(|&(card_id, cell, preview)| {
+            let index = card_id.find_actionable(gallery)?;
             let settled = spec.cell_rect_in_viewport(order.iter().position(|&placed| placed == index)?, offset);
             let preview = preview.translate(settled.x - cell.x, settled.y - cell.y);
             (!arrangement.moving.contains(&index)
@@ -1186,8 +1227,9 @@ impl GalleryScreenComponent {
                 ctx.state_mut().gallery_phone_sidebar_open = false;
                 action_update(GalleryAction::EnterTrash)
             }
-            GalleryPart::SidebarReconnect(idx) => {
+            GalleryPart::SidebarReconnect(id) => {
                 ctx.state_mut().gallery_phone_sidebar_open = false;
+                let Some(idx) = find_sidebar_index(gallery, id) else { return Update::consumed() };
                 if let Some(GallerySidebarKind::Location { folder: Some(folder), .. }) =
                     gallery.sidebar.get(idx).map(|e| &e.kind)
                 {
@@ -1196,7 +1238,8 @@ impl GalleryScreenComponent {
                     action_update(GalleryAction::ReconnectFolder)
                 }
             }
-            GalleryPart::SidebarEntry(idx) => {
+            GalleryPart::SidebarEntry(id) => {
+                let Some(idx) = find_sidebar_index(gallery, id) else { return Update::consumed() };
                 let disclosure = sidebar_disclosures(gallery, &ctx.state().gallery_sidebar_expanded).get(idx).copied().flatten();
                 if let (Some(entry), Some(open)) = (gallery.sidebar.get(idx), disclosure)
                     && let Some(key) = sidebar_key(&entry.kind)
@@ -1230,7 +1273,8 @@ impl GalleryScreenComponent {
                 }
             }
             GalleryPart::Back => action_update(GalleryAction::LeaveStack),
-            GalleryPart::Crumb(index) => {
+            GalleryPart::Crumb(id) => {
+                let Some(index) = find_crumb_index(gallery, id) else { return Update::consumed() };
                 let phone = ctx.state().layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
                 let desktop = desktop_gallery(snap.settings.platform, phone);
                 match gallery.path_action(index, desktop) {
@@ -1302,9 +1346,10 @@ impl GalleryScreenComponent {
             GalleryPart::BannerSecondary => self.dispatch_banner_action(gallery, 1),
             GalleryPart::BannerDismiss => action_update(GalleryAction::DismissNotice),
             GalleryPart::ImportCancel => action_update(GalleryAction::CancelImport),
-            GalleryPart::ItemTitle(index) => {
+            GalleryPart::ItemTitle(id) => {
+                let Some(index) = id.find_actionable(gallery) else { return Update::consumed() };
                 if gallery.select_mode || matches!(gallery.route, GalleryRoute::Trash) {
-                    return self.activate_item(gallery, index);
+                    return self.activate_item(gallery, index).with_focus(GalleryPart::Item(id).node());
                 }
                 match gallery.items.get(index) {
                     Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
@@ -1319,9 +1364,9 @@ impl GalleryScreenComponent {
                     _ => Update::consumed(),
                 }
             }
-            GalleryPart::Item(index) => {
-                self.focused_index = Some(index);
-                self.activate_item(gallery, index)
+            GalleryPart::Item(id) => {
+                let Some(index) = id.find_actionable(gallery) else { return Update::consumed() };
+                self.activate_item(gallery, index).with_focus(GalleryPart::Item(id).node())
             }
             _ => Update::consumed(),
         }
@@ -1369,6 +1414,7 @@ impl GalleryScreenComponent {
                     action_update(GalleryAction::OpenDrawing { target: d.id.clone() })
                 }
             }
+            GalleryItem::Saving(_) => Update::ignored(),
             GalleryItem::Stack(s) => {
                 if gallery.select_mode {
                     action_update(GalleryAction::ToggleSelectFolder { name: s.path.clone() })
@@ -1420,29 +1466,12 @@ impl GalleryScreenComponent {
                 Update::intent(MenuSource::Frozen(AppPopupKey::GalleryEmpty, Arc::new(menu)).open(anchor, opener))
                     .with_consumed(true)
             }
-            Some(GalleryPart::SidebarTrash) => {
-                let menu = snap.gallery.trash_context_menu(&snap.settings.localization);
+            Some(part @ (GalleryPart::SidebarTrash | GalleryPart::SidebarEntry(_))) => {
+                let node = part.node();
+                let Some(menu) = sidebar_context_menu(snap, node) else { return Update::ignored() };
                 let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
-                let opener = Some((hit.mount, Some(GalleryPart::SidebarTrash.node())));
-                Update::intent(MenuSource::Frozen(AppPopupKey::GallerySidebar { index: usize::MAX }, Arc::new(menu)).open(anchor, opener))
-                    .with_consumed(true)
-            }
-            Some(GalleryPart::SidebarEntry(index)) => {
-                let Some(entry) = snap.gallery.sidebar.get(index) else { return Update::ignored() };
-                let (platform, localization) = (snap.settings.platform, &snap.settings.localization);
-                let menu = match &entry.kind {
-                    GallerySidebarKind::Location { folder, removable } => {
-                        snap.gallery.location_context_menu(entry.label.clone(), folder.clone(), *removable, platform, localization)
-                    }
-                    GallerySidebarKind::Folder { folder, name } if *folder == snap.gallery.active_location => {
-                        let Some(menu) = snap.gallery.folder_menu(name, platform, localization) else { return Update::ignored() };
-                        menu
-                    }
-                    _ => return Update::ignored(),
-                };
-                let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
-                let opener = Some((hit.mount, Some(GalleryPart::SidebarEntry(index).node())));
-                Update::intent(MenuSource::Frozen(AppPopupKey::GallerySidebar { index }, Arc::new(menu)).open(anchor, opener))
+                let opener = Some((hit.mount, Some(node)));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GallerySidebar, Arc::new(menu)).open(anchor, opener))
                     .with_consumed(true)
             }
             Some(GalleryPart::NewDrawing) => {
@@ -1466,17 +1495,12 @@ impl GalleryScreenComponent {
                 Update::intent(MenuSource::Frozen(AppPopupKey::GalleryNew, Arc::new(menu)).open(anchor, opener))
                     .with_consumed(true)
             }
-            Some(GalleryPart::Item(index) | GalleryPart::ItemTitle(index)) => {
-                let Some(menu) = snap
-                    .gallery
-                    .item_context_menu(index, snap.settings.platform, &snap.settings.localization)
-                else {
-                    return Update::ignored();
-                };
+            Some(GalleryPart::Item(id) | GalleryPart::ItemTitle(id)) => {
+                let Some(index) = id.find_actionable(&snap.gallery) else { return Update::ignored() };
+                let Some(menu) = snap.gallery.item_context_menu(index, snap.settings.platform, &snap.settings.localization) else { return Update::ignored() };
                 let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
-                let opener = Some((hit.mount, Some(GalleryPart::Item(index).node())));
-                Update::intent(MenuSource::Frozen(AppPopupKey::GalleryItem { index }, Arc::new(menu)).open(anchor, opener))
-                    .with_consumed(true)
+                let opener = Some((hit.mount, Some(GalleryPart::Item(id).node())));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GalleryItem, Arc::new(menu)).open(anchor, opener)).with_consumed(true)
             }
             _ => Update::ignored(),
         }
@@ -1529,16 +1553,25 @@ impl GalleryScreenComponent {
             let width = SidebarResize::stepped(ctx.state().gallery_sidebar_width, rtl, spec.viewport.width, toward);
             return Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_rebuild();
         }
-        let current = self.focused_item_index(ctx, gallery.items.len());
-        if let Some(next) = grid_nav(
-            current.unwrap_or(0),
-            gallery.items.len(),
-            self.grid_cols,
-            rtl,
-            key,
-        ) {
-            self.focused_index = Some(next);
-            let mut out = Update::consumed().with_focus(GalleryPart::Item(next).node()).with_rebuild();
+        let current = self.focused_item_index(ctx, gallery);
+        let ok = |idx: &usize| !matches!(gallery.items.get(*idx), Some(GalleryItem::Saving(_)));
+        let next = grid_nav(current.unwrap_or(0), gallery.items.len(), self.grid_cols, rtl, key).and_then(|mut cur| {
+            if ok(&cur) { return Some(cur); }
+            match key.keysym {
+                KEYSYM_HOME | KEYSYM_PAGE_UP => (cur..gallery.items.len()).find(ok),
+                KEYSYM_END | KEYSYM_PAGE_DOWN => (0..=cur).rev().find(ok),
+                _ => loop {
+                    let nxt = grid_nav(cur, gallery.items.len(), self.grid_cols, rtl, key)?;
+                    if nxt == cur { return None; }
+                    cur = nxt;
+                    if ok(&cur) { return Some(cur); }
+                },
+            }
+        });
+        if let Some(next) = next
+            && let Some(id) = GalleryCardId::for_actionable_item(gallery, &gallery.items[next])
+        {
+            let mut out = Update::consumed().with_focus(GalleryPart::Item(id).node()).with_rebuild();
             let scroll_key = ctx.state().gallery_scroll.key();
             if let Some(binding) = ctx.layout().scroll_bindings.get(&scroll_key).copied() {
                 let row = next / self.grid_cols.max(1);
@@ -1601,9 +1634,7 @@ impl GalleryScreenComponent {
     }
 
     pub(crate) fn handle_focus_lost(&mut self, ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Update<AppIntent> {
-        if !ctx.state().gallery_rename.is_open() {
-            return Update::ignored();
-        }
+        if !ctx.state().gallery_rename.is_open() { return Update::ignored(); }
         let rename_id = ctx.state().gallery_rename_id;
         let update = ctx.state_mut().gallery_rename.blur(node);
         self.translate_rename_update(rename_id, update)
@@ -1617,7 +1648,7 @@ impl GalleryScreenComponent {
         let snap = ctx.state().snapshot.clone()?;
         let gallery = &snap.gallery;
         if let open @ (Action::Expand | Action::Collapse) = req.action {
-            let index = (0..gallery.sidebar.len()).find(|&index| GalleryPart::SidebarEntry(index).node() == req.target_node)?;
+            let index = gallery.sidebar.iter().position(|e| GalleryPart::SidebarEntry(gallery_sidebar_id(&e.kind)).node() == req.target_node)?;
             sidebar_disclosures(gallery, &ctx.state().gallery_sidebar_expanded).get(index).copied().flatten()?;
             let key = sidebar_key(&gallery.sidebar[index].kind)?;
             ctx.state_mut().gallery_sidebar_expanded.insert(key, open == Action::Expand);
@@ -1626,15 +1657,13 @@ impl GalleryScreenComponent {
         if req.action != Action::Click {
             return None;
         }
-        for index in 0..gallery.items.len() {
-            if GalleryPart::Item(index).node() == req.target_node {
-                self.focused_index = Some(index);
-                return Some(self.activate_item(gallery, index));
-            }
+        if let Some(index) = GalleryCardId::find_node(gallery, req.target_node) {
+            return Some(self.activate_item(gallery, index).with_focus(req.target_node));
         }
-        let crumbs = (0..gallery.path.len()).map(GalleryPart::Crumb);
-        let sidebar = (0..gallery.sidebar.len()).flat_map(|index| {
-            [GalleryPart::SidebarEntry(index), GalleryPart::SidebarReconnect(index)]
+        let crumbs = (0..gallery.path.len()).map(|index| GalleryPart::Crumb(gallery_crumb_id(gallery, index)));
+        let sidebar = gallery.sidebar.iter().flat_map(|entry| {
+            let id = gallery_sidebar_id(&entry.kind);
+            [GalleryPart::SidebarEntry(id), GalleryPart::SidebarReconnect(id)]
         });
         for part in crumbs.chain(sidebar).chain([
             GalleryPart::Capy,
@@ -1664,18 +1693,8 @@ impl GalleryScreenComponent {
         None
     }
 
-    fn focused_item_index(&self, ctx: &CapyEventCtx<'_>, count: usize) -> Option<usize> {
-        if count == 0 {
-            return None;
-        }
-        if let Some(focused) = ctx.focused() {
-            for index in 0..count {
-                if GalleryPart::Item(index).node() == focused {
-                    return Some(index);
-                }
-            }
-        }
-        self.focused_index.filter(|&index| index < count)
+    fn focused_item_index(&self, ctx: &CapyEventCtx<'_>, gallery: &GalleryView) -> Option<usize> {
+        GalleryCardId::find_node(gallery, ctx.focused()?)
     }
 
     fn translate_rename_update(&mut self, id: Option<u64>, update: Update<TextFieldEvent>) -> Update<AppIntent> {
@@ -1689,6 +1708,47 @@ impl GalleryScreenComponent {
             TextFieldEvent::Cancelled => action_update(GalleryAction::CancelRename { id }),
         })
     }
+}
+
+fn find_sidebar_index(gallery: &GalleryView, id: u64) -> Option<usize> { gallery.sidebar.iter().position(|e| gallery_sidebar_id(&e.kind) == id) }
+fn find_crumb_index(gallery: &GalleryView, id: u64) -> Option<usize> { (0..gallery.path.len()).find(|&i| gallery_crumb_id(gallery, i) == id) }
+
+fn sidebar_context_menu(snap: &layer_ui::UiSnapshot, node: accesskit::NodeId) -> Option<layer_ui::ContextMenu> {
+    if node == GalleryPart::SidebarTrash.node() { return Some(snap.gallery.trash_context_menu(&snap.settings.localization)); }
+    let entry = snap.gallery.sidebar.iter().find(|e| GalleryPart::SidebarEntry(gallery_sidebar_id(&e.kind)).node() == node)?;
+    let (platform, loc) = (snap.settings.platform, &snap.settings.localization);
+    match &entry.kind {
+        GallerySidebarKind::Location { folder, removable } => Some(snap.gallery.location_context_menu(entry.label.clone(), folder.clone(), *removable, platform, loc)),
+        GallerySidebarKind::Folder { folder, name } if *folder == snap.gallery.active_location => snap.gallery.folder_menu(name, platform, loc),
+        _ => None,
+    }
+}
+
+fn collect_menu_actions<'a>(items: impl Iterator<Item = &'a ctk::PopupItemSpec<UiAction>>, out: &mut Vec<&'a UiAction>) {
+    for item in items { out.extend(item.action.as_ref()); collect_menu_actions(item.submenu.iter().flatten(), out); }
+}
+
+pub(crate) fn gallery_menu_live(state: &HostState, snap: &layer_ui::UiSnapshot, key: &AppPopupKey, opener: Option<(ctk::MountId, Option<accesskit::NodeId>)>, node: accesskit::NodeId) -> bool {
+    let (g, p, loc) = (&snap.gallery, snap.settings.platform, &snap.settings.localization);
+    let fresh = match key {
+        AppPopupKey::GalleryItem => GalleryCardId::find_node(g, node).and_then(|i| g.item_context_menu(i, p, loc)),
+        AppPopupKey::GallerySidebar => sidebar_context_menu(snap, node),
+        AppPopupKey::GalleryPath => {
+            let desktop = desktop_gallery(p, state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()));
+            (0..g.path.len()).find(|&i| GalleryPart::Crumb(gallery_crumb_id(g, i)).node() == node)
+                .filter(|&i| g.path_action(i, desktop) == Some(GalleryPathAction::OpenFolderMenu))
+                .and_then(|_| g.current_folder_menu(p, loc))
+        }
+        _ => return true,
+    };
+    let Some(fresh) = fresh else { return false };
+    if state.popups.open_menu_key() == Some(key) && state.popups.opener() == opener && let Some(open) = state.popups.root_menu() {
+        let (sections, mut cur, mut next) = (crate::popup::menu_sections(&fresh, p, loc), Vec::new(), Vec::new());
+        collect_menu_actions(open.items.iter().map(|i| &**i), &mut cur);
+        collect_menu_actions(sections.iter().flatten(), &mut next);
+        return cur == next;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1711,7 +1771,7 @@ mod tests {
 
     use crate::tests::{apply_host_measurements, snap_from, test_opened_drawing, test_session_with_preset};
     use crate::{AppOutputOp, SessionCommand, WorkspaceHost};
-    use layer_ui_kit::components::gallery::GalleryPart;
+    use layer_ui_kit::components::gallery::{GalleryCardId, GalleryPart, gallery_crumb_id};
 
     fn key(keysym: u32) -> KeyPress {
         KeyPress {
@@ -1857,7 +1917,7 @@ mod tests {
                 flight.dispatch_seq = Some(seq);
             }
         }
-        snap.acked_action_seq = seq;
+        snap.acked_action_seq = snap.acked_action_seq.max(seq);
         host.update_snapshot(Arc::new(snap), now_ns);
     }
 
@@ -2415,7 +2475,7 @@ mod tests {
                 };
                 let _ = frame(&mut host, 1_000_000_000);
                 let tap_at = 2_000_000_000u64;
-                let tile = gallery_part_rect(&host, GalleryPart::Item(beta_index));
+                let tile = gallery_part_rect(&host, item_part(&host, beta_index));
                 let out = host.pointer_click(rect_center(tile), viewport, tap_at);
                 assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::OpenDrawing { target: beta.clone() }], "{case}");
                 owner_answers(&mut host, &base, GalleryView { opening: Some(beta.clone()), ..view.clone() }, tap_at + 4_000_000);
@@ -2489,7 +2549,7 @@ mod tests {
             let _ = host.build_scene(viewport, scale, Some(true), 1_000_000_000);
 
             let tap_at = 2_000_000_000u64;
-            let tile = gallery_part_rect(&host, GalleryPart::Item(item_index));
+            let tile = gallery_part_rect(&host, item_part(&host, item_index));
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
             assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::OpenDrawing { target: target.clone() }], "{label}");
 
@@ -2643,7 +2703,7 @@ mod tests {
             host.update_snapshot(gallery_snapshot(&before, view.clone()), 0);
             let _ = host.build_scene(portrait, scale, Some(true), 1_000_000_000);
             let tap_at = 2_000_000_000u64;
-            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let tile = gallery_part_rect(&host, item_part(&host, 0));
             let _ = host.pointer_click(rect_center(tile), portrait, tap_at);
             let mut canvas_view = view;
             canvas_view.screen = ScreenMode::Canvas;
@@ -2703,14 +2763,7 @@ mod tests {
         host.set_gallery_thumb(crate::textures::gallery_thumb_key(&alpha), sample_thumb_stamp(), alpha_thumb, [1920, 1080]);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
         host.note_animation_tick();
-        let tile = host
-            .latest_layout()
-            .hits
-            .iter()
-            .find_map(|(rect, hit)| {
-                matches!(host.latest_layout().parts.gallery(*hit), Some(layer_ui_kit::components::gallery::GalleryPart::Item(0))).then_some(*rect)
-            })
-            .expect("painted tile");
+        let tile = gallery_part_rect(&host, item_part(&host, 0));
 
         let open_start = 2_000_000_000u64;
         view.screen = ScreenMode::Canvas;
@@ -3131,7 +3184,7 @@ mod tests {
             "pre-reversal rect must still be mid-flight above tile0: {pre_open_rect:?} vs {tile0_rect:?}"
         );
         view.screen = ScreenMode::Canvas;
-        host.update_snapshot(gallery_snapshot(&base, view.clone()), reverse_open_at);
+        owner_answers(&mut host, &base, view.clone(), reverse_open_at);
         let at_open_reverse = switch_sample(&host, reverse_open_at)
             .hero_rect
             .expect("hero rect at close->open reversal");
@@ -3472,14 +3525,7 @@ mod tests {
 
         let _ = host.build_scene(viewport, 1.0, Some(true), close_start + 900_000_000);
         assert!(host.is_gallery_settled());
-        let painted = host
-            .latest_layout()
-            .hits
-            .iter()
-            .find_map(|(rect, hit)| {
-                matches!(host.latest_layout().parts.gallery(*hit), Some(layer_ui_kit::components::gallery::GalleryPart::Item(2))).then_some(*rect)
-            })
-            .expect("painted tile of the active drawing");
+        let painted = gallery_part_rect(&host, item_part(&host, 2));
         assert!(painted.x >= 240.0, "the open sidebar must shift the grid right of its panel: {painted:?}");
         assert!(
             (landing.x + landing.width * 0.5 - (painted.x + painted.width * 0.5)).abs() < 8.0,
@@ -3988,7 +4034,7 @@ mod tests {
                 switch_sample(host, at).hero_rect
             };
             let _ = frame(&mut host, tap_at - period);
-            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let tile = gallery_part_rect(&host, item_part(&host, 0));
             let _ = host.pointer_click(rect_center(tile), viewport, tap_at);
             let first = frame(&mut host, tap_at + period).expect("the tapped drawing flies");
             assert!(grown(tile, first) >= 8.0, "{period}ns: the first frame after the tap must show the drawing growing: {tile:?} -> {first:?}");
@@ -4026,7 +4072,7 @@ mod tests {
             host.set_gallery_thumb(alpha_key, sample_thumb_stamp(), alpha_thumb, [1920, 1080]);
             let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
             assert!(host.is_gallery_settled());
-            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let tile = gallery_part_rect(&host, item_part(&host, 0));
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
             assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::OpenDrawing { target: alpha.clone() }]);
             assert_eq!(host.screen_switch().hero_key(), Some(alpha_key), "the tap starts the flight");
@@ -4147,7 +4193,7 @@ mod tests {
             host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
             host.set_gallery_thumb(sky_key, sample_thumb_stamp(), sky_thumb, [1920, 1080]);
             let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let tile = gallery_part_rect(&host, item_part(&host, 0));
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
             assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ImportFile { target: sky.clone() }]);
             assert_eq!(host.screen_switch().hero_key(), None, "the click asks before importing");
@@ -4302,14 +4348,7 @@ mod tests {
         let landing = switch_sample(&closing, 2_480_000_000).hero_rect.expect("closing hero near landing");
         let _ = closing.build_scene(viewport, 1.0, Some(true), 2_900_000_000);
         assert!(closing.is_gallery_settled());
-        let painted = closing
-            .latest_layout()
-            .hits
-            .iter()
-            .find_map(|(rect, hit)| {
-                matches!(closing.latest_layout().parts.gallery(*hit), Some(layer_ui_kit::components::gallery::GalleryPart::Item(0))).then_some(*rect)
-            })
-            .expect("painted tile of the closed drawing");
+        let painted = gallery_part_rect(&closing, item_part(&closing, 0));
         assert!(
             (landing.x + landing.width * 0.5 - (painted.x + painted.width * 0.5)).abs() < 8.0
                 && (landing.y + landing.height * 0.5 - (painted.y + painted.height * 0.5)).abs() < 8.0,
@@ -4478,7 +4517,7 @@ mod tests {
         let max = host.latest_layout().scroll_bindings.get(&key).unwrap().max_scroll_y;
         host.sync_scroll_offset(key, max);
         let _ = host.build_scene(viewport, 1.0, Some(false), 1_100_000_000);
-        let tile = gallery_part_rect(&host, GalleryPart::Item(80));
+        let tile = gallery_part_rect(&host, item_part(&host, 80));
         host.sync_scroll_offset(key, max - (viewport[1] - rect_center(tile)[1]));
         let _ = host.build_scene(viewport, 1.0, Some(false), 1_200_000_000);
         let saved = host.scroll_offset(key);
@@ -4490,11 +4529,26 @@ mod tests {
         navigate(&mut host, child.clone());
         parent.items.swap(0, 80);
         navigate(&mut host, parent.clone());
-        assert!(gallery_part_rect(&host, GalleryPart::Item(0)).y >= 0.0);
+        assert!(gallery_part_rect(&host, item_part(&host, 0)).y >= 0.0);
         let mut direct = gallery_host(viewport, child);
         parent.items.swap(0, 80);
         navigate(&mut direct, parent);
-        assert!(gallery_part_rect(&direct, GalleryPart::Item(80)).max_y() <= viewport[1]);
+        assert!(gallery_part_rect(&direct, item_part(&direct, 80)).max_y() <= viewport[1]);
+    }
+
+    fn item_part(host: &WorkspaceHost, index: usize) -> GalleryPart {
+        let gallery = &host.snapshot().expect("snapshot").gallery;
+        GalleryPart::Item(GalleryCardId::for_actionable_item(gallery, &gallery.items[index]).expect("card id"))
+    }
+
+    fn item_title_part(host: &WorkspaceHost, index: usize) -> GalleryPart {
+        let gallery = &host.snapshot().expect("snapshot").gallery;
+        GalleryPart::ItemTitle(GalleryCardId::for_actionable_item(gallery, &gallery.items[index]).expect("card id"))
+    }
+
+    fn crumb_part(host: &WorkspaceHost, index: usize) -> GalleryPart {
+        let gallery = &host.snapshot().expect("snapshot").gallery;
+        GalleryPart::Crumb(gallery_crumb_id(gallery, index))
     }
 
     fn gallery_part_rect(host: &WorkspaceHost, part: GalleryPart) -> ctk_scene::Rect {
@@ -4526,8 +4580,8 @@ mod tests {
             let host = gallery_host(viewport, view);
             let layout = host.latest_layout();
             let has_hit = |part| layout.hits.iter().any(|(_, hit)| layout.parts.gallery(*hit) == Some(part));
-            assert_eq!(has_hit(GalleryPart::Crumb(0)), place_is_button, "show_in_files {show_in_files}");
-            assert!(has_hit(GalleryPart::Crumb(1)), "the current folder keeps its menu");
+            assert_eq!(has_hit(crumb_part(&host, 0)), place_is_button, "show_in_files {show_in_files}");
+            assert!(has_hit(crumb_part(&host, 1)), "the current folder keeps its menu");
         }
     }
 
@@ -4574,7 +4628,7 @@ mod tests {
             }
             let plain = !select_mode && !chrome_hidden;
             for expected in [GalleryPart::DragRegion, GalleryPart::Capy, GalleryPart::WindowControl(WindowControlButton::Maximize)]
-                .into_iter().chain(plain.then_some([GalleryPart::Crumb(0), GalleryPart::Files]).into_iter().flatten()) {
+                .into_iter().chain(plain.then_some([crumb_part(&host, 0), GalleryPart::Files]).into_iter().flatten()) {
                 assert!(parts.iter().any(|(part, _)| *part == expected), "{case}: {expected:?} in {parts:?}");
             }
             let buttons: Vec<[f32; 2]> = parts.iter()
@@ -4649,10 +4703,10 @@ mod tests {
             ..GalleryView::default()
         };
         let mut host = gallery_host(viewport, view);
-        let picture = gallery_part_rect(&host, GalleryPart::Item(0));
-        let name = gallery_part_rect(&host, GalleryPart::ItemTitle(0));
-        let cover = gallery_part_rect(&host, GalleryPart::Item(1));
-        let folder_name = gallery_part_rect(&host, GalleryPart::ItemTitle(1));
+        let picture = gallery_part_rect(&host, item_part(&host, 0));
+        let name = gallery_part_rect(&host, item_title_part(&host, 0));
+        let cover = gallery_part_rect(&host, item_part(&host, 1));
+        let folder_name = gallery_part_rect(&host, item_title_part(&host, 1));
         let mut now = 2_000_000_000;
         let mut click = |host: &mut WorkspaceHost, at: [f32; 2]| {
             now += 1_000_000_000;
@@ -4701,12 +4755,13 @@ mod tests {
             ctk::PointerSource::Pen { tool_id: 0 },
         ];
         for source in sources {
-            for (part, item) in [
-                (GalleryPart::Item(0), &alpha),
-                (GalleryPart::ItemTitle(0), &alpha),
-                (GalleryPart::Item(1), &studies),
+            for (title, index, item) in [
+                (false, 0usize, &alpha),
+                (true, 0usize, &alpha),
+                (false, 1usize, &studies),
             ] {
                 let mut host = gallery_host(viewport, view.clone());
+                let part = if title { item_title_part(&host, index) } else { item_part(&host, index) };
                 let at = rect_center(gallery_part_rect(&host, part));
                 let actions = hold(&mut host, source, at, viewport, 2_000_000_000);
                 assert_eq!(actions, vec![GalleryAction::StartSelecting { item: item.clone() }], "{source:?} {part:?}");
@@ -4764,7 +4819,7 @@ mod tests {
         let viewport = [1200.0_f32, 800.0_f32];
         for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Touch { id: 1 }] {
             let mut host = gallery_host(viewport, selecting(40));
-            let [first, second, third, fourth] = [0, 1, 2, 3].map(|index| gallery_part_rect(&host, GalleryPart::Item(index)));
+            let [first, second, third, fourth] = [0, 1, 2, 3].map(|index| gallery_part_rect(&host, item_part(&host, index)));
             let start = rect_center(first);
             let mut contact = Contact::new(source, viewport);
             contact.send(&mut host, ctk::PointerPhase::Down, start);
@@ -4772,10 +4827,10 @@ mod tests {
             let slot = [fourth.max_x() - 3.0, fourth.y + fourth.height * 0.5];
             contact.send(&mut host, ctk::PointerPhase::Move, slot);
             for (index, cell) in [(1, first), (2, second), (3, third)] {
-                assert_eq!(gallery_part_rect(&host, GalleryPart::Item(index)), cell, "{source:?}: the neighbours reflow over a slot");
+                assert_eq!(gallery_part_rect(&host, item_part(&host, index)), cell, "{source:?}: the neighbours reflow over a slot");
             }
             contact.send(&mut host, ctk::PointerPhase::Up, slot);
-            assert_eq!(gallery_part_rect(&host, GalleryPart::Item(1)), first, "{source:?}: the dropped order holds until the gallery answers");
+            assert_eq!(gallery_part_rect(&host, item_part(&host, 1)), first, "{source:?}: the dropped order holds until the gallery answers");
             assert_eq!(
                 contact.actions,
                 vec![GalleryAction::Reorder {
@@ -4792,7 +4847,7 @@ mod tests {
         let viewport = [1200.0_f32, 800.0_f32];
         for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Pen { tool_id: 0 }] {
             let mut host = gallery_host(viewport, selecting(8));
-            let tile = |host: &WorkspaceHost, index| gallery_part_rect(host, GalleryPart::Item(index));
+            let tile = |host: &WorkspaceHost, index| gallery_part_rect(host, item_part(host, index));
             let (first, second, third) = (tile(&host, 0), tile(&host, 1), tile(&host, 2));
             let start = rect_center(first);
             let mut contact = Contact::new(source, viewport);
@@ -4818,15 +4873,15 @@ mod tests {
     fn coming_down_onto_a_tiles_top_edge_keeps_it_in_place_so_its_centre_still_makes_a_folder() {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut host = gallery_host(viewport, selecting(12));
-        let first = gallery_part_rect(&host, GalleryPart::Item(0));
-        let below = (1..12).find(|&index| gallery_part_rect(&host, GalleryPart::Item(index)).y > first.max_y()).expect("a second row");
-        let target = gallery_part_rect(&host, GalleryPart::Item(below));
+        let first = gallery_part_rect(&host, item_part(&host, 0));
+        let below = (1..12).find(|&index| gallery_part_rect(&host, item_part(&host, index)).y > first.max_y()).expect("a second row");
+        let target = gallery_part_rect(&host, item_part(&host, below));
         let mut contact = Contact::new(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, viewport);
         let start = rect_center(first);
         contact.send(&mut host, ctk::PointerPhase::Down, start);
         contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
         contact.send(&mut host, ctk::PointerPhase::Move, [target.x + target.width * 0.75, target.y + 4.0]);
-        assert_eq!(gallery_part_rect(&host, GalleryPart::Item(below)), target, "the tile being approached stays put");
+        assert_eq!(gallery_part_rect(&host, item_part(&host, below)), target, "the tile being approached stays put");
         contact.send(&mut host, ctk::PointerPhase::Move, rect_center(target));
         contact.send(&mut host, ctk::PointerPhase::Up, rect_center(target));
         assert_eq!(
@@ -4839,9 +4894,9 @@ mod tests {
     fn approaching_a_tile_from_its_far_side_reaches_its_centre_and_makes_a_folder() {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut host = gallery_host(viewport, selecting(12));
-        let first = gallery_part_rect(&host, GalleryPart::Item(0));
-        let below = (1..12).find(|&index| gallery_part_rect(&host, GalleryPart::Item(index)).y > first.max_y()).expect("a second row");
-        let target = gallery_part_rect(&host, GalleryPart::Item(below));
+        let first = gallery_part_rect(&host, item_part(&host, 0));
+        let below = (1..12).find(|&index| gallery_part_rect(&host, item_part(&host, index)).y > first.max_y()).expect("a second row");
+        let target = gallery_part_rect(&host, item_part(&host, below));
         let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
         let mut actions = Vec::new();
         let mut now = 2_000_000_000;
@@ -4855,7 +4910,7 @@ mod tests {
         send(&mut host, ctk::PointerPhase::Down, start);
         send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
         send(&mut host, ctk::PointerPhase::Move, [target.x + target.width * 0.5, target.max_y() - 4.0]);
-        assert_eq!(gallery_part_rect(&host, GalleryPart::Item(below)), target, "passing over its far edge leaves the tile in place");
+        assert_eq!(gallery_part_rect(&host, item_part(&host, below)), target, "passing over its far edge leaves the tile in place");
         send(&mut host, ctk::PointerPhase::Move, rect_center(target));
         send(&mut host, ctk::PointerPhase::Up, rect_center(target));
         assert_eq!(
@@ -4874,7 +4929,7 @@ mod tests {
     fn rest_at_the_bottom_edge(source: ctk::PointerSource) {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut host = gallery_host(viewport, selecting(60));
-        let first = gallery_part_rect(&host, GalleryPart::Item(0));
+        let first = gallery_part_rect(&host, item_part(&host, 0));
         let send = |host: &mut WorkspaceHost, phase, at: [f32; 2], now: u64| {
             let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(source, phase, at, viewport, now));
             let _ = host.build_scene(viewport, 1.0, Some(false), now);
@@ -4884,7 +4939,7 @@ mod tests {
         send(&mut host, ctk::PointerPhase::Move, [start[0], start[1] + 16.0], 2_016_000_000);
         let edge = [start[0], viewport[1] - 4.0];
         send(&mut host, ctk::PointerPhase::Move, edge, 2_032_000_000);
-        let rested = gallery_part_rect(&host, GalleryPart::Item(1)).y;
+        let rested = gallery_part_rect(&host, item_part(&host, 1)).y;
         let mut now = 2_032_000_000;
         for _ in 0..30 {
             let due = host.next_timer_ns().unwrap_or_else(|| panic!("{source:?}: a resting drag at the edge keeps a tick"));
@@ -4893,22 +4948,22 @@ mod tests {
             let _ = host.tick_timers(now);
             let _ = host.build_scene(viewport, 1.0, Some(false), now);
         }
-        let scrolled = rested - gallery_part_rect(&host, GalleryPart::Item(1)).y;
+        let scrolled = rested - gallery_part_rect(&host, item_part(&host, 1)).y;
         assert!(scrolled > 60.0, "{source:?}: the grid scrolled {scrolled} px while the pointer rested at its bottom edge");
         send(&mut host, ctk::PointerPhase::Up, edge, now + 1_000_000);
-        let settled = gallery_part_rect(&host, GalleryPart::Item(1)).y;
+        let settled = gallery_part_rect(&host, item_part(&host, 1)).y;
         if let Some(due) = host.next_timer_ns() {
             let _ = host.tick_timers(due);
             let _ = host.build_scene(viewport, 1.0, Some(false), due);
         }
-        assert_eq!(gallery_part_rect(&host, GalleryPart::Item(1)).y, settled, "{source:?}: letting go stops the scroll");
+        assert_eq!(gallery_part_rect(&host, item_part(&host, 1)).y, settled, "{source:?}: letting go stops the scroll");
     }
 
     #[test]
     fn a_drop_on_the_gap_a_tile_is_still_sliding_out_of_reorders_instead_of_making_a_folder() {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut host = gallery_host(viewport, selecting(8));
-        let [first, second, third] = [0, 1, 2].map(|index| gallery_part_rect(&host, GalleryPart::Item(index)));
+        let [first, second, third] = [0, 1, 2].map(|index| gallery_part_rect(&host, item_part(&host, index)));
         let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
         let mut actions = Vec::new();
         let mut send = |host: &mut WorkspaceHost, phase, at: [f32; 2], now: u64| {
@@ -4922,7 +4977,7 @@ mod tests {
         send(&mut host, ctk::PointerPhase::Move, [third.x + 3.0, rect_center(third)[1]], 2_032_000_000);
         let rested = 2_032_000_000 + ctk::SLOT_REST_NS;
         let _ = host.build_scene(viewport, 1.0, Some(false), rested);
-        assert_eq!(gallery_part_rect(&host, GalleryPart::Item(1)), second, "the slide has only begun");
+        assert_eq!(gallery_part_rect(&host, item_part(&host, 1)), second, "the slide has only begun");
         send(&mut host, ctk::PointerPhase::Move, rect_center(second), rested + 1_000_000);
         send(&mut host, ctk::PointerPhase::Up, rect_center(second), rested + 2_000_000);
         assert_eq!(
@@ -4950,7 +5005,7 @@ mod tests {
             host.ack_scene_presented(seq);
             let mut comp = ctk::CompositorMotionState::new();
             let scroll_id = host.latest_layout().scroll_bindings.get(&key).expect("gallery binding").scroll_id;
-            let start = rect_center(gallery_part_rect(&host, GalleryPart::Item(1)));
+            let start = rect_center(gallery_part_rect(&host, item_part(&host, 1)));
             let apply_effects = |comp: &mut ctk::CompositorMotionState, ops: &[AppOutputOp]| {
                 for op in ops {
                     match op {
@@ -5033,9 +5088,9 @@ mod tests {
     fn in_select_mode_a_touch_drag_from_empty_space_and_the_wheel_over_a_tile_scroll_instead_of_moving_tiles() {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut host = gallery_host(viewport, selecting(40));
-        let first = gallery_part_rect(&host, GalleryPart::Item(0));
+        let first = gallery_part_rect(&host, item_part(&host, 0));
         let size_line = {
-            let name = gallery_part_rect(&host, GalleryPart::ItemTitle(0));
+            let name = gallery_part_rect(&host, item_title_part(&host, 0));
             [name.x + name.width * 0.5, name.max_y() + 8.0]
         };
         let mut contact = Contact::new(ctk::PointerSource::Touch { id: 1 }, viewport);
@@ -5045,12 +5100,12 @@ mod tests {
         }
         contact.send(&mut host, ctk::PointerPhase::Up, [size_line[0], size_line[1] - 240.0]);
         assert!(contact.actions.is_empty(), "{:?}", contact.actions);
-        let scrolled = gallery_part_rect(&host, GalleryPart::Item(0));
+        let scrolled = gallery_part_rect(&host, item_part(&host, 0));
         assert!(scrolled.y < first.y - 100.0, "the grid scrolled");
-        let tile = rect_center(gallery_part_rect(&host, GalleryPart::Item(9)));
+        let tile = rect_center(gallery_part_rect(&host, item_part(&host, 9)));
         assert!(host.scroll_event(tile, [0.0, -120.0], contact.now + 400_000_000).consumed, "the wheel over a tile scrolls");
         let _ = host.build_scene(viewport, 1.0, Some(false), contact.now + 800_000_000);
-        assert!(gallery_part_rect(&host, GalleryPart::Item(0)).y > scrolled.y, "the wheel over a tile scrolls");
+        assert!(gallery_part_rect(&host, item_part(&host, 0)).y > scrolled.y, "the wheel over a tile scrolls");
     }
 
     #[test]
@@ -5059,7 +5114,7 @@ mod tests {
         let start = 2_000_000_000u64;
         let glide = |ops: &[AppOutputOp]| ops.iter().find_map(|op| match op { AppOutputOp::Effect(ctk::Effect::StartFling(f)) => Some(*f), _ => None });
         let mut host = gallery_host(viewport, selecting(40));
-        let tile = rect_center(gallery_part_rect(&host, GalleryPart::Item(4)));
+        let tile = rect_center(gallery_part_rect(&host, item_part(&host, 4)));
         let (mut last, mut shown) = (start, 0.0);
         let flick = [3.0, 8.0, 12.0, 14.0, 14.0, 15.0].into_iter().chain([16.0; 16]);
         for (i, dy) in flick.enumerate() {
@@ -5096,7 +5151,7 @@ mod tests {
         ];
         for source in sources {
             let mut host = gallery_host(viewport, view.clone());
-            let [first, second, fifth] = [0, 1, 4].map(|index| gallery_part_rect(&host, GalleryPart::Item(index)));
+            let [first, second, fifth] = [0, 1, 4].map(|index| gallery_part_rect(&host, item_part(&host, index)));
             let start = rect_center(first);
             let mut contact = Contact::new(source, viewport);
             contact.send(&mut host, ctk::PointerPhase::Down, start);
@@ -5106,11 +5161,11 @@ mod tests {
             let end = [start[0] + 180.0, start[1] - 240.0];
             contact.send(&mut host, ctk::PointerPhase::Up, end);
             assert!(contact.actions.is_empty(), "{source:?}: {:?}", contact.actions);
-            let moved = gallery_part_rect(&host, GalleryPart::Item(1));
+            let moved = gallery_part_rect(&host, item_part(&host, 1));
             match source {
                 ctk::PointerSource::Mouse { .. } => {
                     assert_eq!(moved, second, "the grid stays put under a mouse");
-                    assert_eq!(gallery_part_rect(&host, GalleryPart::Item(4)), fifth, "nothing reflows");
+                    assert_eq!(gallery_part_rect(&host, item_part(&host, 4)), fifth, "nothing reflows");
                 }
                 ctk::PointerSource::Touch { .. } => assert!(moved.y < second.y - 100.0, "touch scrolls the grid"),
                 _ => {}
@@ -5150,16 +5205,15 @@ mod tests {
             for published in [false, true] {
                 for ending in [Ending::OnFolder, Ending::AtOrigin, Ending::Escape] {
                     let mut host = gallery_host(viewport, view.clone());
-                    let picture = gallery_part_rect(&host, GalleryPart::Item(0));
+                    let picture = gallery_part_rect(&host, item_part(&host, 0));
                     let start = rect_center(picture);
-                    let folder = rect_center(gallery_part_rect(&host, GalleryPart::Item(2)));
+                    let folder = rect_center(gallery_part_rect(&host, item_part(&host, 2)));
                     let mut contact = Contact::new(source, viewport);
                     contact.hold(&mut host, start);
                     assert_eq!(contact.actions, vec![held.clone()], "{source:?}: the hold starts selecting before any movement");
                     if published {
-                        let mut snap = (**host.snapshot().expect("a gallery snapshot")).clone();
-                        snap.gallery = Arc::new(selected.clone());
-                        host.update_snapshot(Arc::new(snap), contact.now);
+                        let snap = (**host.snapshot().expect("a gallery snapshot")).clone();
+                        host.update_snapshot(gallery_snapshot(&snap, selected.clone()), contact.now);
                     }
                     contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
                     contact.send(&mut host, ctk::PointerPhase::Move, folder);
@@ -5181,8 +5235,8 @@ mod tests {
                 }
             }
             let mut host = gallery_host(viewport, view.clone());
-            let first = gallery_part_rect(&host, GalleryPart::Item(0));
-            let folder = rect_center(gallery_part_rect(&host, GalleryPart::Item(2)));
+            let first = gallery_part_rect(&host, item_part(&host, 0));
+            let folder = rect_center(gallery_part_rect(&host, item_part(&host, 2)));
             let mut contact = Contact::new(source, viewport);
             contact.hold(&mut host, folder);
             contact.send(&mut host, ctk::PointerPhase::Move, [folder[0] - 16.0, folder[1]]);
@@ -5218,7 +5272,7 @@ mod tests {
         let studies = GalleryItemKey::Folder { name: "Studies".into() };
         for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Touch { id: 1 }] {
             let mut host = gallery_host(viewport, view.clone());
-            let folder = rect_center(gallery_part_rect(&host, GalleryPart::Item(1)));
+            let folder = rect_center(gallery_part_rect(&host, item_part(&host, 1)));
             let mut contact = Contact::new(source, viewport);
             contact.send(&mut host, ctk::PointerPhase::Down, folder);
             contact.send(&mut host, ctk::PointerPhase::Up, folder);
@@ -5230,7 +5284,7 @@ mod tests {
             contact.send(&mut host, ctk::PointerPhase::Up, ungroup);
             assert_eq!(contact.actions, vec![GalleryAction::Ungroup { names: vec!["Studies".into()], location: None }], "{source:?}");
 
-            let last = rect_center(gallery_part_rect(&host, GalleryPart::Item(4)));
+            let last = rect_center(gallery_part_rect(&host, item_part(&host, 4)));
             let mut contact = Contact::new(source, viewport);
             contact.send(&mut host, ctk::PointerPhase::Down, folder);
             contact.send(&mut host, ctk::PointerPhase::Move, [folder[0] + 16.0, folder[1]]);
@@ -5950,7 +6004,7 @@ mod tests {
         host.update_snapshot(gallery_snapshot(base, gallery.clone()), 0);
         assert!(host.build_scene(viewport, 1.0, Some(dark), 1_000_000_000).glass_still.is_none());
         let tap_at = 2_000_000_000u64;
-        let _ = host.pointer_click(rect_center(gallery_part_rect(&host, GalleryPart::Item(0))), viewport, tap_at);
+        let _ = host.pointer_click(rect_center(gallery_part_rect(&host, item_part(&host, 0))), viewport, tap_at);
         owner_answers(&mut host, base, GalleryView {
             screen: ScreenMode::Canvas,
             active_drawing: Some(sample_ref("Alpha")),
@@ -6611,7 +6665,7 @@ mod tests {
             let rest = host.build_scene(viewport, 1.0, Some(true), 100_000_000);
             assert!(rest.motion.declared_scales().is_empty());
 
-            let item_rect = gallery_part_rect(&host, GalleryPart::Item(0));
+            let item_rect = gallery_part_rect(&host, item_part(&host, 0));
             let pt = rect_center(item_rect);
             let down_t = 200_000_000u64;
             let down = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, pt, viewport, down_t).with_device_ns(down_t));
@@ -6669,16 +6723,15 @@ mod tests {
             "closing snapshot with close_ready omits EditBrush from ToolPanel offers"
         );
 
-        let mut gallery_snap = (*open_base).clone();
-        gallery_snap.revision = closing_snap.revision + 1;
-        gallery_snap.launch = layer_ui::LaunchView::SETTLED;
-        gallery_snap.gallery = Arc::new(GalleryView {
+        let mut gallery_snap = (*gallery_snapshot(&open_base, GalleryView {
             screen: ScreenMode::Gallery,
             active_drawing: None,
             can_return_to_canvas: false,
             items: vec![sample_drawing("Alpha", false, false)],
             ..GalleryView::default()
-        });
+        })).clone();
+        gallery_snap.revision = closing_snap.revision + 1;
+        gallery_snap.launch = layer_ui::LaunchView::SETTLED;
 
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.set_accessibility_active(true);
@@ -6704,6 +6757,83 @@ mod tests {
             settled.controls.find_action(layer_ui::ControlSurface::ToolPanel, &edit_brush).is_some(),
             "settling the closing flight restores the latest snapshot and its live control offers"
         );
+    }
+
+    #[test]
+    fn failing_last_close_sheet_during_active_drag_rebases_without_panicking() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(901).unwrap(),
+            name: "Closing".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([600, 400]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let drawing_d = sample_drawing("SavedD", false, false);
+        let initial = GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![saving_s, drawing_d.clone()],
+            ..GalleryView::default()
+        };
+        let mut host = gallery_host(viewport, initial);
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+        let slot1 = gallery_part_rect(&host, item_part(&host, 1));
+        let start = rect_center(slot1);
+        let left_slot = [(slot1.x - slot1.width * 0.5).max(16.0), start[1]];
+        let mut contact = Contact::new(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, viewport);
+        contact.send(&mut host, ctk::PointerPhase::Down, start);
+        contact.send(&mut host, ctk::PointerPhase::Move, [start[0] - 20.0, start[1]]);
+        contact.send(&mut host, ctk::PointerPhase::Move, left_slot);
+
+        let after_fail = GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![drawing_d],
+            ..GalleryView::default()
+        };
+        host.update_snapshot(gallery_snapshot(&base, after_fail), contact.now + 16_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), contact.now + 16_000_000);
+        contact.send(&mut host, ctk::PointerPhase::Move, [left_slot[0] + 8.0, left_slot[1]]);
+        contact.send(&mut host, ctk::PointerPhase::Up, [left_slot[0] + 8.0, left_slot[1]]);
+        assert!(contact.actions.is_empty(), "single remaining drawing drops cleanly with no bogus reorder");
+    }
+
+    #[test]
+    fn home_and_arrows_skip_leading_saving_sheet_to_focus_first_drawing() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(902).unwrap(),
+            name: "SavingS".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([600, 400]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        };
+        let mut host = gallery_host(viewport, view);
+        let mut now_ns = 1_000_000_000u64;
+        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_END), now_ns).consumed);
+        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 2).node()), "End focuses Beta");
+        now_ns += 16_000_000;
+        let home = host.key_event(&key(ctk::text_edit::KEYSYM_HOME), now_ns);
+        assert!(home.consumed, "Home with a leading Saving sheet must move focus to first real card");
+        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 1).node()), "Home must skip leading Saving sheet to focus Alpha");
+        now_ns += 16_000_000;
+        let left = host.key_event(&key(KEYSYM_LEFT), now_ns);
+        assert!(!left.consumed, "Left from first real card must not enter inert Saving sheet");
+        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 1).node()), "focus must remain on Alpha");
     }
 
     #[test]
@@ -6750,7 +6880,7 @@ mod tests {
         view.screen = ScreenMode::Gallery;
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 1_500_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000_000);
-        let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+        let tile = gallery_part_rect(&host, item_part(&host, 0));
         let tap_at = 2_100_000_000u64;
         let _ = host.pointer_click(rect_center(tile), viewport, tap_at);
         let alpha_key = host.snapshot().unwrap().gallery.key_for(&alpha).expect("Alpha key");
@@ -6778,7 +6908,7 @@ mod tests {
             }),
             ..GalleryView::default()
         });
-        Arc::make_mut(&mut adopt).acked_action_seq = host.peek_action_seq();
+        Arc::make_mut(&mut adopt).acked_action_seq = base.acked_action_seq.max(host.peek_action_seq());
         host.update_snapshot(adopt.clone(), tap_at + 16_000_000);
         let mid = host.build_scene(viewport, 1.0, Some(true), tap_at + 48_000_000);
         assert!(mid.hides_live_canvas && mid.animating);
@@ -6825,6 +6955,71 @@ mod tests {
     }
 
     #[test]
+    fn delete_after_failed_saving_sheet_acts_on_focused_drawing_never_neighbour() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(903).unwrap(),
+            name: "SavingS".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([600, 400]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let alpha = sample_ref("Alpha");
+        let beta = sample_ref("Beta");
+        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+
+        let mut host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        let alpha_rect_before = gallery_part_rect(&host, item_part(&host, 1));
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_000_000_000).consumed);
+        assert_eq!(host.focused_a11y_node(), Some(item_part(&host, 1).node()));
+
+        host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        }), 1_016_000_000);
+        let del = host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
+        assert_eq!(
+            gallery_actions(&del.ops),
+            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
+            "Delete after failing Saving sheet must trash focused Alpha, never shifted neighbour Beta"
+        );
+
+        let tap = host.pointer_click(rect_center(alpha_rect_before), viewport, 1_048_000_000);
+        assert_eq!(
+            gallery_actions(&tap.ops),
+            vec![GalleryAction::OpenDrawing { target: alpha.clone() }],
+            "mounted click on Alpha's previous slot before rebuild must resolve to Alpha, never Beta"
+        );
+
+        let mut host2 = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        assert!(host2.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_000_000_000).consumed);
+        host2.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        }), 1_016_000_000);
+        let del2 = host2.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
+        assert!(
+            gallery_actions(&del2.ops).is_empty(),
+            "Delete after focused Alpha vanishes must delete nothing, never neighbour Beta ({beta:?}): {:?}",
+            del2.ops
+        );
+    }
+
+    #[test]
     fn late_matching_thumbnail_fills_pinned_empty_hero_before_and_through_adoption() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
@@ -6843,7 +7038,7 @@ mod tests {
         };
         host.update_snapshot(gallery_snapshot(&base, gallery), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-        let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+        let tile = gallery_part_rect(&host, item_part(&host, 0));
         let tap_at = 2_000_000_000u64;
         let _ = host.pointer_click(rect_center(tile), viewport, tap_at);
         let alpha_key = host.snapshot().unwrap().gallery.key_for(&alpha).expect("Alpha key");
@@ -6879,13 +7074,392 @@ mod tests {
             }),
             ..GalleryView::default()
         });
-        Arc::make_mut(&mut adopt).acked_action_seq = host.peek_action_seq();
+        Arc::make_mut(&mut adopt).acked_action_seq = base.acked_action_seq.max(host.peek_action_seq());
         host.update_snapshot(adopt, tap_at + 32_000_000);
         assert_eq!(host.transition_hero_whole(), Some(alpha_thumb), "adoption must keep late-filled hero thumbnail while holding first canvas frame");
         let held = host.build_scene(viewport, 1.0, Some(true), tap_at + 64_000_000);
         assert!(
             held.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == alpha_thumb)),
             "held hero must paint the late matching thumbnail"
+        );
+    }
+
+    #[test]
+    fn menu_and_modal_restore_keep_focused_card_across_saving_removal_and_close_stale_menu() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(911).unwrap(),
+            name: "SavingS".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([600, 400]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let alpha = sample_ref("Alpha");
+        let beta = sample_ref("Beta");
+        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+
+        let mut host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        let alpha_rect = gallery_part_rect(&host, item_part(&host, 1));
+        let opened = host.secondary_click_for_scene(
+            ctk::SecondaryClickEvent {
+                source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+                pos: rect_center(alpha_rect),
+                modifiers: ctk::KeyModifiers::default(),
+                now_ns: 1_000_000_000,
+            },
+            0,
+            None,
+        );
+        assert!(opened.consumed && host.active_menu_popup().is_some(), "right-clicking Alpha opens its context menu");
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_008_000_000);
+
+        host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        }), 1_016_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_016_000_000);
+        assert!(host.active_menu_popup().is_some(), "Alpha menu remains open when unrelated Saving sheet disappears");
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), 1_032_000_000).consumed);
+        assert!(host.active_menu_popup().is_none(), "Escape closes Alpha menu and restores focus to Alpha");
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_040_000_000);
+        let del = host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_048_000_000);
+        assert_eq!(
+            gallery_actions(&del.ops),
+            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
+            "Delete after menu Escape restore must trash Alpha, never Beta ({beta:?})"
+        );
+
+        let mut modal_host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        assert!(modal_host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_000_000_000).consumed);
+        let _ = modal_host.build_scene(viewport, 1.0, Some(true), 1_008_000_000);
+        let prompt = layer_ui::gallery::GalleryImportFilePromptView {
+            dialog: layer_ui::DialogIntent::alert(),
+            confirm: GalleryAction::ConfirmImportFile { id: 42, target: sample_ref("Photo.png") },
+            cancel: GalleryAction::CancelImportFile { id: 42 },
+            title: "Import Photo.png".into(),
+            message: "Import this file?".into(),
+            confirm_label: "Import".into(),
+            cancel_label: "Cancel".into(),
+        };
+        modal_host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            import_file_prompt: Some(prompt),
+            ..GalleryView::default()
+        }), 1_016_000_000);
+        let _ = modal_host.build_scene(viewport, 1.0, Some(true), 1_016_000_000);
+        modal_host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            import_file_prompt: None,
+            ..GalleryView::default()
+        }), 1_032_000_000);
+        let _ = modal_host.build_scene(viewport, 1.0, Some(true), 1_032_000_000);
+        let del_modal = modal_host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_048_000_000);
+        assert_eq!(
+            gallery_actions(&del_modal.ops),
+            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
+            "Delete after modal focus restore across Saving removal must trash Alpha, never Beta"
+        );
+
+        let mut stale_host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        let alpha_key = stale_host.snapshot().unwrap().gallery.key_for(&alpha).expect("Alpha key");
+        let beta_key = stale_host.snapshot().unwrap().gallery.key_for(&beta).expect("Beta key");
+        let rect = gallery_part_rect(&stale_host, item_part(&stale_host, 1));
+        assert!(stale_host.secondary_click_for_scene(
+            ctk::SecondaryClickEvent {
+                source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+                pos: rect_center(rect),
+                modifiers: ctk::KeyModifiers::default(),
+                now_ns: 1_000_000_000,
+            },
+            0,
+            None,
+        ).consumed);
+        let _ = stale_host.build_scene(viewport, 1.0, Some(true), 1_008_000_000);
+        assert!(stale_host.active_menu_popup().is_some());
+        let renamed_ref = sample_ref("AlphaRenamed");
+        stale_host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("AlphaRenamed", false, false), sample_drawing("Beta", false, false)],
+            ref_keys: Arc::new([(renamed_ref, alpha_key), (beta, beta_key)].into()),
+            ..GalleryView::default()
+        }), 1_024_000_000);
+        let _ = stale_host.build_scene(viewport, 1.0, Some(true), 1_024_000_000);
+        assert!(stale_host.active_menu_popup().is_none(), "frozen item menu must close when its action target changes");
+    }
+
+    #[test]
+    fn a11y_focus_and_click_target_card_not_slot_after_saving_removal_before_rebuild() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(912).unwrap(),
+            name: "SavingS".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([600, 400]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let alpha = sample_ref("Alpha");
+        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+
+        let mut host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        host.set_accessibility_active(true);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        let _ = host.build_accessibility_tree();
+        let alpha_node = item_part(&host, 1).node();
+
+        host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        }), 1_016_000_000);
+        let focus = host.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: alpha_node, data: None },
+            1_024_000_000,
+        );
+        assert!(focus.consumed);
+        let del = host.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
+        assert_eq!(
+            gallery_actions(&del.ops),
+            vec![GalleryAction::Delete { targets: vec![alpha.clone()] }],
+            "a11y Focus for Alpha's presented node before rebuild must trash Alpha, never Beta"
+        );
+        let click = host.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: alpha_node, data: None },
+            1_040_000_000,
+        );
+        assert_eq!(
+            gallery_actions(&click.ops),
+            vec![GalleryAction::OpenDrawing { target: alpha }],
+            "a11y Click for Alpha's presented node before rebuild must open Alpha, never Beta"
+        );
+
+        let mut host2 = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        host2.set_accessibility_active(true);
+        let _ = host2.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        let _ = host2.build_accessibility_tree();
+        let vanished_alpha_node = item_part(&host2, 1).node();
+        host2.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        }), 1_016_000_000);
+        let _ = host2.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: vanished_alpha_node, data: None },
+            1_024_000_000,
+        );
+        let del2 = host2.key_event(&key(ctk::text_edit::KEYSYM_DELETE), 1_032_000_000);
+        assert!(gallery_actions(&del2.ops).is_empty(), "a11y Focus on vanished Alpha must never delete Beta");
+        let click2 = host2.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: vanished_alpha_node, data: None },
+            1_040_000_000,
+        );
+        assert!(gallery_actions(&click2.ops).is_empty(), "a11y Click on vanished Alpha must never open Beta");
+    }
+
+    #[test]
+    fn captured_press_hold_and_pickup_cancel_or_follow_card_when_saving_removes_before_release() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(913).unwrap(),
+            name: "SavingS".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([600, 400]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let alpha = sample_ref("Alpha");
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+
+        let mut tap_host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        let slot1_center = rect_center(gallery_part_rect(&tap_host, item_part(&tap_host, 1)));
+        tap_host.record_submitted_scene(1);
+        tap_host.ack_scene_presented(1);
+        let down = tap_host.dispatch_pointer_for_scene(
+            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, slot1_center, viewport, 1_000_000_000),
+            1,
+            None,
+        );
+        assert!(down.consumed);
+        tap_host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        }), 1_016_000_000);
+        let _ = tap_host.build_scene(viewport, 1.0, Some(true), 1_016_000_000);
+        tap_host.record_submitted_scene(2);
+        tap_host.ack_scene_presented(2);
+        let up = tap_host.dispatch_pointer_for_scene(
+            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, slot1_center, viewport, 1_032_000_000),
+            2,
+            None,
+        );
+        assert!(gallery_actions(&up.ops).is_empty(), "releasing captured press over shifted Beta must cancel and never open Beta");
+
+        let mut hold_host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![saving_s.clone(), sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        let hold_center = rect_center(gallery_part_rect(&hold_host, item_part(&hold_host, 1)));
+        hold_host.record_submitted_scene(1);
+        hold_host.ack_scene_presented(1);
+        let _ = hold_host.dispatch_pointer_for_scene(
+            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, hold_center, viewport, 2_000_000_000),
+            1,
+            None,
+        );
+        hold_host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        }), 2_016_000_000);
+        let _ = hold_host.build_scene(viewport, 1.0, Some(true), 2_016_000_000);
+        let due = hold_host.next_timer_ns().expect("hold deadline");
+        let held = hold_host.tick_timers(due);
+        assert_eq!(
+            gallery_actions(&held.ops),
+            vec![GalleryAction::StartSelecting { item: GalleryItemKey::Drawing { target: alpha } }],
+            "captured hold after Saving removal must select Alpha, never shifted Beta"
+        );
+
+        let mut pickup_host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![saving_s, sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        });
+        let pickup_rect = gallery_part_rect(&pickup_host, item_part(&pickup_host, 1));
+        let pickup_center = rect_center(pickup_rect);
+        let slot0_x = (pickup_rect.x - pickup_rect.width * 0.5).max(16.0);
+        pickup_host.record_submitted_scene(1);
+        pickup_host.ack_scene_presented(1);
+        let _ = pickup_host.dispatch_pointer_for_scene(
+            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, pickup_center, viewport, 3_000_000_000),
+            1,
+            None,
+        );
+        pickup_host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![sample_drawing("Beta", false, false), sample_drawing("Gamma", false, false)],
+            ..GalleryView::default()
+        }), 3_016_000_000);
+        let _ = pickup_host.build_scene(viewport, 1.0, Some(true), 3_016_000_000);
+        pickup_host.record_submitted_scene(2);
+        pickup_host.ack_scene_presented(2);
+        let mv = pickup_host.dispatch_pointer_for_scene(
+            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [slot0_x, pickup_center[1]], viewport, 3_032_000_000),
+            2,
+            None,
+        );
+        let drop = pickup_host.dispatch_pointer_for_scene(
+            ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, [slot0_x, pickup_center[1]], viewport, 3_048_000_000),
+            2,
+            None,
+        );
+        assert!(
+            gallery_actions(&mv.ops).is_empty() && gallery_actions(&drop.ops).is_empty(),
+            "select-mode pickup after captured Alpha vanishes must never pick up or reorder shifted Beta"
+        );
+    }
+
+    #[test]
+    fn drag_reflow_follows_card_identity_when_saving_sheet_fails_mid_drag() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(914).unwrap(),
+            name: "SavingS".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([600, 400]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let drawing_a = sample_drawing("Alpha", false, false);
+        let drawing_b = sample_drawing("Beta", false, false);
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+
+        let settled_ab = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![drawing_a.clone(), drawing_b.clone()],
+            ..GalleryView::default()
+        });
+        let slot0_x = gallery_part_rect(&settled_ab, item_part(&settled_ab, 0)).x;
+
+        let mut host = gallery_host(viewport, GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![saving_s, drawing_a.clone(), drawing_b.clone()],
+            ..GalleryView::default()
+        });
+        let a_x_before = gallery_part_rect(&host, item_part(&host, 1)).x;
+        let b_center = rect_center(gallery_part_rect(&host, item_part(&host, 2)));
+        assert!(a_x_before > slot0_x + 80.0, "Alpha starts at slot 1 right of slot 0");
+
+        let mut now_ns = 2_000_000_000u64;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, b_center, viewport, now_ns));
+        now_ns += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [b_center[0] + 18.0, b_center[1]], viewport, now_ns));
+        let _ = host.build_scene(viewport, 1.0, Some(false), now_ns);
+        assert!(
+            (gallery_part_rect(&host, item_part(&host, 1)).x - slot0_x).abs() < 1.0,
+            "during B's drag Alpha occupies slot 0 while Saving S is pinned at slot 2"
+        );
+
+        now_ns += 16_000_000;
+        host.update_snapshot(gallery_snapshot(&base, GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![drawing_a, drawing_b],
+            ..GalleryView::default()
+        }), now_ns);
+        let _ = host.build_scene(viewport, 1.0, Some(false), now_ns);
+        let a_after_fail_x = gallery_part_rect(&host, item_part(&host, 0)).x;
+        let _ = host.build_scene(viewport, 1.0, Some(false), now_ns + 16_000_000);
+        let a_mid_x = gallery_part_rect(&host, item_part(&host, 0)).x;
+        assert!(
+            (a_after_fail_x - slot0_x).abs() < 1.0 && (a_mid_x - slot0_x).abs() < 1.0,
+            "Alpha must stay at slot 0 ({slot0_x}) instead of animating from Saving S's former slot: first={a_after_fail_x} mid={a_mid_x}"
         );
     }
 
@@ -6971,6 +7545,420 @@ mod tests {
                 listed.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == alpha_thumb)),
                 "merged={merged}: listing snapshot mid-close must still paint cached thumbnail"
             );
+
+            let mut settle_t = t + 16_000_000;
+            let mut last = listed;
+            for _ in 0..80 {
+                settle_t += 16_000_000;
+                last = host.build_scene(viewport, 1.0, Some(true), settle_t);
+                if host.is_gallery_settled() && !last.animating {
+                    break;
+                }
+            }
+            assert!(host.is_gallery_settled() && !last.animating, "merged={merged}: empty capture completion must settle on Gallery");
         }
+    }
+
+    #[test]
+    fn decide_gallery_flight_table_covers_every_row_screen_key_and_delivery_mode() {
+        use crate::scene::{FlightIncoming, FlightLocal, FlightVerdict, FlightVisual, decide_gallery_flight};
+        use layer_ui::gallery::{GalleryFlight as GF, GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target};
+
+        let k1 = DrawingKey::new(11).unwrap();
+        let k2 = DrawingKey::new(22).unwrap();
+        let vis = |direction, serial, dispatch_seq, phase, target, settled| FlightVisual { direction, serial, dispatch_seq, phase, target, settled };
+        let gf = |serial, dispatch_seq, direction, target, phase| GF::new(serial, dispatch_seq, direction, target, phase);
+        let base_local = |screen, visual| FlightLocal { screen, last_ack: 10, highest: Some((5, Dir::Close, Phase::Adopted)), consumed_serial: 4, visual };
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for target in [Target::Card(k1), Target::Card(k2), Target::FirstSlot(k1), Target::LiveCanvas, Target::Missing] {
+                for phase in [Phase::Pending, Phase::Adopted, Phase::Refused, Phase::Failed] {
+                    let f = gf(6, Some(10), Dir::Open, target, phase);
+                    assert_eq!(
+                        decide_gallery_flight(FlightLocal { screen: None, last_ack: 0, highest: None, consumed_serial: 0, visual: None }, FlightIncoming { screen, acked_action_seq: 10, flight: Some(&f) }),
+                        FlightVerdict::End,
+                        "row 1 init: screen={screen:?} target={target:?} phase={phase:?}"
+                    );
+                }
+                assert_eq!(
+                    decide_gallery_flight(FlightLocal { screen: None, last_ack: 0, highest: None, consumed_serial: 0, visual: None }, FlightIncoming { screen, acked_action_seq: 10, flight: None }),
+                    FlightVerdict::End,
+                    "row 1 init without flight: screen={screen:?}"
+                );
+            }
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for target in [Target::Card(k1), Target::Card(k2)] {
+                let f_ok = gf(6, Some(10), Dir::Open, target, Phase::Adopted);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), None), FlightIncoming { screen, acked_action_seq: 9, flight: Some(&f_ok) }),
+                    FlightVerdict::Ignore,
+                    "row 2 ack below last_ack"
+                );
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, None, Some(12), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_ok) }),
+                    FlightVerdict::Ignore,
+                    "row 2 ack below L.dispatch"
+                );
+                let f_low = gf(4, Some(10), Dir::Open, target, Phase::Adopted);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), None), FlightIncoming { screen, acked_action_seq: 10, flight: Some(&f_low) }),
+                    FlightVerdict::Ignore,
+                    "row 2 serial below highest"
+                );
+                let f_flip_dir = gf(5, Some(10), Dir::Open, target, Phase::Adopted);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), None), FlightIncoming { screen, acked_action_seq: 10, flight: Some(&f_flip_dir) }),
+                    FlightVerdict::Ignore,
+                    "row 2 same serial direction flip"
+                );
+                for bad_phase in [Phase::Pending, Phase::Refused, Phase::Failed] {
+                    let f_bad = gf(5, Some(10), Dir::Close, target, bad_phase);
+                    assert_eq!(
+                        decide_gallery_flight(base_local(Some(ScreenMode::Gallery), None), FlightIncoming { screen, acked_action_seq: 10, flight: Some(&f_bad) }),
+                        FlightVerdict::Ignore,
+                        "row 2 same serial phase change after leaving Pending: {bad_phase:?}"
+                    );
+                }
+                let f_promote = gf(5, Some(10), Dir::Open, target, Phase::Adopted);
+                assert_eq!(
+                    decide_gallery_flight(
+                        FlightLocal { screen: Some(ScreenMode::Gallery), last_ack: 10, highest: Some((5, Dir::Open, Phase::Pending)), consumed_serial: 4, visual: Some(vis(Dir::Open, Some(5), Some(10), Phase::Pending, Target::Card(k1), false)) },
+                        FlightIncoming { screen, acked_action_seq: 10, flight: Some(&f_promote) }
+                    ),
+                    FlightVerdict::Keep,
+                    "row 2 permits Pending->Adopted at same serial"
+                );
+            }
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for target in [Target::Card(k1), Target::Card(k2)] {
+                let f_cons = gf(5, Some(10), Dir::Close, target, Phase::Adopted);
+                for visual in [None, Some(vis(Dir::Close, None, None, Phase::Adopted, Target::Card(k1), false)), Some(vis(Dir::Open, Some(5), Some(10), Phase::Adopted, Target::Card(k1), false))] {
+                    assert_eq!(
+                        decide_gallery_flight(FlightLocal { screen: Some(ScreenMode::Gallery), last_ack: 10, highest: Some((5, Dir::Close, Phase::Adopted)), consumed_serial: 5, visual }, FlightIncoming { screen, acked_action_seq: 10, flight: Some(&f_cons) }),
+                        FlightVerdict::Ignore,
+                        "row 3 consumed without unbound exception: screen={screen:?} visual={visual:?}"
+                    );
+                }
+            }
+        }
+
+        for phase in [Phase::Refused, Phase::Failed] {
+            for target in [Target::Card(k1), Target::Card(k2), Target::Missing] {
+                let bound_f = gf(6, Some(10), Dir::Open, target, phase);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, Some(6), Some(10), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen: ScreenMode::Gallery, acked_action_seq: 10, flight: Some(&bound_f) }),
+                    FlightVerdict::Reverse,
+                    "row 4 bound same terminal over Gallery: phase={phase:?} target={target:?}"
+                );
+                let unbound_f = gf(6, Some(11), Dir::Open, target, phase);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, None, Some(11), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen: ScreenMode::Gallery, acked_action_seq: 11, flight: Some(&unbound_f) }),
+                    FlightVerdict::Reverse,
+                    "row 4 unbound same terminal over Gallery: phase={phase:?} target={target:?}"
+                );
+            }
+        }
+        let consumed_f = gf(5, None, Dir::Close, Target::Card(k1), Phase::Adopted);
+        for flight in [None, Some(&consumed_f)] {
+            assert_eq!(
+                decide_gallery_flight(
+                    FlightLocal { screen: Some(ScreenMode::Gallery), last_ack: 10, highest: Some((5, Dir::Close, Phase::Adopted)), consumed_serial: 5, visual: Some(vis(Dir::Open, None, Some(11), Phase::Pending, Target::Card(k1), false)) },
+                    FlightIncoming { screen: ScreenMode::Gallery, acked_action_seq: 11, flight }
+                ),
+                FlightVerdict::Reverse,
+                "row 4 unbound exception on Gallery: has_flight={}", flight.is_some()
+            );
+        }
+
+        for phase in [Phase::Refused, Phase::Failed] {
+            for target in [Target::Card(k1), Target::Card(k2), Target::Missing] {
+                let f_canvas = gf(6, Some(11), Dir::Open, target, phase);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, None, Some(11), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen: ScreenMode::Canvas, acked_action_seq: 11, flight: Some(&f_canvas) }),
+                    FlightVerdict::End,
+                    "row 5 same terminal over Canvas settles: phase={phase:?} target={target:?}"
+                );
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, Some(6), Some(11), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen: ScreenMode::Canvas, acked_action_seq: 11, flight: Some(&f_canvas) }),
+                    FlightVerdict::End,
+                    "row 5 bound same terminal over Canvas settles"
+                );
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, Some(6), Some(11), Phase::Pending, Target::Card(k1), true))), FlightIncoming { screen: ScreenMode::Gallery, acked_action_seq: 11, flight: Some(&f_canvas) }),
+                    FlightVerdict::End,
+                    "row 5 settled same terminal ends"
+                );
+                for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+                    assert_eq!(
+                        decide_gallery_flight(base_local(Some(ScreenMode::Gallery), None), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_canvas) }),
+                        FlightVerdict::End,
+                        "row 5 unrelated terminal ends: screen={screen:?}"
+                    );
+                }
+            }
+        }
+        for flight in [None, Some(&consumed_f)] {
+            assert_eq!(
+                decide_gallery_flight(
+                    FlightLocal { screen: Some(ScreenMode::Gallery), last_ack: 10, highest: Some((5, Dir::Close, Phase::Adopted)), consumed_serial: 5, visual: Some(vis(Dir::Open, None, Some(11), Phase::Pending, Target::Card(k1), false)) },
+                    FlightIncoming { screen: ScreenMode::Canvas, acked_action_seq: 11, flight }
+                ),
+                FlightVerdict::End,
+                "row 5 unbound exception over Canvas ends"
+            );
+            assert_eq!(
+                decide_gallery_flight(
+                    FlightLocal { screen: Some(ScreenMode::Canvas), last_ack: 10, highest: Some((5, Dir::Close, Phase::Adopted)), consumed_serial: 5, visual: Some(vis(Dir::Close, None, Some(11), Phase::Pending, Target::Card(k1), false)) },
+                    FlightIncoming { screen: ScreenMode::Gallery, acked_action_seq: 11, flight }
+                ),
+                FlightVerdict::End,
+                "row 5 unbound Close refusal ends"
+            );
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for visual in [None, Some(vis(Dir::Close, None, None, Phase::Adopted, Target::Card(k1), false)), Some(vis(Dir::Close, None, None, Phase::Adopted, Target::LiveCanvas, false))] {
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(screen), visual), FlightIncoming { screen, acked_action_seq: 10, flight: None }),
+                    FlightVerdict::Keep,
+                    "row 6 F absent unchanged screen without request keeps: screen={screen:?}"
+                );
+            }
+        }
+
+        for (prev, next) in [(ScreenMode::Gallery, ScreenMode::Canvas), (ScreenMode::Canvas, ScreenMode::Gallery)] {
+            assert_eq!(
+                decide_gallery_flight(base_local(Some(prev), None), FlightIncoming { screen: next, acked_action_seq: 10, flight: None }),
+                FlightVerdict::End,
+                "row 7 F absent screen change ends: {prev:?}->{next:?}"
+            );
+        }
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            assert_eq!(
+                decide_gallery_flight(base_local(Some(screen), Some(vis(Dir::Close, Some(5), None, Phase::Adopted, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 10, flight: None }),
+                FlightVerdict::End,
+                "row 7 F absent with bound request ends: screen={screen:?}"
+            );
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for dir in [Dir::Open, Dir::Close] {
+                for target in [Target::Card(k1), Target::Card(k2)] {
+                    let f_adopted = gf(6, Some(11), dir, target, Phase::Adopted);
+                    assert_eq!(
+                        decide_gallery_flight(base_local(Some(screen), Some(vis(dir, None, Some(11), Phase::Pending, Target::Card(k1), true))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_adopted) }),
+                        FlightVerdict::End,
+                        "row 8 same settled unbound ends: screen={screen:?} dir={dir:?} target={target:?}"
+                    );
+                    assert_eq!(
+                        decide_gallery_flight(base_local(Some(screen), Some(vis(dir, Some(6), Some(11), Phase::Adopted, Target::Card(k1), true))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_adopted) }),
+                        FlightVerdict::End,
+                        "row 8 same settled bound ends"
+                    );
+                }
+            }
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for target in [Target::Card(k1), Target::Card(k2)] {
+                let f_pend = gf(6, Some(11), Dir::Open, target, Phase::Pending);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, None, Some(11), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_pend) }),
+                    FlightVerdict::Keep,
+                    "row 9 same Pending unbound keeps (K->K2): screen={screen:?} target={target:?}"
+                );
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, Some(6), Some(11), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_pend) }),
+                    FlightVerdict::Keep,
+                    "row 9 same Pending bound keeps"
+                );
+            }
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for dir in [Dir::Open, Dir::Close] {
+                for target in [Target::Card(k1), Target::Card(k2), Target::LiveCanvas] {
+                    let f_adopt = gf(6, Some(11), dir, target, Phase::Adopted);
+                    assert_eq!(
+                        decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(dir, None, Some(11), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_adopt) }),
+                        FlightVerdict::Keep,
+                        "row 10 same Adopted merged (skipped Pending) keeps: screen={screen:?} dir={dir:?} target={target:?}"
+                    );
+                    assert_eq!(
+                        decide_gallery_flight(base_local(Some(screen), Some(vis(dir, Some(6), Some(11), Phase::Adopted, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_adopt) }),
+                        FlightVerdict::Keep,
+                        "row 10 same Adopted delivered keeps"
+                    );
+                }
+            }
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for target in [Target::Card(k1), Target::Card(k2)] {
+                let f_other_pend = gf(6, Some(99), Dir::Open, target, Phase::Pending);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), None), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_other_pend) }),
+                    FlightVerdict::End,
+                    "row 11 remaining Pending from idle ends"
+                );
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), Some(vis(Dir::Open, None, Some(11), Phase::Pending, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 11, flight: Some(&f_other_pend) }),
+                    FlightVerdict::End,
+                    "row 11 equal key never establishes Same"
+                );
+            }
+        }
+
+        for (l_dir, f_dir, prev, next) in [
+            (Dir::Close, Dir::Open, ScreenMode::Gallery, ScreenMode::Canvas),
+            (Dir::Open, Dir::Close, ScreenMode::Canvas, ScreenMode::Gallery),
+            (Dir::Close, Dir::Open, ScreenMode::Gallery, ScreenMode::Gallery),
+            (Dir::Open, Dir::Close, ScreenMode::Canvas, ScreenMode::Canvas),
+        ] {
+            for (l_t, f_t) in [(Target::Card(k1), Target::Card(k1)), (Target::FirstSlot(k1), Target::Card(k1)), (Target::LiveCanvas, Target::LiveCanvas)] {
+                let f = gf(6, None, f_dir, f_t, Phase::Adopted);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(prev), Some(vis(l_dir, Some(5), None, Phase::Adopted, l_t, false))), FlightIncoming { screen: next, acked_action_seq: 10, flight: Some(&f) }),
+                    FlightVerdict::Reverse,
+                    "row 12 opposite matching Adopted reverses: {l_dir:?}->{f_dir:?} {l_t:?}/{f_t:?}"
+                );
+            }
+            let f_diff = gf(6, None, f_dir, Target::Card(k2), Phase::Adopted);
+            assert_ne!(
+                decide_gallery_flight(base_local(Some(prev), Some(vis(l_dir, Some(5), None, Phase::Adopted, Target::Card(k1), false))), FlightIncoming { screen: next, acked_action_seq: 10, flight: Some(&f_diff) }),
+                FlightVerdict::Reverse,
+                "row 12 mismatched keys never reverse"
+            );
+            let f_miss = gf(6, None, f_dir, Target::Missing, Phase::Adopted);
+            assert_ne!(
+                decide_gallery_flight(base_local(Some(prev), Some(vis(l_dir, Some(5), None, Phase::Adopted, Target::Missing, false))), FlightIncoming { screen: next, acked_action_seq: 10, flight: Some(&f_miss) }),
+                FlightVerdict::Reverse,
+                "row 12 Missing never reverses"
+            );
+        }
+
+        for screen in [ScreenMode::Gallery, ScreenMode::Canvas] {
+            for target in [Target::Card(k1), Target::Card(k2), Target::LiveCanvas, Target::Missing] {
+                let dir = if screen == ScreenMode::Canvas { Dir::Open } else { Dir::Close };
+                let f = gf(6, None, dir, target, Phase::Adopted);
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(screen), Some(vis(dir, Some(5), None, Phase::Adopted, Target::Card(k1), false))), FlightIncoming { screen, acked_action_seq: 10, flight: Some(&f) }),
+                    FlightVerdict::End,
+                    "row 13 same-screen remaining Adopted ends: screen={screen:?} target={target:?}"
+                );
+            }
+        }
+        let f_ext_missing = gf(6, None, Dir::Open, Target::Missing, Phase::Adopted);
+        for visual in [None, Some(vis(Dir::Open, None, Some(10), Phase::Pending, Target::Card(k1), false)), Some(vis(Dir::Close, Some(5), None, Phase::Adopted, Target::Card(k1), false))] {
+            assert_eq!(
+                decide_gallery_flight(base_local(Some(ScreenMode::Gallery), visual), FlightIncoming { screen: ScreenMode::Canvas, acked_action_seq: 10, flight: Some(&f_ext_missing) }),
+                FlightVerdict::End,
+                "row 13 Open with Missing target ends even across screen change: visual={visual:?}"
+            );
+        }
+
+        for target in [Target::Card(k2), Target::FirstSlot(k2), Target::LiveCanvas] {
+            let f_open = gf(6, None, Dir::Open, target, Phase::Adopted);
+            for visual in [None, Some(vis(Dir::Open, None, Some(10), Phase::Pending, Target::Card(k1), false)), Some(vis(Dir::Close, Some(5), None, Phase::Adopted, Target::Card(k1), false)), Some(vis(Dir::Close, Some(5), None, Phase::Adopted, Target::Card(k2), true))] {
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Gallery), visual), FlightIncoming { screen: ScreenMode::Canvas, acked_action_seq: 10, flight: Some(&f_open) }),
+                    FlightVerdict::Supersede(6),
+                    "row 14 Gallery->Canvas remaining Adopted supersedes: target={target:?} visual={visual:?}"
+                );
+            }
+        }
+        for target in [Target::Card(k2), Target::LiveCanvas, Target::Missing] {
+            let f_close = gf(6, None, Dir::Close, target, Phase::Adopted);
+            for visual in [None, Some(vis(Dir::Open, Some(5), None, Phase::Adopted, Target::Card(k1), false))] {
+                assert_eq!(
+                    decide_gallery_flight(base_local(Some(ScreenMode::Canvas), visual), FlightIncoming { screen: ScreenMode::Gallery, acked_action_seq: 10, flight: Some(&f_close) }),
+                    FlightVerdict::Supersede(6),
+                    "row 14 Canvas->Gallery remaining Adopted supersedes (including Missing): target={target:?} visual={visual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ignored_snapshot_preserves_screen_and_flight_while_updating_ordinary_model_data() {
+        use layer_ui::gallery::{GalleryFlight, GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target};
+        let vp = [1280.0, 800.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1280, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::new();
+        let mut now_ns = 1_000_000_000u64;
+        let k1 = DrawingKey::new(7).unwrap();
+        let open_flight = GalleryFlight { ready: true, ..GalleryFlight::new(5, None, Dir::Open, Target::Card(k1), Phase::Adopted) };
+        let mut snap = (*gallery_snapshot(&base, GalleryView { screen: ScreenMode::Canvas, flight: Some(open_flight), ..GalleryView::default() })).clone();
+        snap.acked_action_seq = 10;
+        snap.launch = layer_ui::LaunchView::SETTLED;
+        host.update_snapshot(Arc::new(snap.clone()), now_ns);
+        host.note_glass_ready(true, now_ns);
+        for _ in 0..80 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if !host.is_gallery_visible() && host.gallery_transition_key().is_none() { break; }
+        }
+        assert!(!host.is_gallery_visible());
+
+        let mut stale = snap;
+        stale.acked_action_seq = 10;
+        let next_rev = stale.revision + 1;
+        stale.revision = next_rev;
+        let stale_flight = GalleryFlight::new(4, None, Dir::Close, Target::Missing, Phase::Adopted);
+        let g = Arc::make_mut(&mut stale.gallery);
+        g.screen = ScreenMode::Gallery;
+        g.flight = Some(stale_flight);
+        now_ns += 16_000_000;
+        host.update_snapshot(Arc::new(stale), now_ns);
+        let stored = host.snapshot().expect("stored snapshot");
+        assert_eq!(stored.gallery.screen, ScreenMode::Canvas, "ignored snapshot must not leak stale Gallery screen onto state.snapshot");
+        assert_eq!(stored.revision, next_rev, "ordinary model updates still apply on Ignore");
+        assert_eq!(stored.gallery.flight.as_ref().map(|f| f.serial), Some(5));
+        assert!(host.handle_back_gesture(crate::BackGesture::Committed, now_ns + 16_000_000).consumed);
+    }
+
+    #[test]
+    fn settled_consumed_close_accepts_fresh_capture_and_invalidation_without_replaying_travel() {
+        use layer_ui::gallery::{GalleryFlight, GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target};
+        let vp = [1280.0, 800.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1280, 800], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::new();
+        let mut now_ns = 1_000_000_000u64;
+        let k1 = DrawingKey::new(9).unwrap();
+        let close_pending = GalleryFlight { capture_pending: true, ..GalleryFlight::new(5, None, Dir::Close, Target::Card(k1), Phase::Adopted) };
+        let mut snap = (*gallery_snapshot(&base, GalleryView { screen: ScreenMode::Gallery, texture_gen: 2, flight: Some(close_pending), ..GalleryView::default() })).clone();
+        snap.acked_action_seq = 10;
+        snap.launch = layer_ui::LaunchView::SETTLED;
+        host.update_snapshot(Arc::new(snap.clone()), now_ns);
+        host.note_glass_ready(true, now_ns);
+        for _ in 0..80 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() { break; }
+        }
+        assert!(host.is_gallery_settled());
+
+        let fresh_tex = 0xCAFE_0001u64;
+        let mut captured = snap.clone();
+        Arc::make_mut(&mut captured.gallery).flight = Some(GalleryFlight { whole: Some(fresh_tex), ..GalleryFlight::new(5, None, Dir::Close, Target::Card(k1), Phase::Adopted) });
+        now_ns += 16_000_000;
+        host.update_snapshot(Arc::new(captured), now_ns);
+        assert_eq!(host.snapshot().unwrap().gallery.borrowed_whole(k1), Some(fresh_tex), "settled host must accept fresh capture on consumed close");
+        assert!(host.is_gallery_settled(), "accepting fresh capture must not replay travel");
+
+        let mut invalidated = snap;
+        let g = Arc::make_mut(&mut invalidated.gallery);
+        g.texture_gen = 3;
+        g.flight = Some(GalleryFlight::new(5, None, Dir::Close, Target::Card(k1), Phase::Adopted));
+        now_ns += 16_000_000;
+        host.update_snapshot(Arc::new(invalidated), now_ns);
+        assert_eq!(host.snapshot().unwrap().gallery.borrowed_whole(k1), None, "settled host must drop invalidated texture on consumed close");
+        assert!(host.is_gallery_settled(), "invalidating consumed close must not replay travel");
     }
 }

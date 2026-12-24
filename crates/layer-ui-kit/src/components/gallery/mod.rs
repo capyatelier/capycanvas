@@ -6,6 +6,7 @@ mod stack_tile;
 mod tests;
 mod tile;
 
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use ctk::{
     WindowControlButton, WindowControlLabels, WindowControlOrder, hash_key,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
-use layer_ui::gallery::{CloudState, SIDEBAR_WIDTH};
+use layer_ui::gallery::{CloudState, DrawingKey, GalleryItem, GallerySidebarKind, GalleryView, SIDEBAR_WIDTH};
 
 use crate::components::breadcrumb::Crumb;
 use crate::components::header::{mounted::part_node, mounted::HeaderPart};
@@ -48,11 +49,41 @@ pub fn gallery_scroll_key() -> ScrollAreaKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GalleryCardId(NonZeroU64);
+
+impl GalleryCardId {
+    pub fn from_raw(raw: u64) -> Option<Self> { NonZeroU64::new(raw).map(Self) }
+    pub fn scope(gallery: &GalleryView) -> u64 { hash_key((&gallery.active_location, &gallery.route)) }
+    pub fn for_drawing(scope: u64, key: DrawingKey) -> Self { Self(NonZeroU64::new(hash_key(("gallery-card", scope, 1u8, key.get())).max(1)).unwrap()) }
+    pub fn for_key(gallery: &GalleryView, key: DrawingKey) -> Self { Self::for_drawing(Self::scope(gallery), key) }
+    pub fn for_stack(scope: u64, path: &str) -> Self { Self(NonZeroU64::new(hash_key(("gallery-card", scope, 2u8, path)).max(1)).unwrap()) }
+    pub fn for_item(gallery: &GalleryView, item: &GalleryItem) -> Option<Self> {
+        let scope = Self::scope(gallery);
+        match item { GalleryItem::Stack(s) => Some(Self::for_stack(scope, &s.path)), _ => gallery.item_key(item).map(|k| Self::for_drawing(scope, k)) }
+    }
+    pub fn for_actionable_item(gallery: &GalleryView, item: &GalleryItem) -> Option<Self> {
+        (!matches!(item, GalleryItem::Saving(_))).then(|| Self::for_item(gallery, item)).flatten()
+    }
+    pub fn find_actionable(self, gallery: &GalleryView) -> Option<usize> {
+        gallery.items.iter().position(|item| Self::for_actionable_item(gallery, item) == Some(self))
+    }
+    pub fn find_node(gallery: &GalleryView, node: accesskit::NodeId) -> Option<usize> {
+        gallery.items.iter().position(|item| Self::for_actionable_item(gallery, item).is_some_and(|id| GalleryPart::Item(id).node() == node))
+    }
+}
+
+pub fn gallery_sidebar_id(kind: &GallerySidebarKind) -> u64 { hash_key(("gallery-sidebar", kind)) }
+pub fn gallery_crumb_id(gallery: &GalleryView, index: usize) -> u64 {
+    let seg = &gallery.path[index];
+    hash_key(("gallery-crumb", &gallery.active_location, seg.link.as_ref(), (index + 1 == gallery.path.len()).then_some(&gallery.route), &seg.label))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GalleryPart {
     DragRegion,
     WindowControl(WindowControlButton),
     Capy,
-    Crumb(usize),
+    Crumb(u64),
     Folder,
     More,
     Files,
@@ -75,14 +106,14 @@ pub enum GalleryPart {
     ImportCancel,
     SidebarScrim,
     SidebarPanel,
-    SidebarEntry(usize),
-    SidebarReconnect(usize),
+    SidebarEntry(u64),
+    SidebarReconnect(u64),
     SidebarAddFolder,
     SidebarTrash,
     SidebarDivider,
     SidebarScrollbar,
-    Item(usize),
-    ItemTitle(usize),
+    Item(GalleryCardId),
+    ItemTitle(GalleryCardId),
     RenameField,
     Scrollbar,
     Background,
@@ -124,11 +155,12 @@ pub struct GalleryRenameSpec<'a> {
 }
 
 pub struct GalleryDrawingSpec<'a> {
-    pub key: u64,
+    pub id: Option<GalleryCardId>,
     pub title: &'a str,
     pub detail: &'a str,
     pub a11y_label: &'a str,
     pub preview_texture: Option<u64>,
+    pub paper_color: Option<[f32; 4]>,
     pub aspect_ratio: Option<f32>,
     pub open: bool,
     pub in_fallback: bool,
@@ -145,7 +177,7 @@ pub struct GalleryStackPicture {
 }
 
 pub struct GalleryStackSpec<'a> {
-    pub key: u64,
+    pub id: GalleryCardId,
     pub title: &'a str,
     pub detail: &'a str,
     pub a11y_label: &'a str,
@@ -163,7 +195,7 @@ impl GalleryStackSpec<'_> {
 }
 
 pub struct GalleryImportableSpec<'a> {
-    pub key: u64,
+    pub id: Option<GalleryCardId>,
     pub title: &'a str,
     pub badge: &'a str,
     pub a11y_label: &'a str,
@@ -174,8 +206,13 @@ pub struct GalleryImportableSpec<'a> {
 
 pub enum GalleryItemSpec<'a> {
     Drawing(GalleryDrawingSpec<'a>),
+    Saving(GalleryDrawingSpec<'a>),
     Stack(GalleryStackSpec<'a>),
     Importable(GalleryImportableSpec<'a>),
+}
+
+impl GalleryItemSpec<'_> {
+    pub fn id(&self) -> Option<GalleryCardId> { match self { Self::Drawing(d) | Self::Saving(d) => d.id, Self::Stack(s) => Some(s.id), Self::Importable(f) => f.id } }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -664,12 +701,14 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         for slot in visible_range.clone() {
             let index = content.arrangement.map_or(slot, |arrangement| arrangement.item_at(slot));
             let cell = match content.arrangement {
-                Some(arrangement) => reflowed_cell(ctx, arrangement.motion, index, spec.cell_rect_in_content(slot)),
+                Some(arrangement) => reflowed_cell(ctx, arrangement.motion, content.items[index].id(), spec.cell_rect_in_content(slot)),
                 None => spec.cell_rect_in_content(slot),
             };
             let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
             let viewport_preview = match &content.items[index] {
-                GalleryItemSpec::Drawing(drawing) => spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio),
+                GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => {
+                    spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio)
+                }
                 GalleryItemSpec::Stack(stack) => stack_tile::stack_layers(&spec, viewport_cell, stack).cover,
                 GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
             };
@@ -681,8 +720,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             }
             let drop_active = content.drop_target == Some(index);
             match &content.items[index] {
-                GalleryItemSpec::Drawing(drawing) => {
-                    let rename = content.rename.as_ref().filter(|r| r.index == index);
+                GalleryItemSpec::Drawing(drawing) | GalleryItemSpec::Saving(drawing) => {
+                    let interactive = matches!(&content.items[index], GalleryItemSpec::Drawing(_));
+                    let rename = interactive.then(|| content.rename.as_ref().filter(|r| r.index == index)).flatten();
                     let edited = tile::paint_drawing_tile(
                         ctx,
                         &mut controls,
@@ -694,7 +734,8 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                         drawing,
                         rename,
                         content,
-                        drop_active,
+                        interactive && drop_active,
+                        interactive,
                         &mut grid_children,
                     );
                     if let Some(rect) = edited {
@@ -828,10 +869,11 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
     (controls.parts, mounted)
 }
 
-fn reflowed_cell<T, O>(ctx: &mut PaintCtx<'_, T, O>, motion: u64, index: usize, cell: Rect) -> Rect {
+fn reflowed_cell<T, O>(ctx: &mut PaintCtx<'_, T, O>, motion: u64, card_id: Option<GalleryCardId>, cell: Rect) -> Rect {
+    let Some(card_id) = card_id else { return cell };
     let shift = Some(crate::CAPY_METRICS.motion.list().shift);
-    let x = ctx.transition_value(("gallery-reflow", motion, index, "x"), cell.x, shift);
-    let y = ctx.transition_value(("gallery-reflow", motion, index, "y"), cell.y, shift);
+    let x = ctx.transition_value(("gallery-reflow", motion, card_id, "x"), cell.x, shift);
+    let y = ctx.transition_value(("gallery-reflow", motion, card_id, "y"), cell.y, shift);
     Rect::new(x, y, cell.width, cell.height)
 }
 
@@ -896,6 +938,7 @@ fn paint_drag_ghost<O: Copy + Eq + std::hash::Hash>(
 ) {
     let (picture, texture) = match item {
         GalleryItemSpec::Drawing(drawing) => (spec.drawing_rect_for_cell(cell, drawing.aspect_ratio), drawing.preview_texture),
+        GalleryItemSpec::Saving(saving) => (spec.drawing_rect_for_cell(cell, saving.aspect_ratio), saving.preview_texture),
         GalleryItemSpec::Stack(stack) => (stack_tile::stack_layers(spec, cell, stack).cover, stack.cover_texture()),
         GalleryItemSpec::Importable(file) => (tile::importable_rect(spec, cell, file), file.preview_texture),
     };

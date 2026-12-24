@@ -689,9 +689,9 @@ fn paint_breadcrumb<O: Copy + Eq + std::hash::Hash>(
             paint_crumb(ctx, theme, rect, label, current, None, row.rtl);
             continue;
         }
-        parts.push((GalleryPart::Crumb(shown), rect));
+        parts.push((GalleryPart::Crumb(content.path[shown].id), rect));
         let name = content.path[click_index].label;
-        let bound = controls.bind_button(ctx, GalleryPart::Crumb(click_index), rect, true, children, || {
+        let bound = controls.bind_button(ctx, GalleryPart::Crumb(content.path[click_index].id), rect, true, children, || {
             button_node(format!("gallery-crumb-{click_index}"), name, rect)
         });
         let visual_state = if target.is_some() { Some(bound) } else { None };

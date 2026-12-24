@@ -26269,11 +26269,12 @@ fn menu_action_text_commands_act_on_focused_text_fields_and_gallery_across_hosts
         let gallery = Arc::make_mut(&mut gallery_snap.gallery);
         gallery.screen = ScreenMode::Gallery;
         gallery.route = GalleryRoute::Root;
+        let study_ref = layer_ui::gallery::GalleryRef {
+            folder: layer_ui::gallery::FolderId::primary(),
+            entry: layer_ui::gallery::GalleryEntryId("study.capy".into()),
+        };
         gallery.items = vec![GalleryItem::Drawing(layer_ui::gallery::GalleryDrawing {
-            id: layer_ui::gallery::GalleryRef {
-                folder: layer_ui::gallery::FolderId::primary(),
-                entry: layer_ui::gallery::GalleryEntryId("study.capy".into()),
-            },
+            id: study_ref.clone(),
             name: "Study".into(),
             stack: None,
             canvas_size: Some([1024, 768]),
@@ -26288,6 +26289,7 @@ fn menu_action_text_commands_act_on_focused_text_fields_and_gallery_across_hosts
             has_import_notes: false,
             importing: false,
         })];
+        gallery.ref_keys = Arc::new([(study_ref, layer_ui::gallery::DrawingKey::new(1).unwrap())].into());
         let mut gallery_host = WorkspaceHost::with_platform(platform);
         gallery_host.update_snapshot(Arc::new(gallery_snap.clone()), 0);
         gallery_host.build_scene([1440.0, 900.0], 1.0, Some(true), 0);
