@@ -1037,6 +1037,14 @@ impl UiSnapshot {
                 session.application_menu(crate::ApplicationMenu::Primary),
             ));
             next.application_menus = Arc::from(menus);
+        } else if ws_changed || (mask & (regions::LAYOUT | regions::CUSTOMIZATION)) != 0 {
+            let mut menus = self.application_menus.to_vec();
+            for (kind, menu) in &mut menus {
+                if matches!(kind, crate::ApplicationMenu::Window | crate::ApplicationMenu::Primary) {
+                    *menu = session.application_menu(*kind);
+                }
+            }
+            next.application_menus = Arc::from(menus);
         }
         let locks = |camera: &crate::Camera| (camera.zoom_locked, camera.rotation_locked);
         if next.zoom_menu.is_none() || (mask & (regions::COMMANDS | regions::SETTINGS)) != 0 || locks(&self.camera) != locks(&next.camera) {
@@ -1797,5 +1805,74 @@ mod tests {
         let ch4 = session.set_proof_recipe(Some(layer_core::color::ProofRecipe::new("Replacement".into(), profile))).unwrap();
         let snap4 = settled.publish_session(&mut session, ch4, 4);
         assert_eq!(snap4.proof_print.profile_name.as_deref(), Some("Replacement"));
+    }
+
+    #[test]
+    fn publish_session_refreshes_window_and_primary_menu_panel_checkmarks_on_layout_change() {
+        use crate::{ApplicationMenu, ContextMenuItem, CustomizationAction, Panel, UiAction};
+        fn find_panel_item(sections: &[Vec<ContextMenuItem>], target: Panel) -> Option<(Option<bool>, Option<UiAction>)> {
+            for item in sections.iter().flatten() {
+                if matches!(
+                    item.action,
+                    Some(UiAction::Customize {
+                        action: CustomizationAction::SetPanelVisible { panel, .. }
+                    }) if panel == target
+                ) {
+                    return Some((item.selected, item.action.clone()));
+                }
+                if let Some(found) = find_panel_item(&item.sections, target) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let lookup = |snap: &UiSnapshot, menu: ApplicationMenu, panel: Panel| {
+            let sections = &snap.application_menu(menu).expect("published menu").sections;
+            find_panel_item(sections, panel).expect("panel menu item")
+        };
+
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let ch0 = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let snap0 = UiSnapshot::from_state(session.state(), ch0, 0).publish_session(&mut session, ch0, 0);
+
+        // Open another panel first so UndoWorkspace is already enabled and subsequent
+        // SetPanelVisible changes emit regions::LAYOUT without regions::COMMANDS.
+        let ch1 = session
+            .dispatch(UiAction::Customize {
+                action: CustomizationAction::SetPanelVisible { panel: Panel::Histogram, visible: true },
+            })
+            .unwrap();
+        let snap1 = snap0.publish_session(&mut session, ch1, 1);
+
+        let expect_show = Some(UiAction::Customize {
+            action: CustomizationAction::SetPanelVisible { panel: Panel::Waveform, visible: true },
+        });
+        let expect_hide = Some(UiAction::Customize {
+            action: CustomizationAction::SetPanelVisible { panel: Panel::Waveform, visible: false },
+        });
+        assert_eq!(lookup(&snap1, ApplicationMenu::Window, Panel::Waveform), (Some(false), expect_show.clone()));
+        assert_eq!(lookup(&snap1, ApplicationMenu::Primary, Panel::Waveform), (Some(false), expect_show.clone()));
+
+        let show_action = lookup(&snap1, ApplicationMenu::Window, Panel::Waveform).1.unwrap();
+        let ch2 = session.dispatch(show_action).unwrap();
+        assert_ne!(ch2.regions & regions::LAYOUT, 0, "SetPanelVisible must mark LAYOUT");
+        assert_eq!(ch2.regions & regions::COMMANDS, 0, "subsequent panel toggle should not require COMMANDS");
+        let snap2 = snap1.publish_session(&mut session, ch2, 2);
+        assert!(session.state().workspace.layout.panel_group(Panel::Waveform).is_some());
+        assert_eq!(lookup(&snap2, ApplicationMenu::Window, Panel::Waveform), (Some(true), expect_hide.clone()));
+        assert_eq!(lookup(&snap2, ApplicationMenu::Primary, Panel::Waveform), (Some(true), expect_hide.clone()));
+
+        let hide_action = lookup(&snap2, ApplicationMenu::Window, Panel::Waveform).1.unwrap();
+        let ch3 = session.dispatch(hide_action).unwrap();
+        let snap3 = snap2.publish_session(&mut session, ch3, 3);
+        assert!(session.state().workspace.layout.panel_group(Panel::Waveform).is_none());
+        assert_eq!(lookup(&snap3, ApplicationMenu::Window, Panel::Waveform), (Some(false), expect_show.clone()));
+        assert_eq!(lookup(&snap3, ApplicationMenu::Primary, Panel::Waveform), (Some(false), expect_show));
     }
 }
