@@ -151,7 +151,8 @@ impl PalettesPanel {
     fn open_item_menu(&mut self, part: Option<&PanelPart>, pos: [f32; 2], ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
         let (Some(part), Some(snapshot)) = (part, ctx.snapshot) else { return Update::ignored(); };
         let mount = ctx.panel_mount;
-        let opener = ctx.scoped_node(crate::panel_ctx::panel_button_base_node(Panel::Palettes, &part.key()).unwrap());
+        let Some(node) = crate::panel_ctx::panel_button_base_node(Panel::Palettes, &part.key()) else { return Update::ignored(); };
+        let opener = ctx.scoped_node(node);
         let library = &snapshot.brush.color_library;
         let request = ctx.alloc_action_seq();
         let target = match part {

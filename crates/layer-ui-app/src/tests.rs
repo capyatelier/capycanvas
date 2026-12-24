@@ -16142,6 +16142,41 @@ fn a_brush_dragged_inside_its_drawer_is_let_go_when_the_drawer_closes_or_a_row_m
 }
 
 #[test]
+fn a_contact_held_or_right_clicked_beside_the_buttons_of_a_panel_opens_its_menu_and_lets_go() {
+    let hold: ContactStep = |h, at| { h.contact(ContactPhase::Down, at); h.wait(ctk::LONG_PRESS_NS); h.contact(ContactPhase::Up, at); };
+    let right_click: ContactStep = |h, at| { let out = h.host.secondary_click(at, h.now); h.apply(out); };
+    for panel in Panel::ALL {
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "curves".into() } }).unwrap();
+        p6_show_panel(&mut session, panel);
+        let mut h = ContactRig::new(session, TOUCH);
+        for (source, press) in [(TOUCH, hold), (PEN, hold), (MOUSE, right_click)] {
+            h.source = source;
+            let layout = h.host.latest_layout();
+            let mut parts: Vec<(PanelPart, [f32; 2])> = Vec::new();
+            for (r, hit) in layout.hits.iter() {
+                let Some((_, part)) = layout.parts.panel(*hit).filter(|(owner, part)| *owner == panel && !part.is_button()) else { continue };
+                if parts.iter().any(|(seen, _)| std::mem::discriminant(seen) == std::mem::discriminant(&part)) { continue; }
+                let at = (0..400).map(|cell| [r.x + r.width * (0.02 + 0.045 * (cell % 20) as f32), r.y + r.height * (0.98 - 0.05 * (cell / 20) as f32)])
+                    .find(|at| layout.hits.routed_hit_scrolled(*at, &[]).is_some_and(|(top, _)| top.target == *hit));
+                if let Some(at) = at { parts.push((part, at)); }
+            }
+            let has_empty_part = parts.iter().any(|(part, _)| matches!(part, PanelPart::ScrollArea { .. }));
+            assert_eq!(has_empty_part, !matches!(panel, Panel::Toolbar | Panel::Commands | Panel::Color | Panel::Navigator | Panel::Proof), "{panel:?}, {source:?}");
+            for (part, at) in parts {
+                press(&mut h, at);
+                assert!(!h.host.has_active_drag(), "{source:?}: {panel:?} keeps the contact on {part:?}");
+                if matches!(part, PanelPart::ScrollArea { .. }) {
+                    assert!(h.host.active_menu_popup().is_some(), "{source:?}: the empty part of {panel:?} opens the panel's menu");
+                }
+                h.host.close_menu_popup();
+                h.wait(500_000_000);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_toolbar_tile_that_tears_without_hold_pulls_its_bubble_once_the_contact_leaves_its_toolbar() {
     let viewport = [1200., 900.];
     for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
