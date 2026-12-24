@@ -18014,4 +18014,402 @@ mod tests {
             assert!(h.ime_enabled.load(Ordering::Relaxed), "web={web_batch}: 12 pt horizontal wobble on Search activates IME");
         }
     }
+
+    #[test]
+    fn phone_and_web_outside_press_commits_at_lift_for_every_sheet_kind_and_popover() {
+        use ctk_runtime::router::RouterInput;
+        use layer_ui::{
+            BrushSetFamily, CommandId, DrawerPicker, Panel, PhoneAction,
+            PhoneCanvasPanel, PhoneSheetKind, PhoneTileKind,
+        };
+        use layer_ui_app::TargetQuery;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            MenuRoot,
+            MenuSubpage,
+            SettingsBar,
+            DrawerColor,
+            DrawerFilters,
+            DrawerBrushes,
+            DrawerSelect,
+            DrawerLayers,
+            CommandSearch,
+            Alert,
+            BrushSettings,
+            Calibration,
+            CanvasPanel,
+            ContextMenuPopover,
+            TransientPopover,
+        }
+
+        impl Case {
+            const ALL: [Self; 15] = [
+                Self::MenuRoot,
+                Self::MenuSubpage,
+                Self::SettingsBar,
+                Self::DrawerColor,
+                Self::DrawerFilters,
+                Self::DrawerBrushes,
+                Self::DrawerSelect,
+                Self::DrawerLayers,
+                Self::CommandSearch,
+                Self::Alert,
+                Self::BrushSettings,
+                Self::Calibration,
+                Self::CanvasPanel,
+                Self::ContextMenuPopover,
+                Self::TransientPopover,
+            ];
+
+            fn outside_dismisses(self) -> bool {
+                !matches!(self, Self::BrushSettings | Self::Calibration | Self::CanvasPanel)
+            }
+
+            fn pinch_keeps_open(self) -> bool {
+                !matches!(
+                    self,
+                    Self::CommandSearch | Self::Alert | Self::ContextMenuPopover | Self::TransientPopover
+                )
+            }
+
+            fn open(self, h: &mut PhoneRouterHarness, tag: &str) {
+                match self {
+                    Self::MenuRoot => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Menu });
+                        h.settle();
+                        assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Menu));
+                        assert!(h.owner.session().state().phone.menu_navigation.parent().is_none());
+                    }
+                    Self::MenuSubpage => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Menu });
+                        h.settle();
+                        h.owner.dispatch(UiAction::Phone {
+                            action: PhoneAction::MenuOpen {
+                                page: layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::Layer),
+                                menu: None,
+                            },
+                        });
+                        h.settle();
+                        assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Menu));
+                        assert!(h.owner.session().state().phone.menu_navigation.parent().is_some());
+                    }
+                    Self::SettingsBar => {
+                        if h.owner.session().state().settings_bar.is_none() {
+                            h.owner.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+                            h.settle();
+                        }
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } });
+                        h.settle();
+                        assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::SettingsBar));
+                    }
+                    Self::DrawerColor => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
+                        h.settle();
+                        assert!(matches!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Drawer(_))));
+                    }
+                    Self::DrawerFilters => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+                        h.settle();
+                        assert!(matches!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Drawer(_))));
+                    }
+                    Self::DrawerBrushes => {
+                        h.owner.dispatch(UiAction::Phone {
+                            action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } },
+                        });
+                        h.settle();
+                        assert!(matches!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Drawer(_))));
+                    }
+                    Self::DrawerSelect => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } });
+                        h.settle();
+                        assert!(matches!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Drawer(_))));
+                    }
+                    Self::DrawerLayers => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } });
+                        h.settle();
+                        assert!(matches!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Drawer(_))));
+                    }
+                    Self::CommandSearch => {
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::SearchCommands });
+                        h.settle();
+                        assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::CommandSearch));
+                    }
+                    Self::Alert => {
+                        if !h.owner.session().state().document_file.modified {
+                            h.owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+                            h.settle();
+                        }
+                        let change = h.owner.app_mut().rt.session.request_document_close().expect("request close confirm");
+                        h.owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+                        h.settle();
+                        assert!(layer_ui::pending_close_confirm(&h.owner.session().state().requests).is_some());
+                    }
+                    Self::BrushSettings => {
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::EditBrush });
+                        h.settle();
+                        assert_eq!(
+                            h.owner.session().state().active_phone_sheet(),
+                            Some(PhoneSheetKind::BrushSettings),
+                            "{tag}: BrushSettings must open",
+                        );
+                    }
+                    Self::Calibration => {
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::PenPressure });
+                        h.settle();
+                        assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Calibration));
+                    }
+                    Self::CanvasPanel => {
+                        h.set_finger_drawing(0);
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::Hand });
+                        h.settle();
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation });
+                        h.settle();
+                        assert_eq!(
+                            h.owner.session().state().active_phone_sheet(),
+                            Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Separation)),
+                        );
+                    }
+                    Self::ContextMenuPopover => {
+                        let layout = h.owner.session().phone_layout().expect("phone layout");
+                        let bar = h.owner.session().state().phone_bar().expect("phone bar");
+                        let tile_idx = bar.tiles.iter()
+                            .position(|t| t.enabled && matches!(t.kind, PhoneTileKind::Control(_)))
+                            .expect("enabled phone control tile");
+                        let b = layout.tiles[tile_idx];
+                        let pos = [b.x + b.width * 0.5, b.y + b.height * 0.5];
+                        h.owner.clock.advance_ms(16);
+                        let opened = h.router.try_secondary_click(
+                            ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+                            Some(pos),
+                            Default::default(),
+                            h.owner.clock.now_ns(),
+                            |_| {},
+                        );
+                        assert!(opened, "secondary click on phone tile must route to UI");
+                        h.settle();
+                        assert!(h.shared.ui.presented_hits().regions.menu().is_some(), "context menu popover must be open");
+                    }
+                    Self::TransientPopover => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } });
+                        h.settle();
+                        let layer_id = h.owner.session().state().layers[0].id;
+                        let row = h.query(TargetQuery::LayerRow(layer_id)).expect("active layer row");
+                        let a = [row.x + row.width * 0.43, row.y + row.height * 0.5];
+                        let b = [row.x + row.width * 0.57, row.y + row.height * 0.5];
+                        h.send_touch(&[(0, ctk::PointerPhase::Down, a), (1, ctk::PointerPhase::Down, b)]);
+                        h.send_touch(&[(0, ctk::PointerPhase::Up, a), (1, ctk::PointerPhase::Up, b)]);
+                        assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id));
+                        assert!(h.shared.ui.presented_hits().regions.1.is_some(), "transient popover must be presented");
+                    }
+                }
+            }
+
+            fn is_open(self, h: &PhoneRouterHarness) -> bool {
+                match self {
+                    Self::MenuRoot => h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::Menu),
+                    Self::MenuSubpage => {
+                        h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::Menu)
+                            && h.owner.session().state().phone.menu_navigation.parent().is_some()
+                    }
+                    Self::SettingsBar => h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::SettingsBar),
+                    Self::DrawerColor
+                    | Self::DrawerFilters
+                    | Self::DrawerBrushes
+                    | Self::DrawerSelect
+                    | Self::DrawerLayers => matches!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Drawer(_))),
+                    Self::CommandSearch => h.owner.session().state().command_search.is_some(),
+                    Self::Alert => layer_ui::pending_close_confirm(&h.owner.session().state().requests).is_some(),
+                    Self::BrushSettings => h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::BrushSettings),
+                    Self::Calibration => h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::Calibration),
+                    Self::CanvasPanel => matches!(
+                        h.owner.session().state().active_phone_sheet(),
+                        Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Separation)),
+                    ),
+                    Self::ContextMenuPopover => h.shared.ui.presented_hits().regions.menu().is_some(),
+                    Self::TransientPopover => h.owner.session().state().layer_tools.opacity_popup.is_some(),
+                }
+            }
+
+            fn close(self, h: &mut PhoneRouterHarness) {
+                match self {
+                    Self::Alert => {
+                        if let Some((id, _)) = layer_ui::pending_close_confirm(&h.owner.session().state().requests) {
+                            h.owner.send(OwnerMsg::RespondDocumentClose {
+                                id,
+                                decision: layer_ui::CloseDecision::Cancel,
+                                reply: None,
+                            });
+                            h.settle();
+                        }
+                    }
+                    Self::ContextMenuPopover => {
+                        if self.is_open(h) {
+                            h.send_touch(&[(0, ctk::PointerPhase::Down, [195.0, 120.0])]);
+                            h.send_touch(&[(0, ctk::PointerPhase::Up, [195.0, 120.0])]);
+                        }
+                    }
+                    Self::TransientPopover => {
+                        if self.is_open(h) {
+                            h.send_touch(&[(0, ctk::PointerPhase::Down, [195.0, 120.0])]);
+                            h.send_touch(&[(0, ctk::PointerPhase::Up, [195.0, 120.0])]);
+                        }
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } });
+                        h.settle();
+                    }
+                    Self::CanvasPanel => {
+                        if self.is_open(h) {
+                            h.owner.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } });
+                            h.settle();
+                        }
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::DrawingBrush });
+                        h.settle();
+                        h.set_finger_drawing(1);
+                    }
+                    _ => {
+                        if self.is_open(h) {
+                            h.owner.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } });
+                            h.settle();
+                        }
+                    }
+                }
+                h.owner.settle(32);
+                h.settle();
+                assert!(!self.is_open(h), "{self:?} must be closed during cleanup");
+            }
+        }
+
+        let outside = [195.0, 140.0];
+        let drain_canvas = |h: &mut PhoneRouterHarness, where_: &str| {
+            for _ in 0..32 {
+                h.owner.clock.advance_ms(16);
+                let _ = h.owner.take_frames();
+                h.owner.deliver();
+                if !h.owner.session().engine().backend().startup.canvas_ready {
+                    h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+                    h.owner.worker.show_drawing();
+                    h.owner.deliver();
+                }
+                let _ = h.owner.render_now();
+                h.owner.deliver();
+                h.owner.turn();
+                if !h.owner.runtime().waiting_for_worker
+                    && h.owner.session().stroke_lifecycle() == layer_ui::StrokeLifecycle::Idle
+                {
+                    break;
+                }
+            }
+            h.settle();
+            assert_eq!(
+                h.owner.session().stroke_lifecycle(),
+                layer_ui::StrokeLifecycle::Idle,
+                "{where_}: waiting={} in_flight={} canvas_ready={}",
+                h.owner.runtime().waiting_for_worker,
+                h.owner.worker.frames_in_flight().load(Ordering::Acquire),
+                h.owner.session().engine().backend().startup.canvas_ready,
+            );
+        };
+        for web_batch in [false, true] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            if !h.owner.session().state().workspace.layout.fixed_settings() {
+                let mut ws = h.owner.session().state().workspace.clone();
+                let platform = h.owner.session().state().platform;
+                ws.layout = layer_ui::WorkspacePreset::Painter.layout(platform);
+                h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+                h.settle();
+            }
+            h.owner.deliver();
+            h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            h.owner.worker.show_drawing();
+            h.owner.settle(32);
+            h.settle();
+            assert!(h.owner.session().engine().backend().startup.canvas_ready);
+            h.set_finger_drawing(1);
+
+            for case in Case::ALL {
+                for use_pen in [false, true] {
+                    let tag = format!("web={web_batch} case={case:?} pen={use_pen}");
+                    case.open(&mut h, &tag);
+                    assert!(case.is_open(&h), "{tag}: opened");
+
+                    if use_pen {
+                        let _ = h.send_pen(PenPhase::Down, outside, 0.6);
+                    } else {
+                        let _ = h.send_touch(&[(0, ctk::PointerPhase::Down, outside)]);
+                    }
+                    assert!(case.is_open(&h), "{tag}: outside Down must keep open");
+
+                    h.owner.clock.advance_ms(220);
+                    if use_pen {
+                        let _ = h.send_pen(PenPhase::Move, outside, 0.6);
+                    } else {
+                        let _ = h.send_touch(&[(0, ctk::PointerPhase::Move, outside)]);
+                    }
+                    let _ = h.route(RouterInput::Tick { time_ns: h.owner.clock.now_ns() });
+                    h.settle();
+                    assert!(case.is_open(&h), "{tag}: outside hold must keep open");
+
+                    if use_pen {
+                        let _ = h.send_pen(PenPhase::Up, outside, 0.0);
+                    } else {
+                        let _ = h.send_touch(&[(0, ctk::PointerPhase::Up, outside)]);
+                    }
+                    drain_canvas(&mut h, &tag);
+                    if case.outside_dismisses() {
+                        assert!(!case.is_open(&h), "{tag}: lift must close");
+                    } else {
+                        assert!(case.is_open(&h), "{tag}: non-dismissable sheet must stay open on lift");
+                    }
+
+                    if use_pen {
+                        h.owner.clock.advance_ms(3000);
+                    }
+                    if !case.is_open(&h) {
+                        case.open(&mut h, &tag);
+                    }
+                    assert!(case.is_open(&h), "{tag}: reopened for cancel");
+
+                    if use_pen {
+                        let _ = h.send_pen(PenPhase::Down, outside, 0.6);
+                    } else {
+                        let _ = h.send_touch(&[(1, ctk::PointerPhase::Down, outside)]);
+                    }
+                    h.owner.clock.advance_ms(220);
+                    if use_pen {
+                        let _ = h.send_pen(PenPhase::Move, outside, 0.6);
+                        let _ = h.send_pen(PenPhase::Cancel, outside, 0.0);
+                    } else {
+                        let _ = h.send_touch(&[(1, ctk::PointerPhase::Move, outside)]);
+                        let _ = h.send_touch(&[(1, ctk::PointerPhase::Cancel, outside)]);
+                    }
+                    drain_canvas(&mut h, &tag);
+                    assert!(case.is_open(&h), "{tag}: outside cancel must keep open");
+                    if use_pen {
+                        h.owner.clock.advance_ms(3000);
+                    }
+
+                    if !use_pen && case.pinch_keeps_open() {
+                        let cam0 = h.owner.session().camera().zoom;
+                        let (p0, p1, m0, m1) = if cam0 > 2.0 {
+                            ([100.0, 140.0], [290.0, 140.0], [145.0, 140.0], [245.0, 140.0])
+                        } else {
+                            ([145.0, 140.0], [245.0, 140.0], [100.0, 140.0], [290.0, 140.0])
+                        };
+                        let _ = h.send_touch(&[(2, ctk::PointerPhase::Down, p0), (3, ctk::PointerPhase::Down, p1)]);
+                        let _ = h.send_touch(&[(2, ctk::PointerPhase::Move, m0), (3, ctk::PointerPhase::Move, m1)]);
+                        let _ = h.send_touch(&[(2, ctk::PointerPhase::Up, m0), (3, ctk::PointerPhase::Up, m1)]);
+                        assert!(case.is_open(&h), "{tag}: canvas pinch must keep sheet open");
+                        assert!(
+                            (h.owner.session().camera().zoom - cam0).abs() > 0.01,
+                            "{tag}: canvas pinch must zoom canvas ({cam0} -> {})",
+                            h.owner.session().camera().zoom,
+                        );
+                    }
+
+                    case.close(&mut h);
+                    drain_canvas(&mut h, &tag);
+                }
+            }
+        }
+    }
 }

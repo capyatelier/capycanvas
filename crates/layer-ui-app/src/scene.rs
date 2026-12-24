@@ -245,7 +245,6 @@ impl Component for CapyComponent {
             if let Some(part) = layout.parts.phone_menu(*hit) {
                 use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
                 return match part {
-                    M::Outside => L::NONE,
                     M::Page | M::Body => G::NONE.into(),
                     _ => G::TAP_YIELDING_DRAGS.into(),
                 };

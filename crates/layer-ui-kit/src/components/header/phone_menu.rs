@@ -45,7 +45,6 @@ pub enum PhoneMenuPart {
     SwitcherOptions,
     Body,
     Page,
-    Outside,
 }
 
 impl PhoneMenuPart {
@@ -351,7 +350,6 @@ pub struct PhoneMenuShellContent<'a> {
     pub filter_footer: Option<&'a CanvasBarView>,
     pub open_footer_menu: Option<CanvasBarMenuId>,
     pub close_label: &'a str,
-    pub viewport: [f32; 2],
 }
 
 pub struct PhoneMenuFocusContent<'a> {
@@ -421,11 +419,6 @@ pub fn mount_phone_menu_shell<O: Copy + Eq + std::hash::Hash>(
 ) -> PartTable<PhoneMenuPart> {
     let mut controls = ChromeMount::new(owner, mount);
     let mut children = Vec::new();
-    let outside = controls.hit(PhoneMenuPart::Outside);
-    let screen = Rect::from_size(content.viewport);
-    if !screen.is_empty() {
-        out.hit_unconditional(screen, outside);
-    }
 
     let filter_bar = content
         .filter_footer
@@ -972,7 +965,6 @@ mod tests {
             filter_footer: Some(&filter_bar),
             open_footer_menu: None,
             close_label: "Close",
-            viewport: layout.viewport,
         };
         let content = phone_menu_test_content(
             &view,
@@ -1061,7 +1053,6 @@ mod tests {
                 filter_footer: None,
                 open_footer_menu: None,
                 close_label: "Close",
-                viewport: layout.viewport,
             };
             let content = phone_menu_test_content(
                 &view,

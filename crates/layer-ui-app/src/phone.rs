@@ -2008,7 +2008,7 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
 
 pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent) -> Option<DirectionalClaim<CapyComponent>> {
     if !matches!(leaf.owner, ComponentKey::PhoneMenu | ComponentKey::PhoneMenuShell) { return None; }
-    if matches!(ctx.parts().phone_menu(leaf.target)?, PhoneMenuPart::Grip | PhoneMenuPart::Outside | PhoneMenuPart::Strip(_) | PhoneMenuPart::FooterAction(_)) { return None; }
+    if matches!(ctx.parts().phone_menu(leaf.target)?, PhoneMenuPart::Grip | PhoneMenuPart::Strip(_) | PhoneMenuPart::FooterAction(_)) { return None; }
     let rtl = ctx.state().window_chrome.chrome().rtl;
     let offer = phone_menu_back_offer(ctx);
     directional_swipe_claim(leaf, rect, ev, GestureAxis::Horizontal, SwipeDirection::from_rtl_back(rtl), move |ctx: &mut CapyEventCtx<'_>, start, ev| {
@@ -2845,11 +2845,10 @@ impl PhoneMenuShellComponent {
         let layout_check = layout.clone();
         let _layout_ext = inputs.read(move |ctx| sheet_retained_key(ctx, &layout_check, PhoneSheetKind::Menu, false));
         let theme = inputs.read(|ctx| ctx.frame().theme);
-        let viewport = inputs.read(|ctx| ctx.frame().viewport);
         let open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
         inputs.publish(
-            (out, mount, layout, theme, viewport, open_footer_menu),
-            |ctx, (out, mount, layout, theme, viewport, open_footer_menu)| {
+            (out, mount, layout, theme, open_footer_menu),
+            |ctx, (out, mount, layout, theme, open_footer_menu)| {
                 let (state, now_ns) = (ctx.state(), ctx.frame().now_ns);
                 let theme = phone_sheet_theme(&theme);
                 let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == PhoneSheetKind::Menu).or(ctx.frame().snapshot) else { return };
@@ -2868,7 +2867,6 @@ impl PhoneMenuShellComponent {
                         filter_footer: geom.try_bar,
                         open_footer_menu,
                         close_label: close_label.as_ref(),
-                        viewport,
                     }, &label)
                 }));
                 out.set_base_rect(presented.sample.open_rect, false);
@@ -3041,7 +3039,6 @@ pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<
         let layout = ctx.layout_arc();
         return handle_sheet_grip_pointer(ctx.state_mut(), &layout, event, true, false);
     }
-    if part == Some(PhoneMenuPart::Outside) { return Update::consumed(); }
     let Some(snap) = ctx.snapshot_arc() else { return Update::ignored() };
     let route = snap.layout.phone.menu_navigation.current();
     if let Some(PhoneMenuPart::FooterAction(target)) = part {
@@ -3110,7 +3107,7 @@ pub(crate) fn part_reaches_preferences(snap: &UiSnapshot, part: PhonePart) -> bo
 }
 
 pub(crate) fn menu_part_reaches_preferences(snap: &UiSnapshot, route: &PhoneMenuRoute, part: PhoneMenuPart) -> bool {
-    matches!(part, PhoneMenuPart::Back | PhoneMenuPart::Grip | PhoneMenuPart::Outside)
+    matches!(part, PhoneMenuPart::Back | PhoneMenuPart::Grip)
         || snap.phone_menu.as_deref().is_some_and(|view| match menu_action(snap, route, part) {
             Some(action) if action.opens_preferences() => true,
             Some(UiAction::Phone { action: PhoneAction::MenuSelect { route: target, .. } }) => menu_page_reaches_preferences(view, &target, 0),
@@ -3133,7 +3130,7 @@ fn menu_action(snap: &UiSnapshot, route: &PhoneMenuRoute, part: PhoneMenuPart) -
         PhoneMenuPart::Switcher => view.switcher.as_ref().map(|s| stamp_menu_open(s.action.clone(), snap.layout.phone.menu_serial)),
         PhoneMenuPart::SwitcherChoice(i) => view.switcher.as_ref()?.choices.get(i)?.action.clone(),
         PhoneMenuPart::SwitcherOptions => view.switcher.as_ref().and_then(|s| s.options.action.clone()).map(|a| stamp_menu_open(a, snap.layout.phone.menu_serial)),
-        PhoneMenuPart::Grip | PhoneMenuPart::Body | PhoneMenuPart::Page | PhoneMenuPart::Outside | PhoneMenuPart::FooterAction(_) => None,
+        PhoneMenuPart::Grip | PhoneMenuPart::Body | PhoneMenuPart::Page | PhoneMenuPart::FooterAction(_) => None,
     }
 }
 
