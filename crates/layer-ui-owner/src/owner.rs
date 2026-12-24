@@ -7218,6 +7218,9 @@ mod tests {
             "the window returns with the chooser answered");
         for _ in 0..4 { owner.turn(); }
         assert_eq!(published_enabled(&owner, CommandId::Pencil), Some(true));
+        let footer = &owner.runtime().snapshot.document.layer_tools.footer;
+        assert!(footer.iter().any(|slot| slot.button == layer_ui::LayerFooterButton::NewLayer && slot.item.enabled), "New layer returns with the tools");
+        assert_eq!(footer, &owner.runtime().session.state().layer_tools.footer);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

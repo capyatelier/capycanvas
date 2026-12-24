@@ -679,7 +679,8 @@ impl UiSnapshot {
             || self.brush.toolbar_context != state.toolbar_context();
         let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW) || toolbar_context_changed;
         let doc_dirty = has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision
-            || (has(regions::HOST) && self.document.new_drawing != state.new_drawing);
+            || (has(regions::HOST) && self.document.new_drawing != state.new_drawing)
+            || (has(regions::COMMANDS) && self.document.layer_tools.footer != state.layer_tools.footer);
         debug_assert!(
             doc_dirty || self.document.layer_tools.dialogs() == state.layer_tools.dialogs(),
             "a dialog changed without regions::DOCUMENT"
