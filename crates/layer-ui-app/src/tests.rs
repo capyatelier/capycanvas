@@ -25111,7 +25111,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             let margin_pt = [stage.x + 2.0, stage.y + 30.0];
             assert!(scroll.viewport_rect.contains(margin_pt));
             let before_h = host.target_rect(crate::TargetQuery::Drawer).expect("partial phone Color drawer").height;
-            let (expand_actions, _, _) = drag(&mut host, vp, src, margin_pt, [0.0, -48.0], 600_000_000);
+            let (expand_actions, _, _) = drag(&mut host, vp, src, margin_pt, [0.0, -24.0], 600_000_000);
             let _ = host.build_scene(vp, 1.0, Some(true), 680_000_000);
             let after_h = host.target_rect(crate::TargetQuery::Drawer).expect("expanded phone Color drawer").height;
             assert!(after_h > before_h + 20.0, "{dev}: ColorWheelStage corner margin expands partial phone drawer before scrolling: {before_h} -> {after_h}");

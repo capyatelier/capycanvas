@@ -694,6 +694,18 @@ pub enum PhoneSheetKind {
     Alert,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SheetFit {
+    pub natural: f32,
+    pub open: Option<f32>,
+}
+
+impl SheetFit {
+    pub const fn natural(natural: f32) -> Self {
+        Self { natural, open: None }
+    }
+}
+
 impl PhoneSheetKind {
     pub const fn fits_open_to_full(self) -> bool {
         matches!(self, Self::Menu | Self::SettingsBar)
@@ -1354,7 +1366,7 @@ impl PhoneLayout {
     pub fn sheet_policy(
         &self,
         kind: PhoneSheetKind,
-        natural_extent: Option<f32>,
+        fit: Option<SheetFit>,
         keyboard_focused: bool,
     ) -> PhoneSheetPolicy {
         let tall = matches!(kind, PhoneSheetKind::BrushSettings);
@@ -1368,28 +1380,29 @@ impl PhoneLayout {
         let covered = layout.open.y + layout.open.height - layout.keyboard_top;
         let lift = if keyboard_focused && layout.edge == Edge::Bottom { covered.max(0.0) } else { 0.0 };
         if !layout.full_page
-            && let Some(natural) = natural_extent.filter(|v| v.is_finite() && *v > 0.0).map(|v| v + lift)
+            && let Some(fit) = fit.filter(|fit| fit.natural.is_finite() && fit.natural > 0.0)
         {
+            let natural = fit.natural + lift;
+            let declared_open = fit.open.filter(|open| open.is_finite() && *open < fit.natural).map(|open| open + lift);
             let normal_open = layout.open_extent();
             let max_ext = layout.expanded_extent();
+            let corner_min = (2.0 * Self::drawer_scale().corner_radius()).round().min(max_ext);
+            let opens_to_full = !two_stop && (declared_open.is_some() || kind.fits_open_to_full());
             let fit_range = if two_stop {
-                Some((Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext))
+                Some((natural, Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext))
             } else if layout.edge == Edge::Bottom {
-                if kind.fits_open_to_full() {
-                    Some((normal_open, max_ext))
-                } else {
-                    let min_ext = (2.0 * Self::drawer_scale().corner_radius()).round().min(max_ext);
-                    (natural <= normal_open).then_some((min_ext, normal_open))
+                match declared_open {
+                    Some(open) => Some((open, corner_min, max_ext)),
+                    None if kind.fits_open_to_full() => Some((natural, normal_open, max_ext)),
+                    None => (natural <= normal_open).then_some((natural, corner_min, normal_open)),
                 }
             } else {
                 None
             };
-            if let Some((min_ext, max_fit)) = fit_range {
-                let mut open_ext = natural.clamp(min_ext, max_fit);
-                let merge_up = !two_stop
-                    && kind.fits_open_to_full()
-                    && (max_ext - open_ext).abs() <= Self::SHEET_STOP_MERGE;
-                let merge_down = !two_stop && !kind.fits_open_to_full();
+            if let Some((target, min_ext, max_fit)) = fit_range {
+                let mut open_ext = target.clamp(min_ext, max_fit);
+                let merge_up = opens_to_full && (max_ext - open_ext).abs() <= Self::SHEET_STOP_MERGE;
+                let merge_down = !two_stop && !opens_to_full;
                 if merge_up {
                     open_ext = max_ext;
                 }

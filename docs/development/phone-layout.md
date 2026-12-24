@@ -187,6 +187,10 @@ is no bridge joining a tile to its sheet.
     portrait and `min(floor(0.55 × W), floor(1.15 × H))` in landscape, opened
     from the selected brush's › in Brushes or ⋯ on the tool settings bar.
     Painting on the canvas leaves Brush Settings open for live testing.
+  - A portrait drawer whose content declares an open extent
+    (`SheetFit::open`) opens exactly to it, up to the expanded stop: the
+    Color drawer opens to the bottom of its full-width wheel plus the
+    sheet's end space.
   - Three stops: closed, open and expanded. Expanded leaves a 72 px
     (`SHEET_GRID_GAP`) strip of canvas clear of the grid, accounting for the
     8 px gap. If that leaves less than 160 px (`SHEET_MIN_EXPANDED`), the

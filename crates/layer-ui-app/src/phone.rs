@@ -89,7 +89,7 @@ pub(crate) struct PhoneSheetHost {
     active: Option<PhoneSheetKind>,
     track: SheetTrack<PhoneSheetKind>,
     retiring: Option<(PhoneSheetKind, Arc<UiSnapshot>)>,
-    natural_open: Cell<Option<(PhoneSheetKind, f32)>>,
+    natural_open: Cell<Option<(PhoneSheetKind, layer_ui::SheetFit)>>,
     menu_pages: RefCell<PhoneMenuPageCache>,
     menu_frame: RefCell<Option<Box<(MenuFrameKey, MenuFrame)>>>,
     settings_bar_fit: Cell<Option<(u64, f32)>>,
@@ -141,7 +141,7 @@ fn phone_drawer_natural_extent(
     phone: &PhoneLayout,
     snap: &UiSnapshot,
     palette_history_expanded: bool,
-) -> Option<(PhoneSheetKind, f32)> {
+) -> Option<(PhoneSheetKind, layer_ui::SheetFit)> {
     if phone.landscape {
         return None;
     }
@@ -286,7 +286,7 @@ impl PhoneSheetHost {
     }
     pub(crate) fn set_natural_open(&self, kind: PhoneSheetKind, extent: f32) {
         if extent.is_finite() && extent > 0.0 {
-            self.natural_open.set(Some((kind, extent)));
+            self.natural_open.set(Some((kind, layer_ui::SheetFit::natural(extent))));
         }
     }
 
@@ -492,7 +492,7 @@ impl PhoneSheetHost {
     fn sync_natural_open(&self, phone: &PhoneLayout, snap: &UiSnapshot, palette_history_expanded: bool) {
         if let Some(kind) = active_sheet_in(snap) {
             let measured = if kind.fits_open_to_full() {
-                self.fit_open_to_full_extent(kind, phone, snap)
+                self.fit_open_to_full_extent(kind, phone, snap).map(|(k, ext)| (k, layer_ui::SheetFit::natural(ext)))
             } else if is_drawer_kind(kind) {
                 phone_drawer_natural_extent(phone, snap, palette_history_expanded)
             } else {
@@ -2036,7 +2036,7 @@ pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<Lo
             let extent = SheetTrack::sample(track, ev.now_ns);
             let from_ext = cur_policy.stops.get(from_stop).copied().unwrap_or(extent);
             let parent_nat = phone_menu_natural_extent(phone, snap, &parent, &mut state.phone.sheet.menu_pages.borrow_mut()).map(|(_, e)| e);
-            let parent_policy = phone.sheet_policy(PhoneSheetKind::Menu, parent_nat, kb);
+            let parent_policy = phone.sheet_policy(PhoneSheetKind::Menu, parent_nat.map(layer_ui::SheetFit::natural), kb);
             let to_stop = 1.min(parent_policy.stops.len().saturating_sub(1));
             let to_ext = parent_policy.stops.get(to_stop).copied().unwrap_or(from_ext);
             let progress = (initial / width.max(1.0)).clamp(0.0, 1.0);
@@ -2789,7 +2789,7 @@ fn menu_content_clip_key() -> u64 { hash_key("phone-menu-content") }
 
 struct MenuFrameKey {
     view: Arc<layer_ui::PhoneMenuView>, route: PhoneMenuRoute, try_bar: (Option<Bounds>, bool),
-    natural: Option<(PhoneSheetKind, f32)>, extents: [f32; 2], theme: CapyTheme, phone: PhoneLayout,
+    natural: Option<(PhoneSheetKind, layer_ui::SheetFit)>, extents: [f32; 2], theme: CapyTheme, phone: PhoneLayout,
 }
 
 struct MenuFrame { samples: MenuSheetSamples, covered: bool, footer_h: f32, clips_content: bool, placed: Option<Arc<PlacedPhoneMenuPage>> }

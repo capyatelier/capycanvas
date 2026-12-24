@@ -17415,6 +17415,7 @@ mod tests {
             doc
         };
 
+        let points_sheet_top = 446.0_f32;
         let setup_harness = |doc: layer_core::Document, non_dismissing: bool| {
             let mut h = PhoneRouterHarness::new(false, [390, 844]);
             h.set_finger_drawing(1);
@@ -17433,11 +17434,9 @@ mod tests {
             } else {
                 h.owner.dispatch(UiAction::Invoke { command: CommandId::Move });
                 h.settle();
-                let sheet = h.open_panel(Panel::Color);
-                assert!((sheet.y - 446.0).abs() < 1e-3, "Color sheet top expected 446, got {}", sheet.y);
-                446.0
+                h.open_panel(Panel::Color).y
             };
-            let dy = expected_y - 446.0;
+            let dy = expected_y - points_sheet_top;
             {
                 let session = &mut h.owner.app_mut().rt.session;
                 let cam = session.camera().clone();
@@ -17461,8 +17460,8 @@ mod tests {
             ("round_cap_(217,432)", Cap::Round, [217.0, 432.0], false),
         ];
         for (label, cap, pt, expected_admit) in cap_cases {
-            let (h, _) = setup_harness(make_vector_doc(cap), false);
-            let admitted = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(pt);
+            let (h, dy) = setup_harness(make_vector_doc(cap), false);
+            let admitted = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains([pt[0], pt[1] + dy]);
             assert_eq!(admitted, expected_admit, "{label}: PresentedEdgeCandidate::contains disagreed");
         }
 
@@ -17473,8 +17472,8 @@ mod tests {
             ("inverted_sel_(199,432)", true, [199.0, 432.0], true),
         ];
         for (label, inverted, pt, expected_admit) in sel_cases {
-            let (h, _) = setup_harness(make_selection_doc(inverted), false);
-            let admitted = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains(pt);
+            let (h, dy) = setup_harness(make_selection_doc(inverted), false);
+            let admitted = h.shared.ui.presented_hits().regions.edge_candidate().unwrap().contains([pt[0], pt[1] + dy]);
             assert_eq!(admitted, expected_admit, "{label}: PresentedEdgeCandidate::contains disagreed");
         }
 
@@ -17482,12 +17481,13 @@ mod tests {
             ("butt_cap_35pt_drag", make_vector_doc(Cap::Butt), [217.0, 432.0]),
             ("ordinary_sel_35pt_drag", make_selection_doc(false), [200.0, 432.0]),
         ] {
-            let (mut h, _) = setup_harness(doc, false);
+            let (mut h, dy) = setup_harness(doc, false);
+            let pt = [pt[0], pt[1] + dy];
             h.content_touches = 0;
             h.send_touch(&[(0, ctk::PointerPhase::Down, pt)]);
             h.send_touch(&[(0, ctk::PointerPhase::Move, [pt[0], pt[1] + 35.0])]);
             let moved_sheet = h.query(TargetQuery::Drawer).expect("sheet visible during 35pt drag");
-            assert!(moved_sheet.y > 446.0 + 10.0, "{label}: sheet grip must claim 35pt closing drag, got y={}", moved_sheet.y);
+            assert!(moved_sheet.y > points_sheet_top + dy + 10.0, "{label}: sheet grip must claim 35pt closing drag, got y={}", moved_sheet.y);
             h.send_touch(&[(0, ctk::PointerPhase::Up, [pt[0], pt[1] + 35.0])]);
             assert_eq!(h.content_touches, 0, "{label}: claimed edge drag must emit zero content phases");
         }

@@ -988,13 +988,13 @@ fn phone_sheet_policy_atomic_exclusivity_edge_mask_and_filter_coverage() {
 
     let panel_pol = p.sheet_policy(
         crate::PhoneSheetKind::CanvasPanel(crate::PhoneCanvasPanel::Refine),
-        Some(260.),
+        Some(crate::SheetFit::natural(260.)),
         false,
     );
     assert!(panel_pol.two_stop && panel_pol.show_grip && panel_pol.stops == vec![0., 260.]);
     assert_eq!(panel_pol.layout.open.height, 260.);
 
-    let cal_pol = p.sheet_policy(crate::PhoneSheetKind::Calibration, Some(280.), false);
+    let cal_pol = p.sheet_policy(crate::PhoneSheetKind::Calibration, Some(crate::SheetFit::natural(280.)), false);
     assert!(cal_pol.two_stop && cal_pol.show_grip && cal_pol.stops == vec![0., 280.]);
 
     let alert_pol = p.sheet_policy(crate::PhoneSheetKind::Alert, None, false);
@@ -2623,21 +2623,21 @@ fn phone_sheet_policy_sizes_portrait_drawer_to_natural_extent_without_changing_l
     let normal_open = base.stops[1];
     let normal_expanded = base.stops[2];
 
-    let snug = layout.sheet_policy(kind, Some(260.0), false);
+    let snug = layout.sheet_policy(kind, Some(crate::SheetFit::natural(260.0)), false);
     assert_eq!(snug.stops, vec![0.0, 260.0]);
     assert!(snug.layout.merged);
     assert!(!snug.keyboard_retargets_expanded);
     assert_eq!(snug.layout.open.height, 260.0);
     assert_eq!(snug.layout.expanded.height, 260.0);
 
-    let very_short = layout.sheet_policy(kind, Some(48.0), false);
+    let very_short = layout.sheet_policy(kind, Some(crate::SheetFit::natural(48.0)), false);
     let min_ext = (2.0 * PhoneLayout::drawer_scale().corner_radius()).round();
     assert_eq!(very_short.stops, vec![0.0, min_ext]);
     assert!(very_short.layout.merged);
 
     let mid_tall = normal_open + PhoneLayout::SHEET_STOP_MERGE + 40.0;
     assert!(mid_tall < normal_expanded);
-    let kept = layout.sheet_policy(kind, Some(mid_tall), false);
+    let kept = layout.sheet_policy(kind, Some(crate::SheetFit::natural(mid_tall)), false);
     assert_eq!(kept.stops, base.stops);
     assert_eq!(kept.layout.open, base.layout.open);
     assert_eq!(kept.layout.expanded, base.layout.expanded);
@@ -2646,9 +2646,38 @@ fn phone_sheet_policy_sizes_portrait_drawer_to_natural_extent_without_changing_l
     s.set_viewport([844.0, 390.0], [1688, 780]).unwrap();
     let land = s.phone_layout().unwrap();
     let land_base = land.sheet_policy(kind, None, false);
-    let land_natural = land.sheet_policy(kind, Some(260.0), false);
+    let land_natural = land.sheet_policy(kind, Some(crate::SheetFit::natural(260.0)), false);
     assert_eq!(land_natural.stops, land_base.stops);
     assert_eq!(land_natural.layout.open, land_base.layout.open);
+}
+
+#[test]
+fn phone_sheet_policy_opens_a_drawer_to_its_declared_open_extent_below_the_full_stop() {
+    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Photographer, [390, 844]);
+    let layout = s.phone_layout().unwrap();
+    let kind = PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet);
+    let base = layout.sheet_policy(kind, None, false);
+    let [normal_open, full] = [base.stops[1], base.stops[2]];
+    let fit = |natural, open| Some(crate::SheetFit { natural, open: Some(open) });
+
+    for open in [normal_open - 30.0, normal_open + 40.0] {
+        let policy = layout.sheet_policy(kind, fit(full + 200.0, open), false);
+        assert_eq!(policy.stops, vec![0.0, open, full]);
+        assert_eq!(policy.layout.open.height, open);
+        assert_eq!(policy.layout.open.y + open, base.layout.open.y + normal_open);
+        assert_eq!(policy.layout.expanded, base.layout.expanded);
+        assert_eq!(policy.closed_travel, open + PhoneLayout::SHEET_EDGE_GAP);
+    }
+    for open in [full - PhoneLayout::SHEET_STOP_MERGE + 1.0, full + 60.0] {
+        let policy = layout.sheet_policy(kind, fit(full + 200.0, open), false);
+        assert_eq!(policy.stops, vec![0.0, full]);
+        assert!(policy.layout.merged);
+    }
+    assert_eq!(layout.sheet_policy(kind, fit(260.0, 300.0), false).stops, vec![0.0, 260.0]);
+
+    s.set_viewport([844.0, 390.0], [1688, 780]).unwrap();
+    let land = s.phone_layout().unwrap();
+    assert_eq!(land.sheet_policy(kind, fit(900.0, 200.0), false).stops, land.sheet_policy(kind, None, false).stops);
 }
 
 #[test]
@@ -3093,14 +3122,14 @@ fn phone_sheet_policy_fits_portrait_menu_and_settings_bar_between_open_and_expan
             let normal_open = base.stops[1];
             let expanded = base.stops[2];
 
-            let short = layout.sheet_policy(kind, Some(normal_open - 80.0), false);
+            let short = layout.sheet_policy(kind, Some(crate::SheetFit::natural(normal_open - 80.0)), false);
             assert_eq!(short.stops, vec![0.0, normal_open, expanded], "{kind:?} {viewport:?}: never shrinks below default open");
             assert_eq!(short.layout.open.height, normal_open);
             assert!(!short.layout.merged);
 
             let mid = (normal_open + (expanded - PhoneLayout::SHEET_STOP_MERGE - 24.0)) * 0.5;
             if mid > normal_open + 1.0 && expanded - mid > PhoneLayout::SHEET_STOP_MERGE {
-                let fitted = layout.sheet_policy(kind, Some(mid), false);
+                let fitted = layout.sheet_policy(kind, Some(crate::SheetFit::natural(mid)), false);
                 assert_eq!(fitted.stops, vec![0.0, mid, expanded], "{kind:?} {viewport:?}: expands to fit mid content");
                 assert_eq!(fitted.layout.open.height, mid);
                 assert_eq!(fitted.layout.expanded.height, expanded);
@@ -3108,25 +3137,25 @@ fn phone_sheet_policy_fits_portrait_menu_and_settings_bar_between_open_and_expan
             }
 
             let near_full = expanded - PhoneLayout::SHEET_STOP_MERGE * 0.5;
-            let merged_near = layout.sheet_policy(kind, Some(near_full), false);
+            let merged_near = layout.sheet_policy(kind, Some(crate::SheetFit::natural(near_full)), false);
             assert_eq!(merged_near.stops, vec![0.0, expanded], "{kind:?} {viewport:?}: merges open stop when within merge band");
             assert_eq!(merged_near.layout.open.height, expanded);
             assert!(merged_near.layout.merged);
 
-            let overflowing = layout.sheet_policy(kind, Some(expanded + 200.0), false);
+            let overflowing = layout.sheet_policy(kind, Some(crate::SheetFit::natural(expanded + 200.0)), false);
             assert_eq!(overflowing.stops, vec![0.0, expanded], "{kind:?} {viewport:?}: overflowing content clamps to expanded");
             assert_eq!(overflowing.layout.open.height, expanded);
             assert!(overflowing.layout.merged);
 
             let drawer_kind = PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet);
             let drawer_base = layout.sheet_policy(drawer_kind, None, false);
-            let drawer_tall = layout.sheet_policy(drawer_kind, Some(normal_open + 100.0), false);
+            let drawer_tall = layout.sheet_policy(drawer_kind, Some(crate::SheetFit::natural(normal_open + 100.0)), false);
             assert_eq!(drawer_tall.stops, drawer_base.stops, "{viewport:?}: ordinary drawer does not expand past default");
 
             s.set_viewport([viewport[1] as f32, viewport[0] as f32], [viewport[1] * 2, viewport[0] * 2]).unwrap();
             let land = s.phone_layout().unwrap();
             let land_base = land.sheet_policy(kind, None, false);
-            let land_fit = land.sheet_policy(kind, Some(520.0), false);
+            let land_fit = land.sheet_policy(kind, Some(crate::SheetFit::natural(520.0)), false);
             assert_eq!(land_fit.stops, land_base.stops, "{kind:?} {viewport:?}: landscape stops unchanged");
             assert_eq!(land_fit.layout.open, land_base.layout.open);
         }

@@ -94,6 +94,12 @@ impl PhoneHarness {
 
     fn layout(&self) -> PhoneLayout { self.session.phone_layout().expect("phone layout") }
 
+    fn open_sheet_rect(&self) -> ctk_scene::Rect {
+        let kind = self.snap.active_phone_sheet.expect("active phone sheet");
+        let fit = super::phone_drawer_natural_extent(&self.layout(), &self.snap, false).map(|(_, fit)| fit);
+        layer_ui_kit::bounds_to_rect(self.layout().sheet_policy(kind, fit, false).layout.open)
+    }
+
     fn part_rect(&self, part: PhonePart) -> Option<ctk_scene::Rect> {
         let layout = self.host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| (layout.parts.phone(*hit) == Some(part)).then_some(*rect))
@@ -6700,11 +6706,10 @@ fn phone_sheet_header_drag_moves_sheet_while_header_buttons_keep_hits() {
             h.apply([open_action]);
             h.now += 1_000 * MS;
             let _ = h.frame();
-            let layout = h.layout().sheet_layout(false);
             let rect = if label == "CommandSearch" {
-                layer_ui_kit::bounds_to_rect(layout.expanded)
+                layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded)
             } else {
-                layer_ui_kit::bounds_to_rect(layout.open)
+                h.open_sheet_rect()
             };
             let pill_pt = if landscape {
                 [rect.x + 5.5, rect.y + rect.height * 0.5]
@@ -6968,7 +6973,7 @@ fn phone_color_keeps_main_wheel_with_medium_swatches_and_visible_landscape_foote
             }
             h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
             let built_open = h.frame();
-            let sheet_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let sheet_open = h.open_sheet_rect();
             let outer_radii = built_open.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
                 DrawCmd::GlassPanel { rect, radii, .. }
                     if (rect.width - sheet_open.width).abs() <= 1.5 && (rect.height - sheet_open.height).abs() <= 1.5 =>
@@ -8788,7 +8793,7 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
                     visible_sheet.width,
                 );
             } else {
-                let (_, natural) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false)
+                let (_, layer_ui::SheetFit { natural, .. }) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false)
                     .expect("portrait Curves natural extent");
                 let expected = natural.min(open_sheet.height);
                 assert!(
@@ -8931,7 +8936,7 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
     let kb_open = layer_ui_kit::bounds_to_rect(kb_h.layout().sheet_layout(false).open);
     let kb_body = kb_h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
         .expect("Curves body after keyboard Command Search");
-    let (_, kb_natural) = super::phone_drawer_natural_extent(&kb_h.layout(), &kb_h.snap, false)
+    let (_, layer_ui::SheetFit { natural: kb_natural, .. }) = super::phone_drawer_natural_extent(&kb_h.layout(), &kb_h.snap, false)
         .expect("keyboard-open Curves natural extent");
     let kb_expected = kb_natural.min(kb_open.height);
     assert!(
@@ -9508,11 +9513,20 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
                 }
                 Some((sum + 2.0 * outer_inset + pad_t + pad_b).ceil())
             };
+            let leading = drawer.columns.iter().flatten().next().map(|&p| drawer.page_panel(p));
+            let expected_open = (drawer.picker.is_none() && leading == Some(Panel::Color))
+                .then(|| {
+                    let inset = metrics.spacing.panel_inset;
+                    let col_w = (base.open.width - pad_l - pad_r - 2.0 * outer_inset).max(1.0);
+                    layer_ui::ColorPanelLayout::fit(col_w - 2.0 * inset, None, 0.0, false)
+                        .map(|fit| (fit.layout.wheel[1] + fit.layout.wheel[3] + 2.0 * inset + 2.0 * outer_inset + pad_t + pad_b).ceil())
+                })
+                .flatten();
 
             let phone = h.layout();
             let policy = phone.sheet_policy(
                 PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet),
-                expected_natural,
+                expected_natural.map(|natural| layer_ui::SheetFit { natural, open: expected_open }),
                 false,
             );
             match expected_natural {
@@ -9524,6 +9538,14 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
                         body.height,
                     );
                     assert_eq!(policy.stops.len(), 2, "{vp_name} {label}: short panel should merge to 2 stops");
+                }
+                _ if expected_open.is_some() => {
+                    assert!(
+                        (body.height - policy.stops[1]).abs() <= 2.0,
+                        "{vp_name} {label}: Color should open to its wheel stop {:.1} ({expected_open:?}), got {:.1}",
+                        policy.stops[1],
+                        body.height,
+                    );
                 }
                 _ => {
                     assert!(
@@ -11711,22 +11733,22 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
                 &expected_metrics,
             )
             + base.content_padding[3];
-        let (_, natural_short) = super::phone_drawer_natural_extent(&phone, &h411.snap, false).expect("short Layers natural extent");
+        let (_, layer_ui::SheetFit { natural: natural_short, .. }) = super::phone_drawer_natural_extent(&phone, &h411.snap, false).expect("short Layers natural extent");
         assert!((natural_short - expected_layers_h.ceil()).abs() <= 1.0, "portrait-411 dark={dark}: natural {natural_short} vs {expected_layers_h}");
         let short_body = h411
             .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
             .expect("short Layers body");
         assert!((short_body.height - natural_short).abs() <= 2.0, "portrait-411 dark={dark}: short sheet height {} vs {natural_short}", short_body.height);
-        let short_policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet), Some(natural_short), false);
+        let short_policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet), Some(layer_ui::SheetFit::natural(natural_short)), false);
         assert_eq!(short_policy.stops.len(), 2, "portrait-411 dark={dark}: short Layers merges to 2 stops");
 
         for _ in 0..4 {
             h411.apply([UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }]);
         }
         let _ = h411.frame();
-        let (_, natural_tall) = super::phone_drawer_natural_extent(&phone, &h411.snap, false).expect("5-layer natural extent");
+        let (_, layer_ui::SheetFit { natural: natural_tall, .. }) = super::phone_drawer_natural_extent(&phone, &h411.snap, false).expect("5-layer natural extent");
         assert!(natural_tall > base.open.height, "portrait-411 dark={dark}: 5 Medium rows ({natural_tall}) must exceed normal open ({})", base.open.height);
-        let tall_policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet), Some(natural_tall), false);
+        let tall_policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet), Some(layer_ui::SheetFit::natural(natural_tall)), false);
         assert_eq!(tall_policy.stops, base.stops, "portrait-411 dark={dark}: 5 Medium rows must use 3-stop sheet");
         assert_eq!(tall_policy.stops.len(), 3);
 
@@ -13949,9 +13971,9 @@ fn phone_sheets_take_control_list_or_plain_metrics_from_their_content() {
         let body = h
             .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
             .unwrap_or_else(|| panic!("{ctx}: phone drawer body"));
-        if let Some((kind, natural)) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false) {
-            let open = h.layout().sheet_policy(kind, Some(natural), false).stops[1];
-            assert!((body.height - open).abs() <= 0.5, "{ctx}: painted sheet {body:?} vs measured open {open} (natural {natural})");
+        if let Some((kind, fit)) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false) {
+            let open = h.layout().sheet_policy(kind, Some(fit), false).stops[1];
+            assert!((body.height - open).abs() <= 0.5, "{ctx}: painted sheet {body:?} vs measured open {open} ({fit:?})");
         }
         for (rect, _, owner, _) in h.host.latest_layout().hits.iter_entries() {
             if matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::Phone), _)) {
@@ -13991,8 +14013,8 @@ fn phone_sheets_take_control_list_or_plain_metrics_from_their_content() {
                         }).flatten()
                     }).expect("painted ColorWheelStage");
                     assert!(wheel >= full - 0.5, "{ctx}: wheel {wheel} is narrower than the full-width {full}");
-                    let overflow = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false).map_or(0.0, |(kind, natural)| {
-                        natural - *h.layout().sheet_policy(kind, Some(natural), false).stops.last().expect("tall stop")
+                    let overflow = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false).map_or(0.0, |(kind, fit)| {
+                        fit.natural - *h.layout().sheet_policy(kind, Some(fit), false).stops.last().expect("tall stop")
                     }).max(0.0);
                     let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color grip");
                     let _ = h.tap(PhoneHarness::center(grip));
@@ -18869,4 +18891,67 @@ fn phone_sheet_content_scrolls_to_the_sheet_bottom_and_its_last_row_clears_the_c
         }
     }
     assert!(PhoneLayout::drawer_scale().padding() > layer_ui::PANEL_CONTROL_SPACING);
+}
+
+#[test]
+fn phone_color_drawer_opens_exactly_to_the_bottom_of_its_full_width_wheel() {
+    let edges = |top, right, bottom, left| ctk::EdgeInsets { top, right, bottom, left };
+    let note10 = ctk::WindowInsets { safe_area: edges(38.0, 0.0, 46.0, 0.0), system_bars: edges(38.0, 0.0, 46.0, 0.0), status_bar_top: 38.0, ..Default::default() };
+    let controls = layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls);
+    let open = |viewport: [f32; 2], preset, dark, panel| {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, preset);
+        h.dark = dark;
+        let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = note10;
+        h.host.set_window_chrome(chrome);
+        h.settle();
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel } }]);
+        let _ = h.frame();
+        h.now += 800 * MS;
+        let built = h.frame();
+        (h, built)
+    };
+    for viewport in [[411.0_f32, 869.0], [411.0, 715.0], [411.0, 640.0], [360.0, 780.0], [360.0, 640.0], [844.0, 390.0]] {
+        for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator] {
+            for dark in [false, true] {
+                let ctx = format!("{viewport:?} {} dark={dark}", preset.name());
+                let (h, built) = open(viewport, preset, dark, Panel::Color);
+                let wheel = h.host.latest_layout().hits.iter_entries().find_map(|(stage, _, _, hit)| {
+                    h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+                        crate::panels::PanelPart::ColorWheelStage { wheel, .. } if panel == Panel::Color => Some(wheel.translate(stage.x, stage.y)),
+                        _ => None,
+                    }).flatten()
+                }).unwrap_or_else(|| panic!("{ctx}: painted wheel"));
+                let sheet = glass_panels(&built).into_iter().map(|(r, _)| r)
+                    .filter(|r| r.contains([wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5]))
+                    .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
+                    .unwrap_or_else(|| panic!("{ctx}: Color sheet"));
+                assert!(
+                    wheel.y >= sheet.y - 0.5 && wheel.max_y() <= sheet.max_y() + 0.5 && wheel.max_x() <= sheet.max_x() + 0.5,
+                    "{ctx}: wheel {wheel:?} is cut by the open sheet {sheet:?}",
+                );
+                let layout = h.layout().sheet_layout(false);
+                let landscape = viewport[0] > viewport[1];
+                let (extent, full) = if landscape { (sheet.width, layout.expanded.width) } else { (sheet.height, layout.expanded.height) };
+                assert!(extent <= full + 0.5, "{ctx}: open extent {extent} exceeds the full stop {full}");
+                if !landscape {
+                    let wheel_extent = wheel.max_y() - sheet.y + controls.drawer.padding + layout.content_padding[3];
+                    let expected = if full - wheel_extent <= PhoneLayout::SHEET_STOP_MERGE { full } else { wheel_extent };
+                    assert!((extent - expected).abs() <= 1.0, "{ctx}: open extent {extent}, expected {expected} (wheel ends at {wheel_extent}, full {full})");
+                }
+            }
+        }
+    }
+    for viewport in [[411.0_f32, 715.0], [360.0, 640.0]] {
+        for panel in [Panel::Layers, Panel::Adjustments, Panel::Sizes, Panel::ToolSettings, Panel::Palettes] {
+            let (h, _) = open(viewport, WorkspacePreset::Painter, false, panel);
+            let kind = h.snap.active_phone_sheet.unwrap_or_else(|| panic!("{viewport:?} {panel:?}: sheet"));
+            let fit = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false).map(|(_, fit)| fit);
+            assert_eq!(fit.and_then(|fit| fit.open), None, "{viewport:?} {panel:?}: only the Color wheel sets the open stop");
+            let body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .unwrap_or_else(|| panic!("{viewport:?} {panel:?}: drawer body"));
+            let natural_open = h.layout().sheet_policy(kind, fit.map(|fit| layer_ui::SheetFit::natural(fit.natural)), false).stops[1];
+            assert!((body.height - natural_open).abs() <= 0.5, "{viewport:?} {panel:?}: open {} vs {natural_open}", body.height);
+        }
+    }
 }

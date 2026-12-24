@@ -816,7 +816,7 @@ pub fn phone_drawer_natural_height(
     hdr: bool,
     metrics: &CapyMetrics,
     content: DrawerContentMeasure<'_>,
-) -> Option<f32> {
+) -> Option<layer_ui::SheetFit> {
     let [pad_l, pad_t, pad_r, pad_b] = content_padding.map(|v| v.max(0.0));
     let sheet_inner_w = (sheet_width - pad_l - pad_r).max(1.0);
     if let Some(picker) = drawer.picker {
@@ -824,7 +824,7 @@ pub fn phone_drawer_natural_height(
             && let Some(view) = content.drawer_picker.filter(|v| v.picker == picker)
         {
             let height = super::brush_library::picker_drawer_height(&view.rows, metrics);
-            return Some((height + pad_t + pad_b + footer_height.max(0.0)).ceil());
+            return Some(layer_ui::SheetFit::natural((height + pad_t + pad_b + footer_height.max(0.0)).ceil()));
         }
         return None;
     }
@@ -841,17 +841,23 @@ pub fn phone_drawer_natural_height(
             .sum();
         sum + metrics.spacing.sm * panels.len().saturating_sub(1) as f32
     };
-    let body_h = if let Some([sets_w, tools_w]) = drawer.phone_sets_split_widths(col_w) {
-        stack_height(&drawer.columns[0], sets_w).max(stack_height(&drawer.columns[1], tools_w))
+    let (body_h, leading) = if let Some([sets_w, tools_w]) = drawer.phone_sets_split_widths(col_w) {
+        (stack_height(&drawer.columns[0], sets_w).max(stack_height(&drawer.columns[1], tools_w)), None)
     } else {
         let all_panels: Vec<Panel> = drawer.columns.iter().flatten().copied().collect();
         if all_panels.is_empty() {
             return None;
         }
-        stack_height(&all_panels, col_w)
+        (stack_height(&all_panels, col_w), all_panels.first().map(|&p| drawer.page_panel(p)))
     };
     let disclosure_h = drawer_disclosure_footer_height(drawer, metrics, content, Some(col_w));
-    Some((body_h + disclosure_h + 2.0 * outer_inset + pad_t + pad_b + footer_height.max(0.0)).ceil())
+    let chrome_h = 2.0 * outer_inset + pad_t + pad_b + footer_height.max(0.0);
+    let inset = metrics.spacing.panel_inset;
+    let wheel_open = (leading == Some(Panel::Color))
+        .then(|| layer_ui::ColorPanelLayout::fit((col_w - 2.0 * inset).max(0.0), None, 0.0, hdr))
+        .flatten()
+        .map(|fit| (fit.layout.wheel[1] + fit.layout.wheel[3] + 2.0 * inset + chrome_h).ceil());
+    Some(layer_ui::SheetFit { natural: (body_h + disclosure_h + chrome_h).ceil(), open: wheel_open })
 }
 
 pub fn resolve_drawer_placement(
