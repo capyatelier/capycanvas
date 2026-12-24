@@ -2,6 +2,8 @@ use super::*;
 use std::sync::{Mutex, OnceLock};
 
 const MEMORY_SAMPLE_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(not(target_arch = "wasm32"))]
+const HEADLESS_MEMORY_BYTES: u64 = 4 << 30;
 
 #[cfg(target_arch = "wasm32")]
 pub type RendererSetup = std::rc::Rc<dyn Fn(&mut WgpuRasterizer)>;
@@ -24,29 +26,11 @@ struct Factory {
     memory: Mutex<std::sync::Weak<crate::memory_sample::MemorySampler>>,
     #[cfg(not(target_arch = "wasm32"))]
     allocator_memory: layer_core::MemoryOwner,
-    #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
-    _memory_fixture: Option<Arc<crate::memory_sample::MemorySampler>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    fixed_memory: bool,
 }
 impl Drop for Factory {
     fn drop(&mut self) { self.budget.unregister_device(self.memory_device); }
-}
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn fixture_factory(hardware: &RendererFactory, budget: layer_core::MemoryBudget, facts: layer_core::DeviceMemoryFacts) -> RendererFactory {
-    let memory_device = budget.register_device(facts);
-    let mut shared = hardware.0.shared.clone();
-    shared.loss = Default::default();
-    shared.transient_memory = Some(budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)));
-    #[cfg(not(target_arch = "wasm32"))]
-    let memory=Arc::new(crate::memory_sample::fixture_sampler(budget.clone(), memory_device));
-    
-    RendererFactory(Arc::new(Factory { adapter: hardware.adapter().clone(), adapter_summary: hardware.0.adapter_summary.clone(), device: hardware.device().clone(), queue: hardware.queue().clone(),
-        choices: Default::default(), shared, budget: budget.clone(), memory_device,
-        #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
-        #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
-        #[cfg(not(target_arch = "wasm32"))] memory: Mutex::new(Arc::downgrade(&memory)),
-        #[cfg(not(target_arch = "wasm32"))] allocator_memory: budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)),
-        #[cfg(not(target_arch = "wasm32"))] _memory_fixture: Some(memory),
-    }))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key { space: layer_core::color::RgbSpace, depth: layer_core::color::SampleDepth }
@@ -64,14 +48,22 @@ impl RendererFactory {
         Self::with_device(adapter, &PipelineDevice::from(device).with_saved_pipelines(saved), queue)
     }
     pub(super) fn with_device(adapter: wgpu::Adapter, device: &PipelineDevice, queue: wgpu::Queue) -> Self {
+        Self::in_budget(adapter, device, queue, layer_core::MemoryBudget::process(), None)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn headless(adapter: wgpu::Adapter, device: &PipelineDevice, queue: wgpu::Queue) -> Self {
+        let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(HEADLESS_MEMORY_BYTES), ..Default::default() });
+        Self::in_budget(adapter, device, queue, budget, Some(layer_core::DeviceMemoryFacts { budget_bytes: Some(HEADLESS_MEMORY_BYTES), ..Default::default() }))
+    }
+    pub(super) fn in_budget(adapter: wgpu::Adapter, device: &PipelineDevice, queue: wgpu::Queue, budget: layer_core::MemoryBudget, fixed: Option<layer_core::DeviceMemoryFacts>) -> Self {
         #[cfg(not(target_arch="wasm32"))]
         device.bind_queue(&queue);
-        let budget = layer_core::MemoryBudget::process();
-        #[cfg(not(target_arch = "wasm32"))]
-        let facts = crate::display_memory::facts(device, crate::display_memory::usage(device));
-        #[cfg(target_arch = "wasm32")]
-        let facts = layer_core::DeviceMemoryFacts { unified: true, ..Default::default() };
-        let memory_device = budget.register_device(facts);
+        let memory_device = budget.register_device(fixed.unwrap_or_else(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            { crate::display_memory::facts(device, crate::display_memory::usage(device)) }
+            #[cfg(target_arch = "wasm32")]
+            { layer_core::DeviceMemoryFacts { unified: true, ..Default::default() } }
+        }));
         let adapter_info = adapter.get_info();
         let mut shared = pipeline_device::DeviceRecipes::from(device);
         shared.watercolor_carry = crate::watercolor::carry_variant_for_adapter(&adapter_info);
@@ -84,7 +76,7 @@ impl RendererFactory {
             #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] memory: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] allocator_memory,
-            #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))] _memory_fixture: None }))
+            #[cfg(not(target_arch = "wasm32"))] fixed_memory: fixed.is_some() }))
     }
     pub(super) fn pipeline_device(&self, color: layer_core::color::DocumentColor) -> PipelineDevice {
         PipelineDevice::from(self.device().clone()).with_device_recipes(&self.0.shared)
@@ -117,7 +109,9 @@ impl RendererFactory {
     pub(super) fn memory_samples(&self) -> Arc<crate::memory_sample::MemorySampler> {
         let mut cached=self.0.memory.lock().unwrap();
         if let Some(memory)=cached.upgrade() { return memory; }
-        let memory=Arc::new(crate::memory_sample::MemorySampler::new(self.device().clone(),self.0.budget.clone(),self.0.memory_device,self.0.allocator_memory.clone()));
+        let (budget,device)=(self.0.budget.clone(),self.0.memory_device);
+        let memory=Arc::new(if self.0.fixed_memory {crate::memory_sample::MemorySampler::of_budget(budget,device)}
+            else {crate::memory_sample::MemorySampler::new(self.device().clone(),budget,device,self.0.allocator_memory.clone())});
         *cached=Arc::downgrade(&memory);
         memory
     }

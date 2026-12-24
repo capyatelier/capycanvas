@@ -3337,7 +3337,7 @@ fn interleaved_aba_same_tick_packet_matches_across_b_positions() {
 #[test]
 fn renderer_without_timestamp_queries_demotes_under_sustained_late_gpu_completions() {
     let omit = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-    let mut r = pollster::block_on(WgpuRasterizer::headless(Default::default(), crate::Initialization::Headless, omit)).unwrap();
+    let mut r = WgpuRasterizer::native_headless_without(Default::default(), omit).unwrap();
     assert!(!r.device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
     let extent = [256, 256];
     let layer = paint_document(extent, "no timestamps");

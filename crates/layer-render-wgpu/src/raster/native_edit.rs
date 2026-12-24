@@ -282,19 +282,21 @@ impl WgpuRasterizer {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn native_headless_without(color: DocumentColor, omitted: wgpu::Features) -> Result<Self, GpuRasterError> {
-        let mut r = pollster::block_on(Self::headless(color, Initialization::Headless, omitted))?;
-        r.initialize_native(color)?;
-        Ok(r)
+        Self::native_headless(color, omitted, RendererFactory::headless).map(|renderer| *renderer)
     }
     /// Native document renderer whose device is registered in `budget` with `facts`.
     #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
     pub fn new_native_headless_in(color: DocumentColor, facts: layer_core::DeviceMemoryFacts, budget: layer_core::MemoryBudget) -> Result<Box<Self>, GpuRasterError> {
-        let hardware = Self::new_native_headless(color)?;
-        let factory = crate::renderer_factory::fixture_factory(&hardware.factory, budget, facts);
+        Self::native_headless(color, wgpu::Features::empty(), |adapter, device, queue| RendererFactory::in_budget(adapter, device, queue, budget, Some(facts)))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_headless(color: DocumentColor, omitted: wgpu::Features, factory: impl FnOnce(wgpu::Adapter, &PipelineDevice, wgpu::Queue) -> RendererFactory) -> Result<Box<Self>, GpuRasterError> {
+        let (adapter, device, queue) = pollster::block_on(Self::headless_hardware(omitted))?;
+        let factory = factory(adapter, &device.into(), queue);
         let device = factory.pipeline_device(color);
-        let mut renderer = Self::from_factory_inner(factory, device, Initialization::Headless)?;
-        renderer.initialize_native(color)?;
-        Ok(renderer)
+        let mut r = Self::from_factory_inner(factory, device, Initialization::Headless)?;
+        r.initialize_native(color)?;
+        Ok(r)
     }
 
     #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]

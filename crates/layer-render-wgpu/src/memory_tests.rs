@@ -2987,6 +2987,16 @@ fn opacity_edits_on_the_working_layer_read_only_that_layer_after_the_first() {
     }
 }
 
+#[test]
+fn a_headless_renderer_keeps_its_memory_limit_beside_a_neighbour_that_holds_memory() {
+    let color=layer_core::color::DocumentColor::default();
+    let new=||WgpuRasterizer::new_native_headless(color).unwrap();
+    let (first,neighbour)=(new(),new());
+    let limit=first.memory.display_limit();
+    neighbour.memory.raster_owner().report(layer_core::MemoryReport {gpu_bytes:1<<50,pinned_gpu_bytes:1<<50,..Default::default()});
+    assert_eq!([first.memory.display_limit(),new().memory.display_limit()],[limit;2]);
+}
+
 fn tablet_renderer(color:layer_core::color::DocumentColor)->WgpuRasterizer {
     renderer_in_budget(color,layer_core::DeviceMemoryFacts {budget_bytes:Some(1<<30),unified:true,..Default::default()},
         MemoryBudget::with_facts(MemoryFacts {host_default_bytes:Some(1<<30),override_bytes:Some(1<<30),..Default::default()})).unwrap()

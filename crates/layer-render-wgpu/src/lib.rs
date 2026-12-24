@@ -1389,7 +1389,7 @@ impl WgpuRasterizer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn headless(color: layer_core::color::DocumentColor, initialization: Initialization, omitted: wgpu::Features) -> Result<Self, GpuRasterError> {
+    async fn headless_hardware(omitted: wgpu::Features) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), GpuRasterError> {
         let instance = Self::headless_instance();
         let indexed_adapter = std::env::var("LAYER_GPU_INDEX")
             .ok()
@@ -1428,23 +1428,17 @@ impl WgpuRasterizer {
             })
             .await
             .map_err(|error| GpuRasterError::DeviceRequest(error.to_string()))?;
-
-        Self::from_wgpu_inner(
-            adapter,
-            PipelineDevice::from(device).with_working_space(color.space).with_depth(color.depth),
-            queue,
-            initialization,
-        ).map(|renderer| *renderer)
+        Ok((adapter, device, queue))
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), test))]
+    #[cfg(test)]
     fn from_wgpu_inner(
         adapter: wgpu::Adapter,
         device: PipelineDevice,
         queue: wgpu::Queue,
         initialization: Initialization,
     ) -> Result<Box<Self>, GpuRasterError> {
-        Self::from_factory_inner(RendererFactory::with_device(adapter, &device, queue), device, initialization)
+        Self::from_factory_inner(RendererFactory::headless(adapter, &device, queue), device, initialization)
     }
     fn from_factory_inner(factory: RendererFactory, device: PipelineDevice, initialization: Initialization) -> Result<Box<Self>, GpuRasterError> {
         let (adapter, queue) = (factory.adapter().clone(), factory.queue().clone());

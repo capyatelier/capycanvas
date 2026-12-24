@@ -17,21 +17,20 @@ impl Drop for MemorySampler {
 }
 #[derive(Clone)]
 struct Sample { memory: MemorySnapshot, budget: Arc<MemoryBudgetSummary> }
-#[cfg(any(test, feature = "test-support"))]
-pub(super) fn fixture_sampler(budget: MemoryBudget, id: MemoryDevice) -> MemorySampler {
-    let refresh = budget.clone();
-    MemorySampler::with_updates(move || {
-        budget.flush_reports();
-        let snapshot = budget.snapshot();
-        Sample { memory: MemorySnapshot { sampled_at: Instant::now(), process: None, gpu: None },
-            budget: Arc::new(MemoryBudgetSummary::new(&snapshot, id)) }
-    }, |sample| sample, move |sample| {
-        refresh.flush_reports();
-        let snapshot = refresh.snapshot();
-        sample.budget = Arc::new(MemoryBudgetSummary::new(&snapshot, id));
-    })
-}
 impl MemorySampler {
+    pub(super) fn of_budget(budget: MemoryBudget, id: MemoryDevice) -> Self {
+        let refresh = budget.clone();
+        Self::with_updates(move || {
+            budget.flush_reports();
+            let snapshot = budget.snapshot();
+            Sample { memory: MemorySnapshot { sampled_at: Instant::now(), process: None, gpu: None },
+                budget: Arc::new(MemoryBudgetSummary::new(&snapshot, id)) }
+        }, |sample| sample, move |sample| {
+            refresh.flush_reports();
+            let snapshot = refresh.snapshot();
+            sample.budget = Arc::new(MemoryBudgetSummary::new(&snapshot, id));
+        })
+    }
     pub fn new(device: wgpu::Device, budget: MemoryBudget, id: MemoryDevice, allocator: MemoryOwner) -> Self {
         let mut peak = 0;
         let refresh = budget.clone();
