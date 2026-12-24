@@ -313,7 +313,7 @@ pub enum StrokeLifecycle {
     Committing,
 }
 
-type PhoneSheetSig = Option<(PhoneSheetKind, Option<Panel>, Option<DrawerPicker>, Option<CanvasBarContext>)>;
+type PhoneSheetSig = Option<(PhoneSheetIdentity, Option<CanvasBarContext>)>;
 
 pub struct UiSession<R: CanvasRenderer> {
     asset_writer:std::sync::Mutex<crate::asset_store::DrawingAssets>,
@@ -8956,11 +8956,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn phone_sheet_sig(&self) -> PhoneSheetSig {
         let kind = self.state.active_phone_sheet()?;
-        let drawer = matches!(kind, PhoneSheetKind::Drawer(_)).then(|| self.state.customization.drawer.as_ref()).flatten();
         Some((
-            kind,
-            drawer.and_then(|d| d.columns.first().and_then(|c| c.first().copied())),
-            drawer.and_then(|d| d.picker),
+            kind.identity(self.state.customization.drawer.as_ref()),
             matches!(kind, PhoneSheetKind::SettingsBar).then(|| self.state.settings_bar.as_ref().map(|b| b.context)).flatten(),
         ))
     }

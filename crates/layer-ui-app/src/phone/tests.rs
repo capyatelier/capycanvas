@@ -1063,6 +1063,11 @@ fn landscape_right_edge_brushes_sheet_grip_title_drag_and_fling() {
     h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: brushes_tile } }]);
     h.now += 1_000 * MS;
     let _ = h.frame();
+    let reopened = h.host.target_rect(crate::TargetQuery::Drawer).unwrap();
+    assert!((reopened.width - dragged_exp.width).abs() < 1.0, "Brushes reopens at the expanded stop it was left at: {reopened:?} vs {dragged_exp:?}");
+    let _ = h.drag_sheet_from(PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap()), open_rect.width);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
     let fling_pt = PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap());
     let _ = h.touch(63, PointerPhase::Down, fling_pt, 2);
     let _ = h.touch(63, PointerPhase::Move, [fling_pt[0] + 60.0, fling_pt[1]], 10);
@@ -19095,16 +19100,20 @@ fn every_phone_sheet_opener(platform: Platform, viewport: [f32; 2]) -> Vec<(Stri
     phone_sheet_openers().into_iter().map(|(name, actions)| (name.to_string(), actions)).chain(tiles).collect()
 }
 
-fn open_settled_phone_sheet(viewport: [f32; 2], actions: Vec<UiAction>) -> Option<PhoneHarness> {
-    let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
-    h.host.set_reduced_motion(false);
-    h.apply(actions);
+fn settle_phone_sheet(h: &mut PhoneHarness) {
     for _ in 0..2 {
         h.publish();
         h.settle();
         h.now += 1_000 * MS;
         let _ = h.frame();
     }
+}
+
+fn open_settled_phone_sheet(viewport: [f32; 2], actions: Vec<UiAction>) -> Option<PhoneHarness> {
+    let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    h.apply(actions);
+    settle_phone_sheet(&mut h);
     h.snap.active_phone_sheet?;
     h.host.sheet_rect(h.now).map(|_| h)
 }
@@ -19140,4 +19149,129 @@ fn a_tap_on_any_phone_sheet_grip_or_header_keeps_the_sheet_at_its_stop() {
         }
     }
     assert!(bad.is_empty(), "a tap on a phone sheet's grip or header never changes its stop:\n{}", bad.join("\n"));
+}
+
+fn sheet_extent(h: &PhoneHarness) -> Option<f32> {
+    let sheet = h.host.sheet_rect(h.now)?;
+    Some(if h.viewport[0] > h.viewport[1] { sheet.width } else { sheet.height })
+}
+
+fn drag_sheet_grip_to(h: &mut PhoneHarness, extent: f32) -> Option<f32> {
+    let grip = *sheet_grip_rects(h).first()?;
+    let _ = h.drag_sheet_from(PhoneHarness::center(grip), extent);
+    settle_phone_sheet(h);
+    sheet_extent(h)
+}
+
+fn close_and_reopen_phone_sheet(h: &mut PhoneHarness, open: &[UiAction]) -> Result<f32, String> {
+    h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+    settle_phone_sheet(h);
+    if let Some(kind) = crate::phone::active_sheet_in(&h.snap) {
+        return Err(format!("{kind:?} stayed open after DismissSheet"));
+    }
+    h.apply(open.last().cloned());
+    settle_phone_sheet(h);
+    sheet_extent(h).ok_or_else(|| "no sheet after reopening".into())
+}
+
+#[test]
+fn a_phone_drawer_reopens_at_the_stop_the_painter_last_dragged_it_to() {
+    let mut bad = Vec::new();
+    let mut remembered = Vec::new();
+    for viewport in [[411.0, 891.0], [891.0, 411.0]] {
+        for (name, open) in every_phone_sheet_opener(Platform::Android, viewport) {
+            let Some(mut h) = open_settled_phone_sheet(viewport, open.clone()) else { continue };
+            let kind = crate::phone::active_sheet_in(&h.snap).expect("open sheet");
+            let name = format!("{viewport:?} {name}");
+            let half = sheet_extent(&h).expect("sheet extent");
+            let Some(full) = drag_sheet_grip_to(&mut h, f32::MAX).filter(|full| *full > half + 20.0) else { continue };
+            let after_full = if kind.fits_open_to_full() { half } else { full };
+            match close_and_reopen_phone_sheet(&mut h, &open) {
+                Ok(extent) if (extent - after_full).abs() < 1.0 => {}
+                got => {
+                    bad.push(format!("{name}: dragged to full {full}, reopened at {got:?}, expected {after_full}"));
+                    continue;
+                }
+            }
+            if kind.fits_open_to_full() { continue; }
+            if drag_sheet_grip_to(&mut h, half).is_none_or(|extent| (extent - half).abs() >= 1.0) {
+                bad.push(format!("{name}: a drag back to half {half} did not settle there"));
+                continue;
+            }
+            match close_and_reopen_phone_sheet(&mut h, &open) {
+                Ok(extent) if (extent - half).abs() < 1.0 => remembered.push(name),
+                got => bad.push(format!("{name}: dragged back to half {half}, reopened at {got:?}")),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "a phone drawer reopens at the stop the painter left it at; content-fit sheets reopen at their fit:\n{}", bad.join("\n"));
+    for drawer in ["Picker::Brush(Drawing)", "Panel::Color", "BrushSettings::Editor", "Tile::Control(Color)"] {
+        for viewport in ["[411.0, 891.0]", "[891.0, 411.0]"] {
+            assert!(remembered.contains(&format!("{viewport} {drawer}")), "{viewport} {drawer} was checked: {remembered:?}");
+        }
+    }
+}
+
+#[test]
+fn a_remembered_drawer_stop_follows_rotation_and_replacement_but_not_the_keyboard_or_search() {
+    let color = vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }];
+    let brushes = vec![UiAction::Phone { action: PhoneAction::Picker { picker: layer_ui::DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing } } }];
+    let (portrait, landscape) = ([411.0, 891.0], [891.0, 411.0]);
+
+    let mut h = open_settled_phone_sheet(portrait, color.clone()).expect("Color");
+    let half = sheet_extent(&h).unwrap();
+    let full = drag_sheet_grip_to(&mut h, f32::MAX).unwrap();
+    assert!(full > half + 20.0, "Color has a full stop above half: {half} -> {full}");
+    h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+    settle_phone_sheet(&mut h);
+    h.viewport = landscape;
+    let _ = apply_host_measurements(&mut h.session, landscape, 1.0, 2);
+    let landscape_full = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded).width;
+    h.apply(color.clone());
+    settle_phone_sheet(&mut h);
+    assert!((sheet_extent(&h).unwrap() - landscape_full).abs() < 1.0, "full in portrait reopens at the landscape full stop {landscape_full}: {:?}", sheet_extent(&h));
+
+    let mut h = open_settled_phone_sheet(portrait, color.clone()).expect("Color");
+    let color_half = sheet_extent(&h).unwrap();
+    assert!(drag_sheet_grip_to(&mut h, f32::MAX).unwrap() > color_half + 20.0, "Color expands");
+    let _ = drag_sheet_grip_to(&mut h, color_half);
+    h.apply(brushes.clone());
+    settle_phone_sheet(&mut h);
+    let brushes_half = sheet_extent(&h).unwrap();
+    let brushes_full = drag_sheet_grip_to(&mut h, f32::MAX).unwrap();
+    assert!(brushes_full > brushes_half + 20.0, "Brushes expands");
+    h.apply(color);
+    settle_phone_sheet(&mut h);
+    assert!((sheet_extent(&h).unwrap() - color_half).abs() < 1.0, "Color replacing a full Brushes opens at the half Color was left at: {:?} vs {color_half}", sheet_extent(&h));
+    h.apply(brushes);
+    settle_phone_sheet(&mut h);
+    assert!((sheet_extent(&h).unwrap() - brushes_full).abs() < 1.0, "Brushes replacing Color opens at the full Brushes was left at: {:?} vs {brushes_full}", sheet_extent(&h));
+
+    let filters = vec![UiAction::Phone { action: PhoneAction::Picker { picker: layer_ui::DrawerPicker::Filters } }];
+    let mut h = open_settled_phone_sheet(portrait, filters.clone()).expect("Filters");
+    let filters_half = sheet_extent(&h).unwrap();
+    let toggle = {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| layout.parts.form_part(*hit)
+            .filter(|p| p.item == crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::SearchToggle))
+            .map(|_| *r))
+    };
+    let acts = h.tap(PhoneHarness::center(toggle.expect("Filters search button")));
+    h.apply(acts);
+    h.set_insets(ctk::WindowInsets { keyboard: ctk::EdgeInsets { bottom: 300.0, ..Default::default() }, ..Default::default() });
+    settle_phone_sheet(&mut h);
+    assert!(sheet_extent(&h).unwrap() > filters_half + 20.0, "the keyboard raises Filters while searching");
+    h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+    h.set_insets(ctk::WindowInsets::default());
+    settle_phone_sheet(&mut h);
+    h.apply(filters);
+    settle_phone_sheet(&mut h);
+    assert!((sheet_extent(&h).unwrap() - filters_half).abs() < 1.0, "a keyboard raise is not remembered: {:?} vs {filters_half}", sheet_extent(&h));
+
+    let search = vec![UiAction::Invoke { command: CommandId::SearchCommands }];
+    let mut h = open_settled_phone_sheet(portrait, search.clone()).expect("Search");
+    let search_full = sheet_extent(&h).unwrap();
+    let open_extent = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open).height;
+    assert!(drag_sheet_grip_to(&mut h, open_extent).unwrap() < search_full - 20.0, "Search drags down to half");
+    assert_eq!(close_and_reopen_phone_sheet(&mut h, &search).map(|e| (e - search_full).abs() < 1.0), Ok(true), "Search still opens full");
 }

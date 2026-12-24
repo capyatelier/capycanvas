@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP};
@@ -13,7 +14,7 @@ use ctk_scene::{GlassMode, Rect, TransformId};
 use layer_ui::{
     next_phone_serial, Bounds, CanvasBarContext, CanvasBarSlot, CanvasBarView, ContactId, ContactPhase, ControlInput, ControlRef,
     ControlSurface, DrawerAnchor, MessageId, NumericOperation, PhoneAction,
-    PhoneDrawerAnchor, PhoneLayout, PhoneMenuRoute, PhoneSheetKind, PhoneSheetPolicy, PhoneSheetScale,
+    PhoneDrawerAnchor, PhoneLayout, PhoneMenuRoute, PhoneSheetIdentity, PhoneSheetKind, PhoneSheetPolicy, PhoneSheetScale,
     PhoneTileKind, PhoneWorkspaceSwitchOutcome, ToolbarContext, ToolbarNumericBinding, UiAction,
     UiSnapshot, phone_pager_eligible,
 };
@@ -101,6 +102,8 @@ pub(crate) struct PhoneSheetHost {
     last_policy: Option<PhoneSheetPolicy>,
     stop_before_search: Option<usize>,
     pinned_full: bool,
+    identity: Option<PhoneSheetIdentity>,
+    left_full: HashMap<PhoneSheetIdentity, bool>,
     menu_instance: Option<MenuInstance>,
     menu_slide_clock: PageSlideClock,
 }
@@ -123,6 +126,8 @@ impl Default for PhoneSheetHost {
             last_policy: None,
             stop_before_search: None,
             pinned_full: false,
+            identity: None,
+            left_full: HashMap::new(),
             menu_instance: None,
             menu_slide_clock: PageSlideClock::Compositor,
         }
@@ -414,9 +419,13 @@ impl PhoneSheetHost {
         changed
     }
 
-    fn update_pinned_full(&mut self, kind: PhoneSheetKind, policy: &PhoneSheetPolicy, stop: usize) {
-        if kind.fits_open_to_full() && policy.stops.len() > 2 && stop > 0 {
-            self.pinned_full = stop + 1 == policy.stops.len();
+    fn record_painter_stop(&mut self, policy: &PhoneSheetPolicy, stop: usize) {
+        if policy.stops.len() <= 2 || stop == 0 { return; }
+        let full = stop + 1 == policy.stops.len();
+        if policy.kind.fits_open_to_full() {
+            self.pinned_full = full;
+        } else if let Some(identity) = self.identity {
+            self.left_full.insert(identity, full);
         }
     }
 
@@ -515,7 +524,7 @@ impl PhoneSheetHost {
     ) {
         let kb = flags.kb;
         let Some(phone) = phone else {
-            (self.active, self.retiring) = (None, None);
+            (self.active, self.retiring, self.identity) = (None, None, None);
             let _ = self.clear_hold();
             (self.pinned_full, self.menu_instance, self.menu_slide_clock) = (false, None, PageSlideClock::Compositor);
             self.track.snap_to(0, 0.0);
@@ -523,6 +532,7 @@ impl PhoneSheetHost {
             return;
         };
         let next_active = active_sheet_in(next);
+        let next_identity = next_active.map(|kind| kind.identity(next.customization.drawer.as_ref()));
         self.dismissing = self.dismissing.filter(|&s| next_active.is_some() && s == next.layout.phone.sheet_serial);
         if next_active.is_some() {
             self.sync_natural_open(phone, next, flags.palette_history_expanded);
@@ -532,7 +542,7 @@ impl PhoneSheetHost {
             (Some(old), None) => {
                 let policy = self.policy(phone, old, kb);
                 let live_ext = SheetTrack::sample(&self.track, now_ns);
-                (self.active, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, false, None, None);
+                (self.active, self.identity, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, None, false, None, None);
                 let _ = self.clear_hold();
                 (self.pinned_full, self.menu_instance, self.menu_slide_clock) = (false, None, PageSlideClock::Compositor);
                 if reduced || live_ext <= 0.5 {
@@ -543,7 +553,7 @@ impl PhoneSheetHost {
                     self.animate_stop(&policy, 0, now_ns, false);
                 }
             }
-            (Some(kind), Some(new)) if kind == new => {
+            (Some(kind), Some(new)) if kind == new && self.identity == next_identity => {
                 if kind == PhoneSheetKind::Menu {
                     let next_instance = MenuInstance::of(next);
                     if self.menu_instance != next_instance {
@@ -575,19 +585,22 @@ impl PhoneSheetHost {
                 let policy = self.policy(phone, new, next_kb);
                 self.track.set_reveal_gap(EdgeSheetSample::reveal_gap(phone.viewport, &policy));
                 let prev_started_expanded = prev_kind.is_some_and(|k| self.policy(phone, k, kb).starts_expanded);
-                (self.retiring, self.active) = (None, Some(new));
+                (self.retiring, self.active, self.identity) = (None, Some(new), next_identity);
                 let _ = self.clear_hold();
                 (self.pinned_full, self.menu_slide_clock) = (false, PageSlideClock::Compositor);
                 self.menu_instance = MenuInstance::of(next).filter(|_| new == PhoneSheetKind::Menu);
                 (self.last_kb_expanded, self.last_policy, self.stop_before_search) = (kb && phone.keyboard > 0.0, Some(policy.clone()), None);
                 let max_stop = policy.stops.len().saturating_sub(1);
-                let target = if prev_kind.is_none() || prev_started_expanded || policy.starts_expanded || (next_kb && phone.keyboard > 0.0) {
-                    if prev_kind.is_none() && self.track.stop() == 0 && !self.track.settling(now_ns) {
-                        self.track.snap_to(0, 0.0);
-                    }
-                    policy.initial_stop
-                } else {
-                    self.track.stop().clamp(1.min(max_stop), max_stop)
+                let keyboard_open = next_kb && phone.keyboard > 0.0;
+                if prev_kind.is_none() && self.track.stop() == 0 && !self.track.settling(now_ns) {
+                    self.track.snap_to(0, 0.0);
+                }
+                let left_full = next_identity.and_then(|identity| self.left_full.get(&identity).copied());
+                let target = match left_full.filter(|_| !policy.starts_expanded && !keyboard_open) {
+                    Some(true) => max_stop,
+                    Some(false) => 1.min(max_stop),
+                    None if prev_kind.is_none() || prev_started_expanded || policy.starts_expanded || keyboard_open => policy.initial_stop,
+                    None => self.track.stop().clamp(1.min(max_stop), max_stop),
                 };
                 self.animate_stop(&policy, target, now_ns, reduced);
             }
@@ -720,7 +733,7 @@ impl PhoneSheetHost {
             }
             SheetTrackStep::Released { stop, .. } => {
                 let _ = self.clear_hold();
-                self.update_pinned_full(kind, &policy, stop);
+                self.record_painter_stop(&policy, stop);
                 Update::consumed().with_release().with_rebuild()
             }
             SheetTrackStep::Tapped | SheetTrackStep::Cancelled => {
@@ -1868,7 +1881,7 @@ impl ctk::ScrollParent<AppIntent> for PhoneSheetScrollParent<'_> {
                 Update::intent(AppIntent::from(UiAction::Phone { action: PhoneAction::DismissSheet { sheet } })).with_rebuild()
             }
             SheetTrackStep::Released { stop, .. } => {
-                self.sheet.update_pinned_full(self.kind, &self.policy, stop);
+                self.sheet.record_painter_stop(&self.policy, stop);
                 Update::consumed().with_rebuild()
             }
             _ => Update::consumed().with_rebuild(),
@@ -1880,7 +1893,7 @@ impl ctk::ScrollParent<AppIntent> for PhoneSheetScrollParent<'_> {
             return Update::ignored();
         }
         let _ = self.sheet.clear_hold();
-        self.sheet.update_pinned_full(self.kind, &self.policy, self.sheet.track.stop());
+        self.sheet.record_painter_stop(&self.policy, self.sheet.track.stop());
         Update::consumed().with_rebuild()
     }
 

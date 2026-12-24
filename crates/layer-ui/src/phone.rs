@@ -706,9 +706,16 @@ impl SheetFit {
     }
 }
 
+pub type PhoneSheetIdentity = (PhoneSheetKind, Option<crate::Panel>, Option<crate::DrawerPicker>);
+
 impl PhoneSheetKind {
     pub const fn fits_open_to_full(self) -> bool {
         matches!(self, Self::Menu | Self::SettingsBar)
+    }
+
+    pub fn identity(self, drawer: Option<&crate::ContentDrawer>) -> PhoneSheetIdentity {
+        let drawer = drawer.filter(|_| matches!(self, Self::Drawer(_)));
+        (self, drawer.and_then(|d| d.columns.first()?.first().copied()), drawer.and_then(|d| d.picker))
     }
 }
 
