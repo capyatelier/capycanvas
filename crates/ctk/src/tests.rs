@@ -4080,7 +4080,7 @@ fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
             (GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both)).into()
         }
         fn directional_claim(_: &usize, _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
-            Some(DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Pending) })
+            Some(DirectionalClaim { axes: [true, true], track: Box::new(|_, _, _| ClaimProgress::Pending) })
         }
         fn handle(&mut self, activations: &mut usize, _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
             match input {
@@ -4136,7 +4136,7 @@ fn a_claimed_capture_shows_the_claimed_targets_cursor_for_mouse_and_pen() {
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
         fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers { GestureOffers::TAP.into() }
         fn directional_claim(_: &(), _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
-            Some(DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Accepted((RoutedHit { owner: 1, target: 2 }, Rect::new(196., 0., 8., 100.)))) })
+            Some(DirectionalClaim { axes: [true, false], track: Box::new(|_, _, _| ClaimProgress::Accepted((RoutedHit { owner: 1, target: 2 }, Rect::new(196., 0., 8., 100.)))) })
         }
         fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
             match input {
@@ -4327,7 +4327,7 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
         }
         fn holds_for_context(_: &(), target: &u8) -> bool { *target == DIAL }
         fn directional_claim(_: &(), hit: &RoutedHit<u8, u8>, _: Rect, event: &PointerEvent) -> Option<DirectionalClaim<Self>> {
-            (hit.target == DIAL && event.pos[1] > 150.).then(|| DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Declined) })
+            (hit.target == DIAL && event.pos[1] > 150.).then(|| DirectionalClaim { axes: [true, true], track: Box::new(|_, _, _| ClaimProgress::Declined) })
         }
         fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
             let on = match hit.map(|hit| hit.target) { Some(BODY) => "body ", Some(OTHER) => "other ", _ => "" };

@@ -367,7 +367,11 @@ impl WorkspaceController {
         if edge.is_none() && inward.is_none() { return None; }
         let original = ctx.layout_arc();
         let (down_device_ns, down_ns) = (ev.device_ns, ev.now_ns);
-        Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
+        let axes = [
+            inward.is_some() || edge.is_some_and(|e| e.resizes(ctk::GestureAxis::Horizontal)),
+            edge.is_some_and(|e| e.resizes(ctk::GestureAxis::Vertical)),
+        ];
+        Some(ctk::DirectionalClaim { axes, track: Box::new(move |ctx, ev, axis| {
             if !ctx.state().snapshot.as_ref().is_some_and(|s| s.edge_workspace_revision == revision) { return P::Cancelled; }
             let dx = ev.pos[0] - origin[0];
             if axis == ctk::GestureAxis::Horizontal && let Some(inward) = inward.filter(|inward| *inward == dx.signum()) {

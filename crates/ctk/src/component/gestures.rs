@@ -10,6 +10,7 @@ pub(super) struct CaptionHandle {
 pub enum ClaimProgress<T> { Pending, Declined, Accepted(T), Cancelled }
 type DirectionTracker<C> = dyn for<'a> FnMut(&mut <C as Component>::EventCtx<'a>, &PointerEvent, Axis) -> ClaimProgress<ComponentHit<C>> + Send;
 pub struct DirectionalClaim<C: Component> {
+    pub axes: [bool; 2],
     pub track: Box<DirectionTracker<C>>,
 }
 
@@ -239,6 +240,7 @@ pub(super) struct MountedContacts<C: Component> {
     winner: Option<(ComponentHit<C>, Intent)>,
     press: Option<(C::Key, C::Target)>,
     directional: Option<DirectionalClaim<C>>,
+    directional_axes: [bool; 2],
     scroll_parent: Option<PendingScrollParent<C>>,
     scroll_chain: Option<ScrollChain<C>>,
     caught_offset: Option<f32>,
@@ -246,6 +248,7 @@ pub(super) struct MountedContacts<C: Component> {
     held: bool,
     suppressed: bool,
     left: bool,
+    tap_retired: bool,
     exit_drag_ready: bool,
     pub(super) direct: DirectMode,
     mouse_hold: bool,
@@ -255,12 +258,12 @@ pub(super) struct MountedContacts<C: Component> {
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, press: None, directional: None, scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, held: false, suppressed: false, left: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false, palm_guarded: false }
+            winner: None, press: None, directional: None, directional_axes: [false; 2], scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, held: false, suppressed: false, left: false, tap_retired: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false, palm_guarded: false }
     }
     pub(super) fn take_scroll_chain(&mut self) -> Option<ScrollChain<C>> { self.scroll_chain.take() }
     pub(super) fn is_direct(&self) -> bool { self.direct != DirectMode::None }
     pub(super) fn pending_tap_contact(&self) -> Option<(C::Key, C::Target)> where C::Target: Clone {
-        if self.is_direct() || self.suppressed || self.winner.is_some() || self.left
+        if self.is_direct() || self.suppressed || self.winner.is_some() || self.left || self.tap_retired
             || self.paths.len() != 1 || self.recognizer.decided().is_some()
             || matches!(self.source, PointerSource::Mouse { button } if button != crate::MouseButton::Primary)
         {
@@ -304,7 +307,7 @@ impl<C: Component> MountedContacts<C> {
     }
     fn holds(&self) -> bool { crate::allows_long_press(self.source) || self.direct == DirectMode::Hold || self.mouse_hold }
     pub(super) fn deadline(&self) -> Option<u64> {
-        if self.suppressed || self.left || self.winner.is_some() { return None; }
+        if self.suppressed || self.left || self.tap_retired || self.winner.is_some() { return None; }
         let first = self.paths.first()?;
         let declared_hold = (self.holds() || first.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0))
             && first.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len()));
@@ -520,7 +523,7 @@ impl<C: Component> Components<C> {
         hits_and_scrolls: Option<HitContext<'_, C>>, at: HoldAt,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let mut out = (Update::ignored(), CaptureTransition::Unchanged);
-        if g.suppressed || g.left { return out; }
+        if g.suppressed || g.left || g.tap_retired { return out; }
         let id = contact_id(g.source);
         let pos = at.pos.or_else(|| g.recognizer.contact_position(id)).unwrap_or_else(|| g.down.as_ref().map_or([0.0, 0.0], |d| d.pos));
         let leaf_exit = g.paths.len() == 1 && g.paths[0].first().is_some_and(|(_, o)| o.is_exit_or_hold());
@@ -640,7 +643,14 @@ impl<C: Component> Components<C> {
                 self.captions[slot] = current.filter(|_| !event.source.is_touch() && !self.dispatcher.has_lane_capture(lane) && hits.caption_beneath(event.pos))
                     .map(|(leaf, rect)| {
                         let declared = ordinary.unwrap_or(GestureOffers::NONE);
-                        let directional = if C::directional_claim(ctx, leaf, *rect, event).is_some() { GestureOffers::drag(DragClaim::Both) } else { GestureOffers::NONE };
+                        let directional = C::directional_claim(ctx, leaf, *rect, event).map_or(GestureOffers::NONE, |claim| {
+                            match claim.axes {
+                                [true, true] => GestureOffers::drag(DragClaim::Both),
+                                [true, false] => GestureOffers::drag(DragClaim::Horizontal),
+                                [false, true] => GestureOffers::drag(DragClaim::Vertical),
+                                [false, false] => GestureOffers::NONE,
+                            }
+                        });
                         CaptionHandle { origin: event.pos, grant: event.take_press_grant(), claims: declared | directional | C::drag_claims(ctx, &leaf.target) }
                     });
                 None
@@ -1052,6 +1062,7 @@ impl<C: Component> Components<C> {
             }
             let mut group = MountedContacts::new(event.source, self.gesture_policy);
             group.mouse_hold = C::holds_from_mouse(ctx, &leaf.target);
+            group.directional_axes = directional.as_ref().map_or([false; 2], |claim| claim.axes);
             group.directional = directional;
             group.scroll_parent = pending_parent;
             let scrolls_any = group.scroll_parent.is_some()
@@ -1147,9 +1158,9 @@ impl<C: Component> Components<C> {
         let control_motion = if single_contact && phase != Phase::Cancel {
             leaf_live_rect = update_leaf_bounds(&mut g, Some((hits, scrolls)), event.pos);
             if g.winner.is_none() && g.paths[0].first().is_some_and(|((hit, _), _)| !self.target_is_live(&hit.target)) { g.suppressed = true; }
-            if g.left && g.winner.is_none() { self.settle_press(lane, &mut g); }
             if g.winner.is_some() || g.suppressed {
-                from_left(g.left)
+                if (g.left || g.tap_retired) && g.winner.is_none() { self.settle_press(lane, &mut g); }
+                from_left(g.left || g.tap_retired)
             } else {
                 let origin = g.recognizer.contact_origin(id).unwrap_or(event.pos);
                 let delta = [event.pos[0] - origin[0], event.pos[1] - origin[1]];
@@ -1160,6 +1171,21 @@ impl<C: Component> Components<C> {
                         && (g.paths[0].iter().any(|(_, o)| o.admits_scroll(Intent::Drag(a)))
                             || g.scroll_parent.as_ref().is_some_and(|p| p.decl.axis == a))
                 });
+                let directional_crossed = (g.directional_axes[0] && delta[0].abs() >= slop)
+                    || (g.directional_axes[1] && delta[1].abs() >= slop);
+                let local_drag_axis = (!g.exit_drag_ready).then(|| {
+                    [pref, other].into_iter().find(|&a| {
+                        a.along(delta).abs() >= slop
+                            && g.paths[0].iter().any(|(_, o)| !o.is_exit_or_hold() && o.admits_local(Intent::Drag(a), 1))
+                    })
+                }).flatten();
+                if directional_crossed || (!g.exit_drag_ready && scroll_axis.is_some()) || local_drag_axis.is_some() {
+                    g.tap_retired = true;
+                }
+                if g.left || g.tap_retired {
+                    self.settle_press(lane, &mut g);
+                    self.interaction.clicks.clear();
+                }
                 let leaf_exit = g.paths[0].first().is_some_and(|(_, o)| o.is_exit_or_hold());
                 if phase == Phase::Move {
                     let mut pending_dir = false;
@@ -1173,14 +1199,14 @@ impl<C: Component> Components<C> {
                     }
                     if let Some((_, axis)) = &directional_accepted { ControlMotion::Drag(*axis) }
                     else if g.suppressed { ControlMotion::Left }
-                    else if pending_dir { from_left(g.left) }
+                    else if pending_dir { from_left(g.left || g.tap_retired) }
                     else if g.exit_drag_ready { motion.or_else(|| g.left.then_some(pref)).map_or(ControlMotion::Eligible, ControlMotion::Drag) }
                     else if g.left && leaf_exit { ControlMotion::Drag(pref) }
                     else if let Some(axis) = motion.filter(|&a| g.paths[0].iter().any(|(_, o)| !o.is_exit_or_hold() && o.admits_local(Intent::Drag(a), 1))) { ControlMotion::Drag(axis) }
                     else if let Some(axis) = scroll_axis { ControlMotion::Drag(axis) }
-                    else { from_left(g.left) }
+                    else { from_left(g.left || g.tap_retired) }
                 } else {
-                    from_left(g.left || (!g.exit_drag_ready && scroll_axis.is_some()))
+                    from_left(g.left || g.tap_retired)
                 }
             }
         } else { ControlMotion::Left };

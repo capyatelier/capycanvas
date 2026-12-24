@@ -1071,6 +1071,8 @@ impl WorkspaceHost {
         changed && visible
     }
     #[cfg(test)] pub(crate) fn popup_viewport(&self) -> Rect { self.state.popups.viewport() }
+    #[cfg(test)] pub(crate) fn has_contact(&self) -> bool { self.components.contact().is_some() }
+    #[cfg(test)] pub(crate) fn has_pressed(&self) -> bool { self.components.pressed().is_some() }
     pub(crate) fn mounted_popover_scope(&self) -> Option<ctk::FocusScopeId> {
         if let Some((generation, _)) = self.state.snapshot.as_deref().and_then(|s| self.state.panels.bar_editor_target(s)) {
             return Some(ctk::FocusScopeId::popover(generation));

@@ -1174,6 +1174,7 @@ where
     };
     let pressed = leaf.clone();
     Some(crate::DirectionalClaim {
+        axes: [axis == contact_gestures::Axis::Horizontal, axis == contact_gestures::Axis::Vertical],
         track: Box::new(move |ctx, ev, moved_axis| {
             if moved_axis != axis {
                 return crate::ClaimProgress::Declined;

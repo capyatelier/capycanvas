@@ -18210,3 +18210,197 @@ fn a_menu_reopened_after_a_cancelled_back_swipe_starts_at_its_height_whatever_wa
     }
     assert!(bad.is_empty(), "a menu reopened after a cancelled back swipe starts at the height of the unswiped sheet and moves the same with or without a build just before it, [dark, ms after Cancel]: {bad:?}");
 }
+
+#[test]
+fn astra_swiping_again_while_back_is_pending_cannot_activate_a_row() {
+    use PointerPhase::{Down, Move, Up};
+    let mut bad = Vec::new();
+    for dark in [false, true] {
+        for x in [175.0_f32, 235.0, 305.0, 383.0] {
+            let mut r = MenuBackRepro::settled(dark);
+            let first = r.swipe(1001);
+            assert!(matches!(first.as_slice(), [UiAction::Phone { action: PhoneAction::MenuBack { .. } }]));
+            let mut second = r.send(1081, 135.0, 575.0, Down);
+            r.frame(1081);
+            second.extend(r.send(1097, 135.0 + (x - 135.0) * 0.5, 575.0, Move));
+            for a in first {
+                r.h.session.dispatch_user_action(a).unwrap();
+            }
+            r.h.publish();
+            r.frame(1097);
+            second.extend(r.send(1113, x, 575.0, Up));
+            r.frame(1113);
+            r.h.now = r.t0 + 1145 * MS;
+            for a in &second {
+                r.h.session.dispatch_user_action(a.clone()).unwrap();
+            }
+            r.h.publish();
+            if !second.is_empty()
+                || !r.h.snap.layout.phone.menu
+                || !r.h.snap.layout.phone.menu_navigation.is_root()
+                || !r.h.snap.host.requests.is_empty()
+            {
+                bad.push((dark, "pending", x));
+            }
+        }
+
+        for (label, steps, ack_before_move) in [
+            ("return", vec![(1097, 155.0_f32, Move), (1113, 135.0, Move), (1129, 135.0, Up)], false),
+            ("up-only", vec![(1097, 155.0_f32, Up)], false),
+            ("ack-before-move", vec![(1097, 220.0_f32, Move), (1113, 305.0, Up)], true),
+        ] {
+            let mut r = MenuBackRepro::settled(dark);
+            let first = r.swipe(1001);
+            assert!(matches!(first.as_slice(), [UiAction::Phone { action: PhoneAction::MenuBack { .. } }]));
+            let mut second = r.send(1081, 135.0, 575.0, Down);
+            r.frame(1081);
+            if ack_before_move {
+                for a in &first {
+                    r.h.session.dispatch_user_action(a.clone()).unwrap();
+                }
+                r.h.publish();
+            }
+            for (i, &(t, x, phase)) in steps.iter().enumerate() {
+                second.extend(r.send(t, x, 575.0, phase));
+                if !ack_before_move && i == 0 {
+                    for a in &first {
+                        r.h.session.dispatch_user_action(a.clone()).unwrap();
+                    }
+                    r.h.publish();
+                }
+                r.frame(t);
+            }
+            r.h.now = r.t0 + 1160 * MS;
+            for a in &second {
+                r.h.session.dispatch_user_action(a.clone()).unwrap();
+            }
+            r.h.publish();
+            if !second.is_empty()
+                || !r.h.snap.layout.phone.menu
+                || !r.h.snap.layout.phone.menu_navigation.is_root()
+                || !r.h.snap.host.requests.is_empty()
+            {
+                bad.push((dark, label, 0.0));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "second swipe while Back is pending must leave Main open with no row action: {bad:?}");
+}
+
+#[test]
+fn astra_rejected_back_cannot_activate_a_row() {
+    use PointerPhase::{Down, Move, Up};
+    use layer_ui::MenuPageId::{Drawings, OneFingerDrag};
+    let mut bad = Vec::new();
+    for dark in [false, true] {
+        for mode in ["published", "unseen", "submitted", "reopened", "control"] {
+            let mut r = MenuBackRepro::settled(dark);
+            let mut sent = r.send(1001, 135.0, 575.0, Down);
+            r.frame(1001);
+            r.h.now = r.t0 + 1009 * MS;
+            if mode == "reopened" {
+                r.h.session.dispatch_user_action(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+            }
+            if mode != "control" {
+                let page = if mode == "reopened" { Drawings } else { OneFingerDrag };
+                r.h.session.dispatch_user_action(UiAction::Phone { action: PhoneAction::MenuOpen { page, menu: None } }).unwrap();
+                r.h.publish();
+            }
+            if mode == "unseen" {
+                let _ = r.h.host.build_scene(r.h.viewport, r.h.scale, Some(dark), r.h.now);
+            }
+            if mode == "submitted" || mode == "reopened" {
+                r.frame(1010);
+            }
+            for (t, x, phase) in [(1017, 155.0, Move), (1033, 270.0, Move), (1049, 383.0, Move), (1065, 383.0, Up)] {
+                sent.extend(r.send(t, x, 575.0, phase));
+                r.frame(t);
+            }
+            for a in &sent {
+                r.h.session.dispatch_user_action(a.clone()).unwrap();
+            }
+            r.h.publish();
+            let s = r.h.session.state();
+            if mode == "control" {
+                assert!(matches!(sent.as_slice(), [UiAction::Phone { action: PhoneAction::MenuBack { .. } }]));
+            } else if !sent.is_empty() || !s.phone.menu || !r.h.snap.host.requests.is_empty() {
+                bad.push((dark, mode));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "declined swipes must leave replacement alone with zero actions: {bad:?}");
+}
+
+#[test]
+fn phone_drawer_header_vertical_return_clears_pressed_feedback_and_horizontal_wobble_taps() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    use layer_ui_kit::components::form::FormTarget;
+    use PointerPhase::{Down, Move, Up};
+
+    let form_rect = |h: &PhoneHarness, item: DialogItem| {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| {
+            layout.parts.form_part(*hit)
+                .filter(|p| p.item == item && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        })
+    };
+
+    for &(label, is_editor) in &[("picker-Search", false), ("editor-More", true)] {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        h.session.set_device_class(layer_ui::DeviceClass::Phone);
+        h.host.set_reduced_motion(false);
+        if is_editor {
+            h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+        } else {
+            h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+        }
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        let item = if is_editor { DialogItem::Brush(BrushItem::Menu) } else { DialogItem::Brush(BrushItem::SearchToggle) };
+        let rect = form_rect(&h, item).unwrap_or_else(|| panic!("{label}: button rect"));
+        let c = PhoneHarness::center(rect);
+
+        let _ = h.touch(1, Down, c, 16);
+        assert!(h.host.has_contact(), "{label}: Down sets contact feedback");
+        assert!(h.host.has_pressed(), "{label}: Down sets pressed feedback");
+
+        let _ = h.touch(1, Move, [c[0], c[1] - 12.0], 16);
+        assert!(!h.host.has_contact(), "{label}: 12 pt vertical move clears contact feedback");
+        assert!(!h.host.has_pressed(), "{label}: 12 pt vertical move clears pressed feedback");
+
+        let _ = h.touch(1, Move, c, 180);
+        let up = h.touch(1, Up, c, 40);
+        let _ = h.frame();
+        if is_editor {
+            assert!(h.host.target_rect(crate::TargetQuery::PopupMenu).is_none(), "{label}: vertical return must not open More popup");
+        } else {
+            assert!(up.ui_actions().next().is_none(), "{label}: vertical return must not emit Search action");
+            assert!(
+                h.host.latest_layout().hits.iter().all(|(_, hit)| {
+                    h.host.latest_layout().parts.form_part(*hit)
+                        .is_none_or(|p| p.item != DialogItem::Brush(BrushItem::Library(crate::brush_library::LibraryItem::Search)))
+                }),
+                "{label}: vertical return must not open Search field",
+            );
+        }
+
+        let rect = form_rect(&h, item).unwrap_or_else(|| panic!("{label}: button rect after return"));
+        let c = PhoneHarness::center(rect);
+        let _ = h.touch(2, Down, c, 16);
+        let _ = h.touch(2, Move, [c[0] + 12.0, c[1]], 16);
+        let _ = h.touch(2, Up, [c[0] + 12.0, c[1]], 16);
+        let _ = h.frame();
+        if is_editor {
+            assert!(h.host.target_rect(crate::TargetQuery::PopupMenu).is_some(), "{label}: 12 pt horizontal wobble inside bounds+8 opens More popup");
+        } else {
+            let opened = h.host.latest_layout().hits.iter().any(|(_, hit)| {
+                h.host.latest_layout().parts.form_part(*hit)
+                    .is_some_and(|p| p.item == DialogItem::Brush(BrushItem::Library(crate::brush_library::LibraryItem::Search)) && p.target == FormTarget::Field)
+            });
+            assert!(opened, "{label}: 12 pt horizontal wobble inside bounds+8 opens Search field");
+        }
+    }
+}

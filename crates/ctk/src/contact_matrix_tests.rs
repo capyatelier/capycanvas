@@ -3035,3 +3035,245 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         assert!((target - max).abs() < 0.01, "mouse settle target must be max {max}, got {target}");
     }
 }
+
+#[test]
+fn pending_directional_claim_retires_tap_on_axis_travel_and_preserves_off_axis_tap() {
+    use crate::{ClaimProgress, Component, ComponentInput, Components, DirectionalClaim, GestureOffers, OwnedHits, PointerEvent, PointerPhase, PointerSource, RoutedHit, Update, UpdateOp};
+    use PointerPhase::{Down, Move, Up};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Target {
+        Button,
+        DragOwner,
+        SwipeRow,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        Tap(Target),
+        Hold(Target),
+        DragDown,
+        DragMove,
+        DragUp,
+        ButtonDown,
+        ButtonCancel,
+    }
+
+    struct Ctx {
+        claim_mode: &'static str,
+        track_calls: Arc<AtomicUsize>,
+    }
+
+    #[derive(Default)]
+    struct DirComp;
+
+    impl Component for DirComp {
+        type Key = u8;
+        type Target = Target;
+        type Msg = Event;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = Ctx;
+
+        fn key(&self) -> u8 { 0 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, Target, u8>) {}
+
+        fn gesture_offers(_: &Ctx, target: &Target, ev: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            match target {
+                Target::Button => GestureOffers::TAP_YIELDING_DRAGS.into(),
+                Target::DragOwner => GestureOffers::NONE.into(),
+                Target::SwipeRow => GestureOffers::list_row(ev.source, true).unwrap_or(GestureOffers::TAP).into(),
+            }
+        }
+
+        fn holds_for_context(_: &Ctx, target: &Target) -> bool {
+            *target == Target::Button
+        }
+
+        fn directional_claim(ctx: &Ctx, leaf: &RoutedHit<Target, u8>, _: Rect, down: &PointerEvent) -> Option<DirectionalClaim<Self>> {
+            if leaf.target != Target::Button {
+                return None;
+            }
+            let origin = down.pos;
+            let mode = ctx.claim_mode;
+            let calls = Arc::clone(&ctx.track_calls);
+            Some(DirectionalClaim {
+                axes: [false, true],
+                track: Box::new(move |_, ev, axis| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let dx = (ev.pos[0] - origin[0]).abs();
+                    let dy = (ev.pos[1] - origin[1]).abs();
+                    if axis != contact_gestures::Axis::Vertical {
+                        return ClaimProgress::Declined;
+                    }
+                    match mode {
+                        "pending_then_accept_14" => {
+                            if dy >= 14.0 && dy >= dx * 2.0 {
+                                ClaimProgress::Accepted((RoutedHit { owner: 0, target: Target::DragOwner }, Rect::new(0.0, 0.0, 200.0, 200.0)))
+                            } else if dy >= 12.0 && dy < dx * 2.0 {
+                                ClaimProgress::Declined
+                            } else {
+                                ClaimProgress::Pending
+                            }
+                        }
+                        "always_decline" => ClaimProgress::Declined,
+                        _ => ClaimProgress::Pending,
+                    }
+                }),
+            })
+        }
+
+        fn handle(&mut self, _: &mut Ctx, hit: Option<&RoutedHit<Target, u8>>, _: Rect, input: ComponentInput<'_, Target, u8>) -> Update<Event> {
+            match input {
+                ComponentInput::LongPress(_) => {
+                    let target = hit.map_or(Target::Button, |h| h.target);
+                    Update::intent(Event::Hold(target))
+                }
+                ComponentInput::Pointer(ev, _) => match (hit.map(|h| h.target), ev.phase) {
+                    (Some(Target::DragOwner), Down) => Update::intent(Event::DragDown).with_capture(),
+                    (Some(Target::DragOwner), Move) => Update::intent(Event::DragMove),
+                    (Some(Target::DragOwner), Up) => Update::intent(Event::DragUp).with_release(),
+                    (Some(Target::Button), Down) => Update::intent(Event::ButtonDown).with_capture(),
+                    (Some(Target::Button), PointerPhase::Cancel) => Update::intent(Event::ButtonCancel).with_release(),
+                    (Some(t), Up) if ev.activation().is_some() => Update::intent(Event::Tap(t)).with_release(),
+                    (Some(_), Down) => Update::consumed().with_capture(),
+                    (Some(_), Up | PointerPhase::Cancel) => Update::consumed().with_release(),
+                    _ => Update::consumed(),
+                },
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [400.0, 400.0];
+    let btn = Rect::new(50.0, 50.0, 120.0, 44.0);
+    let row = Rect::new(50.0, 150.0, 200.0, 44.0);
+    let center = [btn.x + btn.width * 0.5, btn.y + btn.height * 0.5];
+    let row_center = [row.x + row.width * 0.5, row.y + row.height * 0.5];
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(btn, true, None, 0, Target::Button);
+    hits.push(row, true, None, 0, Target::SwipeRow);
+    let ms = |n: u64| n * 1_000_000;
+
+    let route = |c: &mut Components<DirComp>, ctx: &mut Ctx, src: PointerSource, phase: PointerPhase, pos: [f32; 2], t: u64, out: &mut Vec<Event>| {
+        let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+        let cur = hits.hit_test_owned_for(pos, src).map(|(_, o, target, r)| (RoutedHit { owner: o, target: *target }, r));
+        let (upd, _) = c.route_mounted_pointer(ctx, &hits, &[], ev, cur);
+        for op in upd.ops {
+            if let UpdateOp::Intent(e) = op {
+                out.push(e);
+            }
+        }
+    };
+
+    for (dev_name, src) in [
+        ("touch", PointerSource::Touch { id: 1 }),
+        ("pen", PointerSource::Pen { tool_id: 2 }),
+        ("mouse", PointerSource::Mouse { button: crate::MouseButton::Primary }),
+    ] {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DirComp);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ctx = Ctx { claim_mode: "pending_then_accept_14", track_calls: Arc::clone(&calls) };
+        let mut evs = Vec::new();
+        route(&mut c, &mut ctx, src, Down, center, ms(10), &mut evs);
+        assert_eq!(c.contact(), Some(&(0, Target::Button)), "{dev_name}: contact on Down");
+        assert_eq!(c.pressed(), Some(&(0, Target::Button)), "{dev_name}: pressed on Down");
+        route(&mut c, &mut ctx, src, Move, [center[0], center[1] - 12.0], ms(20), &mut evs);
+        assert_eq!(c.contact(), None, "{dev_name}: 12 pt vertical move clears contact feedback");
+        assert_eq!(c.pressed(), None, "{dev_name}: 12 pt vertical move clears pressed feedback");
+        let (hold_upd, _) = c.tick_gesture(&mut ctx, ms(20) + crate::LONG_PRESS_NS);
+        assert!(hold_upd.ops.is_empty(), "{dev_name}: hold cancelled after vertical excursion");
+        route(&mut c, &mut ctx, src, Move, center, ms(30), &mut evs);
+        route(&mut c, &mut ctx, src, Up, center, ms(40), &mut evs);
+        assert!(evs.is_empty(), "{dev_name}: 12 pt vertical return must not activate or deliver Down: {evs:?}");
+        route(&mut c, &mut ctx, src, Down, center, ms(100), &mut evs);
+        route(&mut c, &mut ctx, src, Up, center, ms(120), &mut evs);
+        assert_eq!(evs, vec![Event::ButtonDown, Event::Tap(Target::Button)], "{dev_name}: follow-up still tap clicks once");
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DirComp);
+        let mut ctx = Ctx { claim_mode: "pending_then_accept_14", track_calls: Arc::new(AtomicUsize::new(0)) };
+        let mut evs = Vec::new();
+        route(&mut c, &mut ctx, src, Down, center, ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Move, [center[0], center[1] - 10.0], ms(20), &mut evs);
+        assert_eq!(c.contact(), None, "{dev_name}: 10 pt pending move clears contact");
+        assert_eq!(c.pressed(), None, "{dev_name}: 10 pt pending move clears pressed");
+        route(&mut c, &mut ctx, src, Move, [center[0], center[1] - 14.0], ms(30), &mut evs);
+        route(&mut c, &mut ctx, src, Up, [center[0], center[1] - 14.0], ms(40), &mut evs);
+        assert_eq!(evs, vec![Event::DragDown, Event::DragMove, Event::DragUp], "{dev_name}: late accept at 14 pt still wins drag cleanly");
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DirComp);
+        let mut ctx = Ctx { claim_mode: "pending_then_accept_14", track_calls: Arc::new(AtomicUsize::new(0)) };
+        let mut evs = Vec::new();
+        route(&mut c, &mut ctx, src, Down, center, ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Move, [center[0] + 8.0, center[1] - 14.0], ms(20), &mut evs);
+        route(&mut c, &mut ctx, src, Move, center, ms(30), &mut evs);
+        route(&mut c, &mut ctx, src, Up, center, ms(40), &mut evs);
+        assert!(evs.is_empty(), "{dev_name}: diagonal decline with vertical >= slop retires tap: {evs:?}");
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DirComp);
+        let mut ctx = Ctx { claim_mode: "always_decline", track_calls: Arc::new(AtomicUsize::new(0)) };
+        let mut evs = Vec::new();
+        route(&mut c, &mut ctx, src, Down, center, ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Move, [center[0] + 12.0, center[1]], ms(20), &mut evs);
+        assert_eq!(c.contact(), Some(&(0, Target::Button)), "{dev_name}: off-axis 12 pt wobble keeps contact");
+        route(&mut c, &mut ctx, src, Up, [center[0] + 12.0, center[1]], ms(30), &mut evs);
+        assert_eq!(evs, vec![Event::ButtonDown, Event::Tap(Target::Button)], "{dev_name}: off-axis 12 pt wobble inside bounds+8 still taps once");
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DirComp);
+        let mut ctx = Ctx { claim_mode: "always_decline", track_calls: Arc::new(AtomicUsize::new(0)) };
+        let mut evs = Vec::new();
+        route(&mut c, &mut ctx, src, Down, center, ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Move, [center[0] + 12.0, center[1]], ms(20), &mut evs);
+        route(&mut c, &mut ctx, src, Move, [center[0] + 12.0, center[1] - 14.0], ms(30), &mut evs);
+        assert_eq!(c.contact(), None, "{dev_name}: vertical turn after earlier off-axis decline clears contact");
+        route(&mut c, &mut ctx, src, Move, center, ms(40), &mut evs);
+        route(&mut c, &mut ctx, src, Up, center, ms(50), &mut evs);
+        assert!(evs.is_empty(), "{dev_name}: vertical turn after off-axis decline retires tap: {evs:?}");
+
+        for (case, move_pos) in [("M4 U16", Some([center[0], center[1] - 4.0])), ("D0 U16", None)] {
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            c.push(DirComp);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut ctx = Ctx { claim_mode: "pending_then_accept_14", track_calls: Arc::clone(&calls) };
+            let mut evs = Vec::new();
+            route(&mut c, &mut ctx, src, Down, center, ms(10), &mut evs);
+            if let Some(mp) = move_pos {
+                route(&mut c, &mut ctx, src, Move, mp, ms(20), &mut evs);
+            }
+            let before_up = calls.load(Ordering::Relaxed);
+            route(&mut c, &mut ctx, src, Up, [center[0], center[1] - 16.0], ms(30), &mut evs);
+            assert!(evs.is_empty(), "{dev_name} {case}: terminal vertical crossing must not tap: {evs:?}");
+            assert_eq!(calls.load(Ordering::Relaxed), before_up, "{dev_name} {case}: Up must not call directional tracker");
+        }
+
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DirComp);
+        let mut ctx = Ctx { claim_mode: "pending_then_accept_14", track_calls: Arc::new(AtomicUsize::new(0)) };
+        let mut evs = Vec::new();
+        route(&mut c, &mut ctx, src, Down, center, ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Move, [center[0], center[1] - 12.0], ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Move, center, ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Up, center, ms(10), &mut evs);
+        assert!(evs.is_empty(), "{dev_name}: equal-timestamp vertical return retires tap: {evs:?}");
+    }
+
+    for src in [PointerSource::Touch { id: 9 }, PointerSource::Pen { tool_id: 9 }] {
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        c.push(DirComp);
+        let mut ctx = Ctx { claim_mode: "always_decline", track_calls: Arc::new(AtomicUsize::new(0)) };
+        let mut evs = Vec::new();
+        route(&mut c, &mut ctx, src, Down, row_center, ms(10), &mut evs);
+        route(&mut c, &mut ctx, src, Move, [row_center[0] + 3.0, row_center[1]], ms(20), &mut evs);
+        route(&mut c, &mut ctx, src, Up, [row_center[0] + 14.0, row_center[1]], ms(30), &mut evs);
+        assert!(evs.is_empty(), "{src:?}: H3 -> U14 on swipeable row must not tap: {evs:?}");
+
+        route(&mut c, &mut ctx, src, Down, row_center, ms(100), &mut evs);
+        route(&mut c, &mut ctx, src, Up, row_center, ms(120), &mut evs);
+        assert_eq!(evs, vec![Event::Tap(Target::SwipeRow)], "{src:?}: still tap on swipeable row clicks once");
+    }
+}
