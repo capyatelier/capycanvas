@@ -1365,9 +1365,9 @@ pub(crate) fn activate_item(
         LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => {
             let row = ctx.snapshot()?.brush_settings.as_deref()?.drawer_picker.as_deref()?
                 .rows.iter().find(|r| picker_row_item(&r.key) == item && r.item.enabled)?;
-            let action = match &row.item.action {
-                UiAction::ChooseToolVariant { anchor, .. } => ctx.wrap_live_control(layer_ui::ControlOffers::choose_variant_surface(*anchor), row.item.action.clone())?,
-                other => other.clone(),
+            let action = match layer_ui::ControlOffers::tool_choice_surface(&row.item.action) {
+                Some(surface) => ctx.wrap_live_control(surface, row.item.action.clone())?,
+                None => row.item.action.clone(),
             };
             Some(Update::intent(AppIntent::from(action)))
         }

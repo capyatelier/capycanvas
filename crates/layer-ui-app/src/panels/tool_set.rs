@@ -369,16 +369,7 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
     let node = choice.has_node.then(|| tool_node(ctx, NodeId((if choice.group() { TOOL_GROUP_BASE } else { BRUSH_ROW_BASE }) + choice.index as u64)));
     let grab = BubbleGrab::for_choice(&item.action);
     let mut mounted = false;
-    let resolved_action = if item.enabled {
-        let raw = item.tap_action().clone();
-        if let UiAction::ChooseToolVariant { anchor, .. } = &raw {
-            ctx.snapshot.controls.wrap_action(layer_ui::ControlOffers::choose_variant_surface(*anchor), raw)
-        } else {
-            Some(raw)
-        }
-    } else {
-        None
-    };
+    let resolved_action = item.enabled.then(|| ctx.snapshot.controls.wrap_tool_choice(item.tap_action().clone())).flatten();
     if choice.visible && let Some(rect) = choice.rect {
         let state = ctx.interaction_for_action(key, node);
         let swatch = choice.preview().and_then(|id| {

@@ -1091,8 +1091,8 @@ fn exercise_mounted_controls(
                             let surface = ControlSurface::from_u32(source.surface).expect("valid surface");
                             mounted_actions.push((format!("{tag}/{panel:?}/tool-choice"), routed_hit(*rect, *hit), surface, inner.as_ref().clone(), *source));
                         }
-                    } else if matches!(action, UiAction::ChooseToolVariant { .. }) {
-                        panic!("{tag}/{panel:?}: ChooseToolVariant escaped ControlOffers wrapping: {action:?}");
+                    } else if !action.admitted_without_control_offer() {
+                        panic!("{tag}/{panel:?}: tool choice escaped ControlOffers wrapping: {action:?}");
                     }
                 }
                 PanelPart::ToolbarTile { tile_id, control } => {
@@ -4398,4 +4398,109 @@ fn a_double_click_pairs_only_with_its_own_tile_as_the_first_click_left_it() {
     for a in second { h.dispatch_user(a); }
     assert!(h.session.state().layer_tools.tool.picks_color(), "the unpaired second click picks the Eyedropper again");
     assert!(h.session.state().customization.drawer.is_none(), "a tile changed by something other than the first click must not pair");
+}
+
+#[test]
+fn every_tool_list_row_selects_its_tool_from_tile_drawers_and_the_tool_set_panel() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget;
+    let selected = |snap: &UiSnapshot, raw: &UiAction| {
+        let b = &snap.brush;
+        [&b.tool_set, &b.tool_panels.tools, &b.tool_panels.brush_sets, &b.tool_panels.sculpt_sets].into_iter()
+            .flat_map(|v| v.groups.iter().chain(&v.subtools))
+            .chain(snap.brush_settings.as_deref().and_then(|v| v.drawer_picker.as_deref()).into_iter().flat_map(|p| p.rows.iter().map(|r| &r.item)))
+            .any(|item| item.selected && (&item.action == raw || item.tap_action() == raw))
+    };
+    let rows = |h: &ReproHarness| -> Vec<(UiAction, ctk_scene::Rect)> {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().filter(|(rect, hit)| layout.hits.routed_hit_scrolled(ReproHarness::center(**rect), &[]).is_some_and(|(r, _)| r.target == **hit)).filter_map(|(rect, hit)| {
+            let action = match layout.parts.panel(*hit) {
+                Some((_, PanelPart::ToolChoice { action, .. })) => action,
+                Some((layer_ui::Panel::Brushes | layer_ui::Panel::Tools | layer_ui::Panel::BrushSets | layer_ui::Panel::SculptSets, PanelPart::Action { action, .. })) => action,
+                _ => match layout.parts.form_part(*hit) {
+                    Some(part) if part.target == FormTarget::Activate => match part.item {
+                        DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(variant))) => h.snap.brush_settings.as_deref()?.drawer_picker.as_deref()?.rows.iter()
+                            .find(|r| matches!(&r.item.action, UiAction::ChooseToolVariant { variant: v, .. } if *v == variant))?.item.action.clone(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                },
+            };
+            Some((unwrap_control_inner(&action).clone(), *rect))
+        }).filter(|(raw, _)| *raw != UiAction::ToggleOtherBrushes).collect()
+    };
+    let tool = |h: &ReproHarness| {
+        let s = h.session.state();
+        format!("{:?}", (s.layer_tools.tool, s.brush.tool, s.brush.preset, s.color_picker.style))
+    };
+    for (platform, viewport) in [(Platform::Gtk, [1440.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
+        let source = if viewport[0] < 600.0 { PointerSource::Touch { id: 90 } } else { PointerSource::Mouse { button: ctk::MouseButton::Primary } };
+        for preset in WorkspacePreset::ALL {
+            let make = || {
+                let mut h = ReproHarness::new(platform, viewport, preset);
+                let pickers = [layer_ui::ToolbarControl::Command { command: CommandId::Eyedropper }, layer_ui::ToolbarControl::ColorPicker];
+                let mut ws = h.session.state().workspace.clone();
+                if h.session.phone_layout().is_some() {
+                    ws.layout.insert_phone_tools(preset, None, &pickers).unwrap();
+                } else {
+                    for control in pickers {
+                        ws.layout.header.add(layer_ui::HeaderZone::Left, None, &[layer_ui::HeaderItem::Tool { control }]).unwrap();
+                    }
+                }
+                h.session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+                h.snap = apply_host_measurements(&mut h.session, viewport, 1.0, 1);
+                h.publish();
+                h.settle();
+                h
+            };
+            let h = make();
+            let layout = h.host.latest_layout();
+            let mut openers: Vec<(UiAction, Option<UiAction>)> = Vec::new();
+            for (_, hit) in layout.hits.iter() {
+                let opener = match (layout.parts.phone(*hit), layout.parts.panel(*hit)) {
+                    (Some(PhonePart::Tile(id)), _) => h.snap.phone_bar.as_ref().and_then(|b| b.tiles.iter().find(|t| t.id == id)).and_then(|t| t.tile.as_ref())
+                        .filter(|v| !v.menu).map(|v| (UiAction::Phone { action: layer_ui::PhoneAction::ActivateTile { id } }, v.has_variants, v.double_click.clone())),
+                    (_, Some((panel, PanelPart::ToolbarTile { tile_id, control }))) => h.snap.toolbar_tile(panel, tile_id, control)
+                        .filter(|v| !v.menu).map(|v| (UiAction::ActivateTile { panel, tile: tile_id }, v.has_variants, v.double_click.clone())),
+                    _ => None,
+                };
+                if let Some((action, _, double)) = opener.filter(|(_, variants, double)| *variants || double.is_some()) {
+                    openers.push((action, double));
+                }
+            }
+            openers.extend(h.snap.header_items.iter().filter(|v| !v.menu && (v.has_variants || v.double_click.is_some()))
+                .map(|v| (UiAction::ActivateHeaderItem { id: v.id }, v.double_click.clone())));
+            openers.dedup();
+            let mut done: Vec<UiAction> = Vec::new();
+            for (tile, double) in openers {
+                let mut h = make();
+                loop {
+                    if h.session.state().customization.drawer.is_none() {
+                        for action in [Some(tile.clone()), double.clone().or_else(|| Some(tile.clone()))].into_iter().flatten() {
+                            if h.session.state().customization.drawer.is_none() { let _ = h.session.dispatch(action); }
+                        }
+                        h.publish();
+                        h.settle();
+                    }
+                    let Some((raw, rect)) = rows(&h).into_iter().find(|(raw, _)| !done.contains(raw) && !selected(&h.snap, raw)) else { break };
+                    done.push(raw.clone());
+                    let before = tool(&h);
+                    h.present(h.seq);
+                    let seq = h.seq;
+                    let actions = h.tap_scene(source, ReproHarness::center(rect), seq);
+                    assert!(!actions.is_empty(), "{platform:?} {preset:?} {tile:?}: row {raw:?} emits nothing");
+                    for action in actions {
+                        assert_eq!(h.session.dispatch_user_action(action.clone()).map(drop), Ok(()), "{platform:?} {preset:?} {tile:?}: row {raw:?} sent {action:?}");
+                    }
+                    h.publish();
+                    h.settle();
+                    assert_eq!(h.notice_text(), None, "{platform:?} {preset:?} {tile:?}: row {raw:?}");
+                    assert_ne!(tool(&h), before, "{platform:?} {preset:?} {tile:?}: row {raw:?} must select its tool");
+                }
+            }
+            assert!(done.iter().any(|a| matches!(a, UiAction::ColorPicker { .. })), "{platform:?} {preset:?}: the picker rows were reached: {done:?}");
+        }
+    }
 }

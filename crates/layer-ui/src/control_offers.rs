@@ -180,6 +180,20 @@ impl ControlOffers {
     pub fn choose_variant_surface(anchor: DrawerAnchor) -> ControlSurface {
         if matches!(anchor, DrawerAnchor::Phone { .. }) { ControlSurface::PhoneGrid } else { ControlSurface::WorkspaceTiles }
     }
+    pub fn tool_choice_surface(action: &UiAction) -> Option<ControlSurface> {
+        match action {
+            UiAction::ChooseToolVariant { anchor, .. } => Some(Self::choose_variant_surface(*anchor)),
+            UiAction::Control { .. } => None,
+            other if other.admitted_without_control_offer() => None,
+            _ => Some(ControlSurface::ToolPanel),
+        }
+    }
+    pub fn wrap_tool_choice(&self, action: UiAction) -> Option<UiAction> {
+        match Self::tool_choice_surface(&action) {
+            Some(surface) => self.wrap_action(surface, action),
+            None => Some(action),
+        }
+    }
     pub fn surface(&self, surface: ControlSurface) -> Option<&Offers> { self.surfaces[surface.index()].as_deref() }
     pub fn surface_revision(&self, surface: ControlSurface) -> Option<u64> { self.surface(surface).map(|o| o.revision) }
     pub fn resolve_phone_slider(&self, index: usize) -> Option<&SliderBinding> { self.phone_sliders.get(index)?.as_ref() }
@@ -521,8 +535,8 @@ fn wrap_tool_menu_items(items: &mut [ContextMenuItem], controls: &ControlOffers)
     for item in items {
         if item.enabled && let Some(action) = item.action.as_ref() {
             let raw = unwrap_control_action(action);
-            if let UiAction::ChooseToolVariant { anchor, .. } = raw {
-                match controls.wrap_action(ControlOffers::choose_variant_surface(*anchor), raw.clone()) {
+            if ControlOffers::tool_choice_surface(raw).is_some() {
+                match controls.wrap_tool_choice(raw.clone()) {
                     Some(wrapped) if item.action.as_ref() != Some(&wrapped) => { item.action = Some(wrapped); changed = true; }
                     None => { item.enabled = false; item.action = None; changed = true; }
                     _ => {}
@@ -605,16 +619,20 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn push_variant_sources(&self, builder: &mut OfferBuilder, target: u32, want_phone: bool, next: &UiSnapshot) {
+    fn visit_tool_choices(&self, next: &UiSnapshot, visit: &mut impl FnMut(&UiAction)) {
         for (_, menu) in next.tool_menus.iter() {
-            visit_enabled_menu_actions(&menu.sections, &mut |a| self.push_variant_action(builder, target, want_phone, a));
+            visit_enabled_menu_actions(&menu.sections, visit);
         }
         if let Some(picker) = self.state.brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()) {
-            for row in picker.rows.iter().filter(|r| r.item.enabled) { self.push_variant_action(builder, target, want_phone, &row.item.action); }
+            for row in picker.rows.iter().filter(|r| r.item.enabled) { visit(&row.item.action); }
         }
         for view in [&next.brush.tool_set, &next.brush.tool_panels.tools, &next.brush.tool_panels.brush_sets, &next.brush.tool_panels.sculpt_sets] {
-            for item in view.groups.iter().chain(&view.subtools).filter(|i| i.enabled) { self.push_variant_action(builder, target, want_phone, item.tap_action()); }
+            for item in view.groups.iter().chain(&view.subtools).filter(|i| i.enabled) { visit(item.tap_action()); }
         }
+    }
+
+    fn push_variant_sources(&self, builder: &mut OfferBuilder, target: u32, want_phone: bool, next: &UiSnapshot) {
+        self.visit_tool_choices(next, &mut |a| self.push_variant_action(builder, target, want_phone, a));
     }
 
     fn build_phone_grid_offers(&self, next: &UiSnapshot) -> Option<OfferBuilder> {
@@ -723,10 +741,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         Some(builder)
     }
 
-    fn build_tool_panel_offers(&self, tool_panel: &ToolPanelView) -> Option<OfferBuilder> {
+    fn build_tool_panel_offers(&self, next: &UiSnapshot) -> Option<OfferBuilder> {
         let mut builder = OfferBuilder::new();
         let target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
-        for row in &tool_panel.rows {
+        self.visit_tool_choices(next, &mut |a| if ControlOffers::tool_choice_surface(a) == Some(ControlSurface::ToolPanel) { builder.push_action(target, a.clone()); });
+        for row in &next.tool_panel.rows {
             match row {
                 ToolPanelRow::Modes { items, .. } | ToolPanelRow::Buttons { items, .. } => for c in items.iter().filter(|c| c.enabled) { builder.push_action(target, c.action.clone()); },
                 ToolPanelRow::Sampler { source, size } => for item in source.iter().chain(std::iter::once(size)).flat_map(|c| &c.items) { builder.push_action(target, item.action.clone()); },
@@ -890,7 +909,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let (pr, p_pair) = self.build_phone_rails_offers();
         let (tb, t_pair) = self.build_toolbar_offers();
         let builders = [
-            self.build_phone_grid_offers(next), pr, tb, self.build_tool_panel_offers(&next.tool_panel),
+            self.build_phone_grid_offers(next), pr, tb, self.build_tool_panel_offers(next),
             self.build_brush_settings_offers(), self.build_canvas_bar_offers(), self.build_settings_bar_offers(),
             self.build_workspace_tiles_offers(next), self.build_layer_properties_offers(), self.build_phone_menu_offers(),
         ];
