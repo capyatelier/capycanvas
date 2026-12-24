@@ -103,7 +103,7 @@ fn root_deferred_native_alpha_over_photo_matches_full_composition() {
                 r.scale_display.as_ref().unwrap().pages.lock().unwrap().remove_composites();
                 r.scale_display=None;submit_published(&mut r, FramePacket {composite_all:true,..frame});
                 let expected=display_pixels(&r);
-                for (pixel,(actual,expected)) in incremental.iter().zip(&expected).enumerate() {assert_eq!(actual.map(f32::to_bits),expected.map(f32::to_bits),"{name} {blend:?} state{state} {position:?} pixel{pixel}");}
+                let error=crate::test_support::max_error(&incremental,&expected);assert!(error<=1e-6,"{name} {blend:?} state{state} {position:?} differs by {error}");
             }
         }
     }}

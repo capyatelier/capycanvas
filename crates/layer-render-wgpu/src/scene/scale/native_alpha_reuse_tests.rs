@@ -604,9 +604,9 @@ fn native_alpha_reuse_captured_phase_change_forces_same_elapsed_recomposition() 
     dab.radii = [13.25, 11.75];
     let batch = dab_batch(paint, crate::layer_tests::preset_style(DefaultBrushPreset::GPen), dab.bounds());
     for r in [&mut cached, &mut exact] {
-        crate::test_support::submit_ready(r, frame).unwrap();
+        crate::test_support::submit_settled(r, frame);
         crate::test_support::submit_ready(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
-        for _ in 0..2 { crate::test_support::submit_ready(r, frame).unwrap(); r.wait_idle().unwrap(); }
+        crate::test_support::submit_settled(r, frame);
     }
     assert!(scene::same_metadata(&cached, frame));
     assert!(cached.changed_cells.as_ref().unwrap().reusable(paint, [0, 0]).is_some());
@@ -614,8 +614,8 @@ fn native_alpha_reuse_captured_phase_change_forces_same_elapsed_recomposition() 
     let candidates = cached.metrics.native_effect_reuse_candidate_cells;
     let changed = FramePacket { scene: doc.scene().with_context(&changed), ..frame };
     assert!(!scene::same_metadata(&cached, changed), "a captured phase change at the same elapsed time changes effect inputs");
-    crate::test_support::submit_ready(&mut cached, changed).unwrap();
-    crate::test_support::submit_ready(&mut exact, FramePacket { composite_all: true, ..changed }).unwrap();
+    crate::test_support::submit_settled(&mut cached, changed);
+    crate::test_support::submit_settled(&mut exact, FramePacket { composite_all: true, ..changed });
     let native = pixels(&exact, crate::test_support::document_texture(&exact));
     let error = quality(&display_pixels(&cached), &native, cached.scale_display.as_ref().unwrap().plan, cached.scale_display.as_ref().unwrap().texture().format());
     assert!(error[2] < 2e-5, "changed captured phase must match native recomposition: {error:?}");
