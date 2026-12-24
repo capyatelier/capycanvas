@@ -4336,12 +4336,18 @@ fn every_declared_tool_double_click_runs_on_toolbar_tiles_title_bar_items_and_ph
         .into_iter().chain(WorkspacePreset::ALL.map(DoubleClickPlace::Phone));
     for place in places {
         for control in [command(CommandId::Hand), command(CommandId::Zoom), command(CommandId::RotateView), ToolbarControl::ColorPicker, command(CommandId::Eyedropper)] {
-            for presented_between in [false, true] {
+            for (on, presented_between) in [(false, false), (false, true), (true, false), (true, true)] {
                 let viewport = if matches!(place, DoubleClickPlace::Phone(_)) { [390.0, 844.0] } else { [1440.0, 960.0] };
-                let (mut h, points) = double_click_harness(&[control], place, viewport, [UiAction::SetZoom { zoom: 3.1 }, UiAction::SetRotation { rotation: 0.5 }]);
+                let start = match control {
+                    ToolbarControl::Command { command } => UiAction::Invoke { command },
+                    _ => UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle },
+                };
+                let setup = [UiAction::SetZoom { zoom: 3.1 }, UiAction::SetRotation { rotation: 0.5 }].into_iter().chain(on.then_some(start));
+                let (mut h, points) = double_click_harness(&[control], place, viewport, setup);
                 let pt = points[0];
+                let on_tool = on.then(|| h.session.state().layer_tools.tool);
                 for a in h.tap_scene(double_click_source(place, 1), pt, 1) { h.dispatch_user(a); }
-                let first_tool = h.session.state().layer_tools.tool;
+                let first_tool = on_tool.unwrap_or(h.session.state().layer_tools.tool);
                 let seq = if presented_between { h.publish(); h.present(2); 2 } else { 1 };
                 h.now += 80 * MS;
                 let second = h.tap_scene(double_click_source(place, 2), pt, seq);
@@ -4354,7 +4360,7 @@ fn every_declared_tool_double_click_runs_on_toolbar_tiles_title_bar_items_and_ph
                     LayerCanvasTool::RotateView => state.camera.rotation.abs() < POLICY_EPS_SMALL,
                     tool => tool.picks_color() && state.layer_tools.tool.picks_color() && state.customization.drawer.is_some(),
                 };
-                assert!(ran, "{control:?} on {place:?} (presented between: {presented_between}): the double click after {first_tool:?} must run, got tool {:?}, zoom {}, rotation {}, drawer {:?}",
+                assert!(ran, "{control:?} on {place:?} (on: {on}, presented between: {presented_between}): the double click after {first_tool:?} must run, got tool {:?}, zoom {}, rotation {}, drawer {:?}",
                     state.layer_tools.tool, state.camera.zoom, state.camera.rotation, state.customization.drawer.as_ref().map(|d| d.anchor));
             }
         }

@@ -1575,6 +1575,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             match self.state.anchor_control(d.anchor) {
                 Some(ToolbarControl::ToolOptions { .. }) => true,
+                Some(control) if control.picks_color() => self.layer_interaction.tool.picks_color(),
                 Some(control) => control.tool_group_in(self.state.workspace.layout.fixed_settings_at(d.anchor)).is_some_and(|g| g.active(&self.state)),
                 _ => false,
             }
