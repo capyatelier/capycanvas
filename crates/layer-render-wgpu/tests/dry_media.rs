@@ -176,6 +176,7 @@ struct Run {
     scale: f32,
     mask: bool,
     offset: [i64; 2],
+    depth: color::SampleDepth,
 }
 impl Default for Run {
     fn default() -> Self {
@@ -187,6 +188,7 @@ impl Default for Run {
             scale: 1.,
             mask: false,
             offset: [0; 2],
+            depth: Default::default(),
         }
     }
 }
@@ -198,6 +200,7 @@ fn contact_engine(mut brush: BrushSnapshot, run: Run)
     let paper = support::named_occurrence(&document, "Paper");
     document.artwork.occurrences.get_mut(paper).unwrap().visible = false;
     striped_paper(&mut document, paper);
+    document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = run.depth;
     let ink = document.working.occurrence.unwrap();
     document.artwork.occurrences.get_mut(ink).unwrap().offset = run.offset;
     if run.mask {
@@ -370,20 +373,25 @@ fn dry_grip_grouped_opacity_preserves_light_over_heavy_across_cadences() {
 fn dry_full_strength_and_pressure_color_covers_graphite_and_saturates() {
     let mut brush=default_brush(DefaultBrushPreset::Pencil);
     brush.diameter=80.;brush.flow=1.;brush.stabilization.strength=0.;brush.color_rgba_linear=[0.,0.,0.,1.];
-    let (mut engine,mut input)=contact_engine(brush.clone(),Run::default());
+    let (mut engine,mut input)=contact_engine(brush.clone(),Run {depth:color::SampleDepth::F32,..Run::default()});
     let mut time=1_000_000_000;
-    let first=pass(&mut engine,&mut input,&mut time,1.,4);
-    for _ in 0..2 {pass(&mut engine,&mut input,&mut time,1.,4);}
+    let mut float_pass=|engine:&mut support::Engine| {
+        pass(engine,&mut input,&mut time,1.,4);
+        engine.backend().snapshot_gpu().capture(engine.capture_artwork(time).unwrap(),Default::default()).unwrap()
+            .read_region([0,0,EXTENT[0],EXTENT[1]]).unwrap()
+    };
+    let first=float_pass(&mut engine);
+    for _ in 0..2 {float_pass(&mut engine);}
     brush.color_rgba_linear=[1.,0.,0.,1.];engine.set_brush(brush.clone()).unwrap();
-    let actual=pass(&mut engine,&mut input,&mut time,1.,4);
+    let actual=float_pass(&mut engine);
     let linear=engine.document().composition().blend==BlendSpace::Linear;
-    let expected=support::Image {size:first.size,rgba:first.rgba.as_chunks::<4>().0.iter().flat_map(|pixel| {
-        let a=f64::from(pixel[3])/255.;let alpha=1.-(1.-a).powi(4);
-        let red=if alpha>0. {a/alpha} else {0.};
-        let red=if linear {color::RgbSpace::Srgb.encode(red)} else {red};
-        [(255.*red).round() as u8,0,0,(255.*alpha).round() as u8]
-    }).collect()};
-    actual.assert_near(&expected,2,"full-Strength, full-pressure red over three heavy black passes");
+    for (index,(actual,first)) in actual.iter().zip(&first).enumerate() {
+        let [red,_,_,covered]=actual.map(f64::from);
+        let a=f64::from(first[3]);let alpha=1.-(1.-a).powi(4);
+        let share=if linear {color::RgbSpace::Srgb.encode(a/alpha)} else {a/alpha};
+        let difference=if alpha>1./255. {(color::RgbSpace::Srgb.encode(red/covered)-share).abs()} else {0.}.max((covered-alpha).abs());
+        assert!(difference<=2./255.,"full-Strength, full-pressure red over three heavy black passes at {:?}: {actual:?} over {first:?}",[index as u32%EXTENT[0],index as u32/EXTENT[0]]);
+    }
     brush.contact.as_mut().unwrap().paper=0.;
     for hardness in [0.,0.5,1.] {
         brush.contact.as_mut().unwrap().dry.as_mut().unwrap().loading=hardness;
@@ -394,20 +402,37 @@ fn dry_full_strength_and_pressure_color_covers_graphite_and_saturates() {
 
 #[test]
 fn light_dry_caps_match_additive_reference() {
-    for (preset,diameter,pressure,hardness,paper,pixel,expected,measured_error) in [
-        (DefaultBrushPreset::PointyPencil,6.,0.15,0.,0.563,[33,128],57,9),
-        (DefaultBrushPreset::PointyPencil,6.,0.15,0.25,0.564,[33,128],42,6),
-        (DefaultBrushPreset::Chalk,36./1.6_f32.hypot(0.85),0.3,0.,0.627,[226,132],231,0),
+    let pointed=light_brush(6.,0.7,0.9,0.15,BrushDryMedia {softness:0.05,loading:0.,corner:0.,relief_offset:0.65,poses:[
+        BrushDryPose {radii:[0.55/0.9;2],relief:[0.,0.95,0.]},BrushDryPose {radii:[1.,0.5/0.9],relief:[0.,0.8,0.]},
+        BrushDryPose {radii:[5./0.9,0.8/0.9],relief:[0.05,0.35,0.45]}]});
+    let broad=light_brush(36./1.6_f32.hypot(0.85),0.75,1.4,0.75,BrushDryMedia {softness:0.05,loading:0.,corner:0.24,relief_offset:0.,poses:[
+        BrushDryPose {radii:[0.55;2],relief:[0.09,0.65,0.]},BrushDryPose {radii:[1.,0.8],relief:[0.12,0.65,0.]},
+        BrushDryPose {radii:[1.6,0.85],relief:[0.16,0.65,0.]}]});
+    for (tip,brush,pressure,hardness,paper,pixel,expected,measured_error) in [
+        ("pointed",&pointed,0.15,0.,0.563,[33,128],57,9),
+        ("pointed",&pointed,0.15,0.25,0.564,[33,128],42,6),
+        ("broad",&broad,0.3,0.,0.627,[226,132],231,0),
     ] {
-        let mut brush=default_brush(preset);
-        brush.diameter=diameter;
+        let mut brush=brush.clone();
         let contact=brush.contact.as_mut().unwrap();
         contact.paper*=2.*paper-1.;contact.dry.as_mut().unwrap().loading=hardness;
         let image=line(brush,pressure,0.,Run::default());
         let actual=image.rgba[(pixel[1]*256+pixel[0])*4+3];
         let tolerance=1u8.max(measured_error+1);
-        assert!(actual.abs_diff(expected)<=tolerance,"{preset:?} pressure={pressure} hardness={hardness} cap={pixel:?}: alpha {actual}, additive {expected}; thin-tip approximation bound {tolerance}, measured maximum {measured_error} plus one code with the existing one-code floor");
+        assert!(actual.abs_diff(expected)<=tolerance,"{tip} pressure={pressure} hardness={hardness} cap={pixel:?}: alpha {actual}, additive {expected}; thin-tip approximation bound {tolerance}, measured maximum {measured_error} plus one code with the existing one-code floor");
     }
+}
+
+fn light_brush(diameter: f32, flow: f32, paper: f32, minimum_size: f32, dry: BrushDryMedia) -> BrushSnapshot {
+    let mut brush = default_brush(DefaultBrushPreset::Pencil);
+    brush.diameter = diameter;
+    brush.flow = flow;
+    brush.grain = Some(BrushGrain::paper(1.));
+    brush.mappings = Arc::from([BrushMapping { output_scale: 1.-minimum_size, output_bias: minimum_size, ..BrushMapping::pressure_size() }]);
+    let contact = brush.contact.as_mut().unwrap();
+    contact.paper = paper;
+    contact.dry = Some(dry);
+    brush
 }
 
 fn analytic(corner: f32, paper: f32) -> BrushSnapshot {

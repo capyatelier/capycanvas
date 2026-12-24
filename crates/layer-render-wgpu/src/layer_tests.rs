@@ -1053,9 +1053,15 @@ fn an_angled_flat_nib_at_full_hardness_sweeps_edges_about_a_pixel_soft() {
 }
 
 #[test]
-fn calligraphy_pen_draws_edges_between_crisp_and_soft() {
+fn a_flat_nib_at_70_percent_hardness_draws_edges_between_crisp_and_soft() {
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::CalligraphyPen);
+    brush.diameter = 38.;
+    brush.hardness = 0.7;
+    brush.mappings = Arc::from([layer_core::BrushMapping {
+        curve: layer_core::BrushCurve { samples: std::array::from_fn(|i| (i as f32 / 15.).powf(1.2)) },
+        output_scale: 0.99, output_bias: 0.01, ..layer_core::BrushMapping::pressure_size() }]);
     for pressure in [[0.8, 0.8], [0.3, 1.0]] {
-        for (full, soft) in flat_nib_edge_softness(layer_core::default_brush(layer_core::DefaultBrushPreset::CalligraphyPen), pressure) {
+        for (full, soft) in flat_nib_edge_softness(brush.clone(), pressure) {
             assert!(full > 200 && (3..=5).contains(&soft), "pressure {pressure:?}: {soft} partly covered pixels under {full}");
         }
     }
