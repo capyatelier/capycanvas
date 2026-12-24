@@ -979,8 +979,15 @@ impl MountedDockSurface {
         compose_surface(out, s, ComponentKey::Group(gid), PropertyTarget::Group(gid), effect, |out, surface| {
             let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, &cutouts);
             if let Some((config, config_radii, (expansion, _), _)) = joined {
-                dock_panel_shell(out, theme, cls, (config, config_radii), glass, false, &[]);
-                if expansion.concave_join { layer_ui_kit::components::panel_configuration::paint_join(out, theme, rect, config); }
+                let visible = config.intersect(outer);
+                if !visible.is_empty() {
+                    dock_panel_shell(out, theme, cls, (visible, config_radii), glass, false, &[]);
+                    if expansion.concave_join {
+                        out.with_clip(outer, Radii::ZERO, |out| {
+                            layer_ui_kit::components::panel_configuration::paint_join(out, theme, rect, config);
+                        });
+                    }
+                }
             }
             let body_hit = surface.bind_body(out, outer, if joined.is_some() { Radii::ZERO } else { radii }, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
