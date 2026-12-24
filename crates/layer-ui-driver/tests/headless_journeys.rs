@@ -4780,27 +4780,26 @@ fn brush_settings_stamp_mixing_section_journey() {
 
 #[derive(Debug)]
 struct SecondTipBlock {
-    rows: Vec<&'static str>,
+    rows: Vec<(&'static str, bool)>,
     choices: Vec<&'static str>,
     modes: Vec<(String, bool)>,
-    well: Option<(usize, Vec<String>)>,
+    offered: Vec<String>,
+    well: Option<(bool, usize, Vec<String>)>,
 }
 
 fn second_tip_block(view: &layer_ui::BrushSettingsView) -> Option<SecondTipBlock> {
-    let tip = view.shown.iter().find(|group| group.section == layer_ui::BrushSettingsSection::Tip)?;
-    let rows: Vec<_> = tip.rows.iter().map(|row| row.setting.id).collect();
-    let start = rows.iter().position(|id| layer_ui::is_second_tip_setting(id)).unwrap_or(rows.len());
-    assert!(rows[start..].iter().all(|id| layer_ui::is_second_tip_setting(id)), "second tip rows end the Tip section: {rows:?}");
-    let modes = tip.choices.iter().find_map(|choice| match &choice.option {
-        layer_ui::ToolOption::Choice { id: "second_mode", items, .. } => Some(items.iter().map(|item| (item.label.to_string(), item.selected)).collect()),
+    let page = view.shown.iter().find(|group| group.section == layer_ui::BrushSettingsSection::SecondTip)?;
+    let modes = page.choices.iter().find_map(|choice| match &choice.option {
+        layer_ui::ToolOption::Choice { id: "second_mode", items, .. } => Some(items),
         _ => None,
     })?;
     Some(SecondTipBlock {
-        rows: rows[start..].to_vec(),
-        choices: tip.choices.iter().filter_map(|choice| choice.id()).filter(|id| layer_ui::is_second_tip_setting(id)).collect(),
-        modes,
-        well: view.second_tip_well.as_ref().filter(|_| tip.show_well).map(|well| {
-            (well.tiles.len(), well.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.label.to_string()).collect())
+        rows: page.rows.iter().map(|row| (row.setting.id, row.enabled)).collect(),
+        choices: page.choices.iter().filter_map(|choice| choice.id()).collect(),
+        modes: modes.iter().map(|item| (item.label.to_string(), item.selected)).collect(),
+        offered: modes.iter().filter(|item| item.disabled_reason.is_none()).map(|item| item.label.to_string()).collect(),
+        well: view.second_tip_well.as_ref().filter(|_| page.show_well).map(|well| {
+            (well.enabled, well.tiles.len(), well.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.label.to_string()).collect())
         }),
     })
 }
@@ -4854,7 +4853,7 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         };
         let open_tip = || {
             app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-            app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Tip } }).unwrap();
+            app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::SecondTip } }).unwrap();
         };
         let pick_mode = |label: &str| {
             let view = snap().brush_settings.clone().unwrap();
@@ -4864,7 +4863,7 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
             });
             dispatch_offered(app, action.unwrap_or_else(|| panic!("{theme:?}: the Second tip menu offers {label}")));
         };
-        let modes = |block: &SecondTipBlock| block.modes.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>();
+        let dimmed = |block: &SecondTipBlock| block.rows.iter().all(|(_, enabled)| !enabled) && block.well.as_ref().is_some_and(|(enabled, ..)| !enabled);
         let selected = |block: &SecondTipBlock| block.modes.iter().find(|(_, selected)| *selected).map(|(label, _)| label.clone());
 
         app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
@@ -4892,29 +4891,24 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
 
         open_tip();
         wait_for("Paintbrush offers the dry second tip modes", &|block| {
-            modes(block) == ["Off", "Mask", "Wash", "Tone", "Relief", "Gloss"] && selected(block).as_deref() == Some("Off")
+            block.offered == ["Off", "Mask", "Wash", "Tone", "Relief", "Gloss"] && selected(block).as_deref() == Some("Off")
         });
         let off = block().unwrap();
-        assert_eq!((off.rows.len(), off.choices.as_slice(), off.well.is_some()), (0, ["second_mode"].as_slice(), false), "{theme:?}: only the menu shows while Off");
+        assert!(off.choices == ["second_mode"] && dimmed(&off), "{theme:?}: only the menu can be used while Off: {off:?}");
         capture("off");
 
         pick_mode("Mask");
-        wait_for("Mask shows the image picker and the basic second tip rows", &|block| selected(block).as_deref() == Some("Mask") && block.well.is_some());
+        wait_for("Mask shows the image picker and the basic second tip rows", &|block| selected(block).as_deref() == Some("Mask") && block.well.as_ref().is_some_and(|(enabled, ..)| *enabled));
         let mask = block().unwrap();
         assert_eq!(
             mask.rows,
-            ["second_strength", "second_size", "second_spacing", "second_scatter_across", "second_angle"],
+            ["second_strength", "second_size", "second_spacing", "second_scatter_across", "second_scatter_along", "second_count", "second_rotation_jitter"].map(|id| (id, true)),
             "{theme:?}: Mask rows after the image picker"
         );
-        assert_eq!(mask.choices, ["second_mode", "second_follow"], "{theme:?}: Mask choices");
+        assert_eq!(mask.choices, ["second_mode"], "{theme:?}: Mask choices");
         let view = snap().brush_settings.clone().unwrap();
-        let follow = view.shown.iter().flat_map(|group| &group.choices).find(|choice| choice.id() == Some("second_follow")).unwrap();
-        assert_eq!(follow.name(), Some("Second tip follows stroke"));
         let more = view.more.as_ref().expect("More settings holds the detailed second tip settings");
-        for id in ["second_scatter_along", "second_count", "second_roundness", "second_rotation_jitter"] {
-            let label = &view.row(id).unwrap_or_else(|| panic!("{theme:?}: {id} row")).setting.label;
-            assert!(more.tooltip.contains(&**label), "{theme:?}: More settings lists {label}: {}", more.tooltip);
-        }
+        assert_eq!(&*more.tooltip, "Second tip angle, Second tip roundness, Second tip follows stroke");
         assert!(view.well(TipTarget::Second).is_some_and(|well| well.shape == layer_ui::BrushTipShape::Round), "{theme:?}: Mask starts with a round second tip");
         let body = [view.bounds.x + view.bounds.width * 0.75, view.bounds.y + view.bounds.height * 0.75];
         let second_image = || headless.accessibility().latest_tree().and_then(|tree| tree.nodes.into_iter()
@@ -4930,7 +4924,7 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         });
         let (_, image) = second_image().filter(|_| shown).unwrap_or_else(|| panic!("{theme:?}: the Second tip shape row shows Image"));
         headless.pointer_click([((image.x0 + image.x1) * 0.5) as f32, ((image.y0 + image.y1) * 0.5) as f32]);
-        wait_for("choosing the Image shape picks a second tip image", &|block| block.well.as_ref().is_some_and(|(_, picked)| !picked.is_empty()));
+        wait_for("choosing the Image shape picks a second tip image", &|block| block.well.as_ref().is_some_and(|(_, _, picked)| !picked.is_empty()));
 
         app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
@@ -4967,17 +4961,17 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         capture("mask");
 
         dispatch_offered(app, UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 });
-        wait_for("a wet brush offers Off and Two colors", &|block| modes(block) == ["Off", "Two colors"]);
+        wait_for("a wet brush offers Off and Two colors", &|block| block.offered == ["Off", "Two colors"]);
         let wet = block().unwrap();
         assert_eq!(selected(&wet).as_deref(), Some("Off"), "{theme:?}: Mask is unavailable on a wet brush and shows as Off");
-        assert_eq!((wet.rows.len(), wet.choices.as_slice(), wet.well.is_some()), (0, ["second_mode"].as_slice(), false), "{theme:?}: only the menu shows while Off on a wet brush");
+        assert!(wet.choices == ["second_mode"] && dimmed(&wet), "{theme:?}: only the menu can be used while Off on a wet brush: {wet:?}");
         capture("wet");
 
         pick_mode("Two colors");
         wait_for("Two colors shows its strength and image picker", &|block| selected(block).as_deref() == Some("Two colors"));
         let two = block().unwrap();
-        assert_eq!((two.rows.as_slice(), two.choices.as_slice()), (["second_strength"].as_slice(), ["second_mode"].as_slice()), "{theme:?}: Two colors rows");
-        assert!(two.well.as_ref().is_some_and(|(tiles, picked)| *tiles > 0 && !picked.is_empty()), "{theme:?}: Two colors image picker has an image: {:?}", two.well);
+        assert_eq!((two.rows.as_slice(), two.choices.as_slice()), ([("second_strength", true)].as_slice(), ["second_mode"].as_slice()), "{theme:?}: Two colors rows");
+        assert!(two.well.as_ref().is_some_and(|(enabled, tiles, picked)| *enabled && *tiles > 0 && !picked.is_empty()), "{theme:?}: Two colors image picker has an image: {:?}", two.well);
         capture("two-colors");
 
         headless.close();
