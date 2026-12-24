@@ -4648,7 +4648,10 @@ impl OwnerLoopState {
                 self.rt.publish_recording(result);
             }
             OwnerMsg::Platform(PlatformEvent::Lifecycle(state)) => self.rt.lifecycle(state),
-            OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)) => self.rt.memory_budget.note_pressure(),
+            OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)) => {
+                self.rt.memory_budget.note_pressure();
+                self.rt.release_hidden_gallery_thumbs();
+            }
             OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Moderate)) => {}
             OwnerMsg::RestartCanvas => {
                 self.rt.canvas_respawned = false;
