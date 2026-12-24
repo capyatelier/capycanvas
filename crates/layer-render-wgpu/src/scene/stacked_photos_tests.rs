@@ -130,10 +130,10 @@ const PHOTO:[u32;2]=[1024,768];
 const PHOTO_TILES:u64=28*4*3;
 
 struct Open {frames:usize,idle:usize}
-fn progress(r:&WgpuRasterizer)->[u64;9] {
+fn progress(r:&WgpuRasterizer)->[u64;10] {
     let counts=crate::test_support::PassCounts::snapshot();
     let (tasks,complete,steps)=r.scene.as_ref().map_or((0,0,0),|scene|scene.object_results.work_progress());
-    [r.source_tiles.borrow().misses,r.moving_images.tile_builds,r.moving_images.published().into(),tasks as u64,complete as u64,steps,counts.composite_commits,counts.unit_acceptances,r.navigator.revision]
+    [r.moving_decode.as_ref().map_or(0,|(_,queue)|queue.next_sequence),r.source_tiles.borrow().misses,r.moving_images.tile_builds,r.moving_images.published().into(),tasks as u64,complete as u64,steps,counts.composite_commits,counts.unit_acceptances,r.navigator.revision]
 }
 fn open_photos(doc:&layer_core::Document,budget:u64)->(WgpuRasterizer,Open) {
     let frame=fit_frame(doc,[560,420]);
@@ -224,6 +224,33 @@ fn an_icc_photo_stack_settles_under_a_grant_smaller_than_its_windows() {
     let decodes=r.source_tiles.borrow().misses;
     assert!(decodes<=2*PHOTO_TILES,"windows admitted with their inputs decode each tile at most twice: {decodes} for {PHOTO_TILES} tiles");
     assert_eq!(open.idle,0,"every Work frame of the open advances something: {} frames",open.frames);
+}
+
+#[test]
+fn a_photo_asks_for_no_frames_until_every_shader_its_reduced_copy_needs_is_compiled() {
+    use crate::frame_demand::{Input,Outstanding};
+    let (doc,_,_)=document(PHOTO,vec![ImageObject::new(noisy_photo(1,PHOTO,Default::default()))]);
+    let frame=fit_frame(&doc,PHOTO.map(|side|side/2));
+    let reference=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    for reductions_compiled in [false,true] {
+        let mut r=crate::test_support::staged_renderer(&reference,doc.composition().color);
+        let (signal,woken)=std::sync::mpsc::channel();
+        r.set_preparation_wake(Arc::new(move||{let _=signal.send(());}));
+        if reductions_compiled {pollster::block_on(r.compilation.prepare_all(r.moving_images.pipelines(&r.device))).unwrap();}
+        let step=|r:&mut WgpuRasterizer| {
+            let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+            r.prepare_moving_images(frame,&mut encoder,&mut crate::test_support::work(false)).unwrap();
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);r.wait_idle().unwrap();
+            r.moving_images_outstanding()
+        };
+        let paused=r.hold_compiles();
+        for _ in 0..2 {assert_eq!(step(&mut r),Some(Outstanding::Blocked(Input::Compile)),"reductions compiled: {reductions_compiled}");}
+        drop(paused);
+        while let Some(state)=step(&mut r) {
+            if state!=Outstanding::Runnable {woken.recv_timeout(std::time::Duration::from_secs(30)).expect("a waiting photo is woken by the input it waits for");}
+        }
+        assert_eq!(r.moving_images.completed_images,1);
+    }
 }
 
 #[test]

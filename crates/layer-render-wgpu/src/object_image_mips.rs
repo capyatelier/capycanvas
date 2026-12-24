@@ -85,6 +85,7 @@ pub(crate) struct MovingImages {
     published: bool,
     context: Option<RgbSpace>,
     pipelines: Option<display_mips::WindowPipelines>,
+    needs: crate::compile::Needs,
     planned: Option<(u64,Vec<MovingRequest>)>,
     pub tile_builds: u64,
     pub completed_images: u64,
@@ -150,6 +151,15 @@ impl MovingImages {
         let pipelines=self.pipelines.get_or_insert_with(||display_mips::WindowPipelines::new(device));
         vec![&pipelines.reduce.reduce,&pipelines.half]
     }
+    pub(crate) fn need(&mut self, r: &WgpuRasterizer, requests: &[MovingRequest]) -> &crate::compile::Needs {
+        let compute=self.pipelines(&r.device).into_iter().cloned().collect();
+        let mut kinds=crate::startup::SourceKinds::default();
+        for request in requests.iter().filter(|request|request.format==wgpu::TextureFormat::Rgba16Float) {kinds.include(crate::startup::SourceKinds::for_source(&request.source));}
+        self.needs=crate::compile::Needs {render:kinds.pipelines(&r.scene_pipelines.source).cloned().collect(),
+            compute,..Default::default()};
+        &self.needs
+    }
+    pub(crate) fn compiled(&self) -> bool {self.needs.ready()}
     pub(crate) fn level(inverse:[f64;6])->u32 {
         let [a,b,c,d,_,_]=inverse;
         let major=((a+d).hypot(b-c)+(a-d).hypot(b+c))*0.5;
@@ -437,8 +447,7 @@ impl MovingImages {
         }).collect()
     }
     pub(crate) fn wants(&self,source:&Arc<SourceImage>,coordinate:[u32;2])->bool {
-        self.pipelines.as_ref().is_some_and(|pipelines|pipelines.reduce.reduce.ready() && pipelines.half.ready())
-            && self.entries.iter().any(|entry|entry.valid.load(Ordering::Acquire) && entry.wants(source,coordinate))
+        self.compiled() && self.entries.iter().any(|entry|entry.valid.load(Ordering::Acquire) && entry.wants(source,coordinate))
     }
     pub(crate) fn write_tile(&mut self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,source:&Arc<SourceImage>,coordinate:[u32;2],texture:impl Into<crate::source_access::TileTexture>,pixels:Option<&crate::scene::sources::PreparedSourcePixels>)->Result<bool,GpuRasterError> {
         let texture=&texture.into();
@@ -706,7 +715,7 @@ pub(crate) struct MipDecodeQueue {
     external:Option<(u64,MipDecodeRequest)>,
     ready:Arc<std::sync::atomic::AtomicUsize>,
     outstanding:Vec<Outstanding>,
-    next_sequence:u64,
+    pub(crate) next_sequence:u64,
     working:Arc<Tier>,
     priority:Option<(layer_render::ViewState,PixelRect)>,
 }

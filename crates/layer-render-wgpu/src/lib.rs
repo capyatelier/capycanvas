@@ -4056,8 +4056,8 @@ impl WgpuRasterizer {
         let mut images = std::mem::take(&mut self.moving_images);
         images.retire_evicted(encoder);
         let result:Result<(),GpuRasterError> = (|| {
-            if !self.moving_projection.as_ref().unwrap().requests.is_empty()
-                && !self.compilation.require(images.pipelines(&self.device),startup::DOCUMENT) {
+            let requests=&self.moving_projection.as_ref().unwrap().requests;
+            if !requests.is_empty() && !images.need(self,requests).require(&self.compilation,startup::DOCUMENT) {
                 self.moving_images_waiting=true;return Ok(());
             }
             let budget_bytes = self.memory.mip_budget();

@@ -372,11 +372,11 @@ impl WgpuRasterizer {
     }
     pub(crate) fn moving_images_outstanding(&self) -> Option<Outstanding> {
         let images = &self.moving_images;
-        if images.published() || images.buildable(|source, coordinate, format| self.mip_source_resident(source, coordinate, format)) {
-            return Some(Outstanding::Runnable);
-        }
-        if !(self.moving_images_waiting || images.pending()) { return None; }
-        if self.image_decode_waiting() { return Some(Outstanding::Blocked(Input::Decode)); }
+        if images.published() { return Some(Outstanding::Runnable); }
+        let buildable = images.buildable(|source, coordinate, format| self.mip_source_resident(source, coordinate, format));
+        if !(buildable || self.moving_images_waiting || images.pending()) { return None; }
+        if !images.compiled() { return Some(Outstanding::Blocked(Input::Compile)); }
+        if !buildable && self.image_decode_waiting() { return Some(Outstanding::Blocked(Input::Decode)); }
         Some(Outstanding::Runnable)
     }
     pub(crate) fn waits_on(&self, input: Input) -> bool {

@@ -1016,6 +1016,7 @@ fn a_root_window_queues_the_decodes_only_it_needs_at_its_own_class() {
     queue.pool=Arc::new(DecodePool {dispatch:Default::default(),capacity:64,speculative:64*TILE_BYTES,epoch:Default::default(),capacity_waiters:Default::default()});
     r.moving_decode=Some((r.device.working_space(),queue));
     pollster::block_on(r.compilation.prepare_all(r.moving_images.pipelines(&r.device))).unwrap();
+    pollster::block_on(r.compilation.prepare_all([&r.scene_pipelines.source.pipeline])).unwrap();
     submit_encoded(&mut r,|r,encoder| {
         r.prepare_moving_images(frame,encoder,&mut crate::test_support::work(false)).unwrap();
         let view=r.moving_images.entries.iter().find(|entry|!entry.root).unwrap().image.plan.bounds;
