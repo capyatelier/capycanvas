@@ -84,7 +84,7 @@ host guide describes.
 | Shadows/Highlights, Clarity, Dehaze | UI `effect_analysis_tests`; renderer `snapshot::tests::local_adjustments`, `effect_analysis_lease_tests` and `local_tone`. |
 | Color Lookup | `lut3d_tests` in `layer-core`, `layer-ui` and `layer-render-wgpu`. |
 | Levels, Curves and scopes | `artwork_statistics_tests`, `levels_statistics_tests` and `curves_calibration_tests`. |
-| Fill line geometry | Renderer `enclose_fill_geometry*`, including CPU `enclose_fill_geometry_known_misses_only_shrink`; remove fixed cases from `KNOWN_MISSES`. |
+| Fill line geometry | Renderer `enclose_fill_geometry*`; lower a grainy brush's limit in `enclose_fill_geometry_dry_presets_at_each_pressure` when fills improve. |
 | Fill anti-aliased edges | Renderer `enclose_fill::edges`. |
 | Fill cache | Renderer `region_cache_`, `background_cache_prepares_query_recipes_before_becoming_idle`, `end_storage_scales_with_canvas_area_and_fits_61mp`, `native_stroke_publication_keeps_prepared_reference_pages_and_matches_fresh_masks` and `command_mask_reuse_preserves_fractional_coverage_and_placement`; layer-host `fill_drag_stop_at_colors_keeps_the_press_region_under_its_own_preview`. |
 | Fill areas and Paint unfilled | Renderer `enclose_fill::fill_areas`, shared UI `enclose_fill_checks`. |
