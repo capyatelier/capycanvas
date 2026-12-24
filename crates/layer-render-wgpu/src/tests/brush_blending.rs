@@ -1280,12 +1280,13 @@ fn partial_analytic_display_averages_current_and_stroke_start_over_the_same_foot
                     let mut original=[0.;4];let mut painted=[0.;4];
                     if start[0]<end[0] && start[1]<end[1] {
                         for py in start[1]..end[1] {for px in start[0]..end[0] {let i=(py*PAGE_SIZE+px) as usize;
-                            for c in 0..4 {original[c]+=f64::from(b[i][c]);painted[c]+=f64::from(f[i][c]);}
+                            let [start_paint,paint]=[b[i],f[i]].map(|pixel|convert(pixel.map(f64::from),true));
+                            for c in 0..4 {original[c]+=start_paint[c];painted[c]+=paint[c];}
                         }}let n=f64::from((end[0]-start[0])*(end[1]-start[1]));for c in 0..4 {original[c]/=n;painted[c]/=n;}
                     }
-                    let mut expected=painted;
+                    let mut expected=convert(painted,false);
                     if start[0]<extent[0] && start[1]<extent[1] {
-                        let bg=convert(original,true);let old=convert(painted,true);
+                        let (bg,old)=(original,painted);
                         let q=f64::from(dab.flow*dab.color_rgba_linear[3]);
                         expected=convert(std::array::from_fn(|c| {
                             let source=if mode==DabMode::Erase {0.} else if c==3 {1.} else if space==BlendSpace::Perceptual {RgbSpace::Srgb.encode(f64::from(pigment[c]))} else {f64::from(pigment[c])};

@@ -1121,6 +1121,37 @@ fn source_only_dry_updates_reach_the_next_prediction_and_display() {
 }
 
 #[test]
+fn a_reduced_dry_prediction_keeps_the_tone_of_paint_it_does_not_touch() {
+    let extent=[512,256];
+    for blend in layer_core::BlendSpace::ALL {
+        let mut doc=document_at(extent);composition_mut(&mut doc).blend=blend;
+        paint_mut(&mut doc,0).base=Some(layer_core::authored::PaintBase::new(rgba8_source(extent,|x,_|if x%2==0 {[0,0,0,255]} else {[255;4]}).into()));
+        let mut view=crate::test_support::view(extent);view.document_to_surface=[0.25,0.,0.,0.25,0.,0.];
+        let frame=FramePacket {view,blend_space:blend,composite_all:false,..packet(doc.scene(),extent)};
+        let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut r,frame);
+        let settled=display_pixels(&r);
+        let mut style=crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);style.blend_space=blend;
+        let relief=style.contact.unwrap().dry.unwrap().pose(0.85).relief;
+        let mut dab=crate::tests::test_dab([128.;2],[0.031,0.13,0.29,0.63],0.8);
+        dab.radii=[32.,21.];dab.previous=[32.,21.,1.,0.];dab.motion=[4.,1.];
+        dab.contact=[0.7,relief[0],relief[1],relief[2]];dab.previous_contact=dab.contact;
+        let mut batch=dab_batch(source_at(&doc,0),style,dab.bounds());batch.kind=DabBatchKind::Preview;
+        crate::test_support::submit_ready(&mut r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..frame}).unwrap();
+        r.wait_idle().unwrap();
+        assert!(r.preview_level>0 && !r.preview_contribution);
+        let shown=display_pixels(&r);
+        assert!(crate::test_support::max_error(&shown,&settled)>0.01,"{blend:?}: the prediction draws");
+        let width=r.scale_display.as_ref().unwrap().plan.size[0];
+        let untouched=|pixels:&[[f32;4]]|pixels.iter().enumerate().filter(|(index,_)| {
+            let [x,y]=[*index as u32%width,*index as u32/width].map(|n|n as f32*4.+2.-128.);x.hypot(y)>48.
+        }).map(|(_,pixel)|*pixel).collect::<Vec<_>>();
+        let difference=crate::test_support::max_error(&untouched(&shown),&untouched(&settled));
+        assert!(difference<1e-4,"{blend:?}: {difference}");
+    }
+}
+
+#[test]
 fn textured_pen_effect_scene_preview_contribution_reduces_cancels_and_matches_commit() {
     let (extent, blend) = ([517, 259], layer_core::BlendSpace::Perceptual);
     fn send(r: &mut WgpuRasterizer, d: &Document, dabs: &[Dab], batches: &[DabBatch]) {
