@@ -16026,10 +16026,13 @@ impl ContactRig {
                 _ => {}
             }
         }
-        self.snap = Arc::new(self.snap.publish_session(&mut self.session, UiChange { regions: !0, ..Default::default() }, self.now));
-        self.host.update_snapshot(self.snap.clone(), self.now);
-        self.host.build_scene(Self::VIEWPORT, 1., Some(true), self.now);
-        actions
+        loop {
+            self.snap = Arc::new(self.snap.publish_session(&mut self.session, UiChange { regions: !0, ..Default::default() }, self.now));
+            self.host.update_snapshot(self.snap.clone(), self.now);
+            let built = self.host.build_scene(Self::VIEWPORT, 1., Some(true), self.now).actions;
+            if built.is_empty() { return actions; }
+            for action in built { self.session.dispatch(action.clone()).unwrap(); actions.push(action); }
+        }
     }
 }
 
@@ -16172,6 +16175,36 @@ fn a_contact_held_or_right_clicked_beside_the_buttons_of_a_panel_opens_its_menu_
                 h.host.close_menu_popup();
                 h.wait(500_000_000);
             }
+        }
+    }
+}
+
+#[test]
+fn a_tile_carried_off_its_toolbar_is_let_go_when_the_toolbar_closes_or_the_tile_is_removed() {
+    let tile = |h: &ContactRig| {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit)? {
+            (panel, PanelPart::ToolbarTile { tile_id, control }) if layer_ui::BubbleSource::tears_without_hold(control) => Some((panel, tile_id, [r.x + r.width * 0.5, r.y + r.height * 0.5])),
+            _ => None,
+        }).expect("a tile to carry")
+    };
+    let to = [600., 500.];
+    for source in [MOUSE, PEN, TOUCH] {
+        for (held, closes) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{source:?}, held {held}, closes {closes}");
+            let mut h = ContactRig::new(test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Illustrator), source);
+            let (panel, id, from) = tile(&h);
+            h.contact(ContactPhase::Down, from);
+            if held { h.wait(ctk::LONG_PRESS_NS); }
+            for at in [[from[0] + 10., from[1] + 20.], [450., 500.], to] { h.contact(ContactPhase::Move, at); }
+            assert!(h.host.has_active_drag(), "{case}");
+            let action = if closes { CustomizationAction::SetPanelVisible { panel, visible: false } } else { CustomizationAction::RemoveTool { panel, tile: id } };
+            h.session.dispatch(UiAction::Customize { action }).unwrap();
+            for phase in [ContactPhase::Move, ContactPhase::Move, ContactPhase::Up] { h.contact(phase, to); }
+            assert!(!h.host.has_active_drag() && h.bubbles().iter().all(|(_, lifted)| !lifted), "{case}: nothing is still carried");
+            let (panel, tile, _) = tile(&h);
+            let next = BubbleAction::Drag { grab: BubbleGrab::Tile { panel, tile }, phase: ContactPhase::Down, position: to, viewport: ContactRig::VIEWPORT, velocity: None };
+            assert!(h.session.dispatch(UiAction::Bubble { action: next }).is_ok(), "{case}: another tile can be carried");
         }
     }
 }

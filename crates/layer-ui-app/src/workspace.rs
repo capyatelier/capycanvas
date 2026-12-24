@@ -648,7 +648,7 @@ impl WorkspaceController {
         state.workspace.dragged_tile()?;
         (ev.phase != PointerPhase::Down).then(|| Self::handle_pointer_in(state, layout, ev, None, Rect::ZERO))
     }
-    fn dragged_tile(&self) -> Option<(Panel, u32, Rect)> {
+    pub(crate) fn dragged_tile(&self) -> Option<(Panel, u32, Rect)> {
         let drag = self.drag.as_ref().filter(|d| d.is_held())?;
         let WorkspaceDragKind::WorkspaceItem { item: DockItem::Tile { panel, tile }, origin_bounds, .. } = drag.payload.contact else { return None };
         let [dx, dy] = drag.delta();

@@ -2846,7 +2846,8 @@ impl WorkspaceHost {
         let doc_changed = self.state.snapshot.as_deref().is_some_and(|s| s.document.document_file.epoch != next.document.document_file.epoch);
         let cancel_settings_bar = matches!(captured, Some(ComponentKey::Panel(slot, Panel::ToolSettings)) if slot.is_settings_bar())
             && self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, command_editor)) != Some(active_bar_ctx(&next, command_editor));
-        let cancel_revoked_surface = matches!(captured, Some(ComponentKey::Panel(slot, panel))
+        let carries_tile = self.state.bubbles.interaction.is_pulling() || self.state.workspace.dragged_tile().is_some();
+        let cancel_revoked_surface = !carries_tile && matches!(captured, Some(ComponentKey::Panel(slot, panel))
             if crate::panel_ctx::panel_control_surface(slot, panel, command_editor)
                 .is_some_and(|surface| self.state.snapshot.as_deref().is_some_and(|s| s.controls.surface_revocation(surface) != next.controls.surface_revocation(surface))));
         self.components.clear_double_click_if(|owner| workspace_changed
