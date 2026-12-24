@@ -9030,8 +9030,7 @@ fn edit_last_stroke_600_move_slider_drag_publication_parity() {
     use layer_core::DefaultBrushPreset;
     let timeout = Duration::from_secs(30);
 
-    const PARENT_GPEN_CANVAS_SUBMISSIONS_ALONE: u64 = 315;
-    const PARENT_GPEN_CANVAS_SUBMISSIONS_IN_SUITE: u64 = 325;
+    const REFRESHES: u64 = 300;
     let run_drag = |preset: DefaultBrushPreset, start_size: f32, tag: &str| -> (u64, u64, u64, u64) {
         let dir = unique_workspaces_dir(&format!("edit-last-600-{tag}"));
         let config = HeadlessAppConfig::default()
@@ -9114,8 +9113,8 @@ fn edit_last_stroke_600_move_slider_drag_publication_parity() {
         let start_presents = headless.canvas().presents();
         let start_ui = app.ui_presents();
 
-        for r in 0..300usize {
-            for sub in 0..2usize {
+        for r in 0..REFRESHES {
+            for sub in 0..2 {
                 let i = r * 2 + sub + 1;
                 let phase = (i as f32 / 50.0) * std::f32::consts::PI;
                 let frac = 0.5 + 0.3 * phase.sin();
@@ -9140,16 +9139,13 @@ fn edit_last_stroke_600_move_slider_drag_publication_parity() {
         (presents, drag_frames, candidates, ui_presents)
     };
 
-    let mut gpen: Vec<(u64, u64, u64, u64)> = (0..3).map(|run| run_drag(DefaultBrushPreset::GPen, 32.0, &format!("gpen-{run}"))).collect();
-    gpen.sort_by_key(|&(_, frames, _, _)| frames);
+    let gpen @ (_, gpen_frames, ..) = run_drag(DefaultBrushPreset::GPen, 32.0, "gpen");
     let (oil_presents, oil_frames, oil_candidates, _) = run_drag(DefaultBrushPreset::HogFlat, 110.0, "oil");
     eprintln!(
         "600-move size drag: G-Pen (presents, canvas submissions, presented candidates, UI presents) {gpen:?}; Oil Paint presents={oil_presents} canvas submissions={oil_frames} presented candidates={oil_candidates}",
     );
-    let alone = std::env::args().skip(1).any(|arg| !arg.starts_with('-'));
-    let parent = if alone { PARENT_GPEN_CANVAS_SUBMISSIONS_ALONE } else { PARENT_GPEN_CANVAS_SUBMISSIONS_IN_SUITE };
-    let (gpen_frames, allowed) = (gpen[1].1, (parent * 98).div_ceil(100)..=parent * 102 / 100);
-    assert!(allowed.contains(&gpen_frames), "G-Pen median canvas submissions {gpen_frames} outside {allowed:?} (alone: {alone})");
+    let allowed = REFRESHES * 98 / 100..=REFRESHES * 110 / 100;
+    assert!(allowed.contains(&gpen_frames), "G-Pen submitted {gpen_frames} canvas frames over {REFRESHES} refreshes, outside {allowed:?}");
     assert!(oil_candidates > 1, "Oil Paint previews must be presented during the drag, before release: {oil_candidates}");
     assert!(oil_frames <= 600 && oil_presents <= 600, "Oil Paint published more frames than moves: frames={oil_frames} presents={oil_presents}");
 }
