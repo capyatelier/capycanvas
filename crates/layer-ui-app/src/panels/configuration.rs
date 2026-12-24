@@ -157,4 +157,52 @@ mod tests {
         motion.sync(open.panel_configuration.as_ref(), layout, 27 * FRAME, true);
         assert!(!motion.moving() && widths(&motion, 27 * FRAME)[0] == opening[12], "reduced motion opens at once");
     }
+
+    #[test]
+    fn configuration_sliders_follow_pointer_move_and_release() {
+        use ctk::{MouseButton, PointerEvent, PointerPhase};
+        use layer_ui::PanelControl;
+        use crate::{SliderId, WorkspaceHost, panels::PanelPart, tests::{OutcomeActions, apply_host_measurements}};
+
+        let vp = [1600.0, 1000.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1600, 1000], WorkspacePreset::Illustrator);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_reduced_motion(true);
+        let mut rev = 1u64;
+        for (panel, control) in [
+            (Panel::Brushes, PanelControl::BrushSize),
+            (Panel::Brushes, PanelControl::BrushOpacity),
+            (Panel::Layers, PanelControl::LayerOpacity),
+        ] {
+            session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel } }).unwrap();
+            rev += 1;
+            let snap = apply_host_measurements(&mut session, vp, 1.0, rev);
+            host.update_snapshot(snap, rev * 10_000_000);
+            let _ = host.build_scene(vp, 1.0, Some(false), rev * 10_000_000);
+            let track = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h)? {
+                (p, PanelPart::Slider { id, track_offset, .. }) if p == panel && id == SliderId::Configuration(control) => Some(track_offset.translate(r.x, r.y)),
+                _ => None,
+            }).expect("configuration slider mounted");
+            let y = track.y + track.height * 0.5;
+            let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [track.x + track.width * 0.2, y], vp, 1));
+            let moved = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [track.x + track.width * 0.72, y], vp, 2));
+            let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [track.x + track.width * 0.72, y], vp, 3));
+            let mut down_val = None;
+            let mut end_val = None;
+            for (is_down, out) in [(true, down), (false, moved), (false, up)] {
+                for a in out.into_ui_actions() {
+                    let _ = session.dispatch(a);
+                }
+                let val = match control {
+                    PanelControl::BrushSize => session.state().tool_settings.iter().find(|s| s.id == "size").unwrap().value,
+                    PanelControl::BrushOpacity => session.state().tool_settings.iter().find(|s| s.id == "opacity").unwrap().value,
+                    PanelControl::LayerOpacity => session.state().layers.iter().find(|l| l.editing).unwrap().opacity,
+                    _ => unreachable!(),
+                };
+                if is_down { down_val = Some(val); } else { end_val = Some(val); }
+            }
+            assert!(!host.has_pointer_capture(), "{control:?}: capture must release on Up");
+            assert!(end_val.unwrap() > down_val.unwrap() + 0.05, "{control:?}: drag did not advance past Down ({down_val:?} -> {end_val:?})");
+        }
+    }
 }
