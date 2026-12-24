@@ -729,17 +729,6 @@ pub struct PhoneSheetPolicy {
 }
 
 impl PhoneSheetPolicy {
-    pub fn tap_toggle_stop(&self, current_stop: usize) -> usize {
-        if self.stops.len() <= 2 {
-            return current_stop.min(self.stops.len().saturating_sub(1));
-        }
-        if current_stop <= 1 {
-            self.stops.len() - 1
-        } else {
-            1
-        }
-    }
-
     pub fn target_stop_for_keyboard(
         &self,
         current_stop: usize,

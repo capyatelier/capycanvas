@@ -129,6 +129,23 @@ impl PhoneHarness {
         out
     }
 
+    fn drag_sheet_from(&mut self, start: [f32; 2], extent: f32) -> Vec<UiAction> {
+        let sheet = self.host.sheet_rect(self.now).expect("sheet edge");
+        let end = if self.viewport[0] > self.viewport[1] {
+            let sign = if sheet.x + sheet.width * 0.5 > self.viewport[0] * 0.5 { -1.0 } else { 1.0 };
+            [(start[0] + sign * (extent.min(self.viewport[0]) - sheet.width)).clamp(24.0, self.viewport[0] - 24.0), start[1]]
+        } else {
+            [start[0], (start[1] - (extent.min(self.viewport[1]) - sheet.height)).clamp(24.0, self.viewport[1] - 24.0)]
+        };
+        let _ = self.touch(9, PointerPhase::Down, start, 2);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            let _ = self.touch(9, PointerPhase::Move, [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t], 16);
+        }
+        let _ = self.touch(9, PointerPhase::Move, end, 150);
+        self.touch(9, PointerPhase::Up, end, 16).into_ui_actions().collect()
+    }
+
     fn configure_two_workspaces(&mut self) {
         let choices = vec![
             WorkspaceChoice { id: "sketch".into(), name: "Sketch".into() },
@@ -326,7 +343,7 @@ fn workspace_pager_swipes_settles_rubber_bands_springs_home_on_refusal_and_shows
 }
 
 #[test]
-fn phone_sheet_stops_grip_drag_fling_tap_toggle_cancel_and_keyboard_expand() {
+fn phone_sheet_stops_grip_drag_fling_tap_stays_cancel_and_keyboard_expand() {
     let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
     for _ in 0..10 {
         h.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
@@ -346,6 +363,10 @@ fn phone_sheet_stops_grip_drag_fling_tap_toggle_cancel_and_keyboard_expand() {
     let _ = h.tap(PhoneHarness::center(grip));
     h.now += 1_000 * MS;
     let _ = h.frame();
+    assert!((h.host.target_rect(crate::TargetQuery::Drawer).unwrap().height - open_drawer.height).abs() < 2.0, "a grip tap keeps the drawer at its stop");
+    let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
     let expanded_drawer = h.host.target_rect(crate::TargetQuery::Drawer).expect("expanded drawer");
     assert!(expanded_drawer.height > open_drawer.height + 20.0);
 
@@ -357,7 +378,7 @@ fn phone_sheet_stops_grip_drag_fling_tap_toggle_cancel_and_keyboard_expand() {
     let _ = h.frame();
     assert!((h.host.target_rect(crate::TargetQuery::Drawer).unwrap().height - expanded_drawer.height).abs() < 3.0);
 
-    let _ = h.tap(PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap()));
+    let _ = h.drag_sheet_from(PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap()), open_drawer.height);
     h.now += 1_000 * MS;
     let _ = h.frame();
 
@@ -1013,13 +1034,13 @@ fn landscape_right_edge_brushes_sheet_grip_title_drag_and_fling() {
     let open_rect = h.host.target_rect(crate::TargetQuery::Drawer).expect("landscape Brushes drawer");
 
     let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("landscape grip hit");
-    let _ = h.tap(PhoneHarness::center(grip));
+    let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
     h.now += 1_000 * MS;
     let _ = h.frame();
     let expanded_rect = h.host.target_rect(crate::TargetQuery::Drawer).expect("expanded landscape Brushes");
-    assert!(expanded_rect.width > open_rect.width + 20.0, "grip tap expands right-edge sheet: open={open_rect:?} expanded={expanded_rect:?}");
+    assert!(expanded_rect.width > open_rect.width + 20.0, "grip drag expands right-edge sheet: open={open_rect:?} expanded={expanded_rect:?}");
 
-    let _ = h.tap(PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap()));
+    let _ = h.drag_sheet_from(PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap()), open_rect.width);
     h.now += 1_000 * MS;
     let _ = h.frame();
 
@@ -1268,7 +1289,7 @@ fn steer7_landscape_filter_footer_expand_popup_cancels_pager_and_tablet_inset() 
         fh.layout().sheet_layout(false).open,
     );
     let grip = fh.menu_part_rect(PhoneMenuPart::Grip).expect("landscape Menu grip");
-    let _ = fh.tap(PhoneHarness::center(grip));
+    let _ = fh.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
     fh.now += 600 * MS;
     let _ = fh.frame();
     let footer_targets: Vec<_> = fh.host.latest_layout().hits.iter().filter_map(|(_, hit)| match fh.host.latest_layout().parts.phone_menu(*hit) {
@@ -2058,7 +2079,7 @@ fn steer9_escape_on_settled_gallery_returns_to_canvas_not_hidden_drawer() {
 }
 
 #[test]
-fn steer9_search_grip_tap_keeps_body_close_and_footer_inside_viewport() {
+fn steer9_search_grip_drag_keeps_body_close_and_footer_inside_viewport() {
     let mut ls = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Illustrator);
     ls.host.set_reduced_motion(false);
     ls.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
@@ -2069,7 +2090,8 @@ fn steer9_search_grip_tap_keeps_body_close_and_footer_inside_viewport() {
             .filter(|p| p.item == crate::dialogs::DialogItem::SheetGrip)
             .map(|_| *r)
     }).expect("landscape Search grip hit");
-    let _ = ls.tap(PhoneHarness::center(grip));
+    let open_w = ls.layout().sheet_layout(false).open.width;
+    let _ = ls.drag_sheet_from(PhoneHarness::center(grip), open_w);
     for _ in 0..8 {
         let mid = ls.frame();
         let right_max = glass_panels(&mid).into_iter().map(|(r, _)| r.max_x()).fold(0.0f32, f32::max);
@@ -2092,14 +2114,14 @@ fn steer9_search_grip_tap_keeps_body_close_and_footer_inside_viewport() {
     }).expect("landscape Search input hit");
     assert!(
         input_rect.x >= 0.0 && input_rect.max_x() <= 837.0,
-        "landscape Search input stays inside viewport after grip tap: {input_rect:?}"
+        "landscape Search input stays inside viewport after grip drag: {input_rect:?}"
     );
     let grip2 = ls.host.latest_layout().hits.iter().find_map(|(r, h)| {
         ls.host.latest_layout().parts.form_part(*h)
             .filter(|p| p.item == crate::dialogs::DialogItem::SheetGrip)
             .map(|_| *r)
     }).expect("landscape Search grip hit at open stop");
-    let _ = ls.tap(PhoneHarness::center(grip2));
+    let _ = ls.drag_sheet_from(PhoneHarness::center(grip2), f32::MAX);
     ls.now += 1_000 * MS;
     let reexpanded = ls.frame();
     let exp_max = glass_panels(&reexpanded).into_iter().map(|(r, _)| r.max_x()).fold(0.0f32, f32::max);
@@ -2116,7 +2138,8 @@ fn steer9_search_grip_tap_keeps_body_close_and_footer_inside_viewport() {
             .filter(|p| p.item == crate::dialogs::DialogItem::SheetGrip)
             .map(|_| *r)
     }).expect("portrait Search grip hit");
-    let _ = pt.tap(PhoneHarness::center(pt_grip));
+    let open_h = pt.layout().sheet_layout(false).open.height;
+    let _ = pt.drag_sheet_from(PhoneHarness::center(pt_grip), open_h);
     pt.now += 1_000 * MS;
     let _ = pt.frame();
     let footer_rects: Vec<_> = pt.host.latest_layout().hits.iter().filter_map(|(r, h)| {
@@ -2129,7 +2152,7 @@ fn steer9_search_grip_tap_keeps_body_close_and_footer_inside_viewport() {
     for rect in &footer_rects {
         assert!(
             rect.y >= 0.0 && rect.max_y() <= 844.0,
-            "portrait Search Threshold footer stays inside 0..844 after grip tap: {rect:?}"
+            "portrait Search Threshold footer stays inside 0..844 after grip drag: {rect:?}"
         );
     }
 }
@@ -2581,8 +2604,7 @@ fn the_search_key_keeps_a_drawer_tall_and_closing_search_returns_it_to_its_stop_
             if starts_tall {
                 let layout = h.host.latest_layout();
                 let grip = layout.hits.iter().filter(|(_, hit)| crate::phone::is_sheet_grip(&layout.parts, **hit)).map(|(r, _)| *r).last().expect("sheet grip");
-                let acts = h.tap(PhoneHarness::center(grip));
-                h.apply(acts);
+                let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
             }
             let before_search = settled_top(&mut h);
             assert_eq!(before_search < open_top - 50.0, starts_tall, "{name}: starting stop {before_search} vs open {open_top}");
@@ -3623,7 +3645,7 @@ fn steer10_phone_color_drawer_stacks_disjoint_grows_on_expand_and_keeps_history_
         }
 
         let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
-        let _ = h.tap(PhoneHarness::center(grip));
+        let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
         h.now += 800 * MS;
         let _ = h.frame();
         let (wheel_exp, color_exp, pal_exp, swatches_exp, readout_exp, expand_btn_exp) = collect_sections(&h);
@@ -4094,7 +4116,7 @@ fn review10_short_phone_color_drawer_scrolls_and_reaches_saved_swatches() {
         for &stop in stops {
             if stop == "expanded" {
                 let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
-                let _ = h.tap(PhoneHarness::center(grip));
+                let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
                 h.now += 800 * MS;
                 let _ = h.frame();
             }
@@ -4496,7 +4518,7 @@ fn review10c_palette_touch_vertical_reorder_and_invalid_drops_and_edge_scroll() 
         let _ = h.frame();
         let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
             .expect("Color sheet grip");
-        let _ = h.tap(PhoneHarness::center(grip));
+        let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
         h.now += 800 * MS;
         let _ = h.frame();
 
@@ -4777,7 +4799,7 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
 
             let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
                 .expect("Color sheet grip");
-            let _ = h.tap(PhoneHarness::center(grip));
+            let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
             h.now += 800 * MS;
             let _ = h.frame();
 
@@ -4806,7 +4828,7 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
                 if stop == "open" {
                     let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
                         .expect("Color sheet grip");
-                    let _ = h.tap(PhoneHarness::center(grip));
+                    let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
                     h.now += 800 * MS;
                     let _ = h.frame();
                 }
@@ -6999,7 +7021,7 @@ fn phone_color_keeps_main_wheel_with_medium_swatches_and_visible_landscape_foote
 
             let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
                 .expect("Color sheet grip");
-            let _ = h.tap(PhoneHarness::center(grip));
+            let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
             h.now += 800 * MS;
             let built = h.frame();
             let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded);
@@ -7375,7 +7397,7 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_medium_portrait_39px_an
             let _ = h.frame();
             let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
                 .expect("Color sheet grip");
-            let _ = h.tap(PhoneHarness::center(grip));
+            let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
             h.now += 800 * MS;
             let built = h.frame();
             let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded);
@@ -7848,7 +7870,7 @@ fn steer25_color_drawer_scroll_reaches_hex_footer_portrait_and_independent_side_
     let _ = ls.frame();
     let grip = ls.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
         .expect("landscape Color grip");
-    let _ = ls.tap(PhoneHarness::center(grip));
+    let _ = ls.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
     ls.now += 800 * MS;
     let _ = ls.frame();
 
@@ -10860,8 +10882,12 @@ fn a_standalone_brush_settings_pill_tap_reaches_the_sheet_grip() {
     h.apply(acts);
     h.now += 1_000 * MS;
     let _ = h.frame();
+    assert_eq!(h.host.sheet_rect(h.now), Some(sheet), "a pill tap keeps Brush Settings at its stop");
+    let _ = h.drag_sheet_from(pill, f32::MAX);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
     let after = h.host.sheet_rect(h.now).expect("Brush Settings edge");
-    assert!(after.width > sheet.width, "a pill tap expands Brush Settings: {sheet:?} -> {after:?}");
+    assert!(after.width > sheet.width, "a pill drag expands Brush Settings: {sheet:?} -> {after:?}");
 }
 
 #[test]
@@ -12027,13 +12053,44 @@ fn phone_brushes_and_brush_editor_have_no_header_close_and_clear_corner_radius()
     }
 }
 
+fn phone_sheet_openers() -> Vec<(&'static str, Vec<UiAction>)> {
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    vec![
+        ("Picker::Brush(Drawing)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]),
+        ("Picker::Brush(Sculpt)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Sculpt } } }]),
+        ("Picker::Brush(Eraser)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Eraser } } }]),
+        ("Picker::Select", vec![UiAction::Invoke { command: CommandId::Lasso }, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } }]),
+        ("Picker::Filters", vec![UiAction::Invoke { command: CommandId::DrawingBrush }, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]),
+        ("Picker::FillAndShape", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::FillAndShape } }]),
+        ("Panel::Layers", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]),
+        ("Panel::Color", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]),
+        ("Panel::Palettes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Palettes } }]),
+        ("Panel::Navigator", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Navigator } }]),
+        ("Panel::ToolSettings", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }]),
+        ("Panel::FilterTypes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::FilterTypes } }]),
+        ("Panel::Adjustments", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Adjustments } }]),
+        ("Panel::Proof", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Proof } }]),
+        ("BrushSettings::Editor", vec![UiAction::Invoke { command: CommandId::EditBrush }]),
+        ("BrushSettings::Library", vec![UiAction::Invoke { command: CommandId::BrushLibrary }]),
+        ("Calibration::Pressure", vec![UiAction::Invoke { command: CommandId::PenPressure }]),
+        ("Calibration::Tilt", vec![UiAction::Invoke { command: CommandId::PenTilt }]),
+        ("CommandSearch", vec![UiAction::Invoke { command: CommandId::SearchCommands }]),
+        ("Menu", vec![UiAction::Phone { action: PhoneAction::Menu }]),
+        ("SettingsBar", vec![
+            UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
+            UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } },
+        ]),
+        ("CanvasPanel::Refine", vec![UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::GrowSelection }]),
+        ("CanvasPanel::Separation", vec![UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::Deselect }, UiAction::Invoke { command: CommandId::FrequencySeparation }]),
+    ]
+}
+
 #[test]
 fn every_phone_sheet_has_no_header_close_and_exposes_accessible_grip_dismiss() {
     use accesskit::{Action, ActionRequest, Role, TreeId};
     use crate::brush_settings::BrushItem;
     use crate::calibration::CalibrationItem;
     use crate::dialogs::DialogItem;
-    use layer_ui::{BrushSetFamily, DrawerPicker};
     use layer_ui_kit::components::header::ids::COMMAND_SEARCH_CLOSE_NODE_ID;
 
     let assert_no_close_chrome = |h: &PhoneHarness, built: &crate::BuiltScene, ctx: &str| {
@@ -12098,34 +12155,7 @@ fn every_phone_sheet_has_no_header_close_and_exposes_accessible_grip_dismiss() {
             h.dark = dark;
             let prefix = format!("{viewport:?} dark={dark}");
 
-            let simple_sheets: Vec<(&str, Vec<UiAction>)> = vec![
-                ("Picker::Brush(Drawing)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]),
-                ("Picker::Brush(Sculpt)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Sculpt } } }]),
-                ("Picker::Brush(Eraser)", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Eraser } } }]),
-                ("Picker::Select", vec![UiAction::Invoke { command: CommandId::Lasso }, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } }]),
-                ("Picker::Filters", vec![UiAction::Invoke { command: CommandId::DrawingBrush }, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]),
-                ("Picker::FillAndShape", vec![UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::FillAndShape } }]),
-                ("Panel::Layers", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]),
-                ("Panel::Color", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]),
-                ("Panel::Palettes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Palettes } }]),
-                ("Panel::Navigator", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Navigator } }]),
-                ("Panel::ToolSettings", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }]),
-                ("Panel::FilterTypes", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::FilterTypes } }]),
-                ("Panel::Adjustments", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Adjustments } }]),
-                ("Panel::Proof", vec![UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Proof } }]),
-                ("BrushSettings::Editor", vec![UiAction::Invoke { command: CommandId::EditBrush }]),
-                ("BrushSettings::Library", vec![UiAction::Invoke { command: CommandId::BrushLibrary }]),
-                ("Calibration::Pressure", vec![UiAction::Invoke { command: CommandId::PenPressure }]),
-                ("Calibration::Tilt", vec![UiAction::Invoke { command: CommandId::PenTilt }]),
-                ("CommandSearch", vec![UiAction::Invoke { command: CommandId::SearchCommands }]),
-                ("Menu", vec![UiAction::Phone { action: PhoneAction::Menu }]),
-                ("SettingsBar", vec![
-                    UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
-                    UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } },
-                ]),
-                ("CanvasPanel::Refine", vec![UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::GrowSelection }]),
-                ("CanvasPanel::Separation", vec![UiAction::Invoke { command: CommandId::Deselect }, UiAction::Invoke { command: CommandId::FrequencySeparation }]),
-            ];
+            let simple_sheets = phone_sheet_openers();
 
             for (idx, (name, actions)) in simple_sheets.into_iter().enumerate() {
                 let ctx = format!("{prefix}/{name}");
@@ -12904,7 +12934,7 @@ fn phone_drawer_scroll_chain_expands_before_scrolling_and_reverses_in_one_drag()
     assert!(!h.host.has_pointer_capture(), "capture released once on Up");
 
     let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("grip");
-    let _ = h.tap(PhoneHarness::center(grip));
+    let _ = h.drag_sheet_from(PhoneHarness::center(grip), open_h);
     h.now += 1_000 * MS;
     let _ = h.frame();
     assert!((h.host.scroll_offset(key) - 12.0).abs() < 1.5, "collapsing with grip preserves list offset: got {}", h.host.scroll_offset(key));
@@ -12976,7 +13006,7 @@ fn phone_drawer_full_swipe_to_close_matches_grip_sample_for_sample() {
     let setup_full = || {
         let (mut h, _) = open_color_drawer([390.0, 844.0], false);
         let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("grip");
-        let _ = h.tap(PhoneHarness::center(grip));
+        let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
         h.now += 1_000 * MS;
         let _ = h.frame();
         h
@@ -13039,7 +13069,7 @@ fn phone_drawer_full_swipe_to_close_matches_grip_sample_for_sample() {
         h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
         let _ = h.frame();
         let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("grip");
-        let _ = h.tap(PhoneHarness::center(grip));
+        let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
         h.now += 1_000 * MS;
         let _ = h.frame();
         h
@@ -13304,7 +13334,7 @@ fn phone_menu_back_swipe_rtl_wobble_taps_sole_stop_landscape_close_and_ios_edge_
         for full in [false, true] {
             if full {
                 let grip = mh.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip");
-                let _ = mh.tap(PhoneHarness::center(grip));
+                let _ = mh.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
                 mh.now += 1_000 * MS;
                 let _ = mh.frame();
             }
@@ -13396,7 +13426,7 @@ fn phone_menu_back_swipe_rtl_wobble_taps_sole_stop_landscape_close_and_ios_edge_
             h.now += 1_000 * MS;
             let _ = h.frame();
             let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("landscape grip");
-            let _ = h.tap(PhoneHarness::center(grip));
+            let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
             h.now += 1_000 * MS;
             let _ = h.frame();
             h
@@ -13547,9 +13577,7 @@ fn queued_taller_sheet_frame_does_not_overwrite_presented_sheet_outline() {
     h.host.record_submitted_scene(1);
     h.host.ack_scene_presented(1);
     let grip_pt = [open_rect.x + open_rect.width * 0.5, open_rect.y + 8.0];
-    let src = PointerSource::Touch { id: 101 };
-    let _ = h.host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Down, grip_pt, h.viewport, h.now).with_device_ns(h.now));
-    let _ = h.host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Up, grip_pt, h.viewport, h.now + 16 * MS).with_device_ns(h.now + 16 * MS));
+    let _ = h.drag_sheet_from(grip_pt, f32::MAX);
     h.now += 1_000 * MS;
     let _ = h.frame();
     h.host.record_submitted_scene(2);
@@ -14017,7 +14045,7 @@ fn phone_sheets_take_control_list_or_plain_metrics_from_their_content() {
                         fit.natural - *h.layout().sheet_policy(kind, Some(fit), false).stops.last().expect("tall stop")
                     }).max(0.0);
                     let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color grip");
-                    let _ = h.tap(PhoneHarness::center(grip));
+                    let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
                     h.now += 800 * MS;
                     let _ = h.frame();
                     let scroll = h.host.latest_layout().scroll_bindings.get(&crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key()).map_or(0.0, |b| b.max_scroll_y);
@@ -14714,7 +14742,7 @@ fn open_pinned_full_menu_window(dark: bool, settle_window: bool) -> PhoneHarness
         }).expect("Window row")
     };
     let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
-    let _ = h.tap(PhoneHarness::center(grip));
+    let _ = h.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
     h.now += 1_000 * MS;
     let _ = h.frame();
     let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
@@ -15376,12 +15404,12 @@ fn steer41_phone_menu_expands_to_fit_each_page_and_preserves_user_full_stop() {
             let _ = h.frame();
             assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: pinned full holds on Back to main");
             let grip_back = h.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip to unpin");
-            let _ = h.tap(PhoneHarness::center(grip_back));
+            let _ = h.drag_sheet_from(PhoneHarness::center(grip_back), main_fit);
             h.now += 1_000 * MS;
             let _ = h.frame();
             assert!(
                 (sheet_rect(&h).height - main_fit).abs() < 1.5,
-                "{viewport:?}: tapping grip returns to fit stop {main_fit}, got {}",
+                "{viewport:?}: dragging the grip returns to fit stop {main_fit}, got {}",
                 sheet_rect(&h).height
             );
         } else {
@@ -15396,10 +15424,10 @@ fn steer41_phone_menu_expands_to_fit_each_page_and_preserves_user_full_stop() {
             let _ = h.frame();
             assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: pinned full holds when returning to short submenu");
             let grip_back = h.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip to unpin short submenu");
-            let _ = h.tap(PhoneHarness::center(grip_back));
+            let _ = h.drag_sheet_from(PhoneHarness::center(grip_back), sub_fit);
             h.now += 1_000 * MS;
             let _ = h.frame();
-            assert!((sheet_rect(&h).height - sub_fit).abs() < 1.5, "{viewport:?}: tapping grip returns to short fit stop {sub_fit}");
+            assert!((sheet_rect(&h).height - sub_fit).abs() < 1.5, "{viewport:?}: dragging the grip returns to short fit stop {sub_fit}");
             let back_unpinned = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).expect("Back after unpin")));
             h.apply(back_unpinned);
             h.now += 500 * MS;
@@ -15769,7 +15797,7 @@ fn steer43_finding6_linked_menu_transition_keeps_page_and_glass_in_lockstep_and_
 
     let (mut h_full, _, win_row_full) = open_menu_and_window_row();
     let grip = h_full.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
-    let _ = h_full.tap(PhoneHarness::center(grip));
+    let _ = h_full.drag_sheet_from(PhoneHarness::center(grip), f32::MAX);
     h_full.now += 1_000 * MS;
     let _ = h_full.frame();
     let full_h = h_full.menu_part_rect(PhoneMenuPart::Body).expect("full Main").height;
@@ -15882,18 +15910,18 @@ fn steer43_finding8_grip_press_mid_navigation_keeps_footer_pinned_and_slider_shi
     assert!((h_after_nav - main_fit).abs() < 1.5, "Main returned to intermediate fit {main_fit}, got {h_after_nav}");
 
     let x_after_nav = pull_100_slider_x(&mut h, 22);
-    let g1 = h.menu_part_rect(PhoneMenuPart::Grip).expect("toggle Main to full");
-    let _ = h.tap(PhoneHarness::center(g1));
+    let g1 = h.menu_part_rect(PhoneMenuPart::Grip).expect("drag Main to full");
+    let _ = h.drag_sheet_from(PhoneHarness::center(g1), f32::MAX);
     h.now += 1_000 * MS;
     let _ = h.frame();
-    let full_h = h.menu_part_rect(PhoneMenuPart::Body).expect("Main toggled to full").height;
+    let full_h = h.menu_part_rect(PhoneMenuPart::Body).expect("Main dragged to full").height;
     assert!(full_h > main_fit + 100.0, "distinct 3-stop intermediate fit required: fit={main_fit} full={full_h}");
-    let g2 = h.menu_part_rect(PhoneMenuPart::Grip).expect("toggle Main back to fit");
-    let _ = h.tap(PhoneHarness::center(g2));
+    let g2 = h.menu_part_rect(PhoneMenuPart::Grip).expect("drag Main back to fit");
+    let _ = h.drag_sheet_from(PhoneHarness::center(g2), main_fit);
     h.now += 1_000 * MS;
     let _ = h.frame();
-    let returned_h = h.menu_part_rect(PhoneMenuPart::Body).expect("Main toggled back to fit").height;
-    assert!((returned_h - main_fit).abs() < 1.5, "second toggle returns to intermediate fit {main_fit}, got {returned_h}");
+    let returned_h = h.menu_part_rect(PhoneMenuPart::Body).expect("Main dragged back to fit").height;
+    assert!((returned_h - main_fit).abs() < 1.5, "dragging back returns to intermediate fit {main_fit}, got {returned_h}");
     let x_after_toggle = pull_100_slider_x(&mut h, 23);
     assert!(
         (x_after_nav - x_after_toggle).abs() < 1.0,
@@ -17058,12 +17086,12 @@ fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full
 
         let full_r = sheet_rect(&h);
         let full_grip = [full_r.x + full_r.width * 0.5, full_r.y + 8.0];
-        let _ = h.tap(full_grip);
+        let _ = h.drag_sheet_from(full_grip, before_h);
         h.now += 1_000 * MS;
         let _ = h.frame();
         assert!(
             (sheet_rect(&h).height - before_h).abs() < 1.5,
-            "{viewport:?}: tapping grip at full returns to fit {before_h}, got {}",
+            "{viewport:?}: dragging the grip at full returns to fit {before_h}, got {}",
             sheet_rect(&h).height
         );
     }
@@ -19057,4 +19085,59 @@ fn dynamics_more_inputs_rows_put_icon_and_label_on_the_connected_input_column() 
             assert_on_column(&more_alone, connected[0], &none);
         }
     }
+}
+
+fn every_phone_sheet_opener(platform: Platform, viewport: [f32; 2]) -> Vec<(String, Vec<UiAction>)> {
+    let h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+    let tiles = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .filter(|t| matches!(t.kind, PhoneTileKind::Control(_)))
+        .map(|t| (format!("Tile::{:?}", t.kind), vec![UiAction::Phone { action: PhoneAction::Tool { tile: t.id } }]));
+    phone_sheet_openers().into_iter().map(|(name, actions)| (name.to_string(), actions)).chain(tiles).collect()
+}
+
+fn open_settled_phone_sheet(viewport: [f32; 2], actions: Vec<UiAction>) -> Option<PhoneHarness> {
+    let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    h.apply(actions);
+    for _ in 0..2 {
+        h.publish();
+        h.settle();
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+    }
+    h.snap.active_phone_sheet?;
+    h.host.sheet_rect(h.now).map(|_| h)
+}
+
+fn sheet_grip_rects(h: &PhoneHarness) -> Vec<ctk_scene::Rect> {
+    let layout = h.host.latest_layout();
+    layout.hits.iter().filter(|(_, hit)| crate::phone::is_sheet_grip(&layout.parts, **hit)).map(|(rect, _)| *rect).collect()
+}
+
+#[test]
+fn a_tap_on_any_phone_sheet_grip_or_header_keeps_the_sheet_at_its_stop() {
+    let mut bad = Vec::new();
+    for viewport in [[411.0, 891.0], [891.0, 411.0]] {
+        for (name, actions) in every_phone_sheet_opener(Platform::Android, viewport) {
+            let Some(mut h) = open_settled_phone_sheet(viewport, actions) else { continue };
+            let (kind, before) = (h.snap.active_phone_sheet, h.host.sheet_rect(h.now).unwrap());
+            let grips = sheet_grip_rects(&h);
+            assert!(!grips.is_empty(), "{viewport:?} {name}: the sheet has a grip");
+            for grip in grips {
+                for (at, nudge) in [([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5], 0.0), ([grip.x + 4.0, grip.y + grip.height * 0.5], 3.0)] {
+                    let mut acts: Vec<_> = h.touch(1, PointerPhase::Down, at, 2).into_ui_actions().collect();
+                    acts.extend(h.touch(1, PointerPhase::Move, [at[0] + nudge, at[1] + nudge], 8).into_ui_actions());
+                    acts.extend(h.touch(1, PointerPhase::Up, [at[0] + nudge, at[1] + nudge], 8).into_ui_actions());
+                    h.apply(acts);
+                    h.now += 1_000 * MS;
+                    let _ = h.frame();
+                    let after = h.host.sheet_rect(h.now);
+                    if h.snap.active_phone_sheet != kind || after.is_none_or(|after| (after.width - before.width).abs() > 0.5 || (after.height - before.height).abs() > 0.5) {
+                        bad.push(format!("{viewport:?} {name} tap at {at:?}+{nudge}: {before:?} -> {after:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "a tap on a phone sheet's grip or header never changes its stop:\n{}", bad.join("\n"));
 }

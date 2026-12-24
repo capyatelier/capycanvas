@@ -711,13 +711,6 @@ impl PhoneSheetHost {
             SheetTrackStep::Ignored => Update::ignored(),
             SheetTrackStep::Held => Update::consumed().with_capture(),
             SheetTrackStep::Moved => Update::consumed().with_rebuild(),
-            SheetTrackStep::Tapped => {
-                let _ = self.clear_hold();
-                let next_stop = policy.tap_toggle_stop(self.track.stop());
-                self.update_pinned_full(kind, &policy, next_stop);
-                self.animate_stop(&policy, next_stop, ev.now_ns, reduced);
-                Update::consumed().with_release().with_rebuild()
-            }
             SheetTrackStep::Released { stop: 0, .. } => {
                 let sheet = self.clear_hold();
                 self.dismissing = sheet;
@@ -730,7 +723,7 @@ impl PhoneSheetHost {
                 self.update_pinned_full(kind, &policy, stop);
                 Update::consumed().with_release().with_rebuild()
             }
-            SheetTrackStep::Cancelled => {
+            SheetTrackStep::Tapped | SheetTrackStep::Cancelled => {
                 let _ = self.clear_hold();
                 Update::consumed().with_release().with_rebuild()
             }

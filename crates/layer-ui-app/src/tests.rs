@@ -25163,13 +25163,10 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
                 matches!(host.latest_layout().parts.workspace(*hit), Some(crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).then_some(*r)
             }).expect("phone sheet grip");
             let grip_pt = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
-            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, grip_pt, vp, 700_000_000).with_device_ns(700_000_000));
-            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, grip_pt, vp, 716_000_000).with_device_ns(716_000_000));
-            let _ = host.build_scene(vp, 1.0, Some(true), 740_000_000);
-            let mid_h = host.target_rect(crate::TargetQuery::Drawer).expect("expanding phone Color drawer").height;
-            let _ = host.build_scene(vp, 1.0, Some(true), 1_240_000_000);
+            let _ = drag(&mut host, vp, src, grip_pt, [0.0, -60.0], 700_000_000);
+            let _ = host.build_scene(vp, 1.0, Some(true), 1_324_000_000);
             let full_h = host.target_rect(crate::TargetQuery::Drawer).expect("full phone Color drawer").height;
-            assert!(full_h > mid_h && mid_h > before_h, "{dev}: grip tap animates open -> full: before={before_h} mid={mid_h} full={full_h}");
+            assert!(full_h > before_h + 20.0, "{dev}: a grip drag takes the drawer to full: before={before_h} full={full_h}");
             let full_scroll = host.direct_scroll_targets().into_iter()
                 .find(|s| s.key == crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key() && s.max_scroll_y > 10.0)
                 .expect("overflowing full phone Color+Palettes drawer scroll");
@@ -25179,7 +25176,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             let full_margin = [full_stage.x + 2.0, full_stage.y + 30.0];
             assert!(full_scroll.viewport_rect.contains(full_margin));
             let before = host.scroll_offset(full_scroll.key);
-            let (actions, _, _) = drag(&mut host, vp, src, full_margin, [0.0, -48.0], 1_300_000_000);
+            let (actions, _, _) = drag(&mut host, vp, src, full_margin, [0.0, -48.0], 1_400_000_000);
             assert!(host.scroll_offset(full_scroll.key) > before + 10.0, "{dev}: ColorWheelStage corner margin must scroll full phone drawer");
             assert!(actions.is_empty(), "{dev}: ColorWheelStage corner margin emitted {actions:?}");
         }

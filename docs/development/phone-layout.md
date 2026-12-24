@@ -219,8 +219,8 @@ is no bridge joining a tile to its sheet.
   sits inside the sheet's leading margin and adds no height. The grip, the
   measured header and the leading edge's reach (`phone::sheet_edge_claim`,
   `LayoutTree::sheet_edge`) drag the sheet; drag controls keep their contacts
-  and lists scroll once a drag turns away from the edge. Tapping
-  the grip toggles between open and expanded. Below 800 px/s
+  and lists scroll once a drag turns away from the edge. A tap on
+  the grip or header leaves the stop unchanged. Below 800 px/s
   (`edge_sheet_fling`) release settles to the nearest stop; faster flicks step
   one stop in the flick direction. One spring (`edge_sheet_spring`, damping
   0.9, stiffness 700, ~0.24 s, no visible bounce) carries release velocity, and

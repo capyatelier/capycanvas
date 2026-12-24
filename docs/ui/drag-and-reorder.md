@@ -153,7 +153,7 @@ wheels and other controls that drag keep their contacts; buttons keep taps and
 holds. Sheets drag along the sheet axis across closed, open and expanded stops
 (open and closed for canvas panels), settling to the nearest stop below
 800 px/s or stepping one stop on a faster flick, and rubber-banding past
-expanded. Tapping the grip toggles between open and expanded. Lists inside the
+expanded. A tap on the grip or header leaves the stop unchanged. Lists inside the
 sheet keep their own scrolling and row swipes.
 
 ## Scrolling, menus, and cancellation

@@ -975,8 +975,6 @@ fn phone_sheet_policy_atomic_exclusivity_edge_mask_and_filter_coverage() {
     assert_eq!(menu_pol.overshoot, PhoneLayout::SHEET_OVERSHOOT);
     assert_eq!(menu_pol.closed_travel, menu_pol.layout.open_extent() + PhoneLayout::SHEET_EDGE_GAP);
     assert_eq!(menu_pol.initial_stop, 1);
-    assert_eq!(menu_pol.tap_toggle_stop(1), 2);
-    assert_eq!(menu_pol.tap_toggle_stop(2), 1);
     assert_eq!(menu_pol.target_stop_for_keyboard(1, true, 260.), 2);
 
     let bs_pol = p.sheet_policy(crate::PhoneSheetKind::BrushSettings, None, false);
