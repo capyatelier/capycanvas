@@ -1352,7 +1352,7 @@ fn discarded_retirement_encoder_keeps_a_previously_used_source_until_its_gpu_fen
     let (raw,_)=cache.plan(&r,&source,[0,0]).unwrap();
     let bytes=crate::resident::Storage::storage_bytes(&raw);
     let retired=cache.retired_bytes.clone();
-    let (mut busy,duration,_raw)=crate::test_support::bounded_outstanding_gpu_work(&r);
+    let mut busy=queued_gpu_work(&r);
     let output=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:bytes,
         usage:wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
     busy.copy_texture_to_buffer(raw.texture.as_image_copy(),wgpu::TexelCopyBufferInfo {
@@ -1384,13 +1384,11 @@ fn discarded_retirement_encoder_keeps_a_previously_used_source_until_its_gpu_fen
     },wgpu::Extent3d {width:PAGE_SIZE,height:PAGE_SIZE,depth_or_array_layers:1});
     r.device.submit(&r.queue,[check.finish()]);
     let usable=pollster::block_on(scope.pop()).is_none();
-    let actual=duration();
     r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let final_flush=r.device.retirement_handle().flush();
     let released=retired.used();
     registration.unwrap();final_flush.unwrap();
     assert!(before_discard && before_registration && during,"the real prior-use fence must remain outstanding through the discarded encoder and observation");
-    assert!((40. ..=75.).contains(&actual),"bounded GPU prerequisite: {actual} ms");
     assert_eq!(released,0,"actual completion must release the physical charge");
     assert_eq!(retained,bytes,"discard is not completion of the source texture's previous GPU use");
     assert!(usable,"the retired source texture must stay usable until its actual fence");

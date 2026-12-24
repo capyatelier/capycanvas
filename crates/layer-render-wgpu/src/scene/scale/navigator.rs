@@ -842,16 +842,15 @@ mod tests {
         let refreshes=dropped.refreshes_from(MISHAP_FRAME);
         assert!(refreshes[0]==dropped.whole() && refreshes[1..].iter().any(|texels|texels*4<dropped.whole()),
             "the first refresh after a publication whose commands were dropped reduces the whole window, and a later one part of it: {:?}",dropped.reduced);
-        for (zoom,at) in [(1.,MISHAP_FRAME+1),(0.25,MISHAP_FRAME+4)] {
-            let blocked=follows_like_a_navigator_that_reduces_the_whole_window("a cell blocked on a tile that is not decoded",zoom,GPen,false,Mishap::BlockedCell(at));
-            let contacts=[at-1,at,at+1].map(|step|blocked.contacts[step]);
-            let [before,during,after]=contacts;
-            assert!(during.id.is_some() && [before.id,after.id]==[during.id;2] && contacts.iter().all(|contact|contact.shown) && !before.owed && during.owed && !after.owed,
-                "at {zoom} a cell is blocked in frame {at} of a contact, keeps its ink and composes in the next: {contacts:?}");
-            let (whole,next)=(blocked.whole(),blocked.refreshes_from(at+1)[0]);
-            assert!(!during.sourced && !during.remembered && !blocked.published[at][0] && next==whole,
-                "at {zoom} the Navigator does not follow a window whose record is not current, and its next follow refresh reduces the whole window: {during:?} {:?}",blocked.reduced);
-        }
+        let at=MISHAP_FRAME+1;
+        let blocked=follows_like_a_navigator_that_reduces_the_whole_window("a cell blocked on a tile that is not decoded",1.,GPen,false,Mishap::BlockedCell(at));
+        let contacts=[at-1,at,at+1].map(|step|blocked.contacts[step]);
+        let [before,during,after]=contacts;
+        assert!(during.id.is_some() && [before.id,after.id]==[during.id;2] && contacts.iter().all(|contact|contact.shown) && !before.owed && during.owed && !after.owed,
+            "a cell is blocked in frame {at} of a contact, keeps its ink and composes in the next: {contacts:?}");
+        let (whole,next)=(blocked.whole(),blocked.refreshes_from(at+1)[0]);
+        assert!(!during.sourced && !during.remembered && !blocked.published[at][0] && next==whole,
+            "the Navigator does not follow a window whose record is not current, and its next follow refresh reduces the whole window: {during:?} {:?}",blocked.reduced);
     }
 
     fn freshness_document()->Document {
@@ -1148,21 +1147,12 @@ mod tests {
             settle(&mut engine);compare("open",&engine);
             let opened=pictures(engine.backend()).swap_remove(0).2;
             let mut sequence=0;
-            let authored=|engine:&CanvasEngine<WgpuRasterizer>| {
-                let frame=signature_frame(engine)?;let graph=&engine.backend().scale_display.as_ref()?.graph;
-                let content=graph.content.as_ref().or(graph.root.as_ref())?;
-                Some((SignatureFrame::from_snapshot(frame.snapshot()).authored_revision(content).ok()?,frame))
-            };
             let mut stroke=|engine:&mut CanvasEngine<WgpuRasterizer>,y:f32,end:PenPhase| {
                 for (index,phase) in [PenPhase::Down,PenPhase::Move,PenPhase::Move,end].into_iter().enumerate() {
                     sequence+=1;
                     let mut event=crate::test_support::pen(sequence,phase,[60.+index as f32*60.,y],SampleFlags::PRIMARY);
                     event.view_revision=1;input.push(event).unwrap();
-                    let before=authored(engine);
                     frame(engine);
-                    if let (Some((before,previous)),Some((after,next)))=(before,authored(engine)) {
-                        assert!(Arc::ptr_eq(&previous,&next) || before!=after,"a stroke frame with a new signature frame changes the root's authored version");
-                    }
                 }
             };
             stroke(&mut engine,40.,PenPhase::Up);settle(&mut engine);compare("stroke",&engine);

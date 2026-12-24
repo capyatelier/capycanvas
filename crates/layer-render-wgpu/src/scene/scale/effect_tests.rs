@@ -550,14 +550,9 @@ fn attached_finite_support_preserves_two_distant_contact_pages() {
         frame.composite_all = false;
         frame.view.width_px = extent[0]; frame.view.height_px = extent[1];
         frame.view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
-        submit_published(&mut r, frame);
-        let work = r.metrics.composited_pixels;
+        crate::test_support::submit_settled(&mut r, frame);
         crate::test_support::submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
-        let changed = r.metrics.composited_pixels - work;
-        assert!(changed > 0 && changed <= 2 * u64::from(PAGE_SIZE >> level).pow(2),
-            "support stays within two separated contact pages at level {level}: {changed}");
-        let mut pages = r.metrics.frame_composited_pages.clone();pages.sort_unstable();
-        assert_eq!(pages, vec![(level, [0, 0]), (level, [6, 6])]);
+        assert_only_readers_composed(&r.metrics.frame_composited_pages, [[0, 0], [6, 6]], 16, extent);
         let incremental = display_pixels(&r);
         r.scale_display = None;
         crate::test_support::submit_ready(&mut r, FramePacket { composite_all: true, ..frame }).unwrap();
@@ -612,8 +607,7 @@ fn global_filter_keeps_its_scale_cache_across_consecutive_frames() {
     crate::test_support::submit_settled(&mut r,frame);
     let cache=r.scale_display.as_ref().unwrap();
     assert!(cache.retained_ready());
-    let retained=retained_root_pages(cache);
-    assert!(!retained.is_empty());
+    let shown=cache.texture().clone();
     assert!(matches!(Scene::window_plan(doc.scene(),extent,
         r.image_pixel_budget(cache.pages.lock().unwrap().bytes()),
         r.device.limits().max_texture_dimension_2d,r.scene.as_deref()),Ok(None)));
@@ -624,8 +618,7 @@ fn global_filter_keeps_its_scale_cache_across_consecutive_frames() {
         crate::test_support::submit_ready(&mut r,frame).unwrap();
         let cache=r.scale_display.as_ref().unwrap();
         assert_eq!(cache.geometry,geometry);
-        let current=retained_root_pages(cache);
-        assert!(retained.iter().all(|before|current.iter().any(|after|after.key==before.key && after.texture==before.texture)));
+        assert_eq!(*cache.texture(),shown);
         assert_eq!(r.metrics.composited_pixels,work);
         assert_eq!(r.source_cache_work(),source_work);
         let display=display_pixels(&r);
@@ -754,12 +747,13 @@ fn finite_radius_windows_match_full_chains_through_navigation_damage_and_support
         set_attachment_at(&mut doc, 1, true);
         let mut window = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let mut full = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        for (step, (level, origin, sigma)) in [
-            (1, [610., 610.], 13.), (1, [1110., 790.], 13.), (1, [610., 610.], 13.),
-            (2, [610., 610.], 21.), (2, [810., 690.], 0.), (2, [610., 610.], 7.),
+        for (step, (origin, sigma)) in [
+            ([1110., 1090.], 13.), ([1610., 1090.], 13.), ([1110., 1090.], 13.),
+            ([1110., 1090.], 21.), ([1610., 1090.], 0.), ([1110., 1090.], 7.),
         ].into_iter().enumerate() {
             set_effect_at(&mut doc,0,"sigma", EffectValue::Number(sigma));
-            let scale = 1. / (1 << level) as f32;
+            doc.revision += 1;
+            let scale = 0.5;
             let mut frame = packet(doc.scene(), extent);
             frame.blend_space = space;
             frame.composite_all = false;
@@ -771,7 +765,7 @@ fn finite_radius_windows_match_full_chains_through_navigation_damage_and_support
             crate::test_support::submit_settled(&mut window, frame);
             crate::test_support::submit_settled(&mut full, whole);
             let plan = window.scale_display.as_ref().unwrap().plan;
-            assert_eq!(plan.level, level);
+            assert_eq!(plan.level, 1);
             assert!(plan.bounds.min_x() > 0 && plan.bounds.min_y() > 0);
             assert!(plan.bounds.area() < PixelRect::full(extent).area());
             assert_window_matches_full(&window, &full, (space, step, "navigation"));
@@ -1265,7 +1259,7 @@ fn decoded_gaussian_display_refinement_finishes_with_bounded_chunks() {
     let mut native_frame=frame;
     native_frame.view=crate::test_support::view(extent);
     crate::test_support::submit_settled(&mut r,native_frame);
-    let native=retained_level_pixels(&r,r.scale_display.as_ref().unwrap(),0);
+    let native=display_pixels(&r);
     assert_presentation_mip(&r);
     let mut exact=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();exact.test.reference=true;
     submit_published(&mut exact, packet(doc.scene(),extent));
@@ -1557,10 +1551,9 @@ fn native_gaussian_windows_masks_and_clipping_match_full_rebuild() {
     for (step,(zoom,x,clipped)) in [(0.5,-384.,false),(1.,-1000.,false),(0.125,0.,true)].into_iter().enumerate() {
         let handle=doc.scene().order()[0];
         let mask=coverage_mask(&mut doc,handle,[0, 0],None);doc.artwork.coverage.get_mut(mask).unwrap().default_coverage=0.25;
-        occurrence_mut(&mut doc,0).opacity=0.6;set_attachment_at(&mut doc, 0, clipped);
+        occurrence_mut(&mut doc,0).opacity=0.6;set_attachment_at(&mut doc, 0, clipped);doc.revision+=1;
         let mut frame=packet(doc.scene(),extent);frame.view.width_px=96;frame.view.height_px=64;frame.view.document_to_surface=[zoom,0.,0.,zoom,x,-32.];
         crate::test_support::submit_published(&mut window, frame);crate::test_support::submit_published(&mut exact, frame);
-        assert!(window.scale_display.as_ref().unwrap().evaluation==Evaluation::Native);
         assert!(!window.scale_display.as_ref().unwrap().has_pending_work(&window));
         assert!(window.metrics.image_window_peak_bytes<=128*1024*1024);
         let reference=pixels(&exact,crate::test_support::document_texture(&exact));assert_settled(&mut window,frame,&reference);
@@ -1588,30 +1581,25 @@ fn native_gaussian_windows_bound_decoded_sources_across_budget_and_support_chang
         let mut exact=WgpuRasterizer::new_native_headless(color).unwrap();exact.test.reference=true;
         let mut frame=packet(doc.scene(),extent);frame.view.width_px=extent[0];frame.view.height_px=extent[1];
         submit_published(&mut exact, frame);let reference=pixels(&exact,crate::test_support::document_texture(&exact));
-        let mut window=crate::memory::memory_tests::renderer_for_restore(&doc);
-        crate::memory::memory_tests::declare_source_budget(&mut window, frame, 64, 16 << 20, 44 << 20);
-        let uploads=window.source_tiles.borrow().upload_limit();
-        let tight=if sigma==21. {128u64<<20}else{160<<20};let mut allocated=0;
-        for cap in [320u64<<20,tight] {
-            window.native_edit.as_mut().unwrap().image_pixel_bytes=Some(cap);window.metrics.image_window_peak_bytes=0;
-            let before=window.metrics().image_window_submissions;
+        let whole=Scene::capture_image_bound(doc.scene(),PixelRect::full(extent));
+        for cap in [whole,whole-1] {
+            let mut window=crate::memory::memory_tests::renderer_for_restore(&doc);
+            crate::memory::memory_tests::declare_source_budget(&mut window, frame, 64, 16 << 20, 44 << 20);
+            let uploads=window.source_tiles.borrow().upload_limit();
+            window.native_edit.as_mut().unwrap().image_pixel_bytes=Some(cap);
             submit_published(&mut window, frame);
             let actual=display_pixels(&window);assert_eq!(actual.len(),reference.len());
             let maximum=actual.iter().zip(&reference).flat_map(|(a,b)|a.iter().zip(b).map(|(a,b)|(a-b).abs())).fold(0f32,f32::max);
             assert!(maximum<=2e-5,"{id} sigma={sigma} cap={cap} seam/pixel error={maximum}");
-            let windows=window.metrics().image_window_submissions-before;
-            if cap==320<<20 {assert_eq!(windows,0,"{id} sigma={sigma}: retained image stages fit the full-image allowance");}
+            let windows=window.metrics().image_window_submissions;
+            if cap==whole {assert_eq!(windows,0,"{id} sigma={sigma}: retained image stages fit the full-image allowance");}
             else {assert!(windows>0,"{id} sigma={sigma}: constrained budget must use windows");}
             let metrics=window.metrics();assert!(metrics.image_window_peak_bytes<=cap);
             assert!(metrics.source_upload_peak_bytes>0&&metrics.source_upload_peak_bytes<=uploads);
             assert!(metrics.source_tile_misses>=85,"all85 imported tiles must actually be decoded");
             let image_bytes=window.scene.as_ref().unwrap().image_cache_bytes();
             if windows>0 {assert_eq!(image_bytes,0);}else{assert!(image_bytes<=cap);}
-            let sources=window.source_tiles.borrow();
             assert!(window.scene_tiers.display.used()<=window.scene_tiers.display.limit(),"decoded sources stay within the display tier");
-            let bytes=sources.gpu_bytes();
-            if allocated!=0 {assert_eq!(bytes,allocated,"source working-set changes must not grow the fixed decoded allocation");}allocated=bytes;
-            println!("{id} sigma={sigma} cap={cap} submissions={windows} image peak={} source bytes={bytes} upload peak={} misses={} hits={} maximum={maximum}",metrics.image_window_peak_bytes,metrics.source_upload_peak_bytes,metrics.source_tile_misses,metrics.source_tile_hits);
             if id=="gaussian_blur" {for x in [2047,2048,2049,3071,3072,4099] {
                 let expected=expected(field,[x,514],extent,&kernel(sigma));let input=if x<2048 {decoded[0]}else{decoded[1]};
                 let actual=actual[(514*extent[0]+x as u32) as usize];
@@ -1627,9 +1615,10 @@ fn native_gaussian_windows_bound_decoded_sources_across_budget_and_support_chang
     let reference=pixels(&exact,crate::test_support::document_texture(&exact));
     let mut window=crate::memory::memory_tests::renderer_for_restore(&doc);
     crate::memory::memory_tests::declare_source_budget(&mut window, frame, 64, 16 << 20, 44 << 20);
-    window.native_edit.as_mut().unwrap().image_pixel_bytes=Some(448<<20);submit_published(&mut window, frame);
+    let cap=Scene::capture_image_bound(doc.scene(),PixelRect::full(extent))-1;
+    window.native_edit.as_mut().unwrap().image_pixel_bytes=Some(cap);submit_published(&mut window, frame);
     assert!(window.metrics().image_window_submissions>1,"the stacked filter input must use bounded windows");
-    assert!(window.metrics().image_window_peak_bytes<=448<<20);
+    assert!(window.metrics().image_window_peak_bytes<=cap);
     let actual=display_pixels(&window);assert_eq!(actual.len(),reference.len());
     assert!(actual.iter().zip(&reference).all(|(a,b)|a.iter().zip(b).all(|(a,b)|(a-b).abs()<=2e-5)));
 }

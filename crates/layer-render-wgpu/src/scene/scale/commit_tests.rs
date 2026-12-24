@@ -219,8 +219,9 @@ fn a_parent_stream_serves_only_the_selection_it_was_declared_for() {
     let frame=frame(doc,1);
     let root=cache.graph.root.clone().unwrap();
     let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-    let joined=cache.accept_parent(scene,r,frame,region,&requests,0,true,std::slice::from_ref(&root),Root::Store,true,Class::Prefetch,Class::Prefetch,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap();
-    assert!(joined.is_err(),"a reader with another selection joins the producer instead of taking its live stream");
+    let mut ask=|target,preview|cache.accept_parent(scene,r,frame,region,&requests,0,true,std::slice::from_ref(&root),target,preview,Class::Prefetch,Class::Prefetch,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap().is_ok();
+    assert!(ask(Root::Store,true),"a preview of the same selection joins the live stream");
+    assert!(!ask(Root::Window,false),"a reader with another selection waits for the producer instead of taking its live stream");
     assert!(cache.streaming(region).unwrap(),"the producer keeps its stream and cursor");
     scene.discard_unencoded_jobs();r.uploads.finish(&encoder);drop(encoder);
     attempt.finish();
@@ -733,7 +734,7 @@ fn wanted_page_inputs_cancel_same_region_when_only_mode_key_or_format_changes() 
 }
 
 #[test]
-fn accepted_native_inputs_reuse_their_existing_normalization_workspace() {
+fn a_native_effect_over_more_layers_than_one_source_array_decodes_each_tile_once() {
     let extent=[PAGE_SIZE;2];
     let mut r=crate::memory::memory_tests::legacy_scene_renderer(Default::default());
     let count=4*crate::SOURCE_SLOTS+1;
@@ -744,37 +745,13 @@ fn accepted_native_inputs_reuse_their_existing_normalization_workspace() {
     set_effect_value(&mut doc,blur,"sigma",layer_core::EffectValue::Number(1.));owners.insert(0,blur);
     let alpha=effect_occurrence(&mut doc,layer_core::EffectInstance::new(crate::tests::fixture("brightness_to_opacity").program()),"Native alpha");
     owners.insert(0,alpha);set_root_entries(&mut doc,owners);
-    r.ensure_document_metadata(extent,doc.scene()).unwrap();working_scene_frame(&mut r,frame(&doc,0));
-    let mut scene=Scene::new(&r).unwrap();scene.begin_frame();scene.scale_sources.prepare(&r,frame(&doc,0),&[]);
-    let mut cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Native},doc.scene().order().len());
-    crate::scene::scale::tests::prepare_fixture_frame(&r,frame(&doc,0),&scene);
-    let mut commands=RegionRecords::new(&r);commands.begin();cache.prepare_graph(&r,frame(&doc,0),&scene).unwrap();
-    let root=cache.graph.root.as_ref().unwrap().clone();assert!(super::cell_plan::Footprint::captures(&root,doc.scene(),0,super::cell_plan::Detail::Rest));
-    let region=PixelRect::full(extent);let key=cache.page_key(root,region);
-    let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-    let requests=cache.region_sources(&scene,&r,frame(&doc,0),region,true);
-    let roots=[cache.graph.root.clone().unwrap()];
-    assert!(cache.accept_parent(&mut scene,&mut r,frame(&doc,0),region,&requests,0,true,&roots,Root::Store,false,crate::residency::Class::Visible,crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap().is_ok(),"ample Core working capacity must admit the whole native unit");
-    let inputs=cache.pages.lock().unwrap().take_fixture_inputs(&key,region,0);
-    for &owner in doc.scene().order().iter().filter(|owner|doc.scene().paint_source(**owner).is_some()) {
-        let base=doc.scene().paint_source(owner).unwrap().base.as_ref().unwrap();
-        let read=crate::scene::sources::accepted_base(&inputs,base,[0;2]).unwrap().unwrap();
-        let pixels=crate::prepare_image_tile(base.image.storage(),[0;2],r.device.working_space(),&r.device.source_samples,None).unwrap();
-        assert!(!read.pending.is_empty(),"cold exact normalization must still be unrecorded");
-        for pending in read.pending {pending.set_prepared(Some(pixels.clone()));}
-    }
-    pages::hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&key,region,cache.evaluation,inputs,key.level as u32);
-    let slots=r.source_tiles.borrow().allocated_slots();let workspace=r.source_tiles.borrow().non_slot_bytes();
-    assert_eq!(slots,count);
     let validation=r.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let window=scene.cached_capture_window(doc.scene(),region);
-    let result=scene.prepare_region_in_frame(&mut r,frame(&doc,0),(region,window),PixelRect::EMPTY,false,&mut encoder);
-    assert!(result.is_ok(),"an accepted native unit must reuse its already allocated normalization workspace: {result:?}; count={count}");
-    assert_eq!(r.source_tiles.borrow().allocated_slots(),slots,"zero-extra preflight cannot allocate another slot");
-    assert_eq!(r.source_tiles.borrow().non_slot_bytes(),workspace,"zero-extra preflight cannot allocate another input or transfer table");
-    r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(&r);
-    assert!(sources.iter().all(|source|r.source_tiles.borrow().prepared_view(source,[0;2]).is_some()),"accepted cold normalizations must make ready progress");
-    assert!(scene.image_pass_pixels()>0);
+    let before=r.source_cache_work();
+    crate::test_support::submit_settled(&mut r,frame(&doc,0));
+    let after=r.source_cache_work();
+    assert_eq!(after[1]-before[1],count as u64,"each layer's tile decodes once");
+    assert!(sources.iter().all(|source|r.source_tiles.borrow().prepared_view(source,[0;2]).is_some()),"every decoded tile stays ready");
+    assert!(r.scene.as_ref().unwrap().image_pass_pixels()>0);
     assert!(pollster::block_on(validation.pop()).is_none());
 }
 

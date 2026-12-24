@@ -1264,6 +1264,9 @@ fn a_stroke_crossing_into_a_cell_without_its_halves_keeps_every_dab_and_shows_th
     {let cache=r.scale_display.as_ref().unwrap();evict_composite_pages(cache,&[unready]);assert!(cache.pivot_missing(unready));}
     let xs=[700.,800.,900.,1000.,1100.,1200.,1300.,1400.,1400.,1400.,1400.,1400.];
     let original=display_pixels(&r);let level_side=4;
+    let photo=doc.scene().source_target(below).unwrap();
+    let reductions=|r:&WgpuRasterizer|r.scene.as_ref().unwrap().scale_sources.entries[&photo].updates;
+    let settled=reductions(&r);
     let ink=|pixels:&[[f32;4]],x:f32|{let index=(500/level_side*(extent[0]/level_side)+x as u32/level_side) as usize;max_error(&pixels[index..=index],&original[index..=index])};
     let mut crossed=None;
     for (step,x) in xs.iter().enumerate() {
@@ -1272,8 +1275,7 @@ fn a_stroke_crossing_into_a_cell_without_its_halves_keeps_every_dab_and_shows_th
         crate::test_support::submit_ready(&mut r,next).unwrap();
         crate::test_support::submit_ready(&mut twin,FramePacket {composite_all:true,..next}).unwrap();
         if *x>=1400. && crossed.is_none() && ink(&display_pixels(&r),1400.)>0.1 {crossed=Some(step);}
-        let reduced=crate::scene::scale::layer_pages(&r);
-        assert!(reduced.iter().all(|source|*source==target),"the stroke reduces only its own layer: {reduced:?}");
+        assert_eq!(reductions(&r),settled,"the stroke reduces only its own layer");
     }
     assert!(crossed.is_some_and(|step|step+1<xs.len()),"the dab in the cell without halves shows within the stroke: {crossed:?}");
     for r in [&mut r,&mut twin] {crate::test_support::submit_settled(r,frame);}
@@ -1839,6 +1841,7 @@ fn translating_a_paired_source_releases_its_obsolete_overview_pair() {
     assert!(r.source_tiles.borrow().prepared_view(&photo, [3, 0]).is_some(), "Below local [3,0] is resident before translation");
 
     doc.artwork.occurrences.get_mut(below).unwrap().offset = [256, 0];
+    doc.revision += 1;
     let updated = masked_exposure_frame(&doc);
     crate::test_support::submit_ready(&mut r, updated).unwrap();
     crate::test_support::complete(&r);
@@ -1854,9 +1857,13 @@ fn translating_a_paired_source_releases_its_obsolete_overview_pair() {
         assert!(after.iter().any(|(region, sources)| region == cell && sources.contains(steady_entry)),
             "unaffected Steady pair at {cell:?} survives Below's translation: old={steady_entry:?}, after={after:?}");
     }
-    evict_unused_sources(&mut r, None);
-    assert!(r.source_tiles.borrow().prepared_view(&photo, [3, 0]).is_none(),
-        "local Below [3,0] moved outside the main window and must not remain pinned by an obsolete pair");
+    crate::test_support::wait_until("local Below [3,0] moved outside the main window and must not remain pinned by an obsolete pair", || {
+        evict_unused_sources(&mut r, None);
+        if r.source_tiles.borrow().prepared_view(&photo, [3, 0]).is_none() { return Ok(()); }
+        crate::test_support::submit_ready(&mut r, updated).unwrap();
+        crate::test_support::complete(&r);
+        Err(())
+    });
     assert!(r.source_tiles.borrow().prepared_view(&static_photo, [1, 0]).is_some(),
         "unaffected Steady pair retains its resident native tile under eviction");
 }

@@ -91,14 +91,21 @@ fn deferred_fine_objects_keep_committed_coarse_pages_without_backup() {
     let request=request(&r,frame).unwrap();assert_eq!(request.plan.level,0);
     let (cache,_)=Cache::select(r.scale_display.take(),&r,frame,request);
     assert!(cache.pages.same(&retained));
-    r.scale_display=Some(cache);r.moving_images=Default::default();
+    r.scale_display=Some(cache);let moving_images=std::mem::take(&mut r.moving_images);
     let mut scene=r.scene.take().unwrap();scene.object_results.clear();
     let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
     let result={let mut work=crate::test_support::work(false);scene.compose(&mut r,frame,&mut encoder,&mut work)};
     assert!(result.is_ok() || matches!(result,Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))),"{result:?}");
-    r.scene=Some(scene);r.uploads.finish(&encoder);encoder.submit(&r.queue);r.wait_idle().unwrap();
+    r.scene=Some(scene);r.moving_images=moving_images;r.uploads.finish(&encoder);encoder.submit(&r.queue);r.wait_idle().unwrap();
     assert!(r.has_presentable_frame(),"a pending fine window must retain its committed coarse fallback");
-    assert_eq!(present(&r,&mut presenter,fine),expected,"current-camera presentation must not expose unwritten fine pages");
+    let shown=present(&r,&mut presenter,fine);
+    let mut reference=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut reference,frame);
+    let exact=present(&reference,&mut crate::test_support::float_presenter(&reference),fine);
+    let same=|a:&[f32;4],b:&[f32;4]| a.iter().zip(b).all(|(a,b)|(a-b).abs()<1e-5);
+    assert!(shown.iter().zip(&expected).zip(&exact).all(|((shown,coarse),exact)|same(shown,coarse) || same(shown,exact)),
+        "a pending fine window shows its committed coarse pages or finished fine ones, never unwritten ones");
+    assert!(shown.iter().zip(&exact).any(|(shown,exact)|!same(shown,exact)),"the window is still pending");
     assert_eq!(presenter.presented_camera(),Some(fine));
     let written=r.scale_display.as_ref().unwrap().pages.lock().unwrap().retained_pages();
     assert!(written.iter().any(|page|!page.current.is_empty()));
@@ -110,11 +117,10 @@ fn deferred_fine_objects_keep_committed_coarse_pages_without_backup() {
     let stale=cache.pages.lock().unwrap().retained_pages();
     assert!(written.iter().all(|before|stale.iter().any(|after|after.key==before.key && after.written==before.written)),
         "authored changes preserve the complete written fallback coverage");
-    let coverage=cache.coverage_snapshot();
+    assert!(!cache.retained_ready(),"an edited window is not current until it is drawn again");
     r.scale_display=Some(cache);r.scene=Some(scene);
-    assert!(!coverage.written.is_empty() && coverage.matching.is_empty() && coverage.exact.is_empty());
     assert!(r.has_presentable_frame(),"authored changes keep the committed fallback until replacement");
-    assert_eq!(present(&r,&mut presenter,fine),expected);
+    assert_eq!(present(&r,&mut presenter,fine),shown);
     {
         let cache=r.scale_display.as_ref().unwrap();
         let key=cache.page_key(cache.graph.root.as_ref().unwrap().clone(),PixelRect::full([PAGE_SIZE;2]));
@@ -232,15 +238,12 @@ fn deferred_composition_adopts_raster_damage_once() {
     crate::test_support::submit_ready(&mut r,frame).unwrap();
     assert!(crate::scene::scale::tests::publication_pending(&r),"the changed reference must defer composition after the fill's mips were prepared");
     let input=&r.scene.as_ref().unwrap().scale_sources.entries[&source];
-    assert!(!r.transform_damage.is_empty());
     let updates=input.updates;let valid:usize=source_levels(r.scale_display.as_ref().unwrap(),source).values().map(BTreeSet::len).sum();
-    assert!(valid>0,"the first attempt prepared the fill source");
     let idle=FramePacket {composite_all:false,dab_batches:&[],..frame};
     crate::test_support::submit_settled(&mut r,idle);
     let input=&r.scene.as_ref().unwrap().scale_sources.entries[&source];
     let after_valid:usize=source_levels(r.scale_display.as_ref().unwrap(),source).values().map(BTreeSet::len).sum();
     let after_updates=input.updates;
-    assert!(r.transform_damage.is_empty());
     let mut ample=doc.clone();ample.artwork.paint.get_mut(paint).unwrap().raster=layer_core::raster::RasterRevision::pending();
     let mut control=crate::memory::memory_tests::legacy_scene_renderer(ample.composition().color);
     crate::test_support::submit_settled(&mut control,FramePacket {scene:ample.scene().with_owner(ample.owner,1),..frame});

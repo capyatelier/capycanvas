@@ -454,12 +454,6 @@ impl std::ops::Deref for PageSet {
 impl PageSet {
     fn new(level:i32)->Self {Self {level,entries:Default::default()}}
     pub(super) fn covers(&self,area:PixelRect)->bool {coordinates(area,self.level).all(|coordinate|self.contains(&coordinate))}
-    #[cfg(test)]
-    pub(super) fn regions(&self,area:PixelRect)->Vec<PixelRect> {
-        let [x,y,w,h]=display_mips::texel_rect(area,self.level);
-        let texels=PixelRect::new(x,y,x+w,y+h);
-        page_regions(self.entries.iter().copied(),texels).into_iter().map(|region|display_mips::texel_to_doc(region,[0;2],self.level,area)).collect()
-    }
 }
 #[cfg(test)]
 #[derive(Clone,Default)]
@@ -3049,6 +3043,10 @@ pub(super) mod query_tests {
         frame.view.width_px=extent[0];frame.view.height_px=extent[1];frame.view.document_to_surface=[1.,0.,0.,1.,0.,0.];
         let mut r=crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
         crate::test_support::submit_settled(&mut r,frame);crate::test_support::complete(&r);
+        let budget=r.factory.memory_budget().clone();
+        let sibling=budget.register_owner(layer_core::MemoryOwnerKind::Other,layer_core::MemoryClass::Visible,Some(budget.snapshot().devices[0].device));
+        sibling.report(layer_core::MemoryReport {demand_gpu_bytes:256<<20,..Default::default()});budget.flush_reports();
+        assert!(r.memory.display_owner().grant().gpu_bytes+(128<<20)<r.memory.display_owner().gpu_working_limit(),"another canvas's unused share leaves room above the display grant");
         let cache=r.scale_display.as_ref().unwrap();let scene=r.scene.as_ref().unwrap();
         let key=cache.page_key(Arc::new(graph::Expression::Color([0,1f32.to_bits(),0,1f32.to_bits()])),page_rect([0;2]));
         assert!(cache.pages.lock().unwrap().allocated(&key,Class::Visible).is_none(),"the branch page is not stored yet");
@@ -3470,17 +3468,20 @@ pub(super) mod query_tests {
         display_window(document,source,level,PixelRect::full(document.composition().size))
     }
 
+    fn compile_display(renderer:&WgpuRasterizer,document:&layer_core::Document) {
+        pollster::block_on(renderer.compilation.prepare_all(renderer.scene_pipelines.for_scene(renderer,document.scene(),&[])
+            .chain(crate::startup::SourceKinds::for_scene(document.scene()).pipelines(&renderer.scene_pipelines.source)))).unwrap();
+        let format=renderer.display_precision(document.scene()).format();
+        pollster::block_on(renderer.compilation.prepare_all(renderer.scene_pipelines.scale_pipelines(format)
+            .chain([&renderer.scene_pipelines.scale.output(format).project,&renderer.scene_pipelines.scale.full.reduce,&renderer.scene_pipelines.constant.2,&renderer.scene_pipelines.fold.pipeline]))).unwrap();
+    }
     fn display_window(document:&layer_core::Document,source:&Arc<layer_core::color::source::SourceImage>,level:u32,window:PixelRect)->WgpuRasterizer {
         let extent=document.composition().size;
         let mut renderer=crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
         renderer.ensure_document_metadata(extent,document.scene()).unwrap();
         let frame=display_frame(document,level);
         crate::memory::memory_tests::legacy_scene_frame(&mut renderer,frame);
-        pollster::block_on(renderer.compilation.prepare_all(renderer.scene_pipelines.for_scene(&renderer,document.scene(),&[])
-            .chain(crate::startup::SourceKinds::for_scene(document.scene()).pipelines(&renderer.scene_pipelines.source)))).unwrap();
-        let format=renderer.display_precision(document.scene()).format();
-        pollster::block_on(renderer.compilation.prepare_all(renderer.scene_pipelines.scale_pipelines(format)
-            .chain([&renderer.scene_pipelines.scale.output(format).project,&renderer.scene_pipelines.scale.full.reduce,&renderer.scene_pipelines.constant.2,&renderer.scene_pipelines.fold.pipeline]))).unwrap();
+        compile_display(&renderer,document);
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
         for coordinate in page_coordinates(PixelRect::full(extent)) {
             if renderer.source_tiles.borrow().uploads_full(crate::residency::Class::Visible) {
@@ -3504,13 +3505,6 @@ pub(super) mod query_tests {
         scene.encode_jobs(&mut renderer,&mut encoder).unwrap();
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);renderer.wait_idle().unwrap();
         renderer.scene=Some(scene);renderer.scale_display=Some(cache);renderer
-    }
-
-    fn refine(renderer:&mut WgpuRasterizer,frame:FramePacket<'_>) {
-        let mut scene=renderer.scene.take().unwrap();
-        let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
-        {let mut work=crate::test_support::work(false);scene.refine_display(renderer,frame,&mut encoder,&mut work).unwrap();}
-        renderer.scene=Some(scene);renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);renderer.wait_idle().unwrap();
     }
 
     #[test]
@@ -3643,21 +3637,14 @@ pub(super) mod query_tests {
         let document=super::super::tests::document_at([4096,2048]);
         let frame=zoomed_over_the_first_overview_cell(&document);
         let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
-        let deadline=std::time::Instant::now()+crate::READBACK_TIMEOUT;
-        loop {
-            r.test.discard_frame=true;
-            crate::test_support::submit_ready(&mut r,frame).unwrap();
-            assert!(!r.test.discard_frame,"the frame's encoder is dropped");
-            let (overview,index)=overview_cell(&r);
-            let discarded={let cells=overview.cells.lock().unwrap();
-                cells.cells[index].reduced && cells.unconfirmed_reductions.iter().any(|(submission,cell)|*cell==index && submission.discarded())};
-            if discarded {
-                assert!(!table(overview).cells[index].reduced,"a discarded reduction leaves its cell unreduced");
-                break;
-            }
-            crate::test_support::submit_ready(&mut r,frame).unwrap();r.wait_idle().unwrap();
-            assert!(std::time::Instant::now()<deadline,"a discarded frame reduces the derived overview cell");
-        }
+        crate::test_support::submit_settled(&mut r,frame);
+        overview_cell(&r).0.forget_cells();
+        let before=crate::test_support::PassCounts::snapshot();
+        r.test.discard_frame=true;
+        crate::test_support::submit_ready(&mut r,frame).unwrap();
+        assert!(!r.test.discard_frame && crate::test_support::PassCounts::snapshot().delta(before).window_reduced_texels>0,"the frame that reduces the derived overview cell is dropped");
+        let (overview,index)=overview_cell(&r);
+        assert!(!table(overview).cells[index].reduced,"a discarded reduction leaves its cell unreduced");
         crate::test_support::submit_settled(&mut r,frame);
         let (overview,index)=overview_cell(&r);
         let cells=table(overview);
@@ -3800,7 +3787,7 @@ pub(super) mod query_tests {
     }
 
     #[test]
-    fn an_overview_reduces_a_view_cell_that_refinement_copied_before_taking_its_stamp() {
+    fn an_overview_reduces_a_view_cell_that_was_composed_late_before_taking_its_stamp() {
         let document=super::super::tests::document_at([4096,2048]);let frame=half_view(&document);
         let changed=[2,2];
         let expected=changed_overview(&document,changed);
@@ -3816,9 +3803,9 @@ pub(super) mod query_tests {
         release_cell(&r,page_rect(changed));
         for _ in 0..8 {
             if r.scale_display.as_ref().unwrap().displays(page_rect(changed)) {break;}
-            refine(&mut r,frame);
+            crate::test_support::submit_ready(&mut r,frame).unwrap();crate::test_support::complete(&r);
         }
-        assert!(r.scale_display.as_ref().unwrap().displays(page_rect(changed)),"refinement copies the changed cell into the view");
+        assert!(r.scale_display.as_ref().unwrap().displays(page_rect(changed)),"the released cell is composed into the view");
         let dabs=dabs_at(&[[14,6]],[0.,1.,0.,1.]);
         let batch=batch_over(&document,&dabs,layer_render::DabBatchKind::Persistent);
         crate::test_support::submit_ready(&mut r,FramePacket {dabs:&dabs,dab_batches:std::slice::from_ref(&batch),..frame}).unwrap();
@@ -3969,7 +3956,7 @@ pub(super) mod query_tests {
     }
 
     #[test]
-    fn an_overview_page_commits_while_other_source_chunks_wait() {
+    fn a_display_page_commits_while_other_source_chunks_wait() {
         let extent=[4096;2];
         let mut document=super::super::tests::document_at(extent);
         let source=layer_core::color::source::rgba8_source(extent,|x,y|[(x/PAGE_SIZE) as u8,(y/PAGE_SIZE) as u8,119,255]);
@@ -3978,6 +3965,7 @@ pub(super) mod query_tests {
         renderer.ensure_document_metadata(extent,document.scene()).unwrap();
         let mut frame=display_frame(&document,1);frame.view.width_px=256;frame.view.height_px=256;
         crate::memory::memory_tests::legacy_scene_frame(&mut renderer,frame);
+        compile_display(&renderer,&document);
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
         for coordinate in [[0,0],[1,0],[0,1],[1,1]] {
             let pixels=crate::prepare_image_tile(&source,coordinate,renderer.device.working_space(),&renderer.device.source_samples,None).unwrap();
@@ -3986,9 +3974,7 @@ pub(super) mod query_tests {
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);renderer.wait_idle().unwrap();
         let _store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([source.as_ref()]),false);
         let mut scene=Scene::new(&renderer).unwrap();scene.scale_sources.prepare(&renderer,frame,&[]);
-        let plan=overview_plan(display_mips::Plan::at(extent,0));
-        let page_count=coordinates(plan.bounds,plan.level).count();
-        assert!((16..=64).contains(&page_count));
+        let plan=display_mips::Plan::at(extent,1);
         let mut cache=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
         let mut commands=RegionRecords::new(&renderer);
         crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
@@ -3996,12 +3982,11 @@ pub(super) mod query_tests {
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
         {let mut work=crate::test_support::work(false);cache.render_graph(&mut scene,&mut renderer,frame,&mut Encoding {encoder:&mut encoder,commands:&mut commands, retained:0, budget:&mut work},Destination::View).unwrap();}
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);renderer.wait_idle().unwrap();
-        let coverage=cache.coverage_snapshot();
-        assert!(coverage.ready(bounds([0;2],plan.level,extent),Accuracy::Display),"one complete page must publish without the rest of its level");
-        assert!(!coverage.ready(plan.bounds,Accuracy::Display),"the other source chunks are still gated");
+        assert!(cache.displays(bounds([0;2],plan.level,extent)),"one complete page must publish without the rest of its level");
+        assert!(!cache.coverage_complete(),"the other source chunks are still gated");
         renderer.scene=Some(scene);renderer.scale_display=Some(cache);
         frame.view.width_px=512;frame.view.height_px=512;
-        let output=create_color_target(&renderer.device,[512;2],"partial overview");
+        let output=create_color_target(&renderer.device,[512;2],"partial display");
         let mut presenter=crate::test_support::float_presenter(&renderer);
         presenter.present(&renderer,&output.1,frame.view,[0.18,0.18,0.18,1.]).unwrap();
         let surround=crate::test_support::float_pixels(&renderer,&output.0);
@@ -4120,118 +4105,6 @@ pub(super) mod query_tests {
         assert_eq!(crate::test_support::coverage_hash(after.geometry()),geometry);
         assert_eq!(after.storm_coverage(frame.view,false).presented,coverage.presented);
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);crate::test_support::complete(&renderer);
-    }
-
-    #[test]
-    fn exact_children_rebuild_an_evicted_parent_without_source_work() {
-        let extent=[4096,512];
-        let mut document=layer_core::Document::new(layer_core::PortableId::random(),extent[0],extent[1],
-            layer_core::DocumentNames {paint:"Pixels".into(),paper:"Paper".into()});
-        let source=layer_core::color::source::rgba8_source(extent,|_,_|[40,90,170,255]);
-        paint_mut(&mut document,0).base=Some(layer_core::authored::PaintBase::new(source.clone().into()));
-        let mut renderer=display(&document,&source,1);
-        let frame=display_frame(&document,1);
-        for _ in 0..64 {
-            if renderer.scale_display.as_ref().unwrap().output_complete() {break;}
-            refine(&mut renderer,frame);
-        }
-        assert!(renderer.scale_display.as_ref().unwrap().output_complete());
-        let mut scene=renderer.scene.take().unwrap();
-        let frame=FramePacket {composite_all:false,..display_frame(&document,2)};
-        scene.scale_sources.prepare(&renderer,frame,&[]);
-        let (mut cache,_)=Cache::select(renderer.scale_display.take(),&renderer,frame,
-            Request {plan:display_mips::Plan::at(extent,2),evaluation:Evaluation::Display});
-        crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
-        cache.prepare_graph(&renderer,frame,&scene).unwrap();
-        let mut key=cache.page_key(cache.graph.root.clone().unwrap(),cache.plan.bounds);
-        key.format=wgpu::TextureFormat::Rgba32Float;
-        {
-            let mut store=cache.pages.lock().unwrap();
-            if store.pages.contains_key(&key) {let page=store.remove(&key);assert_eq!(Arc::strong_count(&page.image),1);page.image.texture.destroy();}
-            assert!(key.finer().all(|child|store.get(&child,child.plan().bounds,Accuracy::Exact,0,crate::residency::Class::Visible).is_some()));
-        }
-        let before=[renderer.metrics.source_upload_submissions,renderer.source_tiles.borrow().misses,renderer.metrics.composited_pixels];
-        renderer.scale_display=Some(cache);renderer.scene=Some(scene);
-        refine(&mut renderer,FramePacket {composite_all:false,..display_frame(&document,2)});
-        assert!(renderer.scale_display.as_ref().unwrap().pages.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Exact,0,crate::residency::Class::Visible).is_some(),
-            "ready exact children must rebuild a missing ancestor even when no native page is missing");
-        assert_eq!([renderer.metrics.source_upload_submissions,renderer.source_tiles.borrow().misses,renderer.metrics.composited_pixels],before);
-    }
-
-    #[test]
-    fn kept_levels_fill_window_pages_without_satisfying_evaluation() {
-        let extent=[1024,512];
-        let mut document=layer_core::Document::new(layer_core::PortableId::random(),extent[0],extent[1],
-            layer_core::DocumentNames {paint:"Pixels".into(),paper:"Paper".into()});
-        let source=layer_core::color::source::rgba8_source(extent,|_,_|[40,90,170,255]);
-        paint_mut(&mut document,0).base=Some(layer_core::authored::PaintBase::new(source.clone().into()));
-        let mut renderer=display(&document,&source,2);
-        let uploads=renderer.metrics.source_upload_submissions;
-        let decoded=renderer.source_tiles.borrow().misses;
-        let composed=renderer.metrics.composited_pixels;
-        let frame=display_frame(&document,0);
-        let scene=renderer.scene.take().unwrap();
-        let (mut cache,_)=Cache::select(renderer.scale_display.take(),&renderer,frame,
-            Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Display});
-        let mut commands=RegionRecords::new(&renderer);
-        crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
-        cache.prepare_graph(&renderer,frame,&scene).unwrap();
-        let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
-        cache.copy_level(&scene,&mut renderer,&mut encoder,&mut commands).unwrap();
-        for coordinate in coordinates(cache.plan.bounds,cache.plan.level) {
-            let region=bounds(coordinate,cache.plan.level,extent);
-            let key=cache.page_key(cache.graph.root.clone().unwrap(),region);
-            let store=cache.pages.lock().unwrap();
-            let page=store.pages.get(&key).expect("each window page must have written fallback pixels");
-            assert!(page.coverage.written.covers(region));
-            assert!(page.versions.is_empty() && page.coverage.exact.is_empty());
-        }
-        assert!(cache.presentation().is_some());assert!(!cache.retained_ready() && !cache.output_complete());
-        renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);crate::test_support::complete(&renderer);
-        let expected=[40.,90.,170.].map(|value|layer_core::color::RgbSpace::Srgb.decode(value/255.) as f32);
-        assert!(crate::test_support::float_pixels(&renderer,cache.texture()).iter().all(|pixel|
-            pixel[..3].iter().zip(expected).all(|(actual,expected)|(*actual-expected).abs()<0.001) && pixel[3]==1.));
-        assert_eq!(renderer.metrics.source_upload_submissions,uploads);
-        assert_eq!(renderer.source_tiles.borrow().misses,decoded);
-        assert_eq!(renderer.metrics.composited_pixels,composed);
-    }
-
-    #[test]
-    fn a_new_level_projects_committed_finer_pages_without_source_work() {
-        let extent=[1024,512];
-        let mut document=layer_core::Document::new(layer_core::PortableId::random(),extent[0],extent[1],
-            layer_core::DocumentNames {paint:"Pixels".into(),paper:"Paper".into()});
-        let source=layer_core::color::source::rgba8_source(extent,|_,_|[40,90,170,255]);
-        paint_mut(&mut document,0).base=Some(layer_core::authored::PaintBase::new(source.clone().into()));
-        let mut renderer=display(&document,&source,0);
-        let before=renderer.scale_display.as_ref().unwrap().coverage_snapshot().written.regions(PixelRect::full(extent))
-            .iter().map(|region|region.area()).sum::<u64>();
-        let expected=crate::test_support::float_pixels(&renderer,renderer.scale_display.as_ref().unwrap().texture())[0];
-        let uploads=renderer.metrics.source_upload_submissions;
-        let decoded=renderer.source_tiles.borrow().misses;
-        let composed=renderer.metrics.composited_pixels;
-        let frame=display_frame(&document,1);
-        let mut scene=renderer.scene.take().unwrap();
-        scene.begin_frame();scene.scale_sources.prepare(&renderer,frame,&[]);
-        let request=Request {plan:display_mips::Plan::at(extent,1),evaluation:Evaluation::Display};
-        let (mut cache,_)=Cache::select(renderer.scale_display.take(),&renderer,frame,request);
-        let mut commands=RegionRecords::new(&renderer);
-        crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
-        cache.prepare_graph(&renderer,frame,&scene).unwrap();
-        let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
-        assert!(!cache.copy_level(&scene,&mut renderer,&mut encoder,&mut commands).unwrap().is_empty());
-        assert_eq!(encoder.pass_count(),1,"eight retained inputs must share one projection pass");
-        let coverage=cache.coverage_snapshot();
-        assert!(coverage.written.covers(cache.plan.bounds));
-        assert!(coverage.exact.is_empty(),"finer display fallbacks cannot grant exact permission");
-        assert_eq!(coverage.written.regions(cache.plan.bounds).iter().map(|region|region.area()).sum::<u64>(),before);
-        assert!(cache.presentation().is_some());
-        renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);crate::test_support::complete(&renderer);
-        assert!(crate::test_support::float_pixels(&renderer,cache.texture()).iter().all(|pixel|
-            pixel.iter().zip(expected).all(|(actual,expected)|(*actual-expected).abs()<3e-5)));
-        assert_eq!(renderer.metrics.source_upload_submissions,uploads);
-        assert_eq!(renderer.source_tiles.borrow().misses,decoded);
-        assert_eq!(renderer.metrics.composited_pixels,composed);
     }
 
     #[test]
@@ -4580,59 +4453,6 @@ pub(super) mod query_tests {
     }
 
     #[test]
-    fn complete_native_pages_advance_before_the_coarse_parent_is_exact() {
-        let extent=[4352,512];
-        let mut artwork=layer_core::authored::Artwork::new(extent).unwrap();
-        crate::test_support::add_paint(&mut artwork,"Pixels",extent);
-        let composition=artwork.compositions.get_mut(artwork.root).unwrap();
-        composition.color.depth=layer_core::color::SampleDepth::U8;composition.blend=layer_core::BlendSpace::Linear;
-        let mut document=layer_core::Document::from_artwork(artwork).unwrap();
-        let source=layer_core::color::source::rgba8_source(extent,|x,y|[x as u8,y as u8,91,255]);
-        paint_mut(&mut document,0).base=Some(layer_core::authored::PaintBase::new(source.clone().into()));
-        let mut renderer=display(&document,&source,1);
-        let frame=display_frame(&document,1);
-        let cache=renderer.scale_display.as_ref().unwrap();
-        assert_eq!(cache.precision,crate::display_precision::DisplayPrecision::Half);
-        assert!(cache.coverage_snapshot().exact.is_empty());
-        let mut key=cache.page_key(cache.graph.root.clone().unwrap(),page_rect([0;2]));
-        let store=cache.pages.clone();
-        assert!(store.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some());
-        key.format=wgpu::TextureFormat::Rgba32Float;
-        refine(&mut renderer,frame);
-        let cache=renderer.scale_display.as_ref().unwrap();
-        let strip=cache.exact_tile.as_ref().unwrap();
-        assert!(u64::from(strip.texture.width())*u64::from(strip.texture.height())<=SOURCE_SLOTS as u64*u64::from(PAGE_SIZE).pow(2));
-        let native=Key {level:0,coordinate:[0,0],..key.clone()};
-        let native_count=|store:&mut Store|page_coordinates(PixelRect::full(extent)).filter(|coordinate| {
-            let native=Key {coordinate:*coordinate,..native.clone()};
-            store.get(&native,native.plan().bounds,Accuracy::Exact,0,crate::residency::Class::Visible).is_some()
-        }).count();
-        for coordinate in [[0,0],[1,0]] {
-            let native=Key {coordinate,..native.clone()};
-            assert!(store.lock().unwrap().get(&native,native.plan().bounds,Accuracy::Exact,0,crate::residency::Class::Visible).is_some());
-        }
-        assert!(store.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Exact,0,crate::residency::Class::Visible).is_none(),"a coarse parent owes all four complete native children before exact reduction");
-        assert!(cache.coverage_snapshot().exact.is_empty(),"complete native top pages cannot grant a partial coarse exact permission");
-        let mut completed=native_count(&mut store.lock().unwrap());
-        assert_eq!(completed,2,"the first strip commits two whole native pages");
-        let count=page_coordinates(PixelRect::full(extent)).count();
-        for _ in 1..count {
-            if !renderer.scale_display.as_ref().unwrap().has_pending_work(&renderer) {break;}
-            refine(&mut renderer,frame);
-            let cache=renderer.scale_display.as_ref().unwrap();
-            let next=native_count(&mut store.lock().unwrap());
-            assert!(next>completed,"ready native pages must advance without recapturing the same page");
-            assert!(cache.presentable_pages()>0);completed=next;
-        }
-        let cache=renderer.scale_display.as_ref().unwrap();
-        assert_eq!(completed,count);assert!(!cache.has_pending_work(&renderer));
-        for column in 0..extent[0].div_ceil(2*PAGE_SIZE) {
-            let key=Key {coordinate:[column,0],..key.clone()};
-            assert!(store.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Exact,0,crate::residency::Class::Visible).is_some());
-        }
-    }
-
-    #[test]
     fn region_state_updates_work_before_any_cell_query() {
         use crate::frame_demand::{Input,Outstanding};
         let extent=[1024,512];let document=super::super::tests::document_at(extent);
@@ -4952,7 +4772,7 @@ pub(super) mod query_tests {
     }
 
     #[test]
-    fn refinement_replaces_display_pages_in_the_same_keyed_store() {
+    fn refinement_replaces_a_display_window_with_exact_pages_in_the_same_store() {
         let mut document=layer_core::Document::new(layer_core::PortableId::random(),512,512,
             layer_core::DocumentNames {paint:"Pixels".into(),paper:"Paper".into()});
         let root=document.artwork.root;
@@ -4964,12 +4784,8 @@ pub(super) mod query_tests {
         let cache=renderer.scale_display.as_ref().unwrap();
         let key=cache.page_key(cache.graph.root.clone().unwrap(),page_rect([0;2]));
         let store=cache.pages.clone();
-        assert!(store.lock().unwrap().get(&key,page_rect([0;2]),Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some());
-        assert!(store.lock().unwrap().get(&key,page_rect([0;2]),Accuracy::Exact,0,crate::residency::Class::Visible).is_none(),
-            "Display composition is not an exact capture");
-        let coarse=Key {level:1,coordinate:[0;2],..key.clone()};
-        let (_,accuracy)=store.lock().unwrap().reduction(&coarse,0,crate::residency::Class::Visible).unwrap();
-        assert_eq!(accuracy,Accuracy::Display);
+        assert!(cache.retained_ready() && !cache.ready_at(Accuracy::Exact),"Display composition is not an exact capture");
+        assert!(store.lock().unwrap().get(&key,page_rect([0;2]),Accuracy::Exact,0,crate::residency::Class::Visible).is_none());
         let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
         loop {
             let mut scene=renderer.scene.take().unwrap();

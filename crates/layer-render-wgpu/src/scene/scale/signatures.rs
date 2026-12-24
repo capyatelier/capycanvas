@@ -1610,8 +1610,9 @@ pub(super) mod tests {
         let fresh=Prepared::from_snapshot(frame.snapshot.clone());
         let held=frame.authored.lock().unwrap().keys().cloned().collect::<Vec<_>>();
         for node in held {
-            let carried=frame.authored_version(&node.0).map(|version|version.identity());
-            assert_eq!(carried.ok(),fresh.authored_version(&node.0).map(|version|version.identity()).ok(),"a held authored version equals a fresh evaluation");
+            let [carried,evaluated]=[frame,&fresh].map(|frame|frame.authored_version(&node.0).ok());
+            assert!(match (&carried,&evaluated) {(Some(carried),Some(evaluated))=>carried.matches(evaluated)==Some(true),(None,None)=>true,_=>false},
+                "a held authored version names the content a fresh evaluation names: {carried:?} against {evaluated:?}");
         }
     }
 

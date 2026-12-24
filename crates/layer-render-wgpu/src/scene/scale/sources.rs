@@ -1159,10 +1159,8 @@ mod replacement_tests {
         let handle=document.scene().order()[0];
         document.artwork.occurrences.get_mut(handle).unwrap().offset=offset;
         let target=document.scene().source_target(handle).unwrap();
-        let mut renderer=crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
-        renderer.ensure_document_metadata(extent,document.scene()).unwrap();
+        let mut renderer=source_renderer(&document);
         let packet=crate::test_support::packet(document.scene(),extent);
-        crate::memory::memory_tests::legacy_scene_frame(&mut renderer,packet);
         let mut scene=Scene::new(&renderer).unwrap();scene.ordered=true;
         scene.scale_sources.prepare(&renderer,packet,&[]);
         let geometry=scene.raw_placement(transform,PixelRect::full(extent),offset);

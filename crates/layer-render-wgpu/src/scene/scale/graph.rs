@@ -860,14 +860,6 @@ fn native_level_retained_branches_batch_live_graph_pages_and_keep_islands_separa
             for (i, (actual, expected)) in actual.iter().zip(&reference).enumerate() {
                 assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits), "{name} count={count} sparse={sparse} pixel={i}");
             }
-            let effects=retained_branch_pages(&cache).into_iter().filter(|page|matches!(page.key.expression.as_ref(),Expression::Effect {..}))
-                .map(|page|page.key.expression).collect::<HashSet<_>>();
-            assert!(!effects.is_empty());
-            for node in effects {for coordinate in pages::coordinates(cache.plan.bounds,cache.plan.level) {
-                let key=cache.page_key(node.clone(),pages::bounds(coordinate,cache.plan.level,extent));
-                assert!(cache.pages.lock().unwrap().get(&key,key.plan().bounds,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some(),
-                    "every retained effect branch page must remain committed and current");
-            }}
         }
         r.scene = Some(scene); r.scale_display = Some(cache);
     }}

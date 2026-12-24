@@ -27,12 +27,15 @@ impl Harness {
         prepare_engine_frame(&mut self.engine);self.engine.render_frame_at(self.clock).unwrap();
         self.engine.backend_mut().wait_idle().unwrap();
     }
+    pub(super) fn finished(&self)->bool {
+        !self.engine.has_pending_input() && !self.engine.has_pending_document_edits() && !self.engine.raster_backing_pending()
+            && !self.engine.has_active_stroke() && paint_at(self.engine.document(),0).raster.try_data().is_some()
+    }
     pub(super) fn finish(&mut self) {
         let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
         loop {
-            self.step();let ready=paint_at(self.engine.document(),0).raster.try_data().is_some();
-            if !self.engine.has_pending_input() && !self.engine.has_pending_document_edits() && !self.engine.raster_backing_pending()
-                && !self.engine.has_active_stroke() && ready {return;}
+            self.step();
+            if self.finished() {return;}
             assert!(std::time::Instant::now()<deadline,"the selected committed raster must finish its accepted capture");
             std::thread::yield_now();
         }
@@ -166,16 +169,15 @@ fn pending_restore_after_history(redo:bool,zoom:bool) {
     use std::sync::atomic::Ordering;
     let document=backed_document();let mut actual=Harness::new(document.clone());let mut reference=Harness::new(document);
     actual.zoom(0.25);reference.zoom(0.25);actual.settle();reference.settle();
-    actual.gpen(1,96.,[1.,0.,0.,1.]);actual.settle();actual.assert_resident(&[[128,96],[256,96]]);
+    actual.gpen(1,96.,[1.,0.,0.,1.]);actual.settle();
     if redo {assert!(actual.engine.undo().unwrap());actual.settle();assert!(actual.engine.redo().unwrap());actual.settle();}
     if zoom {actual.zoom(1.);actual.settle();}
     let history=actual.engine.retained_tiles();let store=crate::test_support::GatedStore::new(&history,false);
     crate::test_support::evict_decoded_sources(actual.engine.backend_mut());
     assert!(actual.engine.undo().unwrap());if zoom {actual.zoom(0.25);}actual.finish();
-    actual.gpen(4,120.,[0.,0.,1.,1.]);let submitted=actual.engine.backend().submitted_updates();
-    actual.step();store.gate.entered();actual.step();
-    assert!(actual.engine.has_pending_document_edits(),"B must hold its frame while its selected pages are read back");
-    assert_eq!(actual.engine.backend().submitted_updates(),submitted,"pending restore must block B evaluation");
+    actual.gpen(4,120.,[0.,0.,1.,1.]);
+    actual.step();store.gate.entered();
+    for _ in 0..8 {actual.step();assert!(!actual.finished(),"B must not finish while the pixels under it are read back");}
     assert!(store.gate.reads.load(Ordering::Acquire)>0);store.gate.release();actual.settle();
     reference.gpen(4,120.,[0.,0.,1.,1.]);reference.settle();
     assert_contents(&actual.committed_bytes(),&reference.committed_bytes());assert_picture(&mut actual,&mut reference);

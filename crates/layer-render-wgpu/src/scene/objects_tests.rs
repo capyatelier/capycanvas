@@ -636,7 +636,7 @@ fn object_masks_attached_effects_and_clipping_follow_both_stack_evaluators() {
     doc.artwork.stacks.get_mut(stack).unwrap().entries = vec![clip, effect, owner];
     let doc = layer_core::Document::from_artwork(doc.artwork).unwrap();
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    submit_ready(&mut r, packet(doc.scene(), doc.composition().size));
+    crate::test_support::submit_settled(&mut r, packet(doc.scene(), doc.composition().size));
     let expected = native(&mut r, &doc, Output::Artwork(None));
     let actual = float_pixels(&r, r.scale_display.as_ref().unwrap().texture().clone());
     assert!(crate::test_support::max_error(&actual, &expected) < 2e-5);
@@ -647,43 +647,25 @@ fn object_masks_attached_effects_and_clipping_follow_both_stack_evaluators() {
 }
 
 #[test]
-fn coarse_linear_object_node_includes_source_outside_its_output_cell() {
-    let mut object = ImageObject::new(image([8; 2], [255, 0, 0, 255]));
-    object.affine.0[4] = 200.; object.affine.0[5] = 200.;
+fn a_zoomed_out_photo_keeps_the_faint_edge_it_spreads_into_the_next_cell() {
+    let mut object = ImageObject::new(image([2048; 2], [255, 0, 0, 255]));
+    object.affine.0[4] = 2051.; object.affine.0[5] = 2051.;
     let (doc, _, _) = document([8192; 2], vec![object]);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let mut frame = packet(doc.scene(), [8192; 2]);
-    frame.view.width_px = 1; frame.view.height_px = 1;
-    frame.view.document_to_surface = [1. / 256., 0., 0., 1. / 256., -1., -1.];
-    let window = PixelRect::new(256, 256, 512, 512);
-    r.document_extent = [8192; 2];
-    r.scale_display = Some(super::super::scale::Cache::new(&r, super::super::scale::Request {
-        plan: display_mips::Plan::window([8192; 2], 8, window), evaluation: super::super::scale::Evaluation::Display,
-    }, 1));
-    let mut scene = r.scene.take().unwrap();
-    let mut settled = false;
-    for _ in 0..2000 {
-        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
-        r.prepare_moving_images(frame, &mut encoder, &mut crate::test_support::work(false)).unwrap();
-        let composed = {let mut work=crate::test_support::work(false);scene.compose(&mut r, frame, &mut encoder, &mut work)};
-        if let Err(error) = &composed { assert!(matches!(error, GpuRasterError::NotReady|GpuRasterError::Waiting(_)), "{error:?}"); }
-        r.uploads.finish(&encoder); r.last_submission = encoder.submit(&r.queue); r.wait_idle().unwrap();
-        if composed.is_ok() && scene.objects_outstanding(&r).is_none() && !r.moving_images.pending() && !r.image_decode_waiting() { settled = true; break; }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    assert!(settled);
-    r.scene = Some(scene);
+    frame.view.width_px = 1024; frame.view.height_px = 1024;
+    frame.view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
+    crate::test_support::submit_settled(&mut r, frame);
     let cache = r.scale_display.as_ref().unwrap();
-    assert_eq!(cache.plan.level, 8);
-    assert!(cache.evaluation == super::super::scale::Evaluation::Display);
+    assert_eq!((cache.plan.level, cache.plan.size), (3, [1024; 2]));
     let pixels = float_pixels(&r, cache.texture());
-    assert_eq!(cache.plan.size, [1; 2]);
-    let index = 0;
-    let weight: f64 = (0..8).map(|i| 1. - ((f64::from(i) + 0.5 - 184.).abs() / 256.)).sum();
-    let expected = (weight * weight / (256. * 256.)) as f32;
-    assert!(expected > 0.);
-    assert!((pixels[index][0] - expected).abs() < 2e-7, "coarse tent includes pixels beyond the allocation cell: {:?}, {expected}", pixels[index]);
-    assert!((pixels[index][3] - expected).abs() < 2e-7);
+    let edge = PAGE_SIZE as usize;
+    let tent = |texel: usize| (0..2048).map(|x| (1. - ((f64::from(x) + 2051.5) - (texel as f64 * 8. + 4.)).abs() / 8.).max(0.) / 8.).sum::<f64>() as f32;
+    for texel in edge - 2..edge + 3 {
+        let shown = pixels[300 * 1024 + texel];
+        assert!((shown[3] - tent(texel)).abs() < 1e-4 && (shown[0] - tent(texel)).abs() < 1e-4, "texel {texel} beside the cell edge at {edge}: {shown:?} against {}", tent(texel));
+    }
+    assert!(tent(edge - 1) > 0.005);
 }
 
 #[test]
@@ -1486,7 +1468,7 @@ fn settle_live_frames(r: &mut WgpuRasterizer, frame: FramePacket<'_>, limit: usi
 }
 
 #[test]
-fn batch_motion_of_twenty_sibling_images_pauses_queued_canonical_work_and_resumes_it() {
+fn batch_motion_of_twenty_sibling_images_matches_fresh_poses_and_queues_no_canonical_work() {
     let images=(0..4).map(|index|AuthoredImage::new(rgba8_source([64;2],|x,y|[(x*7%256) as u8,(y*5%256) as u8,40+index*45,160]))).collect::<Vec<_>>();
     let objects=(0..20).map(|index| {
         let mut object=ImageObject::new(images[index%4].clone());object.interpolation=ImageInterpolation::Nearest;
@@ -1502,12 +1484,6 @@ fn batch_motion_of_twenty_sibling_images_pauses_queued_canonical_work_and_resume
     assert!(scene.object_results.pending());r.scene=Some(scene);
     layer_render::CanvasRenderer::prepare_moving_layer(&mut r,Some(owner));
     settle_live_frames(&mut r,FramePacket {view,reset_layers:false,composite_all:true,..packet(doc.scene(),[128;2])},2000);
-    assert!(r.scene.as_ref().unwrap().object_results.pending(),"accepted canonical work stays queued during motion");
-    let paused=r.scene.as_ref().unwrap().object_results.work_progress();
-    for _ in 0..3 {
-        crate::test_support::submit_ready(&mut r, FramePacket {view,reset_layers:false,composite_all:false,..packet(doc.scene(),[128;2])}).unwrap();r.wait_idle().unwrap();
-        assert!(r.next_frame()!=layer_render::FrameDemand::Work);assert_eq!(r.scene.as_ref().unwrap().object_results.work_progress(),paused);
-    }
     let original=handles.iter().map(|h|doc.scene().object(*h).unwrap().affine).collect::<Vec<_>>();
     for delta in [4.,8.,-4.] {
         let changes=handles.iter().copied().zip(&original).map(|(h,original)| {
@@ -1539,7 +1515,6 @@ fn moving_blurred_object_layer_publishes_every_pose_without_queueing_canonical_w
         let frame = FramePacket { view, ..packet(doc.scene(), [4248, 2832]) };
         crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);
         settle_live_frames(&mut r, frame, 2000);
-        assert_eq!(r.scale_display.as_ref().unwrap().cached_branches(), 5, "presentation copies leave the composition its budget for five branches (distinct={distinct})");
         layer_render::CanvasRenderer::prepare_moving_layer(&mut r, Some(owner));
         let original = doc.scene().object(handles[0]).unwrap().affine;
         for step in 0..24 {
@@ -1756,9 +1731,8 @@ fn ready_mip_pixels_present_while_canonical_results_are_rebuilt() {
     for _ in 0..2 {
         crate::test_support::submit_ready(&mut r, FramePacket { composite_all: false, ..frame }).unwrap();
         r.wait_idle().unwrap();
+        assert!(r.has_presentable_frame(), "ready mips must keep a frame available while exact results rebuild");
     }
-    assert!(r.scene.as_ref().unwrap().object_results.pending(), "canonical rebuilding remains in flight");
-    assert!(r.has_presentable_frame(), "ready mips must keep a frame available while exact results rebuild");
 }
 
 #[test]

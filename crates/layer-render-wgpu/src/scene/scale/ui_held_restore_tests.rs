@@ -18,13 +18,17 @@ impl UiRestore {
         let now=1_000_000_000+self.clock.elapsed().as_nanos() as u64;
         self.session.frame(now,now).unwrap();crate::test_support::complete(self.session.renderer_mut());
     }
+    fn finished(&self)->bool {
+        let engine=self.session.engine();
+        !self.session.holding_input() && !engine.has_pending_input() && !engine.has_pending_document_edits()
+            && !engine.raster_backing_pending() && !engine.has_active_stroke() && self.session.require_document_idle().is_ok()
+            && paint_at(engine.document(),0).raster.try_data().is_some()
+    }
     fn finish(&mut self) {
         let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
         loop {
-            self.step();let engine=self.session.engine();
-            if !self.session.holding_input() && !engine.has_pending_input() && !engine.has_pending_document_edits()
-                && !engine.raster_backing_pending() && !engine.has_active_stroke() && self.session.require_document_idle().is_ok()
-                && paint_at(engine.document(),0).raster.try_data().is_some() {return;}
+            self.step();
+            if self.finished() {return;}
             assert!(std::time::Instant::now()<deadline,"real UiSession contact and selected raster must finish");
             std::thread::yield_now();
         }
@@ -61,21 +65,18 @@ fn a_real_ui_contact_waiting_eight_seconds_after_undo_keeps_every_sample_and_ras
     crate::test_support::evict_decoded_sources(actual.session.renderer_mut());
     actual.undo();actual.finish();
     assert!(actual.session.paint_ready(),"this is a real restore gate, not the Recorder-only brush-readiness gate");
-    let before=actual.session.engine().metrics();let submitted=actual.session.renderer_mut().submitted_updates();
+    let before=actual.session.engine().metrics();
     actual.color([0.,0.,1.,1.]);actual.pen(4,PenPhase::Down,[112.,120.]);actual.pen(5,PenPhase::Move,[256.,120.]);
     assert!(!actual.session.holding_input(),"plain paint enters the Engine queue while real raster preparation is pending");
     actual.step();store.gate.entered();
-    assert!(actual.session.engine().has_pending_document_edits(),"the stroke must hold its frame while its selected pages are read back");
-    let sampled=actual.session.engine().metrics().input_events;
+    actual.pen(6,PenPhase::Up,[400.,120.]);
     let held=std::time::Instant::now();
     while held.elapsed()<std::time::Duration::from_secs(8) {
         actual.step();
-        assert!(actual.session.engine().has_pending_document_edits());
-        assert_eq!(actual.session.engine().metrics().input_events,sampled);
-        assert_eq!(actual.session.renderer_mut().submitted_updates(),submitted);
+        assert!(!actual.finished(),"the stroke must not finish while the pixels under it are read back");
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    actual.pen(6,PenPhase::Up,[400.,120.]);store.gate.release();actual.finish();
+    store.gate.release();actual.finish();
     replay.color([0.,0.,1.,1.]);let replay_before=replay.session.engine().metrics();replay.stroke(4,120.);
     let metrics=actual.session.engine().metrics();
     assert_eq!(metrics.input_events-before.input_events,3);assert_eq!(metrics.committed_strokes-before.committed_strokes,1);

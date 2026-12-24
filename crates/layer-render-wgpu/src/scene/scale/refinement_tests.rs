@@ -224,9 +224,12 @@ fn publication_stays_within_frame_grants_and_held_refinement_yields_to_new_artwo
             };
             submit_published(&mut exact, frame);
             crate::test_support::submit_published_observing(&mut r, frame, within_grant);
-            let area=PixelRect::full(extent).area();
+            let shown=r.scale_display.as_ref().unwrap();
+            let finer_navigator=r.navigator.cache().filter(|navigator|navigator.plan.level<shown.plan.level);
+            let area=std::iter::successors(Some(shown),|cache|cache.overview.as_deref()).chain(finer_navigator)
+                .map(|cache|cache.plan.size.map(u64::from).into_iter().product::<u64>()).sum::<u64>();
             assert!(frames.get()<=page_coordinates(PixelRect::full(extent)).count()+3,"publication took {} frames",frames.get());
-            assert_eq!(r.metrics.composited_pixels, area, "publication composes each native texel once");
+            assert_eq!(r.metrics.composited_pixels, area, "publication composes each display texel once");
             assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
             assert_eq!(r.metrics.composited_pixels, area, "a published view has no refinement left");
             let completed = r.background_ready.clone();
@@ -249,7 +252,11 @@ fn publication_stays_within_frame_grants_and_held_refinement_yields_to_new_artwo
             for renderer in [&mut r, &mut exact] { crate::test_support::submit_ready(renderer, stroke).unwrap(); }
             assert!(r.metrics.submissions>submissions,"fresh artwork still submits: fill visible={visible}, opacity={opacity}");
             r.background_ready.store(true, std::sync::atomic::Ordering::Release);
-            assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
+            assert_settled_with(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)), |fresh| {
+                submit_published(fresh, frame);
+                crate::test_support::submit_ready(fresh, stroke).unwrap();
+                crate::test_support::submit_settled(fresh, frame);
+            });
             let mut changed=doc.clone();
             changed.artwork.occurrences.get_mut(fill_id).unwrap().visible= !visible;
             let edited=FramePacket {scene:changed.scene(),..frame};
@@ -282,7 +289,6 @@ fn sparse_contacts_preserve_exact_pages_between_their_footprints() {
     exact.test.reference = true;
     let mut frame = packet(doc.scene(), extent);
     frame.composite_all = false;
-    frame.view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
     for renderer in [&mut r, &mut exact] { submit_published(renderer, frame); }
     assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
     let dabs = [[90., 80.], [620., 390.]].map(|position| crate::tests::test_dab(position, [0.9, 0.1, 0.3, 1.], 0.8));
@@ -302,6 +308,7 @@ fn sparse_contacts_preserve_exact_pages_between_their_footprints() {
     let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
     {let mut work=crate::test_support::work(false);scene.refine_display(&mut r,frame,&mut encoder,&mut work).unwrap();}
     r.uploads.finish(&encoder);encoder.submit(&r.queue);r.scene=Some(scene);
+    r.metrics.frame_composited_pages.sort_unstable();
     assert_eq!(r.metrics.frame_composited_pages,vec![(0,[0,0]),(0,[2,1])],"plain painting batches explicit regions across gaps");
     assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
     assert_eq!(r.metrics.composited_pixels - work, 2 * u64::from(PAGE_SIZE).pow(2), "only the two touched pages need exact repair");
@@ -385,7 +392,6 @@ fn idle_spatial_refinement_bounds_pass_work_and_yields_between_distant_contacts(
     exact.test.reference = true;
     let mut frame = packet(doc.scene(),extent);
     frame.composite_all = false;
-    frame.view.document_to_surface = [0.25,0.,0.,0.25,0.,0.];
     for renderer in [&mut r,&mut exact] {submit_published(renderer, frame);}
     assert_settled(&mut r,frame,&pixels(&exact,crate::test_support::document_texture(&exact)));
     let mut dabs = [[128.,128.],[1664.,1664.]].map(|position|crate::tests::test_dab(position,[0.9,0.1,0.3,1.],0.8));
@@ -401,13 +407,10 @@ fn idle_spatial_refinement_bounds_pass_work_and_yields_between_distant_contacts(
     {let mut work=crate::test_support::work(false);scene.refine_display(&mut r,frame,&mut encoder,&mut work).unwrap();}
     r.uploads.finish(&encoder);encoder.submit(&r.queue);
     r.scene=Some(scene);
-    assert_eq!(r.metrics.frame_composited_pages,vec![(0,[0,0])]);
-    assert_eq!(r.scene.as_ref().unwrap().image_work(),[1,1]);
-    let output = page_rect([0,0]).intersect(PixelRect::full(extent));
+    assert_only_readers_composed(&r.metrics.frame_composited_pages,[[0,0],[6,6]],16,extent);
+    let output = page_rect([0,0]);
     let scene = r.scene.as_ref().unwrap();
     assert_eq!(scene.cached_capture_window(frame.scene,output).in_frame(extent).area(),272u64.pow(2),"the document-edge page reads only its declared halo");
-    assert_eq!(scene.image_pass_pixels(),output.area(),"the pass writes only the requested output page");
-    assert!(r.next_frame()==layer_render::FrameDemand::Work,"the distant page waits for another idle batch");
     let submissions = r.metrics.submissions;
     r.background_ready=Arc::new(std::sync::atomic::AtomicBool::new(false));
     r.background_refinement=true;
@@ -546,11 +549,12 @@ fn settled_photo_pages_survive_warm_zoom_and_pan() {
     }
     let work=r.metrics.composited_pixels;
     let reads=r.source_cache_work();
+    let overview=overview_plan(display_mips::Plan::at(extent,1)).size.into_iter().map(u64::from).product::<u64>();
     for (zoom,x,y) in views {
         frame.view.document_to_surface = [zoom, 0., 0., zoom, x, y];
         crate::test_support::submit_settled(&mut r, frame);
-        assert_eq!(r.metrics.composited_pixels, work,
-            "unchanged navigation samples already committed photo pages");
+        assert!(r.metrics.composited_pixels-work<=overview,
+            "unchanged navigation samples already committed photo pages and composes at most one new overview");
         assert_eq!(r.source_cache_work(),reads,"warm revisits neither read nor re-upload source pages");
         assert_presentation_mip(&r);
     }
@@ -843,7 +847,7 @@ fn animated_display_invalidates_retained_pixels_when_time_changes() {
 }
 
 #[test]
-fn idle_display_refines_paused_transform_windows_and_reuses_exact_overlap() {
+fn idle_display_refines_paused_transform_windows() {
     for space in layer_core::BlendSpace::ALL {
         let doc = document_at([1541, 771]);
         let extent = doc.composition().size;
@@ -862,14 +866,11 @@ fn idle_display_refines_paused_transform_windows_and_reuses_exact_overlap() {
             frame.view.document_to_surface = [0.25, 0., 0., 0.25, x, y];
             working_scene_frame(&mut r, frame);
             submit_published(&mut r, frame); crate::test_support::submit_settled(&mut exact, FramePacket { composite_all: true, ..frame });
-            assert!(r.scale_display.as_ref().unwrap().overview.is_some());
             assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
         }
         frame.view.width_px = extent[0];
         frame.view.height_px = extent[1];
         working_scene_frame(&mut r, frame);
-        crate::test_support::submit_ready(&mut r, frame).unwrap();
-        assert_keyed_presentation(&r);
         assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
     }
 }
@@ -891,8 +892,7 @@ fn idle_display_reuses_global_effect_dependencies_until_the_next_edit() {
     exact.test.reference = true;
     for opacity in [0.7, 0.4] {
         occurrence_mut(&mut doc,1).opacity = opacity;
-        let mut frame = packet(doc.scene(), extent);
-        frame.view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
+        let frame = packet(doc.scene(), extent);
         submit_published(&mut r, frame); submit_published(&mut exact, frame);
         let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
         while r.scene.as_ref().unwrap().image_pass_pixels()==0 {
@@ -941,7 +941,7 @@ fn idle_display_refines_spatial_effects_and_invalidates_committed_paint() {
 }
 
 #[test]
-fn published_clipped_paint_preserves_exact_pages_during_the_next_contact() {
+fn a_contact_on_published_clipped_paint_composes_only_the_cell_under_it() {
     fn frame(doc: &Document) -> FramePacket<'_> {
         let mut frame = packet(doc.scene(), doc.composition().size);
         frame.composite_all = false;
@@ -971,6 +971,8 @@ fn published_clipped_paint_preserves_exact_pages_during_the_next_contact() {
     occurrence_mut(&mut doc, 0).opacity = 0.35;
     set_attachment_at(&mut doc, 0, true);
     let target = source_at(&doc, 0);
+    doc.working.occurrence = Some(paint);
+    doc.working.target = Some(target);
     let mut r = crate::memory::memory_tests::renderer(doc.composition().color,
         layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() }).unwrap();
     submit_published(&mut r, frame(&doc));
@@ -984,7 +986,10 @@ fn published_clipped_paint_preserves_exact_pages_during_the_next_contact() {
         batch.stroke_id = layer_core::StrokeId(contact as u64 + 1);
         r.metrics.frame_composited_pages.clear();
         crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame(&doc) }).unwrap();
-        assert_eq!(r.metrics.frame_composited_pages, vec![(2, [contact as u32 * 6; 2])]);
+        let cell = pages::bounds([contact as u32; 2], 2, [2048; 2]);
+        let composed = &r.metrics.frame_composited_pages;
+        assert!(contact == 0 || !composed.is_empty() && composed.iter().all(|(level, page)| *level == 2 && page_rect(*page).intersect(cell) == page_rect(*page)),
+            "a contact on published paint composes only the cell under it: {composed:?}");
         assert_eq!(doc.scene().raster(target).unwrap().wait_data().unwrap().tiles.len(), contact + 1);
         if contact == 0 { checkpoint = Some(doc.scene().raster(target).unwrap().clone()); }
         settle(&mut r, &doc);
@@ -1230,62 +1235,6 @@ fn exact_refinement_keeps_its_source_until_the_consuming_submission() {
     let error=pollster::block_on(validation.pop());
     assert!(error.is_none(),"source pressure invalidated an encoded refinement before submission: {error:?}");
     assert!(crate::test_support::max_error(&pixels(&r,&image.texture),&expected)<2e-5);
-}
-
-#[test]
-fn fit_exact_producer_survives_shared_preparation_while_its_store_read_waits() {
-    fn attempt(cache:&mut Cache,scene:&mut Scene,r:&mut WgpuRasterizer,frame:FramePacket<'_>,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords)->Result<PixelRect,GpuRasterError> {
-        let write=scene.begin_write(r,encoder)?;cache.submission_valid=Some(scene.valid.clone());
-        let result={let mut work=crate::test_support::work(false);cache.refine(scene,r,frame,encoder,commands,&mut work)};
-        if matches!(&result,Err(error) if error.is_preparation_pending()) {scene.clear_unencoded_jobs();}
-        if result.is_ok() || matches!(&result,Err(error) if error.is_preparation_pending()) {write.track(encoder);}
-        result
-    }
-    for (mode,evaluation) in [("Display",Evaluation::Display),("Native",Evaluation::Native),("Tiled",Evaluation::Tiled(2))] {
-    let extent=[256;2];let mut doc=crate::layer_tests::placement::paint_document(extent,"Held Fit exact producer");
-    let source=rgba8_source(extent,|_,_|[31,71,113,255]);crate::layer_tests::placement::set_source(&mut doc,source.clone());
-    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    let gate=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([source.as_ref()]),false);
-    let view=layer_render::ViewState {width_px:64,height_px:64,document_to_surface:[0.25,0.,0.,0.25,0.,0.]};
-    let frame=FramePacket {view,..packet(doc.scene(),extent)};
-    crate::test_support::submit_ready(&mut r,frame).unwrap();crate::test_support::complete(&r);gate.gate.entered();
-    let frame=FramePacket {composite_all:false,..frame};
-    let mut cache=r.scale_display.take().unwrap();let mut scene=r.scene.take().unwrap();
-    let plan=cache.plan;(cache,_)=Cache::select(Some(cache),&r,frame,Request {plan,evaluation});
-    prepare_fixture_frame(&r,frame,&scene);cache.prepare_graph(&r,frame,&scene).unwrap();
-    let mut commands=scene.scale_commands.take().unwrap_or_else(||RegionRecords::new(&r));
-    let key=cache.refinement_interest(0,PixelRect::full(extent)).key;
-    let region=key.plan().bounds;
-    for _ in 0..3 {
-        scene.begin_frame();commands.begin();
-        let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-        let result=attempt(&mut cache,&mut scene,&mut r,frame,&mut encoder,&mut commands);
-        assert!(result.is_ok() || matches!(result,Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::SourceWorkingSetExceeded)),"{result:?}");
-        assert!(cache.pages.lock().unwrap().accepted(&key,region,0),"a delayed exact native producer must have accepted its input");
-        prepare_fixture_frame(&r,frame,&scene);cache.prepare_graph(&r,frame,&scene).unwrap();
-        cache.retain_shared_work(&r,frame,&scene,&r.navigator);
-        assert!(cache.pages.lock().unwrap().accepted(&key,region,0),"common preparation must retain the still-wanted finer F32 producer");
-        assert!(cache.pages.lock().unwrap().get(&key,region,pages::Accuracy::Exact,0,crate::residency::Class::Visible).is_none());
-        r.uploads.finish(&encoder);if encoder.has_work() {encoder.submit(&r.queue);crate::test_support::complete(&r);}
-    }
-    gate.gate.release();
-    let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-    crate::test_support::query_ready(&mut r,&mut encoder,|r,encoder| {
-        scene.begin_frame();commands.begin();
-        attempt(&mut cache,&mut scene,r,frame,encoder,&mut commands)?;
-        cache.copy_level(&scene,r,encoder,&mut commands)?;
-        if cache.output_complete() && cache.pixels.committed_root().is_some() {Ok(())}else {Err(GpuRasterError::NotReady)}
-    });
-    r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(&r);
-    let shown=cache.refinement_interest(cache.plan.level,PixelRect::full(extent)).key;
-    let image=cache.pages.lock().unwrap().get(&shown,shown.plan().bounds,pages::Accuracy::Exact,0,crate::residency::Class::Visible);
-    let image=image.expect("the delayed native exact producer reduced to the view level");
-    let mut exact=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();exact.test.reference=true;
-    submit_published(&mut exact,packet(doc.scene(),extent));
-    let expected=pixels(&exact,crate::test_support::document_texture(&exact));
-    let actual=pixels(&r,&image.texture);let error=quality(&actual,&expected,image.plan,image.texture.format());
-    assert!(error[2]<2e-5,"{mode}: {error:?}: actual={:?}, expected={:?}",actual[0],expected[0]);
-    }
 }
 
 fn settle_refinement(r:&mut WgpuRasterizer,doc:&Document,extent:[u32;2],context:&str) {

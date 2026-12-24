@@ -46,6 +46,7 @@ fn keyed_transforms_present_rotated_views_and_navigators() {
         let mut presenter = if overview { crate::ViewportPresenter::for_overview_surface }
             else { crate::ViewportPresenter::for_surface }(
                 r, wgpu::TextureFormat::Rgba32Float, crate::SdrSurfaceColor::ExtendedLinearSrgb).unwrap();
+        pollster::block_on(presenter.prepare(r)).unwrap();
         if overview {
             presenter.set_overviews(r, &[crate::OverviewPlacement {
                 bounds: [0., 0., size[0] as f32, size[1] as f32], clip: None,
@@ -70,63 +71,42 @@ fn keyed_transforms_present_rotated_views_and_navigators() {
         assert_eq!(r.device.float32_filterable(),
             r.adapter.features().contains(wgpu::Features::FLOAT32_FILTERABLE)
                 && !omitted.contains(wgpu::Features::FLOAT32_FILTERABLE));
+        let mut settled = WgpuRasterizer::native_headless_without(doc.composition().color, omitted).unwrap();
         let mut exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        exact.test.reference = true;
+        exact.test.exact_display = true;
         let mut frame = packet(doc.scene(), extent);
         frame.blend_space = space;
         frame.view.width_px = 160; frame.view.height_px = 100;
         frame.view.document_to_surface = [0.19, 0., 0., 0.19, 8.25, 7.5];
-        submit_published(&mut r, frame); submit_published(&mut exact, frame);
+        for renderer in [&mut r, &mut settled, &mut exact] { submit_published(renderer, frame); }
         frame.composite_all = false;
         for map in [LayerPlacement::from_affine(Affine([0.8, 0.12, -0.1, 0.9, 40., 0.])), LayerPlacement::from_projective(projective)] {
-            let preview = layer_render::TransformPreview::single(1, true, source_at(&doc,0),
+            let mut preview = layer_render::TransformPreview::single(1, true, source_at(&doc,0),
                 selected.then(|| selection.clone()), ImageTransform { placement: map, ..Default::default() });
             frame.time_seconds += 0.1;
             let work = r.metrics.composited_pixels;
-            for renderer in [&mut r, &mut exact] {
-                renderer.set_transform_preview(Some(&preview)).unwrap(); submit_published(renderer, frame);
-            }
+            r.set_transform_preview(Some(&preview)).unwrap(); submit_published(&mut r, frame);
             let cache = r.scale_display.as_ref().unwrap();
             assert_keyed_presentation(&r);
             let side = r.navigator.scale() as u32;
             let navigator=extent.map(|n|u64::from(n.div_ceil(side))).into_iter().product::<u64>();
             let viewport=cache.plan.size.into_iter().map(u64::from).product::<u64>();
             assert!(r.metrics.composited_pixels-work<=viewport+navigator,"each keyed viewport and Navigator texel composes at most once");
+            preview.moving = false;
+            for renderer in [&mut settled, &mut exact] { renderer.set_transform_preview(Some(&preview)).unwrap(); }
+            for renderer in [&mut r, &mut settled, &mut exact] { crate::test_support::submit_settled(renderer, frame); }
             for (camera, overview) in [([0.19, 0., 0., 0.19, 8.25, 7.5], false),
                 ([0.17, 0.075, -0.075, 0.17, 37.5, 6.25], false), ([0.04, 0., 0., 0.04, 0., 0.], true)] {
                 let mut view = frame.view;
                 view.document_to_surface = camera;
                 if overview { view.width_px = 23; view.height_px = 13; }
                 let actual = render(&r, view, overview);
-                let inverse = Affine(camera).inverse().unwrap();
-                let inside = |x, y| {
-                    let p = inverse.map(Point { x, y });
-                    overview || (p.x >= 0. && p.y >= 0. && p.x < extent[0] as f32 && p.y < extent[1] as f32)
-                };
-                let mut high = view;
-                high.width_px *= 8; high.height_px *= 8;
-                high.document_to_surface = high.document_to_surface.map(|n| n * 8.);
-                let reference = render(&exact, high, overview);
-                let mut errors = Vec::new();
-                for y in 0..view.height_px { for x in 0..view.width_px {
-                    if !inside(x as f32 + 0.5, y as f32 + 0.5) { continue; }
-                    let mut expected = [0.; 4];
-                    let mut count = 0.;
-                    for yy in y * 8..(y + 1) * 8 { for xx in x * 8..(x + 1) * 8 {
-                        if !inside((xx as f32 + 0.5) / 8., (yy as f32 + 0.5) / 8.) { continue; }
-                        for c in 0..4 { expected[c] += reference[(yy * high.width_px + xx) as usize][c]; }
-                        count += 1.;
-                    }}
-                    errors.push(actual[(y * view.width_px + x) as usize].iter().zip(expected).map(|(a,b)| (a-b/count).abs()).fold(0., f32::max));
-                }}
-                errors.sort_by(f32::total_cmp);
-                let mean = errors.iter().sum::<f32>() / errors.len() as f32;
-                let p99 = errors[errors.len() * 99 / 100];
-                assert!(if overview { mean < 0.06 && p99 < 0.25 } else { mean < 0.004 && p99 < 0.04 },
-                    "omitted={omitted:?} patterned={patterned} {space:?} selected={selected} overview={overview} camera={camera:?}: mean={mean} p99={p99}");
-                if !overview && !patterned && space == layer_core::BlendSpace::Linear {
-                    assert!(mean < 0.004 && p99 < 0.04, "omitted={omitted:?} linear area error: mean={mean} p99={p99}");
-                }
+                let context = format!("omitted={omitted:?} patterned={patterned} {space:?} selected={selected} overview={overview} camera={camera:?}");
+                assert_eq!(crate::test_support::max_error(&actual, &render(&settled, view, overview)), 0., "{context}: a moving layer looks as it will once placed");
+                if patterned { continue; }
+                let plan = display_mips::Plan::at([view.width_px, view.height_px], 0);
+                let error = quality(&actual, &render(&exact, view, overview), plan, wgpu::TextureFormat::Rgba32Float);
+                assert!(error[0] < 0.004 && error[1] < 0.06, "{context}: {error:?}");
             }
         }
     }}}}

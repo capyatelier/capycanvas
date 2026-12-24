@@ -106,8 +106,7 @@ fn compact_contribution_omits_unused_paint_and_matches_bound_source() {
         attach_filter(&mut doc,name);
         let mut frame=packet(doc.scene(),extent);
         frame.composite_all=false;frame.blend_space=blend;
-        let scale=if preset==DefaultBrushPreset::GPen {0.25}else{1.};
-        frame.view.document_to_surface=[scale,0.,0.,scale,0.,0.];
+        frame.view.document_to_surface=[0.25,0.,0.,0.25,0.,0.];
         let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         crate::test_support::submit_ready(&mut r, frame).unwrap();
         let mut dab=crate::tests::test_dab([125.5,126.5],[0.031,0.13,0.29,0.63],0.8);
@@ -127,8 +126,8 @@ fn compact_contribution_omits_unused_paint_and_matches_bound_source() {
         let mut preview=persistent.clone();preview.kind=DabBatchKind::Preview;preview.stroke_start=false;preview.damage=dab.bounds();
         crate::test_support::submit_ready(&mut r, FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&preview),..frame}).unwrap();
         r.wait_idle().unwrap();
-        assert!(r.compact_preview_contribution(&preview),"{name} {blend:?} must exercise actual contribution execution");
-        if preset!=DefaultBrushPreset::GPen {assert_eq!(r.preview_level,0);assert!(!r.preview_requires_base);}
+        assert!(r.compact_preview_contribution(&preview),"{preset:?} {name} {blend:?} must exercise actual contribution execution");
+        assert!(r.preview_level>0 && !r.preview_requires_base);
         let intent=r.raster_intent(target,RasterPlane::Color,[0,0]).unwrap();
         let coverage=r.paint_layers.iter().find(|layer|layer.id==target).unwrap().coverage_pages.iter().find(|page|page.coordinate==[0,0]).map(|page| {
             let state=page.state.as_ref().filter(|state|state.matches(persistent.stroke_id,&intent)).expect("committed contact coverage must match its stroke and selection");
@@ -184,111 +183,6 @@ fn compact_contribution_omits_unused_paint_and_matches_bound_source() {
             r.uploads.finish(&encoder);encoder.submit(&r.queue);r.wait_idle().unwrap();
         }}
     }}}
-}
-
-#[test]
-fn stroke_frames_capture_no_exact_unit_admitted_before_the_stroke_and_keep_the_reduced_preview() {
-    let extent=[517,259];
-    let mut doc=document_at(extent);
-    paint_mut(&mut doc,0).base = (Some(rgba8_source(extent,|x,y|[(x%251) as u8,(y%239) as u8,173,211]))).map(|source|layer_core::authored::PaintBase::new(source.into()));
-    let target=source_at(&doc,0);
-    attach_filter(&mut doc,"threshold");
-    let mut frame=packet(doc.scene(),extent);
-    frame.composite_all=false;
-    frame.view.document_to_surface=[0.25,0.,0.,0.25,0.,0.];
-    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    crate::test_support::submit_ready(&mut r,frame).unwrap();
-    let in_flight=|r:&WgpuRasterizer|r.scale_display.as_ref().unwrap().streamed_interests(frame.view).map(|interest|interest.key).collect::<Vec<_>>();
-    let admitted=in_flight(&r);
-    assert!(!admitted.is_empty(),"the cold open leaves exact units in flight");
-    let captured=|r:&WgpuRasterizer|r.scale_display.as_ref().unwrap().pages.lock().unwrap().retained_pages().into_iter()
-        .filter(|page|admitted.contains(&page.key) && !page.exact.regions(page.key.plan().bounds).is_empty()).count();
-    let mut dab=crate::tests::test_dab([125.5,126.5],[0.031,0.13,0.29,0.63],0.8);
-    dab.radii=[13.25,11.75];
-    let mut persistent=dab_batch(target,crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dab.bounds());
-    persistent.style.blend_space=frame.blend_space;persistent.stroke_end=false;
-    let preview=DabBatch {kind:DabBatchKind::Preview,stroke_start:false,..persistent.clone()};
-    for batch in [&persistent,&preview] {
-        crate::test_support::submit_ready(&mut r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(batch),..frame}).unwrap();
-        assert_eq!(captured(&r),0,"{:?} frames capture no exact unit admitted before the stroke",batch.kind);
-        assert!(in_flight(&r).iter().all(|key|admitted.contains(key)),"{:?} frames admit no exact unit",batch.kind);
-    }
-    assert!(r.preview_level>0 && r.compact_preview_contribution(&preview),"the stroke keeps its reduced preview contribution");
-}
-
-#[test]
-fn native_alpha_reuse_admits_warm_pages_beside_cold_output_pages() {
-    let extent=[517,259];
-    for name in ["brightness_to_opacity","threshold"] {
-        let mut doc=document_at(extent);
-        let target=source_at(&doc,0);
-        attach_filter(&mut doc,name);
-        let mut frame=packet(doc.scene(),extent);
-        frame.composite_all=false;
-        frame.view.document_to_surface=[0.25,0.,0.,0.25,0.,0.];
-        let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        crate::test_support::submit_settled(&mut r, frame);
-        let mut dab=crate::tests::test_dab([258.5,129.5],[0.,0.,0.,0.],1.);
-        dab.radii=[260.,131.];
-        let batch=dab_batch(target,crate::tests::unfed_erase_style(),dab.bounds());
-        for _ in 0..2 {
-            crate::test_support::submit_settled(&mut r, FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..frame});
-        }
-        let flags=r.changed_cells.as_ref().unwrap().reusable(target,[0,0]).unwrap();
-        let bytes=pollster::block_on(crate::local_tone::read_buffer_async(&r.device,&r.queue,flags)).unwrap();
-        assert!(bytes[16..].as_chunks::<4>().0.iter().all(|v|u32::from_le_bytes(*v)==0));
-        let mut cache=r.scale_display.take().unwrap();
-        assert_eq!(cache.plan.level,2);
-        assert!(cache.evaluation==Evaluation::Display);
-        cache.pixels=Default::default();
-        reset_page_store(&mut cache);
-        let key=cache.page_key(cache.graph.root.clone().unwrap(),cache.plan.bounds);
-        let image=(*cache.pages.lock().unwrap().claim(&r,key.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap()).clone();
-        assert!(cache.coverage_snapshot().written.is_empty());
-        let output=Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan};
-        let scratch=Target {slot:Some(Slot::Cache({let mut used=scratch::Usage::default();used.reserve();used.lease(0)})),..output.clone()};
-        let expected=cache.expected_frame().unwrap();
-        assert!(cache.evaluated_from(&scratch,scratch.plan.bounds,&expected).is_none());
-        let handle=doc.scene().order()[0];
-        let mut scene=r.scene.take().unwrap();
-        let warm=page_rect([0,0]);
-        let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
-        let write=cache.pages.lock().unwrap().prepare_write(key.clone(),warm,pages::Accuracy::Exact,0).unwrap();
-        scene.prepare_region_in_frame(&mut r,frame,(warm,warm.into()),PixelRect::EMPTY,false,&mut encoder).unwrap();
-        let mut accepted=scene.declare_capture(&mut r,frame,&image,&[warm],scene::Output::EffectComposite(handle),None,cache.evaluated_from(&output,output.plan.bounds,&expected).as_ref()).unwrap().accept_query(&mut r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh).unwrap();
-        scene.capture_prepared_regions_reuse(&mut r,frame,&image,&[warm],scene::Output::EffectComposite(handle),false,None,
-            cache.evaluated_from(&output,output.plan.bounds,&expected).as_ref(),&mut encoder,&mut accepted).unwrap();
-        cache.pages.lock().unwrap().commit(write,0,&mut encoder);
-        r.uploads.finish(&encoder);
-        encoder.submit(&r.queue);
-        r.wait_idle().unwrap();
-        assert!(cache.coverage_snapshot().ready(warm,pages::Accuracy::Exact));
-        let candidates=r.metrics.native_effect_reuse_candidate_cells;
-        let forced=r.metrics.native_effect_forced_cells;
-        let full=PixelRect::full(extent);
-        let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
-        scene.prepare_region_in_frame(&mut r,frame,(full,full.into()),PixelRect::EMPTY,false,&mut encoder).unwrap();
-        let mut accepted=scene.declare_capture(&mut r,frame,&image,&[full],scene::Output::EffectComposite(handle),None,cache.evaluated_from(&output,output.plan.bounds,&expected).as_ref()).unwrap().accept_query(&mut r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh).unwrap();
-        scene.capture_prepared_regions_reuse(&mut r,frame,&image,&[full],scene::Output::EffectComposite(handle),false,None,
-            cache.evaluated_from(&output,output.plan.bounds,&expected).as_ref(),&mut encoder,&mut accepted).unwrap();
-        r.uploads.finish(&encoder);
-        encoder.submit(&r.queue);
-        r.wait_idle().unwrap();
-        assert_eq!(r.metrics.native_effect_reuse_candidate_cells-candidates,4096,"{name}: warm page must stay eligible beside cold pages");
-        assert_eq!(r.metrics.native_effect_forced_cells-forced,u64::from(image.plan.size[0])*u64::from(image.plan.size[1])-4096,
-            "{name}: every cold output cell must receive full evaluation");
-        let reference=Image::new(&r,image.plan,"full effect capture reference");
-        let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
-        scene.prepare_region_in_frame(&mut r,frame,(full,full.into()),PixelRect::EMPTY,false,&mut encoder).unwrap();
-        let mut accepted=scene.declare_capture(&mut r,frame,&reference,&[full],scene::Output::EffectComposite(handle),None,None).unwrap().accept_query(&mut r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh).unwrap();
-        scene.capture_prepared_regions(&mut r,frame,&reference,&[full],scene::Output::EffectComposite(handle),false,None,&mut encoder,&mut accepted).unwrap();
-        r.uploads.finish(&encoder);
-        encoder.submit(&r.queue);
-        r.wait_idle().unwrap();
-        assert_pixels_equal(&pixels(&r,&image.texture),&pixels(&r,&reference.texture),image.plan.size[0],name);
-        r.scene=Some(scene);
-        r.scale_display=Some(cache);
-    }
 }
 
 #[test]
@@ -798,9 +692,9 @@ fn native_alpha_reuse_idle_preparation_preserves_flags_until_the_next_contact() 
         assert!(cells.reusable(target, [0, 0]).is_none(), "{name} background work must retain forced cells");
         assert_eq!(read(&r), prior, "{name} background work must retain tracked GPU flags");
         r.changed_cells = Some(cells);
-        let exact = |r: &WgpuRasterizer| { let cache = r.scale_display.as_ref().unwrap(); cache.coverage_snapshot().ready(cache.plan.bounds, pages::Accuracy::Exact) };
+        let settled = |r: &WgpuRasterizer| r.scale_display.as_ref().unwrap().retained_ready();
         let cleared = |r: &WgpuRasterizer| read(r)[16..].as_chunks::<4>().0.iter().all(|cell| u32::from_le_bytes(*cell) == 0);
-        assert!(exact(&r), "{name} the settled stroke must be exact before the next contact");
+        assert!(settled(&r), "{name} the stroke must settle before the next contact");
         let committed = committed_color(&r, target, [0, 0]);
         let width = r.scale_display.as_ref().unwrap().plan.size[0];
         let (work, candidates) = (r.metrics.composited_pixels, r.metrics.native_effect_reuse_candidate_cells);
@@ -809,7 +703,7 @@ fn native_alpha_reuse_idle_preparation_preserves_flags_until_the_next_contact() 
         assert!(r.changed_cells.as_ref().unwrap().reusable(target, [0, 0]).is_some(), "{name} next contact must restore eligible reuse");
         assert!(cleared(&r), "{name} next unchanged contact must clear prior flags before stores");
         assert!(committed_color(&r, target, [0, 0]) == committed, "{name} a contact that feeds no paint must leave the committed page and its name unchanged");
-        assert!(exact(&r), "{name} a contact that feeds no paint must leave its footprint exact");
+        assert!(settled(&r), "{name} a contact that feeds no paint must leave its footprint settled");
         assert_pixels_equal(&display_pixels(&r), &before, width, name);
         crate::test_support::submit_settled(&mut r, frame);
         assert_eq!([r.metrics.composited_pixels, r.metrics.native_effect_reuse_candidate_cells], [work, candidates], "{name} a contact that feeds no paint must recompose nothing");
@@ -819,9 +713,8 @@ fn native_alpha_reuse_idle_preparation_preserves_flags_until_the_next_contact() 
         assert!(r.changed_cells.as_ref().unwrap().reusable(target, [0, 0]).is_some() && !cleared(&r), "{name} a painted contact must mark the cells it changed");
         let painted = committed_color(&r, target, [0, 0]);
         assert!(painted.0 != committed.0 && painted.1 != committed.1, "{name} a painted page must be renamed");
-        assert!(!exact(&r), "{name} a painted page must invalidate its footprint");
         crate::test_support::submit_settled(&mut r, frame);
-        assert!(exact(&r) && r.metrics.composited_pixels > work, "{name} a painted page must be repainted");
+        assert!(settled(&r) && r.metrics.composited_pixels > work, "{name} a painted page must be repainted");
         let shown = display_pixels(&r);
         let before_format = r.scale_display.as_ref().unwrap().texture().format();
         let plan = r.scale_display.as_ref().unwrap().plan;

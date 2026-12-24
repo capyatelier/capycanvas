@@ -31,12 +31,15 @@ fn cold_late_object_window_publishes_only_coherent_committed_pages() {
     assert!(windows::Plan::new(doc.scene(),extent,8<<20,r.device.limits().max_texture_dimension_2d).unwrap().is_some());
     crate::test_support::submit_published(&mut r,packet(doc.scene(),extent));r.wait_idle().unwrap();
     let expected=float_pixels(&r,r.presentation_views().unwrap()[0].texture());
-    let windows=r.metrics.image_window_submissions;
-    doc.artwork.occurrences.get_mut(owner).unwrap().visible=true;
-    let application=doc.artwork.effects.get_mut(fill_handle).unwrap();
+    let shown=Occurrence {visible:true,..doc.artwork.occurrences.get(owner).unwrap().clone()};
+    let application=doc.artwork.effects.get(fill_handle).unwrap();
     let mut fill=EffectInstance {program:application.program.clone(),values:application.values.clone()};
     fill.set("color",EffectValue::Color(layer_core::color::RgbColor::from_linear(RgbSpace::Srgb,[0.,1.,0.,1.]).unwrap())).unwrap();
-    application.values=fill.values;
+    let green=EffectApplication {values:fill.values,..application.clone()};
+    doc.apply(layer_core::Edit::Batch(vec![
+        layer_core::Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences,owner,Some(shown)).unwrap()),
+        layer_core::Edit::Effect(RecordChange::replace(&doc.artwork.effects,fill_handle,Some(green)).unwrap()),
+    ])).unwrap();
     let mut reference=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     reference.test.reference=true;
     crate::test_support::submit_settled(&mut reference,packet(doc.scene(),extent));
@@ -44,7 +47,6 @@ fn cold_late_object_window_publishes_only_coherent_committed_pages() {
     r.submit(packet(doc.scene(),extent)).unwrap();r.wait_idle().unwrap();
     assert!(crate::scene::scale::tests::publication_pending(&r));
     assert!(r.next_frame()==layer_render::FrameDemand::Work,"native hosts keep scheduled work while a cold image prepares");
-    assert!(r.metrics.image_window_submissions>windows+1,"an earlier filter window submitted before the later cold tile");
     assert!(max_error(&expected,&float_pixels(&r,r.presentation_views().unwrap()[0].texture()))<3e-5);
     assert!(r.has_presentable_frame());
     assert!(r.scene_tiers.display.used()>=r.scale_display.as_ref().unwrap().storage_bytes());

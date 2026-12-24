@@ -462,25 +462,6 @@ fn native_pointwise_alpha(program: &layer_core::EffectProgram) -> bool {
         && !program.image_boundary() && program.auxiliary.is_none()
 }
 
-#[cfg(test)]
-fn page_regions(pages: impl IntoIterator<Item = [u32; 2]>, bounds: PixelRect) -> Vec<PixelRect> {
-    let mut columns: Vec<PixelRect> = Vec::new();
-    for page in pages.into_iter().collect::<BTreeSet<_>>() {
-        let region = page_rect(page).intersect(bounds);
-        if region.is_empty() { continue; }
-        if let Some(last) = columns.last_mut().filter(|r| r.min_x() == region.min_x() && r.max_y() == region.min_y()) {
-            *last = last.union(region);
-        } else { columns.push(region); }
-    }
-    let mut regions: Vec<PixelRect> = Vec::new();
-    for column in columns {
-        if let Some(last) = regions.last_mut().filter(|r| r.min_y() == column.min_y() && r.max_y() == column.max_y() && r.max_x() == column.min_x()) {
-            *last = last.union(column);
-        } else { regions.push(column); }
-    }
-    regions
-}
-
 /// The pixels of the levels that `required` document pixels need, and the
 /// part of them a finer cache still covers.
 fn local_damage(required: &[DocRect], covered: PixelRect, frame: SourceFrame, extent: [u32; 2], level: u32, output_level: i32, moving: bool) -> (Damage, PixelRect) {

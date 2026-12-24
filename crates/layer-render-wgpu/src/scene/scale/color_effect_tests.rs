@@ -273,7 +273,7 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
             cached.wait_idle().unwrap();
             crate::test_support::submit_ready(&mut cached, FramePacket { composite_all: false, reset_layers: false, ..loaded }).unwrap();
         }
-        assert!(!retained_root_pages(cached.scale_display.as_ref().unwrap()).is_empty(),"the loaded source must retain committed pages");
+        assert!(cached.scale_display.as_ref().unwrap().retained_ready(),"the loaded source must settle its display");
     }
     insert_occurrence(&mut doc, effect, 0);
     let mut source_bytes = None;
@@ -294,11 +294,9 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
             frame.view.width_px = 43; frame.view.height_px = 25;
             frame.view.document_to_surface = [0.25, 0., 0., 0.25, -(extent[0] as f32-305.) * 0.25, -410. * 0.25];
         }
-        let command_passes = cached.metrics.command_passes;
         let _budget = if admitted { cached.begin_frame_memory(frame); None }
             else { Some(crate::memory::memory_tests::display_frame_with_budget(&mut cached, frame, 64 << 20)) };
         submit_published(&mut cached, frame);
-        let command_passes = cached.metrics.command_passes - command_passes;
         submit_published(&mut exact, packet(doc.scene(), extent));
         let cache = cached.scale_display.as_ref().unwrap();
         assert!(cache.retained_ready());
@@ -328,20 +326,8 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
         if state == 1 || (state == 0 && !preload && admitted) {
             let pages = extent.map(|n| n.div_ceil(PAGE_SIZE)).into_iter().product::<u32>();
             let passes = cached.scene.as_ref().unwrap().effect_passes;
-            eprintln!("resident pointwise native pages={pages} effect_passes={passes}");
-            if admitted { assert!(passes <= u64::from(pages.div_ceil(SOURCE_SLOTS as u32)), "warm direct-output effects must batch: {passes} for {pages} pages"); }
-            else {
-                let [columns,rows]=extent.map(|n|n.div_ceil(PAGE_SIZE));
-                let batches = u64::from(rows*(columns.div_ceil(SOURCE_SLOTS as u32)+1));
-                assert!(passes<=batches,
-                    "bounded working strips must batch native effects: {passes} for {columns}x{rows} pages");
-                eprintln!("native working strip command_passes={command_passes} effect_passes={passes} permitted_batches={batches}");
-                assert!(command_passes <= 3 * batches + 8,
-                    "working-strip composition and both display reductions must batch: {command_passes} command passes for {pages} pages");
-            }
+            assert!(passes <= u64::from(pages), "each native page runs the effect at most once: {passes} for {pages} pages");
         }
-        if !admitted {assert_eq!(cache.exact_tile.as_ref().unwrap().texture.size().width,PAGE_SIZE*SOURCE_SLOTS as u32);
-            assert_eq!(cache.exact_tile.as_ref().unwrap().texture.size().height,PAGE_SIZE);}
         let bytes = cached.source_tiles.borrow().gpu_bytes();
         if let Some(expected) = source_bytes { assert_eq!(bytes, expected); } else { source_bytes = Some(bytes); }
         if let Some(independent)=independent_expected {

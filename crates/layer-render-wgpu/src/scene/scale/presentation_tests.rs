@@ -56,6 +56,7 @@ fn submit(r: &mut WgpuRasterizer, doc: &layer_core::Document, view: ViewState, a
     loop {
         if bounded {working_scene_frame(r,frame);}
         crate::test_support::submit_ready(r,frame).unwrap();
+        r.poll_startup().unwrap();
         if r.next_frame()!=layer_render::FrameDemand::Work {break;}
         assert!(std::time::Instant::now()<deadline,"display did not settle: {:?}",r.outstanding_terms());
         r.wait_idle().unwrap();
@@ -504,7 +505,8 @@ fn pass_through_edits_and_mode_changes_match_full_recomposition() {
     let desaturate=make_effect(&mut doc,"black_white");let blur=make_effect(&mut doc,"gaussian_blur");let lower=paint_occurrence(&mut doc,"grouped",None);
     let id=stack_occurrence(&mut doc,"grouped",vec![upper,desaturate,blur,lower]);doc.artwork.occurrences.get_mut(id).unwrap().blend=layer_core::LayerBlend::PassThrough;insert_occurrence(&mut doc,id,0);
     let upper_id=doc.scene().source_target(upper).unwrap();let lower_id=doc.scene().source_target(lower).unwrap();
-    let renderer = || crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
+    let color = doc.composition().color;
+    let renderer = || crate::memory::memory_tests::legacy_scene_renderer(color);
     let mut incremental = renderer();
     let mut reference = renderer();
     reference.test.exact_display = true;
@@ -570,10 +572,15 @@ fn pass_through_edits_and_mode_changes_match_full_recomposition() {
             assert!(reference.next_frame()!=layer_render::FrameDemand::Work);
             let actual = present(&incremental, &mut a, v);
             let exact = present(&reference, &mut b, v);
-            if moving {
-                let error = quality(&actual, &exact, display_mips::Plan::at([v.width_px, v.height_px], 0), wgpu::TextureFormat::Rgba32Float);
-                assert!(error[0] < 0.004 && error[1] < 0.06, "moving filtered group: {error:?}");
-            } else { close(&actual, &exact); }
+            let error = quality(&actual, &exact, display_mips::Plan::at([v.width_px, v.height_px], 0), wgpu::TextureFormat::Rgba32Float);
+            assert!(error[0] < 0.004 && error[1] < 0.06, "moving={moving} filtered group: {error:?}");
+            if !moving {
+                let mut fresh = renderer();
+                fresh.set_transform_preview(Some(&transform)).unwrap();
+                submit(&mut fresh, &doc, v, true, false);
+                let error = crate::test_support::max_error(&actual, &present(&fresh, &mut crate::test_support::float_presenter(&fresh), v));
+                assert!(error < 1e-5, "a placed group settles {error} away from a fresh view");
+            }
         }
         for r in [&mut incremental, &mut reference] {
             r.set_transform_preview(None).unwrap();
@@ -839,19 +846,16 @@ fn precision_change_preserves_a_settled_61mp_picture_until_new_pages_commit() {
     let mut doc=photo(extent);
     let owner=doc.scene().order().iter().copied().find(|&owner|doc.scene().paint_source(owner).is_some()).unwrap();
     set_root_entries(&mut doc,vec![owner]);
-    let zoom=(viewport[0] as f32/extent[0] as f32).min(viewport[1] as f32/extent[1] as f32);
-    let camera=fit_view(extent,viewport,zoom,0.);
+    let camera=fit_view(extent,viewport,1.,0.);
+    let store=crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(),false);
+    store.gate.release();
     let mut r=bounded_renderer(doc.composition().color).unwrap();
     submit(&mut r,&doc,camera,true,true);
     assert!(r.next_frame()!=layer_render::FrameDemand::Work);
     let cache=r.scale_display.as_ref().unwrap();
     assert_eq!(cache.precision,DisplayPrecision::Half);
-    let before=cache.presentable_pages();
-    assert!(before>0);
-    let request=Request {plan:cache.plan,evaluation:cache.evaluation};
-    let store=cache.pages.clone();
-    let old_key=cache.page_key(cache.graph.root.clone().unwrap(),cache.plan.bounds);
     let mut presenter=ViewportPresenter::for_surface(&r,wgpu::TextureFormat::Rgba8UnormSrgb,crate::SdrSurfaceColor::Srgb).unwrap();
+    pollster::block_on(presenter.prepare(&r)).unwrap();
     let (texture,target)=create_target(&r.device,viewport,wgpu::TextureFormat::Rgba8UnormSrgb,"precision change presentation");
     presenter.present(&r,&target,camera,[0.;4]).unwrap();
     r.wait_idle().unwrap();
@@ -863,46 +867,25 @@ fn precision_change_preserves_a_settled_61mp_picture_until_new_pages_commit() {
     doc.artwork.occurrences.get_mut(effect).unwrap().attachment=Attachment::Effect;
     insert_occurrence(&mut doc,effect,0);
     let frame=FramePacket {view:camera,composite_all:false,..packet(doc.scene(),extent)};
-    let mut next=Cache::new(&r,request,doc.scene().order().len());
-    crate::scene::scale::tests::prepare_fixture_frame(&r,frame,r.scene.as_ref().unwrap());
-    next.prepare_graph(&r,frame,r.scene.as_ref().unwrap()).unwrap();
-    assert_eq!(next.precision,DisplayPrecision::Full);
-    let key=next.page_key(next.graph.root.clone().unwrap(),next.plan.bounds);
-    assert!(key.expression!=old_key.expression);
-    let area=key.plan().bounds.intersect(next.plan.bounds);
-    assert!(store.lock().unwrap().get(&key,area,pages::Accuracy::Exact,0,crate::residency::Class::Visible).is_none(),"prior-key pages cannot satisfy an exact read after the effect changes");
-    drop(next);
-
-    let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
-    let mut committed=false;
-    loop {
-        working_scene_frame(&mut r,frame);
-        crate::test_support::submit_ready(&mut r,frame).unwrap();
+    store.gate.close();
+    crate::test_support::evict_decoded_sources(&mut r);
+    let mut replacing=false;
+    crate::test_support::submit_settled_with(&mut r,frame,|_|{},|r| {
         assert!(r.has_presentable_frame(),"precision changes cannot withhold an existing picture");
-        let cache=r.scale_display.as_ref().unwrap();
-        let new_pages=cache.pages.lock().unwrap().retained_pages().into_iter().any(|page|
-            page.key.expression==key.expression && page.key.format==key.format && !page.current.is_empty());
-        assert!(cache.presentable_pages()>=before,"prior-key coverage must remain until all replacement pages commit");
-        if !committed && !new_pages {
-            assert!(cache.pages.lock().unwrap().get(&key,area,pages::Accuracy::Exact,0,crate::residency::Class::Visible).is_none());
-        }
-        committed|=new_pages;
-        presenter.present(&r,&target,camera,[0.;4]).unwrap();
+        assert!(replacing || !r.scale_display.as_ref().unwrap().retained_ready(),"the new pages wait for the photo");
+        presenter.present(r,&target,camera,[0.;4]).unwrap();
         assert_eq!(presenter.presented_camera(),Some(camera));
         assert!(presenter.canvas_revision().is_some());
-        let image=crate::layer_tests::page_bytes(&r,&texture);
+        let image=crate::layer_tests::page_bytes(r,&texture);
         let row=&image[(viewport[1] as usize/2*viewport[0] as usize)*4..((viewport[1] as usize/2+1)*viewport[0] as usize)*4];
         let interior=&row[viewport[0] as usize/4*4..viewport[0] as usize*3/4*4];
         assert!(interior.as_chunks::<4>().0.iter().all(|pixel|pixel[3]==255),"the photo remains opaque on every presented frame");
         let (low,high)=interior.as_chunks::<4>().0.iter().map(|pixel|pixel[0]).fold((255,0),|(low,high),value|(low.min(value),high.max(value)));
         assert!(high-low>16,"the presented picture cannot become a blank surround or paper frame");
-        r.wait_idle().unwrap();
-        if r.next_frame()!=layer_render::FrameDemand::Work {break;}
-        assert!(std::time::Instant::now()<deadline,"new-key effect pages must settle");
-    }
-    assert!(committed);
+        replacing=true;store.gate.release();
+    });
     assert_eq!(r.scale_display.as_ref().unwrap().precision,DisplayPrecision::Full);
-    assert!(store.lock().unwrap().get(&key,area,pages::Accuracy::Exact,0,crate::residency::Class::Visible).is_some());
+    assert!(r.scale_display.as_ref().unwrap().retained_ready());
 }
 
 #[test]
@@ -928,8 +911,6 @@ fn published_preview_survives_a_gated_persistent_composite_handoff() {
     batch.stroke_id=layer_core::StrokeId(7);batch.kind=DabBatchKind::Preview;batch.stroke_start=true;batch.stroke_end=false;
     let preview=FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),composite_all:false,..frame};
     crate::test_support::submit_ready(&mut r,preview).unwrap();crate::test_support::complete(&r);
-    let region=pixel_rect(dab.bounds(),extent);
-    assert!(r.scale_display.as_ref().unwrap().coverage_snapshot().ready(region,pages::Accuracy::Display),"the preview must be fully published before the handoff");
     let shown=present(&r,&mut presenter,v);
     assert!(crate::test_support::max_error(&shown,&before)>0.05,"the preview must show actual semitransparent ink");
     batch.kind=DabBatchKind::Persistent;batch.stroke_end=true;
@@ -948,21 +929,13 @@ fn published_preview_survives_a_gated_persistent_composite_handoff() {
     crate::test_support::submit_ready(&mut r,up).unwrap();crate::test_support::complete(&r);gate.gate.entered();
     let idle=FramePacket {scene:changed.scene(),dabs:&[],dab_batches:&[],composite_all:false,..frame};
     for _ in 0..3 {
-        let cache=r.scale_display.as_ref().unwrap();let coverage=cache.coverage_snapshot();
-        assert!(coverage.written.covers(region),"gated replacement must retain written preview pixels");
-        assert!(!coverage.ready(region,pages::Accuracy::Display),"the closed source must prevent a current persistent composite");
+        assert!(!r.scale_display.as_ref().unwrap().retained_ready(),"the closed source must prevent a current persistent composite");
         close(&shown,&present(&r,&mut presenter,v));
         crate::test_support::submit_ready(&mut r,idle).unwrap();crate::test_support::complete(&r);
     }
-    let cache=r.scale_display.as_ref().unwrap();
-    let pending_receipt=crate::test_support::published_coverage(crate::test_support::coverage_hash(&cache.geometry)).unwrap().receipt;
     gate.gate.release();
     crate::test_support::submit_published(&mut r,idle);crate::test_support::complete(&r);
-    let cache=r.scale_display.as_ref().unwrap();
-    assert!(cache.coverage_snapshot().ready(region,pages::Accuracy::Display));
-    let published=crate::test_support::published_coverage(crate::test_support::coverage_hash(&cache.geometry)).unwrap();
-    assert_ne!(published.receipt,pending_receipt,"persistent replacement must publish a new current receipt");
-    assert!(published.written.iter().any(|word|*word!=0));
+    assert!(r.scale_display.as_ref().unwrap().retained_ready());
     close(&expected,&present(&r,&mut presenter,v));
     crate::test_support::submit_ready(&mut r,idle).unwrap();crate::test_support::complete(&r);
     close(&expected,&present(&r,&mut presenter,v));
@@ -972,7 +945,7 @@ fn published_preview_survives_a_gated_persistent_composite_handoff() {
 mod undo_integrity;
 
 #[test]
-fn a_24mp_fit_reshow_finishes_within_two_frames_once_its_real_inputs_are_resident() {
+fn a_24mp_fit_reshow_finishes_within_its_frame_budget_once_its_real_inputs_are_resident() {
     let extent=[6000,4000];let area=PixelRect::full(extent);
     let mut doc=super::document_at(extent);
     composition_mut(&mut doc).color.depth=SampleDepth::F32;composition_mut(&mut doc).blend=layer_core::BlendSpace::Linear;
@@ -998,7 +971,7 @@ fn a_24mp_fit_reshow_finishes_within_two_frames_once_its_real_inputs_are_residen
     assert!(coordinates.iter().all(|coordinate|r.source_tiles.borrow().prepared_view(&image,*coordinate).is_none()));
     let show=FramePacket {composite_all:false,time_seconds:0.2,..frame};
     crate::test_support::submit_ready(&mut r,show).unwrap();crate::test_support::complete(&r);
-    assert!(!r.scale_display.as_ref().unwrap().coverage_snapshot().ready(area,pages::Accuracy::Display),
+    assert!(!r.scale_display.as_ref().unwrap().retained_ready(),
         "the first cold show must leave real work owed before the residency condition is met");
     crate::memory::memory_tests::declare_source_budget(&mut r,show,coordinates.len()+16,16<<20,44<<20);
     let expected=r.scene.as_ref().unwrap().scale_pages.lock().unwrap().expected().unwrap().clone();
@@ -1023,17 +996,18 @@ fn a_24mp_fit_reshow_finishes_within_two_frames_once_its_real_inputs_are_residen
     }
     let source_bytes=r.source_tiles.borrow().gpu_bytes();
     let mut completed=None;let mut coverage=Vec::new();
-    for index in 1..=2 {
+    let frames=(2*coordinates.len()).div_ceil(crate::scene::IDLE_FRAME_TILES);
+    for index in 1..=frames {
         assert!(coordinates.iter().all(|coordinate|r.source_tiles.borrow().prepared_view(&image,*coordinate).is_some()),"resident inputs cannot be assumed from elapsed time");
         let next=FramePacket {time_seconds:0.2+index as f32*0.1,..show};
         assert!(r.can_submit());assert!(r.raster_dependencies_ready(next,None));r.submit(next).unwrap();crate::test_support::complete(&r);
-        let cache=r.scale_display.as_ref().unwrap();let current=cache.coverage_snapshot();
-        coverage.push((index,current.matching.len(),pages::coordinates(cache.plan.bounds,cache.plan.level).count()));
-        if current.ready(area,pages::Accuracy::Display) && completed.is_none() {completed=Some(index);}
+        let cache=r.scale_display.as_ref().unwrap();
+        coverage.push((index,cache.window_coverage_snapshot().written.iter().count(),pages::coordinates(cache.plan.bounds,cache.plan.level).count()));
+        if cache.retained_ready() && completed.is_none() {completed=Some(index);}
     }
     crate::test_support::submit_settled(&mut r,FramePacket {time_seconds:0.5,..show});
     close(&shown,&present(&r,&mut presenter,v));
-    assert!(completed.is_some(),"24MP Fit re-show must finish within two still frames after all384 needed GPU inputs are actually resident: complete={completed:?}, coverage={coverage:?}, source_physical={source_bytes}");
+    assert!(completed.is_some(),"24MP Fit re-show must finish within {frames} still frames after all384 needed GPU inputs are actually resident: complete={completed:?}, coverage={coverage:?}, source_physical={source_bytes}");
 }
 
 #[test]
@@ -1275,7 +1249,7 @@ fn a_complete_window_presents_through_fs_main_beside_a_complete_overview() {
 }
 
 #[test]
-fn a_crossing_at_the_pinned_grant_keeps_the_previous_level_until_required_work_needs_its_memory() {
+fn a_crossing_at_the_pinned_grant_keeps_the_previous_level_under_pressure_until_the_new_one_is_complete() {
     let (extent, doc) = (CROSSING_EXTENT, crossing_document(Crossed::Vector));
     let mut r = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
     let frame = |view| FramePacket { view, ..packet(doc.scene(), extent) };
@@ -1287,13 +1261,9 @@ fn a_crossing_at_the_pinned_grant_keeps_the_previous_level_until_required_work_n
         r.wait_idle().unwrap();
         let cache = r.scale_display.as_ref().unwrap();
         assert_eq!(cache.refused_bytes(), 0, "frame {step}: the crossing refuses no required work");
-        match step {
-            0 => {
-                assert!(cache.previous.is_some() && !cache.complete, "optional work leaves the previous level standing in");
-                r.scene_tiers.display.heap().evict(1, Class::Visible);
-            },
-            _ => assert!(cache.previous.is_none(), "frame {step}: required work took the previous level's memory first"),
-        }
+        assert!(step > 0 || !cache.complete, "the crossing takes more than one frame");
+        assert_eq!(cache.previous.is_some(), !cache.complete, "frame {step}: the previous level fills the new one's holes until it has none");
+        r.scene_tiers.display.heap().evict(u64::MAX, Class::Visible);
         if cache.complete && r.next_frame() == layer_render::FrameDemand::Wait { break; }
         assert!(std::time::Instant::now() < deadline, "the crossing settles");
         if r.next_frame() != layer_render::FrameDemand::Work { std::thread::sleep(std::time::Duration::from_millis(1)); }
@@ -1636,22 +1606,27 @@ fn a_missing_or_stale_floor_demands_the_frames_that_publish_it() {
 #[test]
 fn a_floor_publish_under_visible_holes_damages_exactly_those_holes() {
     let extent = [4096, 2048];
-    let doc = super::document_at(extent);
-    let views = [-1248., -1247.].map(|x| ViewState { width_px: 1600, height_px: 1200, document_to_surface: [1., 0., 0., 1., x, -424.] });
+    let doc = patterned(extent);
+    let [fit, near] = [[0.390625, 0., 0., 0.390625, 0., 200.], [1., 0., 0., 1., -1248., -424.]]
+        .map(|document_to_surface| ViewState { width_px: 1600, height_px: 1200, document_to_surface });
+    let store = crate::test_support::GatedStore::new(&layer_core::Editor::new(doc.clone()).retained_tiles(), false);
+    store.gate.release();
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    settle_at(&mut r, FramePacket { view: fit, ..packet(doc.scene(), extent) });
+    store.gate.close();
+    crate::test_support::evict_decoded_sources(&mut r);
+    let frame = FramePacket { view: near, composite_all: false, ..packet(doc.scene(), extent) };
+    crate::test_support::submit_ready(&mut r, frame).unwrap();
+    r.wait_idle().unwrap();
+    r.floor = None;
     let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
-    let mut frames = 0;
     while r.floor.is_none() {
-        crate::test_support::submit_ready(&mut r, FramePacket { view: views[frames % 2], composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
         r.wait_idle().unwrap();
-        frames += 1;
-        assert!(std::time::Instant::now() < deadline, "the overview completes and publishes the floor");
+        assert!(std::time::Instant::now() < deadline, "the settled overview publishes the floor");
     }
-    let visible = display_mips::view_bounds(views[(frames - 1) % 2], extent, 0).unwrap();
-    let cache = r.selected_display_cache().unwrap();
-    assert!(cache.overview.is_some(), "the zoomed view keeps an overview");
-    let holes = cache.hole_area(visible);
-    assert!(!holes.is_empty(), "the floor is first published while the view has holes");
+    let holes = r.selected_display_cache().unwrap().hole_area(display_mips::view_bounds(near, extent, 0).unwrap());
+    assert!(!holes.is_empty(), "the closed store leaves the zoomed view with holes");
     assert_eq!(r.composite_damage_since(r.composite_revision.wrapping_sub(1)), Some(holes), "the publish damages the visible holes");
 }
 

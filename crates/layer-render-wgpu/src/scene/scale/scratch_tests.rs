@@ -71,7 +71,8 @@ fn scratch_cap_and_idle_trim_preserve_leased_pages_and_format_reuse() {
 
 #[test]
 fn display_scratch_rejects_an_unadmitted_image_before_allocation() {
-    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let r = crate::memory::memory_tests::renderer(Default::default(),
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() }).unwrap();
     let doc = Document::new(PortableId::random(), 512, 512, layer_core::DocumentNames {paint:"Paint".into(),paper:"Paper".into()});
     let frame = packet(doc.scene(), [512;2]);
     let plan = display_mips::Plan::at([512;2], 0);
@@ -123,34 +124,31 @@ fn raster_only_native_stack_resumes_after_scratch_cap_deferral() {
     r.test.reference = true;
     let frame = packet(doc.scene(), extent);
     crate::test_support::submit_settled(&mut r, frame);
-    let expected = pixels(&r, crate::test_support::document_texture(&r));
+    let before = pixels(&r, crate::test_support::document_texture(&r));
     assert!(matches!(r.scale_display.as_ref().unwrap().evaluation, Evaluation::Native));
     drop(r.scene.as_mut().unwrap().trim_scratch(0));
     assert!(r.scene.as_ref().unwrap().pool.is_empty());
-    let committed = r.scale_display.as_ref().unwrap().pages.lock().unwrap().retained_pages();
-    let committed_pixels: Vec<_> = committed.iter().map(|page| pixels(&r, &page.texture)).collect();
+    drop(r.scale_display.as_mut().unwrap().trim_scratch(true));
     let gpu = r.scene_tiers.gpu.clone();
     gpu.update_limit(gpu.used());
+    edit_occurrence(&mut doc, 0, |layer| layer.opacity = 0.5);
+    let frame = FramePacket {composite_all:false, ..packet(doc.scene(), extent)};
     r.submit(frame).unwrap();
     assert!(crate::scene::scale::tests::publication_pending(&r), "the raster-only stack must hit the scratch byte cap");
-    let pending = r.scale_display.as_ref().unwrap().pages.lock().unwrap().retained_pages();
-    assert_eq!(pending.len(), committed.len());
-    for ((before, after), expected) in committed.iter().zip(&pending).zip(committed_pixels) {
-        assert!(before.key == after.key);
-        assert_eq!(before.written, after.written);
-        assert_eq!(before.current, after.current);
-        assert_eq!(before.exact, after.exact);
-        assert_eq!(pixels(&r, &after.texture), expected);
-    }
-    assert!(matches!(r.scale_display.as_ref().unwrap().evaluation, Evaluation::Native));
+    assert!(r.has_presentable_frame());
+    assert_eq!(pixels(&r, crate::test_support::document_texture(&r)), before, "the refused edit leaves the shown picture alone");
     let scene = r.scene.as_ref().unwrap();
     assert!(scene.used.iter().all(|usage| !usage.occupied()));
     assert!(scene.jobs.is_empty());
     r.wait_idle().unwrap();
     gpu.update_limit(u64::MAX);
-    crate::test_support::submit_settled(&mut r, FramePacket {composite_all:false, ..frame});
+    crate::test_support::submit_settled(&mut r, frame);
     assert!(!crate::scene::scale::tests::publication_pending(&r));
-    assert!(r.has_presentable_frame());
+    let mut fresh = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    fresh.test.reference = true;
+    crate::test_support::submit_settled(&mut fresh, packet(doc.scene(), extent));
+    let expected = pixels(&fresh, crate::test_support::document_texture(&fresh));
+    assert_ne!(expected, before);
     assert_eq!(pixels(&r, crate::test_support::document_texture(&r)), expected);
 }
 
