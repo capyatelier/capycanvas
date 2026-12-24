@@ -86,11 +86,11 @@ pub(crate) fn panel_identity_matches(state:&UiState,panel:&PanelConfig,prev:&Pan
     panel_identity(state,panel)==*prev
 }
 pub(crate) fn affects_any_panel(regions: u32) -> bool {
-    regions & (regions::BRUSH | regions::DOCUMENT | regions::COMMANDS | regions::HISTOGRAM) != 0
+    regions & (regions::BRUSH | regions::DOCUMENT | regions::COMMANDS | regions::HISTOGRAM | regions::SETTINGS) != 0
 }
 
 pub(crate) fn panel_affected_by(panel: Panel, regions: u32) -> bool {
-    match panel {
+    regions & regions::SETTINGS != 0 || match panel {
         Panel::Brushes | Panel::BrushSets | Panel::SculptSets | Panel::Tools | Panel::ToolSettings => {
             regions & regions::BRUSH != 0
         }

@@ -9098,7 +9098,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             presentation_wake = self.state.palette != palette;
             self.state.palette = palette;
         }
-        if regions & (regions::LAYOUT|regions::CUSTOMIZATION|regions::SETTINGS) == 0
+        if regions & (regions::LAYOUT|regions::CUSTOMIZATION) == 0
             && self.panel_measurements.context.is_some()
             && self.panel_identities_changed(regions)
         {

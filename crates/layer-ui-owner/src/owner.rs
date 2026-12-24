@@ -7402,6 +7402,27 @@ mod tests {
     }
 
     #[test]
+    fn panel_tabs_keep_their_names_when_the_theme_or_language_changes() {
+        use layer_ui::{PreferenceAction, PreferenceId, PreferenceValue, Theme};
+        let mut owner = super::fixture::OwnerFixture::new([1440, 900]);
+        owner.settle(32);
+        let named = |owner: &super::fixture::OwnerFixture| owner.runtime().snapshot.layout_input.resolve([1440., 900.]).groups.iter()
+            .map(|group| (group.panels.clone(), group.tab_presentations.iter().map(|tab| tab.show_name).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let first = named(&owner);
+        assert!(first.iter().any(|(_, names)| names.contains(&true)), "the desktop layout shows tab names: {first:?}");
+        for action in [
+            UiAction::SetTheme { theme: Some(Theme::Dark) },
+            UiAction::SetTheme { theme: Some(Theme::Light) },
+            UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(2) } },
+        ] {
+            let change = format!("{action:?}");
+            owner.dispatch(action);
+            owner.settle(32);
+            assert_eq!(named(&owner), first, "after {change}");
+        }
+    }
+
+    #[test]
     fn a_failed_settings_save_raises_a_notice_and_leaves_the_canvas_live() {
         use layer_ui::Theme;
         let (dir, roots, mut owner) = settings_fixture();
