@@ -3,7 +3,7 @@ use crate::stamp_presets::{flow, pressure, size, speed};
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 42] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 43] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -39,6 +39,7 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 42] = [
     DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::LeanOilWash,
+    DefaultBrushPreset::Eraser,
     DefaultBrushPreset::BlockEraser,
     DefaultBrushPreset::HardEraser,
     DefaultBrushPreset::PermanentFineMarker,

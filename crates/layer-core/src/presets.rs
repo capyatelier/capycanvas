@@ -265,6 +265,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             flow: 1.0,
             spacing: 0.08,
             seed: 0x4552_4153,
+            contact: Some(BrushContact::default()),
+            rendering: BrushRendering {
+                accumulation: BrushAccumulation::Uniform,
+                ..BrushRendering::default()
+            },
             ..BrushSnapshot::default()
         }),
         DefaultBrushPreset::HardEraser => in_own_frame(|| BrushSnapshot {
@@ -907,7 +912,7 @@ pub(crate) fn in_own_frame(build: impl FnOnce() -> BrushSnapshot) -> BrushSnapsh
 }
 
 pub fn stamp_baseline(preset: DefaultBrushPreset) -> Option<BrushSnapshot> {
-    (preset == DefaultBrushPreset::HardEraser)
+    matches!(preset, DefaultBrushPreset::Eraser | DefaultBrushPreset::HardEraser)
         .then(|| BrushSnapshot { contact: None, rendering: BrushRendering::default(), ..default_brush(preset) })
 }
 

@@ -2177,7 +2177,7 @@ fn pen_and_eraser_settings_on_vector_layers_show_only_what_shapes_paths() {
     }
     layer(&mut s, LayerAction::AddMask { id: occurrence_token(handle), replace: false });
     layer(&mut s, LayerAction::Select { id: occurrence_token(handle), mask: true });
-    assert!(ids(&s).contains(&"spacing"), "a vector layer's mask takes the whole eraser");
+    assert!(ids(&s).contains(&"hardness"), "a vector layer's mask takes the whole eraser");
     layer(&mut s, LayerAction::Select { id: occurrence_token(handle), mask: false });
     invoke(&mut s, CommandId::Pen);
     let paint = s.engine.document().scene().children(None).iter().copied().find(|h| s.engine.document().scene().paint_source(*h).is_some()).unwrap();

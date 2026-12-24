@@ -1641,7 +1641,7 @@ Liquify uses the separate Photo-layer profile below. Its measurements deform
 the photo itself; the reference tablet's 90 Hz mode was verified before the runs.
 
 The older 2048 px simple-brush rows are above the 1536 px guarantee and do not
-classify performance at the guaranteed size. G-Pen, Pencil, Pointy Pencil and Charcoal have current 1536 px measurements; the remaining
+classify performance at the guaranteed size. G-Pen, Pencil, Pointy Pencil, Charcoal, Eraser and Block Eraser have current 1536 px measurements; the remaining
 simple brushes retain unqualified rows.
 
 | Brush (id) | Class | Size | Measured | Status |
@@ -1659,7 +1659,7 @@ simple brushes retain unqualified rows.
 | Charcoal (27) | Simple | 1536 px | 24.93–25.31 fresh updates/s; fresh gap p99 ≤55.03 ms | **Not met**; [dry media](#dry-media-contact-model) |
 | Chalk (6) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
 | Crayon (43) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
-| Eraser (3) | Simple | 2048 px | 7.1 updates/s (7.0–7.2); gap p99 174.5 ms | 1536 px unmeasured |
+| Eraser (3) | Simple | 1536 px | 37.5 → 27.2 fresh updates/s; gap p99 48.8 → 54.7 ms, when it moved from stamps to swept contact (2026-12-24, ABBA, 6000 × 4000 photo at Fit, 240 Hz pen, pressure 1). At 400 px: 83.3 → 83.2; gap p99 20.2 → 20.9 ms | **Not met on either build** |
 | Block Eraser (141) | Simple | 1536 px | 48.1 fresh updates/s (47.7–48.6); gap p99 32.0 ms. The Hard Eraser it replaces: 27.6 (27.1–27.8); gap p99 49.6 ms (2026-12-24, 2.4:1 tip, photo at Fit, 240 Hz pen, pressure 1) | **Not met** |
 | Airbrush (5) | Simple | 2048 px | 9.7 updates/s (9.7–9.9); gap p99 135.9 ms | 1536 px unmeasured |
 | Marker (7) | Complex | 1024 px | 8.74 updates/s (8.58–9.09); gap p99 297.8 ms | **Not met** |

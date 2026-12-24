@@ -854,8 +854,8 @@ mod tests {
         }
         let stamp_dry = crate::tests::test_style(BrushExecution::Dry);
         let doc = layer_core::Document::new(layer_core::PortableId::random(), 1024, 256, layer_core::DocumentNames { paint: "P".into(), paper: "Paper".into() });
-        for style in [Preset::Airbrush, Preset::Marker, Preset::Eraser].map(crate::layer_tests::preset_style)
-            .into_iter().chain([stamp_dry.clone(), layer_render::DabStyle { opacity: 0.4, ..stamp_dry.clone() },
+        for style in [Preset::Airbrush, Preset::Marker].map(crate::layer_tests::preset_style)
+            .into_iter().chain([layer_render::DabStyle::for_brush(&layer_core::stamp_baseline(Preset::Eraser).unwrap(), layer_core::StrokeTool::Eraser), stamp_dry.clone(), layer_render::DabStyle { opacity: 0.4, ..stamp_dry.clone() },
                 layer_render::DabStyle { selection: Some(Arc::new(selected)), ..stamp_dry.clone() }]) {
             assert!(style.is_stamp());
             let mut b = batch(&style, 1);

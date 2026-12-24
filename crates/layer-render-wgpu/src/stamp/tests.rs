@@ -17,6 +17,10 @@ use layer_render::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+fn stamp_brush(preset: DefaultBrushPreset) -> layer_core::BrushSnapshot {
+    layer_core::stamp_baseline(preset).unwrap_or_else(|| default_brush(preset))
+}
+
 trait SlotPoolTestExt {
     fn max_slots(&self) -> u32;
     fn set_max_slots(&mut self, max_slots: u32);
@@ -1495,7 +1499,7 @@ fn request_brush_stamp_serves_moved_stamp_presets() {
     .into_iter()
     .enumerate()
     {
-        let mut brush = default_brush(preset);
+        let mut brush = stamp_brush(preset);
         brush.diameter = 48.0;
         let tool = if preset == DefaultBrushPreset::Eraser {
             StrokeTool::Eraser
@@ -2497,7 +2501,7 @@ fn large_photo_ellipse_stamp_stroke_presents_live_and_never_truncates() {
         let (mut input, consumer) = input_queue(256);
         let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
-        let mut eraser = default_brush(DefaultBrushPreset::Eraser);
+        let mut eraser = stamp_brush(DefaultBrushPreset::Eraser);
         eraser.diameter = 1024.0;
         engine.set_brush(eraser).unwrap();
         engine.set_tool(layer_core::StrokeTool::Eraser);
@@ -3207,7 +3211,7 @@ fn randomized_stamp_sequence_matches_from_scratch_replay() {
                     let (mut brush, tool) = match kind {
                         0 => (default_brush(DefaultBrushPreset::Paintbrush), layer_core::StrokeTool::Brush),
                         1 => (default_brush(DefaultBrushPreset::MultiplyGlaze), layer_core::StrokeTool::Brush),
-                        2 => (default_brush(DefaultBrushPreset::Eraser), layer_core::StrokeTool::Eraser),
+                        2 => (stamp_brush(DefaultBrushPreset::Eraser), layer_core::StrokeTool::Eraser),
                         _ => {
                             let mut b = default_brush(DefaultBrushPreset::Spray);
                             b.path.continuous_rate_hz = 60.0;
@@ -4271,7 +4275,7 @@ fn undo_after_large_eraser_shows_restored_paint_when_settled() {
                        tool: StrokeTool,
                        ts: &mut u64,
                        seq: &mut u64| {
-        let mut brush = default_brush(preset);
+        let mut brush = stamp_brush(preset);
         brush.diameter = 1024.0;
         brush.color_rgba_linear = [0.02, 0.02, 0.02, 1.0];
         engine.set_brush(brush).unwrap();
@@ -5470,7 +5474,7 @@ fn navigator_shows_full_stamp_stroke_after_commit() {
     ];
     let rows = brushes.len() as f32 + 1.0;
     for (index, preset) in brushes.into_iter().enumerate() {
-        let mut brush = default_brush(preset);
+        let mut brush = stamp_brush(preset);
         brush.diameter = 48.0;
         brush.color_rgba_linear = [0.02, 0.02, 0.02, 1.0];
         engine.set_brush(brush).unwrap();

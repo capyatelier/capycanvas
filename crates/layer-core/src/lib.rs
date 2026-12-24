@@ -4390,7 +4390,7 @@ mod tests {
 
         let mut stamp = default_brush(DefaultBrushPreset::Paintbrush);
         assert!(stamp.is_stamp());
-        assert!(default_brush(DefaultBrushPreset::Eraser).is_stamp());
+        assert!(default_brush(DefaultBrushPreset::SoftEraser).is_stamp());
         assert!(default_brush(DefaultBrushPreset::Spray).is_stamp());
         assert!(default_brush(DefaultBrushPreset::MultiplyGlaze).is_stamp());
         assert!(!default_brush(DefaultBrushPreset::Pencil).is_stamp());

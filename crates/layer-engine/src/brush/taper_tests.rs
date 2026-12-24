@@ -20,9 +20,8 @@ fn mapped_fixed_zones_and_bounded_preview_chain() {
     assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
 }
 
-const STAMPS: [DefaultBrushPreset; 23] = [
+const STAMPS: [DefaultBrushPreset; 22] = [
     DefaultBrushPreset::FlicksFlecks,
-    DefaultBrushPreset::Eraser,
     DefaultBrushPreset::SoftEraser,
     DefaultBrushPreset::Paintbrush,
     DefaultBrushPreset::Airbrush,
@@ -71,7 +70,8 @@ const DRY: [DefaultBrushPreset; 16] = [
     DefaultBrushPreset::PastelPencil,
 ];
 
-const INK: [DefaultBrushPreset; 16] = [
+const INK: [DefaultBrushPreset; 17] = [
+    DefaultBrushPreset::Eraser,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::FineDaggerAirbrush,
     DefaultBrushPreset::GPen,
@@ -916,7 +916,7 @@ fn a_held_stamp_preview_covers_its_line_without_gaps_at_any_pressure() {
     }
 
     for pressure in [0.4, 1.0] {
-        let eraser = raw_stamp(layer_core::default_brush(DefaultBrushPreset::Eraser), taper(TaperMode::Fixed, [5., 5.]));
+        let eraser = raw_stamp(layer_core::stamp_baseline(DefaultBrushPreset::Eraser).unwrap(), taper(TaperMode::Fixed, [5., 5.]));
         let (held, preview, staged, _) = run_held_stamp(&eraser, unit_ctx(), &line(1720., |_| pressure), &[], Some(4));
         assert!(!held.capped(), "Eraser p={pressure} stays uncapped");
         assert!(preview.len() * 2 < staged.len(), "Eraser p={pressure}: thinned {} of {}", preview.len(), staged.len());

@@ -606,6 +606,42 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
 }
 
 #[test]
+fn an_eraser_stroke_is_as_soft_as_a_tap_and_removes_its_strength_once() {
+    let radius = 90.;
+    let [middle_x, middle_y] = EXTENT.map(|side| side / 2);
+    let center = [middle_x, middle_y].map(|v| v as f32);
+    let tap = vec![(center, 1.); 3];
+    let line: Vec<_> = (0..=60).map(|i| ([center[0] - 240. + 8. * i as f32, center[1]], 1.)).collect();
+    let back_and_forth: Vec<_> = line.iter().chain(line.iter().rev()).copied().collect();
+    let kept = |hardness: f32, strength: f32, path: &[([f32; 2], f32)]| {
+        let mut doc = paint_document(EXTENT, "eraser");
+        crate::layer_tests::placement::set_source(&mut doc, layer_core::color::source::rgba8_source(EXTENT, |_, _| [40, 40, 40, 255]));
+        let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+        doc.apply(select).unwrap();
+        let brush = BrushSnapshot { diameter: 2. * radius, hardness, opacity: strength, ..default_brush(DefaultBrushPreset::Eraser) };
+        let (mut input, mut e) = engine(doc, brush, EXTENT, true);
+        e.set_tool(layer_core::StrokeTool::Eraser);
+        settle(&mut e);
+        draw(&mut e, &mut input, &stroke(1, path.len(), |t| path[(t * (path.len() - 1) as f32).round() as usize]), 4);
+        let rgba = e.backend_mut().readback_srgb_rgba8().unwrap();
+        (0..=radius as u32 + 2).map(|off| f32::from(rgba[(((middle_y + off) * EXTENT[0] + middle_x) * 4 + 3) as usize]) / 255.).collect::<Vec<_>>()
+    };
+    let soft_edge = |kept: &[f32]| {
+        let reach = |level: f32| kept.iter().position(|alpha| *alpha > level).unwrap() as f32;
+        reach(0.9) - reach(0.1)
+    };
+    for hardness in [0., 0.5] {
+        let [tapped, stroked] = [&tap, &line].map(|path| soft_edge(&kept(hardness, 1., path)));
+        assert!(tapped > (1. - hardness) * 0.55 * radius, "{hardness}: a tap fades over {tapped} px");
+        assert!(stroked > 0.7 * tapped, "{hardness}: a stroke fades over {stroked} px, a tap over {tapped} px");
+    }
+    for path in [&tap, &line, &back_and_forth] {
+        let middle = kept(0.88, 0.5, path)[0];
+        assert!((middle - 0.5).abs() < 0.02, "half strength keeps {middle} after {} samples", path.len());
+    }
+}
+
+#[test]
 fn a_block_eraser_stroke_clears_what_its_rectangle_passes_over() {
     let radius = 60.;
     let center = EXTENT.map(|side| side as f32 * 0.5);
@@ -667,7 +703,7 @@ fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
         revision: 0,
         surface_to_document: [inv, 0., 0., inv, -353. * inv, -230. * inv],
     };
-    let mut eraser = default_brush(DefaultBrushPreset::Eraser);
+    let mut eraser = layer_core::stamp_baseline(DefaultBrushPreset::Eraser).unwrap();
     eraser.stabilization.strength = 0.1;
     eraser.taper.mode = TaperMode::Auto;
 

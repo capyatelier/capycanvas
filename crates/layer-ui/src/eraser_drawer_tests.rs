@@ -744,18 +744,23 @@ fn eraser_drawer_sketch_paint_photo_sketch_restores_remembered_eraser_keeps_pain
 }
 
 #[test]
-fn hard_eraser_edits_saved_for_its_stamp_engine_still_load() {
+fn eraser_edits_saved_for_the_stamp_engine_still_load() {
+    for preset in [DefaultBrushPreset::Eraser, DefaultBrushPreset::HardEraser] {
+        eraser_edits_saved_on_stamps_still_load(preset as u32);
+    }
+}
+
+fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
     use crate::brush_pack::{BrushExportTarget, BrushArchiveManifest, ImportPackFilePlan};
-    let hard = DefaultBrushPreset::HardEraser as u32;
     let own = tools::OWN_BRUSH_FIRST;
     let loc = Localizer::shared(UiLanguage::English);
     let tip = crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() };
     let second = crate::SavedBrushTip::Image { asset: layer_core::LEAF_TIP_ASSET.into() };
     let settings = serde_json::json!({"size": 40.0, "spacing": 0.2, "rotation_jitter": 0.5, "size_jitter": 0.3, "scatter_across": 0.4});
     let mut saved = serde_json::to_value(session(Platform::Gtk).editing_state()).unwrap();
-    saved["tools"]["overrides"] = serde_json::json!({hard.to_string(): settings});
-    saved["tools"]["tips"] = serde_json::json!({hard.to_string(): tip});
-    saved["tools"]["brushes"] = serde_json::json!({own.to_string(): {"base": hard, "name": "Big eraser", "settings": settings, "tip": tip, "second_tip": second}});
+    saved["tools"]["overrides"] = serde_json::json!({eraser.to_string(): settings});
+    saved["tools"]["tips"] = serde_json::json!({eraser.to_string(): tip});
+    saved["tools"]["brushes"] = serde_json::json!({own.to_string(): {"base": eraser, "name": "Big eraser", "settings": settings, "tip": tip, "second_tip": second}});
     let restore = |json: &str| {
         let mut s = session(Platform::Gtk);
         s.restore_editing(EditingState::restore(json, &loc)).unwrap();
@@ -775,7 +780,7 @@ fn hard_eraser_edits_saved_for_its_stamp_engine_still_load() {
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
     };
     let mut s = restore(&saved.to_string());
-    stamped(&mut s, hard, None);
+    stamped(&mut s, eraser, None);
     stamped(&mut s, own, Some(&second));
     let written = serde_json::to_value(s.editing_state()).unwrap();
     for key in ["overrides", "tips", "brushes"] {
@@ -787,7 +792,7 @@ fn hard_eraser_edits_saved_for_its_stamp_engine_still_load() {
     assert_eq!(written["tools"]["brushes"][own.to_string()]["second_tip"], saved["tools"]["brushes"][own.to_string()]["second_tip"]);
 
     let mut reopened = restore(&written.to_string());
-    stamped(&mut reopened, hard, None);
+    stamped(&mut reopened, eraser, None);
     stamped(&mut reopened, own, Some(&second));
 
     let packed = |s: &UiSession<Recorder>| {
@@ -834,15 +839,15 @@ fn hard_eraser_edits_saved_for_its_stamp_engine_still_load() {
     reopened.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::BackToLibrary }).unwrap();
     stamped(&mut reopened, imported, Some(&second));
 
-    reopened.dispatch(UiAction::SelectBrush { id: hard }).unwrap();
+    reopened.dispatch(UiAction::SelectBrush { id: eraser }).unwrap();
     reopened.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     reopened.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll }).unwrap();
-    assert!(!reopened.tools.tips.contains_key(&hard));
+    assert!(!reopened.tools.tips.contains_key(&eraser));
     reopened.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 60.0 }).unwrap();
     reopened.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.5 }).unwrap();
-    let untouched = session(Platform::Gtk).tools.brush(hard).unwrap();
+    let untouched = session(Platform::Gtk).tools.brush(eraser).unwrap();
     for brush in [untouched, reopened.engine.configured_brush().clone()] {
-        assert!(!brush.is_stamp(), "untouched or size and strength edits keep the swept Hard Eraser");
+        assert!(!brush.is_stamp(), "untouched or size and strength edits keep the swept eraser");
         assert_eq!(brush.rendering.accumulation, layer_core::BrushAccumulation::Uniform);
     }
     assert_eq!(reopened.selected_stroke_tool(), layer_core::StrokeTool::Eraser);
