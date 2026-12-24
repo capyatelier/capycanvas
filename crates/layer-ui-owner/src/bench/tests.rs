@@ -549,60 +549,32 @@ fn a_run_that_ends_in_a_host_error_still_closes_the_app_after_writing_invalid_re
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-fn drive_served(name: &str, waker: Arc<dyn ctk_runtime::platform::LoopWaker>, wait_until: fn(&dyn Fn() -> u64, u64)) -> (bool, Value) {
-    let (dir, launch) = plan_launch(name);
-    std::fs::write(dir.join("plan.json"), format!(r#"{{"schema":"capy-brush-bench-plan/0","name":"unit","document":{BLANK},"runs":[{{"run":"r","brush_id":2,"gesture":"long-sweep","duration_ms":400}}]}}"#)).unwrap();
-    let (sender, inbox) = crate::owner::owner_channel(waker);
-    let serving = std::thread::spawn(move || {
-        let mut owner = FakeOwner::new();
-        loop {
-            match inbox.recv_timeout(std::time::Duration::from_secs(60)).expect("the bench asks the app to close") {
-                OwnerMsg::BenchQuit => return dir,
-                msg => owner.handle(msg, 0),
-            }
-        }
-    });
-    let started = std::time::Instant::now();
-    let clock = move || 1_000_000_000 + started.elapsed().as_nanos() as u64;
-    let Ok((runner, results)) = native::prepare(&launch, &test_host(), "dev-perf") else { panic!("the plan was refused") };
-    let valid = native::drive(&sender, &clock, wait_until, runner, results);
-    sender.send(OwnerMsg::BenchQuit);
-    let dir = serving.join().unwrap();
-    let meta: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("out/meta.json")).unwrap()).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-    (valid, meta)
-}
-
 #[test]
 fn a_send_is_stamped_when_it_is_enqueued_not_when_the_owner_wake_returns() {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static NOW: Cell<u64> = const { Cell::new(1_000_000_000) };
+        static SERVED: RefCell<Option<(std::sync::mpsc::Receiver<OwnerMsg>, FakeOwner)>> = const { RefCell::new(None) };
+    }
     struct SlowWake;
     impl ctk_runtime::platform::LoopWaker for SlowWake {
-        fn wake(&self) {
-            std::thread::sleep(std::time::Duration::from_millis(3));
-        }
+        fn wake(&self) { NOW.set(NOW.get() + 3_000_000); }
         fn wait_until(&self, _: Option<u64>) {}
     }
-    let (valid, meta) = drive_served("enqueue", Arc::new(SlowWake), native::sleep_until);
-    assert!(valid, "{}", meta["runs"][0]);
-}
-
-#[test]
-fn the_replay_waits_for_each_step_through_the_host_wait() {
-    thread_local! {
-        static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    fn serve_until(_: &dyn Fn() -> u64, deadline_ns: u64) {
+        SERVED.with_borrow_mut(|served| {
+            let (inbox, owner) = served.as_mut().unwrap();
+            for msg in inbox.try_iter() { owner.handle(msg, 0); }
+        });
+        NOW.set(deadline_ns.max(NOW.get() + 1));
     }
-    fn counted(clock: &dyn Fn() -> u64, deadline_ns: u64) {
-        WAITS.with(|waits| waits.set(waits.get() + 1));
-        native::sleep_until(clock, deadline_ns);
-    }
-    struct Idle;
-    impl ctk_runtime::platform::LoopWaker for Idle {
-        fn wake(&self) {}
-        fn wait_until(&self, _: Option<u64>) {}
-    }
-    let (valid, meta) = drive_served("host-wait", Arc::new(Idle), counted);
-    assert!(valid, "{}", meta["runs"][0]);
-    assert!(WAITS.with(std::cell::Cell::get) > 0);
+    let (dir, launch) = plan_launch("enqueue");
+    std::fs::write(dir.join("plan.json"), format!(r#"{{"schema":"capy-brush-bench-plan/0","name":"unit","document":{BLANK},"runs":[{{"run":"r","brush_id":2,"gesture":"long-sweep","duration_ms":400}}]}}"#)).unwrap();
+    let (sender, inbox) = crate::owner::owner_channel(Arc::new(SlowWake));
+    SERVED.set(Some((inbox, FakeOwner::new())));
+    let Ok((runner, results)) = native::prepare(&launch, &test_host(), "dev-perf") else { panic!("the plan was refused") };
+    assert!(native::drive(&sender, &|| NOW.get(), serve_until, runner, results), "{}", std::fs::read_to_string(dir.join("out/meta.json")).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
