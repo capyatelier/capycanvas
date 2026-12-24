@@ -795,7 +795,7 @@ impl<C: Component> Components<C> {
                 if let Some(&idx) = self.index.get(&hit.owner)
                     && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target)
                 {
-                    view.on_binding(*binding);
+                    view.refresh_binding(*binding);
                     passthrough_stop.merge(view.stop_coasting_at(*presented_y, binding.max_scroll_y));
                     if view.has_overshoot() {
                         passthrough_stop.merge(view.settle_stopped_overshoot(*presented_y, event.now_ns));
@@ -810,7 +810,7 @@ impl<C: Component> Components<C> {
             if let Some(&idx) = self.index.get(&hit.owner)
                 && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target)
             {
-                view.on_binding(*binding);
+                view.refresh_binding(*binding);
                 stopped.merge(view.stop_coasting_at(*presented_y, binding.max_scroll_y));
                 if i > 0 && view.has_overshoot() {
                     stopped.merge(view.settle_stopped_overshoot(*presented_y, event.now_ns));
@@ -942,7 +942,7 @@ impl<C: Component> Components<C> {
             if rem.abs() > 1e-4 && has_overflowing_vp
                 && let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key)
             {
-                view.on_binding(binding);
+                view.refresh_binding(binding);
                 let scroll_delta = -chain.sign * rem;
                 let (used_scroll, vp_upd) = view.consume_delta(scroll_delta, effective_max, edges);
                 out.merge(vp_upd);
@@ -1006,9 +1006,9 @@ impl<C: Component> Components<C> {
             out.merge(upd);
         }
         if let Some((ref vp_hit, vp_key)) = chain.viewport {
-            if let Some((_, _, _, effective_max)) = live_vp {
+            if live_vp.is_some() {
                 if let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key) {
-                    out.merge(view.finish_chain_at_rest(effective_max));
+                    out.merge(view.finish_chain_at_rest());
                 }
             } else if let Some(view) = self.chain_viewport_view(ctx, vp_hit, vp_key) {
                 out.merge(view.cancel_chain_scroll(now_ns));

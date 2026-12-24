@@ -1043,8 +1043,8 @@ impl GalleryScreenComponent {
                 if let Some(binding) = ctx.layout().scroll_bindings.get(&scroll_key).copied() {
                     let step = drag.reorder.edge_scroll(binding.viewport_rect, event.now_ns);
                     let scroll = &mut ctx.state_mut().gallery_scroll;
-                    let next = (scroll.offset_y() + step).clamp(0.0, binding.max_scroll_y);
-                    if next != scroll.offset_y() {
+                    let next = (scroll.presented_offset_y() + step).clamp(0.0, binding.max_scroll_y);
+                    if next != scroll.presented_offset_y() {
                         scroll.apply_offset(next, binding.max_scroll_y, &mut update);
                     }
                     if let Some(due) = drag.reorder.edge_scroll_due(binding.viewport_rect, next, binding.max_scroll_y, event.now_ns) {

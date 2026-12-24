@@ -49,7 +49,7 @@ pub use drag::{
     directional_swipe_claim,
 };
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers, LeafOffers, ScrollController, ScrollEdgeMode, ScrollParent, ScrollParentDecl, ScrollParentStep, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
+    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers, LayoutPhase, LeafOffers, ScrollController, ScrollEdgeMode, ScrollParent, ScrollParentDecl, ScrollParentStep, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{

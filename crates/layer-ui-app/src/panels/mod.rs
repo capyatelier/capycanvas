@@ -822,7 +822,7 @@ impl PanelRegistry {
             && let Some(scroll) = instance.body.scroll()
         {
             let stride = CAPY_METRICS.layer_row_height;
-            let offset = scroll.offset_y();
+            let offset = scroll.presented_offset_y();
             let index = (offset / stride).floor() as usize;
             self.bubble_scroll_anchor = snap.document.layers.get(index).map(|layer| BubbleScrollAnchor {
                 target, row: layer.id, within: offset - index as f32 * stride,

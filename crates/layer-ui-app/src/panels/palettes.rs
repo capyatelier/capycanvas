@@ -249,7 +249,7 @@ impl PalettesPanel {
                             &mut self.scroll
                         };
                         let max = ctx.scroll_bindings.get(&scroll.key()).map_or_else(|| drag.geom.max_scroll(), |b| b.max_scroll_y);
-                        let prev = scroll.offset_y();
+                        let prev = scroll.presented_offset_y();
                         let next = (prev + drag.reorder.edge_scroll(drag.geom.viewport, event.now_ns)).clamp(0.0, max);
                         drag.geom.built_offset = next;
                         if next != prev {
@@ -261,9 +261,9 @@ impl PalettesPanel {
                     ctk::ReorderStep::Moved(_) => return Some(Update::consumed()),
                     ctk::ReorderStep::Dropped(pos) => {
                         drag.geom.built_offset = if drag.geom.outer_scroll {
-                            ctx.outer_scroll.as_deref().map_or(drag.geom.built_offset, ScrollView::offset_y)
+                            ctx.outer_scroll.as_deref().map_or(drag.geom.built_offset, ScrollView::presented_offset_y)
                         } else {
-                            self.scroll.offset_y()
+                            self.scroll.presented_offset_y()
                         };
                         let action = if drag.moved {
                             let library = library.filter(|library| library.active_swatch(palette_id, swatch_id).is_some());

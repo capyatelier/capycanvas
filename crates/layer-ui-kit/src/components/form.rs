@@ -271,11 +271,11 @@ impl OrderedListDrag {
             Some(ReorderStep::Moved(point)) => {
                 let edge = self.reorder.edge_scroll(scroll.viewport(), event.now_ns);
                 update.merge(scroll.scroll_by(edge));
-                self.to = self.slot(point[1] + scroll.offset_y());
+                self.to = self.slot(point[1] + scroll.presented_offset_y());
                 Some(OrderedListStep::Moved)
             }
             Some(ReorderStep::Dropped(point)) => {
-                Some(OrderedListStep::Dropped { from: *self.reorder.source(), to: self.slot(point[1] + scroll.offset_y()) })
+                Some(OrderedListStep::Dropped { from: *self.reorder.source(), to: self.slot(point[1] + scroll.presented_offset_y()) })
             }
             Some(ReorderStep::Cancelled) => Some(OrderedListStep::Cancelled),
             None => None,

@@ -574,16 +574,7 @@ impl BrushLibraryHost {
         let (owner, dialog) = (mount.owner(), mount.dialog());
         let (pad, row_h, stride) = (dr.padding, dr.set_row_height, dr.set_row_height + dr.set_row_gap);
         let content_h = padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad) + bottom_extra;
-        let oy = if vp.height > 0.0 {
-            let max = (content_h - vp.height).max(0.0);
-            let clamped = self.sets_scroll.offset_y().clamp(0.0, max);
-            if clamped != self.sets_scroll.offset_y() {
-                self.revealed_set_offset.set(Some((clamped, max)));
-            }
-            clamped
-        } else {
-            self.sets_scroll.offset_y()
-        };
+        let oy = if vp.height > 0.0 { self.sets_scroll.offset_y().clamp(0.0, (content_h - vp.height).max(0.0)) } else { self.sets_scroll.offset_y() };
         self.pending_chip_reveal.set(false);
         let area = scroll_area(frame_ctx, OverlayScroll::BrushLibrarySets, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibrarySets.key()));
@@ -1055,11 +1046,7 @@ fn scroll_area<'a>(frame_ctx: &'a CapyCtx<'_>, key: OverlayScroll, viewport: Rec
 fn reveal_scroll(out: &Cell<Option<(f32, f32)>>, offset: f32, viewport: f32, content: f32, target: Option<(f32, f32, RevealAlign)>) -> f32 {
     if viewport <= 0.0 { return offset; }
     let max = (content - viewport).max(0.0);
-    let Some((pos, len, align)) = target else {
-        let clamped = offset.clamp(0.0, max);
-        if clamped != offset { out.set(Some((clamped, max))); }
-        return clamped;
-    };
+    let Some((pos, len, align)) = target else { return offset.clamp(0.0, max) };
     let next = crate::drawers::revealed_offset(offset, max, viewport, (pos, len), align);
     out.set(Some((next, max)));
     next

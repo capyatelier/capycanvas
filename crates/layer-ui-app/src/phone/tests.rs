@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_UP};
-use ctk::{KeyModifiers, KeyPhase, KeyPress, MouseButton, PointerEvent, PointerPhase, PointerSource};
+use ctk::{KeyModifiers, KeyPhase, KeyPress, MouseButton, PointerEvent, PointerPhase, PointerSource, ScrollAreaKey};
 use ctk_scene::DrawCmd;
 use layer_ui::gallery::{GalleryAction, ScreenMode};
 use layer_ui::{
@@ -14,6 +14,7 @@ use layer_ui_kit::components::header::phone::PhonePart;
 use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
 
 use crate::WorkspaceHost;
+use crate::panel_ctx::scroll_keys::{LAYERS, OverlayScroll};
 use crate::host::{AppOutputOp, BackGesture};
 use crate::tests::{
     DummyRenderer, OutcomeActions, apply_host_measurements, snap_from, test_session_with_preset,
@@ -19335,6 +19336,219 @@ fn phone_brush_and_layer_drawers_centre_the_selected_rows_each_time_they_open() 
             clamped(&h, scroll_keys::LAYERS, to_end, &format!("{viewport:?} the {} layer", if to_end { "last" } else { "top" }));
         }
     }
+}
+
+fn open_layer_list(count: usize, pick: usize, reduced: bool) -> PhoneHarness {
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(reduced);
+    while h.snap.document.layers.len() < count {
+        h.apply([UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }]);
+    }
+    let id = h.snap.document.layers[pick].id;
+    h.apply([UiAction::Layer { action: layer_ui::LayerAction::Select { id, mask: false } }]);
+    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+    settle_phone_sheet(&mut h);
+    h
+}
+
+fn list_binding(h: &PhoneHarness, key: ScrollAreaKey) -> ctk::ScrollBinding {
+    *h.host.latest_layout().scroll_bindings.get(&key).expect("the list scrolls")
+}
+
+fn list_frame(h: &mut PhoneHarness, key: ScrollAreaKey, request: Option<f32>, what: &str) {
+    let built = h.frame();
+    let b = list_binding(h, key);
+    let (requested, presented) = (h.host.requested_scroll_offset(key), h.host.scroll_offset(key));
+    let scene = built.scene.scrolls.get(b.scroll_id).map_or(b.built_offset_y, |node| node.offset.current()[1]);
+    if let Some(request) = request { assert_eq!(requested, request, "{what}: the request"); }
+    assert!((presented - requested.clamp(0.0, b.max_scroll_y)).abs() < 0.5 && (scene - presented).abs() < 0.5,
+        "{what}: request {requested} presented {presented} scene {scene} range {}", b.max_scroll_y);
+}
+
+fn list_at_rest(h: &mut PhoneHarness, key: ScrollAreaKey, request: f32, what: &str) {
+    settle_phone_sheet(h);
+    list_frame(h, key, Some(request), what);
+    assert_eq!(h.host.scroll_offset(key), request, "{what}: presented at rest");
+}
+
+fn list_drag(h: &mut PhoneHarness, key: ScrollAreaKey, fling: bool, end: PointerPhase, request: f32, what: &str) {
+    let v = list_binding(h, key).viewport_rect;
+    let start = [v.x + v.width * 0.5, v.y + v.height * 0.5];
+    let _ = h.touch(1, PointerPhase::Down, start, 2);
+    for i in 1..=12 {
+        let _ = h.touch(1, PointerPhase::Move, [start[0], start[1] - 5.0 * i as f32], 4);
+        if !fling { list_frame(h, key, Some(request), &format!("{what} move {i}")); }
+    }
+    let acts: Vec<_> = h.touch(1, end, [start[0], start[1] - 60.0], 0).into_ui_actions().collect();
+    h.apply(acts);
+}
+
+fn list_spring(h: &mut PhoneHarness, key: ScrollAreaKey, frames: usize, request: f32, what: &str) {
+    for i in 0..frames { list_frame(h, key, Some(request), &format!("{what} settling {i}")); }
+}
+
+fn list_wheel_to_end(h: &mut PhoneHarness, key: ScrollAreaKey) -> f32 {
+    let v = list_binding(h, key).viewport_rect;
+    let _ = h.host.scroll_event_for_scene(ctk::ScrollInput::new([v.x + v.width * 0.5, v.y + v.height * 0.5], [0.0, 1000.0], h.now + 8 * MS), 0, None);
+    settle_phone_sheet(h);
+    let max = list_binding(h, key).max_scroll_y;
+    list_frame(h, key, Some(max), "a wheel to the end");
+    max
+}
+
+fn low_layer_request(h: &PhoneHarness) -> f32 {
+    let request = h.host.scroll_offset(LAYERS);
+    assert!(request > list_binding(h, LAYERS).max_scroll_y - 60.0 + 1.0, "the low layer opens the list near its end: {request} of {}", list_binding(h, LAYERS).max_scroll_y);
+    request
+}
+
+#[test]
+fn a_slow_drag_that_springs_the_sheet_back_keeps_the_layer_list_request() {
+    let mut h = open_layer_list(15, 12, false);
+    let (first, request) = (sheet_extent(&h).unwrap(), low_layer_request(&h));
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "spring back");
+    list_spring(&mut h, LAYERS, 30, request, "spring back");
+    list_at_rest(&mut h, LAYERS, request, "spring back");
+    assert!((sheet_extent(&h).unwrap() - first).abs() < 0.5, "a slow 60 pt drag springs back to the small stop");
+    let end = list_wheel_to_end(&mut h, LAYERS);
+    assert!(end > request, "a later wheel scrolls past the kept request: {end}");
+
+    let mut h = open_layer_list(15, 12, false);
+    list_drag(&mut h, LAYERS, false, PointerPhase::Cancel, request, "cancel");
+    list_spring(&mut h, LAYERS, 30, request, "cancel");
+    list_at_rest(&mut h, LAYERS, request, "cancel");
+}
+
+#[test]
+fn a_regrab_or_reduced_motion_keeps_the_layer_list_request() {
+    let mut h = open_layer_list(15, 12, false);
+    let request = low_layer_request(&h);
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "first grab");
+    list_spring(&mut h, LAYERS, 2, request, "first grab");
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "regrab");
+    list_spring(&mut h, LAYERS, 30, request, "regrab");
+    list_at_rest(&mut h, LAYERS, request, "regrab");
+
+    let mut h = open_layer_list(15, 12, true);
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "reduced motion");
+    list_at_rest(&mut h, LAYERS, request, "reduced motion");
+}
+
+#[test]
+fn a_layer_deleted_or_added_mid_spring_bounds_or_keeps_the_layer_list_request() {
+    let mut h = open_layer_list(15, 12, false);
+    let request = low_layer_request(&h);
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "delete mid-spring");
+    list_spring(&mut h, LAYERS, 1, request, "delete mid-spring");
+    let doomed = h.snap.document.layers[2].id;
+    h.apply([UiAction::Layer { action: layer_ui::LayerAction::Delete { id: doomed } }]);
+    for i in 0..30 { list_frame(&mut h, LAYERS, None, &format!("delete mid-spring settling {i}")); }
+    settle_phone_sheet(&mut h);
+    let shorter = list_binding(&h, LAYERS).max_scroll_y;
+    assert!(shorter < request, "a deleted layer shortens the list below the request: {shorter}");
+    list_at_rest(&mut h, LAYERS, shorter, "delete mid-spring");
+
+    let mut h = open_layer_list(15, 12, false);
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "insert mid-spring");
+    list_spring(&mut h, LAYERS, 1, request, "insert mid-spring");
+    h.apply([UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }]);
+    list_spring(&mut h, LAYERS, 30, request, "insert mid-spring");
+    list_at_rest(&mut h, LAYERS, request, "insert mid-spring");
+}
+
+#[test]
+fn a_window_resize_or_keyboard_mid_spring_keeps_the_layer_list_in_range() {
+    let mut h = open_layer_list(15, 12, false);
+    let request = low_layer_request(&h);
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "resize mid-spring");
+    list_spring(&mut h, LAYERS, 1, request, "resize mid-spring");
+    h.viewport = [360.0, 780.0];
+    settle_phone_sheet(&mut h);
+    list_frame(&mut h, LAYERS, None, "resize mid-spring");
+    let _ = list_wheel_to_end(&mut h, LAYERS);
+
+    let mut h = open_layer_list(15, 12, false);
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "keyboard mid-spring");
+    list_spring(&mut h, LAYERS, 1, request, "keyboard mid-spring");
+    let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+    chrome.insets = ctk::WindowInsets { keyboard: ctk::EdgeInsets { top: 0.0, right: 0.0, bottom: 268.0, left: 0.0 }, ..Default::default() };
+    h.host.set_window_chrome(chrome);
+    list_at_rest(&mut h, LAYERS, request, "keyboard shown mid-spring");
+    chrome.insets = ctk::WindowInsets::default();
+    h.host.set_window_chrome(chrome);
+    list_at_rest(&mut h, LAYERS, request, "keyboard hidden");
+    let _ = list_wheel_to_end(&mut h, LAYERS);
+}
+
+#[test]
+fn opening_the_sheet_to_full_mid_spring_bounds_the_layer_list_to_the_full_range() {
+    let mut h = open_layer_list(15, 12, false);
+    let (first, request) = (sheet_extent(&h).unwrap(), low_layer_request(&h));
+    list_drag(&mut h, LAYERS, false, PointerPhase::Up, request, "grip mid-spring");
+    list_spring(&mut h, LAYERS, 3, request, "grip mid-spring");
+    let _ = drag_sheet_grip_to(&mut h, f32::MAX);
+    let full = list_binding(&h, LAYERS).max_scroll_y;
+    assert!(sheet_extent(&h).unwrap() > first + 100.0 && full < request, "the grip opens the sheet to full, whose range is shorter: {full}");
+    list_at_rest(&mut h, LAYERS, full, "grip mid-spring");
+
+    let mut h = open_layer_list(15, 12, false);
+    list_drag(&mut h, LAYERS, true, PointerPhase::Up, request, "fling to full");
+    settle_phone_sheet(&mut h);
+    assert!(sheet_extent(&h).unwrap() > first + 100.0, "a fling up opens the sheet to full");
+    list_at_rest(&mut h, LAYERS, full, "fling to full");
+}
+
+#[test]
+fn the_layer_list_commits_the_full_range_on_the_first_frames_after_the_sheet_rests() {
+    let mut h = open_layer_list(15, 12, false);
+    let (first, request) = (sheet_extent(&h).unwrap(), low_layer_request(&h));
+    list_drag(&mut h, LAYERS, true, PointerPhase::Up, request, "fling to full");
+    for i in 0..120 { list_frame(&mut h, LAYERS, None, &format!("fling to full frame {i}")); }
+    let full = list_binding(&h, LAYERS).max_scroll_y;
+    assert!(sheet_extent(&h).unwrap() > first + 100.0 && full < request, "the fling opens the sheet to full, whose range is shorter: {full}");
+    assert_eq!(h.host.requested_scroll_offset(LAYERS), full, "frames alone commit the range once the sheet rests");
+}
+
+#[test]
+fn a_drag_through_the_full_stop_and_back_moves_the_layer_list_from_where_it_is_shown() {
+    let mut h = open_layer_list(15, 12, false);
+    let v = list_binding(&h, LAYERS).viewport_rect;
+    let start = [v.x + v.width * 0.5, v.y + v.height * 0.5];
+    let _ = h.touch(1, PointerPhase::Down, start, 2);
+    let mut rows = Vec::new();
+    for dy in (1..=62).map(|i| -5.0 * i as f32).chain((1..=20).map(|i| -310.0 + 5.0 * i as f32)) {
+        let _ = h.touch(1, PointerPhase::Move, [start[0], start[1] + dy], 16);
+        let built = h.frame();
+        let b = list_binding(&h, LAYERS);
+        let scene = built.scene.scrolls.get(b.scroll_id).map_or(b.built_offset_y, |node| node.offset.current()[1]);
+        rows.push((dy, sheet_extent(&h).unwrap(), scene, b.max_scroll_y));
+    }
+    let full = rows.iter().map(|r| r.1).fold(0.0f32, f32::max);
+    let past_end = rows.iter().filter(|r| r.1 > full - 0.5).map(|r| r.2 - r.3).fold(0.0f32, f32::max);
+    assert!(past_end < 40.0, "once full the list shows at most a short stretch past its end: {past_end} {rows:?}");
+    let (top, back) = (rows[61].2, rows[81].2);
+    assert!(top - back > 60.0, "reversing 100 pt moves the list back with the finger: {top} → {back} {rows:?}");
+    let _ = h.touch(1, PointerPhase::Up, [start[0], start[1] - 210.0], 200);
+}
+
+#[test]
+fn a_slow_drag_that_springs_the_brushes_sheet_back_keeps_the_brush_list_request() {
+    let brushes = vec![UiAction::Phone { action: PhoneAction::Picker { picker: layer_ui::DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing } } }];
+    let rows = OverlayScroll::BrushLibraryRows.key();
+    let mut h = open_settled_phone_sheet([411.0, 891.0], brushes.clone()).expect("Brushes");
+    let library = h.snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).cloned().expect("brush library");
+    let set = library.sets.iter().max_by_key(|set| set.count).expect("a category").key;
+    h.apply([UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::SelectSet { set } }]);
+    settle_phone_sheet(&mut h);
+    let last = h.snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).and_then(|l| l.brushes.last()).expect("a brush").id;
+    h.apply([UiAction::SelectBrush { id: last }]);
+    close_and_reopen_phone_sheet(&mut h, &brushes).expect("Brushes reopens");
+    let _ = h.frame();
+    let end = h.host.scroll_offset(rows);
+    assert!(end > 0.5 && (end - list_binding(&h, rows).max_scroll_y).abs() < 0.5, "the last brush opens its list at the end: {end}");
+    list_drag(&mut h, rows, false, PointerPhase::Up, end, "brushes spring back");
+    list_spring(&mut h, rows, 30, end, "brushes spring back");
+    list_at_rest(&mut h, rows, end, "brushes spring back");
 }
 
 #[test]

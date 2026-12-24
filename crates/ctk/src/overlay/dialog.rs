@@ -2348,7 +2348,7 @@ mod tests {
             viewport_size: Size::new(300.0, 100.0), transform: TransformId::ROOT });
         let binding = crate::ScrollBinding { built_offset_y: 0.0, scroll_id, transform_id: TransformId::ROOT,
             viewport_rect: Rect::new(0.0, 0.0, 300.0, 100.0), max_scroll_y: 200.0, axis: contact_gestures::Axis::Vertical };
-        state.results_mut().on_binding(binding);
+        state.results_mut().on_binding(binding, crate::LayoutPhase::Stable);
         let _ = state.results_mut().handle_scroll::<()>(&crate::ScrollInput::new([10.0, 10.0], [0.0, 80.0], 1_000).with_gesture(crate::ScrollGesture::Held, 1_000), binding);
         assert!(state.results().has_scroll_gesture() && state.results().offset_y() > 0.0);
         state.reveal_selection();

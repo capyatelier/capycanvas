@@ -287,6 +287,13 @@ impl PhoneSheetHost {
     pub(crate) fn owns(&self, pred: impl FnOnce(PhoneSheetKind) -> bool) -> bool {
         self.active.or_else(|| self.retiring_kind()).is_some_and(pred)
     }
+    pub(crate) fn layout_phase(&self, owner: ComponentKey, now_ns: u64) -> ctk::LayoutPhase {
+        if (self.track.is_held() || self.has_motion(now_ns)) && self.owns(|kind| sheet_owns(kind, owner)) {
+            ctk::LayoutPhase::Transient
+        } else {
+            ctk::LayoutPhase::Stable
+        }
+    }
     pub(crate) fn retiring_snapshot(&self, pred: impl FnOnce(PhoneSheetKind) -> bool) -> Option<&UiSnapshot> {
         self.retiring.as_ref().filter(|(k, _)| pred(*k)).map(|(_, snap)| snap.as_ref())
     }

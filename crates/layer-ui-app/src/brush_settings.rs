@@ -178,7 +178,7 @@ pub(crate) fn open_pen_dynamics(state: &mut HostState, setting: &str) -> bool {
         state.layout.parts.with_overlay(*hit, |p| *p == target) == Some(true)
     }).unwrap_or_default();
     let host = &mut state.brush_settings;
-    host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().offset_y());
+    host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().presented_offset_y());
     host.dynamics.open(id);
     true
 }
@@ -1359,7 +1359,7 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
     {
         let anchor = ctx.rect_of(hit).unwrap_or_default();
         let host = &mut ctx.state_mut().brush_settings;
-        host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().offset_y());
+        host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().presented_offset_y());
         host.dynamics.toggle(id);
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
@@ -1699,7 +1699,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     let row = view.row(host.dynamics.open_key()?)?;
     let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
     let scope = out.begin_overlay();
-    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting);
+    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting);
     let mut register = |out: &mut crate::retained::CapyPaintCtx<'_>, brush_item, target| {
         let overlay = OverlayPart::Form(part(brush_item, target));
         let node = overlay.node();

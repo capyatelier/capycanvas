@@ -2022,7 +2022,7 @@ fn coasting_scroll_first_move_produces_same_drag_state_as_slop_won_drag() {
 
         let mut slop_won = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         let mut comp = ParentedComponent::default();
-        comp.outer_v.on_binding(ctx.outer_v);
+        comp.outer_v.on_binding(ctx.outer_v, crate::LayoutPhase::Stable);
         comp.outer_v.sync_offset(offset, Some(ctx.outer_v.max_scroll_y));
         slop_won.push(comp);
         let mut slop_comp = CompositorMotionState::new();
@@ -2035,8 +2035,8 @@ fn coasting_scroll_first_move_produces_same_drag_state_as_slop_won_drag() {
             "{dev_name}: pressed state must match slop-won drag");
         assert_eq!(caught.contact(), slop_won.contact(),
             "{dev_name}: contact state must match slop-won drag");
-        assert_eq!(caught.get(&0).unwrap().outer_v.offset_y(), slop_won.get(&0).unwrap().outer_v.offset_y(),
-            "{dev_name}: scroll offset must match slop-won drag");
+        let offsets = |c: &Components<ParentedComponent>| { let v = &c.get(&0).unwrap().outer_v; (v.offset_y(), v.shown_offset_y()) };
+        assert_eq!(offsets(&caught), offsets(&slop_won), "{dev_name}: scroll offset must match slop-won drag");
         assert!(caught.get(&0).unwrap().outer_v.active_chain_state().is_some(),
             "{dev_name}: caught coasting scroll must enter ScrollChain on first Move");
         assert_eq!(
@@ -2924,6 +2924,57 @@ fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
     let t_move = PointerEvent::from_source(touch_src, Move, [start[0], start[1] + 50.0], viewport, ms(26)).with_device_ns(ms(26));
     let _ = dispatch_pointer_event(&mut touch_c, &hits, &mut touch_shell, &touch_scrolls, t_move, |_, _, _, _, _| false, |_, _| ctx.clone());
     assert!(touch_c.get(&0).unwrap().scroll.offset_y().abs() < 0.5, "chain starts from caught presented 50.0 even after unseen sync 95.0");
+}
+
+#[test]
+fn a_parent_drag_keeps_the_list_request_presents_it_in_each_range_and_commits_only_on_a_stable_layout() {
+    use crate::LayoutPhase::{Stable, Transient};
+    use contact_gestures::Axis;
+    use PointerPhase::*;
+
+    let ms = |n: u64| n * 1_000_000;
+    let viewport = [400.0, 844.0];
+    for (max, request, grown_max, settling, stable) in [
+        (600.0, 580.0, 540.0, vec![548.0, 570.0, 590.0], vec![(600.0, 580.0), (560.0, 560.0)]),
+        (40.0, 40.0, 0.0, vec![0.0, 20.0], vec![(40.0, 40.0), (10.0, 10.0)]),
+    ] {
+        let mut ctx = make_chain_ctx(Axis::Vertical, -1.0, vec![0.0, 390.0, 700.0], max);
+        ctx.built_extent = 390.0;
+        let hits = build_chain_hits(&ctx);
+        let start = [60.0, 200.0];
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let mut sheet = ChainComponent::new(390.0, 1);
+        sheet.scroll.on_binding(ctx.viewport, Stable);
+        sheet.scroll.sync_offset(request, Some(max));
+        c.push(sheet);
+        let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(201, 202, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut send = |c: &mut Components<ChainComponent>, ctx: &ChainCtx, phase: PointerPhase, dy: f32, t: u64| {
+            let ev = PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [start[0], start[1] + dy], viewport, t).with_device_ns(t);
+            let _ = dispatch_pointer_event(c, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+        };
+
+        send(&mut c, &ctx, Down, 0.0, ms(0));
+        for i in 1..=12 {
+            send(&mut c, &ctx, Move, -5.0 * i as f32, ms(32 * i));
+        }
+        let grown = c.get(&0).unwrap().track.sample(ms(384));
+        assert!((grown - 450.0).abs() < 0.5, "a slow drag up grows the sheet first: {grown}");
+        ctx.built_extent = grown;
+        ctx.viewport.max_scroll_y = grown_max;
+        c.get_mut(&0).unwrap().scroll.on_binding(ctx.viewport, Transient);
+        send(&mut c, &ctx, Up, -60.0, ms(600));
+        let sheet = c.get_mut(&0).unwrap();
+        assert!((sheet.track.sample(ms(5_000)) - 390.0).abs() < 0.5, "the sheet springs back to its stop");
+        assert_eq!((sheet.scroll.offset_y(), sheet.scroll.shown_offset_y()), (request, request.min(grown_max)), "release keeps the request and shows it in the grown range");
+        for max_scroll_y in settling {
+            sheet.scroll.on_binding(ScrollBinding { max_scroll_y, ..ctx.viewport }, Transient);
+            assert_eq!((sheet.scroll.offset_y(), sheet.scroll.shown_offset_y()), (request, request.min(max_scroll_y)), "a settling layout of range {max_scroll_y}");
+        }
+        for (max_scroll_y, committed) in stable {
+            sheet.scroll.on_binding(ScrollBinding { max_scroll_y, ..ctx.viewport }, Stable);
+            assert_eq!((sheet.scroll.offset_y(), sheet.scroll.shown_offset_y()), (committed, committed), "a stable layout of range {max_scroll_y}");
+        }
+    }
 }
 
 #[test]

@@ -1855,7 +1855,7 @@ impl<C: Component> Components<C> {
                     _ => Update::ignored(),
                 };
                 let view = self.entries[idx].scroll_view(ctx, &hit.target)?;
-                view.on_binding(b);
+                view.refresh_binding(b);
                 update.merge(view.handle_scroll(input, b));
                 self.precise_scroll = view.has_scroll_gesture()
                     .then(|| PreciseScrollOwner { hit: RoutedHit::clone(hit), key, release_ns: view.scroll_release_due() });
@@ -2443,6 +2443,9 @@ pub fn wheel_delta(axis: Axis, delta: [f32; 2]) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollEdgeMode { Both, LockMin, LockMax }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutPhase { Stable, Transient }
+
 #[derive(Clone, Debug)]
 struct ScrollDragState {
     scroll_id: ScrollId,
@@ -2548,7 +2551,7 @@ pub struct ScrollView {
     rebuild_at_zero: bool,
     precise: Option<Box<PreciseScroll>>,
     thumb_drag: Option<ThumbDragState>,
-    chain: Option<(crate::settle::Zone, f32)>,
+    chain: Option<crate::settle::Zone>,
     revision: u64,
     bound: Option<ScrollBinding>,
 }
@@ -2584,7 +2587,13 @@ impl ScrollView {
 
     pub fn key(&self) -> ScrollAreaKey { self.key }
     pub fn offset_y(&self) -> f32 { self.offset_y }
-    pub fn shown_offset_y(&self) -> f32 { self.offset_y + self.overshoot }
+    pub fn presented_offset_y(&self) -> f32 {
+        self.bound.map_or(self.offset_y, |b| self.offset_y.clamp(0.0, b.max_scroll_y.max(0.0)))
+    }
+    pub fn shown_offset_y(&self) -> f32 { self.presented_offset_y() + self.overshoot }
+    pub fn held_offset_y(&self) -> f32 {
+        if self.has_active_drag() || self.follows_scroll() { self.shown_offset_y() } else { self.presented_offset_y() }
+    }
     pub fn built_offset_y(&self) -> f32 { self.built_offset_y }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn has_active_drag(&self) -> bool { self.thumb_drag.is_some() || self.chain.is_some() }
@@ -2592,14 +2601,11 @@ impl ScrollView {
 
     pub(crate) fn begin_chain_scroll<Msg>(&mut self, binding: ScrollBinding, presented_y: Option<f32>) -> Update<Msg> {
         self.precise = None;
-        self.on_binding(binding);
+        self.refresh_binding(binding);
         let max = binding.max_scroll_y.max(0.0);
-        let shown = presented_y.unwrap_or(self.offset_y + self.overshoot);
-        self.overshoot = 0.0;
-        self.offset_y = shown;
-        let edge = self.touch_edge();
-        let raw_y = scroll_settle_spec(max, edge).raw(self.offset_y);
-        self.chain = Some((edge, raw_y));
+        if let Some(caught) = presented_y { self.hold_at(caught, max); }
+        let shown = self.shown_offset_y();
+        self.chain = Some(self.touch_edge());
         let mut resp = Update::ignored();
         if (shown - shown.clamp(0.0, max)).abs() > 1e-4 { resp.push_effect(Effect::ScrollTo(self.key, shown)); }
         resp
@@ -2608,18 +2614,18 @@ impl ScrollView {
     pub fn consume_delta<Msg>(&mut self, delta: f32, max_scroll_y: f32, edges: ScrollEdgeMode) -> (f32, Update<Msg>) {
         if max_scroll_y <= 0.5 || delta == 0.0 { return (0.0, Update::ignored()); }
         let max = max_scroll_y.max(0.0);
-        let edge = self.chain.map_or_else(|| self.touch_edge(), |(e, _)| e);
+        let edge = self.chain.unwrap_or_else(|| self.touch_edge());
         let mut spec = scroll_settle_spec(max, edge);
         if edges == ScrollEdgeMode::LockMin { spec.below = crate::settle::Zone::Locked; }
         if edges == ScrollEdgeMode::LockMax { spec.above = crate::settle::Zone::Locked; }
-        let cur_raw = self.chain.map_or_else(|| spec.raw(self.offset_y), |(_, r)| r);
+        let cur_raw = spec.raw(self.presented_offset_y().min(max) + self.overshoot);
         let (cur_raw, next_raw) = match edges {
             ScrollEdgeMode::Both => (cur_raw, cur_raw + delta),
             ScrollEdgeMode::LockMin => { let c = cur_raw.max(0.0); (c, (c + delta).max(0.0)) }
             ScrollEdgeMode::LockMax => { let c = cur_raw.min(max); (c, (c + delta).min(max)) }
         };
         let used = next_raw - cur_raw;
-        self.chain = Some((edge, next_raw));
+        self.chain = Some(edge);
         if used.abs() <= 1e-4 { return (0.0, Update::ignored()); }
         let mut resp = Update::consumed();
         self.show_held(spec.present(next_raw), max, &mut resp);
@@ -2627,32 +2633,33 @@ impl ScrollView {
     }
 
     pub(crate) fn release_chain_fling<Msg>(&mut self, binding: ScrollBinding, velocity_y: f32, max_scroll_y: f32, start_ns: u64, now_ns: u64) -> Update<Msg> {
-        let from = self.offset_y;
-        let edge = self.chain.take().map_or_else(|| self.touch_edge(), |(e, _)| e);
-        self.on_binding(binding);
+        self.refresh_binding(binding);
+        let from = self.shown_offset_y();
+        let edge = self.chain.take().unwrap_or_else(|| self.touch_edge());
         let mut resp = Update::consumed().with_rebuild();
         self.start_settle(binding.scroll_id, binding.transform_id, max_scroll_y.max(0.0), edge, crate::DragSettle::at(from), from, velocity_y, start_ns, now_ns, &mut resp);
         self.revision = self.revision.wrapping_add(1);
         resp
     }
 
-    pub(crate) fn finish_chain_at_rest<Msg>(&mut self, max_scroll_y: f32) -> Update<Msg> {
+    pub(crate) fn finish_chain_at_rest<Msg>(&mut self) -> Update<Msg> {
         self.chain = None;
         let mut resp = Update::ignored();
-        let max = max_scroll_y.max(0.0);
-        let clamped = self.offset_y.clamp(0.0, max);
-        if (self.offset_y - clamped).abs() > 1e-4 { self.apply_offset(clamped, max, &mut resp); }
+        if std::mem::take(&mut self.overshoot) != 0.0 {
+            resp.push_effect(Effect::ScrollTo(self.key, self.presented_offset_y()));
+            resp.rebuild = true;
+        }
         self.revision = self.revision.wrapping_add(1);
         resp
     }
 
     pub(crate) fn cancel_chain_scroll<Msg>(&mut self, now_ns: u64) -> Update<Msg> {
-        let from = self.offset_y;
-        let edge = self.chain.take().map_or_else(|| self.touch_edge(), |(e, _)| e);
+        let from = self.shown_offset_y();
+        let edge = self.chain.take().unwrap_or_else(|| self.touch_edge());
         let max = self.bound.map_or(0.0, |b| b.max_scroll_y.max(0.0));
         let clamped = from.clamp(0.0, max);
         let mut resp = Update::ignored();
-        if (from - clamped).abs() > 1e-4 {
+        if self.overshoot != 0.0 {
             if let Some(binding) = self.bound {
                 self.start_settle(binding.scroll_id, binding.transform_id, max, edge, crate::DragSettle::at(from), from, 0.0, now_ns, now_ns, &mut resp);
                 resp.rebuild = true;
@@ -2664,7 +2671,7 @@ impl ScrollView {
     }
 
     #[cfg(test)]
-    pub(crate) fn active_chain_state(&self) -> Option<(crate::settle::Zone, f32)> { self.chain }
+    pub(crate) fn active_chain_state(&self) -> Option<crate::settle::Zone> { self.chain }
 
     #[cfg(test)]
     pub(crate) fn overshoot(&self) -> f32 { self.overshoot }
@@ -2672,7 +2679,7 @@ impl ScrollView {
     pub(crate) fn has_overshoot(&self) -> bool { self.overshoot != 0.0 }
 
     pub(crate) fn stop_coasting_at<Msg>(&mut self, presented_y: Option<f32>, max_scroll_y: f32) -> Update<Msg> {
-        let shown = presented_y.unwrap_or(self.offset_y + self.overshoot);
+        let shown = presented_y.unwrap_or_else(|| self.shown_offset_y());
         let clamped = shown.clamp(0.0, max_scroll_y.max(0.0));
         self.offset_y = clamped;
         self.overshoot = shown - clamped;
@@ -2684,15 +2691,10 @@ impl ScrollView {
 
     pub(crate) fn settle_stopped_overshoot<Msg>(&mut self, presented_y: Option<f32>, now_ns: u64) -> Update<Msg> {
         let Some(b) = self.bound else { return Update::ignored() };
-        let overshoot = std::mem::take(&mut self.overshoot);
-        let from = presented_y.unwrap_or(self.offset_y + overshoot);
-        let clamped = from.clamp(0.0, b.max_scroll_y.max(0.0));
+        let from = presented_y.unwrap_or_else(|| self.shown_offset_y());
+        self.hold_at(from, b.max_scroll_y);
         self.revision = self.revision.wrapping_add(1);
-        if from == clamped {
-            self.offset_y = clamped;
-            return Update::ignored().with_rebuild();
-        }
-        self.offset_y = from;
+        if self.overshoot == 0.0 { return Update::ignored().with_rebuild(); }
         let edge = self.touch_edge();
         let mut resp = Update::ignored().with_rebuild();
         self.start_settle(b.scroll_id, b.transform_id, b.max_scroll_y.max(0.0), edge, crate::DragSettle::at(from), from, 0.0, now_ns, now_ns, &mut resp);
@@ -2717,15 +2719,16 @@ impl ScrollView {
             PointerPhase::Down => {
                 let track = track?;
                 if !track.band().contains(event.pos) { return None; }
-                let thumb = track.thumb(self.offset_y);
+                let presented = self.presented_offset_y();
+                let thumb = track.thumb(presented);
                 let mut u = Update::consumed().with_capture().with_effect(Effect::CancelFling(self.key));
                 if !thumb.expand(4.).contains(event.pos) {
-                    let warped = track.drag_offset(self.offset_y, event.pos[1] - (thumb.y + thumb.height * 0.5));
+                    let warped = track.drag_offset(presented, event.pos[1] - (thumb.y + thumb.height * 0.5));
                     u = u.with_rebuild();
                     self.apply_offset(warped, track.max_offset, &mut u);
                     self.revision = self.revision.wrapping_add(1);
                 }
-                self.thumb_drag = Some(ThumbDragState { track, origin_y: event.pos[1], start_offset_y: self.offset_y });
+                self.thumb_drag = Some(ThumbDragState { track, origin_y: event.pos[1], start_offset_y: self.presented_offset_y() });
                 Some(u)
             }
             PointerPhase::Move => {
@@ -2757,10 +2760,16 @@ impl ScrollView {
         crate::settle::Zone::Elastic { max_travel: self.reach(), stiffness: crate::settle::TRACKPAD_RUBBER_BAND }
     }
 
-    pub fn on_binding(&mut self, binding: ScrollBinding) {
+    pub fn on_binding(&mut self, binding: ScrollBinding, phase: LayoutPhase) {
+        self.refresh_binding(binding);
+        if phase == LayoutPhase::Stable && self.chain.is_none() && !self.follows_scroll() {
+            self.offset_y = self.offset_y.clamp(0.0, binding.max_scroll_y.max(0.0));
+        }
+    }
+
+    pub(crate) fn refresh_binding(&mut self, binding: ScrollBinding) {
         self.bound = Some(binding);
         let ScrollBinding { scroll_id, transform_id, max_scroll_y, built_offset_y, .. } = binding;
-        if self.chain.is_none() && !self.follows_scroll() { self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0)); }
         self.built_offset_y = built_offset_y.clamp(0.0, max_scroll_y.max(0.0));
         if let Some(precise) = self.precise.as_deref_mut() {
             precise.drag.scroll_id = scroll_id;
@@ -2811,7 +2820,7 @@ impl ScrollView {
     }
 
     pub fn reveal<Msg>(&mut self, start: f32, size: f32, binding: ScrollBinding) -> Update<Msg> {
-        let delta = crate::widget::scrollbar::reveal_delta(start, size, self.offset_y, binding.length(), crate::widget::RevealAlign::Nearest);
+        let delta = crate::widget::scrollbar::reveal_delta(start, size, self.presented_offset_y(), binding.length(), crate::widget::RevealAlign::Nearest);
         if delta == 0. { return Update::consumed(); }
         let mut resp = self.handle_wheel(delta, binding.max_scroll_y);
         if !resp.rebuild {
@@ -2827,7 +2836,7 @@ impl ScrollView {
         max_scroll_y: f32,
     ) -> Update<Msg> {
         let mut resp = Update::consumed().with_effect(Effect::CancelFling(self.key));
-        self.apply_offset(self.offset_y + delta_y, max_scroll_y, &mut resp);
+        self.apply_offset(self.presented_offset_y() + delta_y, max_scroll_y, &mut resp);
         resp
     }
 
@@ -2842,13 +2851,14 @@ impl ScrollView {
         let mut resp = Update::consumed();
         if self.precise.is_none() {
             resp.push_effect(Effect::CancelFling(self.key));
-            self.offset_y += std::mem::take(&mut self.overshoot);
-            let (mut settle, mut finger) = (crate::DragSettle::at(self.offset_y), crate::DragVelocity::default());
+            let shown = self.shown_offset_y();
+            self.hold_at(shown, binding.max_scroll_y);
+            let (mut settle, mut finger) = (crate::DragSettle::at(shown), crate::DragVelocity::default());
             settle.press_at(&mut finger, input.input_ns, input.now_ns);
             let edge = self.touchpad_edge();
             let drag = ScrollDragState {
                 scroll_id: binding.scroll_id, transform_id: binding.transform_id, max_scroll_y: binding.max_scroll_y,
-                start_raw_y: scroll_settle_spec(binding.max_scroll_y, edge).raw(self.offset_y), edge, settle, finger, now_ns: input.now_ns,
+                start_raw_y: scroll_settle_spec(binding.max_scroll_y, edge).raw(shown), edge, settle, finger, now_ns: input.now_ns,
             };
             self.precise = Some(Box::new(PreciseScroll { drag, travel: 0.0, input_ns: input.input_ns, samples: [(0.0, u64::MAX); DECAY_RUN], held: false, glide: None, spent: false }));
         }
@@ -2898,9 +2908,14 @@ impl ScrollView {
         resp
     }
 
+    fn hold_at(&mut self, shown: f32, max_scroll_y: f32) -> f32 {
+        self.offset_y = shown.clamp(0.0, max_scroll_y.max(0.0));
+        self.overshoot = shown - self.offset_y;
+        self.offset_y
+    }
+
     fn show_held<Msg>(&mut self, shown: f32, max_scroll_y: f32, resp: &mut Update<Msg>) {
-        self.offset_y = shown;
-        let clamped = shown.clamp(0.0, max_scroll_y.max(0.0));
+        let clamped = self.hold_at(shown, max_scroll_y);
         let needs_rebuild = self.needs_rebuild_at(clamped);
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
         resp.push_effect(Effect::ScrollTo(self.key, shown));

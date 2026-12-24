@@ -1188,7 +1188,7 @@ mod tests {
         let _ = harness.route(touch(PointerPhase::Down, drag[0].0, drag[0].1 * ms));
         for &(y, at) in &drag[1..] {
             let _ = harness.route(touch(PointerPhase::Move, y, at * ms));
-            shown.push(harness.scroll().offset_y());
+            shown.push(harness.scroll().shown_offset_y());
         }
         let release = drag.last().unwrap().1 * ms;
         let (up, _) = harness.route(touch(end, drag.last().unwrap().0, release));
@@ -1316,7 +1316,7 @@ mod tests {
                 max_scroll_y: 1000.0, axis: contact_gestures::Axis::Vertical,
             };
             let mut scroll = crate::component::ScrollView::new(ScrollAreaKey(9));
-            scroll.on_binding(binding);
+            scroll.on_binding(binding, crate::LayoutPhase::Stable);
             scroll.sync_offset(start, Some(1000.0));
             Self { scene, binding, scroll }
         }
@@ -1329,7 +1329,7 @@ mod tests {
         fn stream(&mut self, gesture: crate::ScrollGesture, deltas: &[f32], from_ms: u64, every_ms: u64) -> Vec<f32> {
             deltas.iter().enumerate().map(|(i, delta)| {
                 self.send(gesture, *delta, from_ms + every_ms * i as u64);
-                self.scroll.offset_y()
+                self.scroll.shown_offset_y()
             }).collect()
         }
 
@@ -1592,7 +1592,7 @@ mod tests {
             let shown: Vec<f32> = effects.iter().flatten().filter_map(|e| match e { Effect::ScrollTo(_, y) => Some(*y), _ => None }).collect();
             assert!(effects.iter().all(|step| !starts_glide(step)) && shown.len() == effects.len() && shown.windows(2).all(|pair| pair[1] > pair[0]),
                 "{case}: fingers past the end keep stretching it: {shown:?}");
-            assert!(rig.scroll.offset_y() > 1000.0);
+            assert!(rig.scroll.shown_offset_y() > 1000.0);
         }
         let (mut rig, effects) = pull(Stream, 120.0, &decayed);
         let sprang = effects.iter().position(|step| starts_glide(step));
@@ -1707,7 +1707,7 @@ mod tests {
         let effects = rig.send(crate::ScrollGesture::Held, 1.0, 110);
         comp.apply_effects(&effects);
         assert!(!comp.is_active(), "new fingers stop the spring: {effects:?}");
-        let held = rig.scroll.offset_y();
+        let held = rig.scroll.shown_offset_y();
         assert!(held < 0.0 && (held - spring_at).abs() < 1.0, "the fingers pick the grid up where the spring had it: {held} vs {spring_at}");
     }
 

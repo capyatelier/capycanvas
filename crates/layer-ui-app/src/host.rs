@@ -694,7 +694,9 @@ impl HostState {
             .chain(self.calibration.form.scroll_views_mut())
             .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll, self.command_search.results_mut()]).find(|view| view.key() == key)
     }
-    pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
+    pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::held_offset_y) }
+    #[cfg(test)]
+    pub(crate) fn requested_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn presented_snapshot<'a>(&'a self, layout: &'a LayoutTree) -> Option<&'a UiSnapshot> {
         presented_snapshot_in(self.has_presented_scene, self.snapshot.as_deref(), layout)
     }
@@ -1260,6 +1262,8 @@ impl WorkspaceHost {
         self.state.bubbles.set_stamp_preview(id, tex);
     }
     pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.state.live_scroll_offset(key).unwrap_or(0.0) }
+    #[cfg(test)]
+    pub(crate) fn requested_scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.state.requested_scroll_offset(key).unwrap_or(0.0) }
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         self.state.sync_scroll_offset(key, offset_y)
     }

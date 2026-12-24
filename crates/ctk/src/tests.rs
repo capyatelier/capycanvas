@@ -218,7 +218,7 @@ impl ScrollChainHarness {
 
     pub(crate) fn with_hit_rect(key: ScrollAreaKey, binding: crate::ScrollBinding, hit_rect: Rect, start_offset: f32) -> Self {
         let mut scroll = ScrollView::new(key);
-        scroll.on_binding(binding);
+        scroll.on_binding(binding, crate::LayoutPhase::Stable);
         scroll.sync_offset(start_offset, Some(binding.max_scroll_y));
         let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(ScrollChainComp { scroll });

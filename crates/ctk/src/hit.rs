@@ -86,7 +86,10 @@ impl<T> Default for ScrollBindings<T> {
 
 impl<T> ScrollBindings<T> {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&ScrollAreaKey, &ScrollBinding)> {
-        self.0.iter().map(|v| (&v.key, &v.binding))
+        self.iter_routed().map(|(key, binding, _)| (key, binding))
+    }
+    pub fn iter_routed(&self) -> impl DoubleEndedIterator<Item = (&ScrollAreaKey, &ScrollBinding, &T)> {
+        self.0.iter().map(|v| (&v.key, &v.binding, &v.target))
     }
     pub fn get(&self, key: &ScrollAreaKey) -> Option<&ScrollBinding> {
         self.iter().rev().find_map(|(k, b)| (k == key).then_some(b))
