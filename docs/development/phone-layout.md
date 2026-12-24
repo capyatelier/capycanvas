@@ -224,6 +224,8 @@ is no bridge joining a tile to its sheet.
   edge at 700 px/s or faster (`edge_sheet_close_fling`) closes the sheet from
   any stop. Otherwise, below 800 px/s (`edge_sheet_fling`), a release settles
   to the nearest stop, and faster flicks step one stop in the flick direction.
+  A drag that began by scrolling a list never flicks the sheet closed; it
+  closes only when released nearest to closed.
   A drag that only scrolled a list hands its speed to the list. One spring (`edge_sheet_spring`, damping
   0.9, stiffness 700, ~0.24 s, no visible bounce) carries release velocity, and
   pulling past expanded rubber-bands. When the keyboard or the sheet's layout

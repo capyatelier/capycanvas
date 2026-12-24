@@ -143,7 +143,7 @@ pub trait ScrollParent<Msg> {
     fn begin_chain(&mut self, lane: ContactLane, source: PointerSource, device_ns: u64, now_ns: u64) -> bool;
     fn pre_scroll(&mut self, source: PointerSource, delta: f32, device_ns: u64, now_ns: u64) -> ScrollParentStep<Msg>;
     fn post_scroll(&mut self, source: PointerSource, delta: f32, allow_overshoot: bool, device_ns: u64, now_ns: u64) -> ScrollParentStep<Msg>;
-    fn release(&mut self, source: PointerSource, handoff: crate::ReleaseHandoff, now_ns: u64) -> Update<Msg>;
+    fn release(&mut self, source: PointerSource, handoff: crate::ReleaseHandoff, began_by_scrolling: bool, now_ns: u64) -> Update<Msg>;
     fn finish_at_full(&mut self, source: PointerSource, now_ns: u64) -> Update<Msg>;
     fn cancel(&mut self, source: PointerSource, now_ns: u64) -> Update<Msg>;
 }
@@ -2410,7 +2410,7 @@ const DECAY_DROP: f32 = 0.15;
 pub fn scroll_settle_spec(max_scroll_y: f32, edge: crate::settle::Zone) -> crate::SettleSpec {
     crate::SettleSpec {
         free: [0.0, max_scroll_y.max(0.0)], below: edge, above: edge, detents: Vec::new(), snaps: crate::SnapPoints::Scroll,
-        spring: crate::settle::CAROUSEL_SPRING, fling_velocity: 0.0, first_stop_fling: None, no_overshoot: false,
+        spring: crate::settle::CAROUSEL_SPRING, fling_velocity: 0.0, first_stop_fling: crate::FirstStopFling::Ordinary, no_overshoot: false,
     }
 }
 

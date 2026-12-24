@@ -2114,8 +2114,8 @@ impl crate::ScrollParent<ChainEvent> for ChainSheetAdapter<'_> {
     fn post_scroll(&mut self, source: PointerSource, delta: f32, allow_overshoot: bool, device_ns: u64, now_ns: u64) -> crate::ScrollParentStep<ChainEvent> {
         crate::ScrollParentStep::from_used(self.track.post_scroll(self.spec, source, delta, allow_overshoot, device_ns, now_ns, false))
     }
-    fn release(&mut self, source: PointerSource, handoff: crate::ReleaseHandoff, now_ns: u64) -> Update<ChainEvent> {
-        let step = self.track.release_chain(self.spec, source, handoff, now_ns, false);
+    fn release(&mut self, source: PointerSource, handoff: crate::ReleaseHandoff, began_by_scrolling: bool, now_ns: u64) -> Update<ChainEvent> {
+        let step = self.track.release_chain(self.spec, source, handoff, began_by_scrolling, now_ns, false);
         if step == crate::SheetTrackStep::Ignored {
             return Update::ignored();
         }
@@ -2678,7 +2678,7 @@ fn sheet_track_enforces_single_owning_source_across_grip_and_scroll_chain() {
         assert!(!track.begin_grip(1, &PointerEvent::from_source(src_b, Down, [60.0, 200.0], viewport, ms(8)).with_device_ns(ms(8)), 1, -1.0));
         assert_eq!(track.pre_scroll(&ctx.spec, src_b, 40.0, ms(16), ms(16), false), 0.0, "non-owner pre_scroll ignored");
         assert_eq!(track.post_scroll(&ctx.spec, src_b, -40.0, true, ms(16), ms(16), false), 0.0, "non-owner post_scroll ignored");
-        assert_eq!(track.release_chain(&ctx.spec, src_b, crate::ReleaseHandoff { from: [0.0; 2], velocity: [0.0; 2], start_ns: ms(16) }, ms(16), false), crate::SheetTrackStep::Ignored);
+        assert_eq!(track.release_chain(&ctx.spec, src_b, crate::ReleaseHandoff { from: [0.0; 2], velocity: [0.0; 2], start_ns: ms(16) }, false, ms(16), false), crate::SheetTrackStep::Ignored);
         assert!(!track.finish_chain_at_full(&ctx.spec, src_b));
         assert!(!track.cancel_owned(&ctx.spec, src_b, ms(16), false));
         assert_eq!(track.grip_pointer(&ctx.spec, &PointerEvent::from_source(src_b, Up, [60.0, 200.0], viewport, ms(16)).with_device_ns(ms(16)), false), crate::SheetTrackStep::Ignored);

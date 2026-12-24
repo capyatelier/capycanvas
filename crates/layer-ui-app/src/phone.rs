@@ -1878,8 +1878,8 @@ impl ctk::ScrollParent<AppIntent> for PhoneSheetScrollParent<'_> {
         ctk::ScrollParentStep::from_used(self.sheet.track.post_scroll(&self.spec, source, delta, allow_overshoot, device_ns, now_ns, self.reduced))
     }
 
-    fn release(&mut self, source: ctk::PointerSource, handoff: ctk::ReleaseHandoff, now_ns: u64) -> Update<AppIntent> {
-        let step = self.sheet.track.release_chain(&self.spec, source, handoff, now_ns, self.reduced);
+    fn release(&mut self, source: ctk::PointerSource, handoff: ctk::ReleaseHandoff, began_by_scrolling: bool, now_ns: u64) -> Update<AppIntent> {
+        let step = self.sheet.track.release_chain(&self.spec, source, handoff, began_by_scrolling, now_ns, self.reduced);
         if step == SheetTrackStep::Ignored {
             return Update::ignored();
         }

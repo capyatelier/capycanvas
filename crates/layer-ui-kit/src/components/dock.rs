@@ -13,7 +13,7 @@ const COLUMN_SPRING: SpringParams = SpringParams::new(1.0, 1.0, 1000.0);
 
 fn column_give_spec() -> SettleSpec {
     SettleSpec { free: [0.0, f32::MAX], below: Zone::Resist { max_travel: COLUMN_GIVE, stiffness: RUBBER_BAND }, above: Zone::Free,
-        detents: Vec::new(), snaps: SnapPoints::Range, spring: COLUMN_SPRING, fling_velocity: 0.0, first_stop_fling: None, no_overshoot: false }
+        detents: Vec::new(), snaps: SnapPoints::Range, spring: COLUMN_SPRING, fling_velocity: 0.0, first_stop_fling: ctk::FirstStopFling::Ordinary, no_overshoot: false }
 }
 
 fn trimmed(bounds: Bounds, edge: Edge, by: f32) -> Bounds {

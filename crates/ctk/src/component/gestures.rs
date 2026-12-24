@@ -202,6 +202,15 @@ pub(super) enum DirectMode { None, Chord, Hold }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMover { Parent, Viewport }
 
+struct ChainMovers { first: Option<ChainMover>, last: ChainMover }
+
+impl ChainMovers {
+    fn moved(&mut self, mover: ChainMover) {
+        self.first.get_or_insert(mover);
+        self.last = mover;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection { None, Standard, ParentChain, ViewportChain }
 
@@ -226,7 +235,7 @@ pub(super) struct ScrollChain<C: Component> {
     viewport: Option<ChainViewport<C>>,
     last_pos: [f32; 2],
     velocity: crate::DragVelocity<1>,
-    last_mover: ChainMover,
+    movers: ChainMovers,
 }
 
 type OfferedTarget<T, K> = ((RoutedHit<T, K>, Rect), GestureOffers);
@@ -861,7 +870,7 @@ impl<C: Component> Components<C> {
         let chain = ScrollChain {
             parent, axis, sign, source: down.source, viewport, last_pos: down.pos,
             velocity: crate::DragVelocity::start([sign * axis.along(down.pos)], down.device_ns),
-            last_mover,
+            movers: ChainMovers { first: None, last: last_mover },
         };
         Some((chain, out, transition))
     }
@@ -891,7 +900,7 @@ impl<C: Component> Components<C> {
             }),
             None => (0.0, 0.0),
         };
-        if pre_used.abs() > 1e-4 { chain.last_mover = ChainMover::Parent; }
+        if pre_used.abs() > 1e-4 { chain.movers.moved(ChainMover::Parent); }
         let rem = d - pre_used;
         let mut vp_used_d = 0.0;
         let mut has_overflowing_vp = false;
@@ -914,7 +923,7 @@ impl<C: Component> Components<C> {
                 out.merge(vp_upd);
                 vp_used_d = -chain.sign * used_scroll;
                 if vp_used_d.abs() > 1e-4 {
-                    chain.last_mover = ChainMover::Viewport;
+                    chain.movers.moved(ChainMover::Viewport);
                 }
             }
         }
@@ -926,7 +935,7 @@ impl<C: Component> Components<C> {
             })
         {
             out.merge(step.update);
-            if step.used.abs() > 1e-4 { chain.last_mover = ChainMover::Parent; }
+            if step.used.abs() > 1e-4 { chain.movers.moved(ChainMover::Parent); }
         }
         out
     }
@@ -952,7 +961,7 @@ impl<C: Component> Components<C> {
             Some((vp_hit, *vp_key, binding, effective_max))
         });
         let mut out = Update::consumed();
-        if is_full && chain.last_mover == ChainMover::Viewport
+        if is_full && chain.movers.last == ChainMover::Viewport
             && let Some((vp_hit, vp_key, binding, effective_max)) = live_vp.filter(|(_, _, _, max)| *max > 0.5)
         {
             if let Some((idx, parent_hit)) = parent_ref
@@ -965,8 +974,9 @@ impl<C: Component> Components<C> {
             }
             return out;
         }
+        let began_by_scrolling = chain.movers.first == Some(ChainMover::Viewport);
         if let Some((idx, parent_hit)) = parent_ref
-            && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| parent.release(chain.source, handoff, now_ns))
+            && let Some(upd) = self.entries[idx].with_scroll_parent(ctx, &parent_hit.target, |parent| parent.release(chain.source, handoff, began_by_scrolling, now_ns))
         {
             out.merge(upd);
         }

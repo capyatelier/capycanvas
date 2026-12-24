@@ -19385,3 +19385,74 @@ fn a_fast_list_fling_that_reaches_the_top_keeps_the_phone_drawer_open() {
         assert!(h.host.scroll_offset(key) < 1.0, "{name}: the fling scrolls the list to its top: {scrolled} -> {}", h.host.scroll_offset(key));
     }
 }
+
+#[test]
+fn a_fast_swipe_that_starts_by_scrolling_a_list_never_closes_the_phone_drawer() {
+    for viewport in [[411.0, 891.0], [390.0, 844.0]] {
+        let key = crate::panel_ctx::scroll_keys::LAYERS;
+        let open_layers = || {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+            h.host.set_reduced_motion(false);
+            for _ in 0..14 {
+                h.apply([UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }]);
+            }
+            h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+            settle_phone_sheet(&mut h);
+            let full = drag_sheet_grip_to(&mut h, f32::MAX).expect("Layers at full");
+            (h, full)
+        };
+        let swipe_down = |h: &mut PhoneHarness, id: u64, travel: f32| -> Vec<UiAction> {
+            let sheet = h.host.sheet_rect(h.now).expect("open sheet");
+            let start = [sheet.x + sheet.width * 0.5, sheet.y + sheet.height * 0.4];
+            let _ = h.touch(id, PointerPhase::Down, start, 2);
+            for i in 1..=12 {
+                let _ = h.touch(id, PointerPhase::Move, [start[0], start[1] + travel * i as f32 / 12.0], 10);
+            }
+            h.touch(id, PointerPhase::Up, [start[0], start[1] + travel * 13.0 / 12.0], 10).into_ui_actions().collect()
+        };
+        let dismisses = |acts: &[UiAction]| acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } }));
+
+        let (mut h, full) = open_layers();
+        let bottom = h.host.latest_layout().scroll_bindings.get(&key).expect("the Layers list scrolls at full").max_scroll_y;
+        assert!(bottom > 100.0, "{viewport:?}: the Layers list overflows at full {full}: {bottom}");
+        let _ = h.host.sync_scroll_offset(key, bottom);
+        let _ = h.frame();
+        let acts = swipe_down(&mut h, 6, bottom + 120.0);
+        assert!(!dismisses(&acts), "{viewport:?}: a swipe that scrolled the list {bottom} pt back to its top and kept going does not close the drawer: {acts:?}");
+        h.apply(acts);
+        settle_phone_sheet(&mut h);
+        assert!(crate::phone::active_sheet_in(&h.snap).is_some(), "{viewport:?}: the drawer stays open after the list swipe");
+        assert!(h.host.scroll_offset(key) < 1.0, "{viewport:?}: the swipe scrolled the list to its top: {}", h.host.scroll_offset(key));
+
+        let (mut h, _) = open_layers();
+        assert!(h.host.scroll_offset(key) < 1.0, "{viewport:?}: a fresh list starts at its top");
+        let acts = swipe_down(&mut h, 7, 300.0);
+        assert!(dismisses(&acts), "{viewport:?}: a strong swipe on a list already at its top moves the sheet first and closes it: {acts:?}");
+
+        let menu_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key();
+        let mut h = PhoneHarness::new(Platform::Web, viewport, 1.0, WorkspacePreset::Illustrator);
+        h.host.set_reduced_motion(false);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let view_route = h.snap.phone_menu.as_deref().expect("menu open").pages.iter()
+            .find(|p| p.sections.iter().flatten().any(|r| matches!(
+                r.action.as_ref(),
+                Some(UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } }) if matches!(**action, UiAction::Invoke { command: CommandId::Fullscreen })
+            )))
+            .map(|p| p.id.clone())
+            .expect("View page");
+        h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: view_route, menu: None } }]);
+        settle_phone_sheet(&mut h);
+        let open = sheet_extent(&h).expect("menu sheet");
+        let bottom = h.host.latest_layout().scroll_bindings.get(&menu_key).expect("the View page scrolls").max_scroll_y;
+        assert!(bottom > 60.0, "{viewport:?}: the View page overflows the menu: {bottom}");
+        let _ = h.host.sync_scroll_offset(menu_key, bottom);
+        let _ = h.frame();
+        let acts = swipe_down(&mut h, 8, bottom + 120.0);
+        assert!(!dismisses(&acts), "{viewport:?}: a swipe that scrolled the menu page {bottom} pt back to its top and kept going does not close the menu: {acts:?}");
+        h.apply(acts);
+        settle_phone_sheet(&mut h);
+        assert!(crate::phone::active_sheet_in(&h.snap).is_some(), "{viewport:?}: the menu stays open after the page swipe");
+        assert!((sheet_extent(&h).unwrap() - open).abs() < 1.0, "{viewport:?}: the menu keeps its only open stop {open}: {:?}", sheet_extent(&h));
+        assert!(h.host.scroll_offset(menu_key) < 1.0, "{viewport:?}: the swipe scrolled the menu page to its top: {}", h.host.scroll_offset(menu_key));
+    }
+}

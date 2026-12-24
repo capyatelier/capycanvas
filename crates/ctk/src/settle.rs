@@ -116,7 +116,7 @@ impl<const N: usize> DragVelocity<N> {
 
 pub fn free_spec(spring: SpringParams) -> SettleSpec {
     SettleSpec { free: [f32::MIN, f32::MAX], below: Zone::Free, above: Zone::Free, detents: Vec::new(), snaps: SnapPoints::Range,
-        spring, fling_velocity: 0.0, first_stop_fling: None, no_overshoot: false }
+        spring, fling_velocity: 0.0, first_stop_fling: FirstStopFling::Ordinary, no_overshoot: false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,6 +160,9 @@ impl Detent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SnapPoints { Range, Scroll, Points(Vec<f32>) }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FirstStopFling { Ordinary, At(f32), Never }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettleSpec {
     pub free: [f32; 2],
@@ -169,7 +172,7 @@ pub struct SettleSpec {
     pub snaps: SnapPoints,
     pub spring: SpringParams,
     pub fling_velocity: f32,
-    pub first_stop_fling: Option<f32>,
+    pub first_stop_fling: FirstStopFling,
     pub no_overshoot: bool,
 }
 
@@ -185,13 +188,17 @@ impl SettleSpec {
             snaps: SnapPoints::Points(points),
             spring,
             fling_velocity,
-            first_stop_fling: None,
+            first_stop_fling: FirstStopFling::Ordinary,
             no_overshoot: false,
         }
     }
 
     pub fn flinging_to_first_stop_at(self, velocity: f32) -> Self {
-        Self { first_stop_fling: Some(velocity), ..self }
+        Self { first_stop_fling: FirstStopFling::At(velocity), ..self }
+    }
+
+    pub fn never_flinging_to_first_stop(self) -> Self {
+        Self { first_stop_fling: FirstStopFling::Never, ..self }
     }
 
     pub fn no_overshoot(mut self) -> Self {
@@ -246,12 +253,15 @@ impl SettleSpec {
             SnapPoints::Range | SnapPoints::Scroll => (self.clamp(offset) != offset).then(|| self.clamp(offset)),
             SnapPoints::Points(points) => {
                 let nearest = || points.iter().copied().min_by(|a, b| (a - offset).abs().total_cmp(&(b - offset).abs()));
-                if let Some(first) = points.first().copied().filter(|_| self.first_stop_fling.is_some_and(|fling| -velocity >= fling)) {
-                    return Some(first);
+                let first = points.first().copied();
+                if let FirstStopFling::At(fling) = self.first_stop_fling && -velocity >= fling {
+                    return first;
                 }
                 if velocity.abs() < self.fling_velocity { return nearest(); }
                 let ahead = points.iter().copied().filter(|p| (p - offset) * velocity > 0.0);
-                ahead.min_by(|a, b| (a - offset).abs().total_cmp(&(b - offset).abs())).or_else(nearest)
+                ahead.min_by(|a, b| (a - offset).abs().total_cmp(&(b - offset).abs()))
+                    .filter(|p| self.first_stop_fling != FirstStopFling::Never || Some(*p) != first)
+                    .or_else(nearest)
             }
         }
     }
@@ -976,7 +986,7 @@ mod tests {
     fn scroll() -> SettleSpec {
         let edge = Zone::Resist { max_travel: 600.0, stiffness: RUBBER_BAND };
         SettleSpec { free: [0.0, 1000.0], below: edge, above: edge, detents: Vec::new(), snaps: SnapPoints::Scroll,
-            spring: SpringParams::new(1.0, 0.5, 500.0), fling_velocity: 400.0, first_stop_fling: None, no_overshoot: false }
+            spring: SpringParams::new(1.0, 0.5, 500.0), fling_velocity: 400.0, first_stop_fling: FirstStopFling::Ordinary, no_overshoot: false }
     }
 
     fn snaps(points: Vec<f32>) -> SettleSpec { SettleSpec { snaps: SnapPoints::Points(points), ..scroll() } }
@@ -1042,6 +1052,15 @@ mod tests {
         assert_eq!(spec.target(200.0, -699.0), Some(80.0), "below it but past the fling speed steps one snap");
         assert_eq!(spec.target(80.0, 3000.0), Some(200.0), "away from the first snap is unchanged");
         assert_eq!(snaps(vec![0.0, 80.0, 200.0]).target(200.0, -3000.0), Some(80.0), "without it a fling steps one snap");
+    }
+
+    #[test]
+    fn a_fling_never_reaches_the_first_snap_when_the_spec_skips_it() {
+        let spec = snaps(vec![0.0, 80.0, 200.0]).flinging_to_first_stop_at(700.0).never_flinging_to_first_stop();
+        assert_eq!(spec.target(150.0, -3000.0), Some(80.0), "a fling still steps to an open snap");
+        assert_eq!(spec.target(60.0, -3000.0), Some(80.0), "a fling toward the first snap keeps the nearest open snap");
+        assert_eq!(spec.target(30.0, -3000.0), Some(0.0), "a sheet dragged nearest the first snap still goes there");
+        assert_eq!(spec.target(30.0, -300.0), Some(0.0), "a slow release keeps the nearest snap");
     }
 
     #[test]

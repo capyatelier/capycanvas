@@ -955,8 +955,10 @@ impl<K> SheetTrack<K> {
         delta
     }
 
-    pub fn release_chain(&mut self, spec: &SettleSpec, source: PointerSource, handoff: ReleaseHandoff, now_ns: u64, reduced: bool) -> SheetTrackStep {
+    pub fn release_chain(&mut self, spec: &SettleSpec, source: PointerSource, handoff: ReleaseHandoff, began_by_scrolling: bool, now_ns: u64, reduced: bool) -> SheetTrackStep {
         if !self.is_owned_by(source) { return SheetTrackStep::Ignored; }
+        let scroll_spec = began_by_scrolling.then(|| spec.clone().never_flinging_to_first_stop());
+        let spec = scroll_spec.as_ref().unwrap_or(spec);
         self.contact = None;
         self.moved = false;
         self.chain_raw = None;
@@ -1485,7 +1487,7 @@ mod tests {
             snaps: SnapPoints::Points(vec![0.0, 240.0]),
             spring: SpringParams::new(1.0, 1.0, 500.0),
             fling_velocity: 120.0,
-            first_stop_fling: None,
+            first_stop_fling: crate::FirstStopFling::Ordinary,
             no_overshoot: false,
         };
         let mut swipe = DirectSwipe::press("drawer", 400.0, -1.0, 0.0, 0, 0);
@@ -1759,6 +1761,25 @@ mod tests {
         assert!((track.sample(regrab_t + 16 * MS) - shown).abs() < 1e-3, "sheet regrab stays at {shown}, got {}", track.sample(regrab_t + 16 * MS));
         assert_eq!(track.pointer(&spec, &touch(PointerPhase::Cancel, 400.0, regrab_t + 32 * MS), 400.0, false), SwipeStep::Cancelled);
         assert_eq!((track.stop(), track.target()), (2, 320.0));
+    }
+
+    #[test]
+    fn a_scroll_chain_that_began_by_scrolling_never_flings_a_sheet_closed() {
+        let spec = SettleSpec::stops(vec![0.0, 320.0], SpringParams::new(1.0, 1.0, 500.0), 800.0).flinging_to_first_stop_at(700.0);
+        let source = PointerSource::Touch { id: 1 };
+        let release = |pulled: f32, began_by_scrolling: bool| {
+            let mut track = SheetTrack::<u8>::new(320.0, 1);
+            assert!(track.begin_chain(1, source, 0, 0));
+            assert_eq!(track.post_scroll(&spec, source, -pulled, true, 8 * MS, 8 * MS, false), -pulled);
+            let handoff = ReleaseHandoff { from: [320.0 - pulled, 0.0], velocity: [-3000.0, 0.0], start_ns: 16 * MS };
+            match track.release_chain(&spec, source, handoff, began_by_scrolling, 16 * MS, false) {
+                SheetTrackStep::Released { stop, .. } => stop,
+                step => panic!("the chain releases the sheet: {step:?}"),
+            }
+        };
+        assert_eq!(release(100.0, false), 0, "a strong swipe the sheet started closes it");
+        assert_eq!(release(100.0, true), 1, "a strong swipe that began by scrolling keeps the sheet open");
+        assert_eq!(release(250.0, true), 0, "a sheet pulled nearest to closed still closes");
     }
 
     #[test]
