@@ -205,6 +205,11 @@ image_tips! {
     SPOTT_BLOT_02_TIP_ASSET = "spott-blot-02";
     SPOTT_BLOT_03_TIP_ASSET = "spott-blot-03";
     SPOTT_BLOT_04_TIP_ASSET = "spott-blot-04";
+    KNEADED_ERASER_TIP_ASSET = "kneaded-eraser";
+    CHAMOIS_TIP_ASSET = "chamois";
+    SCRAPE_TIP_ASSET = "scrape";
+    TORN_PAPER_TIP_ASSET = "torn-paper";
+    PAPER_TOWEL_TIP_ASSET = "paper-towel";
 }
 
 macro_rules! stroke_textures {
@@ -227,6 +232,10 @@ stroke_textures! {
     THRUMPTON_STROKE_TEXTURE = "thrumpton";
     BRIGHTLING_STROKE_TEXTURE = "brightling";
     SPOTT_STROKE_TEXTURE = "spott";
+    KNEADED_ERASER_STROKE_TEXTURE = "kneaded-eraser";
+    SCRAPE_STROKE_TEXTURE = "scrape";
+    TORN_PAPER_STROKE_TEXTURE = "torn-paper";
+    PAPER_TOWEL_STROKE_TEXTURE = "paper-towel";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {
@@ -243,7 +252,7 @@ pub fn builtin_stroke_texture_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)>
 
 fn embedded_pixels(images: &[(&str, &[u8])], asset: &str) -> Option<(u32, u32, Vec<u8>)> {
     let (_, png) = images.iter().find(|(id, _)| *id == asset)?;
-    Some(decode_tip_png(png).expect("built-in image"))
+    Some(decode_gray_png(png, u32::MAX).expect("built-in image"))
 }
 
 const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
@@ -502,6 +511,10 @@ pub fn encode_tip_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>,
 }
 
 pub fn decode_tip_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_gray_png(bytes, MAX_STORED_TIP_SIDE)
+}
+
+fn decode_gray_png(bytes: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let info = reader.info();
@@ -509,8 +522,8 @@ pub fn decode_tip_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         || info.bit_depth != png::BitDepth::Eight
         || info.width == 0
         || info.height == 0
-        || info.width > MAX_STORED_TIP_SIDE
-        || info.height > MAX_STORED_TIP_SIDE
+        || info.width > max_side
+        || info.height > max_side
     {
         return Err("Not a stored tip image".into());
     }

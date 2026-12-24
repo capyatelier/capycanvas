@@ -22477,7 +22477,7 @@ mod tests {
                     .shortcuts
                     .iter()
                     .filter(|r| r.visible)
-                    .all(|r| r.label.to_lowercase().contains("eraser"))
+                    .all(|r| [&r.label, &r.detail].iter().any(|text| text.to_lowercase().contains("eraser")))
             );
             preference(
                 &mut s,

@@ -165,12 +165,12 @@ def normal(tmp_path, **kwargs):
 
 def test_plans_use_all_current_visible_presets():
     catalog = brushes()
-    assert len(catalog) == 123
-    assert len({brush["brush_id"] for brush in catalog}) == 123
+    assert len(catalog) == 128
+    assert len({brush["brush_id"] for brush in catalog}) == 128
     assert "Loaded Oil" not in {brush["brush_name"] for brush in catalog}
     assert len(select_named(catalog, DEEP_NAMES)) == 32
     screen = make_plan("movinkpad14", "screen", catalog)
-    assert len(screen["runs"]) == 246
+    assert len(screen["runs"]) == 256
     assert screen["document"] == {"kind": "photo", "w": 9504, "h": 6336, "path": "capy-tier-61mp.jpg"}
     for name, large in (("Pencil", 600), ("Oil Paint", 512), ("Smudge", 512), ("Liquify Push", 512)):
         rows = [run for run in screen["runs"] if run["brush_name"] == name]

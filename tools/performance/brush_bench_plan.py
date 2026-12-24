@@ -57,7 +57,7 @@ DURATIONS = {
 }
 LATENCY_ONLY = {"hatching", "flicks"}
 CAPPED_GROUPS = {"Paint", "Oil", "Watercolor", "WetPaint", "Blend", "Effects", "Liquify"}
-CAPPED_PRESETS = {"CharcoalPalmRub", "InkWash", "OilStick"}
+CAPPED_PRESETS = {"Chamois", "CharcoalPalmRub", "InkWash", "OilStick"}
 DEEP_NAMES = (
     "G-Pen", "Wet Ink", "Flooded Reed Pen", "Block Eraser",
     "Pencil", "4H Drafting", "Crayon", "Charcoal",

@@ -173,12 +173,17 @@ pub enum DefaultBrushPreset {
     BlottyInkFlooded = 139,
     Drafting4H = 140,
     BlockEraser = 141,
+    KneadedEraser = 142,
+    Chamois = 143,
+    Scrape = 144,
+    TornPaper = 145,
+    PaperTowel = 146,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 142] = [
+    pub const ALL: [Self; 147] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::BlockEraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -206,7 +211,7 @@ impl DefaultBrushPreset {
         Self::ToothbrushSpray, Self::MistyGrain, Self::FloodedReedPen, Self::PermanentFineMarker,
         Self::PaintMarkerChisel, Self::SplitPickup, Self::CharcoalDust, Self::CharcoalPalmRub, Self::CharcoalPencil,
         Self::PastelPencil, Self::PastelStipple, Self::FineDaggerAirbrush, Self::BlottyInkFlooded,
-        Self::Drafting4H,
+        Self::Drafting4H, Self::KneadedEraser, Self::Chamois, Self::Scrape, Self::TornPaper, Self::PaperTowel,
     ];
 }
 
@@ -256,7 +261,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::OilFineRound | DefaultBrushPreset::OilGlaze | DefaultBrushPreset::HeavySplash
         | DefaultBrushPreset::FlicksFlecks | DefaultBrushPreset::SeaSponge | DefaultBrushPreset::ToothbrushSpray
         | DefaultBrushPreset::MistyGrain | DefaultBrushPreset::PaintMarkerChisel | DefaultBrushPreset::CharcoalDust
-        | DefaultBrushPreset::PastelStipple => crate::stamp_presets::stamp_brush(preset),
+        | DefaultBrushPreset::PastelStipple | DefaultBrushPreset::KneadedEraser | DefaultBrushPreset::Scrape
+        | DefaultBrushPreset::TornPaper | DefaultBrushPreset::PaperTowel => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
@@ -468,6 +474,21 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.18, rate: 30.0, pull: 0.75, hardness: 0.7, paper: Some(1.0), tip: Tip::STUMP, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) }),
         DefaultBrushPreset::Tissue => in_own_frame(|| BrushSnapshot { diameter: 160.0,
             ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.35, rate: 12.0, pull: 0.4, hardness: 0.1, paper: Some(1.0), tip: Tip::TISSUE, lift: 0.12, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) }),
+        DefaultBrushPreset::Chamois => in_own_frame(|| BrushSnapshot {
+            tip: BrushTip::Mask(AssetId::from(crate::tip_masks::CHAMOIS_TIP_ASSET)),
+            diameter: 260.0,
+            flow: 1.0,
+            shape: BrushShape { follow_direction: 1.0, ..BrushShape::default() },
+            mappings: Arc::from([
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1., output_bias: 0., curve: BrushCurve { samples: [0., 0.126333, 0.252667, 0.379, 0.449333, 0.519667, 0.59, 0.660333, 0.730667, 0.801, 0.804, 0.807, 0.81, 0.873333, 0.936667, 1.] } },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 9., input_max: 14., output_scale: -1., output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 150., input_max: 2500., output_scale: -0.6, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.67, output_scale: 0.393, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Rotation, combine: BrushCombine::Add, input_min: 0., input_max: 9.375, output_scale: 0.34906584, output_bias: -0.17453292, curve: BrushCurve { samples: [0.51, 0.91, 0.33, 0.005, 0.035, 0.82, 0.41, 0.065, 0.943, 0.975, 0.22, 0.055, 0.62, 0.52, 0.06, 0.92] } },
+            ]),
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.056, rate: 84.0, pull: 1.0, character: 0.3, scale: 0.32, hardness: 0.1, paper: Some(1.0),
+                tip: Tip { pressure_gain: 0.447, engagement: 0.132, recess: 0.0 }, lift: 1.8, mix_space: ColorMixSpace::Paint })
+        }),
         DefaultBrushPreset::ScatterBlender => in_own_frame(|| blender(BlenderKind::Scatter, BlenderSpec { reach: 0.2, rate: 3.0, pull: 0.2, character: 1.0, ..BlenderSpec::BASE })),
         DefaultBrushPreset::PainterlyBlender => in_own_frame(|| blender(BlenderKind::Painterly, BlenderSpec { reach: 0.25, rate: 8.0, pull: 0.6, character: 2.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })),
         DefaultBrushPreset::CrystalBlender => in_own_frame(|| blender(BlenderKind::Crystal, BlenderSpec { reach: 0.06, rate: 4.0, scale: 0.18, ..BlenderSpec::BASE })),
@@ -1320,9 +1341,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 142);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 147);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 142);
+        assert_eq!(unique.len(), 147);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [
@@ -1483,6 +1504,7 @@ mod tests {
             P::BlendingKnife,
             P::BlendingStump,
             P::Tissue,
+            P::Chamois,
             P::SplitPickup,
             P::CharcoalPalmRub,
         ];

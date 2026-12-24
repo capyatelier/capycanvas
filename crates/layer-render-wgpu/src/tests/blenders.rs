@@ -2,7 +2,7 @@
 //! stay put, a colour edge blends along its length, the colour mixer carries
 //! one colour, the amount is independent of spacing, paint pulled into
 //! transparency fades without stripes, the texture-keeping blenders keep fine
-//! detail, the paper decides what a pressed tip reaches and the Tissue lifts pigment.
+//! detail, the paper decides what a pressed tip reaches and the Tissue and Chamois lift pigment.
 use super::brush_blending::Canvas;
 use super::*;
 use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
@@ -602,6 +602,23 @@ fn tissue_lifts_pigment_where_it_presses_without_shifting_its_colour() {
 }
 
 #[test]
+fn chamois_smears_and_lifts_the_same_paint_as_a_brush_and_as_an_eraser() {
+    let wiped = |erase| {
+        let mut canvas = canvas();
+        halves(&mut canvas, BLUE, RED);
+        let brush = brush(P::Chamois, 48.);
+        canvas.stroke(1, &brush, &contacts(&brush, &line([20., 64.], [108., 64.])), 6, erase);
+        canvas.composite()
+    };
+    let [brushed, erased] = [false, true].map(wiped);
+    assert_eq!(brushed, erased);
+    let mixed = pixel(&erased, 72, 64);
+    assert!(mixed[3] < 0.98, "wiping lifts paint: {mixed:?}");
+    assert!(mixed[2] / mixed[3] > f64::from(RED[2]) + 0.02, "wiping carries blue into the red: {mixed:?}");
+    assert_eq!(pixel(&erased, 72, 8), RED.map(f64::from), "paint outside the stroke stays");
+}
+
+#[test]
 fn repeated_blenders_preserve_pigment_color_at_transparent_edges() {
     let pigment = [0.24, 0.09, 0.42, 1.];
     let mut failures = Vec::new();
@@ -683,7 +700,7 @@ fn paint_mixing_blenders_scrubbed_across_blue_and_yellow_make_green() {
             brush.color_rgba_linear = blue;
             let dabs = contacts(&brush, &line([34., 64.], [98., 64.]));
             for pass in 0..12 { canvas.stroke(pass + 1, &brush, &dabs, 6, false); }
-            let greens = canvas.composite().iter().filter(|p| p[3] > 0.5 && p[1] > 1.5 * p[0] && p[1] > 1.5 * p[2] && p[1] > 0.08 * p[3]).count();
+            let greens = canvas.composite().iter().filter(|p| p[3] > 0.05 && p[1] > 1.5 * p[0] && p[1] > 1.5 * p[2] && p[1] > 0.08 * p[3]).count();
             let expected = if mixing == layer_core::ColorMixSpace::Paint { greens >= 50 } else { greens == 0 };
             if !expected { failures.push(format!("{preset:?}/{kind:?}/{mixing:?}: {greens} green pixels")); }
         }

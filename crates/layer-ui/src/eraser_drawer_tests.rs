@@ -573,16 +573,19 @@ fn eraser_drawer_block_and_soft_presets_and_native_pick_update_remembered_eraser
     let block = DefaultBrushPreset::BlockEraser as u32;
     let soft = DefaultBrushPreset::SoftEraser as u32;
     let charcoal = DefaultBrushPreset::Charcoal as u32;
-    assert_eq!((block, soft), (141, 202));
-
-    for preset in [DefaultBrushPreset::BlockEraser, DefaultBrushPreset::SoftEraser] {
-        layer_core::default_brush(preset).validate().unwrap();
-    }
+    let textured = [DefaultBrushPreset::KneadedEraser, DefaultBrushPreset::Chamois, DefaultBrushPreset::Scrape,
+        DefaultBrushPreset::TornPaper, DefaultBrushPreset::PaperTowel].map(|preset| preset as u32);
+    assert_eq!((block, soft, textured), (141, 202, [142, 143, 144, 145, 146]));
 
     let mut s = session(Platform::Gtk);
     adopt_preset(&mut s, WorkspacePreset::Painter);
     let resolved = ResolvedLibrary::of(&s.tools);
-    assert_eq!(resolved.brushes_of(SetKey::Builtin(ToolGroup::Eraser)), &[eraser, block, soft]);
+    assert_eq!(resolved.brushes_of(SetKey::Builtin(ToolGroup::Eraser)), [&[eraser, block, soft][..], &textured].concat());
+    for id in [eraser, block, soft].into_iter().chain(textured) {
+        layer_core::default_brush(tools::preset(id).unwrap()).validate().unwrap();
+        s.dispatch(UiAction::SelectEraserBrush { id }).unwrap();
+        assert_eq!((s.state().brush.preset, s.state().brush.tool, s.tools.eraser), (id, Tool::Eraser, Some(id)));
+    }
 
     s.dispatch(UiAction::SelectEraserBrush { id: charcoal }).unwrap();
     assert_eq!(s.tools.eraser, Some(charcoal));
@@ -602,6 +605,48 @@ fn eraser_drawer_block_and_soft_presets_and_native_pick_update_remembered_eraser
     assert_eq!(s.tools.eraser, Some(soft));
     s.dispatch(UiAction::SelectBrush { id: eraser }).unwrap();
     assert_eq!(s.tools.eraser, Some(eraser));
+}
+
+#[test]
+fn eraser_drawer_chamois_blends_while_erasing_and_its_copies_erase_until_their_type_changes() {
+    let chamois = DefaultBrushPreset::Chamois as u32;
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    let copy = s.try_mutate_session(|m| m.tools.duplicate(chamois, m.localization)).unwrap();
+    for id in [copy, chamois] {
+        s.dispatch(UiAction::SelectEraserBrush { id }).unwrap();
+        assert_eq!((s.state().brush.preset, s.state().brush.tool), (id, Tool::Eraser));
+        assert!(!s.state().is_borrowed_eraser());
+    }
+
+    let at = |sequence, phase| PenEvent {
+        device_id: 1, sequence, timestamp_ns: sequence * 1_000_000, view_revision: 0,
+        surface_position: layer_core::Point { x: 200.0 + 30.0 * sequence as f32, y: 200.0 },
+        pressure: 0.7, tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0,
+        phase, tool: layer_engine::ToolKind::Pen, flags: layer_engine::SampleFlags::PRIMARY,
+    };
+    for event in [at(1, PenPhase::Down), at(2, PenPhase::Move), at(3, PenPhase::Up)] { s.pen(event); }
+    s.frame(4_000_000, 4_000_000).unwrap();
+    let style = s.engine.backend().last_style.clone().unwrap();
+    assert_eq!((style.execution, style.mode), (layer_core::BrushExecution::Smudge, layer_render::DabMode::Erase));
+    assert!(style.blender.lift > 0.0);
+
+    let mut restarted = session(Platform::Gtk);
+    restarted.restore_editing(EditingState::restore(&serde_json::to_string(&s.editing_state()).unwrap(), &loc)).unwrap();
+    assert_eq!((restarted.state().brush.preset, restarted.state().brush.tool), (chamois, Tool::Eraser));
+    assert!(restarted.tools.can_erase(copy));
+
+    let hover = at(5, PenPhase::Hover);
+    layer(&mut s, LayerAction::AlphaLock { id: 1, value: true });
+    assert_eq!(s.engine.stroke_refusal(&hover), Some(layer_engine::StrokeRefusal::AlphaLocked));
+    layer(&mut s, LayerAction::AlphaLock { id: 1, value: false });
+    layer(&mut s, LayerAction::AddMask { id: 1, replace: false });
+    assert_eq!(s.engine.stroke_refusal(&hover), Some(layer_engine::StrokeRefusal::DryMask));
+
+    s.try_mutate_session(|m| m.tools.set_brush_type(copy, crate::BrushType::WetPaint)).unwrap();
+    assert!(!s.tools.can_erase(copy));
+    s.try_mutate_session(|m| m.tools.set_brush_type(copy, crate::BrushType::Blender)).unwrap();
+    assert!(s.tools.can_erase(copy));
 }
 
 #[test]

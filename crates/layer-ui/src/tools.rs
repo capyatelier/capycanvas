@@ -345,6 +345,11 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::BlockEraser, MessageId::BRUSH_PRESET_BLOCK_ERASER, ToolGroup::Eraser),
     (DefaultBrushPreset::HardEraser, MessageId::BRUSH_PRESET_HARD_ERASER, ToolGroup::Eraser),
     (DefaultBrushPreset::SoftEraser, MessageId::BRUSH_PRESET_SOFT_ERASER, ToolGroup::Eraser),
+    (DefaultBrushPreset::KneadedEraser, MessageId::BRUSH_PRESET_KNEADED_ERASER, ToolGroup::Eraser),
+    (DefaultBrushPreset::Chamois, MessageId::BRUSH_PRESET_CHAMOIS, ToolGroup::Eraser),
+    (DefaultBrushPreset::Scrape, MessageId::BRUSH_PRESET_SCRAPE, ToolGroup::Eraser),
+    (DefaultBrushPreset::TornPaper, MessageId::BRUSH_PRESET_TORN_PAPER, ToolGroup::Eraser),
+    (DefaultBrushPreset::PaperTowel, MessageId::BRUSH_PRESET_PAPER_TOWEL, ToolGroup::Eraser),
     (
         DefaultBrushPreset::Airbrush,
         MessageId::BRUSH_PRESET_AIRBRUSH,
@@ -446,6 +451,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             (BlenderKind::Soft, Some(CharcoalPalmRub)) => &profiles::CHARCOAL_PALM_RUB,
             (BlenderKind::Soft, Some(Smudge)) => &profiles::SMUDGE,
             (BlenderKind::Soft, Some(SoftBlender | Tissue)) => &profiles::WIDE_SOFT_BLENDER,
+            (BlenderKind::Soft, Some(Chamois)) => &profiles::CHAMOIS,
             (BlenderKind::Soft, Some(NaturalBlender)) => &profiles::NATURAL_BLENDER,
             (kind, _) => profiles::for_blender(kind),
         };
@@ -513,6 +519,8 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             OilGlaze => p!(&["opacity", "pull"], &["grain_depth", "charge", "dilution"]),
             LeanOilWash => p!(&["grain_depth"], &["opacity", "roundness", "angle"]),
             BlockEraser => p!(&["thickness", "angle"], &["hardness", "opacity"]),
+            KneadedEraser | Scrape | TornPaper => p!(&["opacity", "grain_fill_gaps"], &["grain_edge_softness", "grain_interior_streaks"]),
+            PaperTowel => p!(&["opacity"], &["grain_edge_softness", "grain_interior_streaks", "grain_fill_gaps"]),
             Eraser | HardEraser | SoftEraser | HealingBrush => &profiles::HARDNESS_OPACITY,
             CloneStamp | SpotHealingBrush => &profiles::HARDNESS,
             Airbrush => p!(&["hardness"], &["timed_emission", "opacity", "roundness", T]),
@@ -542,7 +550,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Smudge | SoftBlender | Blur | BristleBlender | GrainyBlender | ScatterBlender
             | PainterlyBlender | CrystalBlender | Marbling | CombBlender | DitherBlender
             | BlendingKnife | Sharpen | TextureBlender | HueBlender | BlendingStump
-            | Tissue | NaturalBlender | CharcoalPalmRub | LiquifyPush | LiquifyTwirl
+            | Tissue | Chamois | NaturalBlender | CharcoalPalmRub | LiquifyPush | LiquifyTwirl
             | LiquifyTwirlClockwise | LiquifyPinch | LiquifyExpand | LiquifyCrystals
             | LiquifyEdge | LiquifyReconstruct => unreachable!(),
         };
@@ -621,8 +629,9 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 10] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 11] = [
     DefaultBrushPreset::BlockEraser,
+    DefaultBrushPreset::Scrape,
     DefaultBrushPreset::CalligraphyPen,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::FlicksFlecks,
@@ -1278,10 +1287,12 @@ impl ToolMemory {
     }
     pub fn can_erase(&self, id: u32) -> bool {
         if !self.exists(id) { return false; }
-        match self.brush_types.get(&id).copied().or_else(|| self.brushes.get(&id).and_then(|own| own.brush_type)) {
+        let Ok(brush) = self.base(id).map(layer_core::default_brush) else { return false };
+        let brush_type = self.brush_types.get(&id).copied().or_else(|| self.brushes.get(&id).and_then(|own| own.brush_type));
+        if self.is_native_eraser(id) && brush_type.is_none_or(|t| crate::BrushType::of(&brush) == Some(t)) { return true; }
+        match brush_type {
             Some(t) => matches!(t, crate::BrushType::Stamp | crate::BrushType::DryMedia | crate::BrushType::Ink | crate::BrushType::Bristle),
-            None => self.base(id).ok().map(layer_core::default_brush)
-                .is_some_and(|brush| brush.execution == layer_core::BrushExecution::Dry && !brush.moves_paint_only()),
+            None => brush.execution == layer_core::BrushExecution::Dry && !brush.moves_paint_only(),
         }
     }
     pub(crate) fn is_native_eraser(&self, id: u32) -> bool { self.operation_tool(id).ok() == Some(Tool::Eraser) }
@@ -2703,7 +2714,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 142);
+        assert_eq!(PRESETS.len(), 147);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {

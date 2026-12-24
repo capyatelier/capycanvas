@@ -148,7 +148,7 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
     let shades = Shades::of(tones);
     let mut path = tube_scrub(150.0, 380.0, 16.0, 18.0);
     match preset {
-        Preset::BlendingStump | Preset::Tissue | Preset::CharcoalPalmRub => {
+        Preset::BlendingStump | Preset::Tissue | Preset::Chamois | Preset::CharcoalPalmRub => {
             let charcoal = if tones.strong[0] > 0.5 { shades.light } else { shades.dark };
             for row in 0..5 {
                 let rise = 22.0 - row as f32 * 11.0;
@@ -208,7 +208,8 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
 
 fn eraser(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), String> {
     lens(canvas, Preset::GPen, Shades::of(tones).mid, 64.0, 0.0, 14.0, 386.0)?;
-    paint(canvas, preset, tones.strong, 22.0, &tapered(&wave(PI, 0.0, 20.0, 70.0, 340.0)))
+    let size = if default_brush(preset).grain.is_some_and(|grain| grain.mode == layer_core::GrainBlendMode::Contact) { 40.0 } else { 22.0 };
+    paint(canvas, preset, tones.strong, size, &tapered(&wave(PI, 0.0, 20.0, 70.0, 340.0)))
 }
 
 fn clear_water(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), String> {

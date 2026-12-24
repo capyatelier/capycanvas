@@ -25,6 +25,11 @@ brush-preset-eraser = Penghapus
 brush-preset-block-eraser = Penghapus Balok
 brush-preset-hard-eraser = Penghapus Keras
 brush-preset-soft-eraser = Penghapus Lembut
+brush-preset-kneaded-eraser = Penghapus Uli
+brush-preset-chamois = Kulit Chamois
+brush-preset-scrape = Kikisan
+brush-preset-torn-paper = Kertas Sobek
+brush-preset-paper-towel = Tisu Dapur
 
 brush-preset-gpen = Pena G
 brush-preset-monoline = Monoline

@@ -220,7 +220,7 @@ The variant takes eleven colour taps instead of twelve, so it issues as many
 texture reads as the paper-blind kernel; the Bristle Blender's two jittered side
 samples read the nearest pixel. Smudge kernels never multiply the
 footprint by grain. Soft kernels compiled for a brush that sets a lift, which
-only the Tissue does, lower the result by `(1 − exp(−lift · exposure)) · opacity`.
+only the Tissue and Chamois do, lower the result by `(1 − exp(−lift · exposure)) · opacity`.
 
 Exposure counts distance travelled, so spacing changes neither how far paint
 moves nor how much it blends. The radius grows with the square root of
@@ -235,8 +235,8 @@ structure-tensor streamline for Comb.
 The 128 px trace and 112 px radius keep
 every sample inside the page's 3×3 neighbourhood, so these kernels need no
 gather, and a sample inside the page's own texture skips the neighbourhood
-switch. They do not use the wet-paint reservoir, and only the Tissue's lift
-lowers alpha.
+switch. They do not use the wet-paint reservoir, and only the Tissue's and
+Chamois's lift lowers alpha.
 
 Grainy's paper regression bounds its gain so every sampled pigment retains a
 nonnegative weight. Its weaker Oklab chroma response reassociates chroma with

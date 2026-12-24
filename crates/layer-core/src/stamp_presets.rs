@@ -47,6 +47,10 @@ fn surface(texture: &str, mode: GrainBlendMode, depth: f32, contrast: f32, brigh
     Some(BrushGrain { mode, contrast, brightness, scale, ..presets::fixed_paper_grain(texture, depth) })
 }
 
+fn textured_eraser() -> BrushSnapshot {
+    BrushSnapshot { color_rgba_linear: [0., 0., 0., 1.], hardness: 0.05, flow: 1., seed: 0x5345_5241, ..Default::default() }
+}
+
 fn spray_dust() -> Option<BrushGrain> {
     Some(presets::paper_grain(0.))
 }
@@ -1076,6 +1080,123 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 path: BrushPath { continuous_rate_hz: 9., jitter_across: 2.2, jitter_along: 1.72, ..dust.path },
                 ..dust
             }
+        }),
+        P::KneadedEraser => in_own_frame(|| BrushSnapshot {
+            tip: image(KNEADED_ERASER_TIP_ASSET),
+            diameter: 120.,
+            spacing: 0.171,
+            mappings: Arc::from([
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Opacity, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.919, output_bias: 0.012, curve: BrushCurve { samples: [0., 0.254, 0.508, 0.762, 0.8236667, 0.88533336, 0.947, 0.89566666, 0.84433335, 0.793, 0.763, 0.733, 0.703, 0.75766665, 0.81233335, 0.867] } },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 8., output_scale: -0.041, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::GrainInteriorStreaks, combine: BrushCombine::Multiply, input_min: 0., input_max: 8., output_scale: 0.37, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.194, output_bias: 1.156, curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::GrainEdgeSoftness, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.55, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::Rotation, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1.75, output_bias: -0.35, curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainInteriorStreaks, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: -0.836, output_bias: 1.36, curve: BrushCurve { samples: [0., 0.124, 0.248, 0.372, 0.314, 0.256, 0.198, 0.14033334, 0.082666665, 0.025, 0.119666666, 0.21433334, 0.309, 0.48066667, 0.6523333, 0.824] } },
+            ]),
+            shape: BrushShape { follow_direction: 0.92, ..Default::default() },
+            grain: Some(BrushGrain {
+                texture: Some(AssetId::from(KNEADED_ERASER_STROKE_TEXTURE)),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                offset_jitter: true,
+                interior_streaks: 0.362,
+                edge_softness: 0.49,
+                texture_width: 1.438,
+                repeat_length: 16.,
+                contact_contrast: 0.414,
+                contact_rim_relief: 0.394,
+                contact_rim_fade: 0.996,
+                paper_tooth: 0.252,
+                ..Default::default()
+            }),
+            ..textured_eraser()
+        }),
+        P::Scrape => in_own_frame(|| BrushSnapshot {
+            tip: image(SCRAPE_TIP_ASSET),
+            diameter: 90.,
+            spacing: 0.019,
+            mappings: Arc::from([
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.99, output_bias: 0.01, curve: BrushCurve { samples: [0., 0.006666667, 0.013333334, 0.02, 0.17733334, 0.33466667, 0.492, 0.588, 0.684, 0.78, 0.783, 0.789, 0.798, 0.827, 0.876, 0.935] } },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.391, output_bias: 0.609, curve: BrushCurve { samples: [0., 0.08, 0.16, 0.24, 0.35333332, 0.46666667, 0.58, 0.69366664, 0.80733335, 0.921, 0.93233335, 0.94366664, 0.955, 0.97, 0.985, 1.] } },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.38, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: -0.35, output_bias: 1., curve: BrushCurve::LINEAR },
+            ]),
+            shape: BrushShape { follow_direction: 1., ..Default::default() },
+            grain: Some(BrushGrain {
+                texture: Some(AssetId::from(SCRAPE_STROKE_TEXTURE)),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                offset_jitter: true,
+                contact_fill: 0.79,
+                interior_streaks: 0.019,
+                edge_softness: 0.097,
+                texture_width: 1.11,
+                repeat_length: 16.,
+                contact_contrast: 1.42,
+                contact_rim_relief: 0.345,
+                contact_rim_fade: 0.24,
+                paper_tooth: 0.126,
+                ..Default::default()
+            }),
+            ..textured_eraser()
+        }),
+        P::TornPaper => in_own_frame(|| BrushSnapshot {
+            tip: image(TORN_PAPER_TIP_ASSET),
+            diameter: 160.,
+            spacing: 0.024,
+            mappings: Arc::from([
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: -1.75, output_bias: 2.75, curve: BrushCurve { samples: [0., 0.052333333, 0.104666665, 0.157, 0.16533333, 0.17366667, 0.182, 0.341, 0.5, 0.659, 0.73433334, 0.8096667, 0.885, 0.92333335, 0.96166664, 1.] } },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.101, output_bias: 1.299, curve: BrushCurve::LINEAR },
+            ]),
+            shape: BrushShape { follow_direction: 1., ..Default::default() },
+            grain: Some(BrushGrain {
+                texture: Some(AssetId::from(TORN_PAPER_STROKE_TEXTURE)),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                offset_jitter: true,
+                contact_fill: 0.61,
+                interior_streaks: 0.497,
+                edge_softness: 0.999,
+                texture_width: 1.125,
+                repeat_length: 16.64,
+                contact_contrast: 1.28,
+                contact_rim_relief: 0.151,
+                contact_rim_fade: 0.162,
+                paper_tooth: 0.013,
+                ..Default::default()
+            }),
+            ..textured_eraser()
+        }),
+        P::PaperTowel => in_own_frame(|| BrushSnapshot {
+            tip: image(PAPER_TOWEL_TIP_ASSET),
+            diameter: 180.,
+            spacing: 0.033,
+            mappings: Arc::from([
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.5, output_bias: 0.5, curve: BrushCurve { samples: [0., 0.186667, 0.373333, 0.56, 0.64, 0.72, 0.8, 0.866667, 0.933333, 1., 1., 1., 1., 1., 1., 1.] } },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.67, output_scale: 0.4, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Opacity, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.44, output_bias: 0., curve: BrushCurve { samples: [0., 0.025, 0.05, 0.075, 0.094697, 0.114394, 0.134091, 0.153788, 0.173485, 0.193182, 0.225, 0.256818, 0.288636, 0.525758, 0.762879, 1.] } },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.169, output_bias: 0.966, curve: BrushCurve { samples: [1., 1., 1., 1., 0.824458, 0.648915, 0.473373, 0.382643, 0.291913, 0.201183, 0.18146, 0.161736, 0.142012, 0.094675, 0.047337, 0.] } },
+            ]),
+            path: BrushPath { jitter_across: 0.052, ..Default::default() },
+            shape: BrushShape { rotation_jitter: 0.105, ..Default::default() },
+            grain: Some(BrushGrain {
+                texture: Some(AssetId::from(PAPER_TOWEL_STROKE_TEXTURE)),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                contact_fill: 0.55,
+                interior_streaks: 0.56,
+                edge_softness: 0.52,
+                texture_width: 3.,
+                repeat_length: 24.,
+                repeat_across: true,
+                contact_contrast: 1.02,
+                contact_rim_relief: 0.06,
+                contact_rim_fade: 0.98,
+                paper_tooth: 0.15,
+                ..Default::default()
+            }),
+            ..textured_eraser()
         }),
         _ => unreachable!("not an image-tip brush"),
     }

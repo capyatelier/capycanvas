@@ -871,7 +871,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 181] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 186] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1053,6 +1053,11 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 181] = [
     (layer_core::tip_masks::SPOTT_BLOT_02_TIP_ASSET, MessageId::BRUSH_PRESET_SPOTTER),
     (layer_core::tip_masks::SPOTT_BLOT_03_TIP_ASSET, MessageId::BRUSH_PRESET_SPOTTER),
     (layer_core::tip_masks::SPOTT_BLOT_04_TIP_ASSET, MessageId::BRUSH_PRESET_SPOTTER),
+    (layer_core::tip_masks::KNEADED_ERASER_TIP_ASSET, MessageId::BRUSH_PRESET_KNEADED_ERASER),
+    (layer_core::tip_masks::CHAMOIS_TIP_ASSET, MessageId::BRUSH_PRESET_CHAMOIS),
+    (layer_core::tip_masks::SCRAPE_TIP_ASSET, MessageId::BRUSH_PRESET_SCRAPE),
+    (layer_core::tip_masks::TORN_PAPER_TIP_ASSET, MessageId::BRUSH_PRESET_TORN_PAPER),
+    (layer_core::tip_masks::PAPER_TOWEL_TIP_ASSET, MessageId::BRUSH_PRESET_PAPER_TOWEL),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

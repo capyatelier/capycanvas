@@ -54,6 +54,7 @@ pub(crate) const BLENDER_GRAINY: ControlProfile = ControlProfile::with_sections(
 pub(crate) const CHARCOAL_PALM_RUB: ControlProfile = ControlProfile::with_sections(&["pull", "grain_depth"], &["hardness", "spread"], &[("spread", B)]);
 pub(crate) const SMUDGE: ControlProfile = ControlProfile::with_sections(&["pull"], &["streaks", "hardness", "grain_depth", "spread"], &[("streaks", B), ("grain_depth", B), ("spread", B)]);
 pub(crate) const WIDE_SOFT_BLENDER: ControlProfile = ControlProfile::with_sections(&["spread"], &["streaks", "hardness", "grain_depth", "pull"], &[("streaks", B), ("grain_depth", B), ("pull", B)]);
+pub(crate) const CHAMOIS: ControlProfile = ControlProfile::with_sections(&["grain_depth"], &["pull", "spread", "streaks"], &[("pull", B), ("spread", B), ("streaks", B)]);
 pub(crate) const NATURAL_BLENDER: ControlProfile = ControlProfile::with_sections(&["pull", "streaks"], &["hardness", "grain_depth", "spread"], &[("grain_depth", B), ("spread", B)]);
 pub(crate) const WET_BLENDER: ControlProfile = ControlProfile::with_sections(
     &["pull", "average_pickup"],

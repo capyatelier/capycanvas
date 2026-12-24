@@ -1660,7 +1660,7 @@ simple brushes retain unqualified rows.
 | Charcoal (27) | Simple | 1536 px | 24.93–25.31 fresh updates/s; fresh gap p99 ≤55.03 ms | **Not met**; [dry media](#dry-media-contact-model) |
 | Chalk (6) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
 | Crayon (43) | Simple | 1536 px | Current contact model unmeasured | Unqualified; [dry media](#dry-media-contact-model) |
-| Eraser (3) | Simple | 1536 px | 27.7 → 59.1 fresh updates/s; gap p99 48.3 → 28.4 ms, when swept contacts stopped redrawing what their start pose already laid (2026-12-24, ABBA, 6000 × 4000 photo at Fit, 240 Hz pen, pressure 1); as stamps it ran at 37.5. At 400 px, before that change: 83.2; gap p99 20.9 ms | **Not met** |
+| Eraser (3) | Simple | 1536 px | 27.7 → 59.1 fresh updates/s; gap p99 48.3 → 28.4 ms, when swept contacts stopped redrawing what their start pose already laid (2026-12-24, ABBA, 6000 × 4000 photo at Fit, 240 Hz pen tilted 35°, pressure 0.4–0.9); as stamps it ran at 37.5. At 400 px, before that change: 83.2; gap p99 20.9 ms | **Not met** |
 | Block Eraser (141) | Simple | 1536 px | 49.1 → 62.5 fresh updates/s; gap p99 30.4 → 25.6 ms, same change and runs as the Eraser (2.4:1 tip) | **Not met** |
 | Airbrush (5) | Simple | 2048 px | 9.7 updates/s (9.7–9.9); gap p99 135.9 ms | 1536 px unmeasured |
 | Marker (7) | Complex | 1024 px | 8.74 updates/s (8.58–9.09); gap p99 297.8 ms | **Not met** |
@@ -1674,6 +1674,10 @@ simple brushes retain unqualified rows.
 | Multiply Glaze (14) | Complex | 1024 px | 12.1 updates/s (11.9–12.3); input 12.1/s; completion-gap p99 112.0 ms | **Not met** |
 | Dual Texture (9) | Complex | 1024 px | 6.2 updates/s (6.2–6.2); gap p99 201.8 ms | **Not met** |
 | Spray (8) | Complex | 1024 px | 5.9 updates/s (5.5–6.5); gap p99 266.9 ms | **Not met** |
+| Kneaded Eraser (142) | Complex | 1024 px | 25.5 fresh updates/s; gap p99 69.2 ms (2026-12-24, 6000 × 4000 photo at Fit, 240 Hz pen tilted 35°, pressure 0.4–0.9; Thrumpton in the same run: 58.2, gap p99 23.9 ms). At its default 120 px: 84.5; gap p99 20.5 ms | **Not met** |
+| Scrape (144) | Complex | 1024 px | 28.9 fresh updates/s; gap p99 47.2 ms, same run as the Kneaded Eraser. At its default 90 px: 73.1; gap p99 26.6 ms | **Not met** |
+| Torn Paper (145) | Complex | 1024 px | 22.0 fresh updates/s; gap p99 63.0 ms, same run as the Kneaded Eraser. At its default 160 px: 71.8; gap p99 29.4 ms | **Not met** |
+| Paper Towel (146) | Complex | 1024 px | 20.1 fresh updates/s; gap p99 64.5 ms, same run as the Kneaded Eraser. At its default 180 px: 70.6; gap p99 27.7 ms | **Not met** |
 | Opaque Gouache (19) | Very complex | 512 px | 1.9 updates/s (1.9–1.9); input 2.1/s; completion-gap p99 978.2 ms | **Not met** |
 | Watercolor Wash (20) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 24 MP Fit: 1.50 → 53.17 updates/s (52.82–53.56); input 1.50 → 53.17/s; completion-gap p99 879.1 → 36.9 ms; post-lift observed buffer cadence 1.73 → 54.5/s, p99 770.3 → 312.6 ms; 2026-11-30, `b7ce9be8b` → `60dc71886`: post-lift first 6 s buffer cadence 59.7 → 65.8/s, p99 66.9 → 44.6 ms; 2026-11-29–30, `0894ce10f` → `ca4f0b320`: 52.43 → 52.66 updates/s (52.43–52.85 → 52.52–53.15), input 52.43 → 52.66/s, completion-gap p99 45.28 → 44.55 ms; post-lift observed buffer cadence 54.76 → 58.07/s, p99 301.40 → 55.83 ms | Contact and post-lift **not met**; shared miss with main; no regression in these measurements; `artifacts/watercolor-impl/tier-candidate-timing.part.md`; `artifacts/watercolor-impl/hitch-measure.md`; `artifacts/watercolor-impl/shared-qual.md` |
 | Wet Watercolor (21) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 24 MP Fit: 1.40 → 51.44 updates/s (50.92–51.56); input 1.40 → 51.44/s; completion-gap p99 925.7 → 43.1 ms; post-lift observed buffer cadence 1.75 → 56.6/s, p99 803.7 → 313.0 ms; 2026-11-30, `b7ce9be8b` → `60dc71886`: post-lift first 6 s buffer cadence 60.3 → 65.9/s, p99 55.8 → 44.6 ms; 2026-11-30, `0894ce10f` → `ca4f0b320`: 50.83 → 50.86 updates/s (50.65–52.25 → 50.52–51.43), input 50.83 → 50.86/s, completion-gap p99 46.19 → 48.94 ms; post-lift observed buffer cadence 55.06 → 54.20/s, p99 323.72 → 301.41 ms | Contact and post-lift **not met**; shared miss with main; no regression in these measurements; `artifacts/watercolor-impl/tier-candidate-timing.part.md`; `artifacts/watercolor-impl/hitch-measure.md`; `artifacts/watercolor-impl/shared-qual.md` |
@@ -1688,6 +1692,7 @@ simple brushes retain unqualified rows.
 | Blending Knife (56) | Very complex | 512 px | 1.2 updates/s (1.1–1.2); input 1.2/s; completion-gap p99 1461.9 ms | **Not met** |
 | Blending Stump (65) | Very complex | 512 px | 8.9 updates/s (8.9–9.0); input 8.9/s; completion-gap p99 143.5 ms | **Not met** |
 | Tissue (66) | Very complex | 512 px | 7.3 updates/s (7.2–7.3); input 7.3/s; completion-gap p99 171.9 ms | **Not met** |
+| Chamois (143) | Very complex | 512 px | 14.7 fresh updates/s; gap p99 127.8 ms, same run as the Kneaded Eraser (Tissue in the same run: 17.1, gap p99 111.2 ms). At its default 260 px: 50.0; gap p99 34.1 ms | **Not met** |
 | Grainy Blender (48) | Very complex | 512 px | 5.6 updates/s (5.5–5.8); input 5.6/s; completion-gap p99 222.5 ms | **Not met** |
 | Texture-Keeping Blender (61) | Very complex | 512 px | 2.6 updates/s (2.5–2.6); input 2.8/s; completion-gap p99 596.4 ms | **Not met** |
 | Hue Blender (62) | Very complex | 512 px | 9.5 updates/s (9.3–10.2); input 9.7/s; completion-gap p99 129.8 ms | **Not met** |
