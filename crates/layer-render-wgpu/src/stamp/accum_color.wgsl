@@ -3,8 +3,7 @@ override ACCUM_FAST: bool = false;
 
 fn sample_color_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
     if ACCUM_FAST {
-        let p = world + frame.grain_tile.zw;
-        let uv = vec2<f32>(dot(frame.grain_axes.xz, p), dot(frame.grain_axes.yw, p)) / frame.grain_tile.xy;
+        let uv = canvas_grain_uv(world, frame.grain_tile, frame.grain_axes);
         let raw = textureSampleLevel(grain_tex, grain_sampler, uv, frame.grain_params.y).r;
         return select(raw, 1.0 - raw, (flags & FLAG_INVERT_GRAIN) != 0u);
     }
@@ -14,13 +13,18 @@ fn sample_color_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
 fn eval_color_grain(
     tip: f32, d: vec2<f32>, canvas_g: f32, extra: DabExtra,
     has_grain: bool, moving_grain: bool, flags: u32, grain_mode: u32,
-) -> f32 {
-    if ACCUM_FAST { return select(tip, tip * mix(1.0, canvas_g, extra.params.z), has_grain); }
-    if tip <= 0.0 || !has_grain { return tip; }
-    let goff = select(vec2<f32>(0.0), extra.fade_grain_lod.xy, ACCUM_ORDERED);
-    let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, goff, extra.fade_grain_lod.z, flags), moving_grain);
-    if ACCUM_ORDERED { return apply_grain_ordered(tip, g, extra.params.z, grain_mode & 31u); }
-    return apply_grain_plain(tip, g, extra.params.z, grain_mode);
+) -> vec2<f32> {
+    if ACCUM_FAST { return vec2<f32>(select(tip, tip * mix(1.0, canvas_g, extra.params.z), has_grain), 1.0); }
+    if tip <= 0.0 || !has_grain { return vec2<f32>(tip, 1.0); }
+    var g = canvas_g;
+    if moving_grain {
+        let goff = select(extra.post.xy, extra.fade_grain_lod.xy, ACCUM_ORDERED);
+        g = sample_grain_dab(d, extra.grain_xform, goff, extra.fade_grain_lod.z, flags);
+    }
+    return eval_grain_mode(
+        tip, g, extra.params.z, extra.fade_grain_lod.w, extra.post.z,
+        frame.contact_params, grain_mode, ACCUM_ORDERED,
+    );
 }
 
 fn step_color(
@@ -112,7 +116,9 @@ fn accum_hit_pixel(
     }
     if direct && tip * clamp(extra.params.w, 0.0, 1.0) <= 0.0 { return; }
     let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
-    var m = eval_color_grain(tip, d, canvas_g, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode);
+    let gt = eval_color_grain(tip, d, canvas_g, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode);
+    var m = gt.x;
+    let top = gt.y;
     if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, extra.params.x, extra.fade_grain_lod.w, extra.post, direct); }
     if !direct && ordered { m *= sel; }
     if !direct && m <= 0.0 { return; }
@@ -120,10 +126,28 @@ fn accum_hit_pixel(
     if direct {
         let raw = clamp(m * extra.params.w, 0.0, 1.0);
         *state = step_direct(*state, extra.color.rgb, raw, sel, gx, gy, center, extra.hit_id, flags);
+        *dirty = true;
+    } else if !ACCUM_FAST && !ordered && (flags & FLAG_HAS_GRAIN) != 0u
+        && (grain_mode & 31u) == GRAIN_MODE_CONTACT
+        && top < 1.0 && is_contact_cap_rule(rule)
+    {
+        let stepped = step_fractional_cap((*state).a, extra.params.w * m, extra.color.w * top);
+        if stepped.y > 0.0 {
+            let sa = stepped.y;
+            if rule == 0u && blend_mode(blend_code) != 0u {
+                *state = blend_composite(vec4<f32>(extra.color.rgb * sa, sa), *state, blend_code);
+            } else {
+                *state = vec4<f32>((*state).rgb * (1.0 - sa) + extra.color.rgb * sa, stepped.x);
+            }
+            *dirty = true;
+        }
     } else {
-        *state = step_color(rule, blend_code, *state, extra.color.rgb, extra.params.w * m, extra.color.w, ordered);
+        let next = step_color(rule, blend_code, *state, extra.color.rgb, extra.params.w * m, extra.color.w, ordered);
+        if any(next != *state) {
+            *state = next;
+            *dirty = true;
+        }
     }
-    *dirty = true;
 }
 
 @compute @workgroup_size(8, 8)

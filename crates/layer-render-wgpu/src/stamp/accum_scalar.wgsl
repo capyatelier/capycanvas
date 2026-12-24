@@ -1,19 +1,42 @@
 @group(0) @binding(0) var<storage, read_write> stroke_buf: array<vec2<u32>>;
 
-fn scalar_mask(
+fn scalar_hit_lane(
     d: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>, lod: f32, edge: f32,
-    fade: vec4<f32>, post: vec3<f32>, gr: f32, gd: f32, flags: u32, grain_mode: u32,
-) -> f32 {
+    gxform: vec4<f32>, fade: vec4<f32>, post: vec3<f32>, canvas_g: f32, gd: f32,
+    eff_flow: f32, cap: f32, sel: f32, rule: u32, flags: u32, grain_mode: u32,
+    s: ptr<function, f32>, dirty: ptr<function, bool>,
+) {
     let loc = vec2<f32>(dot(d, ax), dot(d, ay));
+    var t = 0.0;
     if ACCUM_ORDERED {
-        var m = eval_tip_ordered(loc, lod, edge, flags);
-        if (flags & FLAG_HAS_GRAIN) != 0u { m = apply_grain_ordered(m, gr, gd, grain_mode & 31u); }
-        if m > 0.0 { m = post_ordered_mask(loc.y, m, lod, fade.w, post, false); }
-        return m;
+        t = eval_tip_ordered(loc, lod, edge, flags);
+    } else {
+        t = eval_tip(loc, lod, edge, (flags & FLAG_NO_AA) != 0u);
+        if (flags & FLAG_TILT_FADE) != 0u { t *= tilt_fade(d, fade.xy); }
     }
-    var t = eval_tip(loc, lod, edge, (flags & FLAG_NO_AA) != 0u);
-    if (flags & FLAG_TILT_FADE) != 0u { t *= tilt_fade(d, fade.xy); }
-    return select(t, apply_grain_plain(t, gr, gd, grain_mode), (flags & FLAG_HAS_GRAIN) != 0u);
+    if t <= 0.0 { return; }
+    var m = t;
+    var top = 1.0;
+    if (flags & FLAG_HAS_GRAIN) != 0u {
+        var gr = canvas_g;
+        if (flags & FLAG_MOVING_GRAIN) != 0u {
+            let goff = select(post.xy, fade.xy, ACCUM_ORDERED);
+            gr = sample_grain_dab(d, gxform, goff, fade.z, flags);
+        }
+        let gt = eval_grain_mode(t, gr, gd, fade.w, post.z, frame.contact_params, grain_mode, ACCUM_ORDERED);
+        m = gt.x;
+        top = gt.y;
+    }
+    if ACCUM_ORDERED && m > 0.0 {
+        m = post_ordered_mask(loc.y, m, lod, fade.w, post, false);
+    }
+    if m * sel <= 0.0 { return; }
+    let contact = !ACCUM_ORDERED && (flags & FLAG_HAS_GRAIN) != 0u && (grain_mode & 31u) == GRAIN_MODE_CONTACT;
+    let next_s = step_scalar_contact(rule, *s, eff_flow * sel * m, cap, top, contact);
+    if next_s != *s {
+        *s = next_s;
+        *dirty = true;
+    }
 }
 
 @compute @workgroup_size(4, 16)
@@ -40,7 +63,8 @@ fn main(
     let flags = frame.extent_rule_flags.w;
     let grain_mode = frame.blend_params.y;
     let fresh = (job.flags & 1u) != 0u;
-    let eager_load = !fresh && (rule == 1u || rule == 3u || rule == 4u);
+    let has_grain = (flags & FLAG_HAS_GRAIN) != 0u;
+    let eager_load = !fresh && (rule == 1u || rule == 3u || rule == 4u || (rule == 0u && (flags & FLAG_FRACTIONAL_CEILING) != 0u));
 
     var s0 = 0.0;
     var s1 = 0.0;
@@ -58,7 +82,6 @@ fn main(
 
     let wy = f32(gy) + 0.5;
     let wx0 = f32(gx0) + 0.5;
-    let has_grain = (flags & FLAG_HAS_GRAIN) != 0u;
     let has_extra = (flags & FLAG_HAS_EXTRA) != 0u;
     let moving_grain = (flags & FLAG_MOVING_GRAIN) != 0u;
     let ordered = ACCUM_ORDERED;
@@ -69,9 +92,9 @@ fn main(
     var gc3 = 1.0;
     if has_grain && !moving_grain {
         gc0 = sample_grain_canvas(vec2<f32>(wx0, wy), flags);
-        gc1 = sample_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags);
-        gc2 = sample_grain_canvas(vec2<f32>(wx0 + 2.0, wy), flags);
-        gc3 = sample_grain_canvas(vec2<f32>(wx0 + 3.0, wy), flags);
+        if valid_n > 1u { gc1 = sample_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags); }
+        if valid_n > 2u { gc2 = sample_grain_canvas(vec2<f32>(wx0 + 2.0, wy), flags); }
+        if valid_n > 3u { gc3 = sample_grain_canvas(vec2<f32>(wx0 + 3.0, wy), flags); }
     }
     var sel = vec4<f32>(1.0);
     if ordered {
@@ -111,29 +134,17 @@ fn main(
             lod = le.x;
             edge = le.y;
         }
-        let center = cd.c_ax.xy;
-        let d0 = vec2<f32>(wx0, wy) - center;
-        var gr0 = gc0;
-        var gr1 = gc1;
-        var gr2 = gc2;
-        var gr3 = gc3;
-        if has_grain && moving_grain {
-            let goff = select(vec2<f32>(0.0), fade.xy, ordered);
-            gr0 = sample_grain_moving(d0, gxform, goff, fade.z, flags);
-            gr1 = sample_grain_moving(d0 + vec2<f32>(1.0, 0.0), gxform, goff, fade.z, flags);
-            gr2 = sample_grain_moving(d0 + vec2<f32>(2.0, 0.0), gxform, goff, fade.z, flags);
-            gr3 = sample_grain_moving(d0 + vec2<f32>(3.0, 0.0), gxform, goff, fade.z, flags);
+        let d0 = vec2<f32>(wx0, wy) - cd.c_ax.xy;
+        scalar_hit_lane(d0, ax, ay, lod, edge, gxform, fade, post, gc0, gd, eff_flow, cap, sel.x, rule, flags, grain_mode, &s0, &dirty);
+        if valid_n > 1u {
+            scalar_hit_lane(d0 + vec2<f32>(1.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc1, gd, eff_flow, cap, sel.y, rule, flags, grain_mode, &s1, &dirty);
         }
-
-        let f0 = eff_flow * sel.x;
-        let m0 = scalar_mask(d0, ax, ay, lod, edge, fade, post, gr0, gd, flags, grain_mode);
-        if m0 * sel.x > 0.0 { s0 = step_rule(rule, s0, f0 * m0, cap); dirty = true; }
-        let m1 = scalar_mask(d0 + vec2<f32>(1.0, 0.0), ax, ay, lod, edge, fade, post, gr1, gd, flags, grain_mode);
-        if m1 * sel.y > 0.0 && valid_n > 1u { s1 = step_rule(rule, s1, eff_flow * sel.y * m1, cap); dirty = true; }
-        let m2 = scalar_mask(d0 + vec2<f32>(2.0, 0.0), ax, ay, lod, edge, fade, post, gr2, gd, flags, grain_mode);
-        if m2 * sel.z > 0.0 && valid_n > 2u { s2 = step_rule(rule, s2, eff_flow * sel.z * m2, cap); dirty = true; }
-        let m3 = scalar_mask(d0 + vec2<f32>(3.0, 0.0), ax, ay, lod, edge, fade, post, gr3, gd, flags, grain_mode);
-        if m3 * sel.w > 0.0 && valid_n > 3u { s3 = step_rule(rule, s3, eff_flow * sel.w * m3, cap); dirty = true; }
+        if valid_n > 2u {
+            scalar_hit_lane(d0 + vec2<f32>(2.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc2, gd, eff_flow, cap, sel.z, rule, flags, grain_mode, &s2, &dirty);
+        }
+        if valid_n > 3u {
+            scalar_hit_lane(d0 + vec2<f32>(3.0, 0.0), ax, ay, lod, edge, gxform, fade, post, gc3, gd, eff_flow, cap, sel.w, rule, flags, grain_mode, &s3, &dirty);
+        }
     }
 
     if dirty {

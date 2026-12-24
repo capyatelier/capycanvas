@@ -370,10 +370,24 @@ pub struct DabStyle {
     pub recursive_mixing: bool,
     pub burnt_edge_blend: layer_core::BrushBlendMode,
     pub gamma_blend: bool,
+    pub native_grain: bool,
+    pub grain_ceiling_mapped: bool,
 }
 impl DabStyle {
     pub fn is_stamp(&self) -> bool {
         layer_core::is_stamp_config(self.execution, self.contact)
+    }
+
+    pub fn grain_eligibility(&self) -> layer_core::StampGrainEligibility {
+        let has_source = self.grain.as_ref().is_some_and(|g| g.texture.is_some() || self.paper.is_some());
+        layer_core::StampGrainEligibility::resolve(
+            self.is_stamp() && self.native_grain && !self.ordered_stamp,
+            self.grain.as_ref(),
+            has_source,
+            self.sharp_grain,
+            self.rendering.accumulation,
+            self.grain_ceiling_mapped,
+        )
     }
 
     pub fn contact_breakup_active(&self) -> bool {
@@ -399,10 +413,7 @@ impl DabStyle {
 
     pub fn stamp_direct_separate(&self) -> bool {
         self.rendering.wet_edge > 0.0 || self.rendering.burnt_edge > 0.0
-            || self.grain.as_ref().is_some_and(|g| {
-                g.placement == layer_core::GrainPlacement::PerStroke
-                    && (g.texture.is_some() || self.paper.is_some())
-            })
+            || self.grain_eligibility().per_stroke()
     }
 
     pub fn wet_substeps(&self) -> usize {
@@ -484,6 +495,8 @@ impl DabStyle {
                 .and_then(|o| o.burnt_edge_blend)
                 .unwrap_or(layer_core::BrushBlendMode::Multiply),
             gamma_blend: brush.options.as_deref().is_some_and(|o| o.gamma_blend),
+            native_grain: brush.supports_native_stamp_grain(),
+            grain_ceiling_mapped: brush.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainInteriorStreaks),
         }
     }
 }
@@ -636,6 +649,8 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
         style.rendering.accumulation,
         layer_core::BrushAccumulation::Flow | layer_core::BrushAccumulation::Gradual
     );
+    let grain_elig = style.grain_eligibility();
+    let interp_grain_frame = grain_elig.follows_stroke() || grain_elig.contact;
     let mut out = Vec::with_capacity(slice.len() * sub);
     for dab in primaries {
         if let Some(prev) = *last_dab {
@@ -669,6 +684,21 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                     interp.hardness = lerp(prev.hardness, dab.hardness);
                     interp.material = std::array::from_fn(|i| lerp(prev.material[i], dab.material[i]));
                     interp.contact = std::array::from_fn(|i| lerp(prev.contact[i], dab.contact[i]));
+                    if interp_grain_frame {
+                        interp.previous[1] = lerp(prev.previous[1], dab.previous[1]);
+                        interp.previous[2] = lerp(prev.previous[2], dab.previous[2]);
+                        interp.previous_contact[0] = lerp(prev.previous_contact[0], dab.previous_contact[0]);
+                        interp.previous_contact[1] = lerp(prev.previous_contact[1], dab.previous_contact[1]);
+                        let delta = layer_core::wrapped_angle_delta(prev.previous_contact[2], dab.previous_contact[2]);
+                        interp.previous_contact[2] = if grain_elig.follows_stroke()
+                            && delta.abs() >= layer_core::STROKE_REVERSAL_TURN_RADIANS
+                        {
+                            dab.previous_contact[2]
+                        } else {
+                            prev.previous_contact[2] + delta * t
+                        };
+                        interp.previous_contact[3] = lerp(prev.previous_contact[3], dab.previous_contact[3]);
+                    }
                     out.push(interp);
                 }
                 *last_dab = Some(dab);
@@ -1184,7 +1214,7 @@ pub fn stamp_reduced_plan_kind(
     is_mask: bool,
     grain_depth: f32,
 ) -> Option<StampReducedKind> {
-    use layer_core::{BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement};
+    use layer_core::{BrushAccumulation, BrushBlendMode, GrainBlendMode};
     let rule = style.rendering.accumulation;
     let per_dab_blend = !is_mask
         && style.mode == DabMode::Paint
@@ -1206,17 +1236,15 @@ pub fn stamp_reduced_plan_kind(
     {
         return None;
     }
-    let has_grain_source = style
-        .grain
-        .as_ref()
-        .is_some_and(|g| g.texture.is_some() || style.paper.is_some());
-    if !has_grain_source {
-        return Some(StampReducedKind::Single);
+    let elig = style.grain_eligibility();
+    if elig.contact {
+        return None;
     }
-    let g = style.grain.as_ref()?;
-    match g.placement {
-        GrainPlacement::Moving => None,
-        GrainPlacement::PerStroke => {
+    match elig.placement {
+        layer_core::ResolvedGrainPlacement::None => Some(StampReducedKind::Single),
+        layer_core::ResolvedGrainPlacement::Moving | layer_core::ResolvedGrainPlacement::FollowsStroke => None,
+        layer_core::ResolvedGrainPlacement::PerStroke => {
+            let g = style.grain.as_ref()?;
             if grain_depth <= 0.0
                 || matches!(
                     g.mode,
@@ -1228,7 +1256,8 @@ pub fn stamp_reduced_plan_kind(
                 None
             }
         }
-        GrainPlacement::CanvasFixed => {
+        layer_core::ResolvedGrainPlacement::CanvasFixed => {
+            let g = style.grain.as_ref()?;
             if grain_depth <= 0.0 {
                 Some(StampReducedKind::Single)
             } else if g.mode != GrainBlendMode::Multiply {

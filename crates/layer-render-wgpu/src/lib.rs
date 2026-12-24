@@ -1284,6 +1284,7 @@ pub struct WgpuRasterizer {
     texture_sets: Vec<TextureSet>,
     sampler: wgpu::Sampler,
     brush_sampler: wgpu::Sampler,
+    brush_clamp_v_sampler: wgpu::Sampler,
     style_layout: bindings::Layout,
     float_texture_layout: bindings::Layout,
     advanced_texture_layout: bindings::Layout,
@@ -1458,6 +1459,7 @@ impl WgpuRasterizer {
         if device.analysis_memory.is_root() { device.analysis_memory = residency::Tier::within(&scene_tiers.display); }
         let sampler = recipes.sampler.clone();
         let brush_sampler = recipes.brush_sampler.clone();
+        let brush_clamp_v_sampler = recipes.brush_clamp_v_sampler.clone();
         let style_layout = recipes.style_layout.clone();
         let float_texture_layout = recipes.float_texture_layout.clone();
         let advanced_texture_layout = recipes.advanced_texture_layout.clone();
@@ -1743,6 +1745,7 @@ impl WgpuRasterizer {
             texture_sets: Vec::with_capacity(16),
             sampler,
             brush_sampler,
+            brush_clamp_v_sampler,
             style_layout,
             float_texture_layout,
             advanced_texture_layout,
@@ -7485,6 +7488,8 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             recursive_mixing: false,
             burnt_edge_blend: layer_core::BrushBlendMode::Multiply,
             gamma_blend: false,
+            native_grain: true,
+            grain_ceiling_mapped: false,
         }
     }
 

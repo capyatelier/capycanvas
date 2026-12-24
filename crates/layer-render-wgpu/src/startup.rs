@@ -425,7 +425,7 @@ pub struct ShaderBrushKey {
     blender: destination_material::Blender,
     reach: dry_material::Reach,
     second: (u8, Vec<layer_core::AssetId>),
-    wet: [bool; 2],
+    wet: Option<(u8, bool)>,
     stamp: [(u8, u16); 2],
 }
 fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> layer_render::DabStyle {
@@ -450,7 +450,9 @@ impl ShaderBrushKey {
         let mut style = brush_style(document, brush, StrokeTool::Brush);
         let paint = BrushPassPlan::for_style(&style);
         let paint_stamp = stamp_of(&style);
-        let wet = [style.stamp_wet_mix(), style.wet_mix.blur > 0.0];
+        let wet_f32 = crate::stamp::binning::style_storage(&style, mask, depth) == crate::stamp::pool::StorageMode::ColorF32;
+        let wet = (style.stamp_wet_mix() && !mask)
+            .then(|| (crate::stamp::wet_variant(wet_f32, &style) as u8, style.wet_mix.blur > 0.0));
         style.mode = DabMode::Erase;
         let erase = BrushPassPlan::for_style(&style);
         let erase_stamp = stamp_of(&style);

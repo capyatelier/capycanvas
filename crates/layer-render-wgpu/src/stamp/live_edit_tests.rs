@@ -2795,7 +2795,7 @@ fn bin_live_steps(
             let tip = super::binning::TipMetrics { side: if s.tip.is_mask() { 64 } else { 0 }, coverage: &[], bounds: &[] };
             let binned = super::binning::bin_dabs_shifted(
                 &s, &stream, extent, tip, RgbSpace::Srgb, super::StorageMode::Scalar,
-                0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, 0, clip, None,
+                0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, None, 0, clip, None,
             );
             let ts = u64::from(binned.tile_size);
             step.pairs += binned.sub_tiles.iter().map(|(_, _, r)| u64::from(r.end - r.start) * ts * ts).sum::<u64>();
@@ -3495,4 +3495,192 @@ fn live_edit_takes_the_planned_full_resolution_path_within_both_pair_limits() {
     let (_, now) = r5_live_pairs(&mut engine, now, BrushSnapshot { diameter: 240.0, ..hairline.clone() }, false);
     let (pairs, _) = r5_live_pairs(&mut engine, now, hairline, false);
     assert!(!pairs.is_empty() && pairs.iter().all(|&p| p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS), "50% zoom hairlines: {pairs:?}");
+}
+
+#[test]
+fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
+    let grain_id = AssetId::from("test:astra-decision-follows-contact");
+    let mut grain_bytes = vec![0u8; 64 * 64];
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let ridge = (x * 5 + y * 13) % 64;
+            let blot = ((x ^ y.wrapping_mul(3)) & 15) == 0;
+            grain_bytes[(y * 64 + x) as usize] = if blot { 0 } else { ((ridge * 4).min(255)) as u8 };
+        }
+    }
+
+    let mut path = Vec::new();
+    for i in 0..24 {
+        let t = i as f32 / 23.0;
+        let x = 140.0 + 220.0 * t;
+        let y = 240.0 + 55.0 * (std::f32::consts::TAU * t).sin();
+        path.push(([x, y], 0.25 + 0.7 * t));
+    }
+    for _ in 0..4 {
+        path.push(([360.0, 240.0], 0.85));
+    }
+    for i in 1..=16 {
+        let t = i as f32 / 16.0;
+        let x = 360.0 - 150.0 * t;
+        let y = 240.0 - 50.0 * (std::f32::consts::PI * t).sin();
+        path.push(([x, y], 0.85 - 0.5 * t));
+    }
+    for i in 1..=12 {
+        let t = i as f32 / 12.0;
+        let x = 210.0 + 90.0 * t;
+        let y = 240.0 + 60.0 * (t - 0.5);
+        path.push(([x, y], 0.4 + 0.45 * t));
+    }
+
+    let make_events = |seq_base: u64| -> Vec<PenEvent> {
+        let last = path.len() - 1;
+        path.iter().enumerate().map(|(idx, &(pos, pressure))| PenEvent {
+            device_id: 1,
+            sequence: seq_base + idx as u64,
+            timestamp_ns: (seq_base + idx as u64) * 8_000_000,
+            view_revision: 0,
+            surface_position: Point { x: pos[0], y: pos[1] },
+            pressure,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase: if idx == 0 { PenPhase::Down } else if idx == last { PenPhase::Up } else { PenPhase::Move },
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        }).collect()
+    };
+
+    let prepare = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        engine.backend_mut().prepare_asset(
+            &grain_id,
+            HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &grain_bytes },
+        ).unwrap();
+    };
+
+    let tile_max_diff = |a: &BTreeMap<TileKey, Vec<u8>>, b: &BTreeMap<TileKey, Vec<u8>>| -> u8 {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "touched tile keys must match");
+        a.iter().map(|(k, va)| {
+            va.iter().zip(&b[k]).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
+        }).max().unwrap_or(0)
+    };
+
+    for wet in [false, true] {
+        let mut brush = if wet {
+            default_brush(DefaultBrushPreset::Spotter)
+        } else {
+            dry_brush(48.0, 0.82, 1.0)
+        };
+        brush.diameter = 48.0;
+        brush.flow = 0.85;
+        brush.opacity = 1.0;
+        brush.spacing = 0.08;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        brush.rendering.accumulation = BrushAccumulation::Flow;
+        brush.shape.follow_direction = 1.0;
+        brush.shape.size_jitter = 0.12;
+        brush.path.jitter_across = 0.08;
+        brush.grain = Some(BrushGrain {
+            texture: Some(grain_id.clone()),
+            placement: GrainPlacement::FollowsStroke,
+            mode: GrainBlendMode::Contact,
+            contact_fill: 1.0,
+            interior_streaks: 0.12,
+            edge_softness: 0.1,
+            texture_width: 1.4,
+            spread_with_pressure: 0.8,
+            repeat_length: 8.0,
+            start_at_stroke_start: false,
+            repeat_across: false,
+            gaps_stay_empty: false,
+            contact_gain: 1.4,
+            contact_contrast: 1.2,
+            contact_rim_relief: 0.25,
+            contact_rim_fade: 0.15,
+            ..BrushGrain::default()
+        });
+        brush.mappings = Arc::from([
+            layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Pressure,
+                target: layer_core::BrushTarget::Diameter,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.6,
+                output_bias: 0.5,
+                curve: layer_core::BrushCurve::LINEAR,
+            },
+            layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::StrokeDiameters,
+                target: layer_core::BrushTarget::GrainFillGaps,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 10.0,
+                output_scale: -0.5,
+                output_bias: 1.0,
+                curve: layer_core::BrushCurve::LINEAR,
+            },
+        ]);
+
+        let events = make_events(500);
+        let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+
+        let (mut p_whole, mut e_whole) = make_engine(base_doc.clone());
+        prepare(&mut e_whole);
+        set_brush_with_contact(&mut e_whole, brush.clone(), 42);
+        for &ev in &events {
+            p_whole.push(ev).unwrap();
+            e_whole.capture_queued_contact(ev);
+        }
+        let now = drive_until_settled(&mut e_whole, 5_000_000_000);
+        let whole_tiles = settled_tiles(&e_whole, target);
+
+        let (mut p_split, mut e_split) = make_engine(base_doc.clone());
+        prepare(&mut e_split);
+        set_brush_with_contact(&mut e_split, brush.clone(), 42);
+        let mut t_ns = 5_000_000_000u64;
+        for chunk in events.chunks(5) {
+            for &ev in chunk {
+                p_split.push(ev).unwrap();
+            }
+            render_live_frame(&mut e_split, t_ns);
+            t_ns += 16_000_000;
+        }
+        let _ = drive_until_settled(&mut e_split, t_ns);
+        let split_tiles = settled_tiles(&e_split, target);
+        assert!(tile_max_diff(&whole_tiles, &split_tiles) <= 1, "wet={wet}: whole vs split exceeded 1 LSB");
+
+        assert_eq!(e_whole.preview_last_stroke(1, LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        let now = drive_until_settled(&mut e_whole, now);
+        let preview_px = crate::test_support::canonical_pixels(e_whole.backend_mut());
+        assert_eq!(e_whole.settle_last_stroke(LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e_whole, now);
+        let settled_px = crate::test_support::canonical_pixels(e_whole.backend_mut());
+        let live_edit_tiles = settled_tiles(&e_whole, target);
+        assert!(tile_max_diff(&whole_tiles, &live_edit_tiles) <= 1, "wet={wet}: unchanged Update last stroke drifted");
+        let max_prev_diff = preview_px.iter().zip(&settled_px)
+            .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(max_prev_diff <= 0.02, "wet={wet}: preview vs commit max diff {max_prev_diff}");
+
+        let (mut p_rec, mut e_rec) = make_engine(base_doc.clone());
+        prepare(&mut e_rec);
+        set_brush_with_contact(&mut e_rec, brush.clone(), 42);
+        let mut r_ns = 5_000_000_000u64;
+        let split_at = events.len() / 2;
+        for (i, &ev) in events.iter().enumerate() {
+            p_rec.push(ev).unwrap();
+            if i == split_at {
+                render_live_frame(&mut e_rec, r_ns);
+                r_ns += 16_000_000;
+                e_rec.recover_failed_rasters().unwrap();
+            } else if i % 6 == 5 {
+                render_live_frame(&mut e_rec, r_ns);
+                r_ns += 16_000_000;
+            }
+        }
+        let _ = drive_until_settled(&mut e_rec, r_ns);
+        let recovered_tiles = settled_tiles(&e_rec, target);
+        assert!(tile_max_diff(&whole_tiles, &recovered_tiles) <= 1, "wet={wet}: recovered prefix replay drifted");
+    }
 }

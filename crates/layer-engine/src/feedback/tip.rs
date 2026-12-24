@@ -132,7 +132,12 @@ impl PreviewTip {
                 tip.reach_endpoint(endpoint, start, self.preview_taper, input.brush, output);
             }
             if self.preview_taper && input.ending.is_none() {
-                taper_prediction(&mut output[extra_start..], taper_start, 1.);
+                taper_prediction(
+                    &mut output[extra_start..],
+                    taper_start,
+                    1.,
+                    !input.brush.stamp_grain_eligibility().preserves_previous_lanes,
+                );
             }
             return estimate.filter(|_| input.ending.is_none()).map(|estimate| estimate.source);
         }
@@ -156,7 +161,12 @@ impl PreviewTip {
             tip.reach_endpoint(endpoint, start, taper, input.brush, output);
         }
         if taper {
-            taper_prediction(&mut output[predicted_dab_start..], taper_start, 1.);
+            taper_prediction(
+                &mut output[predicted_dab_start..],
+                taper_start,
+                1.,
+                !input.brush.stamp_grain_eligibility().preserves_previous_lanes,
+            );
         }
         (output.len() > start).then_some(estimate.source)
     }

@@ -315,15 +315,14 @@ pub struct TiltGate {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub angle: Option<f32>,
 }
 
+use crate::{default_one, is_one_f32, is_zero_f32};
+
 fn default_preview_size() -> f32 { DEFAULT_PREVIEW_SIZE }
 fn default_preview_pressure_scale() -> f32 { 0.5 }
 fn default_finger_pressure() -> [f32; 3] { [1.0; 3] }
 fn default_tilt_angle() -> f32 { DEFAULT_TILT_ANGLE_FRACTION }
-fn default_one() -> f32 { 1.0 }
 fn is_no_tool_pairs(v: &[Option<ToolSliderPair>; 3]) -> bool { v.iter().all(Option::is_none) }
 fn is_default_finger_pressure(v: &[f32; 3]) -> bool { *v == [1.0; 3] }
-fn is_zero_f32(v: &f32) -> bool { *v == 0.0 }
-fn is_one_f32(v: &f32) -> bool { *v == 1.0 }
 fn is_true_bool(v: &bool) -> bool { *v }
 fn is_zero_arr<const N: usize>(v: &[f32; N]) -> bool { *v == [0.0; N] }
 fn is_default_tilt_angle(v: &f32) -> bool { *v == DEFAULT_TILT_ANGLE_FRACTION }

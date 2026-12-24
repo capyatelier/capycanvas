@@ -3,6 +3,7 @@ struct PreviewParams {
     grain_tile: vec4<f32>,
     grain_axes: vec4<f32>,
     grain_tone: vec4<f32>,
+    contact_params: vec4<f32>,
     params_f: vec4<f32>,
     params_u: vec4<u32>,
 }
@@ -32,15 +33,7 @@ const PREVIEW_NO_AA: u32 = 8u;
 const PREVIEW_SHAPE_ONLY: u32 = 16u;
 const PREVIEW_MOVING_GRAIN: u32 = 32u;
 
-fn eval_preview_grain(world: vec2<f32>, invert: bool) -> f32 {
-    let p = world + params.grain_tile.zw;
-    let uv = vec2<f32>(dot(params.grain_axes.xz, p), dot(params.grain_axes.yw, p)) / params.grain_tile.xy;
-    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, params.params_f.y).r;
-    return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, invert);
-}
-
-fn eval_preview_moving_grain(dp: vec2<f32>, xform: vec4<f32>, off: vec2<f32>, lod: f32, invert: bool) -> f32 {
-    let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off;
+fn sample_preview_grain_at(uv: vec2<f32>, lod: f32, invert: bool) -> f32 {
     let raw = textureSampleLevel(grain_tex, grain_sampler, uv, lod).r;
     return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, invert);
 }
@@ -67,6 +60,7 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
     let stroke_opacity = params.params_f.z;
     let stroke_grain_depth = params.params_f.w;
     let ordered = (tip_flags & 64u) != 0u;
+    let is_contact = !ordered && (grain_mode & 31u) == GRAIN_MODE_CONTACT;
 
     var packed = 0u;
     for (var sample = 0u; sample < 4u; sample += 1u) {
@@ -78,7 +72,11 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
         );
         var grain_canvas = 1.0;
         if (has_grain && !moving_grain) || per_stroke_grain {
-            grain_canvas = eval_preview_grain(world, invert_grain);
+            grain_canvas = sample_preview_grain_at(
+                canvas_grain_uv(world, params.grain_tile, params.grain_axes),
+                params.params_f.y,
+                invert_grain,
+            );
         }
         var alpha = 0.0;
         for (var i = 0u; i < count; i += 1u) {
@@ -106,20 +104,27 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             } else {
                 var m = tip;
+                var top = 1.0;
                 if has_grain {
                     var g = grain_canvas;
                     if moving_grain {
-                        g = eval_preview_moving_grain(
-                            d, dab.grain_xform, dab.grain_lod.yz, dab.grain_lod.x, invert_grain,
-                        );
+                        let uv = dab_grain_uv(d, dab.grain_xform, vec2<f32>(0.0), dab.grain_lod.yz);
+                        g = sample_preview_grain_at(uv, dab.grain_lod.x, invert_grain);
                     }
-                    m = apply_grain_mode(tip, g, dab.extra.z, grain_mode);
+                    let gt = eval_grain_mode(
+                        tip, g, dab.extra.z, dab.post.x, dab.post.y, params.contact_params, grain_mode, ordered,
+                    );
+                    m = gt.x;
+                    top = gt.y;
                 }
                 if ordered && m > 0.0 {
                     m = post_ordered_mask(loc.y, m, dab.extra.x, dab.grain_lod.w, dab.post.xyz, false);
                 }
+                if m <= 0.0 {
+                    continue;
+                }
                 let fc = unpack2x16unorm(dab.ay_packed.z);
-                alpha = step_rule(rule, alpha, fc.x * m, fc.y);
+                alpha = step_scalar_contact(rule, alpha, fc.x * m, fc.y, top, has_grain && is_contact);
             }
         }
         alpha = preview_second(alpha, pixel);

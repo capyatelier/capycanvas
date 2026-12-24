@@ -1262,10 +1262,11 @@ pub enum PenInput {
     Random,
     Fade,
     StrokeRandom,
+    Distance,
 }
 
 impl PenInput {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Pressure,
         Self::Tilt,
         Self::Twist,
@@ -1274,6 +1275,7 @@ impl PenInput {
         Self::Random,
         Self::Fade,
         Self::StrokeRandom,
+        Self::Distance,
     ];
 
     pub(crate) fn of(sensor: BrushSensor) -> Self {
@@ -1286,6 +1288,7 @@ impl PenInput {
             BrushSensor::Random => Self::Random,
             BrushSensor::StrokeDistance | BrushSensor::StrokeTime | BrushSensor::FadeSteps => Self::Fade,
             BrushSensor::StrokeRandom => Self::StrokeRandom,
+            BrushSensor::StrokeDiameters => Self::Distance,
         }
     }
 
@@ -1299,6 +1302,7 @@ impl PenInput {
             Self::Random => BrushSensor::Random,
             Self::Fade => BrushSensor::FadeSteps,
             Self::StrokeRandom => BrushSensor::StrokeRandom,
+            Self::Distance => BrushSensor::StrokeDiameters,
         }
     }
 
@@ -1312,6 +1316,7 @@ impl PenInput {
             Self::Random => "random",
             Self::Fade => "fade",
             Self::StrokeRandom => "stroke_random",
+            Self::Distance => "distance",
         }
     }
 
@@ -1323,7 +1328,7 @@ impl PenInput {
             Self::Speed => "layer-pen-speed-symbolic",
             Self::Direction => "layer-pen-direction-symbolic",
             Self::Random | Self::StrokeRandom => "layer-pen-random-symbolic",
-            Self::Fade => "layer-pen-fade-symbolic",
+            Self::Fade | Self::Distance => "layer-pen-fade-symbolic",
         }
     }
     pub(crate) fn about(self) -> MessageId {
@@ -1336,6 +1341,7 @@ impl PenInput {
             Self::Random => MessageId::BRUSH_SETTINGS_ABOUT_RANDOM,
             Self::Fade => MessageId::BRUSH_SETTINGS_ABOUT_FADE,
             Self::StrokeRandom => MessageId::BRUSH_SETTINGS_ABOUT_STROKE_RANDOM,
+            Self::Distance => MessageId::BRUSH_SETTINGS_ABOUT_DISTANCE,
         }
     }
     pub(crate) fn label(self) -> MessageId {
@@ -1348,6 +1354,7 @@ impl PenInput {
             Self::Random => MessageId::BRUSH_SETTINGS_INPUT_RANDOM,
             Self::Fade => MessageId::BRUSH_SETTINGS_INPUT_FADE,
             Self::StrokeRandom => MessageId::BRUSH_SETTINGS_INPUT_STROKE_RANDOM,
+            Self::Distance => MessageId::BRUSH_SETTINGS_INPUT_DISTANCE,
         }
     }
 }
@@ -1368,6 +1375,10 @@ pub(crate) fn target_setting(target: BrushTarget) -> Option<&'static str> {
         BrushTarget::Lightness => "stamp_lightness_jitter",
         BrushTarget::SecondaryColor => "stamp_secondary_jitter",
         BrushTarget::GrainDepth => "grain_depth",
+        BrushTarget::GrainFillGaps => "grain_fill_gaps",
+        BrushTarget::GrainInteriorStreaks => "grain_interior_streaks",
+        BrushTarget::GrainEdgeSoftness => "grain_edge_softness",
+        BrushTarget::GrainTextureWidth => "grain_texture_width",
         BrushTarget::Pull => "pull",
         BrushTarget::DeformStrength => "strength",
         BrushTarget::Count => "count",
@@ -1409,7 +1420,7 @@ pub(crate) fn setting_details(
             Some(BrushSettingDynamic {
                 input: pen,
                 setting: ToolSetting { preview: false, id: dynamic, label: localizer.text(pen.label()), label_id: pen.label(), group_id: "", group: Arc::from(""),
-                    numeric: tool_settings::dynamic_numeric(brush), value,
+                    numeric: tool_settings::dynamic_numeric(brush, sensor), value,
                     details: crate::ToolSettingDetails {
                         description: localizer.text(pen.about()), ..Default::default()
                     } },
@@ -2154,6 +2165,8 @@ pub(crate) fn view(
         };
         let note = if id == tool_settings::COLOR_MIXING {
             localizer.text(tool_settings::color_mixing_help(input.brush.wet_mix.mix_space))
+        } else if enabled && let Some(msg) = tool_settings::grain_choice_note(id, brush) {
+            localizer.text(msg)
         } else {
             Arc::from("")
         };
@@ -2164,7 +2177,7 @@ pub(crate) fn view(
             changed,
             basic,
             in_use,
-            enabled,
+            enabled: enabled && tool_settings::row_enabled(id, brush),
             in_tool_panel,
             panel_tooltip: panel_label.map_or_else(|| Arc::from(""), |label| localizer.text(label)),
             default_tooltip,
@@ -2206,7 +2219,7 @@ pub(crate) fn view(
             changed,
             basic,
             in_use,
-            enabled,
+            enabled: enabled && tool_settings::row_enabled(setting.id, brush),
             in_tool_panel,
             panel_tooltip: localizer.text(panel_label),
             menu,
@@ -2916,6 +2929,15 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "stroke_secondary_jitter" => &["jitter", "sub color", "secondary", "mix", "stroke"],
         "flow" => &["density", "flow"],
         "grain_depth" => &["grain", "texture", "paper", "depth", "dry brush"],
+        "grain_fill_gaps" => &["contact", "fill", "gaps", "texture", "load"],
+        "grain_interior_streaks" => &["contact", "streaks", "ceiling", "interior", "bristles"],
+        "grain_edge_softness" => &["contact", "edge", "softness", "width"],
+        "grain_texture_width" => &["follows stroke", "width", "span", "texture"],
+        "grain_spread_with_pressure" => &["follows stroke", "spread", "pressure", "width"],
+        "grain_repeat_length" => &["follows stroke", "repeat", "length", "streak length", "period"],
+        "grain_start_at_stroke_start" => &["follows stroke", "phase", "start", "seed"],
+        "grain_repeat_across" => &["follows stroke", "repeat", "wrap", "across"],
+        "grain_gaps_stay_empty" => &["contact", "gaps", "empty", "black"],
         "hardness" => &["softness", "edge"],
         "opacity" => &["transparency"],
         "angle" => &["rotation", "direction"],

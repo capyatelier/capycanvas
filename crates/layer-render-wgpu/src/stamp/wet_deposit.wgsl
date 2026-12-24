@@ -1,37 +1,3 @@
-struct CompactDab {
-    c_ax: vec4<f32>,
-    ay_packed: vec4<u32>,
-}
-
-struct DabExtra {
-    color: vec4<f32>,
-    params: vec4<f32>,
-    grain_xform: vec4<f32>,
-    fade_grain_lod: vec4<f32>,
-    post: vec3<f32>,
-    hit_id: u32,
-}
-
-struct TileJob {
-    origin_x: u32,
-    origin_y: u32,
-    slot_idx: u32,
-    sub_origin: u32,
-    dab_start: u32,
-    dab_count: u32,
-    tile_size: u32,
-    flags: u32,
-}
-
-struct AccumUniform {
-    extent_rule_flags: vec4<u32>,
-    grain_tile: vec4<f32>,
-    grain_axes: vec4<f32>,
-    grain_params: vec4<f32>,
-    blend_params: vec4<u32>,
-    grain_sharp: vec4<u32>,
-}
-
 struct WetDepositDabs {
     dabs: array<CompactDab, 4>,
     extras: array<DabExtra, 4>,
@@ -43,23 +9,10 @@ struct WetDepositDabs {
 @group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
 @group(0) @binding(2) var<storage, read> reservoir_buf: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> amount_buf: array<u32>;
-@group(0) @binding(5) var second_tex: texture_2d_array<f32>;
 @group(0) @binding(4) var<uniform> wet_dabs: WetDepositDabs;
 @group(1) @binding(0) var tip_tex: texture_2d_array<f32>;
-@group(1) @binding(1) var grain_tex: texture_2d<f32>;
 @group(1) @binding(2) var tip_sampler: sampler;
-@group(1) @binding(3) var grain_sampler: sampler;
 @group(1) @binding(4) var<uniform> frame: AccumUniform;
-
-const FLAG_HAS_GRAIN: u32 = 1u;
-const FLAG_INVERT_GRAIN: u32 = 2u;
-const FLAG_HAS_EXTRA: u32 = 4u;
-const FLAG_NO_AA: u32 = 8u;
-const FLAG_MOVING_GRAIN: u32 = 16u;
-const FLAG_TILT_FADE: u32 = 32u;
-const FLAG_SHARP_GRAIN: u32 = 256u;
-
-fn grain_sharp(flags: u32) -> bool { return (flags & FLAG_SHARP_GRAIN) != 0u; }
 
 struct Held {
     paint: vec4<f32>,
@@ -170,6 +123,14 @@ fn deposit_wet_paint(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u
     return vec4<f32>(stamp_mix_color(state.rgb / state.a, src.rgb, t_mix, mix_space) * a_next, a_next);
 }
 
+fn wet_load_h(aword_idx: u32, lane: u32, h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>) {
+    if !(*h_loaded) {
+        *h_pair = unpack2x16unorm(amount_buf[aword_idx]);
+        *h_loaded = true;
+        *h = select((*h_pair).x, (*h_pair).y, lane != 0u);
+    }
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let job = jobs[wg.x];
@@ -219,32 +180,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 m *= clamp(1.0 - dot(d, wet_dabs.extras[plot_idx].fade_grain_lod.xy), 0.0, 1.0);
                 if m <= 0.0 { continue; }
             }
-            if (flags & FLAG_HAS_GRAIN) != 0u {
-                var g = 1.0;
-                if (flags & FLAG_MOVING_GRAIN) != 0u {
-                    g = sample_grain_moving(
-                        d,
-                        wet_dabs.extras[plot_idx].grain_xform,
-                        vec2<f32>(0.0),
-                        wet_dabs.extras[plot_idx].fade_grain_lod.z,
-                        flags,
-                    );
-                } else {
-                    if canvas_g < 0.0 {
-                        canvas_g = sample_grain_canvas(world, flags);
-                    }
-                    g = canvas_g;
-                }
-                m = apply_grain_mode(m, g, wet_dabs.extras[plot_idx].params.z, frame.blend_params.y);
-                if m <= 0.0 { continue; }
-            }
-            if !h_loaded {
-                h_pair = unpack2x16unorm(amount_buf[aword_idx]);
-                h_loaded = true;
-                h = select(h_pair.x, h_pair.y, lane != 0u);
-            }
-            let w_raw = clamp(wet_dabs.extras[plot_idx].params.w * m, 0.0, 1.0);
-            let stepped = step_wet_cap(frame.extent_rule_flags.z, h, w_raw, wet_dabs.extras[plot_idx].color.w);
+            let stepped = wet_step_grain_cap(m, world, d, plot_idx, flags, aword_idx, lane, &canvas_g, &h_pair, &h_loaded, &h);
             let sa = stepped.y;
             if sa <= 0.0 { continue; }
             let held = sample_reservoir(plot_idx, loc);
@@ -252,10 +188,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
             let mix_space = frame.blend_params.w & 0xffu;
             let transparency = frame.blend_params.w >> 8u;
-            if TWO_COLOR && fresh.a > held.paint.a {
-                let weight = textureSampleLevel(second_tex, tip_sampler, loc * 0.5 + vec2<f32>(0.5), 0u, wet_dabs.second_lod.x).r;
-                fresh = vec4<f32>(stamp_mix_color(fresh.rgb, wet_dabs.second.rgb, clamp(wet_dabs.second.a * weight, 0.0, 1.0), mix_space), fresh.a);
-            }
+            fresh = wet_mix_second(fresh, held.paint.a, loc, mix_space);
             let src = wet_source(held.paint, fresh);
             if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR { continue; }
             if !dirty {

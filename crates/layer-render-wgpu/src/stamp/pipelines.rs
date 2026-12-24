@@ -519,6 +519,57 @@ fn direct_dither(a: u32, b: u32, c: u32) -> f32 {
 }
 "#;
 
+const ACCUM_RECORDS_WGSL: &str = r#"
+struct CompactDab {
+    c_ax: vec4<f32>,
+    ay_packed: vec4<u32>,
+}
+
+struct DabExtra {
+    color: vec4<f32>,
+    params: vec4<f32>,
+    grain_xform: vec4<f32>,
+    fade_grain_lod: vec4<f32>,
+    post: vec3<f32>,
+    hit_id: u32,
+}
+
+struct TileJob {
+    origin_x: u32,
+    origin_y: u32,
+    slot_idx: u32,
+    sub_origin: u32,
+    dab_start: u32,
+    dab_count: u32,
+    tile_size: u32,
+    flags: u32,
+}
+
+struct AccumUniform {
+    extent_rule_flags: vec4<u32>,
+    grain_tile: vec4<f32>,
+    grain_axes: vec4<f32>,
+    grain_params: vec4<f32>,
+    blend_params: vec4<u32>,
+    grain_sharp: vec4<u32>,
+    contact_params: vec4<f32>,
+}
+
+const FLAG_HAS_GRAIN: u32 = 1u;
+const FLAG_INVERT_GRAIN: u32 = 2u;
+const FLAG_HAS_EXTRA: u32 = 4u;
+const FLAG_NO_AA: u32 = 8u;
+const FLAG_MOVING_GRAIN: u32 = 16u;
+const FLAG_TILT_FADE: u32 = 32u;
+const FLAG_ORDERED_TIP: u32 = 64u;
+const FLAG_CLASSIC_LOD: u32 = 128u;
+const FLAG_SHARP_GRAIN: u32 = 256u;
+const FLAG_DIRECT_FEEDBACK: u32 = 512u;
+const FLAG_DIRECT_SEPARATE: u32 = 1024u;
+const FLAG_ALPHA_LOCKED: u32 = 2048u;
+const FLAG_FRACTIONAL_CEILING: u32 = 4096u;
+"#;
+
 const ACCUM_GRAIN_OVERRIDES: &str = r#"
 override ACCUM_ORDERED: bool = false;
 override ACCUM_SHARP: bool = false;
@@ -528,22 +579,20 @@ fn grain_sharp(flags: u32) -> bool { return ACCUM_SHARP; }
 "#;
 
 const ACCUM_GRAIN_SAMPLE: &str = r#"
-fn sample_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
-    let p = world + frame.grain_tile.zw;
-    let uv = vec2<f32>(dot(frame.grain_axes.xz, p), dot(frame.grain_axes.yw, p)) / frame.grain_tile.xy;
+fn sample_grain_at(uv: vec2<f32>, lod: f32, flags: u32) -> f32 {
     let sharp = grain_sharp(flags);
-    let raw = sample_grain_raw(uv, frame.grain_params.y, sharp, frame.grain_sharp.xy, frame.grain_sharp.z);
+    let raw = sample_grain_raw(uv, lod, sharp, frame.grain_sharp.xy, frame.grain_sharp.z);
     return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
 }
-fn sample_grain_moving(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lod: f32, flags: u32) -> f32 {
+fn sample_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
+    return sample_grain_at(canvas_grain_uv(world, frame.grain_tile, frame.grain_axes), frame.grain_params.y, flags);
+}
+fn sample_grain_dab(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lod: f32, flags: u32) -> f32 {
     let off = vec2<f32>(
         dot(frame.grain_axes.xz, frame.grain_tile.zw),
         dot(frame.grain_axes.yw, frame.grain_tile.zw),
     ) / frame.grain_tile.xy;
-    let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off + extra_off;
-    let sharp = grain_sharp(flags);
-    let raw = sample_grain_raw(uv, lod, sharp, frame.grain_sharp.xy, frame.grain_sharp.z);
-    return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
+    return sample_grain_at(dab_grain_uv(dp, xform, off, extra_off), lod, flags);
 }
 "#;
 
@@ -593,6 +642,7 @@ fn compose_resolve(space: layer_core::color::RgbSpace, sampling: &str, out_kind:
         include_str!("../blend_codes.wgsl"),
         include_str!("../blend_modes.wgsl"),
         include_str!("../selection_clip.wgsl"),
+        include_str!("../paper_sample.wgsl"),
         include_str!("grain.wgsl"),
         DIRECT_PACK_WGSL,
         out,
@@ -660,17 +710,17 @@ fn accum_variants(
 
 fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
     let sel_g2 = include_str!("../selection_clip.wgsl").replace("@group(1)", "@group(2)");
-    let common = [include_str!("accum_common.wgsl"), include_str!("tip.wgsl")];
+    let common = [ACCUM_RECORDS_WGSL, include_str!("accum_common.wgsl"), include_str!("tip.wgsl")];
     match mode {
         StorageMode::Scalar => compose_wgsl(&[
-            &sel_g2, common[0], ACCUM_GRAIN_OVERRIDES, common[1], include_str!("grain.wgsl"),
-            ACCUM_GRAIN_SAMPLE, include_str!("accum_scalar.wgsl"),
+            &sel_g2, common[0], common[1], ACCUM_GRAIN_OVERRIDES, common[2], include_str!("../paper_sample.wgsl"),
+            include_str!("grain.wgsl"), ACCUM_GRAIN_SAMPLE, include_str!("accum_scalar.wgsl"),
         ]).into_owned(),
         StorageMode::ReducedSingle => {
-            compose_wgsl(&[common[0], common[1], include_str!("accum_reduced_single.wgsl")]).into_owned()
+            compose_wgsl(&[common[0], common[1], common[2], include_str!("accum_reduced_single.wgsl")]).into_owned()
         }
         StorageMode::ReducedAnchor4 => {
-            compose_wgsl(&[common[0], common[1], include_str!("accum_reduced_anchor4.wgsl")]).into_owned()
+            compose_wgsl(&[common[0], common[1], common[2], include_str!("accum_reduced_anchor4.wgsl")]).into_owned()
         }
         StorageMode::ColorSdr | StorageMode::ColorHdr16 | StorageMode::ColorF32 => {
             let io = match mode {
@@ -680,9 +730,9 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
             };
             compose_wgsl(&[
                 &working_color::source(space), include_str!("../blend_codes.wgsl"),
-                include_str!("../blend_modes.wgsl"), &sel_g2, io, common[0], ACCUM_GRAIN_OVERRIDES,
-                common[1], include_str!("grain.wgsl"), DIRECT_PACK_WGSL, ACCUM_GRAIN_SAMPLE,
-                include_str!("accum_color.wgsl"),
+                include_str!("../blend_modes.wgsl"), &sel_g2, io, common[0], common[1], ACCUM_GRAIN_OVERRIDES,
+                common[2], include_str!("../paper_sample.wgsl"), include_str!("grain.wgsl"),
+                DIRECT_PACK_WGSL, ACCUM_GRAIN_SAMPLE, include_str!("accum_color.wgsl"),
             ]).into_owned()
         }
     }
@@ -690,6 +740,7 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
 
 fn accum_signed_wgsl() -> String {
     compose_wgsl(&[
+        ACCUM_RECORDS_WGSL,
         include_str!("accum_common.wgsl"),
         include_str!("tip.wgsl"),
         include_str!("tone.wgsl"),
@@ -725,6 +776,7 @@ fn promote_wgsl() -> String {
 
 fn promote_reduced_wgsl() -> String {
     compose_wgsl(&[
+        include_str!("../paper_sample.wgsl"),
         include_str!("grain.wgsl"),
         include_str!("promote_reduced.wgsl"),
         include_str!("promote_store.wgsl"),
@@ -749,7 +801,7 @@ fn preview_second(alpha: f32, pixel: vec2<u32>) -> f32 {
 
 fn preview_wgsl(second: bool) -> String {
     let hook: &[&str] = if second { &[include_str!("second_tip.wgsl"), PREVIEW_SECOND] } else { &[PREVIEW_PLAIN] };
-    let mut parts = vec![include_str!("tip.wgsl"), include_str!("grain.wgsl")];
+    let mut parts = vec![include_str!("tip.wgsl"), include_str!("../paper_sample.wgsl"), include_str!("grain.wgsl")];
     parts.extend_from_slice(hook);
     parts.push(include_str!("stamp_preview.wgsl"));
     compose_wgsl(&parts).into_owned()
@@ -827,22 +879,105 @@ fn wet_pickup_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> String
     .into_owned()
 }
 
+const WET_DEPOSIT_GRAIN_GENERIC: &str = r#"
+@group(0) @binding(5) var second_tex: texture_2d_array<f32>;
+@group(1) @binding(1) var grain_tex: texture_2d<f32>;
+@group(1) @binding(3) var grain_sampler: sampler;
+
+fn grain_sharp(flags: u32) -> bool { return (flags & FLAG_SHARP_GRAIN) != 0u; }
+
+fn wet_step_grain_cap(
+    m_in: f32, world: vec2<f32>, d: vec2<f32>, plot_idx: u32, flags: u32,
+    aword_idx: u32, lane: u32,
+    canvas_g: ptr<function, f32>, h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>,
+) -> vec2<f32> {
+    var m = m_in;
+    var top = 1.0;
+    let rule = frame.extent_rule_flags.z;
+    let grain_mode = frame.blend_params.y;
+    let ordered_grain = (grain_mode & 32u) != 0u;
+    let contact_grain = !ordered_grain && (flags & FLAG_HAS_GRAIN) != 0u && (grain_mode & 31u) == GRAIN_MODE_CONTACT;
+    if (flags & FLAG_HAS_GRAIN) != 0u {
+        var g = 1.0;
+        if (flags & FLAG_MOVING_GRAIN) != 0u {
+            let goff = select(wet_dabs.extras[plot_idx].post.xy, vec2<f32>(0.0), ordered_grain);
+            g = sample_grain_dab(d, wet_dabs.extras[plot_idx].grain_xform, goff, wet_dabs.extras[plot_idx].fade_grain_lod.z, flags);
+        } else {
+            if *canvas_g < 0.0 {
+                *canvas_g = sample_grain_canvas(world, flags);
+            }
+            g = *canvas_g;
+        }
+        let gt = eval_grain_mode(
+            m, g, wet_dabs.extras[plot_idx].params.z,
+            wet_dabs.extras[plot_idx].fade_grain_lod.w, wet_dabs.extras[plot_idx].post.z,
+            frame.contact_params, grain_mode, ordered_grain,
+        );
+        m = gt.x;
+        top = gt.y;
+        if m <= 0.0 { return vec2<f32>(*h, 0.0); }
+    }
+    wet_load_h(aword_idx, lane, h_pair, h_loaded, h);
+    let w_raw = clamp(wet_dabs.extras[plot_idx].params.w * m, 0.0, 1.0);
+    let cap = wet_dabs.extras[plot_idx].color.w;
+    if contact_grain && is_contact_cap_rule(rule) && (top < 1.0 || rule == 4u) {
+        return step_fractional_cap(*h, w_raw, cap * top);
+    }
+    return step_wet_cap(rule, *h, w_raw, cap);
+}
+
+fn wet_mix_second(fresh: vec4<f32>, held_a: f32, loc: vec2<f32>, mix_space: u32) -> vec4<f32> {
+    if TWO_COLOR && fresh.a > held_a {
+        let weight = textureSampleLevel(second_tex, tip_sampler, loc * 0.5 + vec2<f32>(0.5), 0u, wet_dabs.second_lod.x).r;
+        return vec4<f32>(stamp_mix_color(fresh.rgb, wet_dabs.second.rgb, clamp(wet_dabs.second.a * weight, 0.0, 1.0), mix_space), fresh.a);
+    }
+    return fresh;
+}
+"#;
+
+const WET_DEPOSIT_GRAIN_PLAIN: &str = r#"
+fn wet_step_grain_cap(
+    m: f32, world: vec2<f32>, d: vec2<f32>, plot_idx: u32, flags: u32,
+    aword_idx: u32, lane: u32,
+    canvas_g: ptr<function, f32>, h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>,
+) -> vec2<f32> {
+    wet_load_h(aword_idx, lane, h_pair, h_loaded, h);
+    let w_raw = clamp(wet_dabs.extras[plot_idx].params.w * m, 0.0, 1.0);
+    return step_wet_cap(frame.extent_rule_flags.z, *h, w_raw, wet_dabs.extras[plot_idx].color.w);
+}
+
+fn wet_mix_second(fresh: vec4<f32>, held_a: f32, loc: vec2<f32>, mix_space: u32) -> vec4<f32> {
+    return fresh;
+}
+"#;
+
 fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> String {
-    compose_wgsl(&[
-        two_color_wgsl(variant & 2 != 0),
-        pigment_wgsl(variant >= 4),
-        &working_color::source(space),
+    let base = super::wet_base_from_deposit(variant);
+    let color = working_color::source(space);
+    let mut parts = vec![
+        two_color_wgsl(base & 2 != 0),
+        pigment_wgsl(base >= 4),
+        color.as_str(),
         include_str!("../paint_mix.wgsl"),
         WET_COMMON_WGSL,
         include_str!("../blend_codes.wgsl"),
         include_str!("../blend_modes.wgsl"),
-        if variant & 1 == 1 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
+        if base & 1 == 1 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
         include_str!("tip.wgsl"),
-        include_str!("grain.wgsl"),
-        include_str!("wet_deposit.wgsl"),
-        ACCUM_GRAIN_SAMPLE,
-    ])
-    .into_owned()
+    ];
+    if variant == super::WET_DEPOSIT_PLAIN_PAINT {
+        parts.extend([ACCUM_RECORDS_WGSL, include_str!("wet_deposit.wgsl"), WET_DEPOSIT_GRAIN_PLAIN]);
+    } else {
+        parts.extend([
+            include_str!("../paper_sample.wgsl"),
+            include_str!("grain.wgsl"),
+            ACCUM_RECORDS_WGSL,
+            include_str!("wet_deposit.wgsl"),
+            ACCUM_GRAIN_SAMPLE,
+            WET_DEPOSIT_GRAIN_GENERIC,
+        ]);
+    }
+    compose_wgsl(&parts).into_owned()
 }
 
 #[derive(Clone)]
@@ -889,7 +1024,7 @@ pub(crate) struct StampPipelines {
     pub wet_pickup: [Deferred<wgpu::ComputePipeline>; 8],
     pub wet_blur_h: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_blur_v: [Deferred<wgpu::ComputePipeline>; 2],
-    pub wet_deposit: [Deferred<wgpu::ComputePipeline>; 8],
+    pub wet_deposit: [Deferred<wgpu::ComputePipeline>; super::WET_DEPOSIT_COUNT],
 }
 
 impl StampPipelines {
@@ -1382,19 +1517,21 @@ impl StampPipelines {
     }
 
     pub fn wet_pipelines(&self, variant: usize, include_blur: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        let base = super::wet_base_from_deposit(variant);
         [
-            Some(&self.wet_seed[variant & 1]),
-            Some(&self.wet_pickup[variant]),
+            Some(&self.wet_seed[base & 1]),
+            Some(&self.wet_pickup[base]),
             Some(&self.wet_deposit[variant]),
-            include_blur.then_some(&self.wet_blur_h[variant >> 2]),
-            include_blur.then_some(&self.wet_blur_v[variant >> 2]),
+            include_blur.then_some(&self.wet_blur_h[base >> 2]),
+            include_blur.then_some(&self.wet_blur_v[base >> 2]),
         ]
         .into_iter()
         .flatten()
     }
 
     pub fn wet_stroke_pipelines(&self, variant: usize, include_blur: bool, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        let mode = if variant & 1 != 0 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 };
+        let base = super::wet_base_from_deposit(variant);
+        let mode = if base & 1 != 0 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 };
         self.wet_pipelines(variant, include_blur).chain([
             Some(&self.copy_slots),
             Some(self.color_resolve(mode, false, ResolveRoute::General)),
@@ -1478,6 +1615,7 @@ mod tests {
                 wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, 7),
                 wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0),
                 wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 7),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, crate::stamp::WET_DEPOSIT_PLAIN_PAINT),
             ] {
                 let module = naga::front::wgsl::parse_str(&src).unwrap();
                 let info = naga::valid::Validator::new(
@@ -1495,7 +1633,7 @@ mod tests {
     #[test]
     fn wet_deposit_uses_scalar_locals_without_function_arrays() {
         for space in [layer_core::color::RgbSpace::Srgb, layer_core::color::RgbSpace::DisplayP3] {
-            for variant in 0..8usize {
+            for variant in 0..crate::stamp::WET_DEPOSIT_COUNT {
                 let src = wet_deposit_wgsl(space, variant);
                 let module = naga::front::wgsl::parse_str(&src).unwrap();
                 naga::valid::Validator::new(
@@ -1630,6 +1768,32 @@ mod tests {
             for mode in FAST_MODES {
                 let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
                 check(&format!("stamp resolve fast {mode:?}"), &src, &[("RESOLVE_FAST", 1.0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_paint_wet_deposit_omits_grain_contact_and_second_tip() {
+        let src = wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, crate::stamp::WET_DEPOSIT_PLAIN_PAINT);
+        let mut module = naga::front::wgsl::parse_str(&src).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        module.entry_points.retain(|ep| ep.name == "main");
+        naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+        let forbidden_fns = ["eval_grain_mode", "apply_grain_contact", "contact_top", "step_fractional_cap", "is_contact_cap_rule", "sample_grain_canvas", "sample_grain_dab"];
+        for (_, f) in module.functions.iter() {
+            if let Some(name) = f.name.as_deref() {
+                assert!(!forbidden_fns.contains(&name), "plain paint wet_deposit reaches forbidden helper {name}");
+            }
+        }
+        let forbidden_globals = ["grain_tex", "grain_sampler", "second_tex"];
+        for (_, g) in module.global_variables.iter() {
+            if let Some(name) = g.name.as_deref() {
+                assert!(!forbidden_globals.contains(&name), "plain paint wet_deposit binds unused global {name}");
             }
         }
     }

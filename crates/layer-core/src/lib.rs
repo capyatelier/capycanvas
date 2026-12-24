@@ -346,12 +346,14 @@ pub enum BrushSensor {
     Random,
     FadeSteps,
     StrokeRandom,
+    StrokeDiameters,
 }
 
 impl BrushSensor {
     pub const fn natural_range(self) -> (f32, f32) {
         match self {
             Self::Speed => (0.0, 2000.0),
+            Self::StrokeDiameters => (0.0, 15.0),
             _ => (0.0, 1.0),
         }
     }
@@ -378,6 +380,10 @@ pub enum BrushTarget {
     Deposit,
     DeformStrength,
     Count,
+    GrainFillGaps,
+    GrainInteriorStreaks,
+    GrainEdgeSoftness,
+    GrainTextureWidth,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -718,6 +724,7 @@ pub enum GrainPlacement {
     CanvasFixed = 0,
     PerStroke = 1,
     Moving = 2,
+    FollowsStroke = 3,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -738,6 +745,7 @@ pub enum GrainBlendMode {
     Normal = 11, LinearBurn = 12, Lighten = 13, Difference = 14, Divide = 15,
     Screen = 16, LinearDodge = 17, Exclusion = 18, HardLight = 19, SoftLight = 20,
     VividLight = 21, LinearLight = 22, PinLight = 23, PassThrough = 24,
+    Contact = 25,
 }
 impl GrainBlendMode {
     pub fn from_u8(v: u8) -> Option<Self> {
@@ -745,29 +753,64 @@ impl GrainBlendMode {
             Self::Multiply, Self::Subtract, Self::Height, Self::LinearHeight, Self::Outline, Self::Burn, Self::Dodge,
             Self::Overlay, Self::Darken, Self::HardMix, Self::Compare, Self::Normal, Self::LinearBurn, Self::Lighten,
             Self::Difference, Self::Divide, Self::Screen, Self::LinearDodge, Self::Exclusion, Self::HardLight,
-            Self::SoftLight, Self::VividLight, Self::LinearLight, Self::PinLight, Self::PassThrough,
+            Self::SoftLight, Self::VividLight, Self::LinearLight, Self::PinLight, Self::PassThrough, Self::Contact,
         ].get(usize::from(v)).copied()
+    }
+
+    pub const fn is_ordered_only(self) -> bool {
+        let code = self as u8;
+        code >= 11 && code <= 24
     }
 }
 
-pub(crate) fn default_one() -> f32 {
-    1.0
+pub const DEFAULT_EDGE_SOFTNESS: f32 = 0.08;
+pub const DEFAULT_REPEAT_LENGTH: f32 = 8.0;
+pub const DEFAULT_CONTACT_RIM_RELIEF: f32 = 0.25;
+pub const DEFAULT_CONTACT_RIM_FADE: f32 = 0.15;
+pub const STROKE_REVERSAL_TURN_RADIANS: f32 = 0.35 * std::f32::consts::TAU;
+
+pub fn wrapped_angle_delta(from_radians: f32, to_radians: f32) -> f32 {
+    (to_radians - from_radians + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
-pub(crate) fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned + Default,
-{
+pub fn is_stroke_reversal(from_radians: f32, to_radians: f32) -> bool {
+    wrapped_angle_delta(from_radians, to_radians).abs() >= STROKE_REVERSAL_TURN_RADIANS
+}
+
+pub(crate) fn default_one() -> f32 { 1.0 }
+pub(crate) fn is_zero_f32(v: &f32) -> bool { *v == 0.0 }
+pub(crate) fn is_one_f32(v: &f32) -> bool { *v == 1.0 }
+
+pub(crate) fn deserialize_or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
     Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or_default())
 }
 
-pub(crate) fn deserialize_or_one<'de, D>(deserializer: D) -> Result<f32, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or(1.0))
+fn deserialize_or_f32<'de, D: serde::Deserializer<'de>>(deserializer: D, fallback: f32) -> Result<f32, D::Error> {
+    Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or(fallback))
 }
+
+pub(crate) fn deserialize_or_one<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    deserialize_or_f32(deserializer, 1.0)
+}
+
+macro_rules! f32_default_serde {
+    ($(($def:ident, $is:ident, $de:ident, $val:expr)),+ $(,)?) => {
+        $(
+            fn $def() -> f32 { $val }
+            fn $is(v: &f32) -> bool { *v == $val }
+            fn $de<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> { deserialize_or_f32(d, $val) }
+        )+
+    };
+}
+
+f32_default_serde!(
+    (default_edge_softness, is_default_edge_softness, deserialize_or_edge_softness, DEFAULT_EDGE_SOFTNESS),
+    (default_repeat_length, is_default_repeat_length, deserialize_or_repeat_length, DEFAULT_REPEAT_LENGTH),
+    (default_contact_rim_relief, is_default_contact_rim_relief, deserialize_or_contact_rim_relief, DEFAULT_CONTACT_RIM_RELIEF),
+    (default_contact_rim_fade, is_default_contact_rim_fade, deserialize_or_contact_rim_fade, DEFAULT_CONTACT_RIM_FADE),
+);
 
 pub(crate) fn default_breakup_speed() -> f32 {
     DEFAULT_BREAKUP_SPEED
@@ -1070,9 +1113,9 @@ pub struct BrushGrain {
     pub depth: f32,
     #[serde(default)]
     pub texture: Option<AssetId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub placement: GrainPlacement,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub mode: GrainBlendMode,
     #[serde(default = "default_one")]
     pub scale: f32,
@@ -1092,6 +1135,32 @@ pub struct BrushGrain {
     pub rotate_with_stroke: f32,
     #[serde(default)]
     pub tilt_size_compression: bool,
+    #[serde(default = "default_one", deserialize_with = "deserialize_or_one", skip_serializing_if = "is_one_f32")]
+    pub contact_fill: f32,
+    #[serde(default, deserialize_with = "deserialize_or_default", skip_serializing_if = "is_zero_f32")]
+    pub interior_streaks: f32,
+    #[serde(default = "default_edge_softness", deserialize_with = "deserialize_or_edge_softness", skip_serializing_if = "is_default_edge_softness")]
+    pub edge_softness: f32,
+    #[serde(default = "default_one", deserialize_with = "deserialize_or_one", skip_serializing_if = "is_one_f32")]
+    pub texture_width: f32,
+    #[serde(default, deserialize_with = "deserialize_or_default", skip_serializing_if = "is_zero_f32")]
+    pub spread_with_pressure: f32,
+    #[serde(default = "default_repeat_length", deserialize_with = "deserialize_or_repeat_length", skip_serializing_if = "is_default_repeat_length")]
+    pub repeat_length: f32,
+    #[serde(default, deserialize_with = "deserialize_or_default", skip_serializing_if = "std::ops::Not::not")]
+    pub start_at_stroke_start: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default", skip_serializing_if = "std::ops::Not::not")]
+    pub repeat_across: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default", skip_serializing_if = "std::ops::Not::not")]
+    pub gaps_stay_empty: bool,
+    #[serde(default = "default_one", deserialize_with = "deserialize_or_one", skip_serializing_if = "is_one_f32")]
+    pub contact_gain: f32,
+    #[serde(default = "default_one", deserialize_with = "deserialize_or_one", skip_serializing_if = "is_one_f32")]
+    pub contact_contrast: f32,
+    #[serde(default = "default_contact_rim_relief", deserialize_with = "deserialize_or_contact_rim_relief", skip_serializing_if = "is_default_contact_rim_relief")]
+    pub contact_rim_relief: f32,
+    #[serde(default = "default_contact_rim_fade", deserialize_with = "deserialize_or_contact_rim_fade", skip_serializing_if = "is_default_contact_rim_fade")]
+    pub contact_rim_fade: f32,
 }
 
 impl Default for BrushGrain {
@@ -1116,8 +1185,85 @@ impl BrushGrain {
             scale_with_size: 0.0,
             rotate_with_stroke: 0.0,
             tilt_size_compression: false,
+            contact_fill: 1.0,
+            interior_streaks: 0.0,
+            edge_softness: DEFAULT_EDGE_SOFTNESS,
+            texture_width: 1.0,
+            spread_with_pressure: 0.0,
+            repeat_length: DEFAULT_REPEAT_LENGTH,
+            start_at_stroke_start: false,
+            repeat_across: false,
+            gaps_stay_empty: false,
+            contact_gain: 1.0,
+            contact_contrast: 1.0,
+            contact_rim_relief: DEFAULT_CONTACT_RIM_RELIEF,
+            contact_rim_fade: DEFAULT_CONTACT_RIM_FADE,
         }
     }
+
+    pub fn is_contact(&self) -> bool {
+        self.mode == GrainBlendMode::Contact
+    }
+
+    pub fn follows_stroke(&self) -> bool {
+        self.placement == GrainPlacement::FollowsStroke
+    }
+
+    pub fn spread_scale(&self, pressure: f32) -> f32 {
+        (1.0 + self.spread_with_pressure * (pressure - 0.5)).max(0.05)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResolvedGrainPlacement { #[default] None, CanvasFixed, Moving, FollowsStroke, PerStroke }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StampGrainRestriction { ContactNeedsDab, FollowsStrokeNeedsNative, ContactNeedsNative, OrderedModeNeedsNonFollows }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StampGrainEligibility {
+    pub native: bool,
+    pub placement: ResolvedGrainPlacement,
+    pub contact: bool,
+    pub sharp: bool,
+    pub ceiling_rule: bool,
+    pub fractional_ceiling: bool,
+    pub preserves_previous_lanes: bool,
+    pub restriction: Option<StampGrainRestriction>,
+}
+
+impl StampGrainEligibility {
+    pub fn resolve(
+        native: bool, grain: Option<&BrushGrain>, has_source: bool, sharp_grain: bool,
+        accumulation: BrushAccumulation, ceiling_mapped: bool,
+    ) -> Self {
+        use {GrainPlacement as GP, ResolvedGrainPlacement as RGP, StampGrainRestriction as SGR};
+        let ceiling_rule = matches!(accumulation, BrushAccumulation::Flow | BrushAccumulation::Uniform | BrushAccumulation::Capped);
+        let Some(g) = grain else { return Self { native, sharp: sharp_grain, ceiling_rule, ..Self::default() }; };
+        let restriction = if g.follows_stroke() && !native { Some(SGR::FollowsStrokeNeedsNative) }
+            else if g.is_contact() && !native { Some(SGR::ContactNeedsNative) }
+            else if g.is_contact() && g.placement == GP::PerStroke { Some(SGR::ContactNeedsDab) }
+            else if g.follows_stroke() && g.mode.is_ordered_only() { Some(SGR::OrderedModeNeedsNonFollows) }
+            else { None };
+        let placement = if restriction.is_some() || !has_source { RGP::None } else {
+            match g.placement { GP::CanvasFixed => RGP::CanvasFixed, GP::Moving => RGP::Moving, GP::FollowsStroke => RGP::FollowsStroke, GP::PerStroke => RGP::PerStroke }
+        };
+        let follows_stroke = placement == RGP::FollowsStroke;
+        let contact = placement != RGP::None && g.is_contact();
+        let per_dab = matches!(placement, RGP::CanvasFixed | RGP::Moving | RGP::FollowsStroke);
+        Self {
+            native, placement, contact, sharp: sharp_grain && !follows_stroke, ceiling_rule,
+            fractional_ceiling: per_dab && contact && ceiling_rule && (g.interior_streaks > 0.0 || ceiling_mapped),
+            preserves_previous_lanes: follows_stroke || (contact && placement == RGP::Moving),
+            restriction,
+        }
+    }
+
+    pub const fn is_active(self) -> bool { !matches!(self.placement, ResolvedGrainPlacement::None) }
+    pub const fn follows_stroke(self) -> bool { matches!(self.placement, ResolvedGrainPlacement::FollowsStroke) }
+    pub const fn per_stroke(self) -> bool { matches!(self.placement, ResolvedGrainPlacement::PerStroke) }
+    pub const fn per_dab(self) -> bool { matches!(self.placement, ResolvedGrainPlacement::CanvasFixed | ResolvedGrainPlacement::Moving | ResolvedGrainPlacement::FollowsStroke) }
+    pub const fn is_local(self) -> bool { matches!(self.placement, ResolvedGrainPlacement::Moving | ResolvedGrainPlacement::FollowsStroke) }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1625,6 +1771,24 @@ impl BrushSnapshot {
             && self.stabilization.filter != InputFilter::Ordered
     }
 
+    pub fn supports_native_stamp_grain(&self) -> bool {
+        self.is_stamp()
+            && self.shape.amplitude_law == AmplitudeLaw::Symmetric
+            && self.stabilization.filter != InputFilter::Ordered
+    }
+
+    pub fn stamp_grain_eligibility(&self) -> StampGrainEligibility {
+        StampGrainEligibility::resolve(
+            self.supports_native_stamp_grain(),
+            self.grain.as_ref(),
+            self.grain.is_some(),
+            false,
+            self.rendering.accumulation,
+            self.grain.as_ref().is_some_and(BrushGrain::is_contact)
+                && self.mappings.iter().any(|m| m.target == BrushTarget::GrainInteriorStreaks),
+        )
+    }
+
     pub fn contact_breakup_active(&self) -> bool {
         self.contact.is_some_and(|contact| contact.breakup > 0.0)
             && self.supports_contact_breakup()
@@ -1998,6 +2162,10 @@ impl BrushSnapshot {
             BrushTarget::Deposit => self.wet_mix.attack,
             BrushTarget::DeformStrength => self.deform.strength,
             BrushTarget::Count => f32::from(self.shape.count),
+            BrushTarget::GrainFillGaps => self.grain.as_ref().map_or(1.0, |grain| grain.contact_fill),
+            BrushTarget::GrainInteriorStreaks => self.grain.as_ref().map_or(0.0, |grain| grain.interior_streaks),
+            BrushTarget::GrainEdgeSoftness => self.grain.as_ref().map_or(DEFAULT_EDGE_SOFTNESS, |grain| grain.edge_softness),
+            BrushTarget::GrainTextureWidth => self.grain.as_ref().map_or(1.0, |grain| grain.texture_width),
         };
         let mut range = (base, base);
         let natural_set = (natural && self.curve_evaluator == CurveEvaluator::NaturalTable)
@@ -2080,6 +2248,16 @@ fn validate_grain(grain: &BrushGrain, maximum_depth: f32) -> Result<(), BrushErr
         || !(-1.0..=1.0).contains(&grain.contrast)
         || !(0.0..=1.0).contains(&grain.scale_with_size)
         || !(-1.0..=1.0).contains(&grain.rotate_with_stroke)
+        || !(0.0..=4.0).contains(&grain.contact_fill)
+        || !(0.0..=1.0).contains(&grain.interior_streaks)
+        || !(0.005..=1.0).contains(&grain.edge_softness)
+        || !(0.05..=16.0).contains(&grain.texture_width)
+        || !(-1.0..=2.0).contains(&grain.spread_with_pressure)
+        || !(0.25..=64.0).contains(&grain.repeat_length)
+        || !(0.0..=4.0).contains(&grain.contact_gain)
+        || !(0.0..=4.0).contains(&grain.contact_contrast)
+        || !(0.0..=2.0).contains(&grain.contact_rim_relief)
+        || !(0.01..=1.0).contains(&grain.contact_rim_fade)
     {
         return Err(BrushError::InvalidAdvanced);
     }
@@ -4440,6 +4618,7 @@ mod tests {
             scale_with_size: 0.5,
             rotate_with_stroke: -0.5,
             tilt_size_compression: true,
+            ..BrushGrain::paper(0.75)
         });
         stamp.path.fade_steps = 40;
         stamp.path.spacing_offset_px = 0.5;
@@ -4701,6 +4880,172 @@ mod tests {
         let encoded_brush = serde_json::to_value(brush_mode).unwrap();
         assert_eq!(encoded_brush["secondary_color_source"], "brush");
         assert_eq!(serde_json::from_value::<BrushColorDynamics>(encoded_brush).unwrap(), brush_mode);
+    }
+
+    #[test]
+    fn stroke_aligned_texture_and_contact_saved_compat_and_validation() {
+        assert_eq!(GrainPlacement::FollowsStroke as u8, 3);
+        assert_eq!(GrainBlendMode::Contact as u8, 25);
+        assert_eq!(GrainBlendMode::from_u8(25), Some(GrainBlendMode::Contact));
+        assert_eq!(BrushSensor::StrokeDiameters.natural_range(), (0.0, 15.0));
+
+        let new_keys = [
+            "contact_fill",
+            "interior_streaks",
+            "edge_softness",
+            "texture_width",
+            "spread_with_pressure",
+            "repeat_length",
+            "start_at_stroke_start",
+            "repeat_across",
+            "gaps_stay_empty",
+            "contact_gain",
+            "contact_contrast",
+            "contact_rim_relief",
+            "contact_rim_fade",
+        ];
+        for grain in [BrushGrain::default(), BrushGrain::paper(0.6)] {
+            let encoded = serde_json::to_value(&grain).unwrap();
+            let obj = encoded.as_object().unwrap();
+            for key in new_keys {
+                assert!(!obj.contains_key(key), "default grain must omit {key}");
+            }
+        }
+
+        let old_json = serde_json::json!({
+            "depth": 0.5,
+            "texture": null,
+            "placement": "CanvasFixed",
+            "mode": "Multiply",
+            "scale": 1.0,
+            "rotation_radians": 0.0,
+            "brightness": 0.0,
+            "contrast": 0.0,
+            "invert": false,
+            "offset_jitter": false,
+            "scale_with_size": 0.0,
+            "rotate_with_stroke": 0.0,
+            "tilt_size_compression": false
+        });
+        let loaded: BrushGrain = serde_json::from_value(old_json).unwrap();
+        assert_eq!(loaded.contact_fill, 1.0);
+        assert_eq!(loaded.interior_streaks, 0.0);
+        assert_eq!(loaded.edge_softness, DEFAULT_EDGE_SOFTNESS);
+        assert_eq!(loaded.texture_width, 1.0);
+        assert_eq!(loaded.spread_with_pressure, 0.0);
+        assert_eq!(loaded.repeat_length, DEFAULT_REPEAT_LENGTH);
+        assert!(!loaded.start_at_stroke_start && !loaded.repeat_across && !loaded.gaps_stay_empty);
+        assert_eq!(loaded.contact_gain, 1.0);
+        assert_eq!(loaded.contact_contrast, 1.0);
+        assert_eq!(loaded.contact_rim_relief, DEFAULT_CONTACT_RIM_RELIEF);
+        assert_eq!(loaded.contact_rim_fade, DEFAULT_CONTACT_RIM_FADE);
+
+        let corrupt = serde_json::json!({
+            "depth": 0.4,
+            "placement": "FuturePlacement",
+            "mode": "FutureMode",
+            "contact_fill": "wide",
+            "interior_streaks": {},
+            "edge_softness": false,
+            "texture_width": [],
+            "spread_with_pressure": "high",
+            "repeat_length": "long",
+            "start_at_stroke_start": 42,
+            "repeat_across": "yes",
+            "gaps_stay_empty": 9
+        });
+        let recovered: BrushGrain = serde_json::from_value(corrupt).unwrap();
+        assert_eq!(recovered.placement, GrainPlacement::CanvasFixed);
+        assert_eq!(recovered.mode, GrainBlendMode::Multiply);
+        assert_eq!(recovered.contact_fill, 1.0);
+        assert_eq!(recovered.edge_softness, DEFAULT_EDGE_SOFTNESS);
+        assert_eq!(recovered.repeat_length, DEFAULT_REPEAT_LENGTH);
+        assert!(!recovered.start_at_stroke_start && !recovered.repeat_across && !recovered.gaps_stay_empty);
+
+        let custom = BrushGrain {
+            placement: GrainPlacement::FollowsStroke,
+            mode: GrainBlendMode::Contact,
+            contact_fill: 1.4,
+            interior_streaks: 0.12,
+            edge_softness: 0.12,
+            texture_width: 1.6,
+            spread_with_pressure: 0.9,
+            repeat_length: 14.0,
+            start_at_stroke_start: true,
+            repeat_across: true,
+            gaps_stay_empty: true,
+            contact_gain: 1.4,
+            contact_contrast: 1.3,
+            contact_rim_relief: 0.25,
+            contact_rim_fade: 0.15,
+            ..BrushGrain::paper(0.6)
+        };
+        let encoded = serde_json::to_value(&custom).unwrap();
+        assert_eq!(serde_json::from_value::<BrushGrain>(encoded).unwrap(), custom);
+
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.grain = Some(custom.clone());
+        brush.mappings = Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::StrokeDiameters,
+                target: BrushTarget::GrainFillGaps,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 10.0,
+                output_scale: -0.5,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::StrokeDiameters,
+                target: BrushTarget::GrainInteriorStreaks,
+                combine: BrushCombine::Add,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.12,
+                output_bias: 0.0,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::GrainEdgeSoftness,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.5,
+                output_bias: 0.5,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::GrainTextureWidth,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.5,
+                output_bias: 0.8,
+                curve: BrushCurve::LINEAR,
+            },
+        ]);
+        assert!(brush.validate().is_ok());
+
+        for mutate in [
+            |g: &mut BrushGrain| g.contact_fill = -0.1,
+            |g: &mut BrushGrain| g.contact_fill = 4.5,
+            |g: &mut BrushGrain| g.interior_streaks = 1.1,
+            |g: &mut BrushGrain| g.edge_softness = 0.001,
+            |g: &mut BrushGrain| g.texture_width = 0.01,
+            |g: &mut BrushGrain| g.spread_with_pressure = 2.5,
+            |g: &mut BrushGrain| g.repeat_length = 0.1,
+            |g: &mut BrushGrain| g.contact_gain = 5.0,
+            |g: &mut BrushGrain| g.contact_contrast = -0.1,
+            |g: &mut BrushGrain| g.contact_rim_relief = 3.0,
+            |g: &mut BrushGrain| g.contact_rim_fade = 0.001,
+        ] {
+            let mut bad = brush.clone();
+            mutate(bad.grain.as_mut().unwrap());
+            assert!(bad.validate().is_err());
+        }
     }
 }
 #[cfg(test)]

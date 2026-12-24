@@ -97,6 +97,26 @@ fn step_rule(rule: u32, s: f32, w_in: f32, cap: f32) -> f32 {
     }
 }
 
+fn is_contact_cap_rule(rule: u32) -> bool {
+    return rule == 0u || rule == 1u || rule == 4u;
+}
+
+fn step_scalar_contact(rule: u32, s: f32, w: f32, cap: f32, top: f32, contact: bool) -> f32 {
+    let use_cap = contact && is_contact_cap_rule(rule);
+    return step_rule(select(rule, 1u, use_cap), s, w, select(cap, cap * top, use_cap));
+}
+
+fn step_fractional_cap(s: f32, w_in: f32, c: f32) -> vec2<f32> {
+    let w = clamp(w_in, 0.0, 1.0);
+    if w <= 0.0 || s >= c {
+        return vec2<f32>(s, 0.0);
+    }
+    let delta = w * (c - s);
+    let sa = clamp(delta / max(1.0 - s, 1e-5), 0.0, 1.0);
+    let next_s = select(min(c, s + delta), c, w >= 1.0);
+    return vec2<f32>(next_s, sa);
+}
+
 fn post_ordered_mask(loc_y: f32, m_in: f32, lod: f32, grad_k: f32, post: vec3<f32>, direct: bool) -> f32 {
     var m = m_in;
     if !direct && grad_k > 0.0 {

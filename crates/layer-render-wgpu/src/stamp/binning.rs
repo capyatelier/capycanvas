@@ -18,6 +18,7 @@ pub(crate) const FLAG_SHARP_GRAIN: u32 = 256;
 pub(crate) const FLAG_DIRECT_FEEDBACK: u32 = 512;
 pub(crate) const FLAG_DIRECT_SEPARATE: u32 = 1024;
 pub(crate) const FLAG_ALPHA_LOCKED: u32 = 2048;
+pub(crate) const FLAG_FRACTIONAL_CEILING: u32 = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +84,7 @@ pub(crate) struct AccumUniform {
     pub grain_params: [f32; 4],
     pub blend_params: [u32; 4],
     pub grain_sharp: [u32; 4],
+    pub contact_params: [f32; 4],
 }
 
 pub(crate) const RESOLVE_ERASE: u32 = 1;
@@ -240,6 +242,7 @@ pub(crate) struct PreviewParams {
     pub grain_tile: [f32; 4],
     pub grain_axes: [f32; 4],
     pub grain_tone: [f32; 4],
+    pub contact_params: [f32; 4],
     pub params_f: [f32; 4],
     pub params_u: [u32; 4],
 }
@@ -472,6 +475,95 @@ pub(crate) fn dab_moving_grain_xform(
     (xf, [0.0; 2], moving_grain_lod(xf, grain_extent, [1.0, 1.0]))
 }
 
+pub(crate) fn dab_stroke_grain_xform(
+    style: &DabStyle,
+    dab: &Dab,
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+    grain_extent: [u32; 2],
+    scale: [f32; 2],
+    step: [f32; 2],
+) -> ([f32; 4], [f32; 2], f32) {
+    let l_doc = grain_tile[0].max(1e-4);
+    let repeat = grain_tile[1].max(0.25);
+    let w_doc = if dab.previous_contact[3].is_finite() && dab.previous_contact[3] > 0.0 {
+        dab.previous_contact[3]
+    } else {
+        let width_mult = style.grain.as_ref().map_or(1.0, |g| g.texture_width);
+        (dab.radii[0].max(dab.radii[1]) * 2.0 * width_mult).max(0.01)
+    };
+    let dir = if dab.previous_contact[2].is_finite() { dab.previous_contact[2] } else { 0.0 };
+    let (s, c) = dir.sin_cos();
+    let [sx, sy] = [scale[0].max(1e-4), scale[1].max(1e-4)];
+    let xf = [c / (l_doc * sx), s / (l_doc * sy), -s / (w_doc * sx), c / (w_doc * sy)];
+    let cp_x = if dab.previous[1].is_finite() { dab.previous[1] } else { 0.0 };
+    let cp_y = if dab.previous[2].is_finite() { dab.previous[2] } else { 0.0 };
+    let s_over_l = if dab.contact[2].is_finite() { dab.contact[2] / repeat } else { 0.0 };
+    let u0 = s_over_l + (c * cp_x + s * cp_y) / l_doc + grain_axes[2];
+    let v0 = 0.5 + (-s * cp_x + c * cp_y) / w_doc + grain_axes[3];
+    (xf, [u0, v0], moving_grain_lod(xf, grain_extent, step))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_dab_grain_frame(
+    style: &DabStyle,
+    dab: &Dab,
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+    grain_extent: [u32; 2],
+    display_shift: u32,
+    stroke_scale: [f32; 2],
+    step: [f32; 2],
+    placement: layer_core::ResolvedGrainPlacement,
+    is_contact: bool,
+    relief: f32,
+    for_swatch: bool,
+) -> (f32, [f32; 4], [f32; 2], f32, f32, f32) {
+    let gd = if is_contact { dab.material[0].max(0.0) } else { (dab.material[0] * relief).clamp(0.0, 1.0) };
+    let (xf, off, lod) = match placement {
+        layer_core::ResolvedGrainPlacement::FollowsStroke => {
+            dab_stroke_grain_xform(style, dab, grain_tile, grain_axes, grain_extent, stroke_scale, step)
+        }
+        layer_core::ResolvedGrainPlacement::Moving => {
+            let (xf, mut off, lod) = dab_moving_grain_xform(style, dab, grain_tile, grain_axes, grain_extent, display_shift);
+            let glod = if for_swatch {
+                if style.ordered_stamp {
+                    (lod + step[0].max(step[1]).max(1e-6).log2()).max(0.0)
+                } else {
+                    off = [
+                        (grain_axes[0] * grain_tile[2] + grain_axes[2] * grain_tile[3]) / grain_tile[0],
+                        (grain_axes[1] * grain_tile[2] + grain_axes[3] * grain_tile[3]) / grain_tile[1],
+                    ];
+                    moving_grain_lod(xf, grain_extent, step)
+                }
+            } else {
+                lod
+            };
+            (xf, off, glod)
+        }
+        _ => ([0.0; 4], [0.0; 2], 0.0),
+    };
+    let softness = if is_contact { dab_contact_softness(style, dab, placement) } else { 0.0 };
+    let interior = if is_contact { dab.material[3].clamp(0.0, 1.0) } else { 0.0 };
+    (gd, xf, off, lod, softness, interior)
+}
+
+pub(crate) fn contact_uniform(style: &DabStyle) -> [f32; 4] {
+    style.grain.as_ref().map_or(
+        [1.0, layer_core::DEFAULT_CONTACT_RIM_RELIEF, layer_core::DEFAULT_CONTACT_RIM_FADE, 0.0],
+        |g| [g.contact_contrast.clamp(0.0, 4.0), g.contact_rim_relief.clamp(0.0, 2.0), g.contact_rim_fade.clamp(0.01, 1.0), 0.0],
+    )
+}
+
+pub(crate) fn dab_contact_softness(style: &DabStyle, dab: &Dab, placement: layer_core::ResolvedGrainPlacement) -> f32 {
+    let raw = if placement == layer_core::ResolvedGrainPlacement::Moving { dab.previous[1] } else { dab.contact[1] };
+    if raw.is_finite() && raw >= 0.005 {
+        raw.clamp(0.005, 1.0)
+    } else {
+        style.grain.as_ref().map_or(layer_core::DEFAULT_EDGE_SOFTNESS, |g| g.edge_softness.clamp(0.005, 1.0))
+    }
+}
+
 pub(crate) fn grain_lod(texels_per_px: [f32; 2]) -> f32 {
     let rate = texels_per_px[0].max(texels_per_px[1]);
     if rate > 1.0 { rate.log2() } else { 0.0 }
@@ -522,6 +614,17 @@ pub(crate) fn stroke_grain_transform(
     let Some(grain) = style.grain.as_ref() else {
         return (paper.tile, paper.axes, 0.0);
     };
+    if style.grain_eligibility().follows_stroke() {
+        let (phase, offset) = if grain.start_at_stroke_start {
+            (0.0, 0.0)
+        } else {
+            let [u, v] = hash_unit_pair(jitter_seed.unwrap_or(1) ^ 0x464f_4c4c_4f57_5354);
+            (u, if grain.repeat_across { v } else { 0.1 * (2.0 * v - 1.0) })
+        };
+        let repeat = grain.repeat_length.clamp(0.25, 64.0);
+        let l_doc = (repeat * style.diameter.max(0.01)).max(1e-4);
+        return ([l_doc, repeat, 0.0, 0.0], [1.0, 0.0, phase, offset], 0.0);
+    }
     let uses_mask_extent = grain
         .texture
         .as_ref()
@@ -596,6 +699,7 @@ pub(crate) struct BinnedBatch {
     pub has_extra: bool,
     pub has_grain: bool,
     pub moving_grain: bool,
+    pub fractional_ceiling: bool,
     pub tilt_fade: bool,
 }
 
@@ -616,7 +720,7 @@ pub(crate) fn stroke_grain_transform_shifted(
     display_shift: u32,
 ) -> ([f32; 4], [f32; 4], f32) {
     let (tile, rot_axes, lod) = stroke_grain_transform(style, paper, grain_extent, jitter_seed);
-    if display_shift == 0 || style.grain.is_none() {
+    if display_shift == 0 || style.grain.is_none() || style.grain_eligibility().follows_stroke() {
         return (tile, rot_axes, lod);
     }
     let inv = 1.0 / (1u32 << display_shift) as f32;
@@ -873,52 +977,57 @@ pub(crate) fn classify_batch_dabs(
     BatchDecision { storage, first_rgb }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BatchGrain {
+    pub eg: layer_core::StampGrainEligibility,
+    pub has_grain: bool,
+    pub moving_grain: bool,
+    pub fractional_ceiling: bool,
+    pub grain_varies: bool,
+}
+
+pub(crate) fn resolve_batch_grain(style: &DabStyle, dabs: &[Dab], relief: f32) -> BatchGrain {
+    let eg = style.grain_eligibility();
+    if !eg.per_dab() || relief <= 0.0 {
+        return BatchGrain { eg, has_grain: false, moving_grain: false, fractional_ceiling: false, grain_varies: false };
+    }
+    let base_depth = style.grain.as_ref().map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
+    let (mut any_depth, mut varies, mut any_streaks) = (false, false, false);
+    for d in dabs.iter().filter(|d| !d.is_second_tip()) {
+        let depth = (d.material[0] * relief).clamp(0.0, 1.0);
+        any_depth |= depth > 0.0;
+        varies |= depth != base_depth;
+        any_streaks |= d.material[3] > 0.0;
+    }
+    let has_grain = eg.per_dab() && relief > 0.0 && (eg.contact || base_depth > 0.0 || any_depth);
+    let moving_grain = has_grain && eg.is_local();
+    let fractional_ceiling = has_grain && eg.ceiling_rule && (eg.fractional_ceiling || (eg.contact && any_streaks));
+    BatchGrain { eg, has_grain, moving_grain, fractional_ceiling, grain_varies: has_grain && (eg.contact || varies) }
+}
+
 pub(crate) fn classify_packing_for(
     style: &DabStyle,
     active_dabs: &[Dab],
     storage: StorageMode,
     relief: f32,
     reduced_pitch: Option<u32>,
-) -> (bool, bool, bool) {
-    let has_grain_source = style
-        .grain
-        .as_ref()
-        .is_some_and(|g| g.texture.is_some() || style.paper.is_some());
-    let moving_grain = reduced_pitch.is_none()
-        && has_grain_source
-        && style
-            .grain
-            .as_ref()
-            .is_some_and(|g| g.placement == GrainPlacement::Moving);
-    let per_dab_grain = reduced_pitch.is_none()
-        && has_grain_source
-        && style.grain.as_ref().is_some_and(|g| {
-            matches!(g.placement, GrainPlacement::CanvasFixed | GrainPlacement::Moving)
-        });
-    let base_grain_depth = style
-        .grain
-        .as_ref()
-        .map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
-    let has_grain = per_dab_grain
-        && (base_grain_depth > 0.0
-            || active_dabs
-                .iter()
-                .any(|d| (d.material[0] * relief).clamp(0.0, 1.0) > 0.0));
-    let moving_grain = moving_grain && has_grain;
-    let grain_varies = has_grain
-        && active_dabs
-            .iter()
-            .any(|d| (d.material[0] * relief).clamp(0.0, 1.0) != base_grain_depth);
-    let discontinuous_grain = has_grain
-        && style.grain.as_ref().is_some_and(|g| {
-            matches!(g.mode, GrainBlendMode::HardMix | GrainBlendMode::Compare)
-        });
+) -> (BatchGrain, bool) {
+    let mut bg = resolve_batch_grain(style, active_dabs, relief);
+    if reduced_pitch.is_some() {
+        bg.has_grain = false;
+        bg.moving_grain = false;
+        bg.fractional_ceiling = false;
+        bg.grain_varies = false;
+    }
+    let discontinuous = bg.has_grain
+        && (bg.eg.contact
+            || style.grain.as_ref().is_some_and(|g| matches!(g.mode, GrainBlendMode::HardMix | GrainBlendMode::Compare)));
     let has_extra = reduced_pitch.is_none()
-        && (storage != StorageMode::Scalar || grain_varies || moving_grain
-            || discontinuous_grain || style.ordered_stamp);
-    (has_grain, moving_grain, has_extra)
+        && (storage != StorageMode::Scalar || bg.grain_varies || bg.moving_grain || discontinuous || style.ordered_stamp);
+    (bg, has_extra)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bin_dabs(
     style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
@@ -927,7 +1036,7 @@ pub(crate) fn bin_dabs(
 ) -> BinnedBatch {
     bin_dabs_shifted(
         style, dabs, extent, tip, space, storage, relief,
-        grain_tile, grain_axes, grain_extent, reduced_pitch, 0, 0, None, None,
+        grain_tile, grain_axes, grain_extent, reduced_pitch, 0, None, 0, None, None,
     )
 }
 
@@ -935,8 +1044,8 @@ pub(crate) fn bin_dabs(
 pub(crate) fn bin_dabs_shifted(
     style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
     storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
-    grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, first_stroke_dab: u64,
-    tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
+    grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, stroke_scale: Option<[f32; 2]>,
+    first_stroke_dab: u64, tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
 ) -> BinnedBatch {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let rule = style.rendering.accumulation;
@@ -974,8 +1083,10 @@ pub(crate) fn bin_dabs_shifted(
             && layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, display_shift).is_some()).copied().collect(),
         None => active_with_bounds.iter().map(|(d, _, _)| *d).collect(),
     };
-    let (has_grain, moving_grain, has_extra) =
-        classify_packing_for(style, &packing_set, storage, relief, reduced_pitch);
+    let (bg, has_extra) = classify_packing_for(style, &packing_set, storage, relief, reduced_pitch);
+    let (has_grain, moving_grain, fractional_ceiling) = (bg.has_grain, bg.moving_grain, bg.fractional_ceiling);
+    let is_contact = has_grain && bg.eg.contact;
+    let grain_placement = if moving_grain { bg.eg.placement } else { layer_core::ResolvedGrainPlacement::None };
     let tilt_fade = !style.ordered_stamp && reduced_pitch.is_none() && packing_set.iter().any(dab_has_tilt_fade);
     let has_extra = has_extra || tilt_fade;
 
@@ -985,6 +1096,7 @@ pub(crate) fn bin_dabs_shifted(
     let mut bounds = Vec::with_capacity(active_with_bounds.len());
     let pad = reduced_pitch.unwrap_or(0);
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let grain_scale = stroke_scale.unwrap_or([inv_scale, inv_scale]);
 
     for (dab, (min_x, min_y, max_x, max_y), hit_id) in &active_with_bounds {
         let min_x = min_x.saturating_sub(pad);
@@ -1009,19 +1121,22 @@ pub(crate) fn bin_dabs_shifted(
                 style.blend_space,
                 style.mode,
             );
-            let gd = (dab.material[0] * relief).clamp(0.0, 1.0);
-            let (grain_xform, goff, glod) = if moving_grain {
-                dab_moving_grain_xform(style, dab, grain_tile, grain_axes, grain_extent, display_shift)
-            } else {
-                ([0.0; 4], [0.0; 2], 0.0)
-            };
+            let (gd, grain_xform, goff, glod, softness, interior) = pack_dab_grain_frame(
+                style, dab, grain_tile, grain_axes, grain_extent, display_shift, grain_scale, [1.0, 1.0],
+                grain_placement, is_contact, relief, false,
+            );
             let extra_idx = extras.len() as u32;
             let (fade, post) = if style.ordered_stamp {
                 let (gk, post) = ordered_post_params(dab, analytic, signed_radii[1].abs());
                 ([goff[0], goff[1], glod, gk], post)
             } else {
                 let [fx, fy] = dab_tilt_fade(dab, display_shift);
-                ([fx, fy, glod, 0.0], [0.0, 1.0, 0.0])
+                let post = if moving_grain || is_contact {
+                    [goff[0], goff[1], interior]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                ([fx, fy, glod, softness], post)
             };
             extras.push(DabExtra {
                 color: [rgb[0], rgb[1], rgb[2], cap],
@@ -1162,6 +1277,7 @@ pub(crate) fn bin_dabs_shifted(
         has_extra,
         has_grain,
         moving_grain,
+        fractional_ceiling,
         tilt_fade,
     }
 }

@@ -190,6 +190,7 @@ struct SurfaceChoice {
 pub(super) struct Recipes {
     pub sampler: wgpu::Sampler,
     pub brush_sampler: wgpu::Sampler,
+    pub brush_clamp_v_sampler: wgpu::Sampler,
     pub style_layout: crate::bindings::Layout,
     pub float_texture_layout: crate::bindings::Layout,
     pub advanced_texture_layout: crate::bindings::Layout,
@@ -245,6 +246,16 @@ impl Recipes {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let brush_clamp_v_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("layer stroke-aligned brush sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let style_layout = create_style_layout(device);
         let float_texture_layout = create_texture_layout(device, device.float32_filterable());
         let advanced_texture_layout = create_advanced_texture_layout(device);
@@ -274,7 +285,7 @@ impl Recipes {
         let transforms = paint_transform::PaintTransforms::new(device).recipes();
         let portable = Arc::new(portable_blend::Pipelines::new(&device.for_recipe()));
         *device.blend_pipelines.lock().unwrap() = Arc::downgrade(&portable);
-        Self { sampler, brush_sampler, style_layout, float_texture_layout, advanced_texture_layout, target_layout,
+        Self { sampler, brush_sampler, brush_clamp_v_sampler, style_layout, float_texture_layout, advanced_texture_layout, target_layout,
             material_layout, edge_layout, watercolor_layout, pipelines: Arc::new(pipelines), scene, transforms, masks, selection, selection_paint, paper, display, effects: OnceLock::new(), retouch: OnceLock::new(), liquify: OnceLock::new(), paper_export: OnceLock::new(), surfaces: Mutex::new(Vec::new()), _portable: portable }
     }
 }

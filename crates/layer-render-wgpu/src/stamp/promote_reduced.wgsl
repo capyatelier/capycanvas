@@ -65,8 +65,7 @@ fn read_anchor4(slot_entry: PromoteReducedSlot, cx: i32, cy: i32, per_slot: i32)
 }
 
 fn sample_grain(world: vec2<f32>, invert: bool) -> f32 {
-    let p = world + params.grain_tile.zw;
-    let uv = vec2<f32>(dot(params.grain_axes.xz, p), dot(params.grain_axes.yw, p)) / params.grain_tile.xy;
+    let uv = canvas_grain_uv(world, params.grain_tile, params.grain_axes);
     let raw = textureSampleLevel(grain_tex, grain_sampler, uv, params.grain_params.y).r;
     return adjust_grain(raw, params.grain_params.z, params.grain_params.w, invert);
 }

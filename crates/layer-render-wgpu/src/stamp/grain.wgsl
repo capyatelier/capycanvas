@@ -1,3 +1,35 @@
+const GRAIN_MODE_CONTACT: u32 = 25u;
+
+fn contact_smoothstep01(x: f32) -> f32 {
+    let u = clamp(x, 0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
+
+fn apply_grain_contact(
+    tip: f32,
+    off: f32,
+    load: f32,
+    edge_softness: f32,
+    rim_relief: f32,
+    rim_fade: f32,
+) -> f32 {
+    if tip <= 0.0 {
+        return 0.0;
+    }
+    let r = rim_relief * (1.0 - tip);
+    let num = 0.5 * load - r + (1.0 + 0.25 * r) * off;
+    if num <= 0.0 {
+        return 0.0;
+    }
+    let x = num / max(edge_softness, 1e-4);
+    let rim = clamp(tip / max(rim_fade, 1e-4), 0.0, 1.0);
+    return contact_smoothstep01(x) * rim;
+}
+
+fn contact_top(b: f32, interior_streaks: f32) -> f32 {
+    return clamp(1.0 - interior_streaks * (1.0 - b), 0.0, 1.0);
+}
+
 fn adjust_grain(raw: f32, brightness: f32, contrast: f32, invert: bool) -> f32 {
     let inv = select(raw, 1.0 - raw, invert);
     let c = select(1.0 + contrast, 1.0 / max(1.0 - contrast * 0.9, 0.05), contrast > 0.0);
@@ -28,6 +60,31 @@ fn grain_dodge(a: f32, g: f32) -> f32 {
 fn apply_grain_mode(tip: f32, g: f32, depth: f32, mode_in: u32) -> f32 {
     if (mode_in & 32u) != 0u { return apply_grain_ordered(tip, g, depth, mode_in & 31u); }
     return apply_grain_plain(tip, g, depth, mode_in & 31u);
+}
+
+fn eval_grain_mode(
+    tip: f32,
+    g: f32,
+    depth: f32,
+    softness: f32,
+    streaks: f32,
+    contact_params: vec4<f32>,
+    mode_in: u32,
+    ordered: bool,
+) -> vec2<f32> {
+    let mode = mode_in & 31u;
+    if ordered {
+        return vec2<f32>(apply_grain_ordered(tip, g, depth, mode), 1.0);
+    }
+    if mode == GRAIN_MODE_CONTACT {
+        let off = contact_params.x * (g - 0.5);
+        let m = apply_grain_contact(tip, off, depth, softness, contact_params.y, contact_params.z);
+        if m <= 0.0 {
+            return vec2<f32>(0.0, 1.0);
+        }
+        return vec2<f32>(m, contact_top(g, streaks));
+    }
+    return vec2<f32>(apply_grain_plain(tip, g, depth, mode), 1.0);
 }
 
 fn apply_grain_ordered(tip: f32, g: f32, depth: f32, mode: u32) -> f32 {

@@ -1126,6 +1126,22 @@ fn held_stamp_flow_respects_alpha_clamp_and_preserves_changing_copies_and_materi
         h_preview.iter().any(|d| (385. ..= 415.).contains(&d.center.x) && d.color_rgba_linear[2] > 0.4),
         "color-shifted body mark survives thinning"
     );
+
+    let no_grain = opaque_round(80., 0.10, taper(TaperMode::Fixed, [2., 2.]));
+    let mut disabled_grain = no_grain.clone();
+    disabled_grain.grain = Some(layer_core::BrushGrain {
+        depth: 0.75,
+        placement: layer_core::GrainPlacement::FollowsStroke,
+        mode: layer_core::GrainBlendMode::Normal,
+        ..layer_core::BrushGrain::default()
+    });
+    assert!(!disabled_grain.stamp_grain_eligibility().per_dab());
+    let g_pts = line(640., |_| 1.0);
+    let (_, plain_preview, plain_staged, _) = run_held_stamp(&no_grain, unit_ctx(), &g_pts, &[], None);
+    let (_, dis_preview, dis_staged, _) = run_held_stamp(&disabled_grain, unit_ctx(), &g_pts, &[], None);
+    assert!(plain_preview.len() * 2 < plain_staged.len(), "control opaque analytic Flow thins");
+    assert_eq!(dis_preview.len(), plain_preview.len(), "disabled Follows + Normal grain thins identically to grain removed");
+    assert_eq!(dis_staged.len(), plain_staged.len());
 }
 
 #[test]

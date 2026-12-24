@@ -299,6 +299,8 @@ fn left_mask() -> CoverageSnapshot {
 
 pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
     let brush = layer_core::default_brush(preset);
+    let native_grain = brush.supports_native_stamp_grain();
+    let grain_ceiling_mapped = brush.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainInteriorStreaks);
     DabStyle {
         second_tip: None,
         second_color: [0.; 3],
@@ -335,6 +337,8 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         recursive_mixing: false,
         burnt_edge_blend: layer_core::BrushBlendMode::Multiply,
         gamma_blend: false,
+        native_grain,
+        grain_ceiling_mapped,
     }
 }
 

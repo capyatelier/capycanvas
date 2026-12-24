@@ -90,8 +90,7 @@ fn combine_preview_sample(c: vec4<f32>, p: vec4<f32>, preview_is_max: bool) -> v
 }
 
 fn resolve_grain(world: vec2<f32>, mode_flags: u32) -> f32 {
-    let p = world + params.grain_tile.zw;
-    let uv = vec2<f32>(dot(params.grain_axes.xz, p), dot(params.grain_axes.yw, p)) / params.grain_tile.xy;
+    let uv = canvas_grain_uv(world, params.grain_tile, params.grain_axes);
     let sharp = (mode_flags & RESOLVE_SHARP_GRAIN) != 0u;
     let raw = sample_grain_raw(uv, params.alpha_threshold_grain_lod.y, sharp, vec2<u32>(params.grain_tone.zw), 15u);
     return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
@@ -422,7 +421,10 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         return finalize_color_out(out_lin, convert_mode);
     }
     let raw = read_stroke_sample(coord, world, mode_flags);
-    var a = select(raw.a, apply_per_stroke_grain(raw.a, raw.a, world, mode_flags), raw.a > 0.0);
+    var a = raw.a;
+    if a > 0.0 {
+        a = apply_per_stroke_grain(a, a, world, mode_flags);
+    }
     a = apply_alpha_threshold(a, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u);
     if a <= 0.0 {
         return untouched_value(base, mode_flags, convert_mode);

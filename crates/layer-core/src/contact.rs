@@ -6,17 +6,13 @@
 //! shader choices. More elaborate GPU brush-state solvers can supply the same
 //! resolved contact records later.
 
-use crate::BrushError;
+use crate::{BrushError, is_zero_f32 as is_zero};
 
 pub const DEFAULT_BREAKUP_SPEED: f32 = 8.0;
 pub const MIN_BREAKUP_SPEED: f32 = 0.5;
 pub const MAX_BREAKUP_SPEED: f32 = 256.0;
 const MIN_EDGE_SCALE: f32 = 0.25;
 const MIN_BLOT_SIZE: f32 = 5.0;
-
-fn is_zero(value: &f32) -> bool {
-    *value == 0.0
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushDryPose {

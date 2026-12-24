@@ -2,7 +2,7 @@ use super::*;
 use crate::layer_tests::placement::{
     mask_snapshot, occurrence_mut, paint_document, paint_mut, reveal_all, set_mask, target,
 };
-use super::binning::TipMetrics;
+use super::binning::{TipMetrics, bin_dabs, dab_moving_grain_xform, moving_grain_lod};
 use crate::test_support::{canonical_pixels, complete, packet, submit_ready, submit_settled};
 use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
 use layer_core::{
@@ -154,6 +154,8 @@ fn stamp_style(
         recursive_mixing: false,
         burnt_edge_blend: BrushBlendMode::Multiply,
         gamma_blend: false,
+        native_grain: true,
+        grain_ceiling_mapped: false,
     }
 }
 
@@ -4017,6 +4019,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
                 scale_with_size: 0.0,
                 rotate_with_stroke: 0.0,
                 tilt_size_compression: false,
+                ..BrushGrain::paper(0.7)
             });
             let mut d0 = make_dab([52.0, 64.0], 26.0, [0.7, 0.2, 0.3, 1.0], 0.65, 0.35);
             let mut d1 = make_dab([74.0, 64.0], 26.0, [0.7, 0.2, 0.3, 1.0], 0.65, 0.35);
@@ -4090,6 +4093,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         scale_with_size: 0.8,
         rotate_with_stroke: 1.0,
         tilt_size_compression: true,
+        ..BrushGrain::paper(0.75)
     });
     let mut md0 = make_dab([50.0, 64.0], 24.0, [0.8, 0.3, 0.1, 1.0], 0.7, 0.4);
     md0.material[0] = 0.75;
@@ -11023,7 +11027,7 @@ fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_p
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, two, extent),
     ];
     let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
-    assert_eq!(reqs.wet, [true, false, true, false, false, false, false, false], "both the one-colour and the two-colour wet pipelines are required");
+    assert_eq!(reqs.wet, [true, false, true, false, false, false, false, false, false], "both the one-colour and the two-colour wet pipelines are required");
 }
 
 #[test]
@@ -11034,13 +11038,81 @@ fn a_pigment_wet_stroke_needs_its_own_wet_pipelines() {
     let tid = target(&doc);
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let style = |mix_space| DabStyle::for_brush(&wet_test_brush(BrushWetMix { pull: 1.0, mix_space, ..Default::default() }, BrushAccumulation::Flow), StrokeTool::Brush);
-    let dabs = [wet_test_dab(40.0, 0.0, 1.0, 1.0), wet_test_dab(80.0, 0.0, 1.0, 1.0)];
+    let mut textured = wet_test_brush(BrushWetMix { pull: 1.0, mix_space: ColorMixSpace::Paint, ..Default::default() }, BrushAccumulation::Flow);
+    textured.grain = Some(layer_core::BrushGrain { depth: 0.5, ..Default::default() });
+    let textured_style = DabStyle::for_brush(&textured, StrokeTool::Brush);
+    let dabs = [wet_test_dab(40.0, 0.0, 1.0, 1.0), wet_test_dab(80.0, 0.0, 1.0, 1.0), wet_test_dab(100.0, 0.0, 1.0, 1.0)];
     let batches = [
         make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style(ColorMixSpace::Oklab), extent),
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, style(ColorMixSpace::Paint), extent),
+        make_batch(tid, 3, DabBatchKind::Persistent, true, false, 2, 1, textured_style.clone(), extent),
     ];
     let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
-    assert_eq!(reqs.wet, [true, false, false, false, true, false, false, false], "Oklab and pigment wet strokes use separate wet pipelines");
+    assert_eq!(reqs.wet, [true, false, false, false, true, false, false, false, true], "Oklab, textured pigment, and plain pigment wet strokes use separate wet pipelines");
+    let plain_paint = style(ColorMixSpace::Paint);
+    assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(0)), super::WET_DEPOSIT_PLAIN_PAINT);
+    assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(super::binning::FLAG_HAS_GRAIN)), 4);
+    assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(super::binning::FLAG_FRACTIONAL_CEILING)), 4);
+    assert_eq!(super::wet_deposit_variant(true, &plain_paint, Some(0)), 5);
+    assert_eq!(super::wet_deposit_variant(false, &textured_style, Some(0)), 4);
+}
+
+#[test]
+fn plain_paint_wet_deposit_matches_generic_bitwise() {
+    let extent = [256u32, 128];
+    let color_u8 = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color_u8).unwrap();
+    let doc = doc_with_color(extent, color_u8);
+    let tid = target(&doc);
+    let paper = doc.paper_binding(tid);
+    r.prepare_paper_binding(&paper, crate::startup::BRUSH).unwrap();
+    let plain_brush = default_brush(DefaultBrushPreset::HogFlat);
+    let mut zero_grain_brush = plain_brush.clone();
+    zero_grain_brush.grain = Some(layer_core::BrushGrain { depth: 0.0, ..Default::default() });
+    let plain_style = DabStyle::for_brush(&plain_brush, StrokeTool::Brush);
+    let mut generic_style = DabStyle::for_brush(&zero_grain_brush, StrokeTool::Brush);
+    generic_style.paper = Some(paper);
+    assert_eq!(super::wet_variant(false, &plain_style), super::WET_DEPOSIT_PLAIN_PAINT);
+    assert_eq!(super::wet_variant(false, &generic_style), 4);
+    let stroke = layer_core::Stroke::new(
+        StrokeId(901),
+        tid,
+        StrokeTool::Brush,
+        plain_brush,
+        Arc::from([
+            layer_core::StrokePoint { position: Point { x: 40.0, y: 64.0 }, pressure: 0.85, tilt: [0.2, 0.0], twist: 0.0, elapsed_micros: 0 },
+            layer_core::StrokePoint { position: Point { x: 216.0, y: 64.0 }, pressure: 0.65, tilt: [0.2, 0.0], twist: 0.0, elapsed_micros: 24_000 },
+        ]),
+    ).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    let base_dab = make_dab([96.0, 64.0], 56.0, [0.9, 0.75, 0.1, 1.0], 1.0, 1.0);
+    let base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let empty = doc.target_raster(tid).unwrap().clone();
+    let setup_ground = |r: &mut WgpuRasterizer| {
+        submit_settled(r, FramePacket { restore_rasters: &[(tid, empty.clone())], ..packet(doc.scene(), extent) });
+        submit_settled(r, FramePacket {
+            dabs: &[base_dab],
+            dab_batches: &[make_batch(tid, 900, DabBatchKind::Persistent, true, true, 0, 1, base_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        });
+    };
+    setup_ground(&mut r);
+    let px_ground = canonical_pixels(&mut r);
+    let run = |r: &mut WgpuRasterizer, style: DabStyle| {
+        setup_ground(r);
+        submit_settled(r, FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 901, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        canonical_pixels(r)
+    };
+    let px_plain = run(&mut r, plain_style);
+    let px_generic = run(&mut r, generic_style);
+    let changed = px_plain.iter().zip(&px_ground).filter(|(a, b)| a != b).count();
+    assert!(changed > 256, "Oil Paint must change pixels from the ground (changed={changed})");
+    assert_eq!(px_plain, px_generic, "plain paint wet deposit must match generic deposit bitwise");
 }
 
 #[test]
@@ -13479,7 +13551,7 @@ fn stamp_grain_samples_take_their_lod_from_uniform_or_dab_data() {
             );
         }
     }
-    assert!(samples >= 6, "found {samples} grain samples");
+    assert!(samples >= 5, "found {samples} grain samples");
 }
 
 #[test]
@@ -13828,7 +13900,7 @@ fn ordered_scalar_max_omits_only_empty_corners_at_native_and_preview_scale() {
     dab.rotation = [0.48, 0.64];
     for shift in [0, 1] {
         let b = bin_dabs_shifted(&style, &[dab], [2048 >> shift; 2], TipMetrics { side: 1, coverage: &[1.], bounds: &[] },
-            RgbSpace::Srgb, StorageMode::Scalar, 0., [0.; 4], [0.; 4], [1; 2], None, shift, 0, None, None);
+            RgbSpace::Srgb, StorageMode::Scalar, 0., [0.; 4], [0.; 4], [1; 2], None, shift, None, 0, None, None);
         let g = layer_render::ordered_dab_geom(&dab, &style, shift);
         let center = 1024 >> shift;
         let radius = g.r / g.cos.hypot(g.sin);
@@ -14662,5 +14734,1426 @@ fn wet_stamp_displays_live_paint_during_contact_at_fit_zoom() {
         assert!(front_doc_x(&final_img).is_some(), "{label}: final displayed stroke must be visible");
         assert!(engine.undo().unwrap());
         settle(&mut engine, &mut ts);
+    }
+}
+
+#[test]
+fn contact_mode_zero_below_threshold_gaps_stay_empty_and_follows_stroke_uv() {
+    let extent = [128u32, 128];
+    let make_doc = || doc_with_color(extent, DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 });
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 }).unwrap();
+    let run_one = |r: &mut WgpuRasterizer, doc: &Document, batch: DabBatch, dabs: &[Dab]| {
+        let empty = doc.target_raster(batch.target).unwrap().clone();
+        submit_settled(r, FramePacket { restore_rasters: &[(batch.target, empty)], ..packet(doc.scene(), extent) });
+        submit_settled(r, FramePacket { dabs, dab_batches: &[batch], ..packet(doc.scene(), extent) });
+    };
+
+    let flat_id = AssetId::from("test:contact-flat-30");
+    let flat_bytes = vec![77u8; 64 * 64];
+    let zero_id = AssetId::from("test:contact-flat-zero");
+    let zero_bytes = vec![0u8; 64 * 64];
+    let band_id = AssetId::from("test:contact-half-band");
+    let mut band_bytes = vec![0u8; 64 * 64];
+    for y in 32..64usize {
+        for x in 0..64usize {
+            band_bytes[y * 64 + x] = 255;
+        }
+    }
+    let wide_band_id = AssetId::from("test:contact-wide-512-band");
+    let mut wide_band_bytes = vec![0u8; 512 * 64];
+    for y in 32..64usize {
+        for x in 0..512usize {
+            wide_band_bytes[y * 512 + x] = 255;
+        }
+    }
+    let stripe_u_id = AssetId::from("test:contact-u-half-stripe");
+    let mut stripe_u_bytes = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 32..64usize {
+            stripe_u_bytes[y * 64 + x] = 255;
+        }
+    }
+    for (id, bytes) in [
+        (&flat_id, &flat_bytes),
+        (&zero_id, &zero_bytes),
+        (&band_id, &band_bytes),
+        (&stripe_u_id, &stripe_u_bytes),
+    ] {
+        r.prepare_asset(id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes }).unwrap();
+    }
+    r.prepare_asset(&wide_band_id, HostImage { width: 512, height: 64, stride: 512, format: PixelFormat::R8Unorm, bytes: &wide_band_bytes }).unwrap();
+
+    let contact_grain = |texture: AssetId, placement: GrainPlacement, gaps_stay_empty: bool| BrushGrain {
+        texture: Some(texture),
+        depth: 1.0,
+        placement,
+        mode: GrainBlendMode::Contact,
+        contact_fill: 1.0,
+        interior_streaks: 0.0,
+        edge_softness: 0.04,
+        texture_width: 1.0,
+        repeat_length: 4.0,
+        start_at_stroke_start: true,
+        repeat_across: false,
+        gaps_stay_empty,
+        contact_gain: 1.4,
+        contact_contrast: 1.3,
+        contact_rim_relief: 0.0,
+        contact_rim_fade: 0.05,
+        ..BrushGrain::default()
+    };
+
+    let doc = make_doc();
+    let t = target(&doc);
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.diameter = 40.0;
+    style.grain = Some(contact_grain(flat_id.clone(), GrainPlacement::CanvasFixed, false));
+    let mut dab = make_dab([64.0, 64.0], 20.0, [0.1, 0.2, 0.6, 1.0], 1.0, 1.0);
+    dab.material[0] = 0.2;
+    dab.contact[1] = 0.04;
+    run_one(&mut r, &doc, make_batch(t, 10, DabBatchKind::Persistent, true, true, 0, 1, style, extent), &[dab]);
+    let below = canonical_pixels(&mut r);
+    assert!(below.iter().all(|p| p[3] == 0.0), "coverage must be exact zero below Contact threshold");
+
+    for wet in [false, true] {
+        let doc_eq = make_doc();
+        let teq = target(&doc_eq);
+        let mut s_eq = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        s_eq.diameter = 40.0;
+        if wet {
+            s_eq.wet_mix = layer_core::BrushWetMix {
+                amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.2, wetness: 0.5, ..Default::default()
+            };
+        }
+        let mut g_eq = contact_grain(zero_id.clone(), GrainPlacement::FollowsStroke, true);
+        g_eq.contact_contrast = 0.2;
+        s_eq.grain = Some(g_eq);
+        let mut d_eq = make_dab([64.0, 64.0], 20.0, [0.1, 0.2, 0.6, 1.0], 1.0, 1.0);
+        d_eq.material[0] = 0.2;
+        d_eq.contact[1] = 0.04;
+        d_eq.previous_contact = [0.0, 0.0, 0.0, 40.0];
+        run_one(&mut r, &doc_eq, make_batch(teq, 18 + u64::from(wet), DabBatchKind::Persistent, true, true, 0, 1, s_eq, extent), &[d_eq]);
+        let eq_px = canonical_pixels(&mut r);
+        assert!(eq_px.iter().all(|p| p[3] == 0.0), "wet={wet}: exact num==0 at B=0, load=S=0.2 must not leak 1/65535");
+    }
+
+    let doc_zf = make_doc();
+    let tzf = target(&doc_zf);
+    let mut s_zf = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    s_zf.diameter = 48.0;
+    let mut g_zf = contact_grain(band_id.clone(), GrainPlacement::FollowsStroke, true);
+    g_zf.contact_fill = 0.0;
+    s_zf.grain = Some(g_zf);
+    let mut d_zf = make_dab([64.0, 64.0], 24.0, [0.1, 0.2, 0.6, 1.0], 1.0, 1.0);
+    d_zf.material[0] = 0.0;
+    d_zf.contact[1] = 0.04;
+    d_zf.previous_contact = [0.0, 0.0, 0.0, 48.0];
+    run_one(&mut r, &doc_zf, make_batch(tzf, 17, DabBatchKind::Persistent, true, true, 0, 1, s_zf, extent), &[d_zf]);
+    let zf_px = canonical_pixels(&mut r);
+    assert_eq!(pixel_at(&zf_px, extent[0], 64, 52)[3], 0.0, "zero Fill gaps must hold B==0 empty");
+    assert!(pixel_at(&zf_px, extent[0], 64, 76)[3] > 0.9, "zero Fill gaps must still paint white peaks B==1");
+
+    for (vary_color, wet) in [(false, false), (true, false), (false, true)] {
+        let mut s_clamped = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        s_clamped.diameter = 48.0;
+        if wet {
+            s_clamped.wet_mix = layer_core::BrushWetMix {
+                amount_of_paint: 1.0,
+                density: 1.0,
+                charge: 1.0,
+                attack: 1.0,
+                pull: 0.2,
+                wetness: 0.5,
+                ..Default::default()
+            };
+        }
+        s_clamped.grain = Some(contact_grain(band_id.clone(), GrainPlacement::FollowsStroke, true));
+        let mut s_open = s_clamped.clone();
+        s_open.grain.as_mut().unwrap().gaps_stay_empty = false;
+
+        let make_dabs = |load: f32| {
+            let mut a = make_dab([64.0, 64.0], 24.0, [0.1, 0.2, 0.6, 1.0], 1.0, 1.0);
+            a.material[0] = load;
+            a.contact[1] = 0.04;
+            a.contact[2] = 0.5;
+            a.previous_contact = [0.0, 0.0, 0.0, 48.0];
+            if vary_color {
+                let mut b = a;
+                b.color_rgba_linear = [0.7, 0.15, 0.1, 1.0];
+                vec![a, b]
+            } else {
+                vec![a]
+            }
+        };
+        let d_clamped = make_dabs(1.3);
+        let d_open = make_dabs(2.4);
+
+        let doc_c = make_doc();
+        let tc = target(&doc_c);
+        run_one(&mut r, &doc_c, make_batch(tc, 11, DabBatchKind::Persistent, true, true, 0, d_clamped.len() as u32, s_clamped.clone(), extent), &d_clamped);
+        let px_clamped = canonical_pixels(&mut r);
+
+        let doc_o = make_doc();
+        let to = target(&doc_o);
+        run_one(&mut r, &doc_o, make_batch(to, 12, DabBatchKind::Persistent, true, true, 0, d_open.len() as u32, s_open, extent), &d_open);
+        let px_open = canonical_pixels(&mut r);
+
+        let top_dark_clamped = pixel_at(&px_clamped, extent[0], 64, 52)[3];
+        let bot_white_clamped = pixel_at(&px_clamped, extent[0], 64, 76)[3];
+        let top_dark_open = pixel_at(&px_open, extent[0], 64, 52)[3];
+        assert_eq!(top_dark_clamped, 0.0, "gaps_stay_empty must hold B==0 exact zero (vary={vary_color}, wet={wet})");
+        assert!(bot_white_clamped > 0.9, "B==1 band must paint (vary={vary_color}, wet={wet}): {bot_white_clamped}");
+        assert!(top_dark_open > 0.5, "open load > S paints B==0 (vary={vary_color}, wet={wet}): {top_dark_open}");
+
+        if !vary_color && !wet {
+            let req = BrushStampRequest {
+                style: s_clamped,
+                dabs: d_clamped,
+                bounds: Rect::from_extent(extent),
+                shape_strength: None,
+                size: extent,
+                colored_ground: None,
+            };
+            let prev = stamp_preview_readback(&mut r, req, 13);
+            let ch = (prev.stride / prev.width).max(1) as usize;
+            let a_dark = prev.bytes[52 * prev.stride as usize + 64 * ch + ch - 1];
+            let a_white = prev.bytes[76 * prev.stride as usize + 64 * ch + ch - 1];
+            assert_eq!(a_dark, 0, "preview gaps_stay_empty must hold B==0 zero");
+            assert!(a_white > 220, "preview B==1 band must paint: {a_white}");
+        }
+    }
+
+    let angle = 0.5_f32;
+    let (sa, ca) = angle.sin_cos();
+    let d0 = 32.0_f32;
+    let repeat = 4.0_f32;
+    let origin = [24.0_f32, 32.0_f32];
+    let mut overlap_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    overlap_style.diameter = d0;
+    overlap_style.grain = Some(BrushGrain {
+        texture: Some(stripe_u_id.clone()),
+        placement: GrainPlacement::FollowsStroke,
+        mode: GrainBlendMode::Contact,
+        repeat_length: repeat,
+        texture_width: 1.0,
+        start_at_stroke_start: true,
+        edge_softness: 0.02,
+        contact_gain: 1.0,
+        contact_contrast: 1.0,
+        contact_rim_relief: 0.0,
+        contact_rim_fade: 0.05,
+        ..BrushGrain::default()
+    });
+    let mut dabs = Vec::new();
+    for i in 0..6 {
+        let s = i as f32 * 14.0;
+        let px = origin[0] + s * ca;
+        let py = origin[1] + s * sa;
+        let scatter = if i % 2 == 0 { 4.0 } else { -4.0 };
+        let cx = px - scatter * sa;
+        let cy = py + scatter * ca;
+        let mut d = make_dab([cx, cy], 16.0, [0.1, 0.3, 0.7, 1.0], 1.0, 1.0);
+        d.material[0] = 0.9;
+        d.contact[1] = 0.02;
+        d.contact[2] = s / d0;
+        d.previous = [0.0, cx - px, cy - py, 0.0];
+        d.previous_contact = [0.0, 0.0, angle, d0];
+        dabs.push(d);
+    }
+    let doc_uv = make_doc();
+    let tuv = target(&doc_uv);
+    run_one(&mut r, &doc_uv, make_batch(tuv, 14, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, overlap_style, extent), &dabs);
+    let px_uv = canonical_pixels(&mut r);
+    let before_s = 0.35 * repeat * d0;
+    let after_s = 0.65 * repeat * d0;
+    let p_before = pixel_at(&px_uv, extent[0], (origin[0] + before_s * ca) as u32, (origin[1] + before_s * sa) as u32)[3];
+    let p_after = pixel_at(&px_uv, extent[0], (origin[0] + after_s * ca) as u32, (origin[1] + after_s * sa) as u32)[3];
+    assert_eq!(p_before, 0.0, "overlapping dabs with scatter must agree on U<0.5 empty half");
+    assert!(p_after > 0.9, "overlapping dabs with scatter must agree on U>0.5 painted half: {p_after}");
+
+    let mut clamp_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    clamp_style.diameter = 64.0;
+    clamp_style.grain = Some(BrushGrain {
+        texture: Some(band_id.clone()),
+        placement: GrainPlacement::FollowsStroke,
+        mode: GrainBlendMode::Contact,
+        texture_width: 0.25,
+        repeat_length: 4.0,
+        start_at_stroke_start: true,
+        repeat_across: false,
+        edge_softness: 0.02,
+        contact_rim_relief: 0.0,
+        contact_rim_fade: 0.05,
+        ..BrushGrain::default()
+    });
+    let mut tile_style = clamp_style.clone();
+    tile_style.grain.as_mut().unwrap().repeat_across = true;
+    let mut wide_dab = make_dab([64.0, 64.0], 30.0, [0.2, 0.4, 0.2, 1.0], 1.0, 1.0);
+    wide_dab.material[0] = 0.9;
+    wide_dab.contact[1] = 0.02;
+    wide_dab.previous_contact = [0.0, 0.0, 0.0, 16.0];
+    let doc_cl = make_doc();
+    let tcl = target(&doc_cl);
+    run_one(&mut r, &doc_cl, make_batch(tcl, 15, DabBatchKind::Persistent, true, true, 0, 1, clamp_style.clone(), extent), &[wide_dab]);
+    let px_cl = canonical_pixels(&mut r);
+    let doc_tl = make_doc();
+    let ttl = target(&doc_tl);
+    run_one(&mut r, &doc_tl, make_batch(ttl, 16, DabBatchKind::Persistent, true, true, 0, 1, tile_style.clone(), extent), &[wide_dab]);
+    let px_tl = canonical_pixels(&mut r);
+    assert_eq!(pixel_at(&px_cl, extent[0], 64, 52)[3], 0.0, "clamped V holds black edge");
+    assert!(pixel_at(&px_tl, extent[0], 64, 52)[3] > 0.9, "repeat_across tiles V across width");
+
+    let mut sharp_clamp = clamp_style.clone();
+    sharp_clamp.sharp_grain = true;
+    sharp_clamp.grain.as_mut().unwrap().texture = Some(wide_band_id.clone());
+    let doc_sc = make_doc();
+    let tsc = target(&doc_sc);
+    run_one(&mut r, &doc_sc, make_batch(tsc, 19, DabBatchKind::Persistent, true, true, 0, 1, sharp_clamp, extent), &[wide_dab]);
+    let px_sc = canonical_pixels(&mut r);
+    assert_eq!(pixel_at(&px_sc, extent[0], 64, 52)[3], 0.0, "sharp_grain >256 on FollowsStroke must still clamp V");
+
+    let mut width_narrow = wide_dab;
+    width_narrow.previous_contact = [0.0, 0.0, 0.0, 16.0];
+    let mut width_broad = wide_dab;
+    width_broad.previous_contact = [0.0, 0.0, 0.0, 48.0];
+    let doc_wn = make_doc();
+    let twn = target(&doc_wn);
+    run_one(&mut r, &doc_wn, make_batch(twn, 28, DabBatchKind::Persistent, true, true, 0, 1, tile_style.clone(), extent), &[width_narrow]);
+    let px_wn = canonical_pixels(&mut r);
+    let doc_wb = make_doc();
+    let twb = target(&doc_wb);
+    run_one(&mut r, &doc_wb, make_batch(twb, 29, DabBatchKind::Persistent, true, true, 0, 1, tile_style, extent), &[width_broad]);
+    let px_wb = canonical_pixels(&mut r);
+    assert!(pixel_at(&px_wn, extent[0], 64, 52)[3] > 0.9 && pixel_at(&px_wb, extent[0], 64, 52)[3] == 0.0, "width mapping must rescale V across stroke");
+
+    for placement in [GrainPlacement::CanvasFixed, GrainPlacement::Moving, GrainPlacement::FollowsStroke, GrainPlacement::PerStroke] {
+        let mut ps = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        ps.diameter = 48.0;
+        ps.grain = Some(contact_grain(band_id.clone(), placement, false));
+        let mut d = make_dab([64.0, 64.0], 24.0, [0.2, 0.3, 0.5, 1.0], 1.0, 1.0);
+        d.material[0] = 0.9;
+        d.contact[1] = 0.04;
+        d.previous[1] = if placement == GrainPlacement::Moving { 0.04 } else { 0.0 };
+        d.previous_contact = [0.0, 0.0, 0.0, 48.0];
+        let doc_p = make_doc();
+        let tp = target(&doc_p);
+        run_one(&mut r, &doc_p, make_batch(tp, 20 + placement as u64, DabBatchKind::Persistent, true, true, 0, 1, ps, extent), &[d]);
+        let px_p = canonical_pixels(&mut r);
+        let (dark_y, bright_y) = if placement == GrainPlacement::FollowsStroke { (52, 76) } else { (76, 52) };
+        let dark_band_a = pixel_at(&px_p, extent[0], 64, dark_y)[3];
+        let bright_band_a = pixel_at(&px_p, extent[0], 64, bright_y)[3];
+        if placement == GrainPlacement::PerStroke {
+            assert!(dark_band_a > 0.9 && bright_band_a > 0.9, "PerStroke Contact is deferred and must not apply Contact modulation: dark={dark_band_a} bright={bright_band_a}");
+        } else {
+            assert_eq!(dark_band_a, 0.0, "Contact with {placement:?} must cut dark band");
+            assert!(bright_band_a > 0.5, "Contact with {placement:?} must paint bright band");
+        }
+    }
+
+    let half_tip_id = AssetId::from("test:contact-flat-half-tip");
+    let half_tip_bytes = vec![128u8; 64 * 64];
+    r.prepare_asset(&half_tip_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &half_tip_bytes }).unwrap();
+    let two_band_id = AssetId::from("test:contact-two-band-64-192");
+    let mut two_band_bytes = vec![64u8; 64 * 64];
+    for y in 32..64usize {
+        for x in 0..64usize {
+            two_band_bytes[y * 64 + x] = 192;
+        }
+    }
+    r.prepare_asset(&two_band_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &two_band_bytes }).unwrap();
+
+    let expected_plain = |tip: f32, g: f32, d: f32, mode: GrainBlendMode| -> f32 {
+        let burn = |a: f32, b: f32| if a >= 1.0 { 1.0 } else if b <= 0.0 { 0.0 } else { 1.0 - ((1.0 - a) / b).min(1.0) };
+        let z = match mode {
+            GrainBlendMode::Multiply => return tip * (1.0 - d + d * g),
+            GrainBlendMode::Subtract => return (tip - (1.0 - g) * d).clamp(0.0, 1.0),
+            GrainBlendMode::Height => return (tip * (1.0 + 4.0 * d) - (1.0 - g) * 4.0 * d).clamp(0.0, 1.0),
+            GrainBlendMode::LinearHeight => return (tip * (1.0 + 2.0 * d) - (1.0 - g) * d).clamp(0.0, 1.0),
+            GrainBlendMode::Outline => {
+                let k = d * (1.0 - (2.0 * tip - 1.0).abs()).clamp(0.0, 1.0);
+                return (tip * (1.0 - k) + tip * g * k).clamp(0.0, 1.0);
+            }
+            GrainBlendMode::Burn => burn(tip, g),
+            GrainBlendMode::Dodge => if 1.0 - g > tip { tip / (1.0 - g) } else { 1.0 },
+            GrainBlendMode::Overlay => if tip < 0.5 { 2.0 * tip * g } else { 1.0 - 2.0 * (1.0 - tip) * (1.0 - g) },
+            GrainBlendMode::Darken => tip.min(g),
+            GrainBlendMode::HardMix => if tip + g >= 1.0 { 1.0 } else { 0.0 },
+            GrainBlendMode::Compare => return if tip >= (1.0 - g) * d { tip } else { tip * (1.0 - d) },
+            _ => return tip * (1.0 - d + d * g),
+        };
+        (tip * (1.0 - d) + z * d).clamp(0.0, 1.0)
+    };
+    let tip_v = 128.0_f32 / 255.0;
+    let g_dark = 64.0_f32 / 255.0;
+    let g_bright = 192.0_f32 / 255.0;
+    let depth_v = 0.6_f32;
+    for mode in [
+        GrainBlendMode::Multiply, GrainBlendMode::Subtract, GrainBlendMode::Height,
+        GrainBlendMode::LinearHeight, GrainBlendMode::Outline, GrainBlendMode::Burn,
+        GrainBlendMode::Dodge, GrainBlendMode::Overlay, GrainBlendMode::Darken,
+        GrainBlendMode::HardMix, GrainBlendMode::Compare,
+    ] {
+        let mut ms = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        ms.diameter = 48.0;
+        ms.tip = BrushTip::Mask(half_tip_id.clone());
+        ms.grain = Some(BrushGrain {
+            texture: Some(two_band_id.clone()),
+            depth: depth_v,
+            placement: GrainPlacement::FollowsStroke,
+            mode,
+            start_at_stroke_start: true,
+            ..BrushGrain::default()
+        });
+        let mut d = make_dab([64.0, 64.0], 24.0, [0.2, 0.3, 0.5, 1.0], 1.0, 1.0);
+        d.material[0] = depth_v;
+        d.previous_contact = [0.0, 0.0, 0.0, 48.0];
+        let doc_m = make_doc();
+        let tm = target(&doc_m);
+        run_one(&mut r, &doc_m, make_batch(tm, 40 + mode as u64, DabBatchKind::Persistent, true, true, 0, 1, ms, extent), &[d]);
+        let px_m = canonical_pixels(&mut r);
+        let got_dark = pixel_at(&px_m, extent[0], 64, 52)[3];
+        let got_bright = pixel_at(&px_m, extent[0], 64, 76)[3];
+        let exp_dark = expected_plain(tip_v, g_dark, depth_v, mode);
+        let exp_bright = expected_plain(tip_v, g_bright, depth_v, mode);
+        assert!((got_dark - exp_dark).abs() < 0.008, "FollowsStroke {mode:?} dark band: got {got_dark}, expected {exp_dark}");
+        assert!((got_bright - exp_bright).abs() < 0.008, "FollowsStroke {mode:?} bright band: got {got_bright}, expected {exp_bright}");
+    }
+}
+
+#[test]
+fn contact_ceiling_and_split_job_invariance_dry_and_wet() {
+    let extent = [128u32, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let make_doc = || doc_with_color(extent, color);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let clear_doc = |r: &mut WgpuRasterizer, doc: &Document, t: SourceTarget| {
+        let empty = doc.target_raster(t).unwrap().clone();
+        submit_settled(r, FramePacket { restore_rasters: &[(t, empty)], ..packet(doc.scene(), extent) });
+    };
+    let run_batch = |r: &mut WgpuRasterizer, doc: &Document, batch: DabBatch, dabs: &[Dab]| {
+        submit_settled(r, FramePacket { dabs, dab_batches: &[batch], ..packet(doc.scene(), extent) });
+    };
+
+    let valley_id = AssetId::from("test:contact-valley-qtr");
+    let valley_bytes = vec![64u8; 64 * 64];
+    let white_id = AssetId::from("test:contact-solid-white");
+    let white_bytes = vec![255u8; 64 * 64];
+    r.prepare_asset(&valley_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &valley_bytes }).unwrap();
+    r.prepare_asset(&white_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &white_bytes }).unwrap();
+
+    let b_val = 64.0_f32 / 255.0;
+    let streaks = 0.4_f32;
+    let expected_top = 1.0 - streaks * (1.0 - b_val);
+
+    for (rule, vary_color) in [
+        (BrushAccumulation::Flow, false),
+        (BrushAccumulation::Flow, true),
+        (BrushAccumulation::Uniform, false),
+        (BrushAccumulation::Uniform, true),
+        (BrushAccumulation::Capped, false),
+        (BrushAccumulation::Capped, true),
+    ] {
+        let mut style = stamp_style(rule, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.diameter = 48.0;
+        style.grain = Some(BrushGrain {
+            texture: Some(valley_id.clone()),
+            placement: GrainPlacement::FollowsStroke,
+            mode: GrainBlendMode::Contact,
+            interior_streaks: streaks,
+            edge_softness: 0.04,
+            start_at_stroke_start: true,
+            contact_gain: 1.0,
+            contact_contrast: 1.0,
+            contact_rim_relief: 0.0,
+            contact_rim_fade: 0.05,
+            ..BrushGrain::default()
+        });
+        let cap_alpha = if rule == BrushAccumulation::Flow { 1.0 } else { 0.8 };
+        let dabs: Vec<Dab> = (0..6).map(|i| {
+            let rgb = if vary_color && i % 2 == 1 { [0.8, 0.2, 0.1, cap_alpha] } else { [0.1, 0.3, 0.7, cap_alpha] };
+            let mut d = make_dab([64.0, 64.0], 24.0, rgb, 0.65, 1.0);
+            d.material[0] = 1.6;
+            d.material[3] = streaks;
+            d.contact[1] = 0.04;
+            d.previous_contact = [0.0, 0.0, 0.0, 48.0];
+            d
+        }).collect();
+
+        let doc_whole = make_doc();
+        let tw = target(&doc_whole);
+        clear_doc(&mut r, &doc_whole, tw);
+        run_batch(&mut r, &doc_whole, make_batch(tw, 100, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent), &dabs);
+        let px_whole = canonical_pixels(&mut r);
+
+        let doc_split = make_doc();
+        let ts = target(&doc_split);
+        clear_doc(&mut r, &doc_split, ts);
+        for (i, &dab) in dabs.iter().enumerate() {
+            let batch = make_batch(ts, 101, DabBatchKind::Persistent, i == 0, i + 1 == dabs.len(), 0, 1, style.clone(), extent);
+            run_batch(&mut r, &doc_split, batch, &[dab]);
+        }
+        let px_split = canonical_pixels(&mut r);
+
+        let target_cap = cap_alpha * expected_top;
+        let center_w = pixel_at(&px_whole, extent[0], 64, 64)[3];
+        let center_s = pixel_at(&px_split, extent[0], 64, 64)[3];
+        assert!((center_w - target_cap).abs() < 0.03, "{rule:?} vary={vary_color}: whole {center_w} expected ~{target_cap}");
+        assert!(center_w <= target_cap + 0.01, "{rule:?} vary={vary_color}: must stay <= cap*top ({target_cap}), got {center_w}");
+        assert!((center_w - center_s).abs() < 0.015, "{rule:?} vary={vary_color}: whole {center_w} vs split {center_s}");
+    }
+
+    let mut repaint_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    repaint_style.diameter = 48.0;
+    repaint_style.grain = Some(BrushGrain {
+        texture: Some(white_id.clone()),
+        placement: GrainPlacement::FollowsStroke,
+        mode: GrainBlendMode::Contact,
+        interior_streaks: streaks,
+        edge_softness: 0.04,
+        start_at_stroke_start: true,
+        contact_rim_relief: 0.0,
+        contact_rim_fade: 0.05,
+        ..BrushGrain::default()
+    });
+    let mut red = make_dab([64.0, 64.0], 24.0, [0.9, 0.05, 0.05, 1.0], 1.0, 1.0);
+    red.material[0] = 1.6;
+    red.material[3] = streaks;
+    red.contact[1] = 0.04;
+    red.previous_contact = [0.0, 0.0, 0.0, 48.0];
+    let mut blue = red;
+    blue.color_rgba_linear = [0.05, 0.1, 0.9, 1.0];
+    let doc_rp = make_doc();
+    let trp = target(&doc_rp);
+    clear_doc(&mut r, &doc_rp, trp);
+    run_batch(&mut r, &doc_rp, make_batch(trp, 110, DabBatchKind::Persistent, true, true, 0, 2, repaint_style, extent), &[red, blue]);
+    let rp = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+    assert!(rp[2] > 0.8 && rp[0] < 0.15, "top == 1.0 must preserve ordinary Flow repaint: {rp:?}");
+
+    let mut wet_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    wet_style.diameter = 48.0;
+    wet_style.wet_mix = layer_core::BrushWetMix {
+        amount_of_paint: 1.0,
+        density: 1.0,
+        charge: 1.0,
+        attack: 1.0,
+        pull: 0.15,
+        wetness: 0.4,
+        ..Default::default()
+    };
+    wet_style.grain = Some(BrushGrain {
+        texture: Some(valley_id.clone()),
+        placement: GrainPlacement::FollowsStroke,
+        mode: GrainBlendMode::Contact,
+        interior_streaks: 0.35,
+        edge_softness: 0.04,
+        start_at_stroke_start: true,
+        contact_rim_relief: 0.0,
+        contact_rim_fade: 0.05,
+        ..BrushGrain::default()
+    });
+    let wet_dabs: Vec<Dab> = (0..6).map(|i| {
+        let mut d = make_dab([48.0 + i as f32 * 4.0, 64.0], 24.0, [0.1, 0.4, 0.7, 1.0], 0.8, 1.0);
+        d.material[0] = 1.6;
+        d.material[3] = 0.35;
+        d.contact[1] = 0.04;
+        d.contact[2] = i as f32 * 0.1;
+        d.previous_contact = [0.0, 0.0, 0.0, 48.0];
+        d
+    }).collect();
+    let doc_ww = make_doc();
+    let tww = target(&doc_ww);
+    clear_doc(&mut r, &doc_ww, tww);
+    run_batch(&mut r, &doc_ww, make_batch(tww, 120, DabBatchKind::Persistent, true, true, 0, wet_dabs.len() as u32, wet_style.clone(), extent), &wet_dabs);
+    let px_ww = canonical_pixels(&mut r);
+
+    let doc_ws = make_doc();
+    let tws = target(&doc_ws);
+    clear_doc(&mut r, &doc_ws, tws);
+    for (i, &dab) in wet_dabs.iter().enumerate() {
+        let batch = make_batch(tws, 121, DabBatchKind::Persistent, i == 0, i + 1 == wet_dabs.len(), 0, 1, wet_style.clone(), extent);
+        run_batch(&mut r, &doc_ws, batch, &[dab]);
+    }
+    let px_ws = canonical_pixels(&mut r);
+    let wet_top = 1.0 - 0.35 * (1.0 - b_val);
+    let wc_w = pixel_at(&px_ww, extent[0], 58, 64)[3];
+    let wc_s = pixel_at(&px_ws, extent[0], 58, 64)[3];
+    assert!(wc_w <= wet_top + 0.02 && wc_w > 0.4, "wet ceiling expected <= {wet_top}, got {wc_w}");
+    assert!((wc_w - wc_s).abs() < 0.02, "wet whole {wc_w} vs split {wc_s}");
+
+    let almost_white_id = AssetId::from("test:contact-almost-white-254");
+    let almost_white_bytes = vec![254u8; 64 * 64];
+    r.prepare_asset(&almost_white_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &almost_white_bytes }).unwrap();
+
+    for opaque_ground in [false, true] {
+        for (tex_id, b_byte, streaks_v) in [
+            (&almost_white_id, 254u8, 0.4_f32),
+            (&white_id, 255u8, 0.4_f32),
+            (&white_id, 255u8, 0.0_f32),
+        ] {
+            let mut capped = wet_style.clone();
+            capped.rendering.accumulation = BrushAccumulation::Capped;
+            capped.grain = Some(BrushGrain {
+                texture: Some(tex_id.clone()),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                interior_streaks: streaks_v,
+                edge_softness: 0.04,
+                start_at_stroke_start: true,
+                contact_gain: 1.0,
+                contact_contrast: 1.0,
+                contact_rim_relief: 0.0,
+                contact_rim_fade: 0.05,
+                ..BrushGrain::default()
+            });
+            let cap_v = 0.4_f32;
+            let expected_amt = cap_v * (1.0 - streaks_v * (1.0 - f32::from(b_byte) / 255.0));
+            let mk = |rgba: [f32; 4], flow: f32| {
+                let mut d = make_dab([64.0, 64.0], 24.0, rgba, flow, 1.0);
+                d.material[0] = 1.6;
+                d.material[3] = streaks_v;
+                d.contact[1] = 0.04;
+                d.previous_contact = [0.0, 0.0, 0.0, 48.0];
+                d
+            };
+            let hit1 = mk([0.1, 0.25, 0.85, cap_v], 1.0);
+            let doc_c = make_doc();
+            let tc = target(&doc_c);
+            clear_doc(&mut r, &doc_c, tc);
+            if opaque_ground {
+                let gstyle = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+                run_batch(&mut r, &doc_c, make_batch(tc, 150, DabBatchKind::Persistent, true, true, 0, 1, gstyle, extent), &[make_dab([64.0, 64.0], 60.0, [0.9, 0.85, 0.75, 1.0], 1.0, 1.0)]);
+            }
+            run_batch(&mut r, &doc_c, make_batch(tc, 151, DabBatchKind::Persistent, true, true, 0, 1, capped.clone(), extent), &[hit1]);
+            let px1 = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+            if !opaque_ground {
+                assert!((px1[3] - expected_amt).abs() < 0.01, "wet Contact Capped clear B={b_byte} streaks={streaks_v}: got {} expected {expected_amt}", px1[3]);
+                assert!(px1[2] > px1[0] + 0.15, "wet Contact Capped clear blue colour: {px1:?}");
+            } else {
+                assert!((px1[3] - 1.0).abs() < 0.01);
+                assert!(px1[0] > 0.3 && px1[0] < 0.75 && px1[2] > 0.7, "wet Contact Capped opaque mix at cap {expected_amt}: {px1:?}");
+            }
+
+            let prior_low = mk([0.85, 0.1, 0.1, 0.2], 1.0);
+            let second_blue = mk([0.1, 0.2, 0.85, cap_v], 1.0);
+            let doc_wh = make_doc();
+            let twh = target(&doc_wh);
+            clear_doc(&mut r, &doc_wh, twh);
+            if opaque_ground {
+                let gstyle = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+                run_batch(&mut r, &doc_wh, make_batch(twh, 152, DabBatchKind::Persistent, true, true, 0, 1, gstyle, extent), &[make_dab([64.0, 64.0], 60.0, [0.9, 0.85, 0.75, 1.0], 1.0, 1.0)]);
+            }
+            run_batch(&mut r, &doc_wh, make_batch(twh, 153, DabBatchKind::Persistent, true, true, 0, 2, capped.clone(), extent), &[prior_low, second_blue]);
+            let px_wh = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+
+            let doc_sp = make_doc();
+            let tsp = target(&doc_sp);
+            clear_doc(&mut r, &doc_sp, tsp);
+            if opaque_ground {
+                let gstyle = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+                run_batch(&mut r, &doc_sp, make_batch(tsp, 154, DabBatchKind::Persistent, true, true, 0, 1, gstyle, extent), &[make_dab([64.0, 64.0], 60.0, [0.9, 0.85, 0.75, 1.0], 1.0, 1.0)]);
+            }
+            run_batch(&mut r, &doc_sp, make_batch(tsp, 155, DabBatchKind::Persistent, true, false, 0, 1, capped.clone(), extent), &[prior_low]);
+            run_batch(&mut r, &doc_sp, make_batch(tsp, 155, DabBatchKind::Persistent, false, true, 0, 1, capped.clone(), extent), &[second_blue]);
+            let px_sp = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+            for ch in 0..4 {
+                assert!((px_wh[ch] - px_sp[ch]).abs() < 0.015, "wet Contact Capped whole vs split ch={ch} opaque={opaque_ground} B={b_byte}: wh={px_wh:?} sp={px_sp:?}");
+            }
+            if !opaque_ground {
+                assert!((px_wh[3] - expected_amt).abs() < 0.01, "prior 0.2 topped to {expected_amt}: {px_wh:?}");
+            }
+            let prior_above = mk([0.85, 0.1, 0.1, 0.6], 1.0);
+            let doc_ab = make_doc();
+            let tab = target(&doc_ab);
+            clear_doc(&mut r, &doc_ab, tab);
+            run_batch(&mut r, &doc_ab, make_batch(tab, 156, DabBatchKind::Persistent, true, true, 0, 2, capped, extent), &[prior_above, second_blue]);
+            let px_ab = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+            assert!(px_ab[0] > px_ab[2] + 0.3 && (px_ab[3] - 0.6 * (1.0 - streaks_v * (1.0 - f32::from(b_byte) / 255.0))).abs() < 0.01, "prior > cap must stay red and untouched: {px_ab:?}");
+        }
+    }
+
+    let mut legacy_capped = wet_style.clone();
+    legacy_capped.rendering.accumulation = BrushAccumulation::Capped;
+    legacy_capped.grain = Some(BrushGrain {
+        texture: Some(white_id.clone()), depth: 1.0, placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply, ..BrushGrain::default()
+    });
+    let mut legacy_dab = make_dab([64.0, 64.0], 24.0, [0.1, 0.25, 0.85, 0.4], 1.0, 1.0);
+    legacy_dab.material[0] = 1.0;
+    let doc_lc = make_doc();
+    let tlc = target(&doc_lc);
+    clear_doc(&mut r, &doc_lc, tlc);
+    run_batch(&mut r, &doc_lc, make_batch(tlc, 159, DabBatchKind::Persistent, true, true, 0, 1, legacy_capped, extent), &[legacy_dab]);
+    assert!(pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64)[3] > 0.9, "legacy wet Capped keeps parent Flow fallback");
+
+    for opaque_ground in [false, true] {
+        let mut results = Vec::new();
+        for b_ceiling in [0.0_f32, 0.002_f32, 0.02_f32, 0.06_f32] {
+            let doc_c = make_doc();
+            let tc = target(&doc_c);
+            clear_doc(&mut r, &doc_c, tc);
+            if opaque_ground {
+                let gstyle = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+                let gdab = make_dab([64.0, 64.0], 60.0, [0.9, 0.85, 0.75, 1.0], 1.0, 1.0);
+                run_batch(&mut r, &doc_c, make_batch(tc, 130, DabBatchKind::Persistent, true, true, 0, 1, gstyle, extent), &[gdab]);
+            }
+            let mut st = wet_style.clone();
+            st.grain.as_mut().unwrap().interior_streaks = b_ceiling;
+            let pass = |color: [f32; 4], vertical: bool| -> Vec<Dab> {
+                (0..8).map(|i| {
+                    let pos = if vertical { [64.0, 36.0 + i as f32 * 8.0] } else { [36.0 + i as f32 * 8.0, 64.0] };
+                    let mut d = make_dab(pos, 20.0, color, 0.85, 1.0);
+                    d.material[0] = 1.6;
+                    d.material[3] = b_ceiling;
+                    d.contact[1] = 0.04;
+                    d.contact[2] = i as f32 * 0.2;
+                    d.previous_contact = [0.0, 0.0, if vertical { std::f32::consts::FRAC_PI_2 } else { 0.0 }, 48.0];
+                    d
+                }).collect()
+            };
+            let first = pass([0.85, 0.1, 0.1, 1.0], false);
+            let second = pass([0.1, 0.2, 0.85, 1.0], true);
+            run_batch(&mut r, &doc_c, make_batch(tc, 131, DabBatchKind::Persistent, true, true, 0, first.len() as u32, st.clone(), extent), &first);
+            run_batch(&mut r, &doc_c, make_batch(tc, 132, DabBatchKind::Persistent, true, true, 0, second.len() as u32, st, extent), &second);
+            let px = canonical_pixels(&mut r);
+            results.push((b_ceiling, pixel_at(&px, extent[0], 64, 64), pixel_at(&px, extent[0], 64, 88)));
+        }
+        for &(b_ceiling, cross, carry) in &results {
+            assert!(cross[2] > 0.4, "second stroke deposits blue at crossing (opaque={opaque_ground}, b={b_ceiling}): {cross:?}");
+            assert!(carry[0] > 0.01, "wet pickup carries red past crossing (opaque={opaque_ground}, b={b_ceiling}): {carry:?}");
+            if !opaque_ground && b_ceiling > 0.0 {
+                let cap_b = 1.0 - b_ceiling * (1.0 - b_val);
+                assert!(carry[3] <= cap_b + 0.004, "clear ground groove cap held tightly at b={b_ceiling} (cap={cap_b}): {carry:?}");
+            }
+        }
+        if !opaque_ground {
+            assert!(results[0].2[3] > results[2].2[3] + 0.008 && results[2].2[3] > results[3].2[3] + 0.015);
+        }
+
+        let mut same_stroke_cross = Vec::new();
+        for b_ceiling in [0.0_f32, 0.002_f32, 0.02_f32, 0.06_f32] {
+            let doc_ss = make_doc();
+            let tss = target(&doc_ss);
+            clear_doc(&mut r, &doc_ss, tss);
+            if opaque_ground {
+                let gstyle = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+                let gdab = make_dab([64.0, 64.0], 60.0, [0.9, 0.85, 0.75, 1.0], 1.0, 1.0);
+                run_batch(&mut r, &doc_ss, make_batch(tss, 140, DabBatchKind::Persistent, true, true, 0, 1, gstyle, extent), &[gdab]);
+            }
+            let mut st = wet_style.clone();
+            st.grain.as_mut().unwrap().interior_streaks = b_ceiling;
+            let mut combined = Vec::new();
+            for i in 0..8 {
+                let mut d = make_dab([48.0 + i as f32 * 4.0, 64.0], 20.0, [0.85, 0.1, 0.1, 1.0], 1.0, 1.0);
+                d.material[0] = 1.6;
+                d.material[3] = b_ceiling;
+                d.contact[1] = 0.04;
+                d.contact[2] = i as f32 * 0.15;
+                d.previous_contact = [0.0, 0.0, 0.0, 48.0];
+                combined.push(d);
+            }
+            for i in 0..8 {
+                let mut d = make_dab([64.0, 44.0 + i as f32 * 7.0], 20.0, [0.1, 0.2, 0.85, 1.0], 1.0, 1.0);
+                d.material[0] = 1.6;
+                d.material[3] = b_ceiling;
+                d.contact[1] = 0.04;
+                d.contact[2] = (8 + i) as f32 * 0.15;
+                d.previous_contact = [0.0, 0.0, std::f32::consts::FRAC_PI_2, 48.0];
+                combined.push(d);
+            }
+            run_batch(&mut r, &doc_ss, make_batch(tss, 141, DabBatchKind::Persistent, true, true, 0, combined.len() as u32, st, extent), &combined);
+            let px = canonical_pixels(&mut r);
+            same_stroke_cross.push((b_ceiling, pixel_at(&px, extent[0], 64, 64), pixel_at(&px, extent[0], 64, 92)));
+        }
+        let (_, ss_cross_0, _) = same_stroke_cross[0];
+        assert!(ss_cross_0[2] > ss_cross_0[0] + 0.3, "b=0 same-stroke second pigment repaints full groove (opaque={opaque_ground}): {ss_cross_0:?}");
+        for &(b_ceiling, cross, carry) in &same_stroke_cross[1..] {
+            assert!(cross[0] > cross[2] + 0.3, "same-stroke filled groove at b={b_ceiling} (opaque={opaque_ground}) must reject blue and stay red: {cross:?}");
+            if !opaque_ground {
+                let cap_b = 1.0 - b_ceiling * (1.0 - b_val);
+                assert!((cross[3] - cap_b).abs() <= 0.004, "same-stroke b={b_ceiling} ceiling held tightly (cap={cap_b}): {cross:?}");
+            }
+            assert!(carry[2] > 0.3, "same-stroke second pigment paints fresh groove past crossing at b={b_ceiling}: {carry:?}");
+        }
+    }
+}
+
+#[test]
+fn contact_display_preview_fit_zoom_does_not_double_apply_ceiling() {
+    let extent = [2048u32, 1024];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let full_view = crate::test_support::view(extent);
+    let mut fit_view = crate::test_support::view([1024, 512]);
+    fit_view.document_to_surface = [0.5, 0.0, 0.0, 0.5, 0.0, 0.0];
+
+    let valley_id = AssetId::from("test:fit-preview-valley");
+    let valley_bytes = vec![64u8; 64 * 64];
+    let b_val = 64.0_f32 / 255.0;
+    let streaks = 0.4_f32;
+    let expected_top = 1.0 - streaks * (1.0 - b_val);
+
+    let make_contact_dab = |pos: [f32; 2], rgb: [f32; 4], dab_streaks: f32| {
+        let mut d = make_dab(pos, 180.0, rgb, 1.0, 1.0);
+        d.material[0] = 1.6;
+        d.material[3] = dab_streaks;
+        d.contact[1] = 0.04;
+        d.previous_contact = [0.0, 0.0, 0.0, 360.0];
+        d
+    };
+
+    for (label, rule, base_streaks, ceiling_mapped, commit_streaks, preview_streaks, vary_rgb, expect_shift) in [
+        ("flow-fractional", BrushAccumulation::Flow, streaks, false, streaks, streaks, false, 0u32),
+        ("flow-fractional-color-sdr", BrushAccumulation::Flow, streaks, false, streaks, streaks, true, 0u32),
+        ("flow-zero-to-positive-mapped", BrushAccumulation::Flow, 0.0, true, 0.0, streaks, false, 0u32),
+        ("max-fractional", BrushAccumulation::Max, streaks, false, streaks, streaks, false, 1u32),
+        ("flow-ordinary-top1", BrushAccumulation::Flow, 0.0, false, 0.0, 0.0, false, 1u32),
+    ] {
+        for (view_name, view) in [("fit-0.5x", fit_view), ("native-1x", full_view)] {
+            let doc = doc_with_color(extent, color);
+            let tid = target(&doc);
+            let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+            r.prepare_asset(&valley_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &valley_bytes }).unwrap();
+
+            let mut style = stamp_style(rule, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            style.diameter = 360.0;
+            style.grain_ceiling_mapped = ceiling_mapped;
+            style.grain = Some(BrushGrain {
+                texture: Some(valley_id.clone()),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                interior_streaks: base_streaks,
+                edge_softness: 0.04,
+                start_at_stroke_start: true,
+                contact_gain: 1.0,
+                contact_contrast: 1.0,
+                contact_rim_relief: 0.0,
+                contact_rim_fade: 0.05,
+                ..BrushGrain::default()
+            });
+
+            let committed = if vary_rgb {
+                vec![
+                    make_contact_dab([400.0, 420.0], [0.9, 0.15, 0.15, 1.0], commit_streaks),
+                    make_contact_dab([420.0, 420.0], [0.15, 0.25, 0.9, 1.0], commit_streaks),
+                ]
+            } else {
+                vec![make_contact_dab([420.0, 420.0], [0.9, 0.15, 0.15, 1.0], commit_streaks)]
+            };
+            let predicted = [make_contact_dab(
+                [480.0, 420.0],
+                if vary_rgb { [0.15, 0.85, 0.2, 1.0] } else { [0.9, 0.15, 0.15, 1.0] },
+                preview_streaks,
+            )];
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &committed,
+                    dab_batches: &[make_batch(tid, 300, DabBatchKind::Persistent, true, false, 0, committed.len() as u32, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            ).unwrap();
+            let before = r.readback_srgb_rgba8().unwrap();
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &predicted,
+                    dab_batches: &[make_batch(tid, 300, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            ).unwrap();
+            let want_shift = if view_name == "fit-0.5x" { expect_shift } else { 0 };
+            assert_eq!(r.stamp.active_display_preview_shift(), want_shift, "{label} {view_name}");
+            let during = r.readback_srgb_rgba8().unwrap();
+            let overlap_a = f32::from(rgba8_at(&during, extent[0], 450, 420)[3]) / 255.0;
+            if label.starts_with("flow-fractional") {
+                assert!(
+                    (overlap_a - expected_top).abs() <= 0.02,
+                    "{label} {view_name}: overlap must hold single ceiling ~{expected_top:.3}, got {overlap_a:.3}"
+                );
+            } else {
+                assert!(overlap_a > 0.9, "{label} {view_name}: expected full overlap, got {overlap_a:.3}");
+            }
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &[],
+                    dab_batches: &[],
+                    ..packet(doc.scene(), extent)
+                },
+            ).unwrap();
+            assert_eq!(r.stamp.active_display_preview_shift(), 0);
+            assert_eq!(r.readback_srgb_rgba8().unwrap(), before, "{label} {view_name}: lift must restore committed pixels");
+
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &[],
+                    dab_batches: &[make_batch(tid, 300, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn follows_stroke_swatch_non_square_wet_scale_and_seeded_phase() {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let stripe_id = AssetId::from("test:swatch-stripe-u");
+    let mut stripe_bytes = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 32..64usize {
+            stripe_bytes[y * 64 + x] = 255;
+        }
+    }
+    r.prepare_asset(&stripe_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &stripe_bytes }).unwrap();
+
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.diameter = 32.0;
+    style.wet_mix = layer_core::BrushWetMix {
+        amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.15, wetness: 0.3, ..Default::default()
+    };
+    style.grain = Some(BrushGrain {
+        texture: Some(stripe_id.clone()),
+        placement: GrainPlacement::FollowsStroke,
+        mode: GrainBlendMode::Contact,
+        repeat_length: 4.0,
+        texture_width: 1.0,
+        start_at_stroke_start: true,
+        edge_softness: 0.02,
+        contact_gain: 1.0,
+        contact_contrast: 1.0,
+        contact_rim_relief: 0.0,
+        contact_rim_fade: 0.05,
+        ..BrushGrain::default()
+    });
+    let dabs: Vec<Dab> = (0..12).map(|i| {
+        let x = 16.0 + i as f32 * 8.0;
+        let mut d = make_dab([x, 32.0], 16.0, [0.1, 0.2, 0.6, 1.0], 1.0, 1.0);
+        d.material[0] = 0.9;
+        d.contact[1] = 0.02;
+        d.contact[2] = (x - 16.0) / 32.0;
+        d.previous_contact = [0.0, 0.0, 0.0, 32.0];
+        d
+    }).collect();
+
+    let sq = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: style.clone(), dabs: dabs.clone(),
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+        shape_strength: None, size: [128, 64], colored_ground: None,
+    }, 401);
+    let nonsq = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: style.clone(), dabs: dabs.clone(),
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+        shape_strength: None, size: [256, 64], colored_ground: None,
+    }, 402);
+    let sq_left = sq.bytes[(32 * sq.stride + 40) as usize];
+    let sq_right = sq.bytes[(32 * sq.stride + 96) as usize];
+    let nsq_left = nonsq.bytes[(32 * nonsq.stride + 80) as usize];
+    let nsq_right = nonsq.bytes[(32 * nonsq.stride + 192) as usize];
+    assert_eq!(sq_left, 0);
+    assert!(sq_right > 200, "square wet swatch U>0.5 must paint: {sq_right}");
+    assert_eq!(nsq_left, 0, "non-square sx=2 sy=1 wet swatch must keep U<0.5 empty at matching doc x");
+    assert!(nsq_right > 200, "non-square sx=2 sy=1 wet swatch must paint U>0.5 at matching doc x: {nsq_right}");
+
+    let diag_id = AssetId::from("test:swatch-diag-uv");
+    let mut diag_bytes = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            diag_bytes[y * 64 + x] = if (x + y) % 64 >= 32 { 255 } else { 0 };
+        }
+    }
+    r.prepare_asset(&diag_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &diag_bytes }).unwrap();
+
+    for (seed_opt, live_id, tex_id, req_base) in [
+        (None, 1u64, &stripe_id, 403u64),
+        (Some(77u64), 77u64, &diag_id, 410u64),
+    ] {
+        let mut seeded = style.clone();
+        seeded.grain.as_mut().unwrap().texture = Some(tex_id.clone());
+        seeded.grain.as_mut().unwrap().start_at_stroke_start = false;
+        seeded.grain_seed = seed_opt;
+        let mut dry_seeded = seeded.clone();
+        dry_seeded.wet_mix = Default::default();
+        let dry_sw = stamp_preview_readback(&mut r, BrushStampRequest {
+            style: dry_seeded.clone(), dabs: dabs.clone(),
+            bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+            shape_strength: None, size: [128, 64], colored_ground: None,
+        }, req_base);
+        let wet_sw = stamp_preview_readback(&mut r, BrushStampRequest {
+            style: seeded, dabs: dabs.clone(),
+            bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+            shape_strength: None, size: [128, 64], colored_ground: None,
+        }, req_base + 1);
+        let doc_live = doc_with_color([128, 64], color);
+        let tlive = target(&doc_live);
+        let empty = doc_live.target_raster(tlive).unwrap().clone();
+        submit_settled(&mut r, FramePacket { restore_rasters: &[(tlive, empty)], ..packet(doc_live.scene(), [128, 64]) });
+        submit_settled(&mut r, FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tlive, live_id, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, dry_seeded, [128, 64])],
+            ..packet(doc_live.scene(), [128, 64])
+        });
+        let live_px = canonical_pixels(&mut r);
+        for y in [26usize, 32, 38] {
+            for x in (20..104usize).step_by(4) {
+                let live_a = pixel_at(&live_px, 128, x as u32, y as u32)[3];
+                if (live_a - 0.5).abs() < 0.25 { continue; }
+                let live_on = live_a > 0.5;
+                let dry_on = dry_sw.bytes[y * dry_sw.stride as usize + x] > 127;
+                let wet_on = wet_sw.bytes[y * wet_sw.stride as usize + x] > 127;
+                assert_eq!(dry_on, live_on, "dry swatch seed={seed_opt:?} mismatch vs live StrokeId({live_id}) at ({x},{y})");
+                assert_eq!(wet_on, live_on, "wet swatch seed={seed_opt:?} mismatch vs live StrokeId({live_id}) at ({x},{y})");
+            }
+        }
+    }
+
+    let mut legacy_sw_none = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    legacy_sw_none.diameter = 32.0;
+    legacy_sw_none.grain = Some(BrushGrain {
+        texture: Some(diag_id.clone()), depth: 1.0, placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply, offset_jitter: true, ..BrushGrain::default()
+    });
+    legacy_sw_none.grain_seed = None;
+    let mut legacy_sw_seeded = legacy_sw_none.clone();
+    legacy_sw_seeded.grain_seed = Some(77);
+    let legacy_dabs: Vec<Dab> = dabs.iter().map(|d| { let mut c = *d; c.material[0] = 1.0; c }).collect();
+    let sw_none = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: legacy_sw_none, dabs: legacy_dabs.clone(),
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+        shape_strength: None, size: [128, 64], colored_ground: None,
+    }, 420);
+    let sw_seed = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: legacy_sw_seeded, dabs: legacy_dabs,
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+        shape_strength: None, size: [128, 64], colored_ground: None,
+    }, 421);
+    assert_eq!(sw_none.bytes, sw_seed.bytes, "non-Follows swatch must pass None seed and preserve old jitter behaviour");
+}
+
+#[test]
+fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
+    let extent = [128u32, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let make_doc = || doc_with_color(extent, color);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let clear_doc = |r: &mut WgpuRasterizer, doc: &Document, t: SourceTarget| {
+        let empty = doc.target_raster(t).unwrap().clone();
+        submit_settled(r, FramePacket { restore_rasters: &[(t, empty)], ..packet(doc.scene(), extent) });
+    };
+    let run_batch = |r: &mut WgpuRasterizer, doc: &Document, batch: DabBatch, dabs: &[Dab]| {
+        submit_settled(r, FramePacket { dabs, dab_batches: &[batch], ..packet(doc.scene(), extent) });
+    };
+
+    let half_x_id = AssetId::from("test:ord-wet-half-x");
+    let mut half_x = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 32..64usize {
+            half_x[y * 64 + x] = 255;
+        }
+    }
+    let const_35_id = AssetId::from("test:ord-wet-const-35");
+    let const_35 = vec![89u8; 64 * 64];
+    let const_ff_id = AssetId::from("test:ord-wet-const-ff");
+    let const_ff = vec![255u8; 64 * 64];
+    let flat_tip_id = AssetId::from("test:ord-wet-flat-40-tip");
+    let flat_tip = vec![102u8; 64 * 64];
+    let full_tip_id = AssetId::from("test:ord-wet-full-tip");
+    let full_tip = vec![255u8; 64 * 64];
+    for (id, bytes) in [
+        (&half_x_id, &half_x), (&const_35_id, &const_35), (&const_ff_id, &const_ff),
+        (&flat_tip_id, &flat_tip), (&full_tip_id, &full_tip),
+    ] {
+        r.prepare_asset(id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes }).unwrap();
+    }
+
+    let wet_ordered_base = |mode: GrainBlendMode, placement: GrainPlacement, tex: AssetId, tip: AssetId, depth: f32| {
+        let mut s = ordered_tip::ordered(BrushAccumulation::Flow);
+        s.diameter = 48.0;
+        s.tip = BrushTip::Mask(tip);
+        s.wet_mix = layer_core::BrushWetMix {
+            amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.15, wetness: 0.3, ..Default::default()
+        };
+        s.grain = Some(BrushGrain { texture: Some(tex), depth, placement, mode, scale: 1.0, ..BrushGrain::default() });
+        s
+    };
+
+    let phase_style = wet_ordered_base(GrainBlendMode::Multiply, GrainPlacement::Moving, half_x_id.clone(), full_tip_id.clone(), 1.0);
+    let ord_period = layer_core::ordered_grain_base(1.0).0 * 0.25;
+    let mut pd0 = make_dab([64.0, 64.0], 24.0, [0.1, 0.2, 0.8, 1.0], 1.0, 1.0);
+    pd0.material[0] = 1.0;
+    pd0.previous = [0.0, ord_period * 0.5, 0.0, 0.0];
+    pd0.previous_contact = [0.0, 0.0, 0.0, 0.25];
+    let mut pd1 = pd0;
+    pd1.center = Point { x: 64.0, y: 64.0 };
+    let doc_ph = make_doc();
+    let tph = target(&doc_ph);
+    clear_doc(&mut r, &doc_ph, tph);
+    run_batch(&mut r, &doc_ph, make_batch(tph, 501, DabBatchKind::Persistent, true, true, 0, 2, phase_style.clone(), extent), &[pd0, pd1]);
+    let px_ph = canonical_pixels(&mut r);
+    let doc_phs = make_doc();
+    let tphs = target(&doc_phs);
+    clear_doc(&mut r, &doc_phs, tphs);
+    run_batch(&mut r, &doc_phs, make_batch(tphs, 502, DabBatchKind::Persistent, true, false, 0, 1, phase_style.clone(), extent), &[pd0]);
+    run_batch(&mut r, &doc_phs, make_batch(tphs, 502, DabBatchKind::Persistent, false, true, 0, 1, phase_style.clone(), extent), &[pd1]);
+    let px_phs = canonical_pixels(&mut r);
+    let strip_ph = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: phase_style.clone(), dabs: vec![pd0, pd1],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 503);
+    let strip_alpha = |img: &layer_render::ReadbackImage, x: usize, y: usize| -> u8 {
+        if img.stride >= img.width * 4 {
+            img.bytes[y * img.stride as usize + x * 4 + 3]
+        } else {
+            img.bytes[y * img.stride as usize + x]
+        }
+    };
+    assert!(pixel_at(&px_ph, 128, 56, 64)[3] > 0.8 && pixel_at(&px_ph, 128, 72, 64)[3] == 0.0, "ordered wet Multiply phase must use zero extra offset");
+    assert!(pixel_at(&px_phs, 128, 56, 64)[3] > 0.8 && pixel_at(&px_phs, 128, 72, 64)[3] == 0.0, "ordered wet split phase mismatch");
+    assert!(strip_alpha(&strip_ph, 56, 64) > 200 && strip_alpha(&strip_ph, 72, 64) == 0, "ordered wet strip phase mismatch");
+
+    let mut dry_phase_style = phase_style;
+    dry_phase_style.wet_mix = Default::default();
+    let doc_dph = make_doc();
+    let tdph = target(&doc_dph);
+    clear_doc(&mut r, &doc_dph, tdph);
+    run_batch(&mut r, &doc_dph, make_batch(tdph, 504, DabBatchKind::Persistent, true, true, 0, 1, dry_phase_style.clone(), extent), &[pd0]);
+    let px_dph = canonical_pixels(&mut r);
+    assert!(pixel_at(&px_dph, 128, 56, 64)[3] == 0.0 && pixel_at(&px_dph, 128, 72, 64)[3] > 0.8, "ordered dry Multiply must keep fade.xy half-period offset");
+    let dry_ord_sw = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: dry_phase_style.clone(), dabs: vec![pd0],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 505);
+    assert!(strip_alpha(&dry_ord_sw, 56, 64) == 0 && strip_alpha(&dry_ord_sw, 72, 64) > 200, "ordered dry swatch must keep fade.xy offset");
+    let dry_strip = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: dry_phase_style, dabs: vec![pd0],
+        bounds: Rect { min: Point { x: 1.0, y: 0.0 }, max: Point { x: 129.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 506);
+    assert!(strip_alpha(&dry_strip, 55, 64) == 0 && strip_alpha(&dry_strip, 71, 64) > 200, "ordered dry strip preview must keep fade.xy offset");
+
+    let height_style = wet_ordered_base(GrainBlendMode::Height, GrainPlacement::CanvasFixed, const_35_id.clone(), flat_tip_id.clone(), 0.1);
+    let mut hd = make_dab([64.0, 64.0], 24.0, [0.1, 0.2, 0.8, 1.0], 1.0, 1.0);
+    hd.material[0] = 0.1;
+    let expected_ord_h = (12.0_f32 * (102.0 / 255.0) * 0.1 - (89.0 / 255.0)).clamp(0.0, 1.0);
+    let doc_h = make_doc();
+    let th = target(&doc_h);
+    clear_doc(&mut r, &doc_h, th);
+    run_batch(&mut r, &doc_h, make_batch(th, 510, DabBatchKind::Persistent, true, true, 0, 1, height_style.clone(), extent), &[hd]);
+    let ah = pixel_at(&canonical_pixels(&mut r), 128, 64, 64)[3];
+    let doc_hs = make_doc();
+    let ths = target(&doc_hs);
+    clear_doc(&mut r, &doc_hs, ths);
+    run_batch(&mut r, &doc_hs, make_batch(ths, 511, DabBatchKind::Persistent, true, false, 0, 1, height_style.clone(), extent), &[hd]);
+    run_batch(&mut r, &doc_hs, make_batch(ths, 511, DabBatchKind::Persistent, false, true, 0, 0, height_style.clone(), extent), &[]);
+    let ahs = pixel_at(&canonical_pixels(&mut r), 128, 64, 64)[3];
+    let strip_h = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: height_style.clone(), dabs: vec![hd],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 512);
+    let ah_strip = f32::from(strip_h.bytes[64 * strip_h.stride as usize + 64]) / 255.0;
+    assert!((ah - expected_ord_h).abs() < 0.02, "ordered wet Height committed {ah} expected ordered {expected_ord_h} (not native 0.30)");
+    assert!((ahs - ah).abs() < 0.01, "ordered wet Height split {ahs} vs committed {ah}");
+    assert!((ah_strip - expected_ord_h).abs() < 0.025, "ordered wet Height strip {ah_strip} expected {expected_ord_h}");
+
+    let mut dry_height_style = height_style.clone();
+    dry_height_style.wet_mix = Default::default();
+    let doc_dh = make_doc();
+    let tdh = target(&doc_dh);
+    clear_doc(&mut r, &doc_dh, tdh);
+    run_batch(&mut r, &doc_dh, make_batch(tdh, 513, DabBatchKind::Persistent, true, true, 0, 1, dry_height_style, extent), &[hd]);
+    let adh = pixel_at(&canonical_pixels(&mut r), 128, 64, 64)[3];
+    assert!((adh - expected_ord_h).abs() < 0.015, "ordered dry Height committed {adh} expected {expected_ord_h}");
+
+    let diff_style = wet_ordered_base(GrainBlendMode::Difference, GrainPlacement::Moving, const_ff_id.clone(), full_tip_id.clone(), 1.0);
+    let mut dd = make_dab([64.0, 64.0], 24.0, [0.1, 0.2, 0.8, 1.0], 1.0, 1.0);
+    dd.material[0] = 1.0;
+    let doc_d = make_doc();
+    let td = target(&doc_d);
+    clear_doc(&mut r, &doc_d, td);
+    run_batch(&mut r, &doc_d, make_batch(td, 515, DabBatchKind::Persistent, true, true, 0, 1, diff_style.clone(), extent), &[dd]);
+    let ad = pixel_at(&canonical_pixels(&mut r), 128, 64, 64)[3];
+    let mut dry_diff_style = diff_style.clone();
+    dry_diff_style.wet_mix = Default::default();
+    let doc_dd = make_doc();
+    let tdd = target(&doc_dd);
+    clear_doc(&mut r, &doc_dd, tdd);
+    run_batch(&mut r, &doc_dd, make_batch(tdd, 517, DabBatchKind::Persistent, true, true, 0, 1, dry_diff_style, extent), &[dd]);
+    let add = pixel_at(&canonical_pixels(&mut r), 128, 64, 64)[3];
+    let strip_d = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: diff_style, dabs: vec![dd],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 516);
+    assert_eq!(ad, 0.0, "ordered wet extended Difference(14) at tip=1 g=1 d=1 must be 0, not native Multiply 1");
+    assert_eq!(add, 0.0, "ordered dry extended Difference(14) at tip=1 g=1 d=1 must be 0");
+    assert_eq!(strip_alpha(&strip_d, 64, 64), 0, "ordered wet strip Difference(14) must be 0");
+
+    let ctrl_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let mut ctrl_dab = make_dab([64.0, 64.0], 24.0, [0.2, 0.4, 0.7, 1.0], 0.8, 1.0);
+    ctrl_dab.material[0] = 1.0;
+    let doc_ctrl = make_doc();
+    let tctrl = target(&doc_ctrl);
+    clear_doc(&mut r, &doc_ctrl, tctrl);
+    run_batch(&mut r, &doc_ctrl, make_batch(tctrl, 520, DabBatchKind::Persistent, true, true, 0, 1, ctrl_style.clone(), extent), &[ctrl_dab]);
+    let ctrl_px = canonical_pixels(&mut r);
+    let ctrl_sw = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: ctrl_style.clone(), dabs: vec![ctrl_dab],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 521);
+    for (idx, (native_grain, placement, mode)) in [
+        (false, GrainPlacement::CanvasFixed, GrainBlendMode::Contact),
+        (false, GrainPlacement::Moving, GrainBlendMode::Contact),
+        (false, GrainPlacement::PerStroke, GrainBlendMode::Contact),
+        (false, GrainPlacement::FollowsStroke, GrainBlendMode::Multiply),
+        (true, GrainPlacement::FollowsStroke, GrainBlendMode::Normal),
+        (true, GrainPlacement::FollowsStroke, GrainBlendMode::Difference),
+        (true, GrainPlacement::PerStroke, GrainBlendMode::Contact),
+    ].into_iter().enumerate() {
+        let mut bad = ctrl_style.clone();
+        bad.native_grain = native_grain;
+        bad.grain = Some(BrushGrain {
+            texture: Some(half_x_id.clone()), depth: 1.0, placement, mode, ..BrushGrain::default()
+        });
+        let doc_b = make_doc();
+        let tb = target(&doc_b);
+        clear_doc(&mut r, &doc_b, tb);
+        run_batch(&mut r, &doc_b, make_batch(tb, 525 + idx as u64, DabBatchKind::Persistent, true, true, 0, 1, bad.clone(), extent), &[ctrl_dab]);
+        assert_eq!(canonical_pixels(&mut r), ctrl_px, "disabled combination ({native_grain},{placement:?},{mode:?}) must be inert on canvas");
+        let bad_sw = stamp_preview_readback(&mut r, BrushStampRequest {
+            style: bad, dabs: vec![ctrl_dab],
+            bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+            shape_strength: None, size: [128, 128], colored_ground: None,
+        }, 535 + idx as u64);
+        assert_eq!(bad_sw.bytes, ctrl_sw.bytes, "disabled combination ({native_grain},{placement:?},{mode:?}) must be inert on swatch");
+    }
+
+    let mut ord_ctrl = ordered_tip::ordered(BrushAccumulation::Flow);
+    ord_ctrl.diameter = 48.0;
+    ord_ctrl.tip = BrushTip::Mask(full_tip_id.clone());
+    let doc_oc = make_doc();
+    let toc = target(&doc_oc);
+    clear_doc(&mut r, &doc_oc, toc);
+    run_batch(&mut r, &doc_oc, make_batch(toc, 545, DabBatchKind::Persistent, true, true, 0, 1, ord_ctrl.clone(), extent), &[ctrl_dab]);
+    let ord_ctrl_px = canonical_pixels(&mut r);
+    let ord_ctrl_sw = stamp_preview_readback(&mut r, BrushStampRequest {
+        style: ord_ctrl.clone(), dabs: vec![ctrl_dab],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+        shape_strength: None, size: [128, 128], colored_ground: None,
+    }, 546);
+    for (idx, (placement, mode)) in [
+        (GrainPlacement::FollowsStroke, GrainBlendMode::Multiply),
+        (GrainPlacement::CanvasFixed, GrainBlendMode::Contact),
+        (GrainPlacement::PerStroke, GrainBlendMode::Contact),
+    ].into_iter().enumerate() {
+        let mut ord_bad = ord_ctrl.clone();
+        ord_bad.grain = Some(BrushGrain {
+            texture: Some(half_x_id.clone()), depth: 1.0, placement, mode, ..BrushGrain::default()
+        });
+        let doc_ob = make_doc();
+        let tob = target(&doc_ob);
+        clear_doc(&mut r, &doc_ob, tob);
+        run_batch(&mut r, &doc_ob, make_batch(tob, 547 + idx as u64, DabBatchKind::Persistent, true, true, 0, 1, ord_bad.clone(), extent), &[ctrl_dab]);
+        assert_eq!(canonical_pixels(&mut r), ord_ctrl_px, "ordered disabled ({placement:?},{mode:?}) must be inert on canvas");
+        let ord_bad_sw = stamp_preview_readback(&mut r, BrushStampRequest {
+            style: ord_bad, dabs: vec![ctrl_dab],
+            bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 128.0 } },
+            shape_strength: None, size: [128, 128], colored_ground: None,
+        }, 552 + idx as u64);
+        assert_eq!(ord_bad_sw.bytes, ord_ctrl_sw.bytes, "ordered disabled ({placement:?},{mode:?}) must be inert on swatch");
+    }
+
+    let stripe_hi_id = AssetId::from("test:shimmer-fine-stripes");
+    let mut stripe_hi = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let phase = ((x * 4 + y * 4) % 64) as f32 / 64.0 * std::f32::consts::TAU;
+            stripe_hi[y * 64 + x] = ((phase.sin() * 0.5 + 0.5) * 255.0).round() as u8;
+        }
+    }
+    r.prepare_asset(&stripe_hi_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &stripe_hi }).unwrap();
+    for (mode, diam, max_rel_var) in [
+        (GrainBlendMode::Multiply, 24.0_f32, 0.03_f32),
+        (GrainBlendMode::Multiply, 12.0, 0.04),
+        (GrainBlendMode::Contact, 24.0, 0.06),
+        (GrainBlendMode::Contact, 12.0, 0.08),
+    ] {
+        let mut sh = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sh.diameter = diam;
+        sh.grain = Some(BrushGrain {
+            texture: Some(stripe_hi_id.clone()),
+            depth: 1.0,
+            placement: GrainPlacement::FollowsStroke,
+            mode,
+            repeat_length: 2.0,
+            texture_width: 1.0,
+            start_at_stroke_start: true,
+            edge_softness: 0.12,
+            contact_gain: 1.0,
+            contact_contrast: 1.0,
+            contact_rim_relief: 0.0,
+            contact_rim_fade: 0.1,
+            ..BrushGrain::default()
+        });
+        let mut masses = Vec::new();
+        for step in 0..5u32 {
+            let sub = step as f32 * 0.2;
+            let spacing = (diam * 0.1).max(1.0);
+            let n = (80.0 / spacing).round() as usize;
+            let dabs: Vec<Dab> = (0..=n).map(|i| {
+                let s_px = i as f32 * spacing;
+                let mut d = make_dab([24.0 + sub + s_px, 64.0 + sub], diam * 0.5, [0.1, 0.2, 0.7, 1.0], 1.0, 0.85);
+                d.material[0] = if mode == GrainBlendMode::Contact { 0.4 } else { 1.0 };
+                d.contact[1] = 0.12;
+                d.contact[2] = s_px / diam;
+                d.previous_contact = [0.0, 0.0, 0.0, diam];
+                d
+            }).collect();
+            let doc_s = make_doc();
+            let ts = target(&doc_s);
+            clear_doc(&mut r, &doc_s, ts);
+            run_batch(&mut r, &doc_s, make_batch(ts, 550 + step as u64, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, sh.clone(), extent), &dabs);
+            let px = canonical_pixels(&mut r);
+            masses.push(px.iter().map(|p| p[3]).sum::<f32>());
+        }
+        let min_m = masses.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_m = masses.iter().copied().fold(0.0_f32, f32::max);
+        let mean_m = masses.iter().sum::<f32>() / masses.len() as f32;
+        assert!(mean_m > 100.0 && (max_m - min_m) / mean_m < max_rel_var, "{mode:?} D={diam}: subpixel ink mass shimmer: {masses:?}");
+    }
+}
+
+#[test]
+fn stock_stamp_presets_unchanged_with_new_features_off() {
+    let extent = [128u32, 128];
+    let color_f32 = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let mut r = WgpuRasterizer::new_native_headless(color_f32).unwrap();
+    let adj_id = AssetId::from("test:legacy-adjusted-grain");
+    let mut adj_bytes = vec![0u8; 64 * 64];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            adj_bytes[y * 64 + x] = if x < 32 { 80 } else { 200 };
+        }
+    }
+    r.prepare_asset(&adj_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &adj_bytes }).unwrap();
+    let full_tip_id = AssetId::from("test:legacy-full-tip");
+    r.prepare_asset(&full_tip_id, HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &vec![255u8; 64 * 64] }).unwrap();
+
+    for (placement, contrast, brightness, invert, rot, sc, rt, tilt_c, exp_mass, exp_probes) in [
+        (
+            GrainPlacement::CanvasFixed, 0.4_f32, 0.1_f32, false, 0.3_f32, 0.0_f32, 0.0_f32, false,
+            1781.423_f32, [(56u32, 64u32, 1.0000_f32), (64, 64, 1.0000), (72, 64, 1.0000)],
+        ),
+        (
+            GrainPlacement::CanvasFixed, -0.3, -0.1, true, -0.4, 0.0, 0.0, false,
+            989.188, [(56, 64, 0.5304), (64, 64, 0.5304), (72, 64, 0.5304)],
+        ),
+        (
+            GrainPlacement::Moving, 0.4, 0.1, false, 0.2, 0.5, 0.5, true,
+            1509.483, [(56, 64, 1.0000), (64, 64, 0.4066), (72, 64, 0.3089)],
+        ),
+    ] {
+        let mut st = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        st.diameter = 48.0;
+        st.tip = BrushTip::Mask(full_tip_id.clone());
+        st.grain = Some(BrushGrain {
+            texture: Some(adj_id.clone()), depth: 1.0, placement, mode: GrainBlendMode::Multiply,
+            scale: 1.0, brightness, contrast, invert, rotation_radians: rot,
+            scale_with_size: sc, rotate_with_stroke: rt, tilt_size_compression: tilt_c,
+            ..BrushGrain::default()
+        });
+        let mut d = make_dab([64.0, 64.0], 24.0, [0.1, 0.2, 0.8, 1.0], 1.0, 1.0);
+        d.material[0] = 1.0;
+        d.contact[1] = 0.4;
+        d.previous_contact = [0.0, 0.0, 0.35, 32.0];
+        let doc = doc_with_color(extent, color_f32);
+        let t = target(&doc);
+        let empty = doc.target_raster(t).unwrap().clone();
+        submit_settled(&mut r, FramePacket { restore_rasters: &[(t, empty)], ..packet(doc.scene(), extent) });
+        submit_settled(&mut r, FramePacket {
+            dabs: &[d],
+            dab_batches: &[make_batch(t, 600, DabBatchKind::Persistent, true, true, 0, 1, st, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        let px = canonical_pixels(&mut r);
+        let mass: f32 = px.iter().map(|p| p[3]).sum();
+        assert!((mass - exp_mass).abs() < 2.0, "adjusted {placement:?} mass {mass} expected parent {exp_mass}");
+        for (x, y, exp_a) in exp_probes {
+            let got = pixel_at(&px, 128, x, y)[3];
+            assert!((got - exp_a).abs() < 0.015, "adjusted {placement:?} ({x},{y}) got {got} expected parent {exp_a}");
+        }
+    }
+
+    let ext256 = [256u32, 256];
+    let color_u8 = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r2 = WgpuRasterizer::new_native_headless(color_u8).unwrap();
+    let doc2 = doc_with_color(ext256, color_u8);
+    let t2 = target(&doc2);
+    let paper = doc2.paper_binding(t2);
+    r2.prepare_paper_binding(&paper, crate::startup::BRUSH).unwrap();
+    for (preset, exp_mass, exp_center, exp_north) in [
+        (DefaultBrushPreset::Paintbrush, 10808.76_f32, [0.0806_f32, 0.0170, 0.0083, 0.6745], 0.706_f32),
+        (DefaultBrushPreset::DryScumble, 6608.13, [0.0083, 0.0083, 0.0073, 0.4100], 0.817),
+        (DefaultBrushPreset::TexturedFlat, 10568.52, [0.0131, 0.0131, 0.0131, 0.6885], 0.689),
+        (DefaultBrushPreset::Spotter, 2109.87, [0.0202, 0.0202, 0.0176, 0.9961], 0.000),
+        (DefaultBrushPreset::WetRound, 8229.06, [0.0068, 0.0819, 0.2367, 0.4551], 0.451),
+    ] {
+        let brush = default_brush(preset);
+        if let Some(grain) = &brush.grain {
+            assert!(!grain.follows_stroke() && !grain.is_contact(), "{preset:?} must keep stock grain mode");
+        }
+        let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        style.paper = Some(paper.clone());
+        let stroke_id = StrokeId(200 + preset as u64);
+        let stroke = layer_core::Stroke::new(
+            stroke_id,
+            t2,
+            StrokeTool::Brush,
+            brush,
+            Arc::from([
+                layer_core::StrokePoint { position: Point { x: 64.0, y: 128.0 }, pressure: 0.7, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 },
+                layer_core::StrokePoint { position: Point { x: 192.0, y: 128.0 }, pressure: 0.7, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 20_000 },
+            ]),
+        ).unwrap();
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        let empty = doc2.target_raster(t2).unwrap().clone();
+        submit_settled(&mut r2, FramePacket { restore_rasters: &[(t2, empty.clone())], ..packet(doc2.scene(), ext256) });
+        let batch = make_batch(t2, stroke_id.0, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), ext256);
+        submit_settled(&mut r2, FramePacket { dabs: &dabs, dab_batches: &[batch], ..packet(doc2.scene(), ext256) });
+        let px_whole = canonical_pixels(&mut r2);
+        let split_at = dabs.len() / 2;
+        submit_settled(&mut r2, FramePacket { restore_rasters: &[(t2, empty)], ..packet(doc2.scene(), ext256) });
+        let b0 = make_batch(t2, stroke_id.0, DabBatchKind::Persistent, true, false, 0, split_at as u32, style.clone(), ext256);
+        let b1 = make_batch(t2, stroke_id.0, DabBatchKind::Persistent, false, true, split_at as u32, (dabs.len() - split_at) as u32, style, ext256);
+        submit_settled(&mut r2, FramePacket { dabs: &dabs, dab_batches: &[b0], ..packet(doc2.scene(), ext256) });
+        submit_settled(&mut r2, FramePacket { dabs: &dabs, dab_batches: &[b1], ..packet(doc2.scene(), ext256) });
+        let px_split = canonical_pixels(&mut r2);
+
+        let mass: f32 = px_whole.iter().map(|p| p[3]).sum();
+        let center = pixel_at(&px_whole, 256, 128, 128);
+        let north = pixel_at(&px_whole, 256, 128, 116)[3];
+        let bg_a = pixel_at(&px_whole, 256, 8, 8)[3];
+        assert!((mass - exp_mass).abs() < exp_mass * 0.015, "{preset:?} mass {mass} expected parent {exp_mass}");
+        for ch in 0..4 {
+            assert!((center[ch] - exp_center[ch]).abs() < 0.015, "{preset:?} center ch={ch} got {center:?} expected {exp_center:?}");
+        }
+        assert!((north - exp_north).abs() < 0.02, "{preset:?} north (128,116) got {north} expected parent {exp_north}");
+        assert_eq!(bg_a, 0.0, "{preset:?} background must stay clear");
+        let max_split_diff = px_whole.iter().zip(&px_split)
+            .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(max_split_diff < 0.015, "{preset:?} whole vs split drifted by {max_split_diff}");
     }
 }

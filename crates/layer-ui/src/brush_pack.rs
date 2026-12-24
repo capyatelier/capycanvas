@@ -183,7 +183,11 @@ pub(crate) fn is_absent_options(options: &Option<layer_core::BrushOptions>) -> b
 fn uses_v4(settings: &BTreeMap<String, f32>, curves: &crate::CurveOverrides, options: Option<&layer_core::BrushOptions>) -> bool {
     has_extended_options(options)
         || settings.iter().any(|(k, &v)| crate::tool_settings::is_v4_setting(k, v))
-        || curves.iter().any(|(k, _)| k.is_channel())
+        || curves.iter().any(|(k, _)| {
+            k.is_channel()
+                || k.input() == crate::PenInput::Distance
+                || matches!(k, crate::BrushCurveKey::Setting(key) if crate::tool_settings::is_v4_setting(key, 0.0))
+        })
 }
 
 fn strict_setting_curves(item: &serde_json::Value, version: u64) -> Result<(), ManifestError> {

@@ -329,8 +329,8 @@ impl Definition {
 
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
         let mut numeric = (self.numeric)();
-        if dynamic(self.id).is_some() {
-            return dynamic_numeric(brush);
+        if let Some((_, _, _, sensor)) = dynamic(self.id) {
+            return dynamic_numeric(brush, sensor);
         }
         if self.id == "grain_depth" && brush.contact.is_some_and(|c| c.dry.is_some()) {
             numeric = texture_strength_control();
@@ -383,6 +383,7 @@ macro_rules! dynamics_table {
                 (concat!($setting, "@random"), $setting, BrushTarget::$target, BrushSensor::Random),
                 (concat!($setting, "@fade"), $setting, BrushTarget::$target, BrushSensor::FadeSteps),
                 (concat!($setting, "@stroke_random"), $setting, BrushTarget::$target, BrushSensor::StrokeRandom),
+                (concat!($setting, "@distance"), $setting, BrushTarget::$target, BrushSensor::StrokeDiameters),
             )+
         ]
     };
@@ -404,6 +405,10 @@ const DYNAMICS: &[(&str, &str, BrushTarget, BrushSensor)] = dynamics_table![
     ("stamp_lightness_jitter", Lightness),
     ("stamp_secondary_jitter", SecondaryColor),
     ("grain_depth", GrainDepth),
+    ("grain_fill_gaps", GrainFillGaps),
+    ("grain_interior_streaks", GrainInteriorStreaks),
+    ("grain_edge_softness", GrainEdgeSoftness),
+    ("grain_texture_width", GrainTextureWidth),
     ("pull", Pull),
     ("strength", DeformStrength),
 ];
@@ -436,13 +441,16 @@ fn additive_scale(target: BrushTarget) -> Option<f32> {
         BrushTarget::Hue
         | BrushTarget::Saturation
         | BrushTarget::Lightness
-        | BrushTarget::SecondaryColor => Some(1.0),
+        | BrushTarget::SecondaryColor
+        | BrushTarget::GrainInteriorStreaks => Some(1.0),
         _ => None,
     }
 }
 
-pub(crate) fn dynamic_numeric(brush: &BrushSnapshot) -> NumericControl {
-    if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+pub(crate) fn dynamic_numeric(brush: &BrushSnapshot, sensor: BrushSensor) -> NumericControl {
+    if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
+        || sensor == BrushSensor::StrokeDiameters
+    {
         NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }
     } else {
         NumericControl::percent()
@@ -450,7 +458,8 @@ pub(crate) fn dynamic_numeric(brush: &BrushSnapshot) -> NumericControl {
 }
 
 fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
-    let signed = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
+    let signed = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
+        || sensor == BrushSensor::StrokeDiameters;
     let lo = if signed { -1. } else { 0. };
     brush.mappings.iter().find(|m| m.target == target && m.sensor == sensor).map_or(0., |m| {
         if let Some(scale) = additive_scale(target) && m.combine == BrushCombine::Add {
@@ -531,6 +540,13 @@ impl ChoiceSetting {
         let mut options = (self.options)();
         if self.id == "angle_follow" && !offers_stroke_start(brush) {
             options.retain(|(value, _)| *value != STROKE_START);
+        }
+        if !brush.supports_native_stamp_grain() {
+            if self.id == "grain_placement" {
+                options.retain(|(value, _)| *value != GrainPlacement::FollowsStroke as u8);
+            } else if self.id == "grain_mode" {
+                options.retain(|(value, _)| *value != GrainBlendMode::Contact as u8);
+            }
         }
         options
     }
@@ -721,14 +737,19 @@ const OVERLAPS: [(BrushAccumulation, MessageId); 4] = [(BrushAccumulation::Flow,
     (BrushAccumulation::Gradual, MessageId::BRUSH_SETTINGS_OVERLAP_GRADUAL)];
 const WET_TRANSPARENCIES: [(WetTransparency, MessageId); 3] = [(WetTransparency::Fill, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_FILL),
     (WetTransparency::Keep, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_KEEP), (WetTransparency::Smear, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_SMEAR)];
-const GRAIN_PLACEMENTS: [(GrainPlacement, MessageId); 3] = [(GrainPlacement::PerStroke, MessageId::BRUSH_SETTINGS_TEXTURE_WHOLE_STROKE),
-    (GrainPlacement::CanvasFixed, MessageId::BRUSH_SETTINGS_TEXTURE_EACH_DAB), (GrainPlacement::Moving, MessageId::BRUSH_SETTINGS_TEXTURE_MOVING)];
-const GRAIN_MODES: [(GrainBlendMode, MessageId); 11] = [(GrainBlendMode::Multiply, MessageId::RESOURCES_BLEND_MULTIPLY),
+const GRAIN_PLACEMENTS: [(GrainPlacement, MessageId); 4] = [
+    (GrainPlacement::PerStroke, MessageId::BRUSH_SETTINGS_TEXTURE_WHOLE_STROKE),
+    (GrainPlacement::CanvasFixed, MessageId::BRUSH_SETTINGS_TEXTURE_EACH_DAB),
+    (GrainPlacement::Moving, MessageId::BRUSH_SETTINGS_TEXTURE_MOVING),
+    (GrainPlacement::FollowsStroke, MessageId::BRUSH_SETTINGS_TEXTURE_FOLLOWS_STROKE),
+];
+const GRAIN_MODES: [(GrainBlendMode, MessageId); 12] = [(GrainBlendMode::Multiply, MessageId::RESOURCES_BLEND_MULTIPLY),
     (GrainBlendMode::Subtract, MessageId::RESOURCES_BLEND_SUBTRACT), (GrainBlendMode::Height, MessageId::BRUSH_SETTINGS_TEXTURE_HEIGHT),
     (GrainBlendMode::LinearHeight, MessageId::BRUSH_SETTINGS_TEXTURE_LINEAR_HEIGHT), (GrainBlendMode::Outline, MessageId::BRUSH_SETTINGS_TEXTURE_OUTLINE),
     (GrainBlendMode::Burn, MessageId::BRUSH_SETTINGS_TEXTURE_BURN), (GrainBlendMode::Dodge, MessageId::BRUSH_SETTINGS_TEXTURE_DODGE),
     (GrainBlendMode::Overlay, MessageId::RESOURCES_BLEND_OVERLAY), (GrainBlendMode::Darken, MessageId::RESOURCES_BLEND_DARKEN),
-    (GrainBlendMode::HardMix, MessageId::RESOURCES_BLEND_HARD_MIX), (GrainBlendMode::Compare, MessageId::BRUSH_SETTINGS_TEXTURE_COMPARE)];
+    (GrainBlendMode::HardMix, MessageId::RESOURCES_BLEND_HARD_MIX), (GrainBlendMode::Compare, MessageId::BRUSH_SETTINGS_TEXTURE_COMPARE),
+    (GrainBlendMode::Contact, MessageId::BRUSH_SETTINGS_TEXTURE_CONTACT)];
 
 fn blend_options() -> Vec<(u8, MessageId)> {
     layer_core::LayerBlend::MENU.into_iter().flatten().filter_map(|&blend| BRUSH_BLEND_MODES.into_iter().find(|mode| mode.layer_blend() == Some(blend)))
@@ -1141,6 +1162,9 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.tilt_size_compression)),
         set: |b, v| b.grain.as_mut().map(|g| g.tilt_size_compression = v == 1).is_some(),
     },
+    ChoiceSetting { id: "grain_start_at_stroke_start", label: MessageId::BRUSH_SETTINGS_TEXTURE_START_AT_STROKE_START, group: MessageId::TOOL_SETTING_GROUP_TEXTURE, toggle: true, applicable: textured, options: Vec::new, get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.start_at_stroke_start)), set: |b, v| b.grain.as_mut().map(|g| g.start_at_stroke_start = v == 1).is_some() },
+    ChoiceSetting { id: "grain_repeat_across", label: MessageId::BRUSH_SETTINGS_TEXTURE_REPEAT_ACROSS, group: MessageId::TOOL_SETTING_GROUP_TEXTURE, toggle: true, applicable: textured, options: Vec::new, get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.repeat_across)), set: |b, v| b.grain.as_mut().map(|g| g.repeat_across = v == 1).is_some() },
+    ChoiceSetting { id: "grain_gaps_stay_empty", label: MessageId::BRUSH_SETTINGS_TEXTURE_GAPS_STAY_EMPTY, group: MessageId::TOOL_SETTING_GROUP_TEXTURE, toggle: true, applicable: textured, options: Vec::new, get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.gaps_stay_empty)), set: |b, v| b.grain.as_mut().map(|g| g.gaps_stay_empty = v == 1).is_some() },
 ];
 
 pub(crate) fn choice_basic(id: &str) -> bool {
@@ -1215,6 +1239,12 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "scatter_across"
             | "opacity"
             | "grain_depth"
+            | "grain_fill_gaps"
+            | "grain_interior_streaks"
+            | "grain_edge_softness"
+            | "grain_texture_width"
+            | "grain_spread_with_pressure"
+            | "grain_repeat_length"
             | "grain_scale"
             | "smoothing_strength"
             | "taper_start"
@@ -1261,6 +1291,39 @@ pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
     }
 }
 
+pub(crate) fn grain_choice_note(id: &str, brush: &BrushSnapshot) -> Option<MessageId> {
+    use layer_core::StampGrainRestriction as R;
+    let grain = brush.grain.as_ref()?;
+    let eg = brush.stamp_grain_eligibility();
+    match id {
+        "grain_mode" => match eg.restriction {
+            Some(R::ContactNeedsDab) => Some(MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_NEEDS_DAB),
+            Some(R::ContactNeedsNative) => Some(MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_UNAVAILABLE),
+            Some(R::OrderedModeNeedsNonFollows) => Some(MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE_NEEDS_NON_FOLLOWS),
+            _ if !eg.native && grain.is_contact() => Some(MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_UNAVAILABLE),
+            _ => None,
+        },
+        "grain_placement" if !eg.native => Some(MessageId::TOOL_SETTING_ABOUT_GRAIN_FOLLOWS_STROKE_UNAVAILABLE),
+        _ => None,
+    }
+}
+
+pub(crate) fn row_enabled(id: &str, brush: &BrushSnapshot) -> bool {
+    if brush.grain.is_none() { return true; }
+    let eg = brush.stamp_grain_eligibility();
+    match id {
+        "grain_depth" | "grain_depth@random" => !eg.contact && eg.restriction.is_none(),
+        "grain_fill_gaps" | "grain_edge_softness" | "grain_gaps_stay_empty" => eg.contact,
+        "grain_interior_streaks" => eg.contact && eg.ceiling_rule,
+        "grain_texture_width" | "grain_spread_with_pressure" | "grain_repeat_length"
+        | "grain_start_at_stroke_start" | "grain_repeat_across" => eg.follows_stroke(),
+        "grain_scale" | "grain_rotation" | "grain_grows" | "grain_turns" | "grain_new_position" | "grain_keep_size" => {
+            !eg.follows_stroke() && eg.restriction.is_none()
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn choice(id: &str) -> Option<&'static ChoiceSetting> {
     CHOICES.iter().find(|choice| choice.id == id)
 }
@@ -1296,6 +1359,12 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "edge_roughness" => MessageId::TOOL_SETTING_ABOUT_BLOTS,
         "edge_size" => MessageId::TOOL_SETTING_ABOUT_BLOT_SIZE,
         "grain_depth" => MessageId::TOOL_SETTING_ABOUT_GRAIN_DEPTH,
+        "grain_fill_gaps" => MessageId::TOOL_SETTING_ABOUT_GRAIN_FILL_GAPS,
+        "grain_interior_streaks" => MessageId::TOOL_SETTING_ABOUT_GRAIN_INTERIOR_STREAKS,
+        "grain_edge_softness" => MessageId::TOOL_SETTING_ABOUT_GRAIN_EDGE_SOFTNESS,
+        "grain_texture_width" => MessageId::TOOL_SETTING_ABOUT_GRAIN_TEXTURE_WIDTH,
+        "grain_spread_with_pressure" => MessageId::TOOL_SETTING_ABOUT_GRAIN_SPREAD_WITH_PRESSURE,
+        "grain_repeat_length" => MessageId::TOOL_SETTING_ABOUT_GRAIN_REPEAT_LENGTH,
         "grain_scale" => MessageId::TOOL_SETTING_ABOUT_GRAIN_SCALE,
         "grain_rotation" => MessageId::TOOL_SETTING_ABOUT_GRAIN_ROTATION,
         "grain_brightness" => MessageId::TOOL_SETTING_ABOUT_GRAIN_BRIGHTNESS,
@@ -1368,6 +1437,9 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "grain_invert" => MessageId::TOOL_SETTING_ABOUT_GRAIN_INVERT,
         "grain_new_position" => MessageId::TOOL_SETTING_ABOUT_GRAIN_NEW_POSITION,
         "grain_keep_size" => MessageId::TOOL_SETTING_ABOUT_GRAIN_KEEP_SIZE,
+        "grain_start_at_stroke_start" => MessageId::TOOL_SETTING_ABOUT_GRAIN_START_AT_STROKE_START,
+        "grain_repeat_across" => MessageId::TOOL_SETTING_ABOUT_GRAIN_REPEAT_ACROSS,
+        "grain_gaps_stay_empty" => MessageId::TOOL_SETTING_ABOUT_GRAIN_GAPS_STAY_EMPTY,
         "taper" => MessageId::TOOL_SETTING_ABOUT_TAPER,
         "color_mixing" => MessageId::TOOL_SETTING_ABOUT_COLOR_MIXING,
         "wet_transparency" => MessageId::TOOL_SETTING_ABOUT_WET_TRANSPARENCY,
@@ -1421,7 +1493,10 @@ pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
 
 const V4_COMMON: &[&str] = &["min_size", "max_size", "min_opacity", "max_opacity", "curve_evaluator",
     "input_filter", "follow_direction", "follow_tilt", "follow_twist"];
-const V4_STAMP: &[&str] = &["alpha_cutoff_mode", "count_law", "amplitude_law", "angle_law"];
+const V4_STAMP: &[&str] = &[
+    "alpha_cutoff_mode", "count_law", "amplitude_law", "angle_law",
+    "grain_contact_gain", "grain_contact_contrast", "grain_contact_rim_relief", "grain_contact_rim_fade",
+];
 
 pub(crate) fn is_stored_setting(id: &str) -> bool {
     V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
@@ -1431,8 +1506,15 @@ pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
     V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
         || (id == "overlap" && value == f32::from(BrushAccumulation::Capped as u8))
         || (id == "blend_mode" && value >= 25.0)
+        || (id == "grain_placement" && value >= 3.0)
         || (id == "grain_mode" && value >= 11.0) || (id == "grain_scale" && value < 0.05)
-        || (dynamic(id).is_some() && value < 0.0)
+        || matches!(id, "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width"
+            | "grain_spread_with_pressure" | "grain_repeat_length" | "grain_start_at_stroke_start"
+            | "grain_repeat_across" | "grain_gaps_stay_empty")
+        || dynamic(id).is_some_and(|(_, base, _, sensor)| {
+            value < 0.0 || sensor == BrushSensor::StrokeDiameters
+                || matches!(base, "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width")
+        })
 }
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
     V4_COMMON.contains(&id) || id == "pressure_smoothing"
@@ -1468,6 +1550,10 @@ pub(crate) fn apply_stored(
         "follow_direction" if (-1.0..=1.0).contains(&value) => next.shape.follow_direction = value,
         "follow_tilt" if (0.0..=1.0).contains(&value) => next.shape.follow_tilt = value,
         "follow_twist" if (0.0..=1.0).contains(&value) => next.shape.follow_twist = value,
+        "grain_contact_gain" if stamp && (0.0..=4.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_gain = value; },
+        "grain_contact_contrast" if stamp && (0.0..=4.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_contrast = value; },
+        "grain_contact_rim_relief" if stamp && (0.0..=2.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_rim_relief = value; },
+        "grain_contact_rim_fade" if stamp && (0.01..=1.0).contains(&value) => if let Some(g) = &mut next.grain { g.contact_rim_fade = value; },
         _ => return Err("Invalid brush setting value".into()),
     }
     validate_settled(&next)?;
@@ -1602,6 +1688,9 @@ pub(crate) fn supports_dynamic(brush: &BrushSnapshot, base: &str) -> bool {
     match base {
         "angle" => has_aspect(brush),
         "grain_depth" => brush.contact.is_none(),
+        "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width" => {
+            textured(brush)
+        }
         "opacity" => brush.execution_class() != BrushExecution::Smudge,
         _ => true,
     }
@@ -1904,6 +1993,12 @@ const DEFINITIONS: &[Definition] = &[
         |b| relative_edge(b).map(|c| &mut c.edge_relative),
     ),
     Definition::field("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| b.grain.as_mut().map(|g| &mut g.depth)),
+    Definition::field("grain_fill_gaps", MessageId::BRUSH_SETTINGS_TEXTURE_FILL_GAPS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { max: 4.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contact_fill)).editor().neutral(1.0),
+    Definition::field("grain_interior_streaks", MessageId::BRUSH_SETTINGS_TEXTURE_INTERIOR_STREAKS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| grain(b, |g| &mut g.interior_streaks)).editor().neutral(0.0),
+    Definition::field("grain_edge_softness", MessageId::BRUSH_SETTINGS_TEXTURE_EDGE_SOFTNESS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.005, soft_min: 0.005, max: 1.0, soft_max: 0.5, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.edge_softness)).editor().neutral(layer_core::DEFAULT_EDGE_SOFTNESS),
+    Definition::field("grain_texture_width", MessageId::BRUSH_SETTINGS_TEXTURE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.05, soft_min: 0.2, max: 16.0, soft_max: 4.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.texture_width)).editor().neutral(1.0),
+    Definition::field("grain_spread_with_pressure", MessageId::BRUSH_SETTINGS_TEXTURE_SPREAD_WITH_PRESSURE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: -1.0, soft_min: -1.0, max: 2.0, soft_max: 2.0, ..NumericControl::percent() }, |b| grain(b, |g| &mut g.spread_with_pressure)).editor().neutral(0.0),
+    Definition::field("grain_repeat_length", MessageId::BRUSH_SETTINGS_TEXTURE_REPEAT_LENGTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { soft_min: 1.0, soft_max: 24.0, ..NumericControl::number(0.25, 64.0, 0.5, 1).unit("×") }, |b| grain(b, |g| &mut g.repeat_length)).editor().neutral(layer_core::DEFAULT_REPEAT_LENGTH),
     Definition::custom("grain_depth@random", MessageId::BRUSH_SETTINGS_TEXTURE_STRENGTH_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent,
         |b| variation(b, "grain_depth@random"), |b, v| set_variation(b, "grain_depth@random", v)).editor().neutral(0.0),
     Definition::field(
@@ -2223,12 +2318,13 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         let mut next = brush.clone();
         let option = (value.fract() == 0. && (0. ..=255.).contains(&value)).then_some(value as u8);
         let offered = |option: u8| if choice.toggle { option <= 1 } else {
-            (choice.options)().iter().any(|(v, _)| *v == option)
+            let options = if matches!(choice.id, "grain_placement" | "grain_mode") { choice.options_for(brush) } else { (choice.options)() };
+            options.iter().any(|(v, _)| *v == option)
                 || (choice.id == "overlap" && option == BrushAccumulation::Capped as u8)
                 || (choice.id == "blend_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
                     && BrushBlendMode::from_u8(option).is_some())
                 || (choice.id == "grain_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
-                    && GrainBlendMode::from_u8(option).is_some())
+                    && GrainBlendMode::from_u8(option).is_some_and(|m| m != GrainBlendMode::Contact))
         };
         if !option.is_some_and(|option| offered(option) && (choice.set)(&mut next, option)) {
             return Err("Unknown choice".into());
@@ -2238,7 +2334,7 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
     }
     if let Some((_, base, target, sensor)) = dynamic(id) {
         self::value(brush, base).ok_or("This setting is not used by the selected tool")?;
-        dynamic_numeric(brush).validate(value, crate::brush_settings::PenInput::of(sensor).label())?;
+        dynamic_numeric(brush, sensor).validate(value, crate::brush_settings::PenInput::of(sensor).label())?;
         let mut next = brush.clone();
         set_dynamic(&mut next, target, sensor, value);
         validate_settled(&next)?;

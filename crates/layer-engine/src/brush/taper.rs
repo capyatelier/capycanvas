@@ -68,7 +68,8 @@ impl StampThin {
         let (acc, analytic) = (brush.rendering.accumulation, brush.tip == layer_core::BrushTip::AnalyticEllipse);
         let flow = acc == BrushAccumulation::Flow;
         let grain = brush.grain.as_ref();
-        let dab_grain = grain.is_some_and(|g| g.placement != layer_core::GrainPlacement::PerStroke);
+        let elig = brush.stamp_grain_eligibility();
+        let dab_grain = elig.per_dab();
         let has = |t| brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|m| m.target == t);
         let base_dose = (brush.flow * brush.color_rgba_linear[3]).clamp(0., 1.);
         let var_dose = has(BrushTarget::Flow) || has(BrushTarget::Opacity)
@@ -78,7 +79,7 @@ impl StampThin {
         let can_soft = analytic && (brush.hardness <= SOFT_FLOW_MAX_HARDNESS || has(BrushTarget::Hardness)) && (min_d == 0. || span_dose(min_d, 2) <= soft_cap + 1e-6);
         let can_hard = analytic && (brush.hardness >= HARD_OPAQUE_MIN_HARDNESS || has(BrushTarget::Hardness)) && max_d >= 1. - 1e-4;
         let always_multi = brush.shape.count != 1 && brush.shape.count_jitter == 0. && !has(BrushTarget::Count);
-        let keep_all = varies(brush) || always_multi || grain.is_some_and(|g| g.placement == layer_core::GrainPlacement::Moving)
+        let keep_all = varies(brush) || always_multi || elig.is_local() || elig.contact
             || (!flow && acc != BrushAccumulation::Max)
             || (flow && (!analytic || (dab_grain && grain.is_some_and(|g| g.depth > 0.) && !has(BrushTarget::GrainDepth)) || (!can_soft && !can_hard)));
         Self { flow, analytic, dab_grain, keep_all }
@@ -1470,12 +1471,21 @@ impl DabGenerator {
         if !plan.extra_sizes {
             return mapped_width(brush, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
         }
-        let mut diameter = brush.resolved_diameter();
+        let (mut diameter, scaled_diameter) = self.diameters(brush);
         for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate() {
             if mapping.target != BrushTarget::Diameter {
                 continue;
             }
-            let input = super::sensor_value(pose, mapping.sensor, record.variant, index as u32, record.index, self.stroke_seed, brush.path.fade_steps);
+            let input = super::sensor_value(
+                pose,
+                mapping.sensor,
+                record.variant,
+                index as u32,
+                record.index,
+                self.stroke_seed,
+                brush.path.fade_steps,
+                scaled_diameter,
+            );
             diameter = combine(diameter, mapping_output(brush, mapping, input, transfer.filter(|t| t.mapping == index)), mapping.combine);
         }
         tip_diameter(brush, diameter)
@@ -1559,14 +1569,22 @@ impl DabGenerator {
 
     fn finish_stamp_copy(&self, brush: &BrushSnapshot, evaluated: Option<&EvaluatedDab>, record: &ContactRecord, original: Dab, copy: u32) -> Dab {
         let copy_seed = super::stamp_dab_seed(self.stroke_seed, record.index, copy + 1);
-        let mut dab = evaluated.map_or(original, |evaluated| self.copy_contact(evaluated, brush, copy_seed).0);
-        dab.previous_contact = super::pack_stamp_dab_metadata(
-            evaluated.map_or([original.previous_contact[0], original.previous_contact[1]], |e| e.tilt_fade),
-            evaluated.map_or(original.previous_contact[2], |e| e.direction_radians),
-            brush.resolved_diameter(),
-        );
-        dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy, copy_seed) as f32;
-        dab
+        if let Some(evaluated) = evaluated {
+            let mut dab = self.copy_contact(evaluated, brush, copy_seed).0;
+            super::pack_native_stamp_grain(brush, evaluated, copy, copy_seed, brush.resolved_diameter(), &mut dab);
+            dab
+        } else {
+            let mut dab = original;
+            if !brush.stamp_grain_eligibility().follows_stroke() {
+                dab.previous_contact = super::pack_stamp_dab_metadata(
+                    [original.previous_contact[0], original.previous_contact[1]],
+                    original.previous_contact[2],
+                    brush.resolved_diameter(),
+                );
+            }
+            dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy, copy_seed) as f32;
+            dab
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1640,7 +1658,14 @@ impl DabGenerator {
                     evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, seed))
                 };
                 if mult > 1.0 { dab.radii = dab.radii.map(|radius| radius * mult); }
-                if anchored { dab.center = original.center; }
+                if anchored {
+                    dab.center = original.center;
+                    if brush.stamp_grain_eligibility().follows_stroke() {
+                        let path_point = record.pose.position();
+                        dab.previous[1] = dab.center.x - path_point.x;
+                        dab.previous[2] = dab.center.y - path_point.y;
+                    }
+                }
                 if connected && copy == 0 && let Some((before, last)) = previous {
                     let (from, to) = (before.pose.stroke_distance, record.pose.stroke_distance);
                     let transfer_at = |pose: DynamicPoint| {

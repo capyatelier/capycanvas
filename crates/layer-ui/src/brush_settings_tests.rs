@@ -872,7 +872,7 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
     assert_eq!(view.pen.active.iter().map(|i| i.input).collect::<Vec<_>>(), [PenInput::Pressure]);
     assert_eq!(
         view.pen.unused.iter().map(|i| i.input).collect::<Vec<_>>(),
-        [PenInput::Tilt, PenInput::Twist, PenInput::Speed, PenInput::Direction, PenInput::Random, PenInput::Fade, PenInput::StrokeRandom]
+        [PenInput::Tilt, PenInput::Twist, PenInput::Speed, PenInput::Direction, PenInput::Random, PenInput::Fade, PenInput::StrokeRandom, PenInput::Distance]
     );
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::OpenPenInput { input: PenInput::Fade } }).unwrap();
@@ -1162,6 +1162,9 @@ fn style_only_setting(id: &str) -> bool {
             | "grain_invert"
             | "grain_new_position"
             | "grain_keep_size"
+            | "grain_repeat_length"
+            | "grain_start_at_stroke_start"
+            | "grain_repeat_across"
             | "material_hardness"
             | "bristle_scale"
             | "bristle_load"
@@ -1288,6 +1291,19 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                         contact.breakup = 0.6;
                     }
                 }
+                "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" => {
+                    if let Some(grain) = &mut setup.grain {
+                        grain.mode = layer_core::GrainBlendMode::Contact;
+                        if grain.placement == layer_core::GrainPlacement::PerStroke {
+                            grain.placement = layer_core::GrainPlacement::CanvasFixed;
+                        }
+                    }
+                }
+                "grain_texture_width" | "grain_spread_with_pressure" => {
+                    if let Some(grain) = &mut setup.grain {
+                        grain.placement = layer_core::GrainPlacement::FollowsStroke;
+                    }
+                }
                 _ => {}
             }
             let current = tool_settings::value(&setup, id).unwrap_or(row.setting.value);
@@ -1341,6 +1357,15 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     setup.color_dynamics.secondary_color_rgba_linear = [0.1, 0.9, 0.2, 1.0];
                 }
                 "angle_follow" if setup.contact.is_some_and(|contact| contact.dry.is_some()) => setup.shape.follow_tilt = 0.0,
+                "grain_gaps_stay_empty" => {
+                    if let Some(grain) = &mut setup.grain {
+                        grain.mode = layer_core::GrainBlendMode::Contact;
+                        if grain.placement == layer_core::GrainPlacement::PerStroke {
+                            grain.placement = layer_core::GrainPlacement::CanvasFixed;
+                        }
+                        grain.contact_fill = 2.0;
+                    }
+                }
                 _ => {}
             }
             let current = tool_settings::value(&setup, id).unwrap();
@@ -3625,5 +3650,376 @@ fn phone_brush_editor_keeps_medium_drawer_scale_without_changing_desktop_or_tabl
         let view = s.state.brush_settings.as_ref().expect("floating edit brush");
         assert!(!view.phone && view.page == crate::LibraryPage::Brush);
         assert_eq!(view.tile_scale, expected_scale, "{platform:?} {viewport:?}");
+    }
+}
+
+#[test]
+fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
+    let english = Localizer::shared(UiLanguage::English);
+    let preset = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let row_enabled = |s: &UiSession<Recorder>, id: &str| s.state.brush_settings.as_ref().unwrap().row(id).unwrap().enabled;
+    let choice_enabled = |s: &UiSession<Recorder>, id: &str| {
+        s.state.brush_settings.as_ref().unwrap().sections.iter()
+            .flat_map(|g| &g.choices)
+            .find(|c| c.id() == Some(id))
+            .unwrap()
+            .enabled
+    };
+
+    for id in [
+        "grain_fill_gaps",
+        "grain_interior_streaks",
+        "grain_edge_softness",
+        "grain_texture_width",
+        "grain_spread_with_pressure",
+        "grain_repeat_length",
+    ] {
+        assert!(!row_enabled(&s, id), "{id} starts dimmed on stock Paintbrush");
+    }
+    for id in ["grain_start_at_stroke_start", "grain_repeat_across", "grain_gaps_stay_empty"] {
+        assert!(!choice_enabled(&s, id), "{id} starts dimmed on stock Paintbrush");
+    }
+    assert!(row_enabled(&s, "grain_depth") && row_enabled(&s, "grain_scale"));
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: 3. }).unwrap();
+    for id in ["grain_texture_width", "grain_spread_with_pressure", "grain_repeat_length"] {
+        assert!(row_enabled(&s, id), "{id} enabled in FollowsStroke");
+    }
+    for id in ["grain_start_at_stroke_start", "grain_repeat_across"] {
+        assert!(choice_enabled(&s, id), "{id} enabled in FollowsStroke");
+    }
+    assert!(!row_enabled(&s, "grain_scale") && !row_enabled(&s, "grain_rotation"));
+    assert!(!row_enabled(&s, "grain_fill_gaps") && !choice_enabled(&s, "grain_gaps_stay_empty"));
+
+    s.dispatch(UiAction::SetToolSetting { id: "overlap".into(), value: f32::from(layer_core::BrushAccumulation::Flow as u8) }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "grain_mode".into(), value: 25. }).unwrap();
+    for id in ["grain_fill_gaps", "grain_interior_streaks", "grain_edge_softness"] {
+        assert!(row_enabled(&s, id), "{id} enabled in Contact+Flow");
+    }
+    assert!(choice_enabled(&s, "grain_gaps_stay_empty"));
+    assert!(!row_enabled(&s, "grain_depth"));
+
+    s.dispatch(UiAction::SetToolSetting { id: "overlap".into(), value: f32::from(layer_core::BrushAccumulation::Max as u8) }).unwrap();
+    assert!(!row_enabled(&s, "grain_interior_streaks") && row_enabled(&s, "grain_fill_gaps"));
+    s.dispatch(UiAction::SetToolSetting { id: "overlap".into(), value: f32::from(layer_core::BrushAccumulation::Flow as u8) }).unwrap();
+    assert!(row_enabled(&s, "grain_interior_streaks"));
+
+    for (id, value) in [
+        ("grain_fill_gaps", 1.35),
+        ("grain_interior_streaks", 0.14),
+        ("grain_edge_softness", 0.12),
+        ("grain_texture_width", 1.6),
+        ("grain_spread_with_pressure", 0.8),
+        ("grain_repeat_length", 14.0),
+        ("grain_start_at_stroke_start", 1.0),
+        ("grain_repeat_across", 1.0),
+        ("grain_gaps_stay_empty", 1.0),
+        ("grain_fill_gaps@distance", -0.5),
+    ] {
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+    }
+    let edited = s.engine.configured_brush().clone();
+    let grain = edited.grain.as_ref().unwrap();
+    assert_eq!(grain.placement, layer_core::GrainPlacement::FollowsStroke);
+    assert_eq!(grain.mode, layer_core::GrainBlendMode::Contact);
+    assert!((grain.contact_fill - 1.35).abs() < 1e-5);
+    assert!((grain.interior_streaks - 0.14).abs() < 1e-5);
+    assert!((grain.edge_softness - 0.12).abs() < 1e-5);
+    assert!((grain.texture_width - 1.6).abs() < 1e-5);
+    assert!((grain.spread_with_pressure - 0.8).abs() < 1e-5);
+    assert!((grain.repeat_length - 14.0).abs() < 1e-5);
+    assert!(grain.start_at_stroke_start && grain.repeat_across && grain.gaps_stay_empty);
+    assert!(edited.mappings.iter().any(|m| {
+        m.sensor == layer_core::BrushSensor::StrokeDiameters && m.target == layer_core::BrushTarget::GrainFillGaps
+    }));
+
+    let manifest = s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
+    assert_eq!(manifest.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let unpacked = parsed.brushes[0].to_snapshot().unwrap();
+    assert_eq!(unpacked.grain, edited.grain);
+
+    let mut downgraded = serde_json::to_value(&manifest).unwrap();
+    downgraded["version"] = serde_json::json!(3);
+    assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+
+    let mut malformed = serde_json::to_value(s.editing_state()).unwrap();
+    malformed["tools"]["overrides"][preset.to_string()]["grain_fill_gaps"] = serde_json::json!("bad");
+    malformed["tools"]["overrides"][preset.to_string()]["grain_placement"] = serde_json::json!(99.0);
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(EditingState::restore(&malformed.to_string(), &english)).unwrap();
+    reopened.select_brush(preset).unwrap();
+    let recovered = reopened.engine.configured_brush().grain.as_ref().unwrap();
+    assert_eq!(recovered.mode, layer_core::GrainBlendMode::Contact);
+    assert!((recovered.repeat_length - 14.0).abs() < 1e-5);
+    assert_eq!(recovered.contact_fill, 1.0);
+    assert_eq!(recovered.placement, layer_core::GrainPlacement::CanvasFixed);
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: f32::from(layer_core::GrainPlacement::PerStroke as u8) }).unwrap();
+    for id in ["grain_depth", "grain_fill_gaps", "grain_interior_streaks", "grain_edge_softness"] {
+        assert!(!row_enabled(&s, id), "{id} must be dimmed on PerStroke+Contact");
+    }
+    assert!(!choice_enabled(&s, "grain_gaps_stay_empty"));
+    let mode_choice = s.state.brush_settings.as_ref().unwrap().sections.iter()
+        .flat_map(|g| &g.choices)
+        .find(|c| c.id() == Some("grain_mode"))
+        .unwrap();
+    assert_eq!(
+        mode_choice.note.as_ref(),
+        english.text(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_NEEDS_DAB).as_ref(),
+    );
+
+    let canvas_asset = layer_core::paper::paper_asset_id("canvas");
+    s.dispatch(UiAction::BrushSettings {
+        action: crate::BrushSettingsAction::SelectTextureImage { asset: Some(canvas_asset) },
+    }).unwrap();
+    s.dispatch(UiAction::BrushSettings {
+        action: crate::BrushSettingsAction::SelectTextureImage { asset: None },
+    }).unwrap();
+    let after_switch = s.engine.configured_brush().grain.as_ref().unwrap();
+    assert!((after_switch.contact_fill - 1.35).abs() < 1e-5);
+    assert!((after_switch.interior_streaks - 0.14).abs() < 1e-5);
+    assert!((after_switch.edge_softness - 0.12).abs() < 1e-5);
+    assert!((after_switch.repeat_length - 14.0).abs() < 1e-5);
+    assert!(after_switch.start_at_stroke_start && after_switch.repeat_across && after_switch.gaps_stay_empty);
+
+    let mut ordered_brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    ordered_brush.stabilization.filter = layer_core::InputFilter::Ordered;
+    let placement_opts = crate::tool_settings::choice("grain_placement").unwrap().options_for(&ordered_brush);
+    let mode_opts = crate::tool_settings::choice("grain_mode").unwrap().options_for(&ordered_brush);
+    assert!(!placement_opts.iter().any(|(v, _)| *v == 3), "ordered brush must hide FollowsStroke");
+    assert!(!mode_opts.iter().any(|(v, _)| *v == 25), "ordered brush must hide Contact");
+    assert!(crate::tool_settings::edit_value(&ordered_brush, "grain_placement", 3.0).is_err());
+    assert!(crate::tool_settings::edit_value(&ordered_brush, "grain_mode", 25.0).is_err());
+    assert_eq!(
+        crate::tool_settings::grain_choice_note("grain_placement", &ordered_brush),
+        Some(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_FOLLOWS_STROKE_UNAVAILABLE),
+    );
+    assert_eq!(crate::tool_settings::grain_choice_note("grain_mode", &ordered_brush), None);
+
+    let mut non_native_contact = ordered_brush.clone();
+    non_native_contact.grain.as_mut().unwrap().placement = layer_core::GrainPlacement::CanvasFixed;
+    non_native_contact.grain.as_mut().unwrap().mode = layer_core::GrainBlendMode::Contact;
+    non_native_contact.grain.as_mut().unwrap().contact_fill = 1.45;
+    assert_eq!(
+        crate::tool_settings::grain_choice_note("grain_mode", &non_native_contact),
+        Some(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTACT_UNAVAILABLE),
+    );
+    assert!(!crate::tool_settings::row_enabled("grain_fill_gaps", &non_native_contact));
+    assert!(!crate::tool_settings::row_enabled("grain_depth", &non_native_contact));
+    let mut restored_native = non_native_contact.clone();
+    restored_native.stabilization.filter = layer_core::InputFilter::Causal;
+    assert!(crate::tool_settings::row_enabled("grain_fill_gaps", &restored_native));
+    assert!((restored_native.grain.as_ref().unwrap().contact_fill - 1.45).abs() < 1e-5);
+
+    let mut follows_ordered_mode = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    follows_ordered_mode.grain.as_mut().unwrap().placement = layer_core::GrainPlacement::FollowsStroke;
+    follows_ordered_mode.grain.as_mut().unwrap().mode = layer_core::GrainBlendMode::Normal;
+    follows_ordered_mode.grain.as_mut().unwrap().repeat_length = 11.0;
+    assert_eq!(
+        follows_ordered_mode.stamp_grain_eligibility().restriction,
+        Some(layer_core::StampGrainRestriction::OrderedModeNeedsNonFollows),
+    );
+    assert!(!follows_ordered_mode.stamp_grain_eligibility().is_active());
+    assert_eq!(
+        crate::tool_settings::grain_choice_note("grain_mode", &follows_ordered_mode),
+        Some(crate::MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE_NEEDS_NON_FOLLOWS),
+    );
+    assert!(!crate::tool_settings::row_enabled("grain_depth", &follows_ordered_mode));
+    assert!(!crate::tool_settings::row_enabled("grain_repeat_length", &follows_ordered_mode));
+    let switched_back = crate::tool_settings::edit_value(&follows_ordered_mode, "grain_placement", 0.0).unwrap();
+    assert_eq!(switched_back.grain.as_ref().unwrap().mode, layer_core::GrainBlendMode::Normal);
+    assert!((switched_back.grain.as_ref().unwrap().repeat_length - 11.0).abs() < 1e-5);
+
+    let mut dist_only = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    dist_only.dispatch(UiAction::BrushSettings {
+        action: crate::BrushSettingsAction::SetPenCurve {
+            key: crate::PenInput::Distance.into(),
+            points: vec![[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]],
+        },
+    }).unwrap();
+    let dist_manifest = dist_only.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
+    assert_eq!(dist_manifest.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    let mut dist_v3 = serde_json::to_value(&dist_manifest).unwrap();
+    dist_v3["version"] = serde_json::json!(3);
+    assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&dist_v3).unwrap()).is_err());
+
+    let mut target_curve_only = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    target_curve_only.dispatch(UiAction::BrushSettings {
+        action: crate::BrushSettingsAction::SetPenCurve {
+            key: crate::BrushCurveKey::Setting("grain_fill_gaps@pressure"),
+            points: vec![[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]],
+        },
+    }).unwrap();
+    let target_manifest = target_curve_only.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
+    assert_eq!(target_manifest.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    let mut target_v3 = serde_json::to_value(&target_manifest).unwrap();
+    target_v3["version"] = serde_json::json!(3);
+    assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&target_v3).unwrap()).is_err());
+
+    for (key, value) in [
+        ("grain_placement", 3.0_f32),
+        ("grain_mode", 25.0),
+        ("grain_fill_gaps", 1.2),
+        ("grain_interior_streaks", 0.1),
+        ("grain_edge_softness", 0.12),
+        ("grain_texture_width", 1.5),
+        ("grain_spread_with_pressure", 0.5),
+        ("grain_repeat_length", 12.0),
+        ("grain_start_at_stroke_start", 1.0),
+        ("grain_repeat_across", 1.0),
+        ("grain_gaps_stay_empty", 1.0),
+        ("size@distance", 0.4),
+    ] {
+        let mut single = open_brush_settings(DefaultBrushPreset::Paintbrush);
+        single.dispatch(UiAction::SetToolSetting { id: key.into(), value }).unwrap();
+        let pack = single.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
+        assert_eq!(pack.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION, "{key} must select v4");
+        let mut v3 = serde_json::to_value(&pack).unwrap();
+        v3["version"] = serde_json::json!(3);
+        assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&v3).unwrap()).is_err(), "{key} must reject v3");
+    }
+}
+
+#[test]
+fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fields() {
+    use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef, parse_manifest_strict};
+    let english = Localizer::shared(UiLanguage::English);
+    let spott = DefaultBrushPreset::Spotter as u32;
+    let defaults = layer_core::BrushGrain::default();
+    let mut settings = std::collections::BTreeMap::new();
+    settings.insert("grain_mode".into(), 25.0_f32);
+    settings.insert("grain_placement".into(), 3.0);
+    settings.insert("grain_contact_gain".into(), 1.4);
+    settings.insert("grain_contact_contrast".into(), 0.65);
+    settings.insert("grain_contact_rim_relief".into(), 0.35);
+    settings.insert("grain_contact_rim_fade".into(), 0.12);
+    settings.insert("grain_fill_gaps".into(), 0.75);
+    settings.insert("grain_interior_streaks".into(), 0.06);
+    settings.insert("grain_edge_softness".into(), 0.12);
+    settings.insert("grain_texture_width".into(), 1.5);
+    settings.insert("grain_spread_with_pressure".into(), 0.5);
+    settings.insert("grain_repeat_length".into(), 14.0);
+
+    let assert_all = |g: &layer_core::BrushGrain, skip: Option<&str>, ctx: &str| {
+        let eq = |k: &str, got: f32, want: f32, def: f32| {
+            let expected = if skip == Some(k) { def } else { want };
+            assert!((got - expected).abs() < 1e-5, "{ctx} {k}: got {got}, expected {expected}");
+        };
+        assert_eq!(g.mode, if skip == Some("grain_mode") { defaults.mode } else { layer_core::GrainBlendMode::Contact }, "{ctx} grain_mode");
+        assert_eq!(g.placement, if skip == Some("grain_placement") { defaults.placement } else { layer_core::GrainPlacement::FollowsStroke }, "{ctx} grain_placement");
+        eq("grain_contact_gain", g.contact_gain, 1.4, defaults.contact_gain);
+        eq("grain_contact_contrast", g.contact_contrast, 0.65, defaults.contact_contrast);
+        eq("grain_contact_rim_relief", g.contact_rim_relief, 0.35, defaults.contact_rim_relief);
+        eq("grain_contact_rim_fade", g.contact_rim_fade, 0.12, defaults.contact_rim_fade);
+        eq("grain_fill_gaps", g.contact_fill, 0.75, defaults.contact_fill);
+        eq("grain_interior_streaks", g.interior_streaks, 0.06, defaults.interior_streaks);
+        eq("grain_edge_softness", g.edge_softness, 0.12, defaults.edge_softness);
+        eq("grain_texture_width", g.texture_width, 1.5, defaults.texture_width);
+        eq("grain_spread_with_pressure", g.spread_with_pressure, 0.5, defaults.spread_with_pressure);
+        eq("grain_repeat_length", g.repeat_length, 14.0, defaults.repeat_length);
+    };
+
+    for (idx, (tex_on, texture)) in [
+        (true, Some(crate::SavedBrushTexture::DocumentPaper)),
+        (false, Some(crate::SavedBrushTexture::Off)),
+        (false, None),
+    ].into_iter().enumerate() {
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        manifest.brushes.push(PackBrush {
+            uid: crate::PortableId::from_bytes([7 + idx as u8; 16]),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Spotter),
+            name: "Custom Spott".into(),
+            set: None,
+            settings: settings.clone(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: None,
+            second_tip: None,
+            texture: texture.clone(),
+            brush_type: None,
+            options: None,
+            meta: None,
+        });
+        manifest.version = manifest.required_version();
+        let parsed = parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let mut state = session(Platform::Gtk).editing_state();
+        let imported = crate::brush_pack::apply_import_pack(
+            &mut state.tools,
+            &[ImportPackFilePlan { source_name: "spott.capybrushes".into(), manifest: parsed, notes: vec![] }],
+            &english,
+        ).unwrap();
+        let own_id = imported.created_brushes[0];
+        if let Some(tex) = texture.clone() {
+            state.tools.textures.insert(spott, tex);
+        }
+        state.tools.overrides.insert(spott, settings.clone());
+
+        let inspect = |restored: &EditingState, skip: Option<&str>, tag: &str| {
+            assert!(restored.tools.brushes.contains_key(&own_id), "{tag} own brush dropped");
+            for (kind, id) in [("own", own_id), ("live", spott)] {
+                let ctx = format!("{tag}/{kind}/tex_on={tex_on}");
+                let snap = restored.tools.brush(id).unwrap();
+                if tex_on {
+                    assert_all(snap.grain.as_ref().unwrap(), skip, &ctx);
+                } else {
+                    assert!(snap.grain.is_none(), "{ctx} must keep texture off");
+                    let mut woken = restored.tools.clone();
+                    if kind == "own" {
+                        woken.brushes.get_mut(&id).unwrap().texture = Some(crate::SavedBrushTexture::DocumentPaper);
+                    } else {
+                        woken.textures.insert(id, crate::SavedBrushTexture::DocumentPaper);
+                    }
+                    assert_all(woken.brush(id).unwrap().grain.as_ref().unwrap(), skip, &format!("{ctx}/woken"));
+                }
+            }
+        };
+
+        let restored = EditingState::restore(&serde_json::to_string(&state).unwrap(), &english);
+        inspect(&restored, None, "valid");
+
+        for (bad_key, bad_val) in [
+            ("grain_mode", 99.0_f64),
+            ("grain_placement", 99.0),
+            ("grain_contact_gain", 9.0),
+            ("grain_contact_contrast", -0.5),
+            ("grain_contact_rim_relief", 5.0),
+            ("grain_contact_rim_fade", 0.0),
+            ("grain_fill_gaps", 99.0),
+            ("grain_interior_streaks", 2.0),
+            ("grain_edge_softness", 0.0),
+            ("grain_texture_width", 99.0),
+            ("grain_spread_with_pressure", 99.0),
+            ("grain_repeat_length", 999.0),
+        ] {
+            let mut bad_own = serde_json::to_value(&state).unwrap();
+            bad_own["tools"]["brushes"][own_id.to_string()]["settings"][bad_key] = serde_json::json!(bad_val);
+            let r_own = EditingState::restore(&bad_own.to_string(), &english);
+            assert!(r_own.tools.brushes.contains_key(&own_id), "corrupt own {bad_key} (tex_on={tex_on}) dropped brush");
+            let own_snap = r_own.tools.brush(own_id).unwrap();
+            if tex_on {
+                assert_all(own_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own/{bad_key}"));
+            } else {
+                assert!(own_snap.grain.is_none());
+                let mut woken = r_own.tools.clone();
+                woken.brushes.get_mut(&own_id).unwrap().texture = Some(crate::SavedBrushTexture::DocumentPaper);
+                assert_all(woken.brush(own_id).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own-off/{bad_key}"));
+            }
+
+            let mut bad_live = serde_json::to_value(&state).unwrap();
+            bad_live["tools"]["overrides"][spott.to_string()][bad_key] = serde_json::json!(bad_val);
+            let r_live = EditingState::restore(&bad_live.to_string(), &english);
+            let live_snap = r_live.tools.brush(spott).unwrap();
+            if tex_on {
+                assert_all(live_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live/{bad_key}"));
+            } else {
+                assert!(live_snap.grain.is_none());
+                let mut woken = r_live.tools.clone();
+                woken.textures.insert(spott, crate::SavedBrushTexture::DocumentPaper);
+                assert_all(woken.brush(spott).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-live-off/{bad_key}"));
+            }
+        }
     }
 }

@@ -1264,6 +1264,7 @@ mod tests {
             scale_with_size: 0.5,
             rotate_with_stroke: 0.35,
             tilt_size_compression: true,
+            ..BrushGrain::paper(0.73)
         });
         second_tip_brush.shape = BrushShape {
             count: 3,
