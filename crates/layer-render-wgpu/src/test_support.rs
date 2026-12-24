@@ -250,11 +250,14 @@ pub(crate) fn observe_submitted_artwork(packet:FramePacket<'_>,before:u64,revisi
 }
 
 #[test]
-fn bounded_calibration_reaches_its_range_for_dispatches_up_to_the_range_width() {
-    for dispatch in [0.01,0.3,7.,21.,34.,35.] {
-        let mut count=128;let mut calibrated=f64::from(count)*dispatch;
-        for _ in 0..3 {if (40. ..=75.).contains(&calibrated) {break;}count=calibration_count(count,calibrated);calibrated=f64::from(count)*dispatch;}
-        assert!((40. ..=75.).contains(&calibrated),"{dispatch} ms dispatches calibrated to {calibrated} ms with {count}");
+fn bounded_calibration_reaches_its_range_without_submitting_more_than_it() {
+    for dispatch in [0.,0.0005,0.01,0.3,7.,21.,34.,35.] {
+        let (mut longest,mut coarse)=(0f64,true);
+        let (count,calibrated)=calibrate(|count| {
+            let duration=f64::from(count)*if dispatch==0. {0.002}else {dispatch};longest=longest.max(duration);
+            if dispatch==0. && std::mem::take(&mut coarse) {0.}else {duration}
+        });
+        assert!((40. ..=75.).contains(&calibrated) && longest<=75.,"{dispatch} ms dispatches calibrated to {calibrated} ms with {count}, longest {longest} ms");
     }
 }
 
@@ -1318,7 +1321,15 @@ pub(crate) fn buffer_bytes(r:&WgpuRasterizer,result:&wgpu::Buffer)->Vec<u8> {
     receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
     let bytes=output.slice(..).get_mapped_range().unwrap().to_vec();output.unmap();bytes
 }
-fn calibration_count(count:u32,calibrated:f64)->u32 {((f64::from(count)*57.5/calibrated).round() as u32).clamp(1,4096)}
+fn calibrate(mut measure:impl FnMut(u32)->f64)->(u32,f64) {
+    let (mut count,mut calibrated)=(1,measure(1));
+    for _ in 0..9 {
+        if (40. ..=75.).contains(&calibrated) {break;}
+        count=((f64::from(count)*57.5/calibrated).round() as u32).clamp(1,count*16);
+        calibrated=measure(count);
+    }
+    (count,calibrated)
+}
 pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submission::CommandEncoder,impl Fn()->f64+'_,impl Fn(u32)->wgpu::CommandBuffer+'_ ) {
     let module=r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label:Some("bounded outstanding work"), source:wgpu::ShaderSource::Wgsl(r#"
@@ -1353,7 +1364,7 @@ pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submissio
         timestamp_writes:Some(wgpu::ComputePassTimestampWrites {query_set:&queries,
             beginning_of_pass_write_index:Some(0),end_of_pass_write_index:Some(1)})});
         pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);
-        for _ in 0..count {pass.dispatch_workgroups(1024,1,1);}
+        for _ in 0..count {pass.dispatch_workgroups(16,1,1);}
         }
         e.resolve_query_set(&queries,0..2,&result,0);
         e
@@ -1364,22 +1375,18 @@ pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submissio
         let end=u64::from_le_bytes(raw[8..16].try_into().unwrap());
         (end-start) as f64*r.queue.get_timestamp_period() as f64/1e6
     };
-    let mut count=128;
-    let mut calibrated=0.;
-    for _ in 0..4 {
+    let (count,calibrated)=calibrate(|count| {
         record(count).submit(&r.queue);
         r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        calibrated=duration(r);
-        if (40. ..=75.).contains(&calibrated) {break;}
-        count=calibration_count(count,calibrated);
-    }
+        duration(r)
+    });
     assert!((40. ..=75.).contains(&calibrated),"bounded calibration: {calibrated} ms, {count} dispatches");
     let work=record(count);
     let raw=move|divisor:u32| {
         let mut e=r.device.create_command_encoder(&Default::default());
         {let mut pass=e.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);
-            for _ in 0..(count/divisor).max(1) {pass.dispatch_workgroups(1024,1,1);}
+            for _ in 0..(count/divisor).max(1) {pass.dispatch_workgroups(16,1,1);}
         }
         e.finish()
     };
