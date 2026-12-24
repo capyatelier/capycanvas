@@ -1623,7 +1623,7 @@ pub(crate) fn build_scene_inner(
         crate::drawers::presented_drawers(state, snapshot.as_deref(), effective_layout, viewport, scale, now_ns).into()
     };
     state.panels.sync_mounts(
-        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount, (&drawers, resolved_owned.as_deref()),
+        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount,
     );
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
     if state.popups.is_opener_stale(components.mounts()) {
@@ -2230,7 +2230,7 @@ fn navigate_gallery(state: &mut HostState, next: &UiSnapshot) {
             offset = offset.min((spec.content_height - viewport.height).max(0.0));
             let cell = spec.cell_rect_in_viewport(index, offset);
             if saved.is_none() || cell.intersect(viewport).is_empty() {
-                offset += ctk::widget::reveal_delta(cell.y, cell.height, viewport.y, viewport.height);
+                offset += ctk::widget::reveal_delta(cell.y, cell.height, viewport.y, viewport.height, ctk::widget::RevealAlign::Nearest);
             }
         }
     } else {

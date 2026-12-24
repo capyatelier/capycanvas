@@ -4,9 +4,15 @@ use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::{ScrollbarCatalog, ScrollbarStyle};
 
-pub fn reveal_delta(start: f32, size: f32, viewport_start: f32, viewport_size: f32) -> f32 {
-    if start < viewport_start || size > viewport_size { start - viewport_start }
-    else { (start + size - viewport_start - viewport_size).max(0.) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevealAlign { Nearest, Center }
+
+pub fn reveal_delta(start: f32, size: f32, viewport_start: f32, viewport_size: f32, align: RevealAlign) -> f32 {
+    match align {
+        RevealAlign::Center => start + 0.5 * size - viewport_start - 0.5 * viewport_size,
+        RevealAlign::Nearest if start < viewport_start || size > viewport_size => start - viewport_start,
+        RevealAlign::Nearest => (start + size - viewport_start - viewport_size).max(0.),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

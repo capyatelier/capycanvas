@@ -263,7 +263,7 @@ impl DockTabAllocation {
         if self.clip.is_empty() { return None; }
         let tab = self.tabs.get(index)?.translate(self.scroll_offset - current, 0.0);
         if self.scroll_max <= 0.0 { return Some(current); }
-        let delta = super::scrollbar::reveal_delta(tab.x, tab.width, self.clip.x, self.clip.width);
+        let delta = super::scrollbar::reveal_delta(tab.x, tab.width, self.clip.x, self.clip.width, super::RevealAlign::Nearest);
         Some(self.offset_by(current, delta))
     }
 }

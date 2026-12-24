@@ -28,11 +28,15 @@ use crate::{
 pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDrawer> + Clone {
     snap.customization.drawer.iter().chain(snap.customization.column_drawers.iter())
 }
+pub(crate) fn open_reveal_align(phone: bool) -> ctk::widget::RevealAlign {
+    if phone { ctk::widget::RevealAlign::Center } else { ctk::widget::RevealAlign::Nearest }
+}
+pub(crate) fn revealed_offset(offset: f32, max: f32, viewport: f32, (start, size): (f32, f32), align: ctk::widget::RevealAlign) -> f32 {
+    let clamped = offset.clamp(0.0, max);
+    (clamped + ctk::widget::reveal_delta(start, size, clamped, viewport, align)).clamp(0.0, max)
+}
 pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDrawer> {
     all_drawers(snap).find(|d| DrawerId::from_anchor(d.anchor) == id)
-}
-pub(crate) fn drawer_scale(drawers: &[PresentedDrawer], id: DrawerId) -> Option<layer_ui::DrawerScale> {
-    drawers.iter().find(|d| DrawerId::from_anchor(d.anchor) == id)?.placement.scale()
 }
 pub(crate) fn with_content_measure<R>(snap: &UiSnapshot, f: impl FnOnce(DrawerContentMeasure<'_>) -> R) -> R {
     let measure = |panel, width, metrics: &layer_ui_kit::CapyMetrics| crate::panels::measure_panel(snap, panel, width, metrics);
@@ -43,18 +47,6 @@ pub(crate) fn with_content_measure<R>(snap: &UiSnapshot, f: impl FnOnce(DrawerCo
         drawer_picker: snap.brush_settings.as_deref().and_then(|v| v.drawer_picker.as_deref()),
         panel_measure: Some(&measure),
     })
-}
-pub(crate) fn panel_body(drawers: &[PresentedDrawer], snap: &UiSnapshot, id: DrawerId, panel: Panel) -> Option<ctk_scene::Rect> {
-    let drawer = find_drawer(snap, id)?;
-    let frame = drawers.iter().find(|d| d.anchor == drawer.anchor)?;
-    let hdr = hdr_paint(snap);
-    let metrics = CAPY_METRICS
-        .for_drawer_opt(frame.placement.scale())
-        .with_palette_swatch_span(frame.placement.color.map(|c| c.wheel_width));
-    let (_, bodies) = with_content_measure(snap, |content| {
-        drawer_panel_bodies(&metrics, drawer, &snap.layout.workspace.layout, &frame.placement, &frame.geometry, hdr, content)
-    });
-    bodies.into_iter().find_map(|(shown, body)| (shown == panel).then_some(body))
 }
 pub use layer_ui_kit::components::surface::resolve_drawer_placement;
 pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) -> UiAction {

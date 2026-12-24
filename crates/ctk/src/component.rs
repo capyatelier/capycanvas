@@ -2810,7 +2810,7 @@ impl ScrollView {
     }
 
     pub fn reveal<Msg>(&mut self, start: f32, size: f32, binding: ScrollBinding) -> Update<Msg> {
-        let delta = crate::widget::scrollbar::reveal_delta(start, size, self.offset_y, binding.length());
+        let delta = crate::widget::scrollbar::reveal_delta(start, size, self.offset_y, binding.length(), crate::widget::RevealAlign::Nearest);
         if delta == 0. { return Update::consumed(); }
         let mut resp = self.handle_wheel(delta, binding.max_scroll_y);
         if !resp.rebuild {

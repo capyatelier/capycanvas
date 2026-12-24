@@ -807,7 +807,6 @@ impl PanelRegistry {
     pub(crate) fn sync_mounts(
         &mut self, mounts: &MountRegistry<ComponentKey>, keys: &[ComponentKey],
         snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>,
-        (drawers, resolved): (&[crate::drawers::PresentedDrawer], Option<&layer_ui::ResolvedLayout>),
     ) {
         let rename_requested = snapshot.is_some_and(|s| s.document.layer_tools.rename_layer.is_some());
         let had_layers = rename_requested && self.instances.values().any(|i| i.panel == Panel::Layers);
@@ -882,53 +881,7 @@ impl PanelRegistry {
             }
             for instance in self.instances.values_mut() {
                 let PanelBody::Layers(layers) = &mut instance.body else { continue };
-                let (metrics, list) = match instance.slot {
-                    PanelSlot::Group(id) => (
-                        CAPY_METRICS,
-                        resolved.and_then(|res| res.groups.iter().find(|g| g.id == id)).map(|g| {
-                            let body = layer_ui_kit::components::surface::dock_body_rect(
-                                layer_ui_kit::bounds_to_rect(g.bounds),
-                                g.tabs_visible,
-                                &CAPY_METRICS,
-                            );
-                            layer_ui_kit::components::panel_layout::LayerPanelLayout::new(body, false, &CAPY_METRICS).list
-                        }),
-                    ),
-                    PanelSlot::Bubble(id) => (
-                        CAPY_METRICS,
-                        snap.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()).map(|card| {
-                            layer_ui_kit::components::panel_layout::LayerPanelLayout::bubble_card(
-                                card.size,
-                                card.full,
-                                card.properties,
-                                &snap.document.layer_properties.disclosure,
-                                &CAPY_METRICS,
-                            )
-                            .list
-                        }),
-                    ),
-                    PanelSlot::Drawer(id) => {
-                        let metrics = CAPY_METRICS.for_drawer_opt(crate::drawers::drawer_scale(drawers, id));
-                        let list = crate::drawers::panel_body(drawers, snap, id, Panel::Layers).map(|body| {
-                            let content = crate::drawers::find_drawer(snap, id)
-                                .and_then(|d| d.layer_properties)
-                                .map_or(body, |properties| {
-                                    layer_ui_kit::components::layer_row::BubbleCardLayout::for_disclosure(
-                                        body,
-                                        true,
-                                        properties,
-                                        &snap.document.layer_properties.disclosure,
-                                        &metrics,
-                                    )
-                                    .content
-                                });
-                            layer_ui_kit::components::panel_layout::LayerPanelLayout::new(content, false, &metrics).list
-                        });
-                        (metrics, list)
-                    }
-                    _ => (CAPY_METRICS, None),
-                };
-                if let Some(list) = list { layers.reveal_editing_row(snap, list, &metrics); }
+                layers.reveal_editing_row(snap, crate::drawers::open_reveal_align(instance.slot == PanelSlot::Drawer(crate::hit::DrawerId::Phone)));
             }
         }
     }
@@ -1003,8 +956,10 @@ impl PanelRegistry {
     }
     pub(crate) fn sync_pending_reveals(&mut self) {
         for instance in self.instances.values_mut() {
-            if let PanelBody::ToolSet(panel) = &mut instance.body {
-                panel.sync_pending_reveal();
+            match &mut instance.body {
+                PanelBody::ToolSet(panel) => panel.sync_pending_reveal(),
+                PanelBody::Layers(panel) => panel.sync_pending_reveal(),
+                _ => {}
             }
         }
     }

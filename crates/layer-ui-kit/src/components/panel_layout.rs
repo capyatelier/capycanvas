@@ -211,23 +211,6 @@ impl LayerPanelLayout {
         let after = bottom_pad + footer.map_or(0.0, |r| r.height + gap);
         Self { header, list: place(body, Span::FILL, Span::Fill { before, after, min: layers::LIST_MIN_HEIGHT }), footer }
     }
-    pub fn bubble_card(
-        size: [f32; 2],
-        full: bool,
-        properties: bool,
-        disclosure: &layer_ui::PropertyDisclosure,
-        m: &CapyMetrics,
-    ) -> Self {
-        let content = super::layer_row::BubbleCardLayout::for_disclosure(
-            Rect::new(0.0, 0.0, size[0], size[1]),
-            full,
-            properties,
-            disclosure,
-            m,
-        )
-        .content;
-        Self::new(content, !full, m)
-    }
 }
 
 pub struct ProofPanelLayout {

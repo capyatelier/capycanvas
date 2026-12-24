@@ -709,6 +709,10 @@ impl PhoneSheetKind {
         let drawer = drawer.filter(|_| matches!(self, Self::Drawer(_)));
         (self, drawer.and_then(|d| d.columns.first()?.first().copied()), drawer.and_then(|d| d.picker))
     }
+
+    pub fn keeps_stop(self, drawer: Option<&crate::ContentDrawer>) -> bool {
+        matches!(self.identity(drawer), (Self::Drawer(_), Some(crate::Panel::Color), None))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

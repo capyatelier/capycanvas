@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{cell::Cell, collections::BTreeSet, sync::Arc};
 
 use accesskit::{NodeId, Role};
 use ctk::a11y::{labeled_node};
@@ -276,6 +276,8 @@ pub struct LayersPanel {
     revision: u64,
     palm_pulse: Option<(u64, u64, u64)>,
     pub(super) revealed: Option<(u64, Option<u64>)>,
+    pending_reveal: Option<(u32, ctk::widget::RevealAlign)>,
+    reveal_offset: Cell<Option<(f32, f32)>>,
 }
 
 fn layer_scoped_msg(target: LayerEditTarget, action: LayerAction) -> AppIntent {
@@ -321,7 +323,7 @@ impl LayersPanel {
             row_drag: None, eye_sweep: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
             rename: InlineRename::new(crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID)),
-            revision: 0, palm_pulse: None, revealed: None,
+            revision: 0, palm_pulse: None, revealed: None, pending_reveal: None, reveal_offset: Cell::new(None),
         }
     }
 
@@ -331,14 +333,20 @@ impl LayersPanel {
         self.bump();
     }
 
-    pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, list: Rect, m: &layer_ui_kit::CapyMetrics) {
+    pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, open_align: ctk::widget::RevealAlign) {
         let document = &snapshot.document;
         let epoch = document.document_file.epoch;
         let target = (epoch, document.layer_tools.editing_layer.as_ref().map(|layer| layer.id));
-        let Some(index) = document.layer_tools.drawer_reveal_row(&document.layers, epoch, self.revealed.replace(target)) else { return };
-        let (row, offset) = (m.layer_row_height, self.scroll.offset_y());
-        let height = document.layer_tools.presented_rows(&document.layers) as f32 * row;
-        self.scroll.sync_offset(offset + ctk::widget::reveal_delta(index as f32 * row, row, offset, list.height), Some(height - list.height));
+        let previous = self.revealed.replace(target);
+        let Some(index) = document.layer_tools.drawer_reveal_row(&document.layers, epoch, previous) else { return };
+        self.pending_reveal = Some((index, if previous.is_none() { open_align } else { ctk::widget::RevealAlign::Nearest }));
+    }
+
+    pub(super) fn sync_pending_reveal(&mut self) {
+        if let Some((offset, max)) = self.reveal_offset.take() {
+            self.pending_reveal = None;
+            self.scroll.sync_offset(offset, Some(max));
+        }
     }
 
     fn open_footer_more(part: &PanelPart, anchor: Rect, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
@@ -708,6 +716,8 @@ impl PanelModule for LayersPanel {
             numbers: &self.numbers, inline_rename: self.inline_rename_editor(),
             committed_rename: self.rename.committed(),
             palm_pulse: self.palm_pulse,
+            reveal: self.pending_reveal.map(|(index, align)| (index, align, self.scroll.offset_y())),
+            reveal_offset: &self.reveal_offset,
         };
         let rename_box = (body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT)
             .then(|| paint_layers_content(ctx, body, &state)).flatten();
@@ -758,6 +768,8 @@ struct LayersPaintState<'a> {
     committed_rename: Option<(u64, &'a str)>,
     palm_pulse: Option<(u64, u64, u64)>,
     numbers: &'a NumericPanelControls,
+    reveal: Option<(u32, ctk::widget::RevealAlign, f32)>,
+    reveal_offset: &'a Cell<Option<(f32, f32)>>,
 }
 
 fn resolve_thumbnail(ctx: &mut PanelContentContext<'_>, thumbs: &ctk::AsyncResults<(u64, u64, bool), (u64, u64)>, id: u64, rev: u64, mask: bool) -> Option<u64> {
@@ -791,7 +803,14 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
     }
     let mut rename_box = None;
     let document = snapshot.document.document_file.epoch;
-    ctx.with_scroll(list_vp, list.height(), |ctx, scope| {
+    let revealed = state.reveal.map(|(index, align, offset)| {
+        let max = (list.height() - list_vp.height).max(0.0);
+        let row = m.layer_row_height;
+        let offset = crate::drawers::revealed_offset(offset, max, list_vp.height, (index as f32 * row, row), align);
+        state.reveal_offset.set(Some((offset, max)));
+        offset
+    });
+    ctx.with_scroll_at(list_vp, list.height(), revealed, |ctx, scope| {
         let rows = list.rows(-scope.offset_y, list_vp.height);
         let row_keys = layers.iter().map(|layer| Some(layer.id)).chain(add_paper.map(|_| None));
         let motion = list.animate(&mut ctx.paint, ("layers", document), row_keys, rows.clone(), m.motion.list());

@@ -102,6 +102,7 @@ pub(crate) struct PhoneSheetHost {
     stop_before_search: Option<usize>,
     pinned_full: bool,
     identity: Option<PhoneSheetIdentity>,
+    keeps_stop: bool,
     left_full: HashMap<PhoneSheetIdentity, bool>,
     menu_instance: Option<MenuInstance>,
     menu_slide_clock: PageSlideClock,
@@ -126,6 +127,7 @@ impl Default for PhoneSheetHost {
             stop_before_search: None,
             pinned_full: false,
             identity: None,
+            keeps_stop: false,
             left_full: HashMap::new(),
             menu_instance: None,
             menu_slide_clock: PageSlideClock::Compositor,
@@ -424,7 +426,7 @@ impl PhoneSheetHost {
         let full = stop + 1 == policy.stops.len();
         if policy.kind.fits_open_to_full() {
             self.pinned_full = full;
-        } else if let Some(identity) = self.identity {
+        } else if self.keeps_stop && let Some(identity) = self.identity {
             self.left_full.insert(identity, full);
         }
     }
@@ -586,6 +588,7 @@ impl PhoneSheetHost {
                 self.track.set_reveal_gap(EdgeSheetSample::reveal_gap(phone.viewport, &policy));
                 let prev_started_expanded = prev_kind.is_some_and(|k| self.policy(phone, k, kb).starts_expanded);
                 (self.retiring, self.active, self.identity) = (None, Some(new), next_identity);
+                self.keeps_stop = new.keeps_stop(next.customization.drawer.as_ref());
                 let _ = self.clear_hold();
                 (self.pinned_full, self.menu_slide_clock) = (false, PageSlideClock::Compositor);
                 self.menu_instance = MenuInstance::of(next).filter(|_| new == PhoneSheetKind::Menu);

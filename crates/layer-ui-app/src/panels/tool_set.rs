@@ -143,7 +143,7 @@ impl PanelModule for ToolSetPanel {
                 && let Some(rect) = mounted.subtool_rect(index)
             {
                 let max_scroll = (content_height - viewport.height).max(0.0);
-                let delta = ctk::widget::scrollbar::reveal_delta(rect.y - viewport.y, rect.height, self.scroll.offset_y(), viewport.height);
+                let delta = ctk::widget::reveal_delta(rect.y - viewport.y, rect.height, self.scroll.offset_y(), viewport.height, ctk::widget::RevealAlign::Nearest);
                 if delta != 0.0 {
                     let target = (self.scroll.offset_y() + delta).clamp(0.0, max_scroll);
                     self.reveal_offset.set(Some((target, max_scroll)));

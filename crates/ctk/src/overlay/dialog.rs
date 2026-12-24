@@ -1057,7 +1057,7 @@ impl SearchDialogState {
         if !(reveal || resized) || viewport <= 0.0 { return offset; }
         let max_scroll = (content - viewport).max(0.0);
         let delta = match selected {
-            Some((row_y, row_h)) => crate::widget::scrollbar::reveal_delta(row_y, row_h, offset, viewport),
+            Some((row_y, row_h)) => crate::widget::scrollbar::reveal_delta(row_y, row_h, offset, viewport, crate::widget::RevealAlign::Nearest),
             None if reveal => -offset,
             None => 0.0,
         };
