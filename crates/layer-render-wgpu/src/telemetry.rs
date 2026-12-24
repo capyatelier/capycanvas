@@ -214,6 +214,10 @@ mod tests {
     use super::*;
 
     impl Telemetry {
+        pub(crate) fn prepare(&mut self, device: &crate::PipelineDevice, queue: &wgpu::Queue) {
+            let timer = self.gpu.get_mut().unwrap().timer.get_or_insert_with(|| GpuFrameTimer::with_device(device, queue));
+            pollster::block_on(timer.prepare()).unwrap();
+        }
         pub(crate) fn completed_snapshot(&self, device: &crate::PipelineDevice, queue: &wgpu::Queue) -> RendererTelemetry {
             for _ in 0..2 {
                 crate::test_support::complete_device(device);

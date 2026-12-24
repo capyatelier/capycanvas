@@ -868,11 +868,12 @@ mod tests {
         assert!(r.device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
         let mut telemetry = crate::telemetry::Telemetry::new(&r.device, &r.queue);
         telemetry.enabled = true;
+        telemetry.prepare(&r.device, &r.queue);
         let complete = Arc::new(AtomicBool::new(false));
         let observed = complete.clone();
         let mut e = encoder(&r);
         e.reserve_passes(0);
-        telemetry.begin(&r.device, &r.queue, e.diagnostics(), 1);
+        assert!(telemetry.begin(&r.device, &r.queue, e.diagnostics(), 1).is_some());
         telemetry.end(e.diagnostics());
         e.on_submitted_work_done(move || observed.store(true, Ordering::Release));
         assert_eq!(e.pass_count(), 0);
