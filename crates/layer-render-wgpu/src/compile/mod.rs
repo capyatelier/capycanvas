@@ -466,6 +466,12 @@ impl<W> Queue<W> {
         self.present_count = self.present_count.saturating_add(1);
     }
     #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    fn await_next_present(&mut self, queued_after: u64) {
+        for entry in self.entries.values_mut().filter(|entry| entry.sequence > queued_after) {
+            entry.queued_present = self.present_count;
+        }
+    }
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
     fn in_flight(&self) -> usize {
         self.required + self.optional
     }
@@ -779,6 +785,7 @@ struct FramePacer {
     next_driver_id: u64,
     admitted_present: u64,
     last_frame_serial: Option<u64>,
+    stepped_sequence: u64,
     quiet_turns: u8,
     wake_frame: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -839,17 +846,15 @@ impl FramePacer {
         present_pending: bool,
     ) -> Option<Running<W>> {
         if self.is_unpaced() || self.last_frame_serial == Some(serial) { return None; }
-        if present_pending {
-            self.quiet_turns = 0;
-            return None;
-        }
         queue.refresh();
+        if present_pending { queue.await_next_present(self.stepped_sequence); }
+        self.stepped_sequence = queue.sequence;
         let Some(key) = queue.admissible(now, allow_optional) else {
             self.quiet_turns = 0;
             return None;
         };
         if !self.has_new_present(queue, key) {
-            if queue.in_flight() != 0 {
+            if present_pending || queue.in_flight() != 0 {
                 self.quiet_turns = 0;
                 return None;
             }

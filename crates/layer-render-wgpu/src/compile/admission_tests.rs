@@ -505,6 +505,20 @@ fn web_compile_pacer_does_not_admit_on_unpresented_submit_turn_and_waits_for_pos
 }
 
 #[test]
+fn web_compile_pacer_starts_one_per_present_while_every_frame_publishes_another_picture() {
+    let mut scheduler = web_pacer::WebCompileScheduler::new(Arc::new(|| {}));
+    let now = Instant::now();
+    for recipe in 1..=3 {
+        scheduler.declare_required(recipe, now);
+    }
+    let started = [1u64, 2, 3, 4].map(|serial| {
+        scheduler.note_present(now);
+        scheduler.step_frame(serial, now, serial * 16_666_667, true).0.map(|job| job.recipe)
+    });
+    assert_eq!(started, [None, Some(1), Some(2), Some(3)]);
+}
+
+#[test]
 fn web_compile_pacer_blocking_compile_delays_next_start_and_non_blocking_ramps_to_in_flight() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wakes = Arc::new(AtomicUsize::new(0));
