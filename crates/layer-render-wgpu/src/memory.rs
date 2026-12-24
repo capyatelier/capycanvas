@@ -178,8 +178,9 @@ impl Memory {
     fn retention_ceiling(&self) -> u64 { if self.unified { self.target.get() } else { u64::MAX } }
     pub(crate) fn set_wake(&self, wake: Option<&WakeCallback>, display: &Arc<crate::residency::Tier>) { *self.wake.lock().unwrap() = wake.map(|wake|(wake.clone(),Arc::downgrade(display))); }
     pub(crate) fn park(&self, parked: bool) { self.parked.store(parked, std::sync::atomic::Ordering::Release); }
-    pub(super) fn swap_display_owner(&mut self, previous:&mut Self) {
+    pub(super) fn swap_adopted_owners(&mut self, previous:&mut Self) {
         std::mem::swap(&mut self.display,&mut previous.display);
+        std::mem::swap(&mut self.samples,&mut previous.samples);
         std::mem::swap(&mut self.wake,&mut previous.wake);
         std::mem::swap(&mut self.parked,&mut previous.parked);
         std::mem::swap(&mut self.overdraft,&mut previous.overdraft);

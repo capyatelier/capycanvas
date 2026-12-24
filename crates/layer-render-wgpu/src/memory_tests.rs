@@ -2043,9 +2043,13 @@ fn a_refused_raster_admission_is_not_rearmed_by_an_unrelated_page_release() {
 fn a_replaced_renderer_reports_none_of_the_display_its_successor_adopted() {
     let mut previous = legacy_scene_renderer(Default::default());
     let adopted = previous.scene_tiers.display.charge(64 * MIB);
+    let samples = previous.source_sample_cache();
+    let tile = Arc::new(layer_core::raster::TileBlob::encode(layer_core::color::PixelDescriptor::COVERAGE8, &[91; 65536]).unwrap());
+    samples.decode_on_worker(&tile).unwrap();
     let factory = previous.factory.clone();
     let budget = factory.memory_budget().clone();
-    let scenes = |budget: &MemoryBudget| budget.snapshot().rows[Kind::Scene as usize].iter().map(|row| row.owners).sum::<usize>();
+    let owners = |budget: &MemoryBudget, kind: Kind| budget.snapshot().rows[kind as usize].iter().map(|row| row.owners).sum::<usize>();
+    let scenes = |budget: &MemoryBudget| owners(budget, Kind::Scene);
     let mut next = WgpuRasterizer::from_factory_inner(factory.clone(), factory.pipeline_device(Default::default()), crate::Initialization::Headless).unwrap();
     let previous_wake:WakeCallback=Arc::new(||{});
     let woken=Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2066,6 +2070,10 @@ fn a_replaced_renderer_reports_none_of_the_display_its_successor_adopted() {
     complete(&next);
     budget.flush_reports();
     assert_eq!(scenes(&budget),1,"the retired display owner must leave the ledger");
+    assert!(Arc::ptr_eq(&next.source_sample_cache(),&samples),"the successor keeps the decoded images its adopted queue reads");
+    assert_eq!(owners(&budget,Kind::DecodedSamples),1,"the retired renderer's decoded images must leave the ledger");
+    next.after_present();
+    assert_eq!(samples.stats().limit_bytes as u64,next.memory.sample_grant(),"the successor's grant limits the adopted images");
     assert_eq!(next.scene_tiers.display.grant(),next.memory.retention_limit(),"the adopted display tier follows the surviving owner's grant after the old renderer retires");
     assert_eq!(next.scene_tiers.display.limit(),next.memory.display_limit(),"the adopted display tier follows the surviving owner's working limit");
     let spare=next.scene_tiers.display.charge(512*MIB);

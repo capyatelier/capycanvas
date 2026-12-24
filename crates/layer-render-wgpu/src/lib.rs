@@ -4149,7 +4149,8 @@ impl CanvasRenderer for WgpuRasterizer {
             self.floor=previous.floor.take();
             self.scene=previous.scene.take();
             std::mem::swap(&mut self.scene_tiers,&mut previous.scene_tiers);
-            self.memory.swap_display_owner(&mut previous.memory);
+            std::mem::swap(&mut self.device.source_samples,&mut previous.device.source_samples);
+            self.memory.swap_adopted_owners(&mut previous.memory);
             self.retired_display_bytes=residency::Tier::within(&self.scene_tiers.display);
             self.stamp.rebind_preview_tier(&self.scene_tiers.display);
             self.device.analysis_memory=residency::Tier::within(&self.scene_tiers.display);
