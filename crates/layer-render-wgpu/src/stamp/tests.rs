@@ -1393,6 +1393,7 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
 }
 
 mod ordered_preview;
+mod wet_merge;
 
 #[test]
 fn live_resolve_equals_merged_exactly_across_depths_and_masks() {
@@ -4770,6 +4771,30 @@ fn empty_layer_stamp_merge_skips_companions_and_multiply_over_base_uses_fast_res
         .find(|p| p.coordinate == [0, 0])
         .unwrap();
     assert!(touched.secondary.is_some(), "existing non-empty page must still allocate companion on second stroke");
+
+    let SourceTarget::Paint(handle) = tid else { unreachable!() };
+    let blank = doc.artwork.paint.get(handle).unwrap().raster.clone();
+    let undo = |r: &mut WgpuRasterizer| {
+        submit_settled(r, FramePacket { restore_rasters: &[(tid, blank.clone())], ..build_pkt(scene, extent, view, &[], &[]) });
+        canonical_pixels(r)
+    };
+    let clear = undo(&mut r);
+    let wet_style = DabStyle::for_brush(&default_brush(DefaultBrushPreset::HogFlat), StrokeTool::Brush);
+    assert!(wet_style.stamp_wet_mix());
+    for stroke in 3..5 {
+        let batch = |start, end, count| make_batch(tid, stroke, DabBatchKind::Persistent, start, end, 0, count, wet_style.clone(), extent);
+        submit_ready(&mut r, build_pkt(scene, extent, view, &dabs, &[batch(true, false, dabs.len() as u32)])).unwrap();
+        complete(&r);
+        let live = canonical_pixels(&mut r);
+        assert!(live != clear);
+        crate::test_support::take_stamp_merges();
+        submit_settled(&mut r, build_pkt(scene, extent, view, &[], &[batch(false, true, 0)]));
+        let merges = crate::test_support::take_stamp_merges();
+        assert_eq!(merges.len(), 36);
+        assert!(merges.iter().all(|(_, _, dispatch)| *dispatch == [32, 16]), "wet stroke {stroke} merged {merges:?}");
+        assert!(canonical_pixels(&mut r) == live, "wet stroke {stroke}: the merged pages must match the live ones");
+        assert!(undo(&mut r) == clear, "wet stroke {stroke}: undo must clear every page it merged into");
+    }
 }
 
 #[test]

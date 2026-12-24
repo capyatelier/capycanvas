@@ -668,6 +668,12 @@ impl StampResolveJob {
         PixelRect::new(x, y, x + self.params.dirty_origin_size[2], y + self.params.dirty_origin_size[3])
     }
 
+    #[cfg(test)]
+    fn page_origin(&self) -> [u32; 2] {
+        let [x, y, ..] = self.params.page_origin_extent;
+        [x, y]
+    }
+
     pub fn pipeline<'a>(&self, pipelines: &'a StampPipelines) -> &'a crate::Deferred<wgpu::ComputePipeline> {
         if self.mask_out {
             pipelines.resolve_mask_pipeline(self.storage)
@@ -1325,6 +1331,28 @@ impl StrokeResources {
     fn wet_amount_slot_grid(&self, page: [u32; 2], use_preview: bool) -> [[i32; 4]; 9] {
         self.wet_mix.as_ref().filter(|w| w.preview == use_preview).map_or([[-1; 4]; 9], |wet| {
             page_slot_grid(page, &wet.amount_slots, None)
+        })
+    }
+
+    fn wet_merge_region(&self, page: [u32; 2]) -> Option<ResolveRegion> {
+        let amount_slots = &self.wet_mix.as_ref().filter(|wet| !wet.preview)?.amount_slots;
+        let (mut slot_mask, mut bounds) = (0u16, PixelRect::EMPTY);
+        for bit in 0..16 {
+            let local = [bit % 4, bit / 4];
+            let slot = [page[0] * 4 + local[0], page[1] * 4 + local[1]];
+            if self.committed_slots.contains_key(&slot) && amount_slots.contains_key(&slot) {
+                let [x, y] = local.map(|at| at * SLOT_SIDE);
+                slot_mask |= 1 << bit;
+                bounds = bounds.union(PixelRect::new(x, y, x + SLOT_SIDE, y + SLOT_SIDE));
+            }
+        }
+        let origin = [bounds.min_x(), bounds.min_y()];
+        (slot_mask != 0).then(|| ResolveRegion {
+            src_origin: origin,
+            out_origin: origin,
+            size: [bounds.width(), bounds.height()],
+            slot_mask,
+            ..ResolveRegion::full_page()
         })
     }
 
@@ -4977,6 +5005,8 @@ impl WgpuRasterizer {
         });
         for (job, prepared) in jobs.iter().zip(&staged) {
             job.encode(&mut pass, &self.pipelines.stamp, prepared);
+            #[cfg(test)]
+            crate::test_support::record_stamp_merge(job.page_origin(), job.write_rect(), job.dispatch);
         }
         Ok(())
     }
@@ -5364,31 +5394,38 @@ impl WgpuRasterizer {
                 let intent =
                     self.raster_intent(target, layer_core::raster::RasterPlane::Color, c)?;
                 if let Some(mut page) = self.stamp.merging.as_mut().unwrap().empty_targets.remove(&c) {
-                    let write = page
-                        .primary
-                        .overwrite_for(&intent, &receipt)
-                        .ok_or(GpuRasterError::Invariant("stamp merge empty paint target not writable"))?;
-                    let out_view = write.value().view.clone();
                     let merge_stroke = &self.stamp.merging.as_ref().unwrap().stroke;
-                    let job = self
-                        .stamp
-                        .prepare_resolve_job_for_stroke(
-                            merge_stroke,
-                            false,
-                            &self.empty_view,
-                            &transfer,
-                            self.native_edit.is_some(),
-                            self.document_color,
-                            c,
-                            None,
-                            &out_view,
-                            0,
-                            false,
-                            ResolveRegion::full_page(),
-                        )
-                        .ok_or(GpuRasterError::Invariant("stamp merge paint job missing"))?;
+                    let keeps_clear = merge_stroke.style.stamp_wet_mix()
+                        && !page.primary_needs_clear
+                        && page.primary.read(intent.version(), Some(&receipt)).is_some_and(|read| read.complete());
+                    let (write, region) = if keeps_clear {
+                        (page.primary.write(&intent, &receipt), merge_stroke.wet_merge_region(c))
+                    } else {
+                        (page.primary.overwrite_for(&intent, &receipt), Some(ResolveRegion::full_page()))
+                    };
+                    let write = write.ok_or(GpuRasterError::Invariant("stamp merge empty paint target not writable"))?;
+                    if let Some(region) = region {
+                        let out_view = write.value().view.clone();
+                        let job = self
+                            .stamp
+                            .prepare_resolve_job_for_stroke(
+                                merge_stroke,
+                                false,
+                                &self.empty_view,
+                                &transfer,
+                                self.native_edit.is_some(),
+                                self.document_color,
+                                c,
+                                None,
+                                &out_view,
+                                0,
+                                false,
+                                region,
+                            )
+                            .ok_or(GpuRasterError::Invariant("stamp merge paint job missing"))?;
+                        jobs.push(job);
+                    }
                     let encoding = write.encoded(name);
-                    jobs.push(job);
                     chunk_new_paint.push((c, page, encoding));
                     continue;
                 }

@@ -130,6 +130,12 @@ pub(crate) fn record_stamp_job_pairs(submission:crate::submission::Submission,jo
         match recorded.iter_mut().find(|(seen,_)|seen.same(&submission)) {Some((_,total))=>*total=total.saturating_add(pairs),None=>recorded.push((submission,pairs))}
     });
 }
+pub(crate) type StampMerge=([u32;2],crate::pixel_rect::PixelRect,[u32;2]);
+std::thread_local! {static STAMP_MERGES:std::cell::RefCell<Vec<StampMerge>>=const {std::cell::RefCell::new(Vec::new())};}
+pub(crate) fn record_stamp_merge(page_origin:[u32;2],written:crate::pixel_rect::PixelRect,dispatch:[u32;2]) {
+    STAMP_MERGES.with(|recorded|recorded.borrow_mut().push((page_origin,written,dispatch)));
+}
+pub(crate) fn take_stamp_merges()->Vec<StampMerge> {STAMP_MERGES.with(|recorded|std::mem::take(&mut *recorded.borrow_mut()))}
 pub(crate) fn take_stamp_submission_pairs()->Vec<u64> {
     STAMP_SUBMISSION_PAIRS.with(|recorded|std::mem::take(&mut *recorded.borrow_mut()).into_iter().map(|(_,pairs)|pairs).collect())
 }
