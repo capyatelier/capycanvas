@@ -804,7 +804,7 @@ impl BenchRunner {
         let short = self.plan.document.size[0].min(self.plan.document.size[1]) as f32;
         let mut ops = vec![
             Op::Dispatch(UiAction::Layer { action: layer_ui::LayerAction::Blend { id: multiply, value: blend } }),
-            Op::Dispatch(UiAction::SetLayerOpacity { id: Some(faded), opacity: 0.7 }),
+            Op::Dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.7 }),
             until("the working layer properties", move |q| q.bench.layers.iter().any(|l| l.id == multiply && l.blend == blend)
                 && q.bench.layers.iter().any(|l| l.id == faded && (l.opacity - 0.7).abs() < 1e-3)),
             invoke(CommandId::FitCanvas),

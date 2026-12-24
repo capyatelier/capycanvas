@@ -141,6 +141,7 @@ impl FakeOwner {
                 let _ = reply.send(Ok(()));
             }
             OwnerMsg::Dispatch(action, reply) => {
+                assert!(action.admitted_without_control_offer(), "the app refuses {action:?} without a drawn control");
                 match action {
                     UiAction::SelectBrush { id } => (self.preset, self.diameter) = (id, self.sizes.get(&id).copied().unwrap_or_else(|| stock_size(id).min(self.max_diameter))),
                     UiAction::SetBrushSize { value } => {
@@ -163,7 +164,7 @@ impl FakeOwner {
                     }
                     UiAction::Invoke { command: CommandId::CloneSourceArm } => (self.source_arms, self.arming_source) = (self.source_arms + 1, true),
                     UiAction::Layer { action: layer_ui::LayerAction::Blend { id, value } } => self.layers.iter_mut().filter(|l| l.id == id).for_each(|l| l.blend = value),
-                    UiAction::SetLayerOpacity { id: Some(id), opacity } => self.layers.iter_mut().filter(|l| l.id == id).for_each(|l| l.opacity = opacity),
+                    UiAction::SetLayerOpacity { id: None, opacity } => self.layers.iter_mut().filter(|l| Some(l.id) == self.editing).for_each(|l| l.opacity = opacity),
                     _ => {}
                 }
                 let _ = reply.send(Ok(()));
