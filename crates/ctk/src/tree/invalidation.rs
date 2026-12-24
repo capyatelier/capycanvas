@@ -80,13 +80,16 @@ impl PodDamageTracker {
             return;
         }
         let world_bounds = subtree.base_rect.translate(translation[0], translation[1]);
-        let inside = |r: &Rect| !world_bounds.is_empty() && r.x >= world_bounds.x && r.y >= world_bounds.y
-            && r.max_x() <= world_bounds.max_x() && r.max_y() <= world_bounds.max_y();
-        let painted: Vec<Rect> = std::iter::once(world_bounds)
-            .chain(subtree.content_damage_base.iter().map(|r| r.translate(translation[0], translation[1])).filter(|r| !inside(r)))
+        let inside = |r: Rect, outer: Rect| !outer.is_empty() && r.x >= outer.x && r.y >= outer.y
+            && r.max_x() <= outer.max_x() && r.max_y() <= outer.max_y();
+        let declared: Vec<Rect> = std::iter::once(world_bounds)
+            .chain(subtree.content_damage_base.iter().map(|r| r.translate(translation[0], translation[1])).filter(|r| !inside(*r, world_bounds)))
             .filter(|r| !r.is_empty()).collect();
-        let shadow_bounds = painted.iter().fold(Rect::ZERO, |u, r| u.union(elevation.shadow_bounds(*r, subtree.elevated)));
-        let content_damage = painted.iter().map(|r| r.expand(expand_pad)).collect();
+        let shadow_bounds = declared.iter().fold(Rect::ZERO, |u, r| u.union(elevation.shadow_bounds(*r, subtree.elevated)));
+        let painted = subtree.painted.translate(translation[0], translation[1]);
+        let outside = (!painted.is_empty() && !inside(painted, shadow_bounds)).then_some(painted);
+        let content_damage = declared.iter().map(|r| r.expand(expand_pad)).chain(outside).collect();
+        let shadow_bounds = shadow_bounds.union(painted);
         let id = WidgetId::keyed(WidgetId::from_raw(NonZeroU64::new(1).unwrap()), key);
         self.record(id, subtree.revision, world_bounds, shadow_bounds, content_damage);
     }
@@ -188,6 +191,34 @@ mod tests {
                     "a new revision repaints the whole base area, not only the recorded corner: {dirty:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_subtree_that_paints_outside_its_base_area_damages_what_it_painted() {
+        use crate::interaction::InteractionSnapshot;
+        use crate::retained::SubtreeBuilder;
+        let elevation = crate::style::Tokens::light().elevation;
+        let (base, card) = (Rect::new(100.0, 100.0, 80.0, 60.0), Rect::new(300.0, 100.0, 120.0, 200.0));
+        let subtree = |revision: u64, card: Option<Rect>| {
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([600.0, 400.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
+            let mut ctx = crate::PaintCtx::from_builder(&mut out);
+            ctx.set_base_rect(base, false);
+            if let Some(card) = card { ctx.declare(card).fill(ctk_scene::Color([0.0, 0.0, 0.0, 1.0])).finish(); }
+            out.finish_owned(revision, 1)
+        };
+        let mut tracker = PodDamageTracker::new();
+        let mut frame = |subtree: &RetainedSubtree<(), u8>| {
+            tracker.begin_frame();
+            tracker.record_subtree("group", subtree, [10.0, 0.0], &elevation, 0.0);
+            tracker.finish_frame(7, [600.0, 400.0], false).1
+        };
+        let shown = card.translate(10.0, 0.0);
+        let covers = |dirty: &[Rect]| dirty.iter().any(|r| r.intersect(shown) == shown);
+        frame(&subtree(1, None));
+        assert!(covers(&frame(&subtree(2, Some(card)))), "the card is drawn where it appears");
+        assert!(covers(&frame(&subtree(3, Some(card)))), "a change inside the card redraws it");
+        assert!(covers(&frame(&subtree(4, None))), "nothing of the card stays behind once it is gone");
+        assert!(!covers(&frame(&subtree(5, None))), "only what was painted is redrawn");
     }
 
     #[test]

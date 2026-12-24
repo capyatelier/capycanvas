@@ -212,6 +212,13 @@ pub(crate) struct PaintedSurface {
     pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub base_effect: EffectId, pub exit: SurfaceExit, pub pivot: [f32; 2],
 }
 
+fn resolved(transforms: &[SubtreeTransform]) -> TransformTree {
+    let mut resolved = TransformTree::new();
+    for st in transforms { resolved.set_node(st.id, st.parent, st.translation, st.scale); }
+    resolved.resolve();
+    resolved
+}
+
 pub(crate) struct RetiredSurface<K> {
     pub owner: K, pub bounds: Rect, pub key: u64, revision: u64, start_ns: u64,
     base: TransformId, base_effect: EffectId, exit: SurfaceExit, pivot: [f32; 2],
@@ -238,9 +245,7 @@ impl<K> RetiredSurface<K> {
         let reserved_elevated = subtree.layers.iter().any(|layer| {
             layer.reserved_elevated && layer.start <= surface.commands.start && layer.end >= surface.commands.end
         });
-        let mut resolved = TransformTree::new();
-        for st in &subtree.transforms { resolved.set_node(st.id, st.parent, st.translation, st.scale); }
-        resolved.resolve();
+        let resolved = resolved(&subtree.transforms);
         let base = subtree.content_damage_base.iter().fold(subtree.base_rect, |b, r| b.union(*r));
         let bounds = commands.iter().map(|c| c.paint_world_bounds(&resolved)).filter(|r| !r.is_empty()).fold(base, |a, r| a.union(r)).expand(surface.exit.reach());
         Self {
@@ -334,6 +339,7 @@ pub struct RetainedSubtree<T, O> {
     used_focus: bool,
     pub base_rect: Rect,
     pub content_damage_base: Vec<Rect>,
+    pub(crate) painted: Rect,
     pub elevated: bool,
 }
 
@@ -353,7 +359,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
             declares_a11y: false, used_interaction: false, used_focus: false,
-            base_rect: Rect::ZERO, content_damage_base: Vec::new(), elevated: false,
+            base_rect: Rect::ZERO, content_damage_base: Vec::new(), painted: Rect::ZERO, elevated: false,
         }
     }
 }
@@ -687,6 +693,12 @@ impl<T, O> SubtreeBuilder<T, O> {
                 distinct_hit_owners.push(owner.clone());
             }
         }
+        let transforms = resolved(&self.transforms);
+        let origin = root_transform.map_or([0.0; 2], |id| transforms.world_offset(id));
+        let painted = self.list.commands.iter().filter(|cmd| !matches!(cmd, DrawCmd::GlassRail { .. })).map(|cmd| {
+            let bounds = cmd.paint_world_bounds(&transforms);
+            cmd.clip().and_then(|id| self.clips.resolved(id, &transforms)).map_or(bounds, |(clip, _)| bounds.intersect(clip))
+        }).fold(Rect::ZERO, Rect::union).translate(-origin[0], -origin[1]);
         RetainedSubtree {
             revision, root_transform, commands: self.list.commands, layers: self.list.layers,
             clips: self.clips.nodes().to_vec(), effects: self.effects, surfaces: self.surfaces, scrolls: self.scrolls.nodes().to_vec(),
@@ -702,7 +714,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             focus_entries: self.focus_entries, modal: self.modal,
             interactive_targets: self.interactive_targets,
             declares_a11y: self.declares_a11y, used_interaction: self.used_interaction, used_focus: self.used_focus,
-            base_rect, content_damage_base: self.content_damage_base, elevated,
+            base_rect, content_damage_base: self.content_damage_base, painted, elevated,
         }
     }
 }

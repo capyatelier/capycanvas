@@ -18176,9 +18176,7 @@ fn animated_panel_configuration_keeps_shell_and_join_within_expansion_bounds() {
             && inner.max_y() <= outer.max_y() + 0.5
     };
     let check_frame = |host: &WorkspaceHost, frame: &crate::host::BuiltScene, label: &str| {
-        let Some((expansion, _)) = host.latest_layout().expansion.clone() else {
-            return None;
-        };
+        let (expansion, _) = host.latest_layout().expansion.clone()?;
         let outer = Rect::new(
             expansion.bounds.x,
             expansion.bounds.y,
