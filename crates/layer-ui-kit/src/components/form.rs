@@ -657,10 +657,11 @@ impl Metrics {
     fn nav_row_height(&self) -> f32 { if self.panel { self.label.line_height + 2.0 * self.f.panel_nav_pad[1] } else { self.f.nav_row_height } }
     fn nav_row_pad(&self) -> f32 { if self.panel { self.f.panel_nav_pad[0] } else { self.f.nav_row_pad } }
     fn nav_icon_gap(&self) -> f32 { if self.panel { self.gap } else { self.f.nav_icon_gap } }
+    fn lead_icon(&self, theme: &CapyTheme) -> f32 { if self.brush_column { theme.metrics.icon.sm.max(16.0) } else { theme.metrics.icon.md } }
     fn nav_entry_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, entry: &FormEntry<'_>, width: f32) -> f32 {
         if !self.panel { return self.nav_row_height(); }
         let mut reserved = 2.0 * self.nav_row_pad();
-        if entry.icon.is_some() || entry.swatch.is_some() { reserved += theme.metrics.icon.md + self.nav_icon_gap(); }
+        if entry.icon.is_some() || entry.swatch.is_some() { reserved += self.lead_icon(theme) + self.nav_icon_gap(); }
         if entry.marked { reserved += BRUSH_SETTING_DOT_SIZE + self.gap; }
         let text_w = (width - reserved).max(16.0);
         let measured = ctx.measure_text(entry.label, self.label, Some(text_w)).height.min(self.label.line_height * 2.0);
@@ -929,6 +930,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let (x, w) = match block {
                 FormBlock::Tiles { .. } | FormBlock::Swatches { .. } if boxed => (m.f.row_pad[0], width - m.f.row_pad[0] * 2.0),
                 FormBlock::List { .. } if !m.panel => (m.f.nav_row_margin, width - m.f.nav_row_margin * 2.0),
+                FormBlock::List { .. } if m.brush_column => (m.indent() - m.nav_row_pad(), (width - m.indent() + m.nav_row_pad()).max(0.0)),
                 FormBlock::Number(_) | FormBlock::More { .. } => (0.0, width),
                 _ if m.brush_column => (m.indent(), (width - m.indent()).max(0.0)),
                 _ => (0.0, width),
@@ -1224,7 +1226,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             .atlas_rotation(if collapse.open { 0.0 } else { -90.0 })
                             .finish();
                         if let Some(icon) = icon {
-                            let size = theme.metrics.icon.sm.max(16.0);
+                            let size = m.lead_icon(theme);
                             let ir = Rect::new(x, area.y + ((area.height - size) * 0.5).round(), size, size);
                             ctx.declare(ir).icon_id(ctk_scene::IconId::intern(icon), m.muted, Some(size)).finish();
                             x += size + m.gap;
@@ -2925,7 +2927,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     let border = if state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
     ctx.declare(cell).radius(if m.panel { m.f.panel_nav_radius } else { m.f.nav_row_radius }).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.fg } else { m.off };
-    let size = theme.metrics.icon.md;
+    let size = m.lead_icon(theme);
     let mut x = cell.x + m.nav_row_pad();
     if let Some(icon) = entry.icon {
         ctx.declare(Rect::new(x, cell.y + ((cell.height - size) * 0.5).round(), size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();

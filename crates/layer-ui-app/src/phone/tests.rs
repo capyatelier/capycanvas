@@ -18955,3 +18955,106 @@ fn phone_color_drawer_opens_exactly_to_the_bottom_of_its_full_width_wheel() {
         }
     }
 }
+
+#[test]
+fn dynamics_more_inputs_rows_put_icon_and_label_on_the_connected_input_column() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, PenInput};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let unconnected = DefaultBrushPreset::ALL.into_iter().find(|preset| {
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Painter);
+        session.dispatch(UiAction::SelectBrush { id: *preset as u32 }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        session.state().brush_settings.as_ref().is_some_and(|view| view.pen.active.is_empty() && !view.pen.unused.is_empty())
+    }).expect("a default brush with no connected input");
+
+    let row_marks = |h: &PhoneHarness, built: &crate::BuiltScene, item: BrushItem, target: FormTarget, icon: &str, label: &str| -> Option<[f32; 2]> {
+        let layout = h.host.latest_layout();
+        let row = layout.hits.iter().find_map(|(r, hit)| {
+            layout.parts.form_part(*hit).filter(|p| p.item == DialogItem::Brush(item) && p.target == target).map(|_| *r)
+        })?;
+        let inside = |cmd: &DrawCmd| {
+            let w = cmd.world_bounds(&built.scene.transforms);
+            row.contains([w.x + w.width * 0.5, w.y + w.height * 0.5]).then_some(w.x)
+        };
+        let commands = &built.scene.display_list.commands;
+        let icon_x = commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { icon: name, .. } if name.as_str() == icon => inside(cmd),
+            _ => None,
+        })?;
+        let label_x = commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == label => inside(cmd),
+            _ => None,
+        })?;
+        Some([icon_x, label_x])
+    };
+    let scroll = |h: &mut PhoneHarness, dy: f32| -> Option<crate::BuiltScene> {
+        let layout = h.host.latest_layout();
+        let body = layout.hits.iter().filter(|(_, hit)| layout.parts.form_part(**hit).is_some_and(|p| matches!(p.item, DialogItem::Brush(
+            BrushItem::Section(_) | BrushItem::PenUnused | BrushItem::PenHeading(_) | BrushItem::Curve(_) | BrushItem::PenAdd(_) | BrushItem::PenAmount(_)))))
+            .find_map(|(r, _)| layout.scroll_bindings.iter()
+                .filter(|(_, b)| b.axis == ctk::GestureAxis::Vertical && !b.viewport_rect.intersect(*r).is_empty())
+                .map(|(_, b)| b.viewport_rect).min_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height))))?;
+        h.now += 16 * MS;
+        let _ = h.host.scroll_event_for_scene(ctk::ScrollInput::new(PhoneHarness::center(body), [0.0, dy], h.now), 0, None);
+        Some(h.frame())
+    };
+    let measure = |h: &mut PhoneHarness, ctx: &str| -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+        let pen = h.snap.brush_settings.as_ref().expect("brush settings").pen.clone();
+        assert!(!pen.unused.is_empty(), "{ctx}: More inputs lists an input");
+        let mut connected = BTreeMap::new();
+        let mut more = BTreeMap::new();
+        let mut built = h.frame();
+        for step in 0..40 {
+            for (i, input) in pen.active.iter().enumerate() {
+                if let Some(m) = row_marks(h, &built, BrushItem::PenHeading(input.input), FormTarget::Activate, input.icon, &input.label) { connected.insert(i, m); }
+            }
+            for (i, input) in pen.unused.iter().enumerate() {
+                if let Some(m) = row_marks(h, &built, BrushItem::PenUnused, FormTarget::Option(i), input.icon, &input.label) { more.insert(i, m); }
+            }
+            if connected.len() == pen.active.len() && more.len() == pen.unused.len() { break; }
+            built = scroll(h, if step == 0 { -10_000.0 } else { 60.0 })
+                .unwrap_or_else(|| panic!("{ctx}: rows connected={connected:?} more={more:?} are missing and the Dynamics page does not scroll"));
+        }
+        assert_eq!(connected.len(), pen.active.len(), "{ctx}: every connected input row is drawn");
+        assert_eq!(more.len(), pen.unused.len(), "{ctx}: every More inputs row is drawn");
+        (connected.into_values().collect(), more.into_values().collect())
+    };
+    let assert_on_column = |rows: &[[f32; 2]], column: [f32; 2], ctx: &str| for marks in rows {
+        assert!((marks[0] - column[0]).abs() <= 0.5 && (marks[1] - column[1]).abs() <= 0.5,
+            "{ctx}: icon and label x {marks:?} match the connected input column {column:?}; rows={rows:?}");
+    };
+
+    for (host, platform, viewport) in [
+        ("desktop", Platform::Gtk, [1400.0_f32, 900.0]),
+        ("small window", Platform::Gtk, [400.0, 900.0]),
+        ("tablet", Platform::Ios, [1194.0, 834.0]),
+        ("phone portrait", Platform::Android, [411.0, 891.0]),
+        ("phone landscape", Platform::Android, [891.0, 411.0]),
+    ] {
+        for dark in [false, true] {
+            let ctx = format!("{host} dark={dark}");
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            h.apply([UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }]);
+            h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+            h.apply([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }]);
+            h.apply([UiAction::BrushSettings { action: BrushSettingsAction::OpenPenInput { input: PenInput::Tilt } }]);
+            let several = format!("{ctx} several connected");
+            let (connected, more) = measure(&mut h, &several);
+            assert!(connected.len() >= 2, "{several}: {connected:?}");
+            assert_on_column(&connected, connected[0], &several);
+            assert_on_column(&more, connected[0], &several);
+
+            h.apply([UiAction::SelectBrush { id: unconnected as u32 }]);
+            h.apply([UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }]);
+            let none = format!("{ctx} none connected ({unconnected:?})");
+            let (empty, more_alone) = measure(&mut h, &none);
+            assert!(empty.is_empty(), "{none}: {empty:?}");
+            assert_on_column(&more_alone, connected[0], &none);
+        }
+    }
+}
