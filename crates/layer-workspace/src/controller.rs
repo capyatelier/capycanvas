@@ -116,6 +116,7 @@ struct Install {
 }
 enum Outcome {
     Adopt(Box<StoredEntity>, Vec<String>),
+    Contended(String, Claim, bool),
     Editing(Option<Box<StoredEntity>>),
     BrushOpAccepted {
         receipt: Box<layer_ui::BrushLibraryReceipt>,
@@ -206,6 +207,8 @@ fn is_workspace_conflict(error: &StoreError) -> bool {
     matches!(error.known, Some(WorkspaceRefusal::ThisWorkspaceChangedWhileTheWindowWasSuspended | WorkspaceRefusal::OwnershipExpiredWhileASaveWasAwaitingConfirmation))
 }
 struct ConflictDecision { id: u64, workspace: String, reason: WorkspaceRefusal }
+struct Contended { workspace: String, holder: Claim, request: String, ignore: bool, expired: bool }
+impl Contended { fn matches(&self, id: &str, owner: &Owner, fence: u64) -> bool { !self.expired && self.workspace == id && self.holder.owner == *owner && self.holder.fence == fence } }
 
 pub struct WorkspaceController<S: WorkspaceStore + 'static> {
     localization: Arc<layer_ui::Localizer>,
@@ -253,6 +256,9 @@ pub struct WorkspaceController<S: WorkspaceStore + 'static> {
     switcher_error: Option<StoreError>,
     renew_error: Option<StoreError>,
     conflict: Option<ConflictDecision>,
+    contended: Option<Contended>,
+    deferred_ask: Option<OwnerSignal>,
+    recent_releases: Vec<(String, Owner, u64)>,
     next_conflict_id: u64,
     details_source: Option<StoredEntity>,
     prompt_source: Option<Metadata>,
@@ -387,6 +393,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             switcher_error: None,
             renew_error: None,
             conflict: None,
+            contended: None, deferred_ask: None, recent_releases: Vec::new(),
             next_conflict_id: 0,
             details_source: None,
             prompt_source: None,
@@ -399,6 +406,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             published_switcher: Vec::new(),
         };
         c.view.owner = c.manager.owner.id.clone();
+        let wake_slot = c.wake.clone();
+        c.manager.store.watch_signals(&c.manager.owner, Arc::new(move || if let Ok(slot) = wake_slot.lock() && let Some(wake) = slot.as_ref() { wake(); }));
         c.initialize(now);
         c
     }
@@ -1095,6 +1104,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 if self.discard {
                     merge(&mut change, self.reject_queued_brush_ops(session));
                 }
+                if self.contended.take().is_some() { self.view.owner_lost = true; }
                 self.suspended = true;
                 let access = if !matches!(input, WorkspaceInput::Suspend) { WorkspaceAccess::Closed }
                     else if self.conflict.is_some() { WorkspaceAccess::OwnerLost } else { WorkspaceAccess::Checking };
@@ -1112,6 +1122,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 }
                 self.suspended = false;
                 self.close_after_task = false;
+                self.contended = None;
                 self.refresh_preferences = true;
                 self.refresh_editing = true;
                 if let Some(conflict) = &self.conflict {
@@ -1119,6 +1130,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     if self.view.error.is_none() { self.set_error(StoreError::known(ErrorKind::Conflict, conflict.reason)); }
                     merge(&mut change, session.set_workspace_access(WorkspaceAccess::OwnerLost));
                 } else {
+                    if self.view.error.is_none() { self.view.owner_lost = false; }
                     merge(&mut change, session.set_workspace_access(WorkspaceAccess::Checking));
                     self.last_renew = 0;
                 }
@@ -1185,7 +1197,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     WorkspaceInput::Switch { id } => self.switch(session, id, now)?,
                     WorkspaceInput::Confirm { workspace, page, id } => self.confirm(session, workspace, page, id, now)?,
                     WorkspaceInput::Retry => self.retry(session, now)?,
-                    WorkspaceInput::IgnoreConflict { .. } => self.ignore_conflict(session)?,
+                    WorkspaceInput::IgnoreConflict { .. } => self.ignore_conflict(session, now, false)?,
                     WorkspaceInput::Import { path, kind } => {
                         self.import_payload(session, ImportPayload::Path(path), kind, now)?
                     }
@@ -1244,6 +1256,63 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.renew_error = None;
         self.set_error(StoreError::known(ErrorKind::Conflict, reason));
         session.set_workspace_access(WorkspaceAccess::OwnerLost)
+    }
+    fn lose_ownership<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, error: StoreError) -> UiChange {
+        self.view.owner_lost = true; self.renew_error = Some(error.clone()); self.set_error(error);
+        session.set_workspace_access(WorkspaceAccess::OwnerLost)
+    }
+    fn fail_error<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, error: StoreError) -> UiChange {
+        if error.kind == ErrorKind::OwnedElsewhere { self.lose_ownership(session, error) } else { self.set_error(error); UiChange::default() }
+    }
+    fn retry_contended<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, ignore: bool, now: u64) {
+        if ignore { if let Err(e) = self.ignore_conflict(session, now, false) { self.set_error(e); } } else { self.last_renew = 0; }
+    }
+    fn send_keeping(&self, id: String, owner: Owner, fence: u64, request: String) {
+        if self.manager.current_claim(&id).is_some_and(|c| c.owner == owner && c.fence == fence) { self.manager.store.send_signal(&self.manager.owner, OwnerSignal::Keeping { id, owner, fence, request }); }
+    }
+    fn enter_contended<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, workspace: String, holder: Claim, ignore: bool, now: u64) -> UiChange {
+        if self.suspended || self.terminating { return UiChange::default(); }
+        if let Some(i) = self.recent_releases.iter().position(|(id, o, f)| id == &workspace && o == &holder.owner && *f == holder.fence) {
+            self.recent_releases.remove(i); self.contended = None; self.retry_contended(session, ignore, now); return UiChange::default();
+        }
+        if self.contended.take().is_some_and(|c| c.expired) || (!ignore && self.view.owner_lost) { return self.lose_ownership(session, crate::store_rules::owned_elsewhere()); }
+        let request = new_id();
+        self.manager.store.send_signal(&self.manager.owner, OwnerSignal::Ask { id: workspace.clone(), owner: holder.owner.clone(), fence: holder.fence, request: request.clone() });
+        self.contended = Some(Contended { workspace, holder, request, ignore, expired: false });
+        self.clear_error();
+        session.set_workspace_access(WorkspaceAccess::Checking)
+    }
+    fn drain_owner_signals<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) -> UiChange {
+        let mut change = UiChange::default();
+        for signal in self.manager.store.drain_signals(&self.manager.owner) {
+            match signal {
+                OwnerSignal::Ask { id, owner, fence, request } if !self.terminating && !self.view.closed && self.manager.current_claim(&id).is_some_and(|c| c.owner == owner && c.fence == fence) => {
+                    if !self.suspended && !self.close_after_task && session.workspace_access() == WorkspaceAccess::Writable { self.send_keeping(id, owner, fence, request); }
+                    else { self.deferred_ask = Some(OwnerSignal::Ask { id, owner, fence, request }); }
+                }
+                OwnerSignal::Released { id, owner, fence } if owner != self.manager.owner => {
+                    if self.task.is_none() && self.renew.is_none() && self.contended.as_ref().is_some_and(|c| c.matches(&id, &owner, fence)) {
+                        let ignore = self.contended.take().unwrap().ignore; self.retry_contended(session, ignore, now);
+                    } else if self.renew.is_some() || self.task.is_some() {
+                        if self.recent_releases.len() >= 16 { self.recent_releases.remove(0); }
+                        self.recent_releases.push((id, owner, fence));
+                    }
+                }
+                OwnerSignal::Keeping { id, owner, fence, request } if !self.suspended && !self.terminating && self.contended.as_ref().is_some_and(|c| c.matches(&id, &owner, fence) && c.request == request) => {
+                    let ignore = self.contended.take().unwrap().ignore; self.observe(session, now);
+                    if !ignore && self.manager.has_unsaved_workspace() { merge(&mut change, self.lose_ownership(session, crate::store_rules::owned_elsewhere())); }
+                    else if self.task.is_none() && self.incoming.is_none() {
+                        if ignore { if let Err(e) = self.ignore_conflict(session, now, true) { self.set_error(e); } }
+                        else { let m = self.manager.clone(); self.run(async move { Ok(Outcome::adopt(m.select_available_workspace(&id, now).await?)) }); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.suspended && !self.terminating && self.task.is_none() && self.renew.is_none() && let Some(c) = self.contended.as_mut().filter(|c| !c.expired && now >= c.holder.expires_at_ms) {
+            c.expired = true; let ignore = c.ignore; self.retry_contended(session, ignore, now);
+        }
+        change
     }
     fn check_auto_adopt<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, incoming: &StoredEntity, expected_id: &str, expected_generations: Generations, now: u64) -> (bool, UiChange) {
         self.observe(session, now);
@@ -1564,6 +1633,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         if self.manager.active_id().as_deref() == Some(&id) {
             return Ok(session.refuse_phone_workspace_switch());
         }
+        self.contended = None;
         self.hold_preview();
         self.start_transition(session)?;
         let m = self.manager.clone();
@@ -1674,10 +1744,16 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             }
         }
     }
-    fn ignore_conflict<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>) -> Result<UiChange> {
+    fn ignore_conflict<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64, fallback_only: bool) -> Result<UiChange> {
         self.start_transition(session)?;
         let m = self.manager.clone();
-        self.run(async move { Ok(Outcome::adopt(m.ignore_conflict().await?)) });
+        self.run(async move {
+            Ok(match m.resolve_ignore(now, fallback_only).await? {
+                Revalidated::Adopt { incoming, .. } => Outcome::adopt(*incoming),
+                Revalidated::Contended { workspace, holder } => Outcome::Contended(workspace, holder, true),
+                Revalidated::Current | Revalidated::MetadataRebased => Outcome::Done,
+            })
+        });
         Ok(UiChange::default())
     }
     fn retry<R: CanvasRenderer>(
@@ -1701,8 +1777,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             if m.has_failed_resolution() {
                 return Ok(m.retry_failed_operation().await?.map_or(Outcome::Done, Outcome::adopt));
             }
-            if let Revalidated::Adopt { incoming, .. } = m.revalidate_owner(now).await? {
-                return Ok(Outcome::adopt(*incoming));
+            match m.revalidate_owner(now).await? {
+                Revalidated::Adopt { incoming, .. } => return Ok(Outcome::adopt(*incoming)),
+                Revalidated::Contended { workspace, holder } => return Ok(Outcome::Contended(workspace, holder, false)),
+                Revalidated::Current | Revalidated::MetadataRebased => {}
             }
             m.flush().await?;
             if let Some(stored) = m.retry_failed_operation().await? { return Ok(Outcome::adopt(stored)); }
@@ -1823,6 +1901,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     }
 
     pub fn next_tick_ms(&self) -> Option<u64> {
+        if let Some(c) = self.contended.as_ref().filter(|c| !c.expired) { return (self.view.ready && !self.suspended).then_some(c.holder.expires_at_ms); }
         let active = self.view.ready && !self.suspended && self.conflict.is_none();
         let save = (active && self.view.error.is_none() && self.manager.dirty())
             .then(|| self.last_edit.saturating_add(250).min(self.last_observed.saturating_add(2000)));
@@ -1836,7 +1915,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     pub fn regaining_ownership(&self) -> bool {
         !self.view.closed
             && self.conflict.is_none()
-            && (self.suspended || !self.view.ready || self.renew.is_some() || self.last_renew == 0)
+            && (self.suspended || !self.view.ready || self.renew.is_some() || self.contended.is_some() || self.last_renew == 0)
     }
 
     pub fn suspend_settled(&self) -> bool {
@@ -1849,6 +1928,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.refresh_notice(session);
         self.route_requests(session, now);
         let mut change = std::mem::take(&mut self.routed);
+        merge(&mut change, self.drain_owner_signals(session, now));
         let mut presentation_changed = false;
         if !self.view.ready {
             merge(&mut change, session.set_workspace_access(WorkspaceAccess::Loading));
@@ -1938,6 +2018,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             }
                             self.incoming = Some((*incoming, None));
                         }
+                        Outcome::Contended(workspace, holder, ignore) => merge(&mut change, self.enter_contended(session, workspace, holder, ignore, now)),
                         Outcome::Editing(incoming) => {
                             if let Some(editing) = self.manager.editing() {
                                 match self.adopt_editing(session, *editing) {
@@ -1995,6 +2076,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         Outcome::Dismiss => merge(&mut change, self.dismiss(session)),
                         Outcome::Closed => {
                             self.close_after_task = false;
+                            self.deferred_ask = None;
                             if self.terminating {
                                 self.view.closed = true;
                                 merge(&mut change, session.set_workspace_access(WorkspaceAccess::Closed));
@@ -2043,7 +2125,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             }
                         }
                     }
-                    if self.view.page.is_none() && self.incoming.is_none() && self.install.is_none()
+                    if self.view.page.is_none() && self.task.is_none() && self.incoming.is_none() && self.install.is_none()
                     {
                         merge(&mut change, self.end_transition(session));
                     }
@@ -2060,7 +2142,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             merge(&mut change, self.end_transition(session));
                         }
                     } else if !self.restart(e.clone(), now) {
-                        self.set_error(e);
+                        merge(&mut change, self.fail_error(session, e));
                         if self.view.page.is_none() && self.view.prompt.is_none() {
                             merge(&mut change, self.end_transition(session));
                         }
@@ -2126,31 +2208,34 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         if let Some(error) = self.renew_error.take() && self.error.as_ref() == Some(&error) { self.clear_error(); }
                         match revalidated {
                             Revalidated::Current | Revalidated::MetadataRebased => {
+                                self.contended = None;
                                 if matches!(revalidated, Revalidated::MetadataRebased) { self.pending_binding = self.manager.binding(); }
                                 self.view.owner_lost = false;
                                 let access = if self.suspended { WorkspaceAccess::Checking } else { WorkspaceAccess::Writable };
                                 merge(&mut change, self.set_access(session, access, now));
+                                if !self.suspended && !self.terminating && !self.close_after_task && let Some(OwnerSignal::Ask { id, owner, fence, request }) = self.deferred_ask.take() { self.send_keeping(id, owner, fence, request); }
                             }
                             Revalidated::Adopt { incoming, expected_id, expected_generations } => {
+                                self.contended = None;
                                 let (ok, c) = if self.incoming.is_some() { (false, UiChange::default()) }
                                     else { self.check_auto_adopt(session, &incoming, &expected_id, expected_generations, now) };
                                 merge(&mut change, c);
                                 if ok { self.incoming = Some((*incoming, Some((expected_id, expected_generations)))); }
                                 else { self.release_claim(*incoming); }
                             }
+                            Revalidated::Contended { workspace, holder } => merge(&mut change, self.enter_contended(session, workspace, holder, false, now)),
                         }
                     }
                 }
                 Err(e) if is_workspace_conflict(&e) => merge(&mut change, self.enter_conflict(session, e)),
                 Err(e) => {
                     if e.kind == ErrorKind::OwnedElsewhere || (e.kind == ErrorKind::Conflict && e.known.is_some()) || !self.manager.lease_valid(now) {
-                        self.view.owner_lost = true;
-                        merge(&mut change, session.set_workspace_access(WorkspaceAccess::OwnerLost));
-                    } else if !self.suspended {
-                        merge(&mut change, self.set_access(session, WorkspaceAccess::Writable, now));
+                        merge(&mut change, self.lose_ownership(session, e));
+                    } else {
+                        if !self.suspended { merge(&mut change, self.set_access(session, WorkspaceAccess::Writable, now)); }
+                        self.renew_error = Some(e.clone());
+                        self.set_error(e);
                     }
-                    self.renew_error = Some(e.clone());
-                    self.set_error(e);
                 }
             }
         }
@@ -2169,7 +2254,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         if let Some((stale, _)) = self.incoming.take() {
                             self.release_claim(stale);
                         }
-                        self.set_error(e);
+                        merge(&mut change, self.fail_error(session, e));
                         if self.view.page.is_none() && self.view.prompt.is_none() {
                             merge(&mut change, self.end_transition(session));
                         }
@@ -2256,6 +2341,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         self.startup = None;
                         self.startup_error = None;
                         self.conflict = None;
+                        (self.contended, self.deferred_ask) = (None, None);
+                        self.recent_releases.clear();
                         self.renew_error = None;
                         let id = incoming.entity.id.clone();
                         self.layout_read = None;
@@ -2263,6 +2350,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             .manager
                             .activate(incoming)
                             .filter(|outgoing| outgoing.entity.id != id);
+                        if self.view.ready && outgoing.is_some() && session.workspace_access() == WorkspaceAccess::Checking { merge(&mut change, session.set_workspace_access(WorkspaceAccess::OwnerLost)); }
                         let key = self.resume_key.clone();
                         if outgoing.is_some() || key.is_some() {
                             let m = self.manager.clone();
@@ -2346,6 +2434,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         if self.view.ready
             && !self.suspended
             && self.conflict.is_none()
+            && self.contended.as_ref().is_none_or(|c| c.expired)
             && self.task.is_none()
             && self.incoming.is_none()
             && self.renew.is_none()
@@ -2418,6 +2507,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 && !self.transition
                 && !self.suspended
                 && self.conflict.is_none()
+                && self.contended.is_none()
+                && self.manager.lease_valid(now)
                 && self.manager.dirty()
                 && self.preferences.is_none() && self.refreshed_editing.is_none()
                 && self.view.error.is_none()

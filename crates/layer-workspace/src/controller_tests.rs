@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+type SignalMap = std::collections::BTreeMap<String, (Arc<dyn Fn() + Send + Sync>, Vec<OwnerSignal>)>;
 #[derive(Default)]
 struct Backend {
     database: RefCell<BrowserDatabase>,
@@ -26,10 +27,43 @@ struct Backend {
     switcher_gate: RefCell<Option<async_channel::Receiver<()>>>,
     order_gate: RefCell<Option<async_channel::Receiver<()>>>,
     fail_renew: RefCell<Option<ErrorKind>>,
+    drop_signals: Cell<bool>,
+    signals: RefCell<SignalMap>,
+}
+impl Backend {
+    fn broadcast(&self, except: Option<&str>, signal: OwnerSignal) {
+        if self.drop_signals.get() { return; }
+        let wakes: Vec<_> = {
+            let mut map = self.signals.borrow_mut();
+            map.iter_mut()
+                .filter(|(id, _)| except != Some(id.as_str()))
+                .map(|(_, (wake, q))| {
+                    q.push(signal.clone());
+                    wake.clone()
+                })
+                .collect()
+        };
+        for wake in wakes { wake(); }
+    }
 }
 #[derive(Clone)]
 struct Store(Rc<Backend>);
 impl WorkspaceStore for Store {
+    fn retire_owner(&self, owner: &Owner) {
+        self.0.signals.borrow_mut().remove(&owner.id);
+    }
+    fn watch_signals(&self, owner: &Owner, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.0.signals.borrow_mut()
+            .entry(owner.id.clone())
+            .and_modify(|s| s.0 = wake.clone())
+            .or_insert((wake, Vec::new()));
+    }
+    fn drain_signals(&self, owner: &Owner) -> Vec<OwnerSignal> {
+        self.0.signals.borrow_mut().get_mut(&owner.id).map(|s| std::mem::take(&mut s.1)).unwrap_or_default()
+    }
+    fn send_signal(&self, from: &Owner, signal: OwnerSignal) {
+        self.0.broadcast(Some(&from.id), signal);
+    }
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
         let editing = matches!(request, StoreRequest::Editing {..});
         if matches!(request, StoreRequest::UpdateWorkspaceOrder { .. }) {
@@ -86,11 +120,21 @@ impl WorkspaceStore for Store {
         {
             return Err(StoreError::new(ErrorKind::StorageFull, "Storage full"));
         }
+        let released = match &request {
+            StoreRequest::Release { id, owner, fence } => {
+                fence.parse::<u64>().ok().map(|fence| (id.clone(), owner.clone(), fence))
+            }
+            _ => None,
+        };
         let result = self
             .0
             .database
             .borrow_mut()
             .execute(request, self.0.now.get());
+        if result.is_ok() && let Some((id, owner, fence)) = released {
+            let sender_id = owner.id.clone();
+            self.0.broadcast(Some(&sender_id), OwnerSignal::Released { id, owner, fence });
+        }
         if editing {
             let gate = self.0.editing_gate.borrow_mut().take();
             if let Some(gate) = gate { let _ = gate.recv().await; }
@@ -1785,11 +1829,29 @@ fn transient_renew_error_keeps_editing_but_takeover_goes_read_only() {
     f.save();
     assert!(!f.controller.manager.dirty());
     f.backend.now.set(f.backend.now.get() + OWNER_LEASE_MS + 1);
-    let other = WorkspaceManager::new(Store(f.backend.clone()), Platform::Web);
-    let taken = pollster::block_on(other.prepare_switch(&id, f.backend.now.get())).unwrap();
-    other.activate(taken);
-    f.pump();
-    assert!(f.controller.view.owner_lost);
+    let (mut peer, mut peer_host) = new_web_tab(&f.backend, None, f.backend.now.get());
+    assert_eq!(peer.view.id.as_deref(), Some(id.as_str()));
+    for _ in 0..20 {
+        f.controller.tick(&mut f.host.session, f.backend.now.get());
+        peer.tick(&mut peer_host.session, f.backend.now.get());
+    }
+    assert!(!f.controller.view.owner_lost, "clean window falls back writable on visible peer takeover");
+    assert_ne!(f.controller.view.id.as_deref(), Some(id.as_str()));
+    assert_eq!(f.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+
+    let fallback_id = f.controller.view.id.clone().unwrap();
+    f.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    assert!(f.controller.manager.has_unsaved_workspace());
+    f.backend.now.set(f.backend.now.get() + OWNER_LEASE_MS + 1);
+    let (mut peer2, mut peer2_host) = new_web_tab(&f.backend, None, f.backend.now.get());
+    peer2.input(&mut peer2_host.session, WorkspaceInput::Switch { id: fallback_id.clone() }, f.backend.now.get()).unwrap();
+    pump_tab(&mut peer2, &mut peer2_host, &f.backend);
+    assert_eq!(peer2.view.id.as_deref(), Some(fallback_id.as_str()));
+    for _ in 0..20 {
+        f.controller.tick(&mut f.host.session, f.backend.now.get());
+        peer2.tick(&mut peer2_host.session, f.backend.now.get());
+    }
+    assert!(f.controller.view.owner_lost, "dirty window protects edits and goes read-only on takeover");
     assert!(f.controller.view.error.is_some());
     assert!(
         f.host
@@ -3122,9 +3184,17 @@ fn brush_pack_import_arriving_while_resume_revalidates_applies_on_success_and_re
     f.pump();
     assert!(f.controller.suspend_settled());
 
-    let other = WorkspaceManager::new(Store(f.backend.clone()), Platform::Android);
-    let taken = pollster::block_on(other.prepare_switch(&id, t2 + 10)).unwrap();
-    other.activate(taken);
+    f.backend.now.set(t2 + 10);
+    let mut other_host = crate::test_support::uncovered(layer_host::NativeHost::new(Platform::Android).unwrap());
+    let mut other = WorkspaceController::new_localized(
+        Store(f.backend.clone()),
+        Platform::Android,
+        t2 + 10,
+        Localizer::shared(UiLanguage::English),
+        Arc::new(|| {}),
+    );
+    pump_tab(&mut other, &mut other_host, &f.backend);
+    assert_eq!(other.view.id.as_deref(), Some(id.as_str()));
 
     let (release_fail, fail_gate) = async_channel::bounded(1);
     *f.backend.claim_gate.borrow_mut() = Some(fail_gate);
@@ -3138,10 +3208,13 @@ fn brush_pack_import_arriving_while_resume_revalidates_applies_on_success_and_re
     assert_eq!(set_count(&f, "Blocked Pack"), 0);
 
     release_fail.try_send(()).unwrap();
-    f.pump();
-    assert!(f.controller.view.owner_lost);
-    assert_eq!(f.host.session.workspace_access(), WorkspaceAccess::OwnerLost);
-    assert_eq!(set_count(&f, "Blocked Pack"), 0);
+    for _ in 0..20 {
+        f.controller.tick(&mut f.host.session, t2 + 20);
+        other.tick(&mut other_host.session, t2 + 20);
+    }
+    assert_ne!(f.controller.view.id.as_deref(), Some(id.as_str()), "clean window falls back to a different workspace");
+    assert_eq!(f.host.session.workspace_access(), WorkspaceAccess::Writable);
+    assert_eq!(set_count(&f, "Blocked Pack"), 0, "queued import for W must be rejected once before unlocking fallback");
     let notice = f.host.session.state().notice.as_ref().expect("owner loss notifies for dropped import");
     assert_eq!(notice.text, "Workspace ownership needs recovery. Use Save as New Workspace or export a backup.");
 }
@@ -3432,7 +3505,7 @@ fn pump_tab(
     }
 }
 
-fn status_actions(controller: &WorkspaceController<Store>) -> Vec<(ManagerAction, bool)> {
+fn status_actions<S: WorkspaceStore + 'static>(controller: &WorkspaceController<S>) -> Vec<(ManagerAction, bool)> {
     controller
         .view
         .status
@@ -4006,15 +4079,382 @@ fn retry_is_offered_only_for_recoverable_storage_failures() {
     f.pump();
     assert!(f.controller.view.status.is_none());
 
+    f.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
     f.backend.now.set(f.backend.now.get() + OWNER_LEASE_MS + 100);
-    let other = WorkspaceManager::new(Store(f.backend.clone()), Platform::Web);
-    let taken = pollster::block_on(other.prepare_switch(&ws, f.backend.now.get())).unwrap();
-    other.activate(taken);
-    f.pump();
+    let (mut other, mut other_host) = new_web_tab(&f.backend, None, f.backend.now.get());
+    assert_eq!(other.view.id.as_deref(), Some(ws.as_str()));
+    for _ in 0..20 {
+        f.controller.tick(&mut f.host.session, f.backend.now.get());
+        other.tick(&mut other_host.session, f.backend.now.get());
+    }
     assert!(f.controller.view.owner_lost);
     assert_eq!(
         status_actions(&f.controller),
         vec![(ManagerAction::SaveAsNew, false)],
         "OwnedElsewhere must not offer Retry Storage and Save as New must not be primary"
     );
+}
+
+#[test]
+fn delayed_release_stays_on_workspace_without_banner_and_saves_next_edit() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+
+    backend.now.set(2_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    a.pump();
+
+    backend.now.set(2_500);
+    let (mut b, mut b_host) = new_web_tab(&backend, None, 2_500);
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+    b_host.dispatch(serde_json::from_value::<UiAction>(serde_json::json!({"type":"invoke","command":"zen_mode"})).unwrap()).unwrap();
+    b.observe(&mut b_host.session, 2_600);
+
+    let (release_commit, commit_gate) = async_channel::bounded(1);
+    let (release_lock, release_gate) = async_channel::bounded(1);
+    *backend.commit_gate.borrow_mut() = Some(commit_gate);
+    *backend.release_gate.borrow_mut() = Some(release_gate);
+    backend.now.set(2_700);
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 2_700).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    assert!(!b.suspend_settled());
+
+    backend.now.set(2_800);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 2_800).unwrap();
+    for _ in 0..10 {
+        a.controller.tick(&mut a.host.session, 2_800);
+        b.tick(&mut b_host.session, 2_800);
+    }
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()));
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+    assert!(a.controller.view.error.is_none(), "delayed release must not show an error banner: {:?}", a.controller.view.error);
+    assert!(a.controller.view.status.is_none());
+    assert!(!a.controller.view.owner_lost);
+
+    release_commit.try_send(()).unwrap();
+    for _ in 0..10 {
+        b.tick(&mut b_host.session, 2_850);
+        a.controller.tick(&mut a.host.session, 2_850);
+    }
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()));
+    assert!(a.controller.view.error.is_none());
+
+    backend.now.set(2_900);
+    release_lock.try_send(()).unwrap();
+    for _ in 0..20 {
+        b.tick(&mut b_host.session, 2_900);
+        a.controller.tick(&mut a.host.session, 2_900);
+    }
+    assert!(b.suspend_settled());
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()));
+    assert!(a.controller.view.error.is_none());
+    assert!(a.controller.view.status.is_none());
+    assert!(!a.controller.view.owner_lost);
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+    assert!(a.host.session.workspace_working_state().zen_mode);
+
+    a.action(serde_json::json!({"type":"invoke","command":"zen_mode"}));
+    a.save();
+    assert!(a.controller.view.error.is_none());
+    assert!(!pollster::block_on(a.controller.manager.load(&ws)).unwrap().entity.working.unwrap().zen_mode);
+
+    backend.now.set(3_500);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 3_500).unwrap();
+    a.pump();
+    backend.now.set(3_600);
+    b.input(&mut b_host.session, WorkspaceInput::Resume, 3_600).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 3_700).unwrap();
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_700).unwrap();
+    a.controller.tick(&mut a.host.session, 3_700);
+    a.controller.tick(&mut a.host.session, 3_700);
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+    b.input(&mut b_host.session, WorkspaceInput::Resume, 3_750).unwrap();
+    for _ in 0..20 {
+        b.tick(&mut b_host.session, 3_750);
+        a.controller.tick(&mut a.host.session, 3_750);
+    }
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+    assert_eq!(b_host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+    assert_ne!(a.controller.view.id.as_deref(), Some(ws.as_str()), "cancelled suspend must answer deferred Ask once retention is confirmed");
+}
+
+#[test]
+fn visible_peer_keeps_workspace_while_clean_tab_falls_back_writable_and_dirty_tab_protects_edits() {
+    let mut a = Fixture::new();
+    a.host.resize(1200, 900, 1.0).unwrap();
+    a.host.session.set_gallery_shown(false);
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+
+    backend.now.set(2_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    a.pump();
+
+    backend.now.set(2_500);
+    let (mut b, mut b_host) = new_web_tab(&backend, None, 2_500);
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+
+    backend.now.set(3_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_000).unwrap();
+    for _ in 0..20 {
+        a.controller.tick(&mut a.host.session, 3_000);
+        b.tick(&mut b_host.session, 3_000);
+    }
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+    assert!(!b.view.owner_lost);
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable, "clean tab must fall back writable when peer stays visible");
+    let fallback = a.controller.view.id.clone().unwrap();
+    assert_ne!(fallback, ws);
+    assert!(a.controller.view.error.is_none());
+    assert!(a.controller.view.status.is_none());
+
+    backend.now.set(3_500);
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 3_500).unwrap();
+    for _ in 0..20 {
+        b.tick(&mut b_host.session, 3_500);
+        a.controller.tick(&mut a.host.session, 3_500);
+    }
+    assert_eq!(a.controller.view.id.as_deref(), Some(fallback.as_str()), "fallback tab must not jump back when peer closes");
+
+    a.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    let mut editing = a.host.session.editing_state();
+    editing.colors.set_rgba([0.3, 0.8, 0.4, 1.0]).unwrap();
+    a.host.session.restore_editing(editing.clone()).unwrap();
+    a.controller.observe(&mut a.host.session, 3_600);
+    backend.fail.set(true);
+    assert!(pollster::block_on(a.controller.manager.save_once()).is_err());
+    backend.fail.set(false);
+    backend.now.set(3_600 + OWNER_LEASE_MS + 100);
+    let peer = WorkspaceManager::new(Store(backend.clone()), Platform::Web);
+    let claimed = pollster::block_on(peer.prepare_switch(&fallback, backend.now.get())).unwrap();
+    let mut cap = claimed.entity.capture().unwrap();
+    cap.working.zen_mode = true;
+    peer.activate(claimed);
+    peer.observe(cap, backend.now.get());
+    pollster::block_on(peer.close()).unwrap();
+    backend.now.set(backend.now.get() + 100);
+    a.pump();
+    assert_eq!(status_actions(&a.controller), vec![(ManagerAction::SaveAsNew, false), (ManagerAction::IgnoreConflict, true)]);
+    let cid = a.controller.view.conflict_id;
+    let count_before = a.controller.manager.items().len();
+    let (mut holder, mut holder_host) = new_web_tab(&backend, None, backend.now.get());
+    holder.input(&mut holder_host.session, WorkspaceInput::Switch { id: fallback.clone() }, backend.now.get()).unwrap();
+    pump_tab(&mut holder, &mut holder_host, &backend);
+    assert_eq!(holder.view.id.as_deref(), Some(fallback.as_str()));
+
+    a.controller.input(&mut a.host.session, WorkspaceInput::IgnoreConflict { workspace: fallback.clone(), conflict: cid }, backend.now.get()).unwrap();
+    for _ in 0..20 {
+        a.controller.tick(&mut a.host.session, backend.now.get());
+        holder.tick(&mut holder_host.session, backend.now.get());
+    }
+    assert!(a.controller.view.error.is_none());
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+    assert_ne!(a.controller.view.id.as_deref(), Some(fallback.as_str()));
+    assert_eq!(a.controller.manager.items().len(), count_before, "Ignore fallback must not create a workspace copy");
+    let StoreResponse::Editing { state: stored_editing, .. } = backend.database.borrow_mut()
+        .execute(StoreRequest::Editing { language: UiLanguage::English }, backend.now.get()).unwrap()
+    else { panic!() };
+    assert_eq!(stored_editing.unwrap().colors.foreground.rgba, editing.colors.foreground.rgba);
+
+    let mut d = Fixture::new();
+    let d_ws = d.controller.view.id.clone().unwrap();
+    let d_now = 2_000;
+    d.backend.now.set(d_now);
+    d.controller.input(&mut d.host.session, WorkspaceInput::Suspend, d_now).unwrap();
+    d.pump();
+    let deleter = WorkspaceManager::new(Store(d.backend.clone()), Platform::Web);
+    pollster::block_on(deleter.delete_item(&d_ws, None, d_now + 10)).unwrap();
+    d.backend.now.set(d_now + 20);
+    d.controller.input(&mut d.host.session, WorkspaceInput::Resume, d_now + 20).unwrap();
+    d.pump();
+    assert!(d.controller.view.error.is_none(), "deleted W must fall back silently for clean tab");
+    assert_ne!(d.controller.view.id.as_deref(), Some(d_ws.as_str()));
+    assert_eq!(d.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+
+    let mut all = Fixture::new();
+    let all_ws = all.controller.view.id.clone().unwrap();
+    let all_count = all.controller.manager.items().len();
+    all.backend.now.set(2_000);
+    all.controller.input(&mut all.host.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    all.pump();
+    let mut holders = Vec::new();
+    for item in all.controller.manager.items().into_iter().filter(|i| i.metadata.kind == ItemKind::Workspace) {
+        let (mut h, mut hh) = new_web_tab(&all.backend, None, 2_100);
+        if h.view.id.as_deref() != Some(item.id.as_str()) {
+            h.input(&mut hh.session, WorkspaceInput::Switch { id: item.id.clone() }, 2_100).unwrap();
+            pump_tab(&mut h, &mut hh, &all.backend);
+        }
+        holders.push((h, hh));
+    }
+    all.backend.now.set(2_200);
+    all.controller.input(&mut all.host.session, WorkspaceInput::Resume, 2_200).unwrap();
+    for _ in 0..20 {
+        all.controller.tick(&mut all.host.session, 2_200);
+        for (h, hh) in &mut holders { h.tick(&mut hh.session, 2_200); }
+    }
+    assert!(all.controller.view.owner_lost);
+    assert_eq!(all.controller.view.id.as_deref(), Some(all_ws.as_str()));
+    assert_eq!(all.controller.manager.items().len(), all_count, "all-held fallback must not create a workspace copy");
+}
+
+#[test]
+fn contended_release_during_load_stale_keeping_and_missed_signal_at_expiry() {
+    let mut a = Fixture::new();
+    let ws = a.controller.view.id.clone().unwrap();
+    let backend = a.backend.clone();
+
+    backend.now.set(2_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    a.pump();
+    backend.now.set(2_500);
+    let (mut b, mut b_host) = new_web_tab(&backend, None, 2_500);
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+
+    let (release_load, load_gate) = async_channel::bounded(1);
+    *backend.load_gate.borrow_mut() = Some(load_gate);
+    backend.now.set(2_600);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 2_600).unwrap();
+    a.controller.tick(&mut a.host.session, 2_600);
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 2_650).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    assert!(b.suspend_settled());
+    release_load.try_send(()).unwrap();
+    a.pump();
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()));
+    assert!(a.controller.view.error.is_none());
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable, "release during Load must reclaim W immediately");
+
+    backend.now.set(3_000);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 3_000).unwrap();
+    a.pump();
+    backend.now.set(3_100);
+    b.input(&mut b_host.session, WorkspaceInput::Resume, 3_100).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    let b_claim = b.manager.current_claim(&ws).unwrap();
+
+    backend.drop_signals.set(true);
+    backend.now.set(3_200);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_200).unwrap();
+    a.pump();
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+    assert!(a.controller.view.error.is_none());
+    assert_eq!(a.controller.next_tick_ms(), Some(b_claim.expires_at_ms));
+    backend.drop_signals.set(false);
+
+    backend.broadcast(None, OwnerSignal::Keeping {
+        id: ws.clone(), owner: b_claim.owner.clone(), fence: b_claim.fence, request: "stale-request".into(),
+    });
+    a.pump();
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()), "stale request Keeping must be ignored");
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+
+    a.controller.input(&mut a.host.session, WorkspaceInput::Suspend, 3_300).unwrap();
+    a.pump();
+    backend.broadcast(None, OwnerSignal::Keeping {
+        id: ws.clone(), owner: b_claim.owner.clone(), fence: b_claim.fence, request: "after-hide".into(),
+    });
+    a.pump();
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()), "Keeping after hide must be ignored");
+
+    backend.drop_signals.set(true);
+    backend.now.set(3_400);
+    a.controller.input(&mut a.host.session, WorkspaceInput::Resume, 3_400).unwrap();
+    a.pump();
+    assert_eq!(a.controller.next_tick_ms(), Some(b_claim.expires_at_ms));
+    b.input(&mut b_host.session, WorkspaceInput::Suspend, 3_500).unwrap();
+    pump_tab(&mut b, &mut b_host, &backend);
+    assert!(b.suspend_settled());
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Checking, "missed Released waits for observed expiry");
+
+    backend.now.set(b_claim.expires_at_ms);
+    a.pump();
+    assert_eq!(a.controller.view.id.as_deref(), Some(ws.as_str()));
+    assert!(a.controller.view.error.is_none());
+    assert_eq!(a.host.session.workspace_access(), layer_ui::WorkspaceAccess::Writable, "missed signal recovers cleanly at observed lease expiry");
+}
+
+#[test]
+fn native_shared_worker_delayed_release_and_live_kernel_lock_past_expiry() {
+    let dir = crate::test_support::temp_dir("wstabs4-native");
+    std::fs::create_dir_all(&dir).unwrap();
+    let worker = StoreWorker::shared(&dir).unwrap();
+    let loc = Localizer::shared(UiLanguage::English);
+    let tick_native = |c: &mut WorkspaceController<StoreWorker>, h: &mut layer_host::NativeHost, now: u64| {
+        for _ in 0..80 {
+            c.tick(&mut h.session, now);
+            if c.view.ready && c.idle() && !c.regaining_ownership() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let mut host_a = crate::test_support::uncovered(layer_host::NativeHost::new(Platform::Gtk).unwrap());
+    let mut a = WorkspaceController::new_localized(worker.clone(), Platform::Gtk, 1_000, loc.clone(), Arc::new(|| {}));
+    tick_native(&mut a, &mut host_a, 1_000);
+    let ws = a.view.id.clone().unwrap();
+
+    a.input(&mut host_a.session, WorkspaceInput::Suspend, 2_000).unwrap();
+    for _ in 0..80 {
+        a.tick(&mut host_a.session, 2_000);
+        if a.suspend_settled() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(a.suspend_settled());
+
+    let mut host_b = crate::test_support::uncovered(layer_host::NativeHost::new(Platform::Gtk).unwrap());
+    let mut b = WorkspaceController::new_localized(worker.clone(), Platform::Gtk, 2_500, loc, Arc::new(|| {}));
+    tick_native(&mut b, &mut host_b, 2_500);
+    assert_eq!(b.view.id.as_deref(), Some(ws.as_str()));
+
+    b.input(&mut host_b.session, WorkspaceInput::Suspend, 3_000).unwrap();
+    a.input(&mut host_a.session, WorkspaceInput::Resume, 3_050).unwrap();
+    for _ in 0..120 {
+        b.tick(&mut host_b.session, 3_050);
+        a.tick(&mut host_a.session, 3_050);
+        if b.suspend_settled() && host_a.session.workspace_access() == layer_ui::WorkspaceAccess::Writable { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(a.view.id.as_deref(), Some(ws.as_str()));
+    assert!(a.view.error.is_none());
+    assert_eq!(host_a.session.workspace_access(), layer_ui::WorkspaceAccess::Writable);
+
+    a.input(&mut host_a.session, WorkspaceInput::Suspend, 4_000).unwrap();
+    for _ in 0..80 {
+        a.tick(&mut host_a.session, 4_000);
+        if a.suspend_settled() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut external = SqliteStore::open(&dir.join("workspaces.sqlite3")).unwrap();
+    let ext_owner = Owner::fresh();
+    let StoreResponse::Entity(claimed) = external.handle(StoreRequest::Claim { id: ws.clone(), owner: ext_owner }).unwrap() else { panic!() };
+    let expiry = claimed.claim.unwrap().expires_at_ms;
+
+    a.input(&mut host_a.session, WorkspaceInput::Resume, 4_500).unwrap();
+    for _ in 0..80 {
+        a.tick(&mut host_a.session, 4_500);
+        if a.next_tick_ms() == Some(expiry) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(a.view.id.as_deref(), Some(ws.as_str()));
+    assert!(a.view.error.is_none());
+    assert_eq!(host_a.session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+    assert_eq!(a.next_tick_ms(), Some(expiry));
+
+    for _ in 0..100 {
+        a.tick(&mut host_a.session, expiry + 100);
+        if a.view.owner_lost { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(a.view.owner_lost, "live native kernel lock past expiry must surface OwnedElsewhere without looping");
+    assert_eq!(a.view.id.as_deref(), Some(ws.as_str()), "silence past expiry must not auto-switch away from W");
+    assert_eq!(status_actions(&a), vec![(ManagerAction::SaveAsNew, false)]);
+    drop(external);
+    drop(a);
+    drop(b);
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
 }

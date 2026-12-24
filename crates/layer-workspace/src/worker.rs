@@ -14,9 +14,18 @@ enum WorkerRequest {
 type Message = (WorkerRequest, async_channel::Sender<Result<StoreResponse>>);
 pub struct StoreReply(async_channel::Receiver<Result<StoreResponse>>);
 
+type SignalHub = BTreeMap<String, (Arc<dyn Fn() + Send + Sync>, Vec<OwnerSignal>)>;
+fn broadcast_signal(signals: &Mutex<SignalHub>, except: &str, signal: OwnerSignal) {
+    let wakes: Vec<_> = signals.lock().ok().into_iter().flat_map(|mut hub| {
+        hub.iter_mut().filter(|(id, _)| id.as_str() != except).map(|(_, (w, q))| { q.push(signal.clone()); w.clone() }).collect::<Vec<_>>()
+    }).collect();
+    for wake in wakes { wake(); }
+}
+
 struct Worker {
     sender: Option<mpsc::Sender<Message>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    signals: Arc<Mutex<SignalHub>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -53,6 +62,8 @@ impl StoreWorker {
             return Ok(Self(worker));
         }
         let (sender, receiver) = mpsc::channel::<Message>();
+        let signals = Arc::new(Mutex::new(SignalHub::default()));
+        let worker_signals = signals.clone();
         let database = path.join("workspaces.sqlite3");
         let thread = std::thread::Builder::new()
             .name("workspace-storage".into())
@@ -95,10 +106,14 @@ impl StoreWorker {
                     {
                         store = SqliteStore::open(&database);
                     }
-                    let result = match &mut store {
-                        Ok(store) => store.handle(request),
-                        Err(error) => Err(error.clone()),
+                    let released = match &request {
+                        StoreRequest::Release { id, owner, fence } => fence.parse::<u64>().ok().map(|f| (id.clone(), owner.clone(), f)),
+                        _ => None,
                     };
+                    let result = match &mut store { Ok(store) => store.handle(request), Err(error) => Err(error.clone()) };
+                    if result.is_ok() && let Some((id, owner, fence)) = released {
+                        broadcast_signal(&worker_signals, &owner.id.clone(), OwnerSignal::Released { id, owner, fence });
+                    }
                     if let Err(error) = &result && error.has_raw_detail() { eprintln!("Workspace storage {:?}: {}",error.kind,error.message); }
                     // A dropped receiver leaves the persisted receipt/pending payload
                     // available for retry. It must never imply that a write failed.
@@ -109,6 +124,7 @@ impl StoreWorker {
         let worker = Arc::new(Worker {
             sender: Some(sender),
             thread: Some(thread),
+            signals,
         });
         workers.insert(path, Arc::downgrade(&worker));
         Ok(Self(worker))
@@ -289,15 +305,16 @@ impl std::future::IntoFuture for StoreReply {
 }
 impl WorkspaceStore for StoreWorker {
     fn retire_owner(&self, owner: &Owner) {
+        if let Ok(mut hub) = self.0.signals.lock() { hub.remove(&owner.id); }
         let (reply, _) = async_channel::bounded(1);
-        let _ = self
-            .0
-            .sender
-            .as_ref()
-            .unwrap()
-            .send((WorkerRequest::RetireOwner(owner.clone()), reply));
+        let _ = self.0.sender.as_ref().unwrap().send((WorkerRequest::RetireOwner(owner.clone()), reply));
     }
-    async fn execute(&self, request: StoreRequest) -> Result<StoreResponse> {
-        self.request(request).await
+    fn watch_signals(&self, owner: &Owner, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut hub) = self.0.signals.lock() { hub.entry(owner.id.clone()).and_modify(|s| s.0 = wake.clone()).or_insert((wake, Vec::new())); }
     }
+    fn drain_signals(&self, owner: &Owner) -> Vec<OwnerSignal> {
+        self.0.signals.lock().ok().and_then(|mut hub| hub.get_mut(&owner.id).map(|s| std::mem::take(&mut s.1))).unwrap_or_default()
+    }
+    fn send_signal(&self, from: &Owner, signal: OwnerSignal) { broadcast_signal(&self.0.signals, &from.id, signal); }
+    async fn execute(&self, request: StoreRequest) -> Result<StoreResponse> { self.request(request).await }
 }

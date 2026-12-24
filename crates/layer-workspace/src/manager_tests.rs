@@ -537,10 +537,11 @@ fn resumed_owner_revalidates_without_losing_dirty_edits_or_overwriting_successor
             })
             .await
             .unwrap();
-        assert_eq!(
-            m.revalidate_owner(1).await.unwrap_err().kind,
-            ErrorKind::OwnedElsewhere
-        );
+        let Revalidated::Contended { workspace, holder } = m.revalidate_owner(1).await.unwrap() else {
+            panic!("active peer claim reports Contended");
+        };
+        assert_eq!(workspace, id);
+        assert_eq!(holder.owner, other);
         assert_eq!(m.current().unwrap().working, Some(capture.working.clone()));
         m.store
             .worker

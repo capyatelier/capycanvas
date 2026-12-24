@@ -4,6 +4,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OwnerSignal {
+    Ask { id: String, owner: Owner, fence: u64, request: String },
+    Keeping { id: String, owner: Owner, fence: u64, request: String },
+    Released { id: String, owner: Owner, fence: u64 },
+}
+
 /// One asynchronous record protocol; native and browser implementations provide
 /// transport without duplicating application decisions or workspace semantics.
 #[allow(async_fn_in_trait)]
@@ -12,6 +20,9 @@ pub trait WorkspaceStore {
     /// Browser transports may leave cleanup to their expiring leases. This is
     /// teardown only, never a replacement for close() and its acknowledged save.
     fn retire_owner(&self, _owner: &Owner) {}
+    fn watch_signals(&self, _owner: &Owner, _wake: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+    fn drain_signals(&self, _owner: &Owner) -> Vec<OwnerSignal> { Vec::new() }
+    fn send_signal(&self, _from: &Owner, _signal: OwnerSignal) {}
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError>;
 }
 

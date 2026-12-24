@@ -12,14 +12,42 @@ fn serialize(value: &impl Serialize) -> Result<JsValue, JsValue> {
         .map_err(Into::into)
 }
 
+#[derive(Default)]
+struct BrowserSignals { channel: Option<JsValue>, queue: Vec<OwnerSignal>, _cb: Option<Closure<dyn FnMut(JsValue)>> }
+impl Drop for BrowserSignals {
+    fn drop(&mut self) {
+        if let Some(ch) = self.channel.take() {
+            let _ = (js_sys::Reflect::set(&ch, &"onmessage".into(), &JsValue::NULL), js_fn(&ch, "close").map(|f| f.call0(&ch)));
+        }
+    }
+}
+fn js_fn(obj: &JsValue, name: &str) -> Option<js_sys::Function> { js_sys::Reflect::get(obj, &name.into()).ok()?.dyn_into().ok() }
 #[derive(Clone)]
-pub struct BrowserStore(js_sys::Function);
+pub struct BrowserStore(js_sys::Function, std::rc::Rc<std::cell::RefCell<BrowserSignals>>);
 impl BrowserStore {
-    pub fn new(execute: js_sys::Function) -> Self {
-        Self(execute)
+    pub fn new(execute: js_sys::Function) -> Self { Self(execute, Default::default()) }
+    fn channel(s: &mut BrowserSignals) -> Option<JsValue> {
+        if s.channel.is_none() { s.channel = js_sys::Reflect::construct(&js_fn(&js_sys::global(), "BroadcastChannel")?, &js_sys::Array::of1(&"capy-workspace-signals".into())).ok(); }
+        s.channel.clone()
     }
 }
 impl WorkspaceStore for BrowserStore {
+    fn watch_signals(&self, _: &Owner, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        let mut s = self.1.borrow_mut();
+        let Some(ch) = s._cb.is_none().then(|| Self::channel(&mut s)).flatten() else { return; };
+        let sink = std::rc::Rc::downgrade(&self.1);
+        let cb = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+            if let Ok(d) = js_sys::Reflect::get(&ev, &"data".into()) && let Ok(t) = js_sys::JSON::stringify(&d)
+                && let Some(j) = t.as_string() && let Ok(sig) = serde_json::from_str::<OwnerSignal>(&j)
+                && let Some(sink) = sink.upgrade() { sink.borrow_mut().queue.push(sig); wake(); }
+        });
+        if js_sys::Reflect::set(&ch, &"onmessage".into(), cb.as_ref().unchecked_ref()).is_ok() { s._cb = Some(cb); }
+    }
+    fn drain_signals(&self, _: &Owner) -> Vec<OwnerSignal> { std::mem::take(&mut self.1.borrow_mut().queue) }
+    fn send_signal(&self, _: &Owner, signal: OwnerSignal) {
+        if let Some(ch) = Self::channel(&mut self.1.borrow_mut()) && let Ok(j) = serde_json::to_string(&signal)
+            && let Ok(v) = js_sys::JSON::parse(&j) && let Some(f) = js_fn(&ch, "postMessage") { let _ = f.call1(&ch, &v); }
+    }
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
         let payload = match request {
             StoreRequest::ImportPackage {

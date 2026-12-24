@@ -14,7 +14,8 @@ export async function readImportPayload(file) {
   return new Uint8Array(buffer);
 }
 export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", indexedDB = globalThis.indexedDB, decode = false } = {}) {
-  let database, opening, versionChecked = false;
+  let database, opening, signals, versionChecked = false;
+  const signalChannel = () => signals ||= typeof BroadcastChannel === "function" ? new BroadcastChannel("capy-workspace-signals") : null;
   async function liveOwners() {
     const at = Date.now(), { held = [], pending = [] } = await navigator.locks.query();
     return [[...held, ...pending].flatMap(({ name }) => name?.startsWith(ownerLock) ? [name.slice(ownerLock.length)] : []), at];
@@ -67,7 +68,11 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
             if (result.snapshot != null) store.put({ id: "database", snapshot: result.snapshot });
           } catch (e) { failure = typeof e === "string" ? e : error(e); tx.abort(); }
         };
-        tx.oncomplete = () => { if (protect || withoutCopies) versionChecked = true; resolve(response); };
+        tx.oncomplete = () => {
+          if (protect || withoutCopies) versionChecked = true;
+          if (!pending && command.type === "release") signalChannel()?.postMessage({ type: "released", id: command.id, owner: command.owner, fence: Number(command.fence) });
+          resolve(response);
+        };
         tx.onabort = () => {
           const reason = failure || error(tx.error || new Error("The workspace transaction was interrupted. Your changes have been kept."));
           if (protect && command.type !== "set_aside" && JSON.parse(reason).kind === "storage_full") transaction(request, pending, true, bytes).then(resolve, reject);
@@ -86,7 +91,7 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
       if (command.type === "commit" || command.type === "apply_op") await transaction(header, true);
       return transaction(header, false, false, payload);
     },
-    close() { database?.close(); database = null; },
+    close() { signals?.close(); signals = null; database?.close(); database = null; },
   };
 }
 

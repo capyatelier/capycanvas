@@ -26,6 +26,7 @@ pub enum Revalidated {
     Current,
     MetadataRebased,
     Adopt { incoming: Box<StoredEntity>, expected_id: String, expected_generations: Generations },
+    Contended { workspace: String, holder: Claim },
 }
 #[derive(Default)]
 struct State {
@@ -798,6 +799,25 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     pub async fn resume_startup(&self, preferred: &str, now: u64) -> Result<StoredEntity> {
         self.prepare_startup_inner(preferred, now, true).await
     }
+    fn ordered_workspace_candidates(&self, preferred: &str) -> Vec<ItemSummary> {
+        let mut candidates: Vec<_> = self.items().into_iter().filter(|i| i.metadata.kind == ItemKind::Workspace).collect();
+        candidates.sort_by_key(|i| {
+            let p = if i.id == preferred { 0 } else { [1, 0, 2].iter().position(|&k| i.id == DEFAULT_WORKSPACES[k].0).map_or(4, |k| k + 1) };
+            (p, std::cmp::Reverse(i.metadata.last_used_ms), i.id.clone())
+        });
+        candidates
+    }
+    pub(crate) async fn select_available_workspace(&self, exclude: &str, now: u64) -> Result<StoredEntity> {
+        self.refresh().await?;
+        for c in self.ordered_workspace_candidates("").into_iter().filter(|c| c.id != exclude) {
+            match self.claim_and_select(&c.id, now, false).await {
+                Ok(incoming) => return Ok(incoming),
+                Err(e) if matches!(e.kind, ErrorKind::OwnedElsewhere | ErrorKind::InvalidData | ErrorKind::NotFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(crate::store_rules::owned_elsewhere())
+    }
     async fn prepare_startup_inner(
         &self,
         preferred: &str,
@@ -805,23 +825,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         resume: bool,
     ) -> Result<StoredEntity> {
         self.refresh().await?;
-        let mut candidates = self.items();
-        candidates.retain(|item| item.metadata.kind == ItemKind::Workspace);
-        candidates.sort_by_key(|item| {
-            let priority = if item.id == preferred {
-                0
-            } else {
-                [1, 0, 2]
-                    .iter()
-                    .position(|&index| item.id == DEFAULT_WORKSPACES[index].0)
-                    .map_or(4, |index| index + 1)
-            };
-            (
-                priority,
-                std::cmp::Reverse(item.metadata.last_used_ms),
-                item.id.clone(),
-            )
-        });
+        let candidates = self.ordered_workspace_candidates(preferred);
         let mut occupied = false;
         for candidate in &candidates {
             match self
@@ -913,6 +917,9 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     }
     async fn prepare_switch_inner(&self, id: &str, now: u64, resume: bool) -> Result<StoredEntity> {
         self.flush().await?;
+        self.claim_and_select(id, now, resume).await
+    }
+    async fn claim_and_select(&self, id: &str, now: u64, resume: bool) -> Result<StoredEntity> {
         let mut incoming = self.claim(id).await?;
         let outcome = async {
             PreparedWorkspace::new(incoming.entity.capture()?).map_err(StoreError::workspace)?;
@@ -1098,6 +1105,18 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         }
         Ok(())
     }
+    pub fn current_claim(&self, id: &str) -> Option<Claim> { self.state.borrow().saved.as_ref().filter(|s| s.entity.id == id).and_then(|s| s.claim.clone()) }
+    async fn claim_or_contended(&self, id: &str, now: u64, fallback_on_missing: bool) -> Result<std::result::Result<StoredEntity, Claim>> {
+        match self.claim(id).await {
+            Ok(incoming) => Ok(Ok(incoming)),
+            Err(e) if e.kind == ErrorKind::OwnedElsewhere => match self.load(id).await?.claim.filter(|c| c.owner != self.owner && c.expires_at_ms > now) {
+                Some(holder) => Ok(Err(holder)),
+                None => self.claim(id).await.map(Ok),
+            },
+            Err(e) if e.kind == ErrorKind::NotFound && fallback_on_missing => self.select_available_workspace(id, now).await.map(Ok),
+            Err(e) => Err(e),
+        }
+    }
     pub fn lease_valid(&self, now: u64) -> bool {
         self.state
             .borrow()
@@ -1155,18 +1174,24 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         }
         let saved = self.state.borrow().saved.clone()
             .ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
-        let incoming = self.claim(&saved.entity.id).await?;
+        let incoming = match self.claim_or_contended(&saved.entity.id, now, !self.has_unsaved_workspace()).await {
+            Ok(Ok(incoming)) => incoming,
+            Ok(Err(holder)) => return Ok(Revalidated::Contended { workspace: saved.entity.id, holder }),
+            Err(e) if e.kind == ErrorKind::NotFound => return Err(StoreError::known(ErrorKind::Conflict, WorkspaceRefusal::ThisWorkspaceChangedWhileTheWindowWasSuspended)),
+            Err(e) => return Err(e),
+        };
         if self.active_id().as_deref() != Some(&saved.entity.id) || self.saved_generations() != Some(saved.generations) {
             self.release(&incoming).await;
             return Ok(Revalidated::Current);
         }
-        if incoming.generations == saved.generations {
+        if incoming.entity.id == saved.entity.id && incoming.generations == saved.generations {
             let mut state = self.state.borrow_mut();
             state.saved.as_mut().unwrap().claim = incoming.claim;
             Self::clear_ownership_error(&mut state);
             return Ok(Revalidated::Current);
         }
-        if incoming.generations.layout == saved.generations.layout
+        if incoming.entity.id == saved.entity.id
+            && incoming.generations.layout == saved.generations.layout
             && incoming.generations.working == saved.generations.working
             && !self.has_workspace_delivery(&self.state.borrow(), &saved.entity.id)
         {
@@ -1179,10 +1204,17 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         }
         Ok(Revalidated::Adopt { incoming: Box::new(incoming), expected_id: saved.entity.id, expected_generations: saved.generations })
     }
-    pub(crate) async fn ignore_conflict(&self) -> Result<StoredEntity> {
+    pub(crate) async fn resolve_ignore(&self, now: u64, fallback_only: bool) -> Result<Revalidated> {
         let id = self.active_id().ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
         self.settle_editing_only_pending().await?;
-        let incoming = self.claim(&id).await?;
+        let incoming = if fallback_only {
+            self.select_available_workspace(&id, now).await?
+        } else {
+            match self.claim_or_contended(&id, now, true).await? {
+                Ok(incoming) => incoming,
+                Err(holder) => return Ok(Revalidated::Contended { workspace: id, holder }),
+            }
+        };
         let outcome: Result<()> = async {
             PreparedWorkspace::new(incoming.entity.capture()?).map_err(StoreError::workspace)?;
             let to_abandon = self.collect_workspace_abandon_ids(&id).await?;
@@ -1204,11 +1236,8 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             self.refresh().await?;
             self.refresh_switcher().await
         }.await;
-        if let Err(error) = outcome {
-            self.release(&incoming).await;
-            return Err(error);
-        }
-        Ok(incoming)
+        if let Err(error) = outcome { self.release(&incoming).await; return Err(error); }
+        Ok(Revalidated::Adopt { incoming: Box::new(incoming), expected_id: id, expected_generations: Generations::default() })
     }
     pub async fn create_workspace(&self, name: &str, now: u64) -> Result<StoredEntity> {
         validate_name(name.trim())?;

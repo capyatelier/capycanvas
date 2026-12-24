@@ -122,3 +122,87 @@ test('worker-side readImportPayload rejects oversized File handles before callin
   assert.deepEqual(await readImportPayload(valid), okBytes);
   assert.equal(reads,1);
 });
+
+test('createWorkspaceStore broadcasts Released only after release commits and never on abort', async () => {
+  const {createWorkspaceStore}=await import('./workspace-store.js');
+  const previousBC=globalThis.BroadcastChannel, previousNav=globalThis.navigator;
+  const channels=[];
+  class FakeBroadcastChannel {
+    constructor(name) { this.name=name; this.onmessage=null; this.closed=false; channels.push(this); }
+    postMessage(msg) {
+      for (const peer of channels) {
+        if (peer !== this && !peer.closed && peer.name === this.name) peer.onmessage?.({data: msg});
+      }
+    }
+    close() { this.closed=true; }
+  }
+  let mode='commit', finishTx;
+  const fakeIndexedDB={
+    open() {
+      const req={};
+      queueMicrotask(() => {
+        req.result={
+          transaction() {
+            const tx={
+              objectStore() {
+                return {
+                  get() {
+                    const r={};
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  put() {},
+                  delete() {},
+                };
+              },
+              abort() { queueMicrotask(() => tx.onabort?.()); },
+            };
+            queueMicrotask(() => {
+              queueMicrotask(() => {
+                if (mode === 'abort') tx.onabort?.();
+                else if (mode === 'hold') finishTx=() => tx.oncomplete?.();
+                else tx.oncomplete?.();
+              });
+            });
+            return tx;
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+  globalThis.BroadcastChannel=FakeBroadcastChannel;
+  Object.defineProperty(globalThis,'navigator',{value:{locks:{async query(){return {held:[],pending:[]};}}},configurable:true});
+  try {
+    const storeA=createWorkspaceStore((_snap, _req, _pending, _now, _live, _at, compat) => ({
+      response: '{"type":"done"}',
+      snapshot: '{}',
+      compatibility: compat ? {copies:[],remove:[],marker:'v1'} : undefined,
+    }), {indexedDB: fakeIndexedDB});
+    const peerB=new BroadcastChannel('capy-workspace-signals');
+    const receivedByB=[];
+    peerB.onmessage=ev => receivedByB.push(ev.data);
+    const releaseReq=JSON.stringify({type:'release',id:'ws-1',owner:{id:'own-1',epoch:'ep-1'},fence:'7'});
+
+    mode='abort';
+    await assert.rejects(storeA.execute(releaseReq));
+    assert.deepEqual(receivedByB, [], 'aborted release must never broadcast');
+
+    mode='hold';
+    const pendingRelease=storeA.execute(releaseReq);
+    while (!finishTx) await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(receivedByB, [], 'release must not broadcast before transaction commits');
+    finishTx();
+    await pendingRelease;
+    assert.deepEqual(receivedByB, [{type:'released',id:'ws-1',owner:{id:'own-1',epoch:'ep-1'},fence:7}]);
+
+    peerB.close();
+    storeA.close();
+    assert.ok(channels.every(c => c.closed));
+  } finally {
+    globalThis.BroadcastChannel=previousBC;
+    Object.defineProperty(globalThis,'navigator',{value:previousNav,configurable:true});
+  }
+});
