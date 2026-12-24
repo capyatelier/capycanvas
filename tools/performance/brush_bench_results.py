@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from itertools import chain
 from pathlib import Path
 
-from bench_analyze import TIER_RATES, meets, quantile
+from bench_analyze import CLOCK_MS, TIER_RATES, clock_limit, meets, quantile
 from brush_bench_plan import APPLE_PRODUCTS, validate_plan
 
 SCHEMA = "capy-brush-bench/2"
@@ -19,6 +19,7 @@ FILES = ("meta.json", "frames.csv", "samples.csv", "events.jsonl", "done.json")
 NS_MS = 1_000_000
 MAX_SPREAD = .05
 MIN_MOVING_NS = 2_000_000_000
+STALL_MS = 100
 INVALID_EVENTS = {"device_lost", "error", "overflow", "late_callbacks", "input_mismatch",
                   "refusal", "size_mismatch", "forwarded_launch", "host_error", "owner_stalled", "setup", "memory_refusal",
                   "quiet_timeout", "check_timeout", "missing_callbacks", "callback_timeout", "drain_timeout"}
@@ -173,12 +174,12 @@ def meta_issues(meta, done, frames, samples, events):
 
 def sweep_targets(tier, refresh):
     rate = min(TIER_RATES[tier], refresh)
-    budget = 1000 / rate
+    period = 1000 / rate
     return {
-        "fresh_per_s": rate, "gap_p99_ms": round(2 * budget, 1),
-        "first_ink_ms": round(2 * budget), "stalls": 0,
-        "lag_p95_ms": round(3 * budget), "finish_ms": {"low": 250, "mid": 150, "high": 100, "top": 100}[tier],
-        "next_ink_ms": round(2 * budget),
+        "fresh_per_s": rate, "gap_p99_ms": 2 * period,
+        "first_ink_ms": 2 * period, "stalls": 0,
+        "lag_p95_ms": 3 * period, "finish_ms": {"low": 250, "mid": 150, "high": 100, "top": 100}[tier],
+        "next_ink_ms": 2 * period,
     }
 
 
@@ -429,8 +430,8 @@ def late_cause(previous, frame, history, events, budget, refresh, source, timest
 
 def motion_metrics(rows, windows, planned, holds, events, budget, refresh, source, timestamps):
     fresh = [row for row in fresh_updates(rows) if not held_mark(row["ink_through_ns"], holds)]
-    measured = []
-    count = trailing_stalls = 0
+    measured, tails = [], []
+    count = 0
     periods = set() if source == "gpu_done" and fresh else None
     phase = fresh[0]["t_ns"] if periods is not None else None
     gaps, late = [], []
@@ -443,15 +444,14 @@ def motion_metrics(rows, windows, planned, holds, events, budget, refresh, sourc
         count += len(interval)
         if periods is not None:
             periods.update(math.floor((row["t_ns"] - phase) * refresh / 1e9) for row in interval)
-        if end - (interval[-1]["t_ns"] if interval else begin) > 100 * NS_MS:
-            trailing_stalls += 1
+        tails.append((end - (interval[-1]["t_ns"] if interval else begin)) / NS_MS)
         history = [interval[0]["tile_misses"]] if interval and interval[0]["tile_misses"] is not None else []
         previous_rows = ([{"t_ns": begin}] + interval[:-1]) if index and interval else interval[:-1]
         frames = interval if index else interval[1:]
         for previous, frame in zip(previous_rows, frames):
             gap = (frame["t_ns"] - previous["t_ns"]) / NS_MS
             gaps.append(gap)
-            if gap > 2 * budget:
+            if gap > 2 * budget + CLOCK_MS:
                 late.append({"present_id": frame["present_id"], "gap_ms": gap,
                              "cause": late_cause(previous, frame, history, events, budget, refresh, source, timestamps),
                              "gpu_ms": frame["gpu_ms"] if timestamps else None,
@@ -462,7 +462,7 @@ def motion_metrics(rows, windows, planned, holds, events, budget, refresh, sourc
                              "gpu_done_ns": frame["gpu_done_ns"], "shown_ns": frame["shown_ns"]})
             if frame["tile_misses"] is not None:
                 history = (history + [frame["tile_misses"]])[-10:]
-    return len(periods) if periods is not None else count, count, span_seconds(measured), gaps, trailing_stalls, late
+    return len(periods) if periods is not None else count, count, span_seconds(measured), gaps, tails, late
 
 
 def held_mark(mark, holds):
@@ -480,7 +480,7 @@ def measure_contact(samples, rows, done_rows, finals, unpainted_spans, events, r
     rows = limit_to_stroke(rows, samples)
     done_rows = limit_to_stroke(done_rows, samples)
     fresh = fresh_updates(rows)
-    count, completions, duration, gaps, trailing, late = motion_metrics(rows, windows, planned_windows, holds, events, 1000 / rate, refresh, source, timestamps)
+    count, completions, duration, gaps, tails, late = motion_metrics(rows, windows, planned_windows, holds, events, 1000 / rate, refresh, source, timestamps)
     updates = [row for row in done_rows if row["canvas_update"]]
     done_start = updates[0]["t_ns"] if updates else None
     done_windows = [(max(begin, done_start), end) if done_start is not None else (begin, end)
@@ -509,15 +509,21 @@ def measure_contact(samples, rows, done_rows, finals, unpainted_spans, events, r
         "planned_moving_s": span_seconds(planned_windows), "moving_s": duration, "fresh_updates": count,
         "fresh_completions": completions if source == "gpu_done" else None,
         "completed_updates": completed, "completed_moving_s": span_seconds(done_windows), "gaps_ms": gaps,
-        "trailing_stalls": trailing, "lag_ms": lag, "age_ms": age, "first_ink_ms": first_ink,
+        "tails_ms": tails, "lag_ms": lag, "age_ms": age, "first_ink_ms": first_ink,
         "finish_ms": (final["t_ns"] - up) / NS_MS if final else None,
         "next_contact": next_contact, "next_ink_ms": first_ink if next_contact else None,
         "missing_indices": missing, "late": late,
     }
 
 
+def stall_counts(intervals):
+    stalls = sum(interval > STALL_MS + CLOCK_MS for interval in intervals)
+    return stalls, sum(interval > STALL_MS for interval in intervals) - stalls
+
+
 def summarize(contacts, score_rate, limits):
     gaps = [gap for contact in contacts for gap in contact["gaps_ms"]]
+    stalls, boundary_stalls = stall_counts(gaps + [tail for contact in contacts for tail in contact["tails_ms"]])
     lag = [value for contact in contacts for value in contact["lag_ms"]]
     ages = [value for contact in contacts for value in contact["age_ms"]]
     duration = sum(contact["moving_s"] for contact in contacts)
@@ -533,7 +539,7 @@ def summarize(contacts, score_rate, limits):
         "fresh_per_s": fresh / duration if duration else 0 if planned else None,
         "gap_p99_ms": quantile(gaps, .99),
         "first_ink_ms": max((c["first_ink_ms"] for c in contacts if c["first_ink_ms"] is not None), default=None),
-        "stalls": sum(gap > 100 for gap in gaps) + sum(c["trailing_stalls"] for c in contacts),
+        "stalls": stalls,
         "lag_p95_ms": quantile(lag, .95),
         "finish_ms": max((c["finish_ms"] for c in contacts if c["finish_ms"] is not None), default=None),
         "next_ink_ms": max((c["next_ink_ms"] for c in contacts if c["next_ink_ms"] is not None), default=None),
@@ -542,7 +548,7 @@ def summarize(contacts, score_rate, limits):
     for name, value in metric.items():
         if value is None or (not score_rate and name not in ("first_ink_ms", "finish_ms", "next_ink_ms")):
             continue
-        limit = limits[name]
+        limit = clock_limit(name, limits[name])
         higher = name == "fresh_per_s"
         if higher and duration:
             required = duration * limit - len(contacts)
@@ -578,7 +584,7 @@ def summarize(contacts, score_rate, limits):
         "completed_canvas_rate_met": (completed >= completed_duration * limits["fresh_per_s"] - len(contacts)
                                       if score_rate and completed_duration else None),
         "completed_basis": "successful GPU-done canvas_update publications, including genuine refinements",
-        "scheduled_age_p95_ms": quantile(ages, .95), "metrics": metric, "verdicts": verdicts,
+        "scheduled_age_p95_ms": quantile(ages, .95), "metrics": metric, "boundary_stalls": boundary_stalls, "verdicts": verdicts,
         "margins": margins, "margin": margin, "misses": misses, "issues": issues,
         "status": "invalid" if issues else "miss" if False in verdicts.values() else "pass", "stages": dict(stages),
     }

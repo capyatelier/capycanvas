@@ -16,7 +16,7 @@ from bench_analyze import quantile
 from brush_bench_plan import DEEP_NAMES, LADDER_SIZES, brushes, make_plan, read_plan, select_named, write_plan
 from brush_bench_results import (
     FRAME_FLOAT, FRAME_INT, FRAME_TEXT, INVALID_EVENTS, SAMPLE_FLOAT, SAMPLE_INT, SAMPLE_TEXT,
-    late_cause, reduce, ladder_placement, summarize, sweep_targets, motion_metrics,
+    STALL_MS, late_cause, reduce, ladder_placement, summarize, sweep_targets, motion_metrics,
 )
 
 MS = 1_000_000
@@ -141,6 +141,19 @@ class Case:
 
     def result(self):
         return reduce(self.write())["runs"][0]
+
+
+def published(times):
+    return [dict(t_ns=time, ink_through_ns=time, canvas_update=1, tile_misses=0, present_id=i, gpu_ms=None,
+                 owner_ms=0, engine_ms=0, render_cpu_ms=0, phases="", submit_ns=time, handoff_ns=time,
+                 gpu_done_ns=time, shown_ns=time) for i, time in enumerate(times, 1)]
+
+
+def scored_contact(contact, moving_s, updates, **fields):
+    return dict(dict(contact=contact, moving_s=moving_s, completed_moving_s=moving_s, planned_moving_s=6,
+                     fresh_updates=updates, completed_updates=updates, gaps_ms=[], tails_ms=[], lag_ms=[20],
+                     age_ms=[20], first_ink_ms=20, finish_ms=30, next_contact=False, next_ink_ms=None,
+                     missing_indices=[], late=[]), **fields)
 
 
 def normal(tmp_path, **kwargs):
@@ -458,7 +471,7 @@ def test_trailing_stall_counts_even_without_another_fresh_update(tmp_path):
     result = case.result()
     assert result["status"] == "miss"
     assert result["metrics"]["stalls"] >= 1
-    assert result["repeats"][0]["contact_rows"][0]["trailing_stalls"] >= 1
+    assert max(result["repeats"][0]["contact_rows"][0]["tails_ms"]) > 100
 
 
 def test_rework_hold_does_not_join_gaps(tmp_path):
@@ -507,11 +520,8 @@ def test_stage_split_in_reduction(tmp_path):
 def test_t8_gpen_rate_allows_one_frame_per_contact_edge(missing_updates, expected):
     durations = (5.974811001, 5.978826155, 5.981765155)
     counts = (358, 359, 359)
-    contacts = [dict(contact=str(i), moving_s=duration, completed_moving_s=duration,
-                     planned_moving_s=6.0, fresh_updates=count - (missing_updates if i == 0 else 0),
-                     completed_updates=count - (missing_updates if i == 0 else 0), gaps_ms=[16.7],
-                     lag_ms=[20.0], age_ms=[20.0], first_ink_ms=25.198231, finish_ms=249.801307,
-                     next_contact=False, next_ink_ms=None, trailing_stalls=0, missing_indices=[], late=[])
+    contacts = [scored_contact(str(i), duration, count - (missing_updates if i == 0 else 0), gaps_ms=[16.7],
+                               first_ink_ms=25.198231, finish_ms=249.801307)
                 for i, (duration, count) in enumerate(zip(durations, counts))]
     limits = sweep_targets("low", 59.99999880000002)
     result = summarize(contacts, True, limits)
@@ -532,13 +542,9 @@ def test_tcl_gpu_done_bins_the_captured_completion_windows_at_refresh():
     for index, (record, expected) in enumerate(zip(fixture["contacts"], (356, 355, 355))):
         start = (index + 1) * 20 * SECOND + 123456789
         end = start + record["duration_ns"]
-        rows = [dict(t_ns=start + offset, ink_through_ns=start + offset, canvas_update=1,
-                     tile_misses=0, present_id=i, gpu_ms=None, owner_ms=0, engine_ms=0,
-                     render_cpu_ms=0, phases="", submit_ns=start + offset, handoff_ns=start + offset,
-                     gpu_done_ns=start + offset, shown_ns=start + offset)
-                for i, offset in enumerate(record["completion_offsets_ns"], 1)]
+        rows = published(start + offset for offset in record["completion_offsets_ns"])
         windows = [(start, end)]
-        binned, raw, duration, gaps, stalls, _ = motion_metrics(
+        binned, raw, duration, gaps, tails, _ = motion_metrics(
             rows, windows, windows, [], [], 1000 / refresh, refresh, "gpu_done", False)
         shown, shown_raw, shown_duration, shown_gaps, _, _ = motion_metrics(
             rows, windows, windows, [], [], 1000 / refresh, refresh, "shown", False)
@@ -547,17 +553,31 @@ def test_tcl_gpu_done_bins_the_captured_completion_windows_at_refresh():
         assert raw == shown == shown_raw == len(record["completion_offsets_ns"])
         assert duration == shown_duration == record["duration_ns"] / 1e9
         assert gaps == shown_gaps
-        contacts.append(dict(contact=str(index), moving_s=duration, completed_moving_s=duration,
-                             planned_moving_s=6, fresh_updates=binned, fresh_completions=raw,
-                             completed_updates=raw, gaps_ms=gaps, lag_ms=[20], age_ms=[20],
-                             first_ink_ms=20, finish_ms=30, next_contact=False, next_ink_ms=None,
-                             trailing_stalls=stalls, missing_indices=[], late=[]))
+        contacts.append(scored_contact(str(index), duration, binned, fresh_completions=raw, completed_updates=raw,
+                                       gaps_ms=gaps, tails_ms=tails))
     result = summarize(contacts, True, sweep_targets("low", refresh))
     assert result["fresh_updates"] == 1066
     assert result["metrics"]["fresh_per_s"] == pytest.approx(1066 / result["moving_s"])
     assert result["completions_per_s"] == pytest.approx(2153 / result["moving_s"])
     assert result["metrics"]["fresh_per_s"] < 60 < result["completions_per_s"]
     assert result["verdicts"]["fresh_per_s"] is False
+
+
+@pytest.mark.parametrize("periods,step_ns", [(2, 22_222_400), (3, 33_333_250)])
+def test_display_paced_budgets_and_stalls_allow_one_clock_microsecond(periods, step_ns):
+    refresh = 90.00023
+    start = 10 * SECOND
+    rows = published(start + i * step_ns for i in range(200))
+    windows = [(start, rows[-1]["t_ns"] + STALL_MS * MS + 1)]
+    count, _, moving, gaps, tails, late = motion_metrics(rows, windows, windows, [], [], 1000 / refresh, refresh, "shown", False)
+    contact = scored_contact("0", moving, count, gaps_ms=gaps + [STALL_MS + .0000005], tails_ms=tails,
+                             lag_ms=[33.3337], first_ink_ms=22.2224, late=late)
+    result = summarize([contact], True, sweep_targets("top", refresh))
+    assert result["metrics"]["gap_p99_ms"] == pytest.approx(step_ns / MS)
+    assert result["verdicts"]["gap_p99_ms"] is (periods == 2)
+    assert bool(result["stages"]) is (periods == 3)
+    assert result["verdicts"]["lag_p95_ms"] and result["verdicts"]["first_ink_ms"]
+    assert (result["metrics"]["stalls"], result["boundary_stalls"], result["verdicts"]["stalls"]) == (0, 2, True)
 
 
 def test_gpu_done_report_shows_binned_and_raw_rates(tmp_path):

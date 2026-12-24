@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 
 TRIM_NS = 100_000_000
+CLOCK_MS = .001
 PRESENTED_WITHIN_NS = 2_000_000_000
 LOW_MEMORY_KIB = 1 << 20
 COMPOSITE_LEVELS = 8
@@ -183,12 +184,17 @@ def meets(value, limit, higher):
     return value >= limit if higher else value <= limit
 
 
+def clock_limit(name, limit):
+    return limit + CLOCK_MS if limit is not None and name.endswith("_ms") else limit
+
+
 def judge(step_id, name, base, new, noise, rate, period):
     if base["value"] is None or new["value"] is None:
         return None, None
     delta = new["value"] - base["value"]
     few = one_shot(step_id, name) and min(base["n"], new["n"]) <= 2
     higher, limit, _, threshold = rule(step_id, name, base["value"], few, rate, period)
+    limit = clock_limit(name, limit)
     percent = 100 * delta / base["value"] if base["value"] else None
     crossed = limit is not None and meets(base["value"], limit, higher) != meets(new["value"], limit, higher)
     if delta == 0 or not crossed and abs(delta) < threshold:
@@ -209,7 +215,7 @@ def compare(step_id, name, by_version, versions, rate, period):
     higher, _, target, _ = rule(step_id, name, 0, False, rate, period)
     base = results.get(versions[0])
     for version, result in results.items():
-        result["status"] = "n/a" if target is None or result["value"] is None else "met" if meets(result["value"], target, higher) else "miss"
+        result["status"] = "n/a" if target is None or result["value"] is None else "met" if meets(result["value"], clock_limit(name, target), higher) else "miss"
         if base is not None and result is not base:
             result["delta_pct"], result["flag"] = judge(step_id, name, base, result, noise, rate, period)
     kind = next(iter(by_version.values()))["kind"]

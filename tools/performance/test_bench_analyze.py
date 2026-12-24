@@ -59,6 +59,11 @@ class AnalyzeTests(unittest.TestCase):
         self.assertAlmostEqual(self.metric(summary, "nav.pan", "fps")["value"], 100 / 1.06)
         self.assertEqual(self.metric(summary, "nav.pan", "gap_p99_ms")["value"], 40)
 
+    def test_two_frame_gaps_meet_the_budget_to_clock_precision(self):
+        summary = self.analyze({"a": [motion_pass([22.2224] * 100)], "b": [motion_pass([33.3333] * 100)]}, "movinkpad11")
+        self.assertEqual([self.metric(summary, "nav.pan", "gap_p99_ms", version, "movinkpad11")["status"] for version in "ab"],
+                         ["met", "miss"])
+
     def test_edges_are_trimmed_and_windows_never_join(self):
         frames = [{"t_ns": t * 10 * MS, "surface": "canvas"} for t in range(301)]
         frames += [{"t_ns": 500 * MS + 5 * MS, "surface": "window"}]
