@@ -3115,8 +3115,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(change)
     }
-    pub(crate) fn close_phone_sheet_for_tool_change(&mut self) -> u32 {
-        if self.state.phone.sheet != Some(PhoneSheetKind::SettingsBar) {
+    pub(crate) fn close_phone_sheet_on_selection(&mut self) -> u32 {
+        let close = self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar)
+            || self.state.customization.drawer.as_ref().is_some_and(ContentDrawer::closes_on_selection);
+        if !close {
             return 0;
         }
         self.close_phone_sheets_except(None)
@@ -4873,7 +4875,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (DOCUMENT, false)
             }
             UiAction::Effect { action: EffectAction::TryFilter { effect } } => {
-                (self.pick_filter_trial(effect)?, true)
+                let regions = self.pick_filter_trial(effect)?;
+                let closed = self.close_phone_sheet_on_selection();
+                (regions | closed, true)
             }
             UiAction::Effect { action: EffectAction::TrialScope { serial, scope } } => {
                 (self.set_filter_trial_scope(serial, scope)?, true)
@@ -5389,7 +5393,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             action @ (UiAction::SelectBrush { id } | UiAction::SelectEraserBrush { id }) => {
                 let resolved_id = if self.tools.exists(id) { id } else { self.state.library_faces.fallback_brush(id).unwrap_or(id) };
                 self.select_brush_for_painting(resolved_id, matches!(action, UiAction::SelectEraserBrush { .. }))?;
-                let closed = self.close_phone_sheet_for_tool_change();
+                let closed = self.close_phone_sheet_on_selection();
                 (BRUSH | closed, false)
             }
             UiAction::BrushSettings { action } => return self.brush_settings_action(action),
@@ -7298,7 +7302,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection => {
                 self.state.settings.vector_eraser = vector_eraser(command).unwrap_or_default();
                 self.refresh_tools();
-                let closed = self.close_phone_sheet_for_tool_change();
+                let closed = self.close_phone_sheet_on_selection();
                 Ok((SETTINGS | BRUSH | COMMANDS | closed, false))
             }
             CommandId::WarpSplitVertical | CommandId::WarpSplitHorizontal | CommandId::WarpSplitCross | CommandId::WarpSelectPoints | CommandId::WarpResetGrid => {

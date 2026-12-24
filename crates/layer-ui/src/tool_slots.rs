@@ -1583,6 +1583,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn slot_drawer_matches(&self) -> bool {
         let fixed = self.state.workspace.layout.fixed_settings();
         self.state.customization.drawer.as_ref().is_some_and(|d| {
+            if d.closes_on_selection() {
+                return false;
+            }
             if let Some(picker) = d.picker {
                 return match picker {
                     DrawerPicker::Brush { family } => ToolControlGroup::for_brush_family(family).active(&self.state),

@@ -2886,5 +2886,103 @@ fn phone_brush_eraser_blender_and_tool_pickers_stay_open_on_selection() {
     }
 }
 
+#[test]
+fn phone_filter_selection_closes_filters_drawer_and_keeps_trial_while_pickers_and_desktop_stay_open() {
+    let phone_sheet = DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Sheet };
+    let phone_tool = DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(1) };
+    assert!(ContentDrawer::for_picker(DrawerPicker::Filters, phone_sheet).closes_on_selection());
+    assert!(ContentDrawer::for_picker(DrawerPicker::Filters, phone_tool).closes_on_selection());
+    assert!(ContentDrawer::for_control_in(ToolbarControl::Panel { panel: Panel::Adjustments }, phone_sheet, false).unwrap().closes_on_selection());
+    for picker in [
+        DrawerPicker::Brush { family: BrushSetFamily::Drawing },
+        DrawerPicker::Brush { family: BrushSetFamily::Eraser },
+        DrawerPicker::Brush { family: BrushSetFamily::Sculpt },
+        DrawerPicker::FillAndShape,
+        DrawerPicker::Select,
+    ] {
+        assert!(!ContentDrawer::for_picker(picker, phone_sheet).closes_on_selection(), "{picker:?} stays open on selection");
+        assert!(!ContentDrawer::for_picker(picker, phone_tool).closes_on_selection(), "{picker:?} stays open on selection");
+    }
+    assert!(!ContentDrawer::for_picker(DrawerPicker::Filters, DrawerAnchor::Header { id: 1 }).closes_on_selection());
+    assert!(!ContentDrawer::for_control_in(ToolbarControl::Panel { panel: Panel::Layers }, phone_sheet, false).unwrap().closes_on_selection());
+
+    for platform in [Platform::Android, Platform::Web] {
+        for (label, preset, open) in [
+            ("sketch-picker", WorkspacePreset::Painter, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }),
+            ("paint-panel", WorkspacePreset::Illustrator, UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Adjustments } }),
+        ] {
+            let mut s = phone_session_for(platform, preset, [411, 891]);
+            s.dispatch(open.clone()).unwrap();
+            assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters), "{platform:?} {label}: drawer opened");
+            assert_eq!(s.state.active_phone_sheet(), Some(PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet)));
+
+            let before_layers = s.engine.document().scene().order().len();
+            s.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "vignette".into() } }).unwrap();
+            assert!(s.state.customization.drawer.is_none(), "{platform:?} {label}: picking filter closes phone Filters drawer");
+            assert_eq!(s.state.active_phone_sheet(), None, "{platform:?} {label}: no phone sheet left open");
+            assert!(s.state.brush_settings.is_none(), "{platform:?} {label}: anchored picker view cleared");
+            assert!(s.has_filter_trial(), "{platform:?} {label}: filter trial stays active");
+            assert!(s.state.settings_bar.is_some(), "{platform:?} {label}: filter settings bar shows on canvas");
+            assert!(s.filter_handle_overlay().is_some(), "{platform:?} {label}: vignette on-canvas handle visible");
+
+            s.dispatch(open.clone()).unwrap();
+            assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+            s.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+            assert!(s.state.customization.drawer.is_none(), "{platform:?} {label}: switching filter closes phone Filters drawer again");
+            assert!(s.has_filter_trial());
+
+            let serial = s.filter_trial.as_ref().unwrap().serial;
+            s.dispatch(UiAction::Effect { action: crate::EffectAction::ApplyTrial { serial } }).unwrap();
+            assert!(!s.has_filter_trial());
+            assert_eq!(s.engine.document().scene().order().len(), before_layers + 1);
+        }
+
+        let mut photo = phone_session_for(platform, WorkspacePreset::Photographer, [411, 891]);
+        let filters_tile = photo
+            .state
+            .effective_phone_grid()
+            .tiles
+            .iter()
+            .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Adjustments }))
+            .expect("Photo grid Adjustments tile")
+            .id;
+        photo.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: filters_tile } }).unwrap();
+        assert_eq!(photo.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+        photo.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+        assert!(photo.state.customization.drawer.is_none(), "{platform:?} photo tile: picking filter closes Filters drawer");
+        assert!(photo.has_filter_trial() && photo.state.settings_bar.is_some());
+    }
+
+    let mut desktop = session(Platform::Gtk);
+    adopt_preset(&mut desktop, WorkspacePreset::Painter);
+    desktop.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+    let adj_header_id = desktop
+        .state
+        .workspace
+        .layout
+        .header
+        .entries()
+        .find(|e| e.item == crate::HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Adjustments } })
+        .expect("desktop header Adjustments item")
+        .id;
+    desktop.dispatch(UiAction::MeasureHeader {
+        height: 60.0,
+        items: vec![crate::HeaderItemBounds {
+            id: adj_header_id,
+            bounds: crate::Bounds { x: 80.0, y: 0.0, width: 40.0, height: 60.0 },
+        }],
+        menu: None,
+    }).unwrap();
+    desktop.dispatch(UiAction::ActivateHeaderItem { id: adj_header_id }).unwrap();
+    assert_eq!(desktop.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+    desktop.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "vignette".into() } }).unwrap();
+    assert_eq!(
+        desktop.state.customization.drawer.as_ref().and_then(|d| d.picker),
+        Some(DrawerPicker::Filters),
+        "desktop Sketch Filters drawer must stay open on filter selection",
+    );
+    assert!(desktop.has_filter_trial());
+}
+
 
 include!("phone_restore_tests.rs");

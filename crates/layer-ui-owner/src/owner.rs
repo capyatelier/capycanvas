@@ -16905,6 +16905,9 @@ mod tests {
             assert!(h.shared.ui.presented_hits().regions.edge_candidate().is_some(), "web={web_batch}: Filters picker opening frame must publish edge");
             h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } });
             h.present_next();
+            assert!(h.owner.session().has_filter_trial() && !h.drawer_open(), "web={web_batch}: picking filter closes Filters drawer");
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+            h.present_next();
             assert!(h.owner.session().has_filter_trial() && h.drawer_open());
             let fsheet = h.shared.ui.presented_hits().regions.edge_candidate().expect("Filters edge").sheet_rect;
             let fstrip = [48.0, fsheet.y - 12.0];
@@ -17297,6 +17300,9 @@ mod tests {
             assert!(h.shared.ui.presented_hits().regions.edge_candidate().is_some(), "Filters picker opening frame must publish edge");
             h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "vignette".into() } });
             h.present_next();
+            assert!(h.owner.session().has_filter_trial() && !h.drawer_open());
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+            h.present_next();
             assert!(h.owner.session().has_filter_trial() && h.drawer_open());
             let hits = h.shared.ui.presented_hits();
             let cand = hits.regions.edge_candidate().expect("vignette Filters edge");
@@ -17602,6 +17608,9 @@ mod tests {
             h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
             h.present_next();
             h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } });
+            h.present_next();
+            assert!(h.owner.session().has_filter_trial() && !h.drawer_open(), "web={web_batch}: picking filter closes Filters drawer");
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
             h.present_next();
             assert!(h.owner.session().has_filter_trial() && h.drawer_open(), "web={web_batch}: Filters trial open");
 

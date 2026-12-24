@@ -7578,6 +7578,8 @@ fn phone_filters_thumbnails_end_at_11px_padding_while_brushes_and_tablet_stay_un
             }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("first Filter row");
             let acts = h.tap(PhoneHarness::center(first_row));
             h.apply(acts);
+            assert!(h.snap.customization.drawer.is_none(), "{name} dark={dark}: tapping filter closes Filters drawer");
+            h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
             let built_sel = h.frame();
             let sel_strip = built_sel.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
                 DrawCmd::Image { texture_id, rect, clip, .. }
@@ -13544,5 +13546,69 @@ fn phone_landscape_command_search_uses_compact_result_rows_while_portrait_deskto
             assert_eq!(rows[0].height, compact_h, "{kind} dark={dark}: desktop/tablet row height unchanged");
             assert_eq!(selected_radius(&built, rows[0]), Some(compact_r), "{kind} dark={dark}: desktop/tablet row radius unchanged");
         }
+    }
+}
+
+#[test]
+fn phone_tapping_filter_row_closes_drawer_and_exposes_canvas_accept_and_cancel_controls() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::DrawerPicker;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let a11y_rect = |host: &WorkspaceHost, author_id: &str| {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.iter().find_map(|(_, n)| {
+            (n.author_id() == Some(author_id))
+                .then(|| n.bounds())
+                .flatten()
+                .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        })
+    };
+
+    for (label, viewport, dark) in [
+        ("portrait-light", [390.0, 844.0], false),
+        ("portrait-dark", [390.0, 844.0], true),
+        ("landscape-light", [844.0, 390.0], false),
+    ] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.dark = dark;
+        h.host.set_accessibility_active(true);
+        let before_layers = h.session.state().layers.len();
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+        let _ = h.frame();
+        assert_eq!(h.snap.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+
+        let filter_row = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |p| match p {
+                crate::overlays::OverlayPart::Form(FormPart {
+                    item: DialogItem::Brush(BrushItem::Library(LibraryItem::FilterRow(_))),
+                    target: FormTarget::Activate,
+                }) => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("visible filter row hit rect");
+
+        let acts = h.tap(PhoneHarness::center(filter_row));
+        assert!(
+            acts.iter().any(|a| matches!(a, UiAction::Effect { action: layer_ui::EffectAction::TryFilter { .. } })),
+            "{label}: tapping filter row emits TryFilter: {acts:?}",
+        );
+        h.apply(acts);
+        let _ = h.frame();
+        assert!(h.snap.customization.drawer.is_none(), "{label}: tapping filter closes Filters drawer");
+        assert_eq!(h.snap.active_phone_sheet, None, "{label}: no sheet left open");
+        assert!(h.session.has_filter_trial(), "{label}: filter trial stays active");
+
+        let apply_r = a11y_rect(&h.host, "settings-bar-filter-apply").expect("canvas Accept button visible");
+        let cancel_r = a11y_rect(&h.host, "settings-bar-filter-cancel").expect("canvas Cancel button visible");
+        assert!(!apply_r.is_empty() && !cancel_r.is_empty(), "{label}: Accept and Cancel controls have non-empty bounds");
+
+        let accept_acts = h.tap(PhoneHarness::center(apply_r));
+        h.apply(accept_acts);
+        let _ = h.frame();
+        assert!(!h.session.has_filter_trial(), "{label}: tapping Accept on canvas commits trial");
+        assert_eq!(h.session.state().layers.len(), before_layers + 1, "{label}: filter committed on canvas");
     }
 }

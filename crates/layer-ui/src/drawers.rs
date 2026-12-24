@@ -936,6 +936,11 @@ impl ContentDrawer {
     pub fn is_color(&self) -> bool {
         self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Color | Panel::Palettes))
     }
+    pub fn closes_on_selection(&self) -> bool {
+        matches!(self.anchor, DrawerAnchor::Phone { .. })
+            && (self.picker == Some(DrawerPicker::Filters)
+                || self.columns.iter().flatten().any(|&panel| panel == Panel::Adjustments))
+    }
     pub fn uses_phone_list_scale(&self) -> bool {
         self.is_picker()
             || self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Adjustments | Panel::FilterTypes | Panel::Layers))

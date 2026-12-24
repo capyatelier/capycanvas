@@ -1173,11 +1173,15 @@ fn filters_picker_clearance_outside_contact_and_phone_orientations() {
         let d0 = p.state.customization.drawer.as_ref().unwrap()
             .placement_in(&phone_input(&p), vp, &[600.], None).unwrap();
         try_filter(&mut p, "gaussian_blur");
+        assert!(p.state.customization.drawer.is_none(), "vp={vp:?}: 1-row pick closes phone Filters drawer");
+        p.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
         let d1 = p.state.customization.drawer.as_ref().unwrap()
             .placement_in(&phone_input(&p), vp, &[600.], None).unwrap();
         assert_eq!(d0.bounds, d1.bounds, "vp={vp:?}: drawer does not jump after 1-row pick");
         for effect in ["hue_saturation", "levels", "curves"] {
             try_filter(&mut p, effect);
+            assert!(p.state.customization.drawer.is_none(), "vp={vp:?} {effect}: 2-row pick closes phone Filters drawer");
+            p.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
             let d2 = p.state.customization.drawer.as_ref().unwrap()
                 .placement_in(&phone_input(&p), vp, &[600.], None).unwrap();
             assert_eq!(d0.bounds, d2.bounds, "vp={vp:?} {effect}: drawer does not jump after 2-row pick");
