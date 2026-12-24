@@ -117,8 +117,6 @@ impl Frame {
             && self.inspect_mask == packet.inspect_mask
             && self.scope == packet.scene.scope().cloned().unwrap_or_default()
             && self.same_preview_inputs(packet)
-            && packet.dab_batches.iter().all(|batch|
-                dry_material::dry_flow(&batch.style) && pointwise(&batch.style))
             && self.same_evaluation(packet)
             && self
                 .scene

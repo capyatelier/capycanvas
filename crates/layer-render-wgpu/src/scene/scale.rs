@@ -305,6 +305,7 @@ pub(crate) struct Cache {
     outshone: Option<u64>,
     samples_next: bool,
     contact: bool,
+    previewed: bool,
     gesture: Option<contact::Contact>,
     stroked: Option<Arc<SignatureFrame>>,
     presented: pages::Accuracy,
@@ -845,7 +846,7 @@ impl Cache {
             geometry,
             layer_count: layers,
             overview, preparing: Vec::new(), declaring: false, distant: false, exact_tile: None,
-            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, neighbour: None, standing: None, parked_scene: None, complete: false, outshone: None, samples_next: true, contact: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
+            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, neighbour: None, standing: None, parked_scene: None, complete: false, outshone: None, samples_next: true, contact: false, previewed: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
             streaming: Default::default(), pivot_waiting: None, pivot_refusal: None, reduction_wait: None, pivot_pending: false, pivot_edit: None, pointer: None, underived: Default::default(), unabsorbed: Default::default(), cohort: Default::default(),
             paired: Vec::new(), pairing: Default::default(), staged: Vec::new(),
         }
@@ -1306,7 +1307,8 @@ impl Cache {
         if holding && reached.is_none() {
             self.end_held_frame(r,packet)?;self.end_contact(encoder);self.commit_window(r,encoder)?;
         }
-        self.contact=stroking;
+        self.contact=packet.dab_batches.iter().any(|batch|!crate::preview_batch(batch));
+        self.previewed=stroking && !self.contact;
         if self.pixels.root().is_some_and(|image|image.texture.format()!=self.precision.format()) {self.end_held_frame(r,packet)?;}
         if let Err(refusal)=self.ensure_window(r,scene,encoder) {
             if refusal.waiting().is_none_or(crate::residency::Batch::settled) {self.release_stand_in();}

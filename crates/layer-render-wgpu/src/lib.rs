@@ -4002,7 +4002,7 @@ impl WgpuRasterizer {
     }
     fn holds_motion(&self)->bool {self.moving_layer.is_some() || self.transform_preview.as_ref().is_some_and(|preview|preview.moving)}
     pub(crate) fn idle_frame_settles(&self)->bool {
-        !self.holds_motion() && self.artwork_frame.as_ref().is_none_or(|frame|!animates(frame.scene.view()))
+        !self.holds_motion() && !self.stamp.has_preview() && self.artwork_frame.as_ref().is_none_or(|frame|frame.previews.is_empty() && !animates(frame.scene.view()))
     }
     fn preparation_can_wake(&self)->bool {
         #[cfg(not(target_arch="wasm32"))] {self.preparation_wake.is_some()}
@@ -5242,8 +5242,7 @@ impl WgpuRasterizer {
         let same_artwork = !self.stamp.has_preview()
             && !stamp_display_dirty
             && self.artwork_frame.as_ref().is_some_and(|frame| frame.same_artwork(packet));
-        let same_preview = self.preview_producer.as_ref().is_some_and(submission::Submission::submitted)
-            && !stamp_display_dirty
+        let same_preview = !stamp_display_dirty
             && packet.commit_rasters
             && !packet.reset_layers
             && packet.restore_rasters.is_empty()
@@ -5252,7 +5251,10 @@ impl WgpuRasterizer {
                 .artwork_frame
                 .as_ref()
                 .is_some_and(|frame| frame.same_preview(packet));
-        let same_frame = same_artwork || same_preview;
+        let reusable_preview = same_preview
+            && self.preview_producer.as_ref().is_some_and(submission::Submission::submitted)
+            && packet.dab_batches.iter().all(|batch| dry_material::dry_flow(&batch.style) && pointwise(&batch.style));
+        let same_frame = same_artwork || reusable_preview;
         let unchanged = !preview_changed
             && !motion_changed
             && !prepared_changed
@@ -5493,7 +5495,7 @@ impl WgpuRasterizer {
             .min(preview_level_cap);
         preview_contribution &= preview_level>0 || native_dry_preview;
         if !preview_contribution && new_preview_from_persistent {new_preview_requires_base=true;}
-        let mut reuse_preview = same_preview
+        let mut reuse_preview = reusable_preview
             && !reset
             && !display_rebuilt
             && !blending_changed
@@ -6226,7 +6228,7 @@ impl WgpuRasterizer {
         }
         let mut navigator = std::mem::take(&mut self.navigator);
         let navigator_revision = navigator.revision;
-        let result = navigator.refresh(self, packet, !dirty.is_empty() || animated || preview_changed || motion_changed || !same_frame, &mut encoder, &mut work);
+        let result = navigator.refresh(self, packet, !dirty.is_empty() || animated || preview_changed || motion_changed || !(same_artwork || same_preview), &mut encoder, &mut work);
         self.navigator = navigator;
         result?;
         if let Some(transforms)=&mut self.transforms {transforms.finish_frame();}
