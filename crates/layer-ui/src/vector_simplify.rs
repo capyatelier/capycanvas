@@ -185,7 +185,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return 0;
         }
         draft.unpublished = None;
-        regions::BRUSH
+        regions::DOCUMENT | regions::BRUSH
     }
 
     pub(super) fn close_simplify_paths(&mut self) -> Option<SimplifyDraft> {

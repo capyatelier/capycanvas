@@ -204,7 +204,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return 0;
         }
         draft.unpublished = None;
-        regions::BRUSH
+        regions::DOCUMENT | regions::BRUSH
     }
 
     fn close_frequency_separation(&mut self) -> Option<SeparationDraft> {

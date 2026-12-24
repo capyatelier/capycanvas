@@ -14773,6 +14773,90 @@ fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() 
 }
 
 #[test]
+fn preview_dialog_slider_does_not_snap_back_on_release_before_document_settles() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [1200.0, 900.0];
+    let slider_node = |host: &mut WorkspaceHost| {
+        let tree = host.build_accessibility_tree();
+        let node = dialog_node(D::Radius, T::Slider);
+        let (_, data) = tree.nodes.iter().find(|(n, _)| *n == node).expect("radius slider");
+        (data.bounds().expect("slider bounds"), data.numeric_value().expect("slider value"))
+    };
+
+    for command in [CommandId::GrowSelection, CommandId::FrequencySeparation] {
+        let mut session = test_session();
+        if command == CommandId::GrowSelection {
+            session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+        }
+        session.dispatch(UiAction::Invoke { command }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 0);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(viewport, 1.0, Some(true), 0);
+
+        let (bounds, initial) = slider_node(&mut host);
+        let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+        let x0 = (bounds.x0 + bounds.width() * 0.2) as f32;
+        let x1 = (bounds.x0 + bounds.width() * 0.7) as f32;
+        let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [x0, y], viewport, 1_000_000).into_ui_actions().collect();
+        actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [x1, y], viewport, 2_000_000).into_ui_actions());
+        actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [x1, y], viewport, 3_000_000).into_ui_actions());
+        let release_seq = host.peek_action_seq().saturating_sub(1);
+        assert!(release_seq > snap.document_acked_action_seq, "{command:?}: release must allocate a new action seq");
+        assert!(!actions.is_empty(), "{command:?}: drag must emit radius actions");
+
+        let mut merged = UiChange::default();
+        for action in actions {
+            merged = merged.merged(session.dispatch(action).unwrap());
+        }
+        assert_eq!(merged.regions, 0, "{command:?}: preview value change defers document publication");
+
+        let dragged = if command == CommandId::GrowSelection {
+            session.state().layer_tools.selection_resize.as_ref().unwrap().radius
+        } else {
+            session.state().layer_tools.frequency_separation.as_ref().unwrap().radius
+        };
+        assert!((f64::from(dragged) - initial).abs() > 1.0, "{command:?}: drag must change radius ({dragged} vs {initial})");
+
+        // Publish a regions==0 ack snapshot matching SessionOwner behavior before settle.
+        snap = Arc::new(snap.publish_session(&mut session, merged, release_seq));
+        assert_eq!(snap.acked_action_seq, release_seq);
+        assert!(snap.document_acked_action_seq < release_seq);
+        host.update_snapshot(snap.clone(), 4_000_000);
+        host.build_scene(viewport, 1.0, Some(true), 4_000_000);
+        let (_, shown_after_ack) = slider_node(&mut host);
+        assert!(
+            (shown_after_ack - f64::from(dragged)).abs() < 0.01,
+            "{command:?}: slider snapped back after ack before document settled ({shown_after_ack} != {dragged}, initial={initial})"
+        );
+
+        // Settle and verify document_acked_action_seq advances and the slider stays at dragged.
+        let settled = if command == CommandId::FrequencySeparation {
+            let _ = session.frame(5_000_000, 5_000_000).unwrap();
+            let settled = session.frame(5_000_000 + 250_000_000, 5_000_000 + 250_000_000).unwrap();
+            assert_ne!(settled.regions & regions::DOCUMENT, 0, "FrequencySeparation settle must publish DOCUMENT");
+            settled
+        } else {
+            UiChange { revision: session.state().revision, regions: regions::DOCUMENT, ..Default::default() }
+        };
+        snap = Arc::new(snap.publish_session(&mut session, settled, release_seq));
+        assert!(snap.document_acked_action_seq >= release_seq);
+        let published = if command == CommandId::GrowSelection {
+            snap.document.layer_tools.selection_resize.as_ref().unwrap().radius
+        } else {
+            snap.document.layer_tools.frequency_separation.as_ref().unwrap().radius
+        };
+        assert_eq!(published, dragged);
+        host.update_snapshot(snap.clone(), 260_000_000);
+        host.build_scene(viewport, 1.0, Some(true), 260_000_000);
+        let (_, shown_after_settle) = slider_node(&mut host);
+        assert!((shown_after_settle - f64::from(dragged)).abs() < 0.01);
+    }
+}
+
+#[test]
 fn sketch_drawer_category_taps_replace_the_mounted_brushes_without_reopening() {
     use layer_ui::ToolGroup;
     let viewport = [1180., 820.];
