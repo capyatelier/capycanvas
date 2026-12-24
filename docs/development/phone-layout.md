@@ -175,7 +175,11 @@ is no bridge joining a tile to its sheet.
   physical screen edge it touches so a thin band of canvas remains visible.
   Outer corners adjacent to rounded display corners follow them inset by 8 px;
   inner corners use the standard surface squircle radius. Content inside is
-  padded by safe-area insets (home indicator, notch).
+  padded by side and notch insets. At the bottom, scrolled content runs under
+  the home indicator and gesture area to 4 px above the sheet edge
+  (`PhoneSheetLayout::bottom_scroll_margin`), passing under the corner curve;
+  the end of the scroll keeps the last row clear of both. Pinned footers,
+  alert buttons and other content that doesn't scroll stay above the inset.
 - **Sizes and stops.**
   - Ordinary sheets open to `min(floor(H / 2), W)` in portrait and
     `min(floor(W / 2), H)` in landscape.

@@ -597,14 +597,14 @@ impl SettingsBarPopover {
         let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, height);
         Self {
             outline: surface.outline,
-            ..Self::paint_in(ctx, theme, surface.content, 10.0, 8.0, 10.0, title, reset_label, count, options)
+            ..Self::paint_in(ctx, theme, surface.content, 10.0, 8.0, [10.0; 2], title, reset_label, count, options)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn paint_in<T, O>(
         ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, c: Rect,
-        pad_x: f32, list_pad_x: f32, pad_y: f32,
+        pad_x: f32, list_pad_x: f32, [pad_y, pad_bottom]: [f32; 2],
         title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions<'_>,
     ) -> Self {
         let m = &theme.metrics;
@@ -621,7 +621,7 @@ impl SettingsBarPopover {
         let heading = Rect::new(c.x + pad_x, c.y + pad_y + (header_h - m.typography.header.line_height) * 0.5, (reset.x - m.spacing.sm - (c.x + pad_x)).max(0.0), m.typography.header.line_height);
         paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
         let body_y = c.y + pad_y + header_h + m.spacing.md;
-        let list = Rect::new(c.x + list_pad_x, body_y, (c.width - list_pad_x * 2.0).max(0.0), (c.max_y() - body_y - pad_y).max(0.0));
+        let list = Rect::new(c.x + list_pad_x, body_y, (c.width - list_pad_x * 2.0).max(0.0), (c.max_y() - body_y - pad_bottom).max(0.0));
         let mut cursor_y = list.y + content_height;
         let divider = has_section.then(|| {
             let div_y = cursor_y + m.spacing.md;

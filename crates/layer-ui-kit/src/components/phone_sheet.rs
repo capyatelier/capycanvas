@@ -129,6 +129,7 @@ pub struct EdgeSheetSample {
     pub show_grip: bool,
     pub closed_travel: f32,
     pub offset: [f32; 2],
+    bottom_clearance: f32,
     effective_padding: [f32; 4],
     footer_height: f32,
     open_frame_size: [f32; 2],
@@ -171,13 +172,21 @@ impl EdgeSheetSample {
         self.footer_height
     }
 
+    pub fn end_inset(&self) -> f32 {
+        if self.footer_height > 0.0 { 0.0 } else { (self.bottom_clearance - self.effective_padding[3]).max(0.0) }
+    }
+
+    pub fn fixed_content_rect(&self) -> Rect {
+        Rect { height: (self.content_rect.height - self.end_inset()).max(0.0), ..self.content_rect }
+    }
+
     pub fn scroll_bottom_extra(&self, content: Rect, theme: &CapyTheme) -> [f32; 2] {
         let pad = theme.metrics.drawer.padding;
         let row_r = theme.metrics.drawer.row_radius;
         let margin = (self.open_rect.max_y() - content.max_y()).max(0.0);
         [
-            (self.outer_radii.0[3] - row_r - margin - pad).max(0.0),
-            (self.outer_radii.0[2] - row_r - margin - pad).max(0.0),
+            (self.outer_radii.0[3] - row_r - margin - pad).max(self.end_inset()),
+            (self.outer_radii.0[2] - row_r - margin - pad).max(self.end_inset()),
         ]
     }
 
@@ -330,7 +339,7 @@ impl EdgeSheetSample {
         };
 
         let show_grip = show_grip && !full_page;
-        let effective_padding = Self::body_padding(policy, frame_rect);
+        let (effective_padding, pad_b) = Self::body_padding(policy, frame_rect);
         let surface_rect = frame_rect.translate(offset[0], offset[1]);
         let visible_rect = surface_rect.intersect(Rect::from_size(viewport));
         let (grip_rect, grip_hit) = if show_grip && !surface_rect.is_empty() {
@@ -339,7 +348,7 @@ impl EdgeSheetSample {
         } else {
             (None, None)
         };
-        let (content_rect, footer_rect) = Self::split_body(surface_rect, effective_padding, footer_height);
+        let (content_rect, footer_rect) = Self::split_body(surface_rect, effective_padding, pad_b, footer_height);
         let (open_frame_size, expanded_frame_size) = if full_page {
             let full = bounds_to_rect(policy.layout.full_bounds);
             ([full.width, full.height], [full.width, full.height])
@@ -354,12 +363,14 @@ impl EdgeSheetSample {
             [content_rect.x, content_rect.y],
             open_frame_size,
             effective_padding,
+            pad_b,
             footer_height,
         );
         let layout_content_rect = Self::fixed_body_rect(
             [content_rect.x, content_rect.y],
             expanded_frame_size,
             effective_padding,
+            pad_b,
             footer_height,
         );
 
@@ -378,6 +389,7 @@ impl EdgeSheetSample {
             show_grip,
             closed_travel,
             offset,
+            bottom_clearance: pad_b,
             effective_padding,
             footer_height: footer_height.max(0.0),
             open_frame_size,
@@ -385,17 +397,19 @@ impl EdgeSheetSample {
         }
     }
 
-    fn fixed_body_rect(origin: [f32; 2], frame_size: [f32; 2], padding: [f32; 4], footer_height: f32) -> Rect {
+    fn fixed_body_rect(origin: [f32; 2], frame_size: [f32; 2], padding: [f32; 4], clearance: f32, footer_height: f32) -> Rect {
         let (body, _) = Self::split_body(
             Rect::new(0.0, 0.0, frame_size[0], frame_size[1]),
             padding,
+            clearance,
             footer_height,
         );
         Rect::new(origin[0], origin[1], body.width, body.height)
     }
 
-    fn split_body(r: Rect, padding: [f32; 4], footer_height: f32) -> (Rect, Option<Rect>) {
-        let [pad_l, pad_t, pad_r, pad_b] = padding;
+    fn split_body(r: Rect, padding: [f32; 4], clearance: f32, footer_height: f32) -> (Rect, Option<Rect>) {
+        let [pad_l, pad_t, pad_r, scroll_pad_b] = padding;
+        let pad_b = if footer_height > 0.0 { scroll_pad_b.max(clearance) } else { scroll_pad_b };
         let inner_x = r.x + pad_l;
         let inner_y = r.y + pad_t;
         let inner_w = (r.width - pad_l - pad_r).max(0.0);
@@ -456,15 +470,16 @@ impl EdgeSheetSample {
         }
     }
 
-    fn body_padding(policy: &PhoneSheetPolicy, frame_rect: Rect) -> [f32; 4] {
+    fn body_padding(policy: &PhoneSheetPolicy, frame_rect: Rect) -> ([f32; 4], f32) {
         let [pad_l, pad_t, pad_r, pad_b] = if policy.layout.full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
-        [pad_l, pad_t, pad_r, pad_b.max(frame_rect.max_y() - policy.layout.keyboard_top)]
+        ([pad_l, pad_t, pad_r, policy.layout.bottom_scroll_margin().max(frame_rect.max_y() - policy.layout.keyboard_top)], pad_b)
     }
 
     pub fn menu_content_width(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32) -> f32 {
         let (built_slide, built_ext) = Self::menu_built_extents(policy, slide_extent, live_extent);
         let (frame_rect, _) = Self::placement(viewport, policy, Self::slide_base_rect(policy, built_slide), built_ext);
-        Self::split_body(frame_rect, Self::body_padding(policy, frame_rect), 0.0).0.width
+        let (padding, clearance) = Self::body_padding(policy, frame_rect);
+        Self::split_body(frame_rect, padding, clearance, 0.0).0.width
     }
 
     pub fn menu_samples(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32, footer_height: f32, theme: &CapyTheme) -> MenuSheetSamples {
@@ -584,17 +599,19 @@ impl EdgeSheetSample {
         if (self.footer_height - footer_height).abs() <= f32::EPSILON {
             return *self;
         }
-        let (content_rect, footer_rect) = Self::split_body(self.surface_rect(), self.effective_padding, footer_height);
+        let (content_rect, footer_rect) = Self::split_body(self.surface_rect(), self.effective_padding, self.bottom_clearance, footer_height);
         let open_content_rect = Self::fixed_body_rect(
             [content_rect.x, content_rect.y],
             self.open_frame_size,
             self.effective_padding,
+            self.bottom_clearance,
             footer_height,
         );
         let layout_content_rect = Self::fixed_body_rect(
             [content_rect.x, content_rect.y],
             self.expanded_frame_size,
             self.effective_padding,
+            self.bottom_clearance,
             footer_height,
         );
         Self { content_rect, open_content_rect, layout_content_rect, footer_rect, footer_height, ..*self }
@@ -2464,15 +2481,15 @@ mod tests {
 
         let (phone_ios_no_safe, policy_ios_no_safe) = base_policy([55.0; 4], [0.0; 4], [390.0, 844.0]);
         let ios_no_safe = EdgeSheetSample::from_policy(phone_ios_no_safe.viewport, &policy_ios_no_safe, EdgeSheetSample::base_extent(&policy_ios_no_safe), 0.0, &theme);
-        assert_eq!(ios_no_safe.scroll_bottom_extra(ios_no_safe.content_rect, &theme), [12.0, 12.0]);
+        assert_eq!(ios_no_safe.scroll_bottom_extra(ios_no_safe.content_rect, &theme), [8.0, 8.0]);
 
         let (phone_ios_port, policy_ios_port) = base_policy([55.0; 4], [0.0, 59.0, 0.0, 34.0], [390.0, 844.0]);
         let ios_port = EdgeSheetSample::from_policy(phone_ios_port.viewport, &policy_ios_port, EdgeSheetSample::base_extent(&policy_ios_port), 0.0, &theme);
-        assert_eq!(ios_port.scroll_bottom_extra(ios_port.content_rect, &theme), [0.0, 0.0]);
+        assert_eq!(ios_port.scroll_bottom_extra(ios_port.content_rect, &theme), [11.0, 11.0]);
 
         let (phone_ios_land, policy_ios_land) = base_policy([55.0; 4], [59.0, 0.0, 59.0, 21.0], [844.0, 390.0]);
         let ios_land = EdgeSheetSample::from_policy(phone_ios_land.viewport, &policy_ios_land, EdgeSheetSample::base_extent(&policy_ios_land), 0.0, &theme);
-        assert_eq!(ios_land.scroll_bottom_extra(ios_land.content_rect, &theme), [0.0, 10.0]);
+        assert_eq!(ios_land.scroll_bottom_extra(ios_land.content_rect, &theme), [0.0, 8.0]);
 
         let with_footer = EdgeSheetSample::from_policy(phone_ios_no_safe.viewport, &policy_ios_no_safe, EdgeSheetSample::base_extent(&policy_ios_no_safe), EDGE_SHEET_FILTER_FOOTER_HEIGHT, &theme);
         assert_eq!(with_footer.scroll_bottom_extra(with_footer.content_rect, &theme), [0.0, 0.0]);

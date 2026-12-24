@@ -412,10 +412,10 @@ impl ToolSettingsPanel {
             let pad = ctx.theme.metrics.drawer.padding;
             let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
             let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
-            let bottom_extra = settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin);
+            let bottom_extra = pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset());
             let options = settings_bar_popover_options(ctx.snapshot, tool_key, false, edit, bottom_extra);
             let popup = SettingsBarPopover::paint_in(
-                &mut ctx.paint, ctx.theme, opener, pad, pad, pad, title, &reset_label, rows.len(), options,
+                &mut ctx.paint, ctx.theme, opener, pad, pad, [pad, 0.0], title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = opener;
             popup
@@ -933,8 +933,11 @@ impl PanelModule for ToolSettingsPanel {
         }
         let m = ctx.theme.metrics;
         let Some(viewport) = ToolSettingsList::viewport(body, &m) else { return };
-        let (rows, scroll_viewport, footer) =
-            tool_list(ctx.snapshot, viewport.width, &m).split_pinned_footer(viewport);
+        let list = tool_list(ctx.snapshot, viewport.width, &m);
+        let (rows, scroll_viewport, footer) = match list.split_pinned_footer(ctx.fixed_body(viewport)) {
+            split @ (_, _, Some(_)) => split,
+            _ => list.split_pinned_footer(viewport),
+        };
 
         let opener = ctx.with_scroll(scroll_viewport, rows.height(), |ctx, scope| {
             let mut opener = None;

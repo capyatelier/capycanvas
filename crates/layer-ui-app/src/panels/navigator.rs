@@ -47,7 +47,7 @@ impl PanelModule for NavigatorPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
-        let Some(panel) = ListPanel::Navigator.layout(body, &m) else { return };
+        let Some(panel) = ListPanel::Navigator.layout(ctx.fixed_body(body), &m) else { return };
         let overview_r = panel.content;
         let doc_size = super::panel_document_size(snapshot);
         let ov_part = PanelPart::NavigatorOverview;

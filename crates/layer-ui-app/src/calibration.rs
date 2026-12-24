@@ -165,6 +165,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                 tool_rule_before: None, side: None, form: form(calibration), form_style: layer_ui_kit::components::form::FormStyle::Panel, scroll: state.calibration.form.scroll(), rail_scroll: None, strip: None, pool: &state.allocator,
                 scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None, toggle_bar: None,
                 scrollbars: frame.scrollbars, stack: None,
+                end_inset: 0.0,
                 footer: PanelFooter { lead: 1, buttons: vec![button(CalibrationItem::Reset, &panel.reset, CapyButton::Standard, true),
                     button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
                     button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },
@@ -180,7 +181,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                 DialogItem::Calibration(CalibrationItem::Grip), Some(ctk_scene::CursorIcon::Grab), false,
                 |out, _, local, content, _| {
                     out.pen_surface(content);
-                    let embedded = FloatingPanel { bounds: content, ..probe };
+                    let embedded = FloatingPanel { bounds: local.fixed_content_rect(), ..probe };
                     let mut missing = Vec::new();
                     let parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &sheet_theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node(), grip: local.grip_hit, phone_sheet: true }, &mut missing);
                     Some((parts, ()))
@@ -219,6 +220,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None, toggle_bar: None,
         scrollbars: frame.scrollbars,
         stack: None,
+        end_inset: 0.0,
         footer: PanelFooter { lead: 1, buttons: vec![button(CalibrationItem::Reset, &panel.reset, CapyButton::Standard, true),
             button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
             button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },

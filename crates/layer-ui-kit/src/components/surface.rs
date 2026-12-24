@@ -985,11 +985,12 @@ pub struct PhoneDrawerRects {
     pub visible: Rect,
     pub open: Rect,
     pub expanded: Rect,
+    pub end_inset: f32,
 }
 
 impl PhoneDrawerRects {
     pub fn same(rect: Rect) -> Self {
-        Self { visible: rect, open: rect, expanded: rect }
+        Self { visible: rect, open: rect, expanded: rect, end_inset: 0.0 }
     }
 
     pub fn from_sheet(sample: &super::phone_sheet::EdgeSheetSample, outer_inset: f32) -> Self {
@@ -1004,6 +1005,7 @@ impl PhoneDrawerRects {
             visible: inset(sample.content_rect),
             open: inset(sample.open_content_rect),
             expanded: inset(sample.layout_content_rect),
+            end_inset: sample.end_inset(),
         }
     }
 }
@@ -1044,7 +1046,7 @@ impl PhoneDrawerBodies {
 #[derive(Clone, Copy)]
 enum ColumnStackMode {
     Fixed,
-    PhoneScrollable,
+    PhoneScrollable { end_inset: f32 },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1064,13 +1066,12 @@ fn stack_column_bodies(
         return col.height;
     }
     let gap = m.spacing.sm;
-    if matches!(mode, ColumnStackMode::PhoneScrollable) && panels.len() == 1 {
-        let panel = panels[0];
-        let page = drawer.page_panel(panel);
+    if let (ColumnStackMode::PhoneScrollable { end_inset }, [panel]) = (mode, panels) {
+        let page = drawer.page_panel(*panel);
         let h = if page == Panel::Palettes {
             let min_h = palettes_min_usable_height(col.width, m, content.palette_history_expanded);
             if col.height < min_h {
-                palettes_full_height(col.width, m, content)
+                palettes_full_height(col.width, m, content) + end_inset
             } else {
                 col.height
             }
@@ -1103,17 +1104,17 @@ fn stack_column_bodies(
         let (color_h, overflow) = match mode {
             ColumnStackMode::Fixed => {
                 if let Some(solved) = solved_color_h {
-                    (solved.min(available), false)
+                    (solved.min(available), None)
                 } else {
                     let wheel_128 = layer_ui::ColorPanelLayout::fit_wheel_scaled(0.0, 0.0, 0.0, hdr, 128.0, m.drawer.tile_scale)
                         .map_or(0.0, |fit| fit.height.ceil() + inset);
                     let drawable = layer_ui::ColorPanelLayout::height_for_width(0.0, hdr).minimum + inset;
-                    ((available - beside).max(wheel_128.min(available - least)).max(drawable).min(available), false)
+                    ((available - beside).max(wheel_128.min(available - least)).max(drawable).min(available), None)
                 }
             }
-            ColumnStackMode::PhoneScrollable => {
+            ColumnStackMode::PhoneScrollable { end_inset } => {
                 let inner_w = (col.width - inset).max(0.0);
-                (layer_ui::ColorPanelLayout::height_for_width(inner_w, hdr).natural + inset, true)
+                (layer_ui::ColorPanelLayout::height_for_width(inner_w, hdr).natural + inset, Some(end_inset))
             }
         };
         let remaining = (available - color_h).max(0.0);
@@ -1121,7 +1122,7 @@ fn stack_column_bodies(
         for &panel in panels {
             let height = if panel == Panel::Color {
                 color_h
-            } else if overflow {
+            } else if overflow.is_some() {
                 if drawer.page_panel(panel) == Panel::Palettes {
                     palettes_full_height(col.width, m, content)
                 } else {
@@ -1135,7 +1136,7 @@ fn stack_column_bodies(
             }
             y += height + gap;
         }
-        return if overflow { (y - gap - col.y).max(col.height) } else { col.height };
+        return overflow.map_or(col.height, |end_inset| (y - gap - col.y + end_inset).max(col.height));
     }
     let total = panels.iter().map(|&p| body(p)).sum::<f32>().max(1.0);
     let mut y = col.y;
@@ -1162,12 +1163,13 @@ pub fn phone_drawer_panel_bodies(
     if content.width < 1.0 || content.height < 1.0 {
         return PhoneDrawerBodies::default();
     }
+    let scrollable = ColumnStackMode::PhoneScrollable { end_inset: rects.end_inset };
     if let Some([sets_w, tools_w]) = drawer.phone_sets_split_widths(content.width) {
         let left = Rect::new(content.x, content.y, sets_w, content.height);
         let right = Rect::new(content.x + sets_w + 1.0, content.y, tools_w, content.height);
         let mut bodies = Vec::with_capacity(drawer.columns[0].len() + drawer.columns[1].len());
-        let h_left = stack_column_bodies(m, drawer, layout, left, &drawer.columns[0], hdr, None, measure, ColumnStackMode::PhoneScrollable, &mut bodies);
-        let h_right = stack_column_bodies(m, drawer, layout, right, &drawer.columns[1], hdr, None, measure, ColumnStackMode::PhoneScrollable, &mut bodies);
+        let h_left = stack_column_bodies(m, drawer, layout, left, &drawer.columns[0], hdr, None, measure, scrollable, &mut bodies);
+        let h_right = stack_column_bodies(m, drawer, layout, right, &drawer.columns[1], hdr, None, measure, scrollable, &mut bodies);
         let content_height = h_left.max(h_right).max(content.height);
         let scroll = if content_height > content.height + 0.5 {
             PhoneDrawerScrollMode::WholeColumn { viewport: content, content_height }
@@ -1204,7 +1206,7 @@ pub fn phone_drawer_panel_bodies(
                 let right = Rect::new(content.x + color_w + 1.0, content.y, pal_w, layout_h);
                 let mut bodies = Vec::with_capacity(all_panels.len());
                 bodies.push((drawer.page_panel(Panel::Color), left));
-                let h_right = stack_column_bodies(m, drawer, layout, right, &others, hdr, None, measure, ColumnStackMode::PhoneScrollable, &mut bodies);
+                let h_right = stack_column_bodies(m, drawer, layout, right, &others, hdr, None, measure, scrollable, &mut bodies);
                 let content_height = h_right.max(layout_h);
                 let scroll = if h_right > layout_h + 0.5 {
                     PhoneDrawerScrollMode::SideColumn {
@@ -1225,7 +1227,7 @@ pub fn phone_drawer_panel_bodies(
             }
             let col = Rect::new(content.x, content.y, layout_w, content.height);
             let mut bodies = Vec::with_capacity(all_panels.len());
-            let content_height = stack_column_bodies(m, drawer, layout, col, &all_panels, hdr, None, measure, ColumnStackMode::PhoneScrollable, &mut bodies)
+            let content_height = stack_column_bodies(m, drawer, layout, col, &all_panels, hdr, None, measure, scrollable, &mut bodies)
                 .max(content.height);
             return PhoneDrawerBodies {
                 columns: vec![Rect { height: content_height, ..col }],
@@ -1238,7 +1240,7 @@ pub fn phone_drawer_panel_bodies(
     }
 
     let mut bodies = Vec::with_capacity(all_panels.len());
-    let content_height = stack_column_bodies(m, drawer, layout, content, &all_panels, hdr, None, measure, ColumnStackMode::PhoneScrollable, &mut bodies)
+    let content_height = stack_column_bodies(m, drawer, layout, content, &all_panels, hdr, None, measure, scrollable, &mut bodies)
         .max(content.height);
     let scroll = if content_height > content.height + 0.5 {
         PhoneDrawerScrollMode::WholeColumn { viewport: content, content_height }

@@ -303,7 +303,7 @@ impl PanelModule for PalettesPanel {
         let sel_k = palette_selector_key();
         let sel_st = ctx.interaction_for_part(&PanelPartKey::Local(sel_k), None);
         let outer_scroll = ctx.paint.active_scroll();
-        let Some(plan) = PalettePanelPaint::compute(&ctx.paint, ctx.theme, body, PalettePanelPaintSpec {
+        let Some(plan) = PalettePanelPaint::compute(&ctx.paint, ctx.theme, ctx.fixed_body(body), PalettePanelPaintSpec {
             library, colors, localizer: loc, expanded: self.history_expanded, selector_state: sel_st, unbounded_grid: outer_scroll.is_some(),
         }) else { return; };
         let rects = &plan.rects;

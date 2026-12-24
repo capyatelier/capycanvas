@@ -840,6 +840,10 @@ impl PhoneSheetLayout {
         }
     }
 
+    pub fn bottom_scroll_margin(&self) -> f32 {
+        self.content_padding[3].min(crate::PANEL_CONTROL_SPACING)
+    }
+
     pub fn content_bounds(&self, rect: Bounds) -> Bounds {
         let [l, t, r, b] = self.content_padding;
         Bounds {
@@ -1237,7 +1241,7 @@ impl PhoneLayout {
         let outer = |r: f32| if r > 0.0 { (r - gap).max(inner) } else { inner };
         let extra = |inset: f32| (inset - gap - pad).max(0.0);
         let [nw, ne, se, sw] = self.corners;
-        let bottom_pad = extra(cb);
+        let bottom_pad = extra(cb).max(crate::PANEL_CONTROL_SPACING);
         let keyboard_top = h - self.keyboard;
         let behind_keyboard = (self.keyboard - gap).max(0.0);
         let sheet_edge_landscape = if self.swapped { Edge::Left } else { Edge::Right };

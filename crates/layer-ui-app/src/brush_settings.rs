@@ -709,6 +709,7 @@ fn paint_panel(
             motion,
             page: page_motion,
             stack,
+            end_inset: 0.0,
             footer: PanelFooter { buttons: Vec::new(), lead: 0 },
         };
         let parts = mount_panel_with_body::<_, UiAction, _, _, _>(
@@ -803,6 +804,7 @@ fn paint_panel(
         motion,
         page: page_motion,
         stack,
+        end_inset: bottom_clearance[0].max(bottom_clearance[1]),
         footer: PanelFooter { buttons: Vec::new(), lead: 0 },
     };
     let mut missing = Vec::new();

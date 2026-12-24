@@ -399,7 +399,7 @@ impl MountedDockSurface {
                             let bottom_clearance = if list_scaled {
                                 local.scroll_bottom_extra(content, theme)
                             } else {
-                                [0.0; 2]
+                                [local.end_inset(); 2]
                             };
                             crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID, local.grip_hit, true, bottom_clearance);
                         } else {
@@ -445,7 +445,8 @@ impl MountedDockSurface {
                             };
                             let paint_body = |out: &mut CapyPaintCtx<'_>, panel_output: &mut crate::panel_ctx::PanelRenderOutput, panel: Panel, body: ctk_scene::Rect| {
                                 panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
-                                paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, (body, ctk_scene::Radii::ZERO), TOOL_DRAWER_NODE_ID, snapshot, None, None, panel_output);
+                                let end_inset = if out.active_scroll().is_none() && body.max_y() >= panel_content.max_y() - 0.5 { drawer_rects.end_inset } else { 0.0 };
+                                crate::panel_ctx::paint_mounted_panel_with(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, (body, ctk_scene::Radii::ZERO), TOOL_DRAWER_NODE_ID, snapshot, None, None, None, end_inset, panel_output);
                             };
                             let paint_drawer_bodies = |out: &mut CapyPaintCtx<'_>, table: &mut ctk::PartTable<WorkspacePart>, panel_output: &mut crate::panel_ctx::PanelRenderOutput| {
                                 if clip_to_visible && bodies.columns.len() == 2 {

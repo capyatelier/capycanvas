@@ -486,10 +486,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                                 out, state, &theme, &phone, kind, snap, now_ns,
                                 ComponentKey::Popups, mount, dialog,
                                 DialogItem::SheetGrip, None, true,
-                                |out, presented, _, body, grip_hit| {
+                                |out, presented, local, _, grip_hit| {
                                     let mut p = ctk::PartTable::new();
                                     paint_canvas_panel_body(
-                                        out, &mut p, ComponentKey::Popups, mount, loc.as_ref(), &theme, dialog, page, &measured, body,
+                                        out, &mut p, ComponentKey::Popups, mount, loc.as_ref(), &theme, dialog, page, &measured, local.fixed_content_rect(),
                                         (!presented.retiring).then_some(grip_hit), &mut missing,
                                     );
                                     Some((p, ()))

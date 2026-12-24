@@ -595,7 +595,7 @@ pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + 
                         key: content.scroll_key.clone(),
                         class: crate::CapyClass,
                         viewport: local_list,
-                        content_height: placed.content_height,
+                        content_height: placed.content_height + sample.end_inset(),
                         scrollbars: content.scrollbars,
                     };
                     let stack = ctk::PageStack {

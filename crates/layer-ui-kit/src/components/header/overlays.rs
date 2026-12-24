@@ -561,6 +561,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub page: DialogPage,
     pub stack: Option<DialogPage>,
     pub footer: PanelFooter<'a, I>,
+    pub end_inset: f32,
 }
 
 pub struct FloatingBodyMount<'a, O, A, I> {
@@ -731,12 +732,13 @@ struct PaneForms<'p, 'a, I, K> {
     rail_scroll: Option<(&'p ScrollView, &'p K)>,
     strip: Option<(&'p ScrollView, &'p K)>,
     toggle_bar: Option<&'p FloatingToggleBar<'a, I>>,
+    end_inset: f32,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), rail: None, rail_footer: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None }
+            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None, end_inset: 0.0 }
     }
 }
 
@@ -1104,7 +1106,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let bar_h = floating_toggle_bar_height(theme);
     let toggle_h = page.toggle_bar.as_ref().map_or(0.0, |_| bar_h + 1.0);
     let lead = toggle_h + leading.map_or(0.0, |(_, height)| height + if brush_panel { 16.0 } else { gap });
-    let height = lead + col_pad_top + page.form.height(ctx, theme, form_width, form_style) + col_pad_bottom;
+    let height = lead + col_pad_top + page.form.height(ctx, theme, form_width, form_style) + col_pad_bottom + page.end_inset;
     let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
     let rail_target = page.rail_scroll.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
     let strip = page.strip.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
@@ -1536,7 +1538,7 @@ pub fn mount_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         page: Some(panel.page), rows: Some(m.motion.list()),
         rail_scroll: panel.rail_scroll.as_ref().map(|(view, key)| (*view, key)),
         strip: panel.strip.as_ref().map(|(view, key)| (*view, key)),
-        toggle_bar: None };
+        toggle_bar: None, end_inset: if panel.footer.buttons.is_empty() { panel.end_inset } else { 0.0 } };
     mount_panel_inner(out, owner, mount, theme, panel, host, true, |ctx, body_mount, content, style| {
         let mut pane = pane;
         if body_mount.toggle_folded {
@@ -2596,7 +2598,7 @@ fn paint_gripless_alert_sheet<O: Copy + Eq + Hash, A, I: Hash>(
                     theme,
                     &style,
                     &content,
-                    local.content_rect,
+                    local.fixed_content_rect(),
                     spacing.inset,
                     spec.has_body,
                     Some((inner_w, [msg_h, foot_h])),
@@ -3134,6 +3136,7 @@ mod tests {
                                 transform: ctk_scene::TransformId::ROOT,
                             },
                             stack: None,
+                            end_inset: 0.0,
                             footer: PanelFooter {
                                 buttons: vec![PageButton {
                                     item: FormPart { item: 4u8, target: crate::components::form::FormTarget::Activate },
@@ -3358,6 +3361,7 @@ mod tests {
                     motion: DialogMotion { transform: ctk_scene::TransformId::ROOT, present: ctk::Presented::Panel, pull: None },
                     page: DialogPage { key: 0, direction: std::cmp::Ordering::Equal, transform: ctk_scene::TransformId::ROOT },
                     stack: None,
+                    end_inset: 0.0,
                     footer: PanelFooter { buttons: Vec::new(), lead: 0 },
                 };
                 parts_out = Some(mount_panel_with_body::<u8, u8, u8, u64, _>(

@@ -114,7 +114,7 @@ pub(crate) fn paint_mounted_panel<'a>(
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
     configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>, output: &mut PanelRenderOutput,
 ) {
-    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, surface_radii), a11y_parent, snapshot, group, configuration, None, output);
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, surface_radii), a11y_parent, snapshot, group, configuration, None, 0.0, output);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,16 +123,16 @@ pub(crate) fn paint_mounted_panel_in_phone_sheet<'a>(
     slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, phone_sheet: PhoneSheetPanelContext<'a>, output: &mut PanelRenderOutput,
 ) {
-    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, Radii::ZERO), a11y_parent, snapshot, None, None, Some(phone_sheet), output);
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, Radii::ZERO), a11y_parent, snapshot, None, None, Some(phone_sheet), 0.0, output);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_mounted_panel_with<'a>(
+pub(crate) fn paint_mounted_panel_with<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
     slot: PanelSlot, panel: Panel, (body, surface_radii): (Rect, Radii), a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
     configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>,
-    phone_sheet: Option<PhoneSheetPanelContext<'a>>, output: &mut PanelRenderOutput,
+    phone_sheet: Option<PhoneSheetPanelContext<'a>>, end_inset: f32, output: &mut PanelRenderOutput,
 ) {
     let panel_key = ComponentKey::Panel(slot, panel);
     let Some(panel_mount) = out.mount_id(&panel_key) else { return };
@@ -161,10 +161,11 @@ fn paint_mounted_panel_with<'a>(
                 crate::panels::tool_settings::BarPopoverTarget::Settings(_) => None,
             }),
             phone_sheet,
+            end_inset,
         };
         let card = pctx.layer_card().map(|card| {
             let layout = BubbleCardLayout::for_disclosure_in(
-                body,
+                pctx.fixed_body(body),
                 card.full,
                 card.properties,
                 &snapshot.document.layer_properties.disclosure,
@@ -270,6 +271,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) bar_editor_generation: Option<u64>,
     pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
     pub(crate) phone_sheet: Option<PhoneSheetPanelContext<'a>>,
+    pub(crate) end_inset: f32,
 }
 
 pub(crate) use ctk::paint::MountedFocus;
@@ -672,6 +674,8 @@ impl<'a> PanelContentContext<'a> {
             return res;
         }
         let scroll = self.scroll_state.expect("scrolling panels own a ScrollView");
+        let reaches_bottom = viewport.max_y() >= self.panel_clip.max_y() - self.theme.metrics.spacing.panel_inset - 0.5;
+        let content_height = content_height + if reaches_bottom { self.end_inset } else { 0.0 };
         let (key, offset_y, mount, parts) = (scroll.key(), offset_override.unwrap_or_else(|| scroll.offset_y()), self.panel_mount, &mut *self.parts);
         let spec = ScrollSpec { key: PropertyTarget::Scroll(key), viewport, content_height, offset_y, axis: ctk::GestureAxis::Vertical };
         let guard = self.paint.begin_scroll(self.allocator, spec, |_, max_scroll_y| {
@@ -690,6 +694,9 @@ impl<'a> PanelContentContext<'a> {
             self.paint.end_scroll(guard);
         }
         res
+    }
+    pub(crate) fn fixed_body(&self, body: Rect) -> Rect {
+        Rect { height: (body.height - self.end_inset).max(0.0), ..body }
     }
     pub fn text(&mut self, rect: Rect, text: &str, role: TextRole, align: TextAlign) {
         paint_text(&mut self.paint, self.theme, rect, text, role, align);

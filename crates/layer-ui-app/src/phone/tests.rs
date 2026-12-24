@@ -6331,7 +6331,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
         } else {
             [expected_outer_r, outer_corner(corner_arr[1]), outer_corner(corner_arr[2]), expected_outer_r]
         };
-        let expected_bottom_pad = expected_pad.max(safe_area.bottom - gap);
+        let expected_bottom_pad = (expected_pad + layer_ui::PANEL_CONTROL_SPACING).max(safe_area.bottom - gap);
         let expected_right_pad = expected_pad.max(safe_area.right - gap);
         let expected_left_pad = if landscape {
             expected_pad
@@ -6981,7 +6981,7 @@ fn phone_color_keeps_main_wheel_with_medium_swatches_and_visible_landscape_foote
 
             let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls);
             let stage_side = (if viewport[0] > viewport[1] {
-                sheet_open.height
+                sheet_open.height - h.layout().sheet_layout(false).bottom_scroll_margin()
             } else {
                 sheet_open.width
             }) - 2.0 * phone_sheet_m.drawer.padding;
@@ -11709,7 +11709,8 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
                 false,
                 &h411.snap.document.layer_properties.disclosure,
                 &expected_metrics,
-            );
+            )
+            + base.content_padding[3];
         let (_, natural_short) = super::phone_drawer_natural_extent(&phone, &h411.snap, false).expect("short Layers natural extent");
         assert!((natural_short - expected_layers_h.ceil()).abs() <= 1.0, "portrait-411 dark={dark}: natural {natural_short} vs {expected_layers_h}");
         let short_body = h411
@@ -13981,7 +13982,7 @@ fn phone_sheets_take_control_list_or_plain_metrics_from_their_content() {
                 assert_drawer_fits(&h, &ctx);
                 if *name == "Color" {
                     let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
-                    let side = if viewport[0] > viewport[1] { sheet.height } else { sheet.width } - 2.0 * controls.drawer.padding;
+                    let side = if viewport[0] > viewport[1] { sheet.height - h.layout().sheet_layout(false).bottom_scroll_margin() } else { sheet.width } - 2.0 * controls.drawer.padding;
                     let full = layer_ui::ColorPanelLayout::new(side).expect("color layout").wheel[2];
                     let wheel = h.host.latest_layout().hits.iter().find_map(|(_, hit)| {
                         h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
@@ -16180,7 +16181,7 @@ fn steer44_finding4_window_mid_growth_scroll_uses_presented_extent_not_queued() 
     h.host.record_submitted_scene(1);
     h.host.ack_scene_presented(1);
     let expected_max = h.host.presented_layout().unwrap().scroll_bindings.get(&scroll_key).expect("Window scroll binding").max_scroll_y;
-    assert!((expected_max - 375.0).abs() < 2.0, "independent Window scroll oracle expected ~375 pt, got {expected_max}");
+    assert!((expected_max - 379.0).abs() < 2.0, "independent Window scroll oracle expected ~379 pt, got {expected_max}");
 
     let src = PointerSource::Touch { id: 44 };
     let _ = h.host.dispatch_pointer_for_sample(
@@ -16207,8 +16208,8 @@ fn steer44_finding4_window_mid_growth_scroll_uses_presented_extent_not_queued() 
     );
     let offset_at_release = h.host.scroll_offset(scroll_key);
     assert!(
-        (offset_at_release - 375.0).abs() < 2.0 && (offset_at_release - expected_max).abs() < 1.5,
-        "release offset must match independent ~375 pt presented-extent limit ({expected_max}), got {offset_at_release}"
+        (offset_at_release - 379.0).abs() < 2.0 && (offset_at_release - expected_max).abs() < 1.5,
+        "release offset must match independent ~379 pt presented-extent limit ({expected_max}), got {offset_at_release}"
     );
 }
 
@@ -17750,12 +17751,12 @@ fn astra_menu_link_at_the_end_of_reveal_is_build_independent() {
             };
             let (plain,extra)=(run(false),run(true));
             println!("BOUNDARY dark={dark} regrab={regrab} normal={plain:?} extra={extra:?}");
-            let heights=if regrab {[685.79,575.31,466.75]} else {[692.19,618.53,546.15]};
+            let heights=if regrab {[686.09,577.36,470.52]} else {[692.39,619.90,548.67]};
             if plain.iter().flatten().zip(extra.iter().flatten()).any(|(a,b)|(a-b).abs()>0.5)
                 || plain[1..=3].iter().zip(heights).any(|(pose,h)|(pose[2]-h).abs()>0.5) {bad.push((dark,regrab));}
         }
     }
-    assert!(bad.is_empty(),"the swipe at the end of the reveal links the height to 692.19, 618.53, 546.15, or 685.79, 575.31, 466.75 after the regrab, whatever was built {bad:?}");
+    assert!(bad.is_empty(),"the swipe at the end of the reveal links the height to 692.39, 619.90, 548.67, or 686.09, 577.36, 470.52 after the regrab, whatever was built {bad:?}");
 }
 
 #[test]
@@ -18743,4 +18744,129 @@ fn disabled_and_enabled_toolbar_tiles_open_edit_menu_anchored_to_tile_without_ru
             "desktop {label}: tile hit must stay registered for editing",
         );
     }
+}
+
+#[test]
+fn phone_sheet_content_scrolls_to_the_sheet_bottom_and_its_last_row_clears_the_curve_and_gesture_area() {
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    #[derive(Clone, Copy, PartialEq)]
+    enum Bottom { Scrolls, PaddedScroll, Fixed }
+    let edges = |top, right, bottom, left| ctk::EdgeInsets { top, right, bottom, left };
+    let note10 = ctk::WindowInsets { safe_area: edges(38.0, 0.0, 46.0, 0.0), system_bars: edges(38.0, 0.0, 46.0, 0.0), status_bar_top: 38.0, ..Default::default() };
+    let iphone = ctk::WindowInsets {
+        safe_area: edges(62.0, 0.0, 34.0, 0.0),
+        system_bars: edges(62.0, 0.0, 0.0, 0.0),
+        status_bar_top: 62.0,
+        corners: ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+        ..Default::default()
+    };
+    let panel = |panel| vec![UiAction::Phone { action: PhoneAction::Panel { panel } }];
+    let picker = |picker| vec![UiAction::Phone { action: PhoneAction::Picker { picker } }];
+    let cases: Vec<(&str, Vec<UiAction>, Bottom)> = vec![
+        ("Color", panel(Panel::Color), Bottom::Scrolls),
+        ("Brushes", picker(DrawerPicker::Brush { family: BrushSetFamily::Drawing }), Bottom::Scrolls),
+        ("Select", picker(DrawerPicker::Select), Bottom::Scrolls),
+        ("FillAndShape", picker(DrawerPicker::FillAndShape), Bottom::Scrolls),
+        ("Adjustments", panel(Panel::Adjustments), Bottom::Scrolls),
+        ("Sizes", panel(Panel::Sizes), Bottom::PaddedScroll),
+        ("Commands", panel(Panel::Commands), Bottom::Fixed),
+        ("BrushSets", panel(Panel::BrushSets), Bottom::PaddedScroll),
+        ("FilterTypes", panel(Panel::FilterTypes), Bottom::PaddedScroll),
+        ("SculptSets", panel(Panel::SculptSets), Bottom::PaddedScroll),
+        ("Tools", panel(Panel::Tools), Bottom::PaddedScroll),
+        ("Palettes", panel(Panel::Palettes), Bottom::Fixed),
+        ("Properties", panel(Panel::Properties), Bottom::PaddedScroll),
+        ("Stats", panel(Panel::Stats), Bottom::PaddedScroll),
+        ("Navigator", panel(Panel::Navigator), Bottom::Fixed),
+        ("Proof", panel(Panel::Proof), Bottom::Fixed),
+        ("Histogram", panel(Panel::Histogram), Bottom::PaddedScroll),
+        ("Waveform", panel(Panel::Waveform), Bottom::PaddedScroll),
+        ("PanelBrushes", panel(Panel::Brushes), Bottom::PaddedScroll),
+        ("EditBrush", vec![UiAction::Invoke { command: CommandId::EditBrush }], Bottom::Scrolls),
+        ("BrushLibrary", vec![UiAction::Invoke { command: CommandId::BrushLibrary }], Bottom::Scrolls),
+        ("SettingsBar", vec![UiAction::Invoke { command: CommandId::ShowToolSettingsBar }, UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }], Bottom::Scrolls),
+        ("ToolSettings", panel(Panel::ToolSettings), Bottom::Fixed),
+        ("Layers", panel(Panel::Layers), Bottom::Fixed),
+        ("Menu", vec![UiAction::Phone { action: PhoneAction::Menu }], Bottom::Fixed),
+        ("CanvasPanel::Refine", vec![UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::GrowSelection }], Bottom::Fixed),
+        ("CanvasPanel::Separation", vec![UiAction::Invoke { command: CommandId::FrequencySeparation }], Bottom::Fixed),
+        ("Alert::CanvasSize", vec![UiAction::Invoke { command: CommandId::CanvasSize }], Bottom::Fixed),
+        ("Calibration", vec![UiAction::Invoke { command: CommandId::PenPressure }], Bottom::Fixed),
+        ("CommandSearch", vec![UiAction::Invoke { command: CommandId::SearchCommands }, UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "e".to_owned() } }], Bottom::Fixed),
+    ];
+    let rows_in = |h: &PhoneHarness, sheet: ctk_scene::Rect| -> Vec<ctk_scene::Rect> {
+        let layout = h.host.latest_layout();
+        let viewports: Vec<_> = layout.scroll_bindings.iter().map(|(_, b)| (b.scroll_id, b.viewport_rect)).collect();
+        layout.hits.iter_entries()
+            .map(|(rect, scroll, ..)| scroll.and_then(|id| viewports.iter().find(|(v, _)| *v == id)).map_or(*rect, |(_, vp)| rect.intersect(*vp)))
+            .filter(|r| !r.is_empty() && r.height <= 80.0 && r.height < sheet.height - 0.5 && r.y >= sheet.y && r.x >= sheet.x - 0.5 && r.max_x() <= sheet.max_x() + 0.5 && r.y < sheet.max_y())
+            .collect()
+    };
+    for (device, platform, insets) in [("note10", Platform::Android, note10), ("iphone", Platform::Ios, iphone)] {
+        for viewport in [[411.0_f32, 869.0], [360.0, 780.0]] {
+            for dark in [false, true] {
+                for (name, actions, bottom) in &cases {
+                    let ctx = format!("{device} {viewport:?} dark={dark} {name}");
+                    let open = |insets: ctk::WindowInsets| {
+                        let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+                        h.dark = dark;
+                        let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+                        chrome.insets = insets;
+                        h.host.set_window_chrome(chrome);
+                        h.settle();
+                        h.apply(actions.clone());
+                        let _ = h.frame();
+                        h.now += 800 * MS;
+                        let built = h.frame();
+                        let sheet = glass_panels(&built).into_iter().map(|(r, _)| r)
+                            .filter(|r| (r.max_y() - (viewport[1] - PhoneLayout::SHEET_EDGE_GAP)).abs() <= 1.0)
+                            .max_by(|a, b| a.width.total_cmp(&b.width))
+                            .unwrap_or_else(|| panic!("{ctx}: bottom sheet"));
+                        let rows = rows_in(&h, sheet);
+                        let bottom_gap = sheet.max_y() - rows.iter().map(|r| r.max_y()).fold(f32::MIN, f32::max);
+                        let padding = h.layout().sheet_layout(false).content_padding[3];
+                        (h, sheet, bottom_gap, padding)
+                    };
+                    let (mut h, sheet, fixed_gap, padding) = open(insets);
+                    let layout = h.layout().sheet_layout(false);
+                    let gesture_top = viewport[1] - insets.safe_area.bottom;
+                    let radius = layout.corner_radii[2];
+                    let scrolls: Vec<_> = h.host.latest_layout().scroll_bindings.iter().map(|(key, b)| (*key, *b))
+                        .filter(|(_, b)| b.viewport_rect.y >= sheet.y - 0.5 && b.viewport_rect.max_y() <= sheet.max_y() + 0.5)
+                        .collect();
+                    let viewport_gap = sheet.max_y() - scrolls.iter().map(|(_, b)| b.viewport_rect.max_y()).fold(f32::MIN, f32::max);
+                    let reach = match bottom {
+                        Bottom::Scrolls => layout.bottom_scroll_margin(),
+                        Bottom::PaddedScroll => layout.bottom_scroll_margin() + PhoneLayout::drawer_scale().padding(),
+                        Bottom::Fixed => {
+                            let bottomless = ctk::WindowInsets { safe_area: edges(insets.safe_area.top, 0.0, 0.0, 0.0), system_bars: edges(insets.system_bars.top, 0.0, 0.0, 0.0), ..insets };
+                            let (_, _, bare_gap, bare_padding) = open(bottomless);
+                            let kept = bare_gap + padding - bare_padding;
+                            let above_gesture_area = sheet.max_y() - fixed_gap <= gesture_top + 0.5;
+                            assert!(above_gesture_area || fixed_gap >= kept - 0.5, "{ctx}: fixed content ends {fixed_gap} above the sheet bottom, in the gesture area and less than the {kept} it keeps without a bottom inset");
+                            f32::INFINITY
+                        }
+                    };
+                    assert!(viewport_gap <= reach + 0.5, "{ctx}: content stops {viewport_gap} above the sheet bottom {}, more than {reach}", sheet.max_y());
+                    for (key, binding) in &scrolls {
+                        let _ = h.host.scroll_event_for_scene(ctk::ScrollInput::new(PhoneHarness::center(binding.viewport_rect), [0.0, binding.max_scroll_y + 40.0], h.now), 0, None);
+                        let _ = h.frame();
+                        assert!((h.host.scroll_offset(*key) - binding.max_scroll_y).abs() <= 0.5, "{ctx}: {key:?} scrolls to its end");
+                    }
+                    let rows = rows_in(&h, sheet);
+                    assert!(!rows.is_empty(), "{ctx}: rows");
+                    for r in rows.iter().filter(|r| r.width < sheet.width - 0.5) {
+                        let dy = (r.max_y() - (sheet.max_y() - radius)).max(0.0);
+                        let dx = (sheet.x + radius - r.x).max(r.max_x() - (sheet.max_x() - radius)).max(0.0);
+                        assert!(dx * dx + dy * dy <= radius * radius + 1.0, "{ctx}: {r:?} meets the corner curve of {sheet:?} at the scroll end");
+                    }
+                    if *bottom != Bottom::Fixed {
+                        let last = rows.iter().map(|r| r.max_y()).fold(f32::MIN, f32::max);
+                        assert!(last <= gesture_top + 0.5, "{ctx}: last row ends at {last}, inside the gesture area below {gesture_top}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(PhoneLayout::drawer_scale().padding() > layer_ui::PANEL_CONTROL_SPACING);
 }
