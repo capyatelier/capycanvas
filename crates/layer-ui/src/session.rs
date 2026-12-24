@@ -3192,16 +3192,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.workspace.layout.tool_settings_bar
         }
     }
-    pub(crate) fn toggle_phone_drawer(&mut self, control: ToolbarControl, anchor: DrawerAnchor) -> Result<UiChange, String> {
-        let keep = match anchor {
-            DrawerAnchor::Phone { anchor } => Some(PhoneSheetKind::Drawer(anchor)),
-            _ => Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)),
-        };
-        let extra = self.close_phone_sheets_except(keep);
+    pub(crate) fn toggle_phone_drawer(&mut self, control: ToolbarControl, phone: PhoneDrawerAnchor) -> Result<UiChange, String> {
+        let anchor = DrawerAnchor::Phone { anchor: phone };
+        let extra = self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(phone)));
         self.state.customization.drawer = if self.state.customization.drawer.as_ref().is_some_and(|d| d.anchor == anchor) {
             None
         } else {
-            Some(ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings())?)
+            Some(ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings_at(anchor))?)
         };
         Ok(self.changed(regions::CUSTOMIZATION | extra, false))
     }
@@ -3333,7 +3330,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::CloseDocument => (self.require_document_snapshot_idle().is_ok() || self.can_snapshot_after_mode()) && !self.opening_drawing(),
             CommandId::ScaleRotate => {
-                if self.state.workspace.layout.fixed_settings()
+                if self.fixed_settings_presented()
                     && (self.operation.transforming() || self.objects.placing())
                 {
                     idle && !self.region_tools.applying_transform() && !self.content_bounds.baking()
@@ -4232,9 +4229,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.state.customization.drawer.as_ref().is_some_and(|drawer| {
                 drawer.columns
                     == ContentDrawer::presented_columns_in(
-                        drawer.anchor,
                         vec![vec![Panel::Tools], vec![Panel::ToolSettings]],
-                        self.state.workspace.layout.fixed_settings(),
+                        self.state.workspace.layout.fixed_settings_at(drawer.anchor),
                     )
             })
             && matches!(&action, UiAction::Invoke { command } if SelectionTool::ALL.iter().any(|tool| tool.command() == *command)
@@ -5296,7 +5292,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::ChooseToolVariant { anchor, variant } => return self.choose_tool_variant(anchor,variant),
             UiAction::Bubble { action } => return self.bubble_action(action),
             UiAction::DoubleClickTool { control } => {
-                let control = self.state.resolve_group(control).map_or(control, |(_, _, _, resolved)| resolved);
+                let control = self.state.resolve_group(control, self.state.workspace.layout.fixed_settings()).map_or(control, |(_, _, _, resolved)| resolved);
                 let Some(command) = control.double_click_command() else { return Ok(UiChange::default()); };
                 let mut change = self.dispatch(control.action().unwrap())?;
                 self.state.customization.drawer = None;
@@ -7547,7 +7543,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((BRUSH, false))
             }
             CommandId::Eraser => {
-                if self.uses_eraser_library() {
+                if self.fixed_settings_presented() {
                     let id = self.tools.eraser_in(&self.state.library_faces.resolved);
                     self.select_brush_preserving_recent(id, true)?;
                 } else {
@@ -8102,7 +8098,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn uses_eraser_library(&self) -> bool {
+    pub(super) fn fixed_settings_presented(&self) -> bool {
         self.state.workspace.layout.fixed_settings() || self.phone_layout().is_some()
     }
 
@@ -8593,7 +8589,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_library_faces();
         self.state.layer_tools.selection_tool = self.selection_tools.options.tool;
         if self.layer_interaction.vector_transform_return.is_some_and(|(layer, _)| {
-            !self.state.workspace.layout.fixed_settings()
+            !self.fixed_settings_presented()
                 || self.single_vector_layer() != Some(layer)
                 || self.layer_interaction.tool != LayerCanvasTool::Move
         }) {
@@ -9188,7 +9184,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let mut presets = Vec::new();
         controls.into_iter().filter_map(|control| {
-            let resolved = self.state.resolve_group(control).map_or(control, |(_, _, _, resolved)| resolved);
+            let resolved = self.state.resolve_group(control, self.state.workspace.layout.fixed_settings()).map_or(control, |(_, _, _, resolved)| resolved);
             let id = match resolved {
                 ToolbarControl::Brush { id } => id,
                 ToolbarControl::BrushSet { set } => self.tools.brush_for_set_in(&self.state.library_faces.resolved, set)?,

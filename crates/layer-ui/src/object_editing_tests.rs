@@ -12,7 +12,7 @@ fn session_for(platform: Platform) -> UiSession<Recorder> {
 }
 
 #[test]
-fn image_transform_tools_stay_active_and_toggle_their_drawer() {
+fn image_transform_tiles_stay_active_and_toggle_their_drawer_only_where_settings_are_in_panels() {
     let control=ToolbarControl::Command {command:CommandId::ScaleRotate};
     for platform in [Platform::Gtk,Platform::Web] {
         for viewport in [[412,891],[891,412],[1024,900]] {
@@ -44,6 +44,11 @@ fn image_transform_tools_stay_active_and_toggle_their_drawer() {
             assert!(tile.choice.selected);
             assert!(s.state.customization.drawer.is_none());
             s.dispatch(action.clone()).unwrap();
+            if matches!(anchor,DrawerAnchor::Phone {..}) {
+                assert_eq!(s.state.layer_tools.tool,LayerCanvasTool::Transform);
+                assert!(s.state.customization.drawer.is_none(),"phone tiles keep settings on the bar like desktop Sketch");
+                continue;
+            }
             assert_eq!(s.state.customization.drawer.as_ref().unwrap().anchor,anchor);
             s.dispatch(action).unwrap();
             assert!(s.state.customization.drawer.is_none());

@@ -2763,67 +2763,25 @@ fn phone_brush_eraser_blender_and_tool_pickers_stay_open_on_selection() {
             );
         }
 
-        if s.state.workspace.layout.fixed_settings() {
-            let bucket_ctrl = ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket };
-            s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(preset, None, &[bucket_ctrl])).unwrap();
-            let tile = open_tile_drawer(&mut s, bucket_ctrl);
+        for (control, picker) in [
+            (ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }, DrawerPicker::FillAndShape),
+            (ToolbarControl::Command { command: CommandId::Select }, DrawerPicker::Select),
+        ] {
+            if !s.state.effective_phone_grid().tiles.iter().any(|t| t.kind == crate::PhoneTileKind::Control(control)) {
+                s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(preset, None, &[control])).unwrap();
+            }
+            let tile = open_tile_drawer(&mut s, control);
             let action = s
                 .state
                 .brush_settings
                 .as_ref()
                 .and_then(|v| v.drawer_picker.as_ref())
                 .and_then(|p| p.rows.iter().find(|r| r.item.enabled && !r.item.selected).map(|r| r.item.action.clone()))
-                .expect("inactive FillAndShape row");
+                .unwrap_or_else(|| panic!("{preset:?}/{picker:?}: inactive row"));
             s.dispatch(action).unwrap();
-            let drawer = s.state.customization.drawer.as_ref().expect("FillAndShape drawer stays open");
-            assert_eq!(drawer.anchor, DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile) });
-            assert_eq!(drawer.picker, Some(DrawerPicker::FillAndShape));
-
-            s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } }).unwrap();
-            let select_action = s
-                .state
-                .brush_settings
-                .as_ref()
-                .and_then(|v| v.drawer_picker.as_ref())
-                .and_then(|p| p.rows.iter().find(|r| r.item.enabled && !r.item.selected).map(|r| r.item.action.clone()))
-                .expect("inactive Select row");
-            s.dispatch(select_action).unwrap();
-            assert_eq!(
-                s.state.customization.drawer.as_ref().and_then(|d| d.picker),
-                Some(DrawerPicker::Select),
-                "{preset:?}: Select picker stays open on tool pick"
-            );
-        } else {
-            for control in [
-                ToolbarControl::Command { command: CommandId::Select },
-                ToolbarControl::ToolSlot { slot: ToolSlotId::Fill },
-            ] {
-                if !s.state.effective_phone_grid().tiles.iter().any(|t| t.kind == crate::PhoneTileKind::Control(control)) {
-                    continue;
-                }
-                let tile = open_tile_drawer(&mut s, control);
-                let expected_anchor = DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile) };
-                let action = s
-                    .state
-                    .customization
-                    .drawer
-                    .as_ref()
-                    .and_then(|d| d.tool_set.as_ref())
-                    .unwrap_or(&s.state.tool_panels.tools)
-                    .subtools
-                    .iter()
-                    .find(|item| item.enabled && !item.selected)
-                    .map(|item| item.action.clone())
-                    .unwrap_or_else(|| panic!("{preset:?}/{control:?}: expected inactive tool row"));
-                s.dispatch(action).unwrap();
-                let drawer = s
-                    .state
-                    .customization
-                    .drawer
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("{preset:?}/{control:?}: picking tool must keep drawer open"));
-                assert_eq!(drawer.anchor, expected_anchor, "{preset:?}/{control:?}: anchor unchanged");
-            }
+            let drawer = s.state.customization.drawer.as_ref().unwrap_or_else(|| panic!("{preset:?}/{picker:?}: drawer stays open"));
+            assert_eq!(drawer.anchor, DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile) }, "{preset:?}/{picker:?}");
+            assert_eq!(drawer.picker, Some(picker), "{preset:?}: picker stays open on tool pick");
         }
     }
 

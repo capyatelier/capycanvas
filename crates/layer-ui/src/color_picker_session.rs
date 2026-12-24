@@ -102,13 +102,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             ColorPickerAction::Settings { anchor } => {
                 if self.targeted_curve.is_some() {return Ok(());}
-                let action = match anchor {
-                    DrawerAnchor::Tile { panel, tile } => CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel, tile } },
-                    DrawerAnchor::Header { id } => CustomizationAction::ToggleHeaderDrawer { id },
-                    _ => return Err("Color picker options need a tool anchor".into()),
-                };
+                let control = self.state.anchor_control(anchor).ok_or("Color picker options need a tool anchor")?;
                 if self.eyedropper.picking.previous.is_none() { self.start_picker()?; }
-                let customized = self.dispatch(UiAction::Customize { action })?;
+                let customized = self.toggle_anchor_drawer(control, anchor)?;
                 self.defer_publication(customized);
             }
             ColorPickerAction::Toggle => {

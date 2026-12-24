@@ -546,7 +546,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_command_selected(&self, id: CommandId) -> bool {
         match id {
             CommandId::ScaleRotate => {
-                if self.state.workspace.layout.fixed_settings() {
+                if self.fixed_settings_presented() {
                     self.layer_interaction.vector_transform_return.is_some()
                         && self.single_vector_layer().is_some()
                         && self.layer_interaction.tool == LayerCanvasTool::Move
@@ -626,7 +626,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             (CommandId::Deselect, _) => self.deselect_vector_items(),
             (CommandId::ScaleRotate, _) => (|| {
-                if self.state.workspace.layout.fixed_settings()
+                if self.fixed_settings_presented()
                     && let Some((orig, prev)) = self.layer_interaction.vector_transform_return.take()
                     && orig == layer
                     && self.layer_interaction.tool == LayerCanvasTool::Move
@@ -641,7 +641,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
                 self.object_tool(LayerCanvasTool::Move)?;
-                if self.state.workspace.layout.fixed_settings() && previous != LayerCanvasTool::Move {
+                if self.fixed_settings_presented() && previous != LayerCanvasTool::Move {
                     self.layer_interaction.vector_transform_return = Some((layer, previous));
                     self.refresh_tools();
                 }

@@ -101,7 +101,7 @@ struct WheelContact {
 }
 
 fn control_face(state: &UiState, control: ToolbarControl) -> (String, &'static str, bool, bool) {
-    if let Some((choice, enabled, _, _)) = state.resolve_group(control) {
+    if let Some((choice, enabled, _, _)) = state.resolve_group(control, state.workspace.layout.fixed_settings()) {
         return (choice.label, choice.icon, choice.selected, enabled);
     }
     let (choice, _) = customization::tile_copy(state, control);

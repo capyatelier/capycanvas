@@ -790,7 +790,7 @@ impl ResolvedLayout {
 }
 
 impl ToolbarControl {
-    pub(crate) fn phone_brush_family(self) -> Option<crate::BrushSetFamily> {
+    pub(crate) fn sketch_brush_family(self) -> Option<crate::BrushSetFamily> {
         match self {
             Self::Command { command: CommandId::DrawingBrush }
             | Self::ToolSlot { slot: ToolSlotId::Drawing | ToolSlotId::Paint } => Some(crate::BrushSetFamily::Drawing),
@@ -805,31 +805,16 @@ impl ToolbarControl {
         match self {
             Self::Command { command: CommandId::DrawingBrush } => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Drawing }),
             Self::Command { command: CommandId::Sculpt } => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Sculpt }),
-            Self::Command { command: CommandId::Eraser } if fixed_settings => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Eraser }),
-            Self::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket } if fixed_settings => Some(DrawerPicker::FillAndShape),
-            Self::Command { command: CommandId::Select | CommandId::Lasso } if fixed_settings => Some(DrawerPicker::Select),
             Self::Panel { panel: Panel::Adjustments } => Some(DrawerPicker::Filters),
+            _ if fixed_settings => self.sketch_picker(),
             _ => None,
         }
-    }
-    pub(crate) fn drawer_picker_for(self, anchor: DrawerAnchor, fixed_settings: bool) -> Option<DrawerPicker> {
-        self.drawer_picker_in(fixed_settings).or_else(|| {
-            matches!(anchor, DrawerAnchor::Phone { .. })
-                .then(|| self.phone_brush_family().map(|family| DrawerPicker::Brush { family }))
-                .flatten()
-        })
     }
     pub(crate) fn drawer_brush_family_in(self, fixed_settings: bool) -> Option<crate::BrushSetFamily> {
         match self.drawer_picker_in(fixed_settings) { Some(DrawerPicker::Brush { family }) => Some(family), _ => None }
     }
-    pub(crate) fn drawer_brush_family_for(self, anchor: DrawerAnchor, fixed_settings: bool) -> Option<crate::BrushSetFamily> {
-        match self.drawer_picker_for(anchor, fixed_settings) { Some(DrawerPicker::Brush { family }) => Some(family), _ => None }
-    }
     pub(crate) fn has_drawer_in(self, fixed_settings: bool) -> bool {
         self.drawer_picker_in(fixed_settings).is_some() || self.drawer_columns_in(fixed_settings).is_some()
-    }
-    pub(crate) fn has_drawer_for(self, anchor: DrawerAnchor, fixed_settings: bool) -> bool {
-        self.drawer_picker_for(anchor, fixed_settings).is_some() || self.drawer_columns_in(fixed_settings).is_some()
     }
     pub(crate) fn switches_drawer_in(self, fixed_settings: bool) -> bool {
         !self.is_component() && self.has_drawer_in(fixed_settings)
@@ -911,8 +896,8 @@ impl ContentDrawer {
             0.0
         }
     }
-    pub(crate) fn presented_columns_in(anchor: DrawerAnchor, mut columns: Vec<Vec<Panel>>, fixed_settings: bool) -> Vec<Vec<Panel>> {
-        if (matches!(anchor, DrawerAnchor::Phone { .. }) || fixed_settings)
+    pub(crate) fn presented_columns_in(mut columns: Vec<Vec<Panel>>, fixed_settings: bool) -> Vec<Vec<Panel>> {
+        if fixed_settings
             && columns.iter().flatten().any(|panel| *panel != Panel::ToolSettings)
         {
             for column in &mut columns {
@@ -984,7 +969,7 @@ impl ContentDrawer {
         }
     }
     pub(crate) fn for_control_in(control: ToolbarControl, anchor: DrawerAnchor, fixed_settings: bool) -> Result<Self, String> {
-        if let Some(picker) = control.drawer_picker_for(anchor, fixed_settings) {
+        if let Some(picker) = control.drawer_picker_in(fixed_settings) {
             return Ok(Self::for_picker(picker, anchor));
         }
         let columns = if matches!(anchor, DrawerAnchor::Phone { .. }) && matches!(control, ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color }) {
@@ -994,7 +979,7 @@ impl ContentDrawer {
             picker: None,
             layer_properties: matches!(control, ToolbarControl::Panel {panel:Panel::Layers}).then_some(false),
             anchor,
-            columns: Self::presented_columns_in(anchor, columns, fixed_settings),
+            columns: Self::presented_columns_in(columns, fixed_settings),
             dismissal: DrawerDismissal::OutsideContact,
             tabs: None, compact: false, tool_set: None, sets_column: false,
         })

@@ -465,7 +465,7 @@ impl ToolbarControl {
     }
     pub fn double_click_action(self, anchor: DrawerAnchor) -> Option<UiAction> {
         match (self, anchor) {
-            (Self::ColorPicker | Self::Command { command: CommandId::Eyedropper }, DrawerAnchor::Tile { .. } | DrawerAnchor::Header { .. }) =>
+            (Self::ColorPicker | Self::Command { command: CommandId::Eyedropper }, DrawerAnchor::Tile { .. } | DrawerAnchor::Header { .. } | DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) }) =>
                 Some(UiAction::ColorPicker { action: crate::ColorPickerAction::Settings { anchor } }),
             (control, _) => control.double_click_command().map(|_| UiAction::DoubleClickTool { control }),
         }
@@ -1947,7 +1947,9 @@ pub(crate) fn tile_view(state: &UiState, anchor: DrawerAnchor, tile: &ToolbarTil
     control_view(state, tile.control, Some(anchor), Some(tile.id), tile.slider_style, choice, tooltip)
 }
 pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Option<DrawerAnchor>, id: Option<u32>, slider_style: crate::ToolbarSliderStyle, mut choice: ToolChoice, tooltip: &str) -> TileView {
-    let (choice, enabled, tooltip, resolved_control) = if let Some(group) = state.resolve_group_for(control, anchor) {
+    let layout = &state.workspace.layout;
+    let fixed_settings = anchor.map_or_else(|| layout.fixed_settings(), |anchor| layout.fixed_settings_at(anchor));
+    let (choice, enabled, tooltip, resolved_control) = if let Some(group) = state.resolve_group(control, fixed_settings) {
         group
     } else {
         let mut enabled = true;

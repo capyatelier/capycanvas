@@ -2391,6 +2391,9 @@ impl DockLayout {
     pub fn fixed_settings(&self) -> bool {
         self.settings_presentation() == SettingsPresentation::FixedBar
     }
+    pub(crate) fn fixed_settings_at(&self, anchor: crate::DrawerAnchor) -> bool {
+        matches!(anchor, crate::DrawerAnchor::Phone { .. }) || self.fixed_settings()
+    }
     pub fn set_bar_settings(&mut self, key: String, entries: Vec<BarEntry>) {
         self.bar_settings.insert(key, entries);
     }

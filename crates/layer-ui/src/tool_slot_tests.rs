@@ -1403,40 +1403,174 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     assert_eq!(paint.state().customization.drawer.as_ref().unwrap().picker, None);
 }
 
-#[test]
-fn sketch_phone_bucket_opens_fill_and_shape_picker_while_paint_keeps_bucket() {
-    let mut sketch = session(Platform::Android);
-    sketch.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
-    sketch.try_mutate_session(|m| {
-        m.workspace.layout.insert_phone_tools(
-            WorkspacePreset::Painter,
-            None,
-            &[ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }],
-        )
-    }).unwrap();
-    let bucket_id = sketch.state().effective_phone_grid().tiles.iter()
-        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket })).unwrap().id;
-    sketch.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: bucket_id } }).unwrap();
-    assert!(sketch.state().customization.drawer.is_none());
-    sketch.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: bucket_id } }).unwrap();
-    assert_eq!(sketch.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(crate::DrawerPicker::FillAndShape));
-    assert!(sketch.state().brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).is_some());
+fn phone_tile_session(preset: WorkspacePreset, controls: &[ToolbarControl]) -> (UiSession<Recorder>, Vec<DrawerAnchor>) {
+    let mut s = transform_pixels::bake_session(true);
+    s.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Android)).unwrap();
+    s.state.phone.preset = preset;
+    s.set_viewport([390., 844.], [390, 844]).unwrap();
+    let missing: Vec<_> = controls.iter().copied().filter(|&c| !preset.phone_grid_tiles().contains(&crate::PhoneTileKind::Control(c))).collect();
+    if !missing.is_empty() {
+        s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(preset, None, &missing)).unwrap();
+    }
+    let grid = s.state().effective_phone_grid().into_owned();
+    let anchors = controls.iter().map(|&c| {
+        let id = grid.tiles.iter().find(|t| t.kind == crate::PhoneTileKind::Control(c)).unwrap().id;
+        DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) }
+    }).collect();
+    (s, anchors)
+}
 
-    let mut paint = session(Platform::Android);
-    paint.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
-    paint.state.phone.preset = WorkspacePreset::Illustrator;
-    paint.try_mutate_session(|m| {
-        m.workspace.layout.insert_phone_tools(
-            WorkspacePreset::Illustrator,
-            None,
-            &[ToolbarControl::ToolSlot { slot: ToolSlotId::Fill }],
-        )
-    }).unwrap();
-    let paint_fill = paint.state().effective_phone_grid().tiles.iter()
-        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Fill })).unwrap().id;
-    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_fill } }).unwrap();
-    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_fill } }).unwrap();
-    assert_eq!(paint.state().customization.drawer.as_ref().and_then(|d| d.picker), None);
+fn sketch_header_session(controls: &[ToolbarControl]) -> (UiSession<Recorder>, Vec<DrawerAnchor>) {
+    let mut s = transform_pixels::bake_session(true);
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    for &control in controls {
+        if !s.state().workspace.layout.header.entries().any(|e| e.item == HeaderItem::Tool { control }) {
+            customize(&mut s, CustomizationAction::Header { action: HeaderAction::Add { zone: HeaderZone::Left, before: None, item: HeaderItem::Tool { control } } });
+        }
+    }
+    let ids: Vec<_> = s.state().workspace.layout.header.entries().map(|e| e.id).collect();
+    s.dispatch(UiAction::MeasureHeader { height: 60., items: ids.iter().enumerate().map(|(i, &id)| HeaderItemBounds {
+        id, bounds: Bounds { x: 40. * i as f32, y: 6., width: 40., height: 48. },
+    }).collect(), menu: None }).unwrap();
+    let anchors = controls.iter().map(|&control| DrawerAnchor::Header {
+        id: s.state().workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool { control }).unwrap().id,
+    }).collect();
+    (s, anchors)
+}
+
+fn tap_anchor(s: &mut UiSession<Recorder>, anchor: DrawerAnchor) -> Result<(), String> {
+    let action = match anchor {
+        DrawerAnchor::Header { id } => UiAction::ActivateHeaderItem { id },
+        DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => UiAction::Phone { action: PhoneAction::ActivateTile { id } },
+        _ => unreachable!(),
+    };
+    let result = s.dispatch(action).map(drop).map_err(|e| e.to_string());
+    if s.content_bounds.busy() { reply_bounds(s, [0., 0., 16., 8.]); }
+    result
+}
+
+fn shown_picker(s: &UiSession<Recorder>) -> Option<(DrawerPicker, String, Vec<String>, Vec<String>)> {
+    let picker = s.state().customization.drawer.as_ref()?.picker?;
+    let view = s.state().brush_settings.as_ref()?.drawer_picker.as_ref()?;
+    Some((picker, view.title.to_string(), view.sets.iter().map(|x| x.label.to_string()).collect(), view.rows.iter().map(|r| r.item.label.to_string()).collect()))
+}
+
+#[test]
+fn phone_fill_select_and_transform_tiles_match_desktop_sketch_in_every_workspace() {
+    let fill = ToolbarControl::ToolSlot { slot: ToolSlotId::Fill };
+    let select = ToolbarControl::Command { command: CommandId::Select };
+    let transform = ToolbarControl::Command { command: CommandId::ScaleRotate };
+    let buckets = [ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }, ToolbarControl::Command { command: CommandId::Fill }];
+    let hold = |s: &UiSession<Recorder>, anchor| s.context_menu(ContextTarget::ToolVariants { anchor }).unwrap().sections.concat().into_iter().map(|i| i.label).collect::<Vec<_>>();
+    let (mut desktop, anchors) = sketch_header_session(&[fill, select]);
+    let mut desktop_picker = |anchor| {
+        invoke(&mut desktop, CommandId::DrawingBrush);
+        tap_anchor(&mut desktop, anchor).unwrap();
+        tap_anchor(&mut desktop, anchor).unwrap();
+        (shown_picker(&desktop).unwrap(), hold(&desktop, anchor))
+    };
+    let (fill_picker, fill_hold) = desktop_picker(anchors[0]);
+    let (select_picker, select_hold) = desktop_picker(anchors[1]);
+    assert_eq!((fill_picker.0, fill_picker.1.as_str(), fill_picker.2.clone()), (DrawerPicker::FillAndShape, "Fill & Shape", vec!["Fill".into(), "Gradient".into(), "Shape".into(), "Ruler".into()]));
+    assert_eq!((select_picker.0, select_picker.1.as_str()), (DrawerPicker::Select, "Select"));
+    assert!(select_picker.3.iter().any(|row| row == "Move") && select_picker.3.iter().any(|row| row == "Crop"));
+
+    for preset in WorkspacePreset::ALL {
+        let (mut s, anchors) = phone_tile_session(preset, &[fill, select, transform, buckets[0], buckets[1]]);
+        for (anchor, expected, expected_hold) in [(anchors[0], &fill_picker, &fill_hold), (anchors[1], &select_picker, &select_hold), (anchors[3], &fill_picker, &fill_hold), (anchors[4], &fill_picker, &fill_hold)] {
+            invoke(&mut s, CommandId::DrawingBrush);
+            tap_anchor(&mut s, anchor).unwrap();
+            assert!(s.state().customization.drawer.is_none(), "{preset:?} {anchor:?}: the first tap picks the tool");
+            tap_anchor(&mut s, anchor).unwrap();
+            assert_eq!(shown_picker(&s).as_ref(), Some(expected), "{preset:?} {anchor:?}: the second tap opens desktop Sketch's menu");
+            assert_eq!(&hold(&s, anchor), expected_hold, "{preset:?} {anchor:?}: the hold menu offers what desktop Sketch offers");
+            tap_anchor(&mut s, anchor).unwrap();
+            assert!(s.state().customization.drawer.is_none(), "{preset:?} {anchor:?}: a third tap closes it");
+        }
+        invoke(&mut s, CommandId::DrawingBrush);
+        tap_anchor(&mut s, anchors[2]).unwrap();
+        assert!(s.operation.transforming(), "{preset:?}: Transform starts on the first tap");
+        tap_anchor(&mut s, anchors[2]).unwrap();
+        assert!(!s.operation.transforming() && s.state().customization.drawer.is_none(), "{preset:?}: the second tap applies like desktop Sketch");
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint, "{preset:?}");
+    }
+}
+
+#[test]
+fn every_phone_tile_behaves_like_the_same_tile_in_desktop_sketch() {
+    let mut controls: Vec<ToolbarControl> = Vec::new();
+    let preset_controls = WorkspacePreset::ALL.iter().flat_map(|p| p.phone_grid_tiles().iter().filter_map(|k| k.control()));
+    let insertable = customization::tool_catalog(Platform::Android).into_iter().map(|choice| choice.control).filter(|&c| {
+        matches!(c, ToolbarControl::Command { .. } | ToolbarControl::ToolSlot { .. } | ToolbarControl::Panel { .. } | ToolbarControl::Color)
+            && crate::phone::tool_allowed(c) && !c.opens_menu() && (c.tool_group().is_some() || c.has_drawer_in(true) || c.has_drawer_in(false))
+    });
+    for control in preset_controls.chain(insertable) {
+        if !controls.contains(&control) { controls.push(control); }
+    }
+    let mut desktop = transform_pixels::bake_session(true);
+    desktop.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    controls.retain(|&control| desktop.state().workspace.layout.header.entries().any(|e| e.item == HeaderItem::Tool { control })
+        || desktop.try_mutate_session(|m| m.workspace.layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control }])).is_ok());
+    assert!(controls.len() > 40, "{controls:?}");
+    let reset = |s: &mut UiSession<Recorder>| {
+        if s.operation.transforming() { invoke(s, CommandId::CancelTransform); }
+        invoke(s, CommandId::DrawingBrush);
+        s.state.customization.drawer = None;
+    };
+    let observe = |s: &mut UiSession<Recorder>, anchor: DrawerAnchor| {
+        reset(s);
+        let (face, double_click) = match anchor {
+            DrawerAnchor::Header { id } => s.header_view().items.into_iter().find(|i| i.id == id).map(|i| ((i.resolved_control, i.has_variants), i.double_click)),
+            _ => s.state().phone_bar().unwrap().tiles.into_iter().find(|t| DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(t.id) } == anchor)
+                .and_then(|t| t.tile).map(|v| ((Some(v.resolved_control), v.has_variants), v.double_click)),
+        }.unzip();
+        let hold = s.context_menu(ContextTarget::ToolVariants { anchor }).map(|m| m.sections.concat().into_iter().map(|i| i.label).collect::<Vec<_>>()).ok();
+        let shown = |s: &UiSession<Recorder>, result: bool| {
+            let drawer = s.state().customization.drawer.as_ref().map(|d| {
+                let title = s.state().brush_settings.as_ref().and_then(|b| b.drawer_picker.as_ref().map(|p| p.title.to_string()).or_else(|| b.library.as_ref().map(|l| l.eyebrow.to_string())));
+                (d.picker, if d.sets_column { vec![Panel::Brushes] } else { d.panels().collect::<Vec<_>>() }, d.picker.and(title))
+            });
+            (result, s.layer_interaction.tool, s.operation.transforming(), drawer)
+        };
+        let taps: Vec<_> = (0..3).map(|_| {
+            let result = tap_anchor(s, anchor).is_ok();
+            shown(s, result)
+        }).collect();
+        let double_click = double_click.flatten().map(|action| {
+            reset(s);
+            let first = tap_anchor(s, anchor).is_ok();
+            let result = s.dispatch(action).is_ok();
+            shown(s, first && result)
+        });
+        (face, hold, taps, double_click)
+    };
+    let room = WorkspacePreset::ALL.iter().map(|p| crate::PhoneLayout::MAX_TILES - p.phone_grid_tiles().len()).min().unwrap();
+    for chunk in controls.chunks(room) {
+        let (mut desktop, anchors) = sketch_header_session(chunk);
+        let expected: Vec<_> = anchors.into_iter().map(|anchor| observe(&mut desktop, anchor)).collect();
+        for preset in WorkspacePreset::ALL {
+            let (mut s, anchors) = phone_tile_session(preset, chunk);
+            for ((control, desktop), anchor) in chunk.iter().zip(&expected).zip(anchors) {
+                assert_eq!(&observe(&mut s, anchor), desktop, "{preset:?} phone {control:?} must behave like desktop Sketch");
+            }
+        }
+    }
+}
+
+#[test]
+fn phone_transform_bars_offer_what_desktop_sketch_offers_in_every_workspace() {
+    let transform_bar = |s: &mut UiSession<Recorder>| {
+        invoke(s, CommandId::ScaleRotate);
+        if s.content_bounds.busy() { reply_bounds(s, [0., 0., 16., 8.]); }
+        let bar = s.state.canvas_bar.clone().unwrap();
+        let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat();
+        (bar.context.kind, more.into_iter().map(|item| item.label).collect::<Vec<_>>())
+    };
+    let expected = transform_bar(&mut sketch_header_session(&[]).0);
+    assert!(!expected.1.is_empty());
+    for preset in WorkspacePreset::ALL {
+        assert_eq!(transform_bar(&mut phone_tile_session(preset, &[]).0), expected, "{preset:?}");
+    }
 }
 
 #[test]

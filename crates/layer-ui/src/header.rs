@@ -968,7 +968,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             .map(|entry| {
                 let (label, enabled, selected, icon, resolved_control, has_variants) = match entry.item {
                     HeaderItem::Tool { control } => {
-                        if let Some((choice, enabled, tooltip, resolved)) = state.resolve_group(control) {
+                        if let Some((choice, enabled, tooltip, resolved)) = state.resolve_group(control, state.workspace.layout.fixed_settings()) {
                             (tooltip, enabled, choice.selected, choice.icon, Some(resolved), control.has_variants())
                         } else {
                             let (enabled, selected) = tool_state(state, control);
@@ -1350,7 +1350,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         control: ToolbarControl,
         anchor: DrawerAnchor,
     ) -> crate::session_gate::GateResult<UiChange> {
-        if let Some(group) = control.tool_group_for(anchor, self.state.workspace.layout.fixed_settings()) { return self.activate_tool_group(group, anchor); }
+        let fixed_settings = self.state.workspace.layout.fixed_settings_at(anchor);
+        if let Some(group) = control.tool_group_in(fixed_settings) { return self.activate_tool_group(group, anchor); }
         if control == ToolbarControl::Divider {
             return Ok(UiChange::default());
         }
@@ -1369,7 +1370,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         if !enabled {
             return Err("This tool is unavailable".into());
         }
-        let fixed_settings = self.state().workspace.layout.fixed_settings();
         if fixed_settings
             && control == (ToolbarControl::Command { command: CommandId::ScaleRotate })
             && self.transforming_or_placing()
@@ -1377,7 +1377,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             return Ok(self.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform })?);
         }
         let open = self.state().customization.drawer.as_ref().map(|d| d.anchor);
-        let has_drawer = control.has_drawer_for(anchor, fixed_settings);
+        let has_drawer = control.has_drawer_in(fixed_settings);
         let activate = control.selectable() && !selected;
         let switching = match anchor {
             DrawerAnchor::Header { id } => {
@@ -1395,24 +1395,22 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             UiChange::default()
         };
         if has_drawer && (!activate || switching || open == Some(anchor)) {
-            let update = if matches!(anchor, DrawerAnchor::Phone { .. }) {
-                self.toggle_phone_drawer(control, anchor)?
-            } else {
-                let action = match anchor {
-                    DrawerAnchor::Header { id } => CustomizationAction::ToggleHeaderDrawer { id },
-                    DrawerAnchor::Tile { panel, tile } => CustomizationAction::ToggleToolDrawer {
-                        anchor: TileAnchor { panel, tile },
-                    },
-                    _ => return Err("Not a tool origin".into()),
-                };
-                self.dispatch(UiAction::Customize { action })?
-            };
+            let update = self.toggle_anchor_drawer(control, anchor)?;
             change.regions |= update.regions;
             change.canvas_wake |= update.canvas_wake;
             change.presentation_wake |= update.presentation_wake;
         }
         if self.update_slot_drawer() { change.regions |= regions::CUSTOMIZATION; }
         Ok(change)
+    }
+    pub(crate) fn toggle_anchor_drawer(&mut self, control: ToolbarControl, anchor: DrawerAnchor) -> Result<UiChange, String> {
+        let action = match anchor {
+            DrawerAnchor::Phone { anchor } => return self.toggle_phone_drawer(control, anchor),
+            DrawerAnchor::Header { id } => CustomizationAction::ToggleHeaderDrawer { id },
+            DrawerAnchor::Tile { panel, tile } => CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel, tile } },
+            _ => return Err("Not a tool origin".into()),
+        };
+        self.dispatch(UiAction::Customize { action })
     }
 }
 

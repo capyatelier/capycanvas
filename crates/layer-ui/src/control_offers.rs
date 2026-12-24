@@ -560,9 +560,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub(crate) fn cancel_controls_on_surface(&mut self, surface: ControlSurface) -> u32 { self.cancel_active_controls_in(surface.bit()) }
     pub(crate) fn cancel_all_control_edits(&mut self) -> u32 { self.cancel_active_controls_in(u32::MAX) }
 
-    fn tile_meaning_for_control(&self, control: ToolbarControl) -> TileMeaning {
+    fn tile_meaning_for_control(&self, control: ToolbarControl, anchor: DrawerAnchor) -> TileMeaning {
         let picking_color = self.state.layer_tools.tool.picks_color();
-        let fixed = self.state.workspace.layout.fixed_settings();
+        let fixed = self.state.workspace.layout.fixed_settings_at(anchor);
         if let Some(group) = control.tool_group_in(fixed) {
             return TileMeaning::ToolGroup { group, variant: self.group_variant(group), activation: self.group_activation(group), picking_color };
         }
@@ -573,19 +573,19 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn phone_tile_meaning(&self, kind: PhoneTileKind) -> TileMeaning {
+    fn phone_tile_meaning(&self, id: u32, kind: PhoneTileKind) -> TileMeaning {
         match kind {
             PhoneTileKind::Capy => TileMeaning::Capy,
             PhoneTileKind::Menu => TileMeaning::Menu,
-            PhoneTileKind::Control(control) => self.tile_meaning_for_control(control),
+            PhoneTileKind::Control(control) => self.tile_meaning_for_control(control, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) }),
         }
     }
 
     fn live_anchor_meaning(&self, anchor: DrawerAnchor) -> Option<TileMeaning> {
         match anchor {
-            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => Some(self.phone_tile_meaning(self.state.effective_phone_grid().tiles.iter().find(|t| t.id == id)?.kind)),
-            DrawerAnchor::Tile { panel, tile } => Some(self.tile_meaning_for_control(self.state.workspace.layout.panel(panel).ok()?.tiles().iter().find(|t| t.id == tile)?.control)),
-            DrawerAnchor::Header { id } => match self.state.workspace.layout.header.entry(id).ok()?.item { HeaderItem::Tool { control } => Some(self.tile_meaning_for_control(control)), _ => None },
+            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => Some(self.phone_tile_meaning(id, self.state.effective_phone_grid().tiles.iter().find(|t| t.id == id)?.kind)),
+            DrawerAnchor::Tile { panel, tile } => Some(self.tile_meaning_for_control(self.state.workspace.layout.panel(panel).ok()?.tiles().iter().find(|t| t.id == tile)?.control, anchor)),
+            DrawerAnchor::Header { id } => match self.state.workspace.layout.header.entry(id).ok()?.item { HeaderItem::Tool { control } => Some(self.tile_meaning_for_control(control, anchor)), _ => None },
             _ => None,
         }
     }
@@ -620,7 +620,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let grid = self.state.effective_phone_grid();
         for tile in self.state.phone_tiles_for_grid(&grid) {
             if (!self.state.phone.hidden || tile.kind == PhoneTileKind::Capy) && (tile.enabled || tile.tile.as_ref().is_some_and(|v| v.has_variants)) {
-                builder.push_tile(target, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile.id) }, UiAction::Phone { action: PhoneAction::ActivateTile { id: tile.id } }, self.phone_tile_meaning(tile.kind), tile.tile.as_ref().and_then(|v| v.double_click.as_ref()));
+                builder.push_tile(target, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile.id) }, UiAction::Phone { action: PhoneAction::ActivateTile { id: tile.id } }, self.phone_tile_meaning(tile.id, tile.kind), tile.tile.as_ref().and_then(|v| v.double_click.as_ref()));
             }
         }
         if !self.state.phone.hidden { self.push_variant_sources(&mut builder, target, true, next); }
@@ -670,13 +670,13 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         for panel in self.state.workspace.layout.panels.iter().filter(|p| matches!(p.id, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))) {
             for tile in panel.tiles().iter().filter(|t| t.control != ToolbarControl::Divider && t.control.slider().is_none()) {
                 if let Some(v) = next.toolbar_tiles.get(&(panel.id, tile.id)).filter(|v| v.enabled || v.has_variants) {
-                    builder.push_tile(target, DrawerAnchor::Tile { panel: panel.id, tile: tile.id }, UiAction::ActivateTile { panel: panel.id, tile: tile.id }, self.tile_meaning_for_control(tile.control), v.double_click.as_ref());
+                    builder.push_tile(target, DrawerAnchor::Tile { panel: panel.id, tile: tile.id }, UiAction::ActivateTile { panel: panel.id, tile: tile.id }, self.tile_meaning_for_control(tile.control, DrawerAnchor::Tile { panel: panel.id, tile: tile.id }), v.double_click.as_ref());
                 }
             }
         }
         for entry in self.state.workspace.layout.header.entries() {
             if let HeaderItem::Tool { control } = entry.item && let Some(v) = next.header_items.iter().find(|v| v.id == entry.id && (v.enabled || v.has_variants)) {
-                builder.push_tile(target, DrawerAnchor::Header { id: entry.id }, UiAction::ActivateHeaderItem { id: entry.id }, self.tile_meaning_for_control(control), v.double_click.as_ref());
+                builder.push_tile(target, DrawerAnchor::Header { id: entry.id }, UiAction::ActivateHeaderItem { id: entry.id }, self.tile_meaning_for_control(control, DrawerAnchor::Header { id: entry.id }), v.double_click.as_ref());
             }
         }
         self.push_variant_sources(&mut builder, target, false, next);
@@ -830,7 +830,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             builder.push_menu_sections(target, &[section]);
         }
         builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::CanvasAction, CommandId::ShowCanvasActionBar));
-        if self.state.workspace.layout.fixed_settings() {
+        if self.fixed_settings_presented() {
             for &group in CanvasBarEditorGroup::for_bar_kind(bar.context.kind).iter().filter(|g| g.offered_in(&self.state)) {
                 builder.push_kind(target, OfferKind::OpenBarEditor(bar.context, group));
                 for &id in group.setting_ids() { builder.push_setting(target, id); }

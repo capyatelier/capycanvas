@@ -18404,3 +18404,29 @@ fn phone_drawer_header_vertical_return_clears_pressed_feedback_and_horizontal_wo
         }
     }
 }
+
+#[test]
+fn phone_select_and_fill_and_shape_sheets_show_their_titles_in_light_and_dark() {
+    let fill = ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Fill };
+    let select = ToolbarControl::Command { command: CommandId::Select };
+    for dark in [false, true] {
+        for (preset, sheets) in [
+            (WorkspacePreset::Illustrator, vec![(select, "Select")]),
+            (WorkspacePreset::Photographer, vec![(select, "Select"), (fill, "Fill & Shape")]),
+        ] {
+            let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, preset);
+            h.dark = dark;
+            let tile = |h: &PhoneHarness, control| UiAction::Phone { action: PhoneAction::ActivateTile {
+                id: h.session.state().effective_phone_grid().tiles.iter().find(|t| t.kind == PhoneTileKind::Control(control)).unwrap().id,
+            } };
+            for (control, title) in sheets {
+                let titles = |h: &mut PhoneHarness| text_runs(&h.frame()).into_iter().filter(|run| run == title).count();
+                h.apply([tile(&h, control)]);
+                let before = titles(&mut h);
+                h.apply([tile(&h, control)]);
+                assert_eq!(titles(&mut h), before + 1, "{preset:?} dark={dark}: the second tap shows the {title} sheet with its title");
+                h.apply([tile(&h, control)]);
+            }
+        }
+    }
+}

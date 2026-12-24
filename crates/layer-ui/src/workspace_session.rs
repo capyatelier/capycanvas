@@ -676,7 +676,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
     pub(super) fn reconcile_eraser_for_layout(&mut self, prior_library: Option<bool>) -> Result<bool, String> {
-        let has_library = self.uses_eraser_library();
+        let has_library = self.fixed_settings_presented();
         if !has_library && self.state.is_borrowed_eraser() {
             let native = self.tools
                 .native_eraser_in(&crate::brush_library::ResolvedLibrary::of(&self.tools))

@@ -1012,7 +1012,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ],
             CanvasBarKind::Guide => {
                 let mut sections = vec![vec![item(&CommandId::ShowRulers)]];
-                if self.state.workspace.layout.fixed_settings() && self.layer_interaction.tool == LayerCanvasTool::Move {
+                if self.fixed_settings_presented() && self.layer_interaction.tool == LayerCanvasTool::Move {
                     sections.push([CommandId::MoveLeaveCopy, CommandId::TransformSnapping].iter().map(item).collect());
                 }
                 sections
@@ -1030,7 +1030,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].iter().map(item).collect(),
                     vec![item(&CommandId::SimplifyPaths)],
                 ];
-                if self.state.workspace.layout.fixed_settings() {
+                if self.fixed_settings_presented() {
                     sections.push(
                         [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::ScaleOutlineWidths]
                             .iter()
@@ -1058,7 +1058,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn canvas_bar_editor_group_items(&self, context: CanvasBarContext) -> Vec<ContextMenuItem> {
-        if !self.state.workspace.layout.fixed_settings() {
+        if !self.fixed_settings_presented() {
             return Vec::new();
         }
         let offers = self.controls.offers(ControlSurface::CanvasBar);
@@ -1191,7 +1191,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn command_bar_owns_editor(&self, kind: CanvasBarKind) -> bool {
-        self.state.workspace.layout.fixed_settings()
+        self.fixed_settings_presented()
             && !CanvasBarEditorGroup::for_bar_kind(kind).is_empty()
     }
 

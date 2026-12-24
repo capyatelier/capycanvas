@@ -80,7 +80,7 @@ fn rename_bake(s: &mut UiSession<Recorder>) {
     s.engine.apply_edit(edit).unwrap();
 }
 
-fn bake_session(linked: bool) -> UiSession<Recorder> {
+pub(super) fn bake_session(linked: bool) -> UiSession<Recorder> {
     use layer_core::color::source::*;
     use layer_core::raster::RasterPlane;
     let mut doc = Document::new(PortableId::random(), 128, 96, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });

@@ -400,11 +400,11 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn matching_brush_drawer_for(&self, anchor: &crate::DrawerAnchor, family: BrushSetFamily) -> Option<crate::ContentDrawer> {
         let layout = &self.state.workspace.layout;
-        let fixed = layout.fixed_settings();
+        let fixed = layout.fixed_settings_at(*anchor);
         match anchor {
             crate::DrawerAnchor::Header { .. } => layout.header.entries().find_map(|entry| {
                 let crate::HeaderItem::Tool { control } = entry.item else { return None };
-                let control = self.state.resolve_group(control).map_or(control, |(_, _, _, resolved)| resolved);
+                let control = self.state.resolve_group(control, fixed).map_or(control, |(_, _, _, resolved)| resolved);
                 (control.drawer_brush_family_in(fixed) == Some(family))
                     .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Header { id: entry.id }, fixed).ok())
                     .flatten()
@@ -416,9 +416,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let anchor = crate::DrawerAnchor::Phone {
                         anchor: crate::PhoneDrawerAnchor::Tool(tile.id),
                     };
-                    let control = self.state.resolve_group_for(raw, Some(anchor)).map_or(raw, |(_, _, _, resolved)| resolved);
-                    let matches = raw.drawer_brush_family_for(anchor, fixed) == Some(family)
-                        || control.drawer_brush_family_for(anchor, fixed) == Some(family);
+                    let control = self.state.resolve_group(raw, fixed).map_or(raw, |(_, _, _, resolved)| resolved);
+                    let matches = raw.drawer_brush_family_in(fixed) == Some(family)
+                        || control.drawer_brush_family_in(fixed) == Some(family);
                     matches.then_some(anchor)
                 });
                 let next_anchor = tile_anchor.unwrap_or(crate::DrawerAnchor::Phone {
@@ -430,7 +430,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ))
             }
             crate::DrawerAnchor::Tile { panel, .. } => layout.panel(*panel).ok().and_then(|p| p.tiles().iter().find_map(|tile| {
-                let control = self.state.resolve_group(tile.control).map_or(tile.control, |(_, _, _, resolved)| resolved);
+                let control = self.state.resolve_group(tile.control, fixed).map_or(tile.control, |(_, _, _, resolved)| resolved);
                 (control.drawer_brush_family_in(fixed) == Some(family))
                     .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Tile { panel: *panel, tile: tile.id }, fixed).ok())
                     .flatten()
@@ -450,7 +450,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let target_family = current_family
             .filter(|&f| resolved.set_in_family(set, f))
             .or_else(|| BrushSetFamily::of_tool(target_tool).filter(|&f| resolved.set_in_family(set, f)))
-            .or_else(|| (target_tool == Tool::Eraser && self.uses_eraser_library()).then_some(BrushSetFamily::Eraser))
+            .or_else(|| (target_tool == Tool::Eraser && self.fixed_settings_presented()).then_some(BrushSetFamily::Eraser))
             .or_else(|| resolved.primary_family_of_set(set));
 
         let mut extra = 0u32;
@@ -663,7 +663,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.select_brush_for_painting(id, erasing)?;
                         let was_open = self.brush_settings.is_some();
                         let initial_family = if erasing {
-                            self.uses_eraser_library().then_some(BrushSetFamily::Eraser)
+                            self.fixed_settings_presented().then_some(BrushSetFamily::Eraser)
                         } else {
                             self.state.library_faces.brush_family(id, self.state.brush.tool)
                         };
