@@ -143,7 +143,7 @@ impl WgpuRasterizer {
             .slice(..)
             .map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
                 let _ = sender.send(result.map_err(|error| error.to_string()));
-            }; #[cfg(not(target_arch="wasm32"))] let callback=self.device.callback(callback);callback});
+            }; self.device.callback(callback)});
         raster::wait_mapping(&self.device, &receiver).map_err(GpuRasterError::MapFailed)?;
         let mapped = buffer
             .slice(..)

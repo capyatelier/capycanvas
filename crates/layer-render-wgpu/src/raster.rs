@@ -213,9 +213,7 @@ impl Chunk {
                 let callback = move |result: Result<(), wgpu::BufferAsyncError>| {
                     let _ = tx.send(result.map_err(|e| cause_of(&loss, e.to_string())));
                 };
-                #[cfg(not(target_arch = "wasm32"))]
-                let callback = device.callback(callback);
-                callback
+                device.callback(callback)
             });
             device.request_poll();
         }
@@ -357,7 +355,7 @@ pub(crate) async fn read_mapped(device: &PipelineDevice, buffer: &wgpu::Buffer) 
     let (tx, rx) = futures_channel::oneshot::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, {let callback = move |r: Result<(), wgpu::BufferAsyncError>| {
         let _ = tx.send(r.map_err(|e| e.to_string()));
-    }; #[cfg(not(target_arch = "wasm32"))] let callback = device.callback(callback); callback});
+    }; device.callback(callback)});
     device.request_poll();
     #[cfg(not(target_arch = "wasm32"))]
     wait_mapping(device, &rx)?;
@@ -411,6 +409,8 @@ pub(crate) fn map_then<T: 'static>(
     };
     #[cfg(not(target_arch="wasm32"))]
     let mapped=device.callback(mapped);
+    #[cfg(target_arch="wasm32")]
+    let mapped=move |result| {mapped(result);crate::pipeline_device::post_completion();};
     if let Some(encoder)=encoder {encoder.map_buffer_on_submit(buffer,wgpu::MapMode::Read,..size,mapped);}
     else {buffer.slice(..size).map_async(wgpu::MapMode::Read,mapped);device.request_poll();}
 }

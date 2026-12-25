@@ -845,7 +845,7 @@ impl SnapshotRenderer {
             .slice(..)
             .map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
                 let _ = tx.send(result.map_err(|e| e.to_string()));
-            }; #[cfg(not(target_arch="wasm32"))] let callback=self.renderer.device.callback(callback);callback});
+            }; self.renderer.device.callback(callback)});
         #[cfg(not(target_arch = "wasm32"))]
         crate::raster::wait_mapping(&self.renderer.device, &rx)
             .map_err(GpuRasterError::MapFailed)?;
@@ -975,7 +975,7 @@ impl SnapshotRenderer {
         let (tx, rx) = futures_channel::oneshot::channel();
         readback.slice(..).map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
             let _ = tx.send(result.map_err(|e| e.to_string()));
-        }; #[cfg(not(target_arch="wasm32"))] let callback=self.renderer.device.callback(callback);callback});
+        }; self.renderer.device.callback(callback)});
         #[cfg(not(target_arch = "wasm32"))]
         crate::raster::wait_mapping(&self.renderer.device, &rx).map_err(GpuRasterError::MapFailed)?;
         #[cfg(target_arch = "wasm32")]

@@ -734,7 +734,7 @@ impl Papers {
                 readback.slice(..).map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
                     signal.store(if result.is_ok() { MAPPED } else { FAILED }, Ordering::Release);drop(abandoned);
                     if let Some(wake)=mapped {wake();}
-                }; #[cfg(not(target_arch="wasm32"))] let callback=device.callback(callback);callback});
+                }; device.callback(callback)});
                 device.request_poll();
                 Stage::Probing { readback, state, image }
             }

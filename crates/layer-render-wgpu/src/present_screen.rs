@@ -168,7 +168,7 @@ impl ScreenCounter {
         let abandoned=MappingCompletion(state.clone());
         self.readback.slice(..).map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
             state.store(if result.is_ok() { MAPPED } else { FAILED }, Ordering::Release);drop(abandoned);
-        }; #[cfg(not(target_arch="wasm32"))] let callback=device.callback(callback);callback});
+        }; device.callback(callback)});
         device.request_poll();
         self.pending = Some(signature);
     }
