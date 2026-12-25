@@ -97,8 +97,9 @@ shared choice.
 
 Add Tools offers both predefined groups and individual tools, so a variation can
 also have a dedicated command button. The initial groups are fixed definitions;
-there is no separate group editor. Opening an existing workspace preserves its
-layout. Fresh workspaces and Restore Starting Layout use the current defaults.
+there is no separate group editor. Opening an existing workspace keeps its
+layout and [adds what its preset gained](default-workspaces.md). Fresh workspaces
+and Restore Starting Layout use the current defaults.
 
 Run native popup journeys without `--tablet`, whose synthetic pen serials cannot
 authorize popup grabs.

@@ -37,7 +37,7 @@ fn phone_defaults_stay_unmaterialized_on_read_and_preserve_raw_legacy_phone() {
 
         let saved = serde_json::to_string(&entity).unwrap();
         let mut restored: Entity = serde_json::from_str(&saved).unwrap();
-        restored.resolve_phone().unwrap();
+        restored.upgrade(Platform::Gtk);
         restored.validate().unwrap();
         assert_eq!(restored, entity);
 

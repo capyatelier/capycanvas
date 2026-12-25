@@ -1,6 +1,6 @@
 use layer_ui::{
-    DockLayout, LayoutEdit, LayoutHead, LayoutHistory, LayoutRevision, PanelConfig, TileStyle, ToolbarTile, WorkspaceCapture,
-    WorkspaceWorkingState,
+    DockLayout, LayoutEdit, LayoutHead, LayoutHistory, LayoutOrigin, LayoutRevision, PanelConfig, Platform, TileStyle, ToolbarTile,
+    WorkspaceCapture, WorkspacePreset, WorkspaceWorkingState,
 };
 use crate::{protocol, stored_workspace::StoredWorkspace};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,11 @@ pub const DEFAULT_WORKSPACES: [(&str, layer_ui::WorkspacePreset); 3] = [
         layer_ui::WorkspacePreset::Photographer,
     ),
 ];
+fn included_preset(id: &str) -> Option<WorkspacePreset> {
+    DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == id).map(|(_, preset)| *preset)
+}
 pub(crate) fn is_default_item(id: &str) -> bool {
-    DEFAULT_WORKSPACES.iter().any(|(key, _)| *key == id)
+    included_preset(id).is_some()
 }
 
 pub fn new_id() -> String {
@@ -534,22 +537,21 @@ pub(crate) fn admit_revision(revision: &mut LayoutRevision) -> Result<(), StoreE
     revision.retain_admitted();
     revision.validate(&revision.id).map_err(|_| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ThisLayoutVersionIsNoLongerRetained))
 }
-pub(crate) fn resolve_phone(_workspace: &str, layout: &mut DockLayout) -> Result<(), StoreError> {
-    if layout.phone_grid.is_some() {
-        layout.validate().map_err(StoreError::invalid)?;
+pub(crate) fn upgrade_layouts<'a>(id: &str, platform: Platform, baseline: &DockLayout, layouts: impl IntoIterator<Item = &'a mut DockLayout>) {
+    let included = included_preset(id);
+    let Some(preset) = included.or_else(|| WorkspacePreset::started_from(baseline, platform)) else { return };
+    let origin = LayoutOrigin { preset, platform, included: included.map(|_| baseline) };
+    for layout in layouts {
+        layout.upgrade(&origin);
     }
-    Ok(())
 }
-pub(crate) fn resolve_gallery(workspace: &str, layout: &mut DockLayout) -> Result<(), StoreError> {
-    if let Some((_, preset)) = DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == workspace) {
-        layout.resolve_gallery_defaults(*preset).map_err(StoreError::invalid)?;
+fn starting_layout(id: &str, platform: Platform, baseline: &DockLayout) -> DockLayout {
+    if let Some(preset) = included_preset(id) {
+        return preset.layout(platform);
     }
-    Ok(())
-}
-pub(crate) fn resolve_settings_presentation(workspace: &str, layout: &mut DockLayout) {
-    if let Some((_, preset)) = DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == workspace) {
-        layout.resolve_settings_defaults(*preset);
-    }
+    let mut starting = baseline.clone();
+    upgrade_layouts(id, platform, baseline, [&mut starting]);
+    starting
 }
 fn validate_item(id: &str, metadata: &Metadata, kind: ItemKind, working: Option<&WorkspaceWorkingState>) -> Result<(), StoreError> {
     if id.is_empty() || id.len() > 128 {
@@ -592,39 +594,17 @@ impl Entity {
         let working = (metadata.kind == ItemKind::Workspace).then(|| WorkspaceWorkingState::restore(working.unwrap_or_default()));
         let entity = Self { id, metadata, content, working };
         entity.validate()?;
-        let mut resolved = entity.clone();
-        resolved.resolve_phone()?;
-        resolved.resolve_gallery()?;
-        resolved.resolve_settings_presentation();
         Ok(entity)
     }
-    pub(crate) fn resolve_phone(&mut self) -> Result<(), StoreError> {
+    pub(crate) fn upgrade(&mut self, platform: Platform) {
         if let ItemContent::Workspace { history, baseline } = &mut self.content {
-            for layout in std::iter::once(baseline.as_mut())
-                .chain(history.revisions.values_mut().map(|r| &mut r.layout))
-            {
-                resolve_phone(&self.id, layout)?;
-            }
+            upgrade_layouts(&self.id, platform, baseline, history.revisions.values_mut().map(|revision| &mut revision.layout));
         }
-        Ok(())
     }
-    pub(crate) fn resolve_gallery(&mut self) -> Result<(), StoreError> {
-        if let ItemContent::Workspace { history, baseline } = &mut self.content {
-            for layout in std::iter::once(baseline.as_mut())
-                .chain(history.revisions.values_mut().map(|r| &mut r.layout))
-            {
-                resolve_gallery(&self.id, layout)?;
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn resolve_settings_presentation(&mut self) {
-        if let ItemContent::Workspace { history, baseline } = &mut self.content {
-            for layout in std::iter::once(baseline.as_mut())
-                .chain(history.revisions.values_mut().map(|r| &mut r.layout))
-            {
-                resolve_settings_presentation(&self.id, layout);
-            }
+    pub(crate) fn detach(&mut self, platform: Platform) {
+        self.upgrade(platform);
+        if let ItemContent::Workspace { baseline, .. } = &mut self.content {
+            **baseline = starting_layout(&self.id, platform, baseline);
         }
     }
     /// The same platform-specific definition seeds and repairs included workspaces.
@@ -633,7 +613,7 @@ impl Entity {
         platform: layer_ui::Platform,
         now: u64,
     ) -> Option<Self> {
-        let (_, preset) = DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == id)?;
+        let preset = included_preset(id)?;
         let layout = preset.layout(platform);
         let mut entity = Self::workspace(
             preset.name(),
@@ -697,27 +677,9 @@ impl From<Entity> for EntityHead {
     }
 }
 impl EntityHead {
-    pub(crate) fn resolve_phone(&mut self) -> Result<(), StoreError> {
+    pub(crate) fn upgrade(&mut self, platform: Platform) {
         if let HeadContent::Workspace { head, baseline } = &mut self.content {
-            for layout in [baseline.as_mut(), &mut head.current.layout] {
-                resolve_phone(&self.id, layout)?;
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn resolve_gallery(&mut self) -> Result<(), StoreError> {
-        if let HeadContent::Workspace { head, baseline } = &mut self.content {
-            for layout in [baseline.as_mut(), &mut head.current.layout] {
-                resolve_gallery(&self.id, layout)?;
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn resolve_settings_presentation(&mut self) {
-        if let HeadContent::Workspace { head, baseline } = &mut self.content {
-            for layout in [baseline.as_mut(), &mut head.current.layout] {
-                resolve_settings_presentation(&self.id, layout);
-            }
+            upgrade_layouts(&self.id, platform, baseline, [&mut head.current.layout]);
         }
     }
     pub fn layout(&self) -> Result<&DockLayout, StoreError> {
@@ -726,18 +688,11 @@ impl EntityHead {
             HeadContent::Toolbar { .. } => Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ChooseAWorkspace)),
         }
     }
-    /// Built-in workspaces restore the current shipped preset for this host.
-    /// Copies and custom workspaces retain their original saved baseline.
-    pub fn starting_layout(&self, platform: layer_ui::Platform) -> Result<DockLayout, StoreError> {
-        let HeadContent::Workspace { baseline, .. } = &self.content else {
-            return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ChooseAWorkspace));
-        };
-        if self.metadata.builtin
-            && let Some((_, preset)) = DEFAULT_WORKSPACES.iter().find(|(id, _)| *id == self.id)
-        {
-            return Ok(preset.layout(platform));
+    pub fn starting_layout(&self, platform: Platform) -> Result<DockLayout, StoreError> {
+        match &self.content {
+            HeadContent::Workspace { baseline, .. } => Ok(starting_layout(&self.id, platform, baseline)),
+            HeadContent::Toolbar { .. } => Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ChooseAWorkspace)),
         }
-        Ok(baseline.as_ref().clone())
     }
     pub fn capture(&self) -> Result<WorkspaceCapture, StoreError> {
         match (&self.content, &self.working) {
@@ -825,7 +780,7 @@ impl StoredEntity {
         let mut entity = EntityHead { id, metadata, content: HeadContent::starting(DockLayout::default()), working };
         for (candidate, replaced) in stored.ok().map(|content| (content, false)).into_iter().chain(fallback.map(|content| (content, true))) {
             entity.content = candidate;
-            if entity.validate().and_then(|()| entity.clone().resolve_phone()).is_ok() {
+            if entity.validate().is_ok() {
                 return Ok(Self { entity, generations, claim, fallback: false, replaced });
             }
         }

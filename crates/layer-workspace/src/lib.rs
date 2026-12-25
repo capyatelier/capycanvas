@@ -57,4 +57,6 @@ pub type HostStore = BrowserStore;
 #[cfg(all(test, feature = "native"))]
 mod compat_tests;
 #[cfg(all(test, feature = "native"))]
+mod upgrade_tests;
+#[cfg(all(test, feature = "native"))]
 mod brush_library_workspace_tests;

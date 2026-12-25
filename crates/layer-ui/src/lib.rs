@@ -268,7 +268,7 @@ pub use interaction::{
 pub use layout::{
     Axis, BarEntry, Bounds, CollapsedColumn, CollapsedColumnPlacement, CollapsedGroup, OpenColumn,
     ColumnIcon, ColumnStack, CompactEdgeStrip, Divider, DockBand, DockItem,
-    DividerDrag, DividerGive, DockLayout, DockNode, DockTarget, LayoutResolveInput, Edge, EdgeAlignment, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS,
+    DividerDrag, DividerGive, DockLayout, DockNode, DockTarget, LayoutOrigin, LayoutResolveInput, Edge, EdgeAlignment, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS,
     EDGE_GRAB_DISTANCE, FloatingGroup, FloatingResizeHandle,
     FloatingToolbarLayout, GroupPlacement, PANEL_CONFIGURATION_WIDTH, PANEL_EXPANSION_MS, Panel,
     NoticePlacement, PanelExpansion, PanelMeasurement, PanelScrollMeasurement, ResizeEdge, ResolvedLayout,

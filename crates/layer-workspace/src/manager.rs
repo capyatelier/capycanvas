@@ -40,7 +40,6 @@ struct State {
     latest: Option<EntityHead>,
     unsaved: BTreeMap<String, LayoutRevision>,
     acknowledged: Vec<String>,
-    written: std::collections::BTreeSet<String>,
     pending: Option<PendingSave>,
     failed_operation: Option<CommitBatch>,
     older_failed_operations: Vec<CommitBatch>,
@@ -114,15 +113,9 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 if stored.fallback {
                     stored.entity.content = self.starting_content(&stored.entity.id);
                 }
-                stored.entity.resolve_phone()?;
-                stored.entity.resolve_gallery()?;
-                stored.entity.resolve_settings_presentation();
+                stored.entity.upgrade(self.platform);
             }
-            StoreResponse::Item(entity) => {
-                entity.resolve_phone()?;
-                entity.resolve_gallery()?;
-                entity.resolve_settings_presentation();
-            }
+            StoreResponse::Item(entity) => entity.upgrade(self.platform),
             _ => {}
         }
         Ok(response)
@@ -442,7 +435,6 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         s.saved = Some(incoming);
         s.unsaved.clear();
         s.acknowledged.clear();
-        s.written.clear();
         s.pending = None;
         s.error = None;
         s.error_operation = None;
@@ -698,15 +690,12 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         }
     }
     pub async fn layout_revision(&self, id: &str, revision: &str) -> Result<LayoutRevision> {
+        let active = self.current().filter(|active| active.id == id);
         match self.execute(StoreRequest::Revision { id: id.into(), revision: revision.into() }).await? {
             StoreResponse::Revision(mut revision) => {
-                let state = self.state.borrow();
-                let written = state.latest.as_ref().is_some_and(|latest| latest.id == id) && state.written.contains(&revision.id);
-                if !written {
-                    model::admit_revision(&mut revision)?;
-                    model::resolve_phone(id, &mut revision.layout)?;
-                    model::resolve_gallery(id, &mut revision.layout)?;
-                    model::resolve_settings_presentation(id, &mut revision.layout);
+                model::admit_revision(&mut revision)?;
+                if let Some(HeadContent::Workspace { baseline, .. }) = active.map(|active| active.content) {
+                    model::upgrade_layouts(id, self.platform, &baseline, [&mut revision.layout]);
                 }
                 Ok(*revision)
             }
@@ -1018,7 +1007,6 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                         if let Some(revisions) = pending.revisions {
                             saved.replaced = false;
                             s.unsaved.retain(|id, _| !revisions.contains(id));
-                            s.written.extend(revisions.iter().cloned());
                             s.acknowledged.extend(revisions);
                         }
                     }
@@ -1229,7 +1217,6 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 let mut state = self.state.borrow_mut();
                 state.unsaved.clear();
                 state.acknowledged.clear();
-                state.written.clear();
                 if let Some(saved) = state.saved.as_ref() { state.latest = Some(saved.entity.clone()); }
                 Self::clear_ownership_error(&mut state);
             }
@@ -1315,7 +1302,9 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             }
             _ => edit.into_history(),
         };
-        Ok(Entity { id, metadata, content: ItemContent::Workspace { history, baseline }, working })
+        let mut entity = Entity { id, metadata, content: ItemContent::Workspace { history, baseline }, working };
+        entity.detach(self.platform);
+        Ok(entity)
     }
     pub async fn save_as_new(
         &self,

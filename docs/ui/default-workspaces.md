@@ -243,20 +243,34 @@ retain their ordinary docked Properties panels.
   Deleting the active workspace also reuses an available built-in.
 - Built-in workspaces save layout edits normally but cannot be renamed
   or deleted. `metadata.builtin` enforces this in SQLite and the browser store.
-- Selecting a workspace restores its latest arrangement and Zen presentation; it never
-  reapplies the shipped preset to a healthy workspace. If another window owns
-  it, focus that window through the ownership path instead of taking it over.
+- Selecting a workspace restores its latest arrangement and Zen presentation, with
+  the additions below; it never reapplies the shipped preset to a healthy
+  workspace. If another window owns it, focus that window through the ownership
+  path instead of taking it over.
 - A workspace that cannot decode or validate is listed as unavailable and never
   replaced. Switching to it reports the error; startup falls back to the next
   available workspace.
 - Seeding is idempotent. Upgrades keep existing workspaces and resume the active
   one. On a name collision the user's workspace keeps its name and the seeded
-  one gets a numeric suffix. Saved arrangements stay as they are until Restore
-  Starting Layout, including built-in workspaces that have not been customized.
+  one gets a numeric suffix.
+- A saved arrangement gains what its starting layout gained since it was saved,
+  and keeps everything else as the painter left it. `UPGRADES` in
+  `layout_upgrades.rs` lists these additions in order and each layout saves how
+  many it was offered, so a removed button stays removed. An addition that no
+  longer fits is skipped. They apply in memory whenever a layout is read; the
+  next layout change saves them.
+- To change a shipped layout for existing painters too, append a step to
+  `UPGRADES`; never edit, reorder or remove a released one. A step returns `Ok`
+  without changes when the arrangement already has the addition, or when the
+  painter hid or moved what it touches. `predates` tells an addition the painter
+  removed from one that is new since an included workspace began; custom
+  workspaces can't tell, so they skip those steps. `upgrade_tests.rs` in
+  `layer-workspace` opens every released workspace through the steps and
+  compares it with the current preset.
 - Restore Starting Layout loads the latest shipped layout for built-ins and the
-  saved starting arrangement for custom workspaces and copies. Its dialog
-  previews exactly what it applies. It keeps working tool settings and document
-  edits and adds one undoable layout change.
+  saved starting arrangement, with the same additions, for custom workspaces and
+  copies. Its dialog previews exactly what it applies. It keeps working tool
+  settings and document edits and adds one undoable layout change.
 - Reset All Brushes resets every brush preset's shared settings, including
   inactive presets, through `UiSession::reset_brushes`. It keeps colors, selected
   tool, arrangement and document edits, and adds no layout history.

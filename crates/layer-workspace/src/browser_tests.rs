@@ -618,6 +618,7 @@ fn browser_transactions_match_sqlite_contract() {
             owner: other.clone(),
             id: Some(first.id.clone()),
             entity: None,
+            platform: layer_ui::Platform::Gtk,
             language: layer_ui::UiLanguage::English,
             now: 32029,
         },

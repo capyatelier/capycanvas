@@ -466,6 +466,7 @@ pub enum StoreRequest {
         owner: Owner,
         id: Option<String>,
         entity: Option<Box<Entity>>,
+        platform: layer_ui::Platform,
         language: layer_ui::UiLanguage,
         now: u64,
     },

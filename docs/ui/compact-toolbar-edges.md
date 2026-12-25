@@ -45,7 +45,7 @@ floating freely keep the panel surface.
 
 Sketch's default places size and opacity in the centered left region.
 Dragging the handle to the centered right target moves the same toolbar there.
-Saved layouts keep their toolbar placement until Restore Starting Layout.
+Saved layouts keep the toolbar placement the painter chose.
 
 `DockBand.alignment` is optional in saved layouts. A compact region contains
 standalone toolbar nodes joined along the edge axis. They use the normal dock

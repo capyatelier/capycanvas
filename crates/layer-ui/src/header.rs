@@ -346,6 +346,10 @@ impl HeaderLayout {
         }
     }
 
+    pub(crate) fn has_tool(&self, control: ToolbarControl) -> bool {
+        self.entries().any(|entry| entry.item == HeaderItem::Tool { control })
+    }
+
     pub(crate) fn clear_ids(&mut self) {
         for entry in self.zones.iter_mut().flatten() {
             entry.id = 0;

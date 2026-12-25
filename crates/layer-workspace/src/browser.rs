@@ -359,13 +359,13 @@ impl BrowserDatabase {
                 StoreResponse::Done
             }
             Reopen | Adopted => StoreResponse::Done,
-            ExportPackage { id, entity, language, .. } => {
+            ExportPackage { id, entity, platform, language, .. } => {
                 let entity = match (id, entity) {
                     (Some(id), _) => self.record(&id)?.item(&id)?,
                     (None, Some(entity)) => *entity,
                     (None, None) => return Err(StoreError::invalid("Missing item to export.")),
                 };
-                let exported = apply_export_package(self.editing.as_deref(), &entity, language)?;
+                let exported = apply_export_package(self.editing.as_deref(), entity, platform, language)?;
                 if let Some(editing) = exported.editing {
                     self.editing = Some(editing);
                 }

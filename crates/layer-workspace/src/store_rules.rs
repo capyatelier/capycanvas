@@ -430,14 +430,16 @@ pub(crate) struct ExportedPackageWrite {
 
 pub(crate) fn apply_export_package(
     current: Option<&str>,
-    entity: &Entity,
+    mut entity: Entity,
+    platform: layer_ui::Platform,
     language: layer_ui::UiLanguage,
 ) -> Result<ExportedPackageWrite> {
+    entity.detach(platform);
     let loc = layer_ui::Localizer::shared(language);
     let current_gen = editing_generation(current);
     let (raw_json, before) = raw_editing_object(current, &loc)?;
     let mut after = before.clone();
-    let (bytes, allocated) = package::export_package_with_tools(entity, &loc, Some(&mut after.tools))?;
+    let (bytes, allocated) = package::export_package_with_tools(&entity, &loc, Some(&mut after.tools))?;
     let name = workspace_display_name(&entity.id, &entity.metadata, &loc);
     let kind = match entity.metadata.kind {
         ItemKind::Workspace => PackageKind::WorkspaceBackup,

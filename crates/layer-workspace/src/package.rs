@@ -283,7 +283,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         let StoreResponse::ExportedPackage { name, kind, bytes, editing_generation } = self
             .execute(StoreRequest::ExportPackage {
                 operation_id: new_id(), owner: self.owner.clone(), id: id.clone(), entity,
-                language: self.localization().language(), now: self.clock.get(),
+                platform: self.platform, language: self.localization().language(), now: self.clock.get(),
             })
             .await?
         else {

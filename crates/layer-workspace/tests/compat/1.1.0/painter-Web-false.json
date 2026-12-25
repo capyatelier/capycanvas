@@ -1,0 +1,1411 @@
+{
+  "id": "builtin:workspace:painter",
+  "metadata": {
+    "kind": "workspace",
+    "name": "Sketch",
+    "description": "",
+    "builtin": true,
+    "created_at_ms": "1000",
+    "modified_at_ms": "1000",
+    "last_used_ms": "1000"
+  },
+  "content": {
+    "type": "workspace",
+    "history": {
+      "version": 2,
+      "generation": "0",
+      "current": "r0",
+      "undo": [],
+      "redo": [],
+      "revisions": {
+        "r0": {
+          "id": "r0",
+          "layout": {
+            "phone": [
+              {
+                "id": 22,
+                "control": {
+                  "kind": "command",
+                  "command": "pen"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 23,
+                "control": {
+                  "kind": "command",
+                  "command": "pencil"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 24,
+                "control": {
+                  "kind": "tool_slot",
+                  "slot": "paint"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 25,
+                "control": {
+                  "kind": "command",
+                  "command": "sculpt"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 26,
+                "control": {
+                  "kind": "command",
+                  "command": "eraser"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 27,
+                "control": {
+                  "kind": "tool_slot",
+                  "slot": "bucket"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 28,
+                "control": {
+                  "kind": "panel",
+                  "panel": "layers"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 29,
+                "control": {
+                  "kind": "color"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              }
+            ],
+            "header": {
+              "size": "medium",
+              "zones": [
+                [
+                  {
+                    "id": 1,
+                    "item": {
+                      "kind": "capy"
+                    }
+                  },
+                  {
+                    "id": 2,
+                    "item": {
+                      "kind": "menu"
+                    }
+                  },
+                  {
+                    "id": 3,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "panel",
+                        "panel": "adjustments"
+                      }
+                    }
+                  },
+                  {
+                    "id": 4,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "command",
+                        "command": "select"
+                      }
+                    }
+                  },
+                  {
+                    "id": 5,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "command",
+                        "command": "scale_rotate"
+                      }
+                    }
+                  }
+                ],
+                [
+                  {
+                    "id": 6,
+                    "item": {
+                      "kind": "workspaces"
+                    }
+                  }
+                ],
+                [
+                  {
+                    "id": 7,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "command",
+                        "command": "drawing_brush"
+                      }
+                    }
+                  },
+                  {
+                    "id": 8,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "command",
+                        "command": "sculpt"
+                      }
+                    }
+                  },
+                  {
+                    "id": 9,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "command",
+                        "command": "eraser"
+                      }
+                    }
+                  },
+                  {
+                    "id": 10,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "tool_slot",
+                        "slot": "fill"
+                      }
+                    }
+                  },
+                  {
+                    "id": 11,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "panel",
+                        "panel": "layers"
+                      }
+                    }
+                  },
+                  {
+                    "id": 12,
+                    "item": {
+                      "kind": "tool",
+                      "control": {
+                        "kind": "color"
+                      }
+                    }
+                  },
+                  {
+                    "id": 13,
+                    "item": {
+                      "kind": "fullscreen"
+                    }
+                  }
+                ]
+              ],
+              "next_id": 14
+            },
+            "canvas_info": {
+              "visible": false
+            },
+            "canvas_bar": true,
+            "bands": [
+              {
+                "alignment": "center",
+                "id": 22,
+                "edge": "left",
+                "extent": 42.0,
+                "root": {
+                  "kind": "tabs",
+                  "id": 20,
+                  "panels": [
+                    "toolbar:19"
+                  ],
+                  "active": "toolbar:19",
+                  "tab_style": "automatic"
+                }
+              }
+            ],
+            "panels": [
+              {
+                "id": "toolbar",
+                "hide_tab": true,
+                "tile_style": "medium",
+                "content": {
+                  "kind": "toolbar",
+                  "name": null,
+                  "tiles": [
+                    {
+                      "id": 1,
+                      "control": {
+                        "kind": "command",
+                        "command": "drawing_brush"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 2,
+                      "control": {
+                        "kind": "command",
+                        "command": "eraser"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 3,
+                      "control": {
+                        "kind": "command",
+                        "command": "sculpt"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 4,
+                      "control": {
+                        "kind": "command",
+                        "command": "fill"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 5,
+                      "control": {
+                        "kind": "divider"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 6,
+                      "control": {
+                        "kind": "command",
+                        "command": "eyedropper"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 7,
+                      "control": {
+                        "kind": "color"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 8,
+                      "control": {
+                        "kind": "panel",
+                        "panel": "sizes"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "brushes",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "brushes"
+                  ]
+                }
+              },
+              {
+                "id": "tool_settings",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "tool_settings"
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "color_wheel"
+                  ]
+                }
+              },
+              {
+                "id": "palettes",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": []
+                }
+              },
+              {
+                "id": "sizes",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "size_presets"
+                  ]
+                }
+              },
+              {
+                "id": "layers",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "layer_actions",
+                    "layers",
+                    "layer_opacity"
+                  ]
+                }
+              },
+              {
+                "id": "adjustments",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "adjustments"
+                  ]
+                }
+              },
+              {
+                "id": "properties",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "properties"
+                  ]
+                }
+              },
+              {
+                "id": "stats",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "stats"
+                  ]
+                }
+              },
+              {
+                "id": "navigator",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "navigator"
+                  ]
+                }
+              },
+              {
+                "id": "proof",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": []
+                }
+              },
+              {
+                "id": "histogram",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "histogram"
+                  ]
+                }
+              },
+              {
+                "id": "waveform",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "waveform"
+                  ]
+                }
+              },
+              {
+                "id": "brush_sets",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "brush_sets"
+                  ]
+                }
+              },
+              {
+                "id": "tools",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "tools"
+                  ]
+                }
+              },
+              {
+                "id": "sculpt_sets",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "sculpt_sets"
+                  ]
+                }
+              },
+              {
+                "id": "filter_types",
+                "hide_tab": false,
+                "tile_style": "small",
+                "content": {
+                  "kind": "controls",
+                  "visible": [
+                    "filter_types"
+                  ]
+                }
+              },
+              {
+                "id": "commands",
+                "hide_tab": true,
+                "tile_style": "medium",
+                "content": {
+                  "kind": "toolbar",
+                  "name": null,
+                  "tiles": [
+                    {
+                      "id": 9,
+                      "control": {
+                        "kind": "command",
+                        "command": "undo"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 10,
+                      "control": {
+                        "kind": "command",
+                        "command": "redo"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 11,
+                      "control": {
+                        "kind": "divider"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 12,
+                      "control": {
+                        "kind": "command",
+                        "command": "select"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 13,
+                      "control": {
+                        "kind": "command",
+                        "command": "scale_rotate"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 14,
+                      "control": {
+                        "kind": "divider"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 15,
+                      "control": {
+                        "kind": "panel",
+                        "panel": "brushes"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 16,
+                      "control": {
+                        "kind": "panel",
+                        "panel": "layers"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "toolbar:19",
+                "hide_tab": false,
+                "tile_style": "medium",
+                "content": {
+                  "kind": "toolbar",
+                  "name": "Brush controls",
+                  "tiles": [
+                    {
+                      "id": 17,
+                      "control": {
+                        "kind": "brush_size_slider"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 19,
+                      "control": {
+                        "kind": "color_picker"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 18,
+                      "control": {
+                        "kind": "brush_strength_slider"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 20,
+                      "control": {
+                        "kind": "command",
+                        "command": "undo"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    },
+                    {
+                      "id": 21,
+                      "control": {
+                        "kind": "command",
+                        "command": "redo"
+                      },
+                      "slider_style": {
+                        "show_value": false,
+                        "expand": false
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "floating": [],
+            "collapsed": [],
+            "column_stacks": [],
+            "fit_tab_groups": [],
+            "fit_height_groups": [],
+            "next_tile_id": 30,
+            "next_id": 23
+          },
+          "description": {
+            "change": "starting"
+          },
+          "timestamp_ms": "1000"
+        }
+      }
+    },
+    "baseline": {
+      "phone": [
+        {
+          "id": 22,
+          "control": {
+            "kind": "command",
+            "command": "pen"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        },
+        {
+          "id": 23,
+          "control": {
+            "kind": "command",
+            "command": "pencil"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        },
+        {
+          "id": 24,
+          "control": {
+            "kind": "tool_slot",
+            "slot": "paint"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        },
+        {
+          "id": 25,
+          "control": {
+            "kind": "command",
+            "command": "sculpt"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        },
+        {
+          "id": 26,
+          "control": {
+            "kind": "command",
+            "command": "eraser"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        },
+        {
+          "id": 27,
+          "control": {
+            "kind": "tool_slot",
+            "slot": "bucket"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        },
+        {
+          "id": 28,
+          "control": {
+            "kind": "panel",
+            "panel": "layers"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        },
+        {
+          "id": 29,
+          "control": {
+            "kind": "color"
+          },
+          "slider_style": {
+            "show_value": false,
+            "expand": false
+          }
+        }
+      ],
+      "header": {
+        "size": "medium",
+        "zones": [
+          [
+            {
+              "id": 1,
+              "item": {
+                "kind": "capy"
+              }
+            },
+            {
+              "id": 2,
+              "item": {
+                "kind": "menu"
+              }
+            },
+            {
+              "id": 3,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "panel",
+                  "panel": "adjustments"
+                }
+              }
+            },
+            {
+              "id": 4,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "command",
+                  "command": "select"
+                }
+              }
+            },
+            {
+              "id": 5,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "command",
+                  "command": "scale_rotate"
+                }
+              }
+            }
+          ],
+          [
+            {
+              "id": 6,
+              "item": {
+                "kind": "workspaces"
+              }
+            }
+          ],
+          [
+            {
+              "id": 7,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "command",
+                  "command": "drawing_brush"
+                }
+              }
+            },
+            {
+              "id": 8,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "command",
+                  "command": "sculpt"
+                }
+              }
+            },
+            {
+              "id": 9,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "command",
+                  "command": "eraser"
+                }
+              }
+            },
+            {
+              "id": 10,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "tool_slot",
+                  "slot": "fill"
+                }
+              }
+            },
+            {
+              "id": 11,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "panel",
+                  "panel": "layers"
+                }
+              }
+            },
+            {
+              "id": 12,
+              "item": {
+                "kind": "tool",
+                "control": {
+                  "kind": "color"
+                }
+              }
+            },
+            {
+              "id": 13,
+              "item": {
+                "kind": "fullscreen"
+              }
+            }
+          ]
+        ],
+        "next_id": 14
+      },
+      "canvas_info": {
+        "visible": false
+      },
+      "canvas_bar": true,
+      "bands": [
+        {
+          "alignment": "center",
+          "id": 22,
+          "edge": "left",
+          "extent": 42.0,
+          "root": {
+            "kind": "tabs",
+            "id": 20,
+            "panels": [
+              "toolbar:19"
+            ],
+            "active": "toolbar:19",
+            "tab_style": "automatic"
+          }
+        }
+      ],
+      "panels": [
+        {
+          "id": "toolbar",
+          "hide_tab": true,
+          "tile_style": "medium",
+          "content": {
+            "kind": "toolbar",
+            "name": null,
+            "tiles": [
+              {
+                "id": 1,
+                "control": {
+                  "kind": "command",
+                  "command": "drawing_brush"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 2,
+                "control": {
+                  "kind": "command",
+                  "command": "eraser"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 3,
+                "control": {
+                  "kind": "command",
+                  "command": "sculpt"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 4,
+                "control": {
+                  "kind": "command",
+                  "command": "fill"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 5,
+                "control": {
+                  "kind": "divider"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 6,
+                "control": {
+                  "kind": "command",
+                  "command": "eyedropper"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 7,
+                "control": {
+                  "kind": "color"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 8,
+                "control": {
+                  "kind": "panel",
+                  "panel": "sizes"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "brushes",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "brushes"
+            ]
+          }
+        },
+        {
+          "id": "tool_settings",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "tool_settings"
+            ]
+          }
+        },
+        {
+          "id": "color",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "color_wheel"
+            ]
+          }
+        },
+        {
+          "id": "palettes",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": []
+          }
+        },
+        {
+          "id": "sizes",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "size_presets"
+            ]
+          }
+        },
+        {
+          "id": "layers",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "layer_actions",
+              "layers",
+              "layer_opacity"
+            ]
+          }
+        },
+        {
+          "id": "adjustments",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "adjustments"
+            ]
+          }
+        },
+        {
+          "id": "properties",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "properties"
+            ]
+          }
+        },
+        {
+          "id": "stats",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "stats"
+            ]
+          }
+        },
+        {
+          "id": "navigator",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "navigator"
+            ]
+          }
+        },
+        {
+          "id": "proof",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": []
+          }
+        },
+        {
+          "id": "histogram",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "histogram"
+            ]
+          }
+        },
+        {
+          "id": "waveform",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "waveform"
+            ]
+          }
+        },
+        {
+          "id": "brush_sets",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "brush_sets"
+            ]
+          }
+        },
+        {
+          "id": "tools",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "tools"
+            ]
+          }
+        },
+        {
+          "id": "sculpt_sets",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "sculpt_sets"
+            ]
+          }
+        },
+        {
+          "id": "filter_types",
+          "hide_tab": false,
+          "tile_style": "small",
+          "content": {
+            "kind": "controls",
+            "visible": [
+              "filter_types"
+            ]
+          }
+        },
+        {
+          "id": "commands",
+          "hide_tab": true,
+          "tile_style": "medium",
+          "content": {
+            "kind": "toolbar",
+            "name": null,
+            "tiles": [
+              {
+                "id": 9,
+                "control": {
+                  "kind": "command",
+                  "command": "undo"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 10,
+                "control": {
+                  "kind": "command",
+                  "command": "redo"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 11,
+                "control": {
+                  "kind": "divider"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 12,
+                "control": {
+                  "kind": "command",
+                  "command": "select"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 13,
+                "control": {
+                  "kind": "command",
+                  "command": "scale_rotate"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 14,
+                "control": {
+                  "kind": "divider"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 15,
+                "control": {
+                  "kind": "panel",
+                  "panel": "brushes"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 16,
+                "control": {
+                  "kind": "panel",
+                  "panel": "layers"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "toolbar:19",
+          "hide_tab": false,
+          "tile_style": "medium",
+          "content": {
+            "kind": "toolbar",
+            "name": "Brush controls",
+            "tiles": [
+              {
+                "id": 17,
+                "control": {
+                  "kind": "brush_size_slider"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 19,
+                "control": {
+                  "kind": "color_picker"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 18,
+                "control": {
+                  "kind": "brush_strength_slider"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 20,
+                "control": {
+                  "kind": "command",
+                  "command": "undo"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              },
+              {
+                "id": 21,
+                "control": {
+                  "kind": "command",
+                  "command": "redo"
+                },
+                "slider_style": {
+                  "show_value": false,
+                  "expand": false
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "floating": [],
+      "collapsed": [],
+      "column_stacks": [],
+      "fit_tab_groups": [],
+      "fit_height_groups": [],
+      "next_tile_id": 30,
+      "next_id": 23
+    }
+  },
+  "working": {
+    "version": 1,
+    "zen_mode": false
+  }
+}

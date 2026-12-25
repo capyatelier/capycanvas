@@ -260,8 +260,8 @@ impl SqliteStore {
                     .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
                 Ok(StoreResponse::Done)
             }
-            StoreRequest::ExportPackage { operation_id: _, owner: _, id, entity, language, now: _ } => {
-                self.export_package(id, entity.map(|e| *e), language)
+            StoreRequest::ExportPackage { operation_id: _, owner: _, id, entity, platform, language, now: _ } => {
+                self.export_package(id, entity.map(|e| *e), platform, language)
             }
             StoreRequest::ImportPackage { operation_id, owner, payload, expected, now, language, bind_window } => {
                 self.import_package(operation_id, owner, payload, expected, now, language, bind_window)
@@ -558,14 +558,14 @@ impl SqliteStore {
         tx.commit()?;
         Ok(result)
     }
-    fn export_package(&mut self, id: Option<String>, entity: Option<Entity>, language: layer_ui::UiLanguage) -> Result<StoreResponse> {
+    fn export_package(&mut self, id: Option<String>, entity: Option<Entity>, platform: layer_ui::Platform, language: layer_ui::UiLanguage) -> Result<StoreResponse> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let entity = match (id, entity) {
             (Some(id), _) => item(&tx, &id)?,
             (None, Some(entity)) => entity,
             (None, None) => return Err(StoreError::invalid("Missing item to export.")),
         };
-        let exported = apply_export_package(read_editing(&tx)?.as_deref(), &entity, language)?;
+        let exported = apply_export_package(read_editing(&tx)?.as_deref(), entity, platform, language)?;
         if let Some(editing) = exported.editing { write_editing(&tx, &editing)?; }
         tx.commit()?;
         Ok(StoreResponse::ExportedPackage { name: exported.name, kind: exported.kind, bytes: exported.bytes, editing_generation: exported.editing_generation })

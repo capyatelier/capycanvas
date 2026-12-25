@@ -182,8 +182,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             working:if let Some(working)=&write.working_json {Some(serde_json::from_str(working)?)} else {base.as_ref().and_then(|e|e.working.clone())},
         };
         let source = (write.id.clone(), entity.metadata.clone());
-        entity.resolve_phone()?;
-        entity.resolve_settings_presentation();
+        entity.detach(self.platform);
         entity.id = new_id();
         entity.metadata.name = message(&self.localization(), layer_ui::MessageId::WORKSPACE_RECOVERED_NAME,
             &[("name", self.display_name(&write.id, &entity.metadata).chars().take(90).collect())])

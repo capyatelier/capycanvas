@@ -4,7 +4,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-fn fixture_root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat") }
+pub(crate) fn fixture_root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat") }
+pub(crate) fn included_fixture(id: &str, platform: Platform) -> String {
+    let tablet = matches!(platform, Platform::Android | Platform::Ios);
+    format!("{}-{platform:?}-{tablet}.json", id.rsplit(':').next().unwrap())
+}
 fn write_json(directory: &Path, name: &str, value: &impl serde::Serialize) {
     std::fs::write(directory.join(name), serde_json::to_vec_pretty(value).unwrap()).unwrap();
 }
@@ -87,10 +91,7 @@ fn generate(output: &Path, release: bool) {
     for (id,_) in DEFAULT_WORKSPACES {
         for platform in Platform::ALL {
             let entity = Entity::included_workspace(id,platform,1000).unwrap();
-            if id == DEFAULT_WORKSPACES[1].0 {
-                let tablet = matches!(platform,Platform::Android | Platform::Ios);
-                write_json(&directory, &format!("{}-{platform:?}-{tablet}.json",id.rsplit(':').next().unwrap()), &entity);
-            }
+            write_json(&directory, &included_fixture(id, platform), &entity);
             if platform == Platform::Gtk { entities.push(entity); }
         }
     }
@@ -141,50 +142,6 @@ fn portable(mut entity: Entity) -> Value {
         history.generation = 0;
     }
     serde_json::to_value(entity).unwrap()
-}
-
-fn with_read_defaults(mut entity: Entity) -> Entity {
-    let original = entity.clone();
-    entity.resolve_phone().unwrap();
-    if let (ItemContent::Workspace { history: before, baseline: first }, ItemContent::Workspace { history: after, baseline: next }) = (&original.content, &entity.content) {
-        let old = std::iter::once(first.as_ref()).chain(before.revisions.values().map(|revision| &revision.layout));
-        let new = std::iter::once(next.as_ref()).chain(after.revisions.values().map(|revision| &revision.layout));
-        for (old, new) in old.zip(new) {
-            assert_eq!(old.phone, new.phone);
-            assert_eq!(old.phone_grid, new.phone_grid);
-            assert_eq!(old, new);
-        }
-    }
-    let before_gallery = entity.clone();
-    entity.resolve_gallery().unwrap();
-    if let (ItemContent::Workspace { history: before, baseline: first }, ItemContent::Workspace { history: after, baseline: next }) = (&before_gallery.content, &entity.content) {
-        let builtin = DEFAULT_WORKSPACES.iter().any(|(id, _)| *id == entity.id);
-        let old = std::iter::once(first.as_ref()).chain(before.revisions.values().map(|revision| &revision.layout));
-        let new = std::iter::once(next.as_ref()).chain(after.revisions.values().map(|revision| &revision.layout));
-        for (old, new) in old.zip(new) {
-            if !builtin || old.gallery_placed {
-                assert_eq!(old, new);
-            } else {
-                assert!(new.gallery_placed && new.has_gallery_command());
-            }
-        }
-    }
-    let before_settings = entity.clone();
-    entity.resolve_settings_presentation();
-    if let (ItemContent::Workspace { history: before, baseline: first }, ItemContent::Workspace { history: after, baseline: next }) = (&before_settings.content, &entity.content) {
-        let shipped = DEFAULT_WORKSPACES.iter().find(|(id, _)| *id == entity.id).map(|(_, preset)| *preset);
-        let old = std::iter::once(first.as_ref()).chain(before.revisions.values().map(|revision| &revision.layout));
-        let new = std::iter::once(next.as_ref()).chain(after.revisions.values().map(|revision| &revision.layout));
-        for (old, new) in old.zip(new) {
-            match shipped {
-                Some(preset) if old.settings_presentation.is_none() => {
-                    assert_eq!(new.settings_presentation, Some(preset.settings_presentation()));
-                }
-                _ => assert_eq!(old, new),
-            }
-        }
-    }
-    entity
 }
 
 #[test]
@@ -339,7 +296,9 @@ fn check_inputs(directory: &Path, check: impl Fn(&str, Value)) {
                 assert_eq!(dst_h.layout().phone, src_h.layout().phone);
                 assert!(dst_h.layout().phone_grid.is_none());
             }
-            assert_eq!(portable(loaded),portable(with_read_defaults(entity.clone())));
+            let mut upgraded = entity.clone();
+            upgraded.upgrade(Platform::Gtk);
+            assert_eq!(portable(loaded),portable(upgraded));
         }
         crate::controller_tests::close_native(controller,&mut host);
     }

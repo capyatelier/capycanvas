@@ -232,7 +232,7 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
       });
       const exported = await exec({
         type: 'export_package', operation_id: 'op-exp', owner: wsOwner,
-        id: wsId, entity: null, language: 'en', now: now + 90
+        id: wsId, entity: null, platform: 'web', language: 'en', now: now + 90
       });
       const pkgFile = new Blob([new Uint8Array(exported.value.bytes)]);
       const importHeader = JSON.stringify({

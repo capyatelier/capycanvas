@@ -385,57 +385,6 @@ fn gallery_command_is_placed_in_every_built_in_workspace_menu_and_shortcut() {
 }
 
 #[test]
-fn pre_gallery_built_in_layouts_receive_gallery_once_and_respect_user_removal() {
-    use crate::{CommandId, HeaderItem, HeaderZone, Panel, ToolbarControl, WorkspacePreset};
-    let gallery_control = ToolbarControl::Command { command: CommandId::Gallery };
-    for preset in WorkspacePreset::ALL {
-        let mut legacy = preset.layout(Platform::Gtk);
-        legacy.gallery_placed = false;
-        for zone in &mut legacy.header.zones {
-            zone.retain(|e| e.item != HeaderItem::Tool { control: gallery_control });
-        }
-        for panel in &mut legacy.panels {
-            if let Ok(tiles) = panel.tiles_mut() {
-                tiles.retain(|t| t.control != gallery_control);
-            }
-        }
-        assert!(!legacy.has_gallery_command());
-        legacy.resolve_gallery_defaults(preset).unwrap();
-        assert!(legacy.gallery_placed);
-        assert!(legacy.has_gallery_command());
-        legacy.validate().unwrap();
-        match preset {
-            WorkspacePreset::Painter => {
-                let left: Vec<_> = legacy.header.zones[HeaderZone::Left.index()].iter().map(|e| e.item).collect();
-                let g = left.iter().position(|i| *i == HeaderItem::Tool { control: gallery_control }).unwrap();
-                let m = left.iter().position(|i| *i == HeaderItem::Menu).unwrap();
-                assert_eq!(g + 1, m);
-            }
-            WorkspacePreset::Illustrator => {
-                let cmds: Vec<_> = legacy.panel(Panel::Commands).unwrap().tiles().iter().map(|t| t.control).collect();
-                assert_eq!(cmds[0], gallery_control);
-                assert_eq!(cmds[1], ToolbarControl::Command { command: CommandId::OneFingerDrag });
-            }
-            WorkspacePreset::Photographer => {
-                let cmds: Vec<_> = legacy.panel(Panel::Commands).unwrap().tiles().iter().map(|t| t.control).collect();
-                assert_eq!(cmds[0], gallery_control);
-                assert_eq!(cmds[1], ToolbarControl::Command { command: CommandId::NewDocument });
-            }
-        }
-        for zone in &mut legacy.header.zones {
-            zone.retain(|e| e.item != HeaderItem::Tool { control: gallery_control });
-        }
-        for panel in &mut legacy.panels {
-            if let Ok(tiles) = panel.tiles_mut() {
-                tiles.retain(|t| t.control != gallery_control);
-            }
-        }
-        legacy.resolve_gallery_defaults(preset).unwrap();
-        assert!(!legacy.has_gallery_command(), "explicit user removal must not be re-added");
-    }
-}
-
-#[test]
 fn gallery_drawings_close_without_prompt_while_external_drawings_still_ask() {
     use crate::{DocumentRequest, HostRequestKind, LayerAction, session::test_support::{layer, session}};
     let mut gallery_session = session(Platform::Gtk);

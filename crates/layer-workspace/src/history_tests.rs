@@ -1,7 +1,8 @@
 use crate::*;
+use crate::upgrade_tests::{DRAG, layout, released, remove};
 use layer_ui::{
-    CommandId, DockLayout, HeaderAction, HeaderSize, LayoutChange, LayoutEdit, LayoutHistory, LayoutRevision, Localizer, Platform,
-    PreparedWorkspace, UiAction, UiLanguage, WorkspaceWorkingState,
+    CommandId, DockLayout, DockTarget, HeaderAction, HeaderSize, LayoutChange, LayoutEdit, LayoutHistory, LayoutRevision, Localizer, Panel,
+    Platform, PreparedWorkspace, UiAction, UiLanguage, WorkspacePreset, WorkspaceWorkingState,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -598,4 +599,111 @@ fn undo_and_redo_of_stored_revisions_return_exactly_the_layouts_they_left() {
     window.save();
     assert!(window.layout().phone_grid.is_none());
     gesture(&mut window, [520., 260.]);
+}
+
+fn moved(layout: &DockLayout) -> DockLayout {
+    let mut layout = layout.clone();
+    layout.move_panel([1200., 900.], Panel::Layers, DockTarget::Float { position: [480., 220.] }).unwrap();
+    layer_ui::durable_layout(&layout)
+}
+fn seeded(backend: &impl Backend, release: &str) -> Entity {
+    let entity = released(release, WorkspacePreset::Illustrator, Platform::Gtk).entity;
+    backend.seed(entity.clone());
+    entity
+}
+fn revisions(entity: &Entity) -> Vec<&DockLayout> {
+    let ItemContent::Workspace { history, .. } = &entity.content else { panic!() };
+    history.revisions.values().map(|revision| &revision.layout).collect()
+}
+fn assert_restores_nothing(entity: Entity) {
+    let layout = layout(&entity).clone();
+    let starting = EntityHead::from(entity).starting_layout(Platform::Gtk).unwrap();
+    assert!(!layout.starting_layout_available(&starting, false));
+}
+
+fn a_released_workspace_upgrades_on_opening_and_keeps_later_edits(backend: impl Backend) {
+    let id = seeded(&backend, "1.0.15").id;
+    let stored = backend.content(&id).0;
+    let mut window = Window::start(backend.store());
+    window.switch(&id);
+    let opened = window.layout();
+    let today = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    assert!(!opened.starting_layout_available(&today, false));
+    assert!(!window.host.session.command(CommandId::ResetLayout).enabled, "Restore Starting Layout has nothing to restore");
+    assert!(window.host.session.state().workspace.layout.column_stacks.iter().any(|stack| stack.open_column.is_some()), "Paint's right column opens");
+    assert_eq!(backend.content(&id).0, stored, "opening writes nothing");
+    let mut without = opened.clone();
+    remove(&mut without, DRAG);
+    window.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState { layout: without.clone(), ..Default::default() }) });
+    window.save();
+    window.invoke(CommandId::UndoWorkspace);
+    assert_eq!(window.layout(), opened, "Undo returns the upgraded layout");
+    window.invoke(CommandId::RedoWorkspace);
+    window.save();
+    assert_eq!(window.layout(), without);
+    pollster::block_on(window.controller.manager.close()).unwrap();
+    let mut again = Window::start(backend.store());
+    again.switch(&id);
+    assert_eq!(again.layout(), without, "what the painter removed after the upgrade stays removed");
+    again.invoke(CommandId::UndoWorkspace);
+    assert_eq!(again.layout(), opened, "Undo after reopening upgrades the older version again");
+}
+#[test]
+fn released_workspaces_upgrade_on_opening_and_keep_later_edits() {
+    a_released_workspace_upgrades_on_opening_and_keeps_later_edits(Native::new());
+    a_released_workspace_upgrades_on_opening_and_keeps_later_edits(Web::default());
+}
+
+fn copies_and_exports_carry_the_upgraded_history(backend: impl Backend) {
+    let source = seeded(&backend, "1.0.15");
+    let m = WorkspaceManager::new(backend.store(), Platform::Gtk);
+    pollster::block_on(async {
+        m.activate(m.prepare_switch(&source.id, NOW).await.unwrap());
+        let mut capture = m.current().unwrap().capture().unwrap();
+        let edited = moved(capture.history.layout());
+        capture.history.append(&edited, LayoutChange::Restored);
+        m.observe(capture.clone(), NOW + 1);
+        let exported = m.export_item(&source.id).await.unwrap();
+        assert_eq!(m.export_package_portable(&m.item(&source.id).await.unwrap()).await.unwrap(), exported);
+        let imported = import_package(&exported, PackageKind::WorkspaceBackup, NOW).unwrap();
+        assert_eq!(layout(&imported), &edited, "an export right after a move includes it");
+        let saved = m.save_as_new(capture, "Mine", NOW + 2).await.unwrap().entity.id;
+        for mut copy in [imported, m.item(&saved).await.unwrap()] {
+            assert_eq!(revisions(&copy).len(), 2);
+            assert!(revisions(&copy).iter().all(|layout| layout.has_tool(DRAG)), "Undo in the copy keeps the upgrade");
+            let ItemContent::Workspace { history, .. } = &mut copy.content else { panic!() };
+            history.current = history.undo.pop().unwrap();
+            assert_restores_nothing(copy);
+        }
+    });
+}
+#[test]
+fn copies_and_exports_of_released_workspaces_carry_the_upgraded_history() {
+    copies_and_exports_carry_the_upgraded_history(Native::new());
+    copies_and_exports_carry_the_upgraded_history(Web::default());
+}
+
+#[test]
+fn a_recovered_save_from_an_earlier_version_upgrades_every_layout() {
+    let backend = Native::new();
+    let source = seeded(&backend, "1.0.15");
+    let m = WorkspaceManager::new(backend.store(), Platform::Gtk);
+    pollster::block_on(async {
+        m.activate(m.prepare_switch(&source.id, NOW).await.unwrap());
+        let mut capture = m.current().unwrap().capture().unwrap();
+        capture.history.append(&moved(layout(&source)), LayoutChange::Restored);
+        backend.sql().execute_batch("CREATE TRIGGER interrupt_layout BEFORE UPDATE OF content ON items BEGIN SELECT RAISE(ABORT,'interrupted save'); END;").unwrap();
+        m.observe(capture, NOW + 1);
+        assert!(m.flush().await.is_err());
+        backend.sql().execute_batch("DROP TRIGGER interrupt_layout;").unwrap();
+        m.release_owner().await.unwrap();
+        let other = WorkspaceManager::new(backend.store(), Platform::Gtk);
+        other.refresh().await.unwrap();
+        let changes = other.interrupted_changes(NOW).await.unwrap();
+        let recovered = other.recover_interrupted(&changes[0].0, NOW).await.unwrap().unwrap().entity.id;
+        let recovered = other.item(&recovered).await.unwrap();
+        assert_eq!(revisions(&recovered).len(), 2);
+        assert!(revisions(&recovered).iter().all(|layout| layout.has_tool(DRAG)));
+        assert_eq!(layout(&recovered).floating.len(), 1, "the interrupted move is kept");
+    });
 }

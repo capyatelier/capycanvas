@@ -25,6 +25,14 @@ impl WorkspacePreset {
         Self::for_workspace_id(id)
     }
 
+    pub fn started_from(baseline: &DockLayout, platform: crate::Platform) -> Option<Self> {
+        let tools = |layout: &DockLayout| {
+            layout.panel(Panel::Toolbar).ok().map(|panel| panel.tiles().iter().map(|tile| tile.control).collect::<Vec<_>>())
+        };
+        let started = tools(baseline)?;
+        Self::ALL.into_iter().find(|preset| tools(&preset.layout(platform)).as_ref() == Some(&started))
+    }
+
     pub fn phone_grid_tiles(self) -> &'static [crate::PhoneTileKind] {
         use crate::{CommandId as C, Panel as P, PhoneTileKind as K, ToolSlotId as S};
         use ToolbarControl::{Color, Command as T, Panel, ToolSlot as Slot};
@@ -113,7 +121,6 @@ impl WorkspacePreset {
         let mut layout = match self {
             Self::Painter => {
                 let mut layout = Self::painter_layout(platform);
-                layout.gallery_placed = true;
                 layout.resolve_settings_defaults(self);
                 return layout;
             },
@@ -182,7 +189,6 @@ impl WorkspacePreset {
             }
             fit_right_column(&mut layout);
         }
-        layout.gallery_placed = true;
         layout.resolve_settings_defaults(self);
         layout
     }
@@ -194,12 +200,16 @@ impl WorkspacePreset {
         for tile in layout.panel_mut(sliders).unwrap().tiles_mut().unwrap() {
             tile.slider_style = crate::ToolbarSliderStyle { show_value: true, expand: true };
         }
-        let tools = layout.panel_group(Panel::Toolbar).unwrap();
-        layout.move_panel([1600., 1000.], sliders, DockTarget::Split { group: tools, edge: Edge::Bottom })
-            .expect("stacked Paint toolbars");
-        layout.bands.iter_mut().find(|band| band.root.group_for(Panel::Toolbar).is_some()).unwrap().extent
-            = 2. * TILE_SIZE + TileStyle::Small.gap() + WORKSPACE_SPACING;
+        Self::stack_paint_sliders(layout, sliders).expect("stacked Paint toolbars");
+    }
+
+    pub(super) fn stack_paint_sliders(layout: &mut DockLayout, sliders: Panel) -> Result<(), String> {
+        let tools = layout.panel_group(Panel::Toolbar).ok_or("Toolbar unavailable")?;
+        layout.move_panel([1600., 1000.], sliders, DockTarget::Split { group: tools, edge: Edge::Bottom })?;
+        let band = layout.bands.iter_mut().find(|band| band.root.group_for(Panel::Toolbar).is_some()).ok_or("Toolbar unavailable")?;
+        band.extent = 2. * TILE_SIZE + TileStyle::Small.gap() + WORKSPACE_SPACING;
         layout.fit_height_groups.push(tools);
+        Ok(())
     }
 
     fn lead_commands(layout: &mut DockLayout, controls: &[ToolbarControl]) {
@@ -1055,54 +1065,6 @@ mod tests {
             moved.move_item([1400., 1000.], DockItem::Group { group: 10 }, DockTarget::Tab { group: 7, index: None }).unwrap();
             assert_eq!(moved.fit_height_groups, [14]);
             assert!((column(&layout, 1000.) - column(&resized, 1000.)).abs() < 0.01);
-        }
-    }
-
-    #[test]
-    fn upgraded_pre_gallery_paint_workspace_keeps_right_column_and_panel_geometry() {
-        for platform in Platform::ALL {
-            let fresh = {
-                let mut layout = WorkspacePreset::Illustrator.layout(platform);
-                layout.open_default_columns(platform);
-                layout
-            };
-
-            let mut legacy = WorkspacePreset::Illustrator.layout(platform);
-            let gallery_control = ToolbarControl::Command { command: crate::CommandId::Gallery };
-            legacy.gallery_placed = false;
-            for panel in &mut legacy.panels {
-                if let Ok(tiles) = panel.tiles_mut() {
-                    tiles.retain(|t| t.control != gallery_control);
-                }
-            }
-            if !crate::CommandId::OneFingerDrag.available_on(platform) {
-                let cmds = legacy.panel_mut(Panel::Commands).unwrap().tiles_mut().unwrap();
-                if matches!(cmds.first().map(|t| t.control), Some(ToolbarControl::Divider)) {
-                    cmds.remove(0);
-                }
-            }
-            let saved_json = serde_json::to_vec(&crate::durable_layout(&legacy)).unwrap();
-
-            let mut upgraded: DockLayout = serde_json::from_slice(&saved_json).unwrap();
-            assert!(!upgraded.gallery_placed);
-            upgraded.resolve_gallery_defaults(WorkspacePreset::Illustrator).unwrap();
-            upgraded.open_default_columns(platform);
-
-            assert!(
-                !upgraded.starting_layout_available(&WorkspacePreset::Illustrator.layout(platform), false),
-                "unmodified upgraded Paint layout must match its baseline on {platform:?}"
-            );
-
-            let fresh_resolved = fresh.workspace(1440., 900., crate::HEADER_HEIGHT, crate::STATUS_HEIGHT);
-            let upgraded_resolved = upgraded.workspace(1440., 900., crate::HEADER_HEIGHT, crate::STATUS_HEIGHT);
-            assert_eq!(upgraded_resolved.work_area, fresh_resolved.work_area, "{platform:?}");
-            assert_eq!(upgraded_resolved.collapsed.len(), fresh_resolved.collapsed.len(), "{platform:?}");
-            assert_eq!(upgraded_resolved.groups.len(), fresh_resolved.groups.len(), "{platform:?}");
-            for (actual, expected) in upgraded_resolved.groups.iter().zip(&fresh_resolved.groups) {
-                assert_eq!(actual.id, expected.id, "{platform:?}");
-                assert_eq!(actual.active, expected.active, "{platform:?}");
-                assert_eq!(actual.bounds, expected.bounds, "{platform:?} group {:?}", actual.active);
-            }
         }
     }
 }

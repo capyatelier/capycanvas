@@ -1260,7 +1260,9 @@ pub struct DockLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone_grid: Option<crate::PhoneGridLayout>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub gallery_placed: bool,
+    gallery_placed: bool,
+    #[serde(default, skip_serializing_if = "upgrades::none")]
+    upgrades: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_presentation: Option<SettingsPresentation>,
     #[serde(default)]
@@ -1314,8 +1316,10 @@ struct DecodedDockLayout {
     phone: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "crate::phone::deserialize_optional_phone_grid")]
     phone_grid: Option<crate::PhoneGridLayout>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
     gallery_placed: bool,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    upgrades: u32,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
     settings_presentation: Option<SettingsPresentation>,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
@@ -1357,6 +1361,7 @@ impl From<DecodedDockLayout> for DockLayout {
             phone: raw.phone,
             phone_grid: raw.phone_grid,
             gallery_placed: raw.gallery_placed,
+            upgrades: raw.upgrades,
             settings_presentation: raw.settings_presentation,
             header: raw.header,
             canvas_info: raw.canvas_info,
@@ -2237,6 +2242,9 @@ impl DockLayout {
 #[path = "layout_presets.rs"]
 mod presets;
 pub use presets::WorkspacePreset;
+#[path = "layout_upgrades.rs"]
+mod upgrades;
+pub use upgrades::LayoutOrigin;
 
 impl Default for DockLayout {
     fn default() -> Self {
@@ -2250,7 +2258,8 @@ impl Default for DockLayout {
             panels: PanelConfig::defaults(),
             phone: None,
             phone_grid: None,
-            gallery_placed: false,
+            gallery_placed: true,
+            upgrades: upgrades::CURRENT,
             settings_presentation: None,
             header: Default::default(),
             canvas_info: Default::default(),
@@ -2366,8 +2375,43 @@ impl DockLayout {
             }
         }
         normalized.header.clear_ids();
+        normalized.renumber_groups();
+        normalized.gallery_placed = false;
+        normalized.upgrades = 0;
         normalized.settings_presentation = Some(normalized.settings_presentation());
         normalized
+    }
+    fn renumber_groups(&mut self) {
+        fn number(id: &mut u32, order: &mut std::collections::BTreeMap<u32, u32>) {
+            let next = order.len() as u32 + 1;
+            *id = *order.entry(*id).or_insert(next);
+        }
+        fn visit(node: &mut DockNode, order: &mut std::collections::BTreeMap<u32, u32>) {
+            match node {
+                DockNode::Tabs { id, .. } => number(id, order),
+                DockNode::Split { id, first, second, .. } => {
+                    number(id, order);
+                    visit(first, order);
+                    visit(second, order);
+                }
+            }
+        }
+        let mut order = std::collections::BTreeMap::new();
+        for band in &mut self.bands {
+            number(&mut band.id, &mut order);
+            visit(&mut band.root, &mut order);
+        }
+        for floating in &mut self.floating {
+            visit(&mut floating.root, &mut order);
+        }
+        self.collapsed.iter_mut().map(|column| &mut column.root)
+            .chain(self.column_stacks.iter_mut().flat_map(|stack| std::iter::once(&mut stack.column).chain(&mut stack.members)))
+            .chain(&mut self.fit_tab_groups)
+            .chain(&mut self.fit_height_groups)
+            .for_each(|id| number(id, &mut order));
+        self.fit_tab_groups.sort_unstable();
+        self.fit_height_groups.sort_unstable();
+        self.next_id = 0;
     }
     pub(crate) fn canonical_for_desktop_equality(layout: &Self) -> Self {
         let mut normalized = Self::canonical_for_equality(layout);
@@ -2425,74 +2469,8 @@ impl DockLayout {
             next,
         ))
     }
-    pub fn has_gallery_command(&self) -> bool {
-        let control = ToolbarControl::Command { command: crate::CommandId::Gallery };
-        self.header.entries().any(|entry| entry.item == crate::HeaderItem::Tool { control })
-            || self.panels.iter().any(|panel| panel.tiles().iter().any(|tile| tile.control == control))
-    }
-    pub fn resolve_gallery_defaults(&mut self, preset: crate::WorkspacePreset) -> Result<(), String> {
-        if self.gallery_placed {
-            return Ok(());
-        }
-        self.gallery_placed = true;
-        if self.has_gallery_command() {
-            return Ok(());
-        }
-        let gallery = ToolbarControl::Command { command: crate::CommandId::Gallery };
-        match preset {
-            crate::WorkspacePreset::Painter => {
-                let left = &self.header.zones[crate::HeaderZone::Left.index()];
-                let before = left
-                    .iter()
-                    .find(|entry| entry.item == crate::HeaderItem::Menu)
-                    .map(|entry| entry.id)
-                    .or_else(|| {
-                        left.iter()
-                            .position(|entry| entry.item == crate::HeaderItem::Capy)
-                            .and_then(|idx| left.get(idx + 1))
-                            .map(|entry| entry.id)
-                    })
-                    .or_else(|| left.first().map(|entry| entry.id));
-                self.header.add(
-                    crate::HeaderZone::Left,
-                    before,
-                    &[crate::HeaderItem::Tool { control: gallery }],
-                )?;
-            }
-            crate::WorkspacePreset::Illustrator => {
-                if let Ok(panel) = self.panel(Panel::Commands) {
-                    let tiles = panel.tiles();
-                    let touch = tiles
-                        .iter()
-                        .find(|t| t.control == ToolbarControl::Command { command: crate::CommandId::OneFingerDrag })
-                        .map(|t| t.id);
-                    if let Some(before) = touch {
-                        self.insert_tools(Panel::Commands, Some(before), &[gallery])?;
-                    } else if let Some(new_doc) = tiles
-                        .iter()
-                        .find(|t| t.control == ToolbarControl::Command { command: crate::CommandId::NewDocument })
-                        .map(|t| t.id)
-                    {
-                        self.insert_tools(Panel::Commands, Some(new_doc), &[gallery, ToolbarControl::Divider])?;
-                    } else {
-                        let first = tiles.first().map(|t| t.id);
-                        self.insert_tools(Panel::Commands, first, &[gallery])?;
-                    }
-                }
-            }
-            crate::WorkspacePreset::Photographer => {
-                if let Ok(panel) = self.panel(Panel::Commands) {
-                    let tiles = panel.tiles();
-                    let before = tiles
-                        .iter()
-                        .find(|t| t.control == ToolbarControl::Command { command: crate::CommandId::NewDocument })
-                        .map(|t| t.id)
-                        .or_else(|| tiles.first().map(|t| t.id));
-                    self.insert_tools(Panel::Commands, before, &[gallery])?;
-                }
-            }
-        }
-        Ok(())
+    pub fn has_tool(&self, control: ToolbarControl) -> bool {
+        self.header.has_tool(control) || self.panels.iter().any(|panel| panel.tiles().iter().any(|tile| tile.control == control))
     }
     fn edit_phone_grid(
         &mut self,
