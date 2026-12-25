@@ -90,7 +90,11 @@ front-buffered; the drawing switches to shared presentation once the canvas
 screen has been still for 100 ms, so the first stroke needs no switch. The
 gallery, the flights to and from it, and frames that show the UI without the
 canvas present through FIFO; closing a drawing pays its switch on the first
-frame of the close. Camera changes switch to FIFO until the next paint contact.
+frame of the close. UI redraws over the canvas, such as hover, menus and
+drawers, also present through FIFO, because the display can show a half-drawn
+image while the app writes it. Redraws within 100 ms of ink, or within a second
+while the brush is still over the canvas, stay shared so quick strokes don't pay
+a switch each. Camera changes switch to FIFO until the next paint contact.
 Buffered navigation permits two GPU frames in flight. Driver presentation
 backpressure can still delay the canvas owner; the tier tables record that
 response cost separately from presented frame rate.

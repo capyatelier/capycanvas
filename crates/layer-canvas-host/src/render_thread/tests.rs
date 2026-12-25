@@ -3767,6 +3767,7 @@ fn surface_presentation_front_buffers_only_settled_or_inking_canvas_frames() {
     let v0 = ViewState { width_px: 1920, height_px: 1200, document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let v1 = ViewState { document_to_surface: [1., 0., 0., 1., 24., -12.], ..v0 };
     let v2 = ViewState { document_to_surface: [1., 0., 0., 1., 48., -24.], ..v0 };
+    let now = web_time::Instant::now();
     let (fifo, shared) = (wgpu::PresentMode::Fifo, wgpu::PresentMode::SharedDemandRefresh);
     let mut presentation = SurfacePresentation::new(fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, true);
 
@@ -3782,31 +3783,31 @@ fn surface_presentation_front_buffers_only_settled_or_inking_canvas_frames() {
     assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "navigation stays buffered across pauses");
     presentation.settle();
     assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "only ink leaves navigation");
-    presentation.request_ink();
+    presentation.request_ink(now);
     assert_eq!(presentation.mode(Some(v2), v2, true), shared);
 
     assert_eq!(presentation.mode(Some(v2), v2, false), fifo, "the close flight leaves the front buffer at its first frame");
     assert_eq!(presentation.mode(Some(v2), v2, false), fifo, "the gallery presents buffered");
     assert_eq!(presentation.ui_mode(false), fifo, "the idle gallery presents buffered");
     assert!(!presentation.settling(), "the gallery never settles into the front buffer");
-    presentation.request_ink();
+    presentation.request_ink(now);
     assert_eq!(presentation.mode(Some(v2), v2, false), fifo, "nothing front-buffers while the gallery shows");
     assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "the open flight from the gallery presents buffered");
     assert!(presentation.settling(), "the drawing settles again once the open flight stops");
     presentation.settle();
     assert_eq!(presentation.mode(Some(v2), v2, true), shared);
 
-    presentation.request_ink();
+    presentation.request_ink(now);
     assert_eq!(presentation.ui_mode(true), fifo, "a flight that starts while ink is front-buffered presents buffered");
     assert!(presentation.settling());
     assert_eq!(presentation.mode(Some(v2), v2, true), fifo, "composed flight frames stay buffered until the screen settles");
-    presentation.request_ink();
+    presentation.request_ink(now);
     assert_eq!(presentation.mode(Some(v2), v2, true), shared, "a stroke front-buffers at once");
 
     let mut non_shared = SurfacePresentation::new(fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, false);
     assert!(!non_shared.settling());
     non_shared.settle();
-    non_shared.request_ink();
+    non_shared.request_ink(now);
     assert_eq!(non_shared.mode(None, v0, true), fifo);
     assert_eq!(non_shared.ui_mode(true), fifo);
 }
@@ -7722,6 +7723,90 @@ fn chrome_only_presents_do_not_consume_ipad_ink_presentation_slots() {
     assert!(presented_rx.try_recv().is_ok(), "chrome-only repeat after B must present");
     let fb_repeat = feedbacks.lock().unwrap().pop_back().expect("chrome repeat feedback");
     assert_eq!(fb_repeat.presentation, 0, "chrome-only repeat after B handoff must have presentation id 0");
+}
+
+#[test]
+fn ui_redraws_over_the_canvas_leave_the_front_buffer_until_the_screen_is_still() {
+    let (fifo, shared) = (wgpu::PresentMode::Fifo, wgpu::PresentMode::SharedDemandRefresh);
+    let extent = [64u32, 64];
+    let doc = solid_paint_doc(extent, [30, 120, 220, 255]);
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let chrome = Arc::new(PublishedLayer::default());
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default())),
+            transition: None,
+            chrome: Some(chrome.clone()),
+            runtime: Arc::new(SetClock(Arc::new(AtomicU64::new(1_000_000_000)))),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots::default(),
+        doc.composition().color,
+        &layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    ))
+    .unwrap();
+    worker.presentation = SurfacePresentation::new(fifo, worker.config.usage, true);
+    let texture = worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("front-buffer-chrome-test"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT,
+        usage: COMPOSED_USAGE,
+        view_formats: &[],
+    });
+    chrome.publish(&texture, 0);
+    worker.chrome = visible_chrome();
+    worker.set_view(view, geom).unwrap();
+    while !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit() {
+            let _ = worker.renderer.submit_when_ready(solid_packet(&doc, view, extent), None);
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let report = FrameReport::default();
+    let ago = |ms| web_time::Instant::now() - Duration::from_millis(ms);
+    let flush = |worker: &mut Worker| {
+        worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+        assert!(presented_rx.try_recv().is_ok(), "a due frame must present");
+        worker.config.present_mode
+    };
+    worker.pending_present = true;
+    assert_eq!(flush(&mut worker), fifo);
+
+    worker.presented_at = Some(ago(1_000));
+    assert_eq!(flush(&mut worker), shared, "the still canvas waits for the pen front-buffered");
+
+    for redraw in ["hover", "tooltip", "drawer"] {
+        chrome.publish(&texture, 0);
+        assert_eq!(flush(&mut worker), fifo, "a {redraw} redraw must not land in the image the display is reading");
+    }
+    worker.presented_at = Some(ago(1_000));
+    assert_eq!(flush(&mut worker), shared, "the front buffer returns once the UI is still");
+
+    worker.presentation.request_ink(web_time::Instant::now());
+    chrome.publish(&texture, 0);
+    assert_eq!(flush(&mut worker), shared, "a UI change during a stroke must not swap the surface under the pen");
+
+    let mut redraw_after = |ink_ms, over_canvas: bool| {
+        worker.presentation.request_ink(ago(ink_ms));
+        worker.cursor = over_canvas.then_some(CursorSegment { from: [8., 8.], to: [24., 24.], distance: 0., marker: 1., scale: 1. }).into_iter().collect();
+        chrome.publish(&texture, 0);
+        flush(&mut worker)
+    };
+    assert_eq!(redraw_after(500, true), shared, "a thumbnail refresh between strokes keeps the surface ready for the pen");
+    assert_eq!(redraw_after(500, false), fifo, "the UI leaves the front buffer as soon as the brush leaves the canvas");
+    assert_eq!(redraw_after(2_000, true), fifo, "the UI leaves the front buffer once the sketching stops");
 }
 
 #[test]

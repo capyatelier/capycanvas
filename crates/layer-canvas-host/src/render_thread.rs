@@ -363,6 +363,7 @@ fn publish_host_demand(report: &FrameReport, demand: FrameDemand, wake: &Arc<dyn
 const STEP_BUDGET: u32 = 32;
 const CANVAS_QUIET: Duration = Duration::from_millis(50);
 const INK_SETTLE: Duration = Duration::from_millis(100);
+const INK_PAUSE: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 struct WorkerWait {
     clock: Arc<dyn RuntimeClock>,
@@ -944,15 +945,24 @@ struct SurfacePresentation {
     navigation_usage: wgpu::TextureUsages,
     ink_shared: bool,
     readiness: InkReadiness,
+    inked_at: Option<web_time::Instant>,
 }
 
 impl SurfacePresentation {
     fn new(navigation_mode: wgpu::PresentMode, navigation_usage: wgpu::TextureUsages, ink_shared: bool) -> Self {
-        Self { navigation_mode, navigation_usage, ink_shared, readiness: InkReadiness::Settling }
+        Self { navigation_mode, navigation_usage, ink_shared, readiness: InkReadiness::Settling, inked_at: None }
     }
 
-    fn request_ink(&mut self) {
+    fn request_ink(&mut self, now: web_time::Instant) {
         self.readiness = InkReadiness::Inking;
+        self.inked_at = Some(now);
+    }
+
+    fn redraw_ui(&mut self, now: web_time::Instant, brush_over_canvas: bool) {
+        let pause = if brush_over_canvas { INK_PAUSE } else { INK_SETTLE };
+        if self.readiness == InkReadiness::Inking && self.inked_at.is_none_or(|inked| now.saturating_duration_since(inked) >= pause) {
+            self.readiness = InkReadiness::Settling;
+        }
     }
 
     fn settling(&self) -> bool {
@@ -4718,7 +4728,7 @@ impl Worker {
         timing.mark(0);
         if !frame.present {return Ok(true);}
         if ink_draw {
-            self.presentation.request_ink();
+            self.presentation.request_ink(web_time::Instant::now());
         }
         self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
@@ -5093,6 +5103,9 @@ impl Worker {
         #[cfg(any(test, feature = "bench"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
+        if composed.as_ref().is_some_and(|(_, frame)| frame.revision != self.shown_chrome) {
+            self.presentation.redraw_ui(web_time::Instant::now(), !self.cursor.is_empty());
+        }
         let present_mode = self.presentation.mode(self.presented_view, view, self.canvas_shown());
         #[cfg(any(test, feature = "bench"))]
         let acquired = match timing.as_deref_mut() {

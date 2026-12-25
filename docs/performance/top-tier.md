@@ -432,7 +432,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Android palette pill opening at the work-area edge | 120 | Not yet measured on the ctk client | |
 | Android tool bubble drag through four neighbours | 120 | Not yet measured on the ctk client | |
 | Web tool bubble drag through four neighbours | 120 | Not yet measured on the ctk client | |
-| Tool Set hover and press animation | 120 | Not yet measured on the ctk client | |
+| Tool Set hover and press animation | 120 | **Not met on either build.** Pen hover across the Paint panels: 100.4 → 100.2 surface presents/s, interval p99 55.9 → 61.0 ms, longest 309 → 186 ms. Pen-down right after leaving a panel to the first present: p50 3.8 → 5.5 ms; pen-down in quick strokes: p50 14.9 → 14.3 ms | 2026-12-24, `7f7b6b3a63` → UI redraws leave the front buffer; four 3.2 s hovers, two runs of eight strokes and three of twelve quick strokes per build, debug APK, 3508 × 2480 and 2880 × 1800 canvases; presents are renderer-side, so presentation is unqualified; `artifacts/ui-front-buffer-2026-12-24/` |
 | Panel or column resize | 120 | Not yet measured on the ctk client | |
 | Windows window resize | 120 | Not yet measured on the ctk client | |
 | Window resize | 120 | Not yet measured on the ctk client | |
