@@ -27,13 +27,12 @@ struct Target {
 @group(2) @binding(8) var source_22: texture_2d<f32>;
 @group(2) @binding(9) var<storage, read> dabs: array<Dab>;
 @group(2) @binding(10) var stroke_coverage_texture: texture_2d<f32>;
-@group(2) @binding(11) var reservoir_texture: texture_2d<f32>;
+@group(2) @binding(11) var stroke_start_texture: texture_2d<f32>;
 struct MaterialSources {
     header: vec4<u32>,
     // For page kernels, pages[0] is the local dirty rectangle (min xy, max xy).
     // A clone's pages[1..5] map it to its source, whose 2x2 blocks of target
-    // and reference pages it binds around source_11. The reservoir exchange's
-    // pages[0] holds the bits of a new stroke's starting reservoir.
+    // and reference pages it binds around source_11.
     pages: array<vec4<u32>, 9>,
 }
 @group(2) @binding(12) var<uniform> material_sources: MaterialSources;

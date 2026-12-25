@@ -1505,7 +1505,7 @@ mod tests {
         let dabs=(0..24).map(|n|crate::tests::test_dab([(n%6*PAGE_SIZE+128) as f32,(n/6*PAGE_SIZE+128) as f32],[1.,0.,1.,1.],1.)).collect::<Vec<_>>();
         let damage=dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY,layer_core::Rect::union);
         let batch=layer_render::DabBatch {dab_count:dabs.len() as u32,kind:layer_render::DabBatchKind::Preview,
-            ..crate::test_support::dab_batch(target,crate::tests::test_style(crate::BrushExecution::Wet),damage)};
+            ..crate::test_support::dab_batch(target,crate::tests::test_style(crate::BrushExecution::Smudge),damage)};
         let frame=FramePacket {dabs:&dabs,dab_batches:std::slice::from_ref(&batch),..full_view(&document)};
         let _retiring=r.raster_tiers.raster.heap().retire();
         let refused=Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Residency));

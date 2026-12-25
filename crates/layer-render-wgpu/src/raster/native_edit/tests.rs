@@ -1079,7 +1079,7 @@ fn settle_completed_capture(preview_fits: bool) {
     let dab = |page: u32| layer_render::Dab { center: layer_core::Point { x: (page * PAGE_SIZE + PAGE_SIZE / 2) as f32, y: (PAGE_SIZE / 2) as f32 },
         ..crate::layer_tests::dab([0.25, 0.5, 0.75, 1.]) };
     let preview = |dab: &layer_render::Dab| DabBatch { kind: DabBatchKind::Preview, stroke_id: layer_core::StrokeId(2), stroke_end: false,
-        ..crate::test_support::dab_batch(id, crate::tests::test_style(BrushExecution::Wet), dab.bounds()) };
+        ..crate::test_support::dab_batch(id, crate::tests::test_style(BrushExecution::Smudge), dab.bounds()) };
     let near = [dab(0)];
     let near_preview = [preview(&near[0])];
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &near, dab_batches: &near_preview, ..packet(&layers, false) }).unwrap();

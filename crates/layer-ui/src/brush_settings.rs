@@ -458,11 +458,10 @@ pub enum BrushType {
 }
 
 impl BrushType {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Stamp,
         Self::DryMedia,
         Self::Ink,
-        Self::WetPaint,
         Self::Watercolor,
         Self::Blender,
         Self::Liquify,
@@ -475,7 +474,6 @@ impl BrushType {
                 Some(contact) if contact.dry.is_some() => Self::DryMedia,
                 Some(_) => Self::Ink,
             },
-            layer_core::BrushExecution::Wet => Self::WetPaint,
             layer_core::BrushExecution::Watercolor => Self::Watercolor,
             layer_core::BrushExecution::Smudge => Self::Blender,
             layer_core::BrushExecution::Liquify => Self::Liquify,
@@ -487,10 +485,9 @@ impl BrushType {
 
     pub(crate) fn label(self) -> MessageId {
         match self {
-            Self::Stamp => MessageId::BRUSH_SETTINGS_TYPE_STAMP,
+            Self::Stamp | Self::WetPaint => MessageId::BRUSH_SETTINGS_TYPE_STAMP,
             Self::DryMedia => MessageId::BRUSH_SETTINGS_TYPE_DRY_MEDIA,
             Self::Ink => MessageId::BRUSH_SETTINGS_TYPE_INK,
-            Self::WetPaint => MessageId::BRUSH_SETTINGS_TYPE_WET_PAINT,
             Self::Watercolor => MessageId::BRUSH_SETTINGS_TYPE_WATERCOLOR,
             Self::Blender => MessageId::BRUSH_SETTINGS_TYPE_BLENDER,
             Self::Liquify => MessageId::BRUSH_SETTINGS_TYPE_LIQUIFY,
@@ -499,10 +496,9 @@ impl BrushType {
 
     pub(crate) fn about(self) -> MessageId {
         match self {
-            Self::Stamp => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_STAMP,
+            Self::Stamp | Self::WetPaint => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_STAMP,
             Self::DryMedia => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_DRY_MEDIA,
             Self::Ink => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_INK,
-            Self::WetPaint => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_WET_PAINT,
             Self::Watercolor => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_WATERCOLOR,
             Self::Blender => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_BLENDER,
             Self::Liquify => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_LIQUIFY,
@@ -524,7 +520,7 @@ impl BrushType {
 }
 
 pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -> BrushSnapshot {
-    if BrushType::of(source) == Some(target) {
+    if BrushType::of(source) == Some(target) && !(source.is_stamp() && source.wet_mix.is_active()) {
         return source.clone();
     }
     let template = crate::tools::defaults(target.template_preset());

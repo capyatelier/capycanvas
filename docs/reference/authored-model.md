@@ -251,7 +251,7 @@ immutable publication. Color, Wetness and WatercolorWetness are paint-source
 planes; Mask is scalar coverage-source data. `RasterData.watercolor` retains
 `wet_edge`, `burnt_edge` and `edge_width` as live committed material state. Its
 first two values are fractions `[0,1]`, and edge width is local pixels `[1,16]`.
-Absent material state stays absent. Per-contact reservoirs and coverage are
+Absent material state stays absent. Carried paint and coverage are
 transient. Save/reopen must preserve both the present appearance and the next
 stroke's wet behavior.
 

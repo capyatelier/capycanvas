@@ -535,9 +535,9 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             TexturedSmear => p!(&["pull", "grain_depth"], &["grain_scale", "spacing"]),
             CanvasSmear => p!(&["grain_depth", "pull"], &["grain_scale", "hardness"]),
             StreakySmear => p!(&["pull"], &["roundness", "spacing", "angle"]),
-            WetBlender => &profiles::WET_BLENDER,
-            ColorMixer => &profiles::COLOR_MIXER,
-            SplitPickup => &profiles::SPLIT_PICKUP,
+            WetBlender => p!(&["persistence", "average_pickup"], &["hardness"]),
+            ColorMixer => p!(&["average_pickup", "persistence"], &["hardness"]),
+            SplitPickup => p!(&["persistence", "average_pickup"], &["angle", "roundness"]),
             ShadingPencil => p!(&["grain_depth", "material_hardness"], &[T]),
             RealisticPen | BrushedInk => p!(&["hardness"], &[T]),
             Marker => p!(&["hardness"], &["roundness", "angle", T]),
@@ -545,7 +545,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             OpaqueGouache => p!(&["pull", "grain_depth"], &[]),
             Spray => p!(&["hardness"], &["count", "scatter_across"]),
             MultiplyGlaze | TexturedFlat | DryScumble | TransparentGlaze => p!(&["hardness"], &[]),
-            WetRound | LoadedOil | PaletteKnife | MixingBrush => &profiles::GENERIC_WET,
+            WetRound | LoadedOil | PaletteKnife | MixingBrush => p!(&["charge", "pull"], &[]),
             Smudge | SoftBlender | WatercolorBlender | Blur | BristleBlender | GrainyBlender | ScatterBlender
             | PainterlyBlender | CrystalBlender | Marbling | CombBlender | DitherBlender
             | BlendingKnife | Sharpen | TextureBlender | HueBlender | BlendingStump
@@ -558,12 +558,11 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
     match crate::BrushType::of(brush) {
         Some(crate::BrushType::DryMedia) => &profiles::DRY_PENCIL,
         Some(crate::BrushType::Ink) => &profiles::LINE_PEN,
-        Some(crate::BrushType::WetPaint) => &profiles::GENERIC_WET,
         Some(crate::BrushType::Watercolor) if chisel(brush) => &profiles::WATERCOLOR_CHISEL,
         Some(crate::BrushType::Watercolor) => &profiles::WATERCOLOR_ROUND,
         Some(crate::BrushType::Stamp) if brush.tip.is_mask() => &profiles::GENERIC_MASK_STAMP,
         Some(crate::BrushType::Stamp) | None => &profiles::HARDNESS_OPACITY,
-        Some(crate::BrushType::Blender | crate::BrushType::Liquify) => unreachable!(),
+        Some(crate::BrushType::WetPaint | crate::BrushType::Blender | crate::BrushType::Liquify) => unreachable!(),
     }
 }
 
@@ -1269,7 +1268,7 @@ fn resolve_curves(
 }
 
 fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
-    const FIRST: [&str; 3] = ["watercolor_character_scale", "input_filter", "amplitude_law"];
+    const FIRST: [&str; 4] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint"];
     FIRST
         .into_iter()
         .filter_map(|key| values.get_key_value(key))
@@ -2595,6 +2594,13 @@ impl ToolMemory {
                 return crate::tool_settings::apply_stored(&brush, setting, value)
                     .map_err(crate::WorkspaceValidationError::diagnostic);
             }
+            match setting.as_str() {
+                "paint" if brush.is_stamp() && crate::tool_settings::released_as_wet_paint(base_id, brush_type) && (0.0..=1.0).contains(&value) => {
+                    return Ok(crate::tool_settings::load_paint(brush, value));
+                }
+                "pull" | "dilution" if crate::tool_settings::carries_by_persistence(base_id, &brush) => return Ok(brush),
+                _ => {}
+            }
             let apply = if rebased {
                 crate::tool_settings::supports(&brush, setting)
             } else {
@@ -2770,6 +2776,53 @@ mod tests {
     }
 
     #[test]
+    fn brushes_saved_for_the_wet_paint_engine_open_as_mixing_stamps_and_stay_as_saved() {
+        use DefaultBrushPreset::{ColorMixer, Paintbrush, Scumble, SplitPickup, TexturedSmear, WetBlender, WetRound};
+        let key = |preset: DefaultBrushPreset| (preset as u32).to_string();
+        let own = OWN_BRUSH_FIRST;
+        let saved = serde_json::json!({
+            "tools": {}, "groups": {},
+            "overrides": {
+                key(WetBlender): { "average_pickup": 0.5, "dilution": 0.25, "persistence": 2.0, "pressure_refill": 1.0, "pull": 0.75 },
+                key(ColorMixer): { "flow": 0.75, "paint": 0.5 },
+                key(WetRound): { "paint": 0.25, "pull": 0.5 },
+                key(TexturedSmear): { "pull": 0.5 },
+            },
+            "brush_types": { key(SplitPickup): "stamp", key(Paintbrush): "wet_paint" },
+            "brushes": { own.to_string(): { "base": Scumble as u32, "name": "Wash", "brush_type": "wet_paint", "settings": { "hardness": 0.25, "paint": 0.75, "pressure_refill": 0.5 } } },
+        });
+        let mut memory: ToolMemory = serde_json::from_value(saved.clone()).unwrap();
+        memory.drop_unreadable();
+        let open = |id: u32| memory.brush(id).unwrap();
+
+        let blender = open(WetBlender as u32);
+        assert!(blender.is_stamp() && blender.moves_paint_only());
+        assert_eq!((blender.wet_mix.average, blender.wet_mix.dilution), (0.5, 1.0));
+        assert!((blender.wet_mix.pull - 0.5f32.powf(0.2)).abs() < 1e-6);
+        let mixer = open(ColorMixer as u32);
+        assert!(crate::tool_settings::paints_color(&mixer));
+        assert_eq!((mixer.flow, mixer.wet_mix.charge, mixer.wet_mix.dilution), (0.75, 0.5, 0.0));
+        let round = open(WetRound as u32).wet_mix;
+        assert_eq!((round.charge, round.pull), (0.25, 0.5));
+        assert_eq!(open(TexturedSmear as u32).wet_mix.pull, 0.5);
+        let split = open(SplitPickup as u32);
+        assert!(split.is_stamp() && !split.wet_mix.is_active());
+        for (id, charge) in [(Paintbrush as u32, defaults(WetRound).wet_mix.charge), (own, 0.75)] {
+            let brush = open(id);
+            assert_eq!(crate::BrushType::of(&brush), Some(crate::BrushType::Stamp));
+            assert_eq!((brush.wet_mix.charge, brush.wet_mix.pull), (charge, defaults(WetRound).wet_mix.pull));
+        }
+        assert_eq!(open(own).hardness, 0.25);
+
+        let stored = serde_json::to_value(&memory).unwrap();
+        for field in ["overrides", "brush_types", "brushes"] {
+            assert_eq!(stored[field], saved[field], "{field}");
+        }
+        let packed = &memory.brushes[&own];
+        assert_eq!(ToolMemory::configured_for_export(packed.base, &packed.settings, &packed.colors, &packed.curves, packed.images(), packed.brush_type).unwrap().wet_mix.charge, 0.75);
+    }
+
+    #[test]
     fn new_sets_order_and_retired_brushes_keep_saved_compatibility() {
         let english = Localizer::shared(UiLanguage::English);
         assert_eq!(
@@ -2904,9 +2957,9 @@ mod tests {
         for (preset, execution, primary, panel) in [
             (
                 DefaultBrushPreset::SplitPickup,
-                layer_core::BrushExecution::Wet,
-                &["pull", "average_pickup"][..],
-                &["angle", "dilution", "roundness"][..],
+                layer_core::BrushExecution::Dry,
+                &["persistence", "average_pickup"][..],
+                &["angle", "roundness"][..],
             ),
             (
                 DefaultBrushPreset::CharcoalPalmRub,

@@ -1,5 +1,5 @@
-//! Paint color mixing oracles: one Smudge pickup and one Wet pickup of pure
-//! red and pure green at 50%, checked against CPU references for each space.
+//! Paint color mixing oracles: one Smudge pickup of pure red and pure green at
+//! 50%, checked against CPU references for each space.
 use super::*;
 use layer_core::color::{DocumentColor, RgbSpace, oklab};
 use layer_core::{BlendSpace, ColorMixSpace, Point, StrokeId};
@@ -38,9 +38,8 @@ fn paint(r: &mut WgpuRasterizer, document: &Document, color: [f32; 4], center: [
 }
 
 /// Smudge pulls the green left half 8 px into the red right half and mixes it
-/// in by exactly one half; Wet deposits red carrying half its load over green.
-/// Both leave the 50% mix at [`PROBE`].
-fn pickup(color: DocumentColor, execution: BrushExecution, mix: ColorMixSpace, space: BlendSpace) -> WgpuRasterizer {
+/// in by exactly one half, which leaves the 50% mix at [`PROBE`].
+fn pickup(color: DocumentColor, mix: ColorMixSpace, space: BlendSpace) -> WgpuRasterizer {
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let mut document = paint_document([128; 2], "mixing");
     let root = document.artwork.root;
@@ -48,20 +47,15 @@ fn pickup(color: DocumentColor, execution: BrushExecution, mix: ColorMixSpace, s
     composition.color = color;
     composition.blend = space;
     paint(&mut r, &document, GREEN, [64., 64.], 200., true, space);
-    let mut style = crate::tests::test_style(execution);
+    paint(&mut r, &document, RED, [1066., 64.], 1000., false, space);
+    let mut style = crate::tests::test_style(BrushExecution::Smudge);
     style.blend_space = space;
     style.wet_mix = layer_core::BrushWetMix { blur: 0., mix_space: mix, ..Default::default() };
+    style.blender = layer_core::BrushBlender { reach: 0., rate: std::f32::consts::LN_2 * 400. / 16., ..Default::default() };
     let mut contact = dab(RED);
     contact.radii = [200.; 2];
-    if execution == BrushExecution::Smudge {
-        paint(&mut r, &document, RED, [1066., 64.], 1000., false, space);
-        style.blender = layer_core::BrushBlender { reach: 0., rate: std::f32::consts::LN_2 * 400. / 16., ..Default::default() };
-        contact.motion = [16., 0.];
-        contact.material = [0., 0.5, 1., 0.];
-    } else {
-        style.wet_mix.amount_of_paint = 0.5;
-        contact.material = [0., 0., 1., 0.];
-    }
+    contact.motion = [16., 0.];
+    contact.material = [0., 0.5, 1., 0.];
     let pickup = DabBatch { stroke_id: StrokeId(2), ..crate::test_support::dab_batch(target(&document), style, batch(target(&document)).damage) };
     submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[pickup], blend_space: space, ..packet(document.scene(), [128; 2]) }).unwrap();
     r
@@ -73,16 +67,14 @@ fn composite(r: &mut WgpuRasterizer) -> [f32; 3] {
 }
 
 #[test]
-fn smudge_and_wet_pickups_mix_red_and_green_in_each_space() {
-    for execution in [BrushExecution::Smudge, BrushExecution::Wet] {
-        for mix in ColorMixSpace::ALL {
-            let mut r = pickup(DocumentColor::default(), execution, mix, BlendSpace::Linear);
-            let expected = encoded8(RgbSpace::Srgb, mixed(RgbSpace::Srgb, mix, [0., 1., 0.], [1., 0., 0.]));
-            let actual = pixel(&mut r, PROBE[0], PROBE[1]);
-            assert_eq!(actual[3], 255, "{execution:?} {mix:?}");
-            for c in 0..3 {
-                assert!(actual[c].abs_diff(expected[c]) <= 1, "{execution:?} {mix:?}: {actual:?} != {expected:?}");
-            }
+fn a_smudge_pickup_mixes_red_and_green_in_each_space() {
+    for mix in ColorMixSpace::ALL {
+        let mut r = pickup(DocumentColor::default(), mix, BlendSpace::Linear);
+        let expected = encoded8(RgbSpace::Srgb, mixed(RgbSpace::Srgb, mix, [0., 1., 0.], [1., 0., 0.]));
+        let actual = pixel(&mut r, PROBE[0], PROBE[1]);
+        assert_eq!(actual[3], 255, "{mix:?}");
+        for c in 0..3 {
+            assert!(actual[c].abs_diff(expected[c]) <= 1, "{mix:?}: {actual:?} != {expected:?}");
         }
     }
 }
@@ -90,7 +82,7 @@ fn smudge_and_wet_pickups_mix_red_and_green_in_each_space() {
 #[test]
 fn classic_mixing_follows_the_document_transfer_curve() {
     for space in RgbSpace::ALL {
-        let mut r = pickup(DocumentColor { space, ..Default::default() }, BrushExecution::Wet, ColorMixSpace::Classic, BlendSpace::Linear);
+        let mut r = pickup(DocumentColor { space, ..Default::default() }, ColorMixSpace::Classic, BlendSpace::Linear);
         let expected = mixed(space, ColorMixSpace::Classic, [0., 1., 0.], [1., 0., 0.]);
         for (actual, expected) in composite(&mut r).into_iter().zip(expected) {
             let error = (space.encode(f64::from(actual)) - space.encode(expected)).abs();
@@ -101,12 +93,10 @@ fn classic_mixing_follows_the_document_transfer_curve() {
 
 #[test]
 fn color_mixing_is_the_same_in_both_document_spaces() {
-    for execution in [BrushExecution::Smudge, BrushExecution::Wet] {
-        for mix in ColorMixSpace::ALL {
-            let [linear, perceptual] = [BlendSpace::Linear, BlendSpace::Perceptual]
-                .map(|space| pixel(&mut pickup(DocumentColor::default(), execution, mix, space), PROBE[0], PROBE[1]));
-            assert!(linear.iter().zip(perceptual).all(|(a, b)| a.abs_diff(b) <= 1), "{execution:?} {mix:?}: {linear:?} != {perceptual:?}");
-        }
+    for mix in ColorMixSpace::ALL {
+        let [linear, perceptual] = [BlendSpace::Linear, BlendSpace::Perceptual]
+            .map(|space| pixel(&mut pickup(DocumentColor::default(), mix, space), PROBE[0], PROBE[1]));
+        assert!(linear.iter().zip(perceptual).all(|(a, b)| a.abs_diff(b) <= 1), "{mix:?}: {linear:?} != {perceptual:?}");
     }
 }
 
@@ -120,27 +110,5 @@ fn every_mixing_space_shares_one_pass_plan() {
             BrushPassPlan::for_style(&style)
         });
         assert!(plans.iter().all(|plan| *plan == plans[0]), "{preset:?}");
-    }
-}
-
-#[test]
-fn wet_pickup_approaches_empty_paint_continuously() {
-    for mixing in ColorMixSpace::ALL {
-        let draw = |alpha| {
-            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-            let document = paint_document([128; 2], "faint pickup");
-            paint(&mut r, &document, [0., 1., 0., alpha], [64.; 2], 200., true, BlendSpace::Linear);
-            let mut style = crate::tests::test_style(BrushExecution::Wet);
-            style.blend_space = BlendSpace::Linear;
-            style.wet_mix = layer_core::BrushWetMix { amount_of_paint: 0.5, mix_space: mixing, ..Default::default() };
-            let mut contact = dab(RED);
-            contact.radii = [200.; 2];
-            contact.material = [0., 0., 1., 0.];
-            let wet = DabBatch { stroke_id: StrokeId(2), ..crate::test_support::dab_batch(target(&document), style, batch(target(&document)).damage) };
-            submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[wet], blend_space: BlendSpace::Linear, ..packet(document.scene(), [128; 2]) }).unwrap();
-            composite(&mut r)
-        };
-        let (empty, faint) = (draw(0.), draw(1e-7));
-        for c in 0..3 { assert!((empty[c] - faint[c]).abs() < 2e-6, "{mixing:?}: empty {empty:?}, faint {faint:?}"); }
     }
 }

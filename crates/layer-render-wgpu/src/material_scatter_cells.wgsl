@@ -26,7 +26,7 @@ fn scatter_cell_store(id: vec2<u32>) -> ScatterCellOutput {
     for (var y = low.y; y < high.y; y += 1) {
         for (var x = low.x; x < high.x; x += 1) {
             let pixel = vec2<i32>(x, y);
-            var color = textureLoad(reservoir_texture, pixel, 0);
+            var color = textureLoad(stroke_start_texture, pixel, 0);
             if dirty {
                 let point = render_target.origin_extent.xy + vec2<f32>(pixel) + 0.5;
                 color = canvas_load(point);

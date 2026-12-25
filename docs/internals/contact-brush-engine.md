@@ -300,7 +300,7 @@ the plain variant otherwise. Frame admission uses the same variants.
 Exact variants warm at background priority during speculative idle after brush
 readiness; a ready exact variant wins at dispatch, and a cold exact variant never
 blocks painting.
-Destination, gather, reservoir, direct drawing and dry mask recipes retain their
+Destination, gather, direct drawing and dry mask recipes retain their
 own dependencies.
 `dry_brushes_require_one_kernel_per_tip_class` checks the required set;
 `dry_frame_admission_and_dispatch_use_the_ready_tip_class` checks cold dispatch.

@@ -168,24 +168,15 @@ mod tests {
     }
 
     #[test]
-    fn stamp_wet_mix_routing_and_lenient_mix_space() {
+    fn saved_wet_mixes_read_as_stamps_with_lenient_choices() {
         let mut stamp = crate::default_brush(crate::DefaultBrushPreset::Paintbrush);
         assert!(stamp.is_stamp() && !stamp.mixes_stamp_paint());
         stamp.wet_mix.dilution = 0.4;
         stamp.wet_mix.pull = 0.5;
-        assert_eq!(stamp.execution_class(), crate::BrushExecution::Dry);
         assert!(stamp.is_stamp() && stamp.mixes_stamp_paint());
-
-        let mut dry_media = crate::default_brush(crate::DefaultBrushPreset::Pencil);
-        assert!(dry_media.contact.is_some());
-        dry_media.wet_mix.dilution = 0.4;
-        assert_eq!(dry_media.execution_class(), crate::BrushExecution::Wet);
-        assert!(!dry_media.is_stamp());
-
-        for preset in crate::DefaultBrushPreset::ALL {
-            let b = crate::default_brush(preset);
-            assert_eq!(b.execution_class(), b.execution, "built-in preset {preset:?} changed engine");
-        }
+        let mut wet = serde_json::to_value(&stamp).unwrap();
+        wet["execution"] = "Wet".into();
+        assert_eq!(serde_json::from_value::<crate::BrushSnapshot>(wet).unwrap(), stamp);
 
         let raw = r#"{"amount_of_paint":0.8,"density":1.0,"charge":0.5,"charge_depletion":0.2,"dilution":0.3,"attack":0.9,"pull":0.4,"blur":0.1,"wetness_jitter":0.0,"wetness":0.0,"mix_space":"FutureModel","average":0.0,"refill":0.0,"stretch":0.0}"#;
         let restored: crate::BrushWetMix = serde_json::from_str(raw).unwrap();

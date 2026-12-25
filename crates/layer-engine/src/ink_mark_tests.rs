@@ -468,7 +468,6 @@ fn every_engine_class_marks_a_sample_on_the_frame_that_submits_or_shows_its_pain
         ("wet stamp", DefaultBrushPreset::BristleDab),
         ("smudge", DefaultBrushPreset::Smudge),
         ("watercolor", DefaultBrushPreset::WetWatercolor),
-        ("wet reservoir", DefaultBrushPreset::WetBlender),
         ("liquify", DefaultBrushPreset::LiquifyPush),
     ] {
         let (mut input, mut engine) = ink_engine(preset, false);

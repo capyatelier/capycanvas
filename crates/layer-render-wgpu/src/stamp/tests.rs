@@ -14770,7 +14770,7 @@ fn contact_mode_zero_below_threshold_gaps_stay_empty_and_follows_stroke_uv() {
         s_eq.diameter = 40.0;
         if wet {
             s_eq.wet_mix = layer_core::BrushWetMix {
-                amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.2, wetness: 0.5, ..Default::default()
+                amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.2, ..Default::default()
             };
         }
         let mut g_eq = contact_grain(zero_id.clone(), GrainPlacement::FollowsStroke, true);
@@ -14811,7 +14811,6 @@ fn contact_mode_zero_below_threshold_gaps_stay_empty_and_follows_stroke_uv() {
                 charge: 1.0,
                 attack: 1.0,
                 pull: 0.2,
-                wetness: 0.5,
                 ..Default::default()
             };
         }
@@ -15185,7 +15184,6 @@ fn contact_ceiling_and_split_job_invariance_dry_and_wet() {
         charge: 1.0,
         attack: 1.0,
         pull: 0.15,
-        wetness: 0.4,
         ..Default::default()
     };
     wet_style.grain = Some(BrushGrain {
@@ -15566,7 +15564,7 @@ fn follows_stroke_swatch_non_square_wet_scale_and_seeded_phase() {
     let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     style.diameter = 32.0;
     style.wet_mix = layer_core::BrushWetMix {
-        amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.15, wetness: 0.3, ..Default::default()
+        amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.15, ..Default::default()
     };
     style.grain = Some(BrushGrain {
         texture: Some(stripe_id.clone()),
@@ -15727,7 +15725,7 @@ fn ordered_wet_mode_phase_disabled_combinations_and_subpixel_shimmer() {
         s.diameter = 48.0;
         s.tip = BrushTip::Mask(tip);
         s.wet_mix = layer_core::BrushWetMix {
-            amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.15, wetness: 0.3, ..Default::default()
+            amount_of_paint: 1.0, density: 1.0, charge: 1.0, attack: 1.0, pull: 0.15, ..Default::default()
         };
         s.grain = Some(BrushGrain { texture: Some(tex), depth, placement, mode, scale: 1.0, ..BrushGrain::default() });
         s
@@ -16054,7 +16052,6 @@ fn stock_stamp_presets_unchanged_with_new_features_off() {
         (DefaultBrushPreset::Paintbrush, 10808.76_f32, [0.0806_f32, 0.0170, 0.0083, 0.6745], 0.706_f32),
         (DefaultBrushPreset::DryScumble, 6608.13, [0.0083, 0.0083, 0.0073, 0.4100], 0.817),
         (DefaultBrushPreset::TexturedFlat, 10568.52, [0.0131, 0.0131, 0.0131, 0.6885], 0.689),
-        (DefaultBrushPreset::WetRound, 8229.06, [0.0068, 0.0819, 0.2367, 0.4551], 0.451),
     ] {
         let brush = default_brush(preset);
         if let Some(grain) = &brush.grain {

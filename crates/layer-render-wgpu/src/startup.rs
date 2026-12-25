@@ -352,8 +352,8 @@ impl Needs {
             }
         }
         if destination_material::transported(style) {
-            self.compute.extend(destination_material::selected(plan, preview, destination_material::Taps::Near)
-                .map(|entry| r.pipelines.destination_material.kernel(style, destination_material::Taps::Near, entry).clone()));
+            self.compute.extend(destination_material::selected(plan, preview)
+                .map(|entry| r.pipelines.destination_material.kernel(style, entry).clone()));
         }
     }
     pub(super) fn style(
@@ -423,7 +423,7 @@ pub struct ShaderBrushKey {
     erase: BrushPassPlan,
     blend: BrushBlendMode,
     dry_material: u32,
-    blender: destination_material::Blender,
+    blender: Option<destination_material::Blender>,
     reach: dry_material::Reach,
     second: (u8, Vec<layer_core::AssetId>),
     wet: Option<(u8, u8)>,
@@ -469,7 +469,7 @@ impl ShaderBrushKey {
             blend: style.rendering.blend_mode,
             dry_material: dry_material::contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 }
                 | if dry_material::dry_flow(&style) { dry_material::COMPLETION } else { 0 },
-            blender: if style.execution == BrushExecution::Smudge { destination_material::blender(&style) } else { destination_material::PLAIN },
+            blender: destination_material::transported(&style).then(|| destination_material::blender(&style)),
             reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
             second: (style.second_tip.as_ref().map_or(0, |second| second.mode as u8), crate::stamp::second_tip_assets(&style).to_vec()),
             wet,
@@ -692,7 +692,6 @@ impl WgpuRasterizer {
         }
         for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {
             needs.style_helpers(self, style, mask, true);
-            for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_style(style)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, OTHER, generation); }
         }
         strokes.require(&startup.compiler, BRUSH);
         if !mask && watercolor::simulates(painting) {
@@ -1207,8 +1206,8 @@ mod tests {
             assert!(!renderer.startup_needs_update(&document,&brush,false),"all coarse sizes share prepared kernels");
             let style=brush_style(&document,&brush,StrokeTool::Brush);
             let kernels=&renderer.pipelines.destination_material;
-            assert!(kernels.kernel(&style,destination_material::Taps::Near,destination_material::Entry::Color).ready(),"N{size} prediction Color kernel is ready");
-            assert!(kernels.kernel(&style,destination_material::Taps::Near,destination_material::Entry::Coverage).ready(),"N{size} commit Coverage kernel is ready");
+            assert!(kernels.kernel(&style,destination_material::Entry::Color).ready(),"N{size} prediction Color kernel is ready");
+            assert!(kernels.kernel(&style,destination_material::Entry::Coverage).ready(),"N{size} commit Coverage kernel is ready");
             renderer.prepare_startup(&document,&brush,false).unwrap();
             assert!(renderer.poll_startup().unwrap().brush_ready,"N{size} reuses both coarse kernels immediately");
         }
@@ -1233,8 +1232,8 @@ mod tests {
             assert!(!renderer.startup_needs_update(&document,&brush,false));
             let style=brush_style(&document,&brush,StrokeTool::Brush);
             let kernels=&renderer.pipelines.destination_material;
-            assert!(kernels.kernel(&style,destination_material::Taps::Near,destination_material::Entry::Color).ready());
-            assert!(kernels.kernel(&style,destination_material::Taps::Near,destination_material::Entry::Coverage).ready());
+            assert!(kernels.kernel(&style,destination_material::Entry::Color).ready());
+            assert!(kernels.kernel(&style,destination_material::Entry::Coverage).ready());
         }
     }
 

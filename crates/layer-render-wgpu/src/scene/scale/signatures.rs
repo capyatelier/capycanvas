@@ -810,7 +810,7 @@ impl Recipe {
         self.floats([style.diameter,style.opacity]);self.add(&style.alpha_locked);self.tag(&style.tip);for mask in style.tip.assets() {self.add(mask);}self.add(&style.tip.order());self.add(&style.watercolor_tip);
         self.tag(&style.mode);self.tag(&style.execution);self.tag(&style.blend_space);self.add(&style.grain.as_ref().map(|grain|grain.depth.to_bits()));
         let r=style.rendering;self.tag(&r.blend_mode);self.tag(&r.accumulation);self.floats([r.alpha_threshold,r.wet_edge,r.burnt_edge,r.edge_width]);self.add(&r.edge_after_stroke);self.add(&r.anti_aliasing);
-        let w=style.wet_mix;self.tag(&w.mix_space);self.floats([w.amount_of_paint,w.density,w.charge,w.charge_depletion,w.dilution,w.attack,w.pull,w.blur,w.wetness_jitter,w.wetness,w.average,w.refill,w.stretch]);
+        let w=style.wet_mix;self.tag(&w.mix_space);self.floats([w.amount_of_paint,w.density,w.charge,w.charge_depletion,w.dilution,w.attack,w.pull,w.blur,w.wetness_jitter,w.average]);
         self.add(&style.transport.is_some());if let Some(t)=&style.transport {self.add(&t.conductance);self.floats([t.scale,t.rotation_radians,t.contrast,t.wet_flow,t.dry_flow,t.distance,t.water_load,t.capacity,t.pull_scale]);}
         let d=style.deform;self.tag(&d.mode);self.floats([d.strength,d.pressure,d.momentum,d.distortion]);
         let b=style.blender;self.tag(&b.kind);self.floats([b.reach,b.rate,b.character,b.scale,b.cell_size,b.pressure_gain,b.engagement,b.recess,b.lift]);
@@ -832,7 +832,7 @@ pub(crate) struct PreviewQuality { pub level:u32, pub contribution:bool, pub req
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum PreviewStage { Seed, BeforeBatch(usize), AfterBatch(usize), BeforeFill, Final }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) enum PreviewPass { Color, Coverage, Donors, StrokeStart, Reservoir }
+pub(crate) enum PreviewPass { Color, Coverage, StrokeStart }
 #[derive(Clone)]
 pub(crate) struct PreviewVersion {
     declaration:Arc<PreviewDeclaration>,
@@ -874,18 +874,15 @@ pub(crate) struct PreviewDeclaration {
     fill:Option<PreviewFill>,
     quality:PreviewQuality,
     seed_inputs:IdMap<AcceptedKey,(ContentVersion,bool)>,
-    reservoir_seed:Option<(layer_core::StrokeId,ContentVersion)>,
     selection:Option<raster::contents::Intent>,
     context:ContentStamp,
     accepted:Arc<Mutex<IdMap<AcceptedKey,CapturedInputs>>>,
-    reservoir_inputs:Arc<Mutex<IdMap<usize,CapturedInputs>>>,
     memo:Arc<Mutex<IdMap<PreviewRequest,ContentVersion>>>,
     stamps:Option<(Arc<PreviewStamps>,ContentStamp)>,
     incomplete:Arc<AtomicBool>,
 }
 #[derive(Default)]
 pub(crate) struct PreviewStamps {accepted:Mutex<IdSet<[u32;2]>>}
-pub(crate) struct Donor {pub page:[u32;2],pub proofs:Vec<resident::Input>}
 #[derive(Clone,Copy,PartialEq,Eq,Hash)]
 struct AcceptedKey {plane:usize,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass}
 struct CapturedInputs {_proofs:Vec<resident::Input>,version:ContentVersion}
@@ -894,13 +891,11 @@ struct PreviewRequest {plane:usize,bounds:[u32;4],stage:PreviewStage,pass:Previe
 impl PreviewDeclaration {
     fn preview_targets(packet:FramePacket<'_>,fill:Option<&layer_render::FillPreview>)->Result<Vec<SourceTarget>,GpuRasterError> {
         let mut targets=Vec::new();
-        let mut has_wet=false;
         for batch in packet.dab_batches.iter().filter(|batch|crate::preview_batch(batch) && !batch.style.is_stamp()) {
             if !targets.contains(&batch.target) {targets.push(batch.target);}
-            has_wet|=batch.style.execution==BrushExecution::Wet;
         }
         if let Some(fill)=fill && !targets.contains(&fill.target) {targets.push(fill.target);}
-        if targets.len()>1 && (fill.is_some() || has_wet || targets.iter().any(|target|target.is_coverage())) {
+        if targets.len()>1 && (fill.is_some() || targets.iter().any(|target|target.is_coverage())) {
             return Err(GpuRasterError::MultiplePreviewLayers);
         }
         Ok(targets)
@@ -943,8 +938,6 @@ impl PreviewDeclaration {
         fill:Option<layer_render::FillPreview>,plans:&[Vec<BrushTile>],stamps:Option<Arc<PreviewStamps>>)->Result<IdMap<SourceTarget,Self>,GpuRasterError> {
         let targets=Self::preview_targets(packet,fill.as_ref())?;
         if targets.is_empty() {return Ok(IdMap::default());}
-        let mut wet=packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && batch.style.execution==BrushExecution::Wet).map(|batch|batch.stroke_id);
-        if wet.next().is_some_and(|stroke|wet.any(|other|other!=stroke)) {return Err(GpuRasterError::UnsupportedBrushFeature("a prediction of more than one Wet stroke"));}
         if plans.len()!=packet.dab_batches.len() {return Err(GpuRasterError::InvalidDabRange);}
         let single=targets.len()==1;
         let mut declarations=IdMap::default();
@@ -973,7 +966,7 @@ impl PreviewDeclaration {
             let mut target_inputs=IdMap::default();
             if let Some(input)=inputs.get(&target) {target_inputs.insert(target,input.clone());}
             let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color));context.tag(&packet.blend_space);
-            declarations.insert(target,Self {source:packet.scene.snapshot(),target,versions:target_versions,inputs:target_inputs,commands,fill:target_fill,quality,seed_inputs:IdMap::default(),reservoir_seed:None,selection:None,context:context.0,accepted:Arc::default(),reservoir_inputs:Arc::default(),memo:Arc::default(),
+            declarations.insert(target,Self {source:packet.scene.snapshot(),target,versions:target_versions,inputs:target_inputs,commands,fill:target_fill,quality,seed_inputs:IdMap::default(),selection:None,context:context.0,accepted:Arc::default(),memo:Arc::default(),
                 stamps:target_stamps.map(|stamps|(stamps,layer_core::raster::ContentName::fresh().stamp())),incomplete:Arc::default()});
         }
         Ok(declarations)
@@ -1073,59 +1066,6 @@ impl PreviewDeclaration {
         }
         Ok(self)
     }
-    fn exchanging(&self,command:&PreviewCommand)->bool {
-        command.batch.style.execution==BrushExecution::Wet && crate::paints(&command.batch,self.source.view().target_extent(self.target))
-    }
-    fn reservoir_predecessor(&self,command:&PreviewCommand)->Option<&PreviewCommand> {
-        self.commands.iter().filter(|other|other.index<command.index && other.batch.stroke_id==command.batch.stroke_id && self.exchanging(other)).max_by_key(|other|other.index)
-    }
-    pub fn reservoir_consumed(&self,index:usize)->bool {
-        self.commands.iter().any(|command|self.exchanging(command) && self.reservoir_predecessor(command).is_some_and(|previous|previous.index==index))
-    }
-    pub fn reservoir_seed_stroke(&self)->Option<layer_core::StrokeId> {
-        self.commands.iter().find(|command|self.exchanging(command) && !command.batch.stroke_start && self.reservoir_predecessor(command).is_none()).map(|command|command.batch.stroke_id)
-    }
-    pub fn with_reservoir_seed(mut self,seed:Option<ContentVersion>)->Self {
-        self.reservoir_seed=self.reservoir_seed_stroke().zip(seed);self
-    }
-    pub fn reservoir_seed_matches(&self,current:Option<ContentVersion>)->bool {
-        match (self.reservoir_seed.as_ref(),current) {
-            (Some((_,held)),Some(current))=>held.matches(&current)==Some(true),
-            (None,None)=>true,
-            _=>false,
-        }
-    }
-    pub fn reservoir_input(&self,index:usize)->Result<Option<(ContentVersion,bool)>,GpuRasterError> {
-        let command=self.commands.iter().find(|command|command.index==index).ok_or(GpuRasterError::Invariant("predicted reservoir batch is not declared"))?;
-        if let Some(previous)=self.reservoir_predecessor(command) {return Ok(Some((self.reservoir_output(previous.index)?,true)));}
-        if command.batch.stroke_start {return Ok(None);}
-        self.reservoir_seed.as_ref().filter(|(stroke,_)|*stroke==command.batch.stroke_id).map(|(_,seed)|Some((seed.clone(),false)))
-            .ok_or(GpuRasterError::Invariant("predicted reservoir seed is missing"))
-    }
-    pub fn reservoir_output(&self,index:usize)->Result<ContentVersion,GpuRasterError> {
-        let command=self.commands.iter().find(|command|command.index==index).ok_or(GpuRasterError::Invariant("predicted reservoir batch is not declared"))?;
-        let mut inputs:Vec<_>=self.reservoir_input(index)?.map(|(version,_)|version).into_iter().collect();
-        if let Some((_,frame))=self.stamps.as_ref().filter(|_|self.fill.is_none()) {
-            return Ok(ContentVersion::derive(recipe(&(*frame,self.target,self.quality,PreviewPass::Reservoir,index)),&inputs));
-        }
-        inputs.push(self.reservoir_inputs.lock().unwrap().get(&index).ok_or(GpuRasterError::NotReady)?.version.clone());
-        inputs.push(command.definition.clone().ok_or(GpuRasterError::NotReady)?);
-        Ok(ContentVersion::derive(recipe(&(self.context,self.target,self.quality,PreviewPass::Reservoir,index)),&inputs))
-    }
-    fn donor_version(&self,stage:PreviewStage,donors:&[Donor])->ContentVersion {
-        let mut pages=std::collections::BTreeMap::new();
-        for donor in donors {pages.entry(donor.page).or_insert_with(||donor.proofs.iter().map(|input|input.version().clone()).collect::<Vec<_>>());}
-        let named=pages.into_iter().map(|(page,versions)|ContentVersion::derive(recipe(&(self.target,raster::contents::index(RasterPlane::Color),page,stage)),&versions)).collect::<Vec<_>>();
-        ContentVersion::derive(recipe(&(PreviewPass::Donors,stage)),&named)
-    }
-    pub fn accept_reservoir_inputs(&self,index:usize,donors:Vec<Donor>)->Result<(),GpuRasterError> {
-        let version=self.donor_version(PreviewStage::BeforeBatch(index),&donors);
-        let mut accepted=self.reservoir_inputs.lock().unwrap();
-        if let Some(existing)=accepted.get(&index) {
-            if existing.version.matches(&version)!=Some(true) {return Err(GpuRasterError::Effect("Preview inputs changed after acceptance".into()));}
-        } else {accepted.insert(index,CapturedInputs {_proofs:donors.into_iter().flat_map(|donor|donor.proofs).collect(),version});}
-        Ok(())
-    }
     fn page_stage(&self,coordinate:[u32;2],stage:PreviewStage)->PreviewStage {
         if stage==PreviewStage::Seed || stage==PreviewStage::Final && self.fill.is_some() {return stage;}
         self.commands.iter().filter(|command|command.outputs.contains(&coordinate) && match stage {
@@ -1133,15 +1073,9 @@ impl PreviewDeclaration {
         }).map(|command|command.index).max().map_or(PreviewStage::Seed,PreviewStage::AfterBatch)
     }
     pub fn accept_inputs(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass,proofs:Vec<resident::Input>)->Result<(),GpuRasterError> {
-        self.accept_reaching_inputs(target,plane,coordinate,stage,pass,proofs,&[])
-    }
-    #[expect(clippy::too_many_arguments,reason="A page's accepted inputs name its plane, page, stage and pass with its local and remote proofs")]
-    pub fn accept_reaching_inputs(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass,proofs:Vec<resident::Input>,
-        donors:&[Donor])->Result<(),GpuRasterError> {
         if target!=self.target {return Err(GpuRasterError::MissingPaintLayer(target));}
         let versions=proofs.iter().map(|input|input.version().clone()).collect::<Vec<_>>();
-        let local=Self::captured_version(pass,&versions);
-        let version=if donors.is_empty() {local} else {ContentVersion::derive(recipe(&pass),&[local,self.donor_version(stage,donors)])};
+        let version=Self::captured_version(pass,&versions);
         let key=AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:self.page_stage(coordinate,stage),pass};
         if key.stage==PreviewStage::Seed && let Some((wanted,_))=self.seed_inputs.get(&key) && wanted.matches(&version)!=Some(true) {return Err(GpuRasterError::Effect("Preview seed proof differs from its declaration".into()));}
         let mut accepted=self.accepted.lock().unwrap();
@@ -1210,7 +1144,7 @@ impl PreviewDeclaration {
         let mut contact=IdSet::default();
         for command in &self.commands {
             let plan=BrushPassPlan::for_style(&command.batch.style);
-            if !self.target.is_coverage() && included_stage(stage,command.index) && (plan.coverage || WgpuRasterizer::tracks_stroke_start(&command.batch) || matches!(command.batch.style.execution,BrushExecution::Smudge|BrushExecution::Wet)) {
+            if !self.target.is_coverage() && included_stage(stage,command.index) && (plan.coverage || WgpuRasterizer::tracks_stroke_start(&command.batch) || command.batch.style.execution==BrushExecution::Smudge) {
                 for coordinate in command.coordinates(region) {contact.insert(AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:PreviewStage::AfterBatch(command.index),pass});}
             }
         }
@@ -1238,10 +1172,6 @@ impl PreviewDeclaration {
             let key=AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:PreviewStage::Seed,pass};
             let (seed,_)=self.seed_inputs.get(&key).ok_or(GpuRasterError::NotReady)?;
             inputs.push(ContentVersion::derive(recipe(&(key.plane,key.coordinate,key.pass)),std::slice::from_ref(seed)));
-        }
-        if self.reservoir_seed_stroke().is_some() {
-            let (_,seed)=self.reservoir_seed.as_ref().ok_or(GpuRasterError::NotReady)?;
-            inputs.push(ContentVersion::derive(recipe(&PreviewPass::Reservoir),std::slice::from_ref(seed)));
         }
         Ok(ContentVersion::derive(0x73656564696e707574,&inputs))
     }
@@ -1717,26 +1647,6 @@ pub(super) mod tests {
         let changed=program.with_seed_inputs(histories.iter().map(|(plane,coordinate,pass)|PreviewSeed {plane:*plane,coordinate:*coordinate,pass:*pass,versions:vec![ContentVersion::derive(11,&[])],committed:false}).collect()).unwrap();
         assert_eq!(authored.matches(&changed.authored_version().unwrap()),Some(false));
         assert!(matches!(held.seed_stage(RasterPlane::Color,[0;2],PreviewPass::Coverage),Some(PreviewStage::BeforeBatch(0))));
-    }
-
-    #[test]
-    fn a_continued_wet_prediction_waits_for_its_stroke_reservoir() {
-        let (document,target)=document();
-        let mut wet=dab_batch(target,crate::tests::test_style(BrushExecution::Wet),PixelRect::new(0,0,64,64).to_rect());
-        wet.kind=DabBatchKind::Preview;wet.stroke_start=false;
-        let held=declaration(&document,&[wet],&[preview_dab(32.)],None);
-        assert!(matches!(held.authored_version(),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))),"a continuation names no source before its stroke's reservoir is captured");
-        assert!(held.with_reservoir_seed(Some(ContentVersion::derive(7,&[]))).authored_version().is_ok());
-    }
-
-    #[test]
-    fn a_prediction_holds_one_wet_stroke() {
-        let (document,target)=document();
-        let mut first=dab_batch(target,crate::tests::test_style(BrushExecution::Wet),PixelRect::new(0,0,64,64).to_rect());first.kind=DabBatchKind::Preview;
-        let second=DabBatch {stroke_id:layer_core::StrokeId(2),first_dab:1,..first.clone()};
-        let declared=PreviewDeclaration::from_scene(FramePacket {dab_batches:&[first,second],dabs:&[preview_dab(32.),preview_dab(40.)],
-            ..packet(document.scene(),document.composition().size)},IdMap::default(),IdMap::default(),PreviewQuality::default(),None,None);
-        assert!(matches!(declared,Err(GpuRasterError::UnsupportedBrushFeature(_))),"one private reservoir pair carries one predicted Wet stroke");
     }
 
     #[test]

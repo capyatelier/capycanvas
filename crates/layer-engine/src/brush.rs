@@ -294,7 +294,7 @@ fn freezes_end(previous: Option<u32>, now: u32, brush: &BrushSnapshot) -> bool {
 }
 
 pub(crate) fn can_paint(brush: &BrushSnapshot) -> bool {
-    match brush.execution_class() {
+    match brush.execution {
         layer_core::BrushExecution::Liquify => brush.deform.strength > 0.,
         layer_core::BrushExecution::Dry if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided => {
             brush.dry_style_opacity() > 0.
@@ -316,7 +316,7 @@ pub fn supports_timed_emission(brush: &BrushSnapshot) -> bool {
 
 pub fn supports_tip_variation(brush: &BrushSnapshot) -> bool {
     matches!(
-        brush.execution_class(),
+        brush.execution,
         layer_core::BrushExecution::Dry | layer_core::BrushExecution::Watercolor
     ) && brush.contact.is_none_or(|c| c.dry.is_none())
 }

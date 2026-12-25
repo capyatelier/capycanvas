@@ -450,7 +450,7 @@ fn wet_edge_full_coverage_stays_finite_at_clamped_edge_width() {
 #[test]
 fn a_first_prediction_over_saved_wetness_publishes_at_reduced_zoom_and_cancel_keeps_the_wetness() {
     use layer_core::DefaultBrushPreset as P;
-    for preset in [P::WatercolorWash, P::WetRound, P::Smudge, P::GPen] {
+    for preset in [P::WatercolorWash, P::Smudge, P::GPen] {
         let extent = [512, 512];
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let mut layer = paint_document(extent, "saved wash under a prediction");
@@ -526,7 +526,7 @@ fn a_direct_prediction_beside_saved_pigment_shows_the_pigment_and_edge_the_commi
 
 fn prediction_and_commit_with_renderer(mut r: WgpuRasterizer, canvas: u32, reduced: bool) {
     let mut layer = paint_document([128; 2], "larger offset source");
-    let source = rgba8_source([512; 2], |_, _| [160, 170, 180, 255]);
+    let source = rgba8_source([512; 2], |x, _| [(x * 8) as u8, 170, 180, 255]);
     set_source(&mut layer, source.clone());
     occurrence_mut(&mut layer).offset = [-128, 0];
     let send = |r: &mut WgpuRasterizer, layer: &Document, dabs: &[Dab], batches: &[DabBatch], reset| {
@@ -555,8 +555,9 @@ fn prediction_and_commit_with_renderer(mut r: WgpuRasterizer, canvas: u32, reduc
     ink.center = Point { x: 303., y: 64. };
     ink.radii = [12.; 2];
     ink.material = [0.8, 1., 1., 1.];
+    ink.motion = [8., 0.];
     let mut stroke = batch(target(&layer));
-    stroke.style = DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::WetRound), layer_core::StrokeTool::Brush);
+    stroke.style = DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::Smudge), layer_core::StrokeTool::Brush);
     stroke.damage = ink.bounds();
     let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
     send(&mut r, &layer, &[ink], &[preview.clone()], false);
@@ -634,7 +635,7 @@ fn a_four_page_prediction_moves_cancels_commits_and_restores_with_and_without_re
         ink.radii = [160.; 2];
         ink.material = [0.8, 1., 1., 1.];
         let mut stroke = batch(target(&layer));
-        stroke.style = preset_style(layer_core::DefaultBrushPreset::WetRound);
+        stroke.style = preset_style(layer_core::DefaultBrushPreset::GPen);
         stroke.damage = ink.bounds();
         let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
         let prediction = send(&mut r, &layer, &[ink], &[preview.clone()], false);
@@ -654,43 +655,23 @@ fn a_four_page_prediction_moves_cancels_commits_and_restores_with_and_without_re
 }
 
 #[test]
-fn a_palette_knife_preview_over_painted_pages_accepts_its_transport_inputs() {
-    let extent = [512, 256];
-    let document = paint_document(extent, "palette knife preview");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut ink = dab([0.1, 0.3, 0.8, 1.]);
-    ink.center = Point { x: 256., y: 128. };
-    ink.radii = [96., 64.];
-    let paint = DabBatch { damage: ink.bounds(), ..batch(target(&document)) };
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[paint], ..packet(document.scene(), extent) })
-        .expect("the paint under the knife commits");
-    let mut knife = batch(target(&document));
-    knife.style = preset_style(layer_core::DefaultBrushPreset::PaletteKnife);
-    knife.kind = DabBatchKind::Preview;
-    knife.stroke_end = false;
-    knife.damage = ink.bounds();
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[knife], composite_all: false, ..packet(document.scene(), extent) })
-        .expect("a Palette Knife Preview over painted pages submits");
-}
-
-#[test]
-fn wet_preview_microbatches_seed_only_the_pages_their_plan_accepted() {
+fn smudge_preview_microbatches_seed_only_the_pages_their_plan_accepted() {
     let extent = [768, 768];
-    let document = paint_document(extent, "diagonal wet preview");
+    let document = paint_document(extent, "diagonal smudge preview");
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut ink = dab([0.1, 0.3, 0.8, 1.]);
     ink.center = Point { x: 384., y: 384. };
     ink.radii = [380.; 2];
     let paint = DabBatch { damage: ink.bounds(), ..batch(target(&document)) };
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[paint], ..packet(document.scene(), extent) })
-        .expect("the paint under the wet brush commits");
+        .expect("the paint under the smudge commits");
     let dabs = [([128., 128.], 20.), ([256., 256.], 200.), ([512., 512.], 200.)].map(|([x, y], radius)| Dab { center: Point { x, y }, radii: [radius; 2], ..ink });
     let batches: Vec<_> = dabs.iter().enumerate().map(|(index, dab)| DabBatch {
-        style: preset_style(layer_core::DefaultBrushPreset::WetRound), stroke_id: StrokeId(2), stroke_start: index == 0, stroke_end: false,
+        style: preset_style(layer_core::DefaultBrushPreset::Smudge), stroke_id: StrokeId(2), stroke_start: index == 0, stroke_end: false,
         kind: if index == 0 { DabBatchKind::Persistent } else { DabBatchKind::Preview }, first_dab: index as u32, damage: dab.bounds(), ..batch(target(&document))
     }).collect();
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, composite_all: false, ..packet(document.scene(), extent) })
-        .expect("a Wet Preview whose microbatches cover {0,1}² and {1,2}² pages submits");
+        .expect("a Smudge Preview whose microbatches cover {0,1}² and {1,2}² pages submits");
     let accepted: std::collections::BTreeSet<_> = [[0, 0], [1, 0], [0, 1], [1, 1], [2, 1], [1, 2], [2, 2]].into();
     let visible: std::collections::BTreeSet<_> = r.preview_pages_for(target(&document)).iter().map(|page| page.coordinate).filter(|c| r.preview_page(target(&document), *c).is_some()).collect();
     assert_eq!(visible, accepted);

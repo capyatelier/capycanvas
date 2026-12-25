@@ -48,12 +48,8 @@ const INPUT_BATCH: usize = 4096;
 const STROKE_POINT_CAPACITY: usize = 65_536;
 const DAB_CAPACITY: usize = 32_768;
 const BATCH_CAPACITY: usize = 64;
-// A small wet microbatch amortizes page ping-pong and reservoir passes while
-// keeping exchange far below the eight-sample display-frame cadence that made
-// carried color advance in visible bands.
 pub(crate) const MAX_CONTACT_POINTS: usize = 131_072;
 const MEMORY_REFUSAL: &str = "Not enough memory to submit the raster edit";
-const MAX_WET_DABS_PER_BATCH: u32 = 3;
 const MAX_SMUDGE_DABS_PER_BATCH: usize = layer_render::MAX_SMUDGE_DABS_PER_BATCH;
 const MAX_DITHER_DABS_PER_BATCH: usize = 64;
 const MAX_DITHER_BATCH_TILE_PASSES: u32 = 512;
@@ -2322,7 +2318,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         match self.stroke_target(tool) {
             Err(refusal) => Some(refusal),
             Ok(target)
-                if target.mask && self.settings.brush.execution_class() != BrushExecution::Dry =>
+                if target.mask && self.settings.brush.execution != BrushExecution::Dry =>
             {
                 Some(StrokeRefusal::DryMask)
             }
@@ -5958,7 +5954,6 @@ fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], mut batch: DabBatch) 
     }
     let max_dabs = match (batch.style.execution, batch.kind) {
         (BrushExecution::Dry | BrushExecution::Watercolor | BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal, _) => u32::MAX,
-        (BrushExecution::Wet, _) => MAX_WET_DABS_PER_BATCH,
         (BrushExecution::Liquify, DabBatchKind::Preview) => u32::MAX,
         (BrushExecution::Liquify, _) => layer_core::liquify::CHUNK_DABS as u32,
         (BrushExecution::Smudge, _) => unreachable!("handled above"),
@@ -5995,8 +5990,6 @@ fn push_mergeable_batch(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBat
     if let Some(last) = batches.last_mut()
         && (batch.style.execution == BrushExecution::Dry
             || batch.style.execution.retouches()
-            || (batch.style.execution == BrushExecution::Wet
-                && last.dab_count.saturating_add(batch.dab_count) <= MAX_WET_DABS_PER_BATCH)
             || (batch.style.execution == BrushExecution::Smudge
                 && smudge_batch_fits(
                     &dabs[last.first_dab as usize
@@ -9048,44 +9041,6 @@ mod tests {
         assert!(!replay.is_empty());
         assert!(engine.backend.persistent==replay, "live {} vs replay {}", engine.backend.persistent.len(),replay.len());
         replay
-    }
-
-    #[test]
-    fn zero_effective_wet_contact() {
-        let stroke = |mut brush: layer_core::BrushSnapshot| {
-            let (mut input, mut engine) = engine("d2-admission", 128, 128);
-            brush.color_rgba_linear = [0.5, 0.2, 0.1, 1.0];
-            engine.set_paint_color(
-                layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.5, 0.2, 0.1, 1.0]).unwrap(),
-            );
-            engine.set_brush(brush).unwrap();
-            engine.render_frame().unwrap();
-            input.push(event(1, PenPhase::Down, 32.25)).unwrap();
-            engine.render_frame().unwrap();
-            input.push(event(2, PenPhase::Up, 32.25)).unwrap();
-            engine.render_frame().unwrap();
-            (!engine.backend.persistent.is_empty(), !engine.used_colors.is_empty())
-        };
-        let mut brush = layer_core::BrushSnapshot::default();
-        brush.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
-        brush.bounds.minimum_opacity = 0.8;
-        brush.bounds.maximum_opacity = 0.0;
-        brush.opacity = 1.0;
-        brush.flow = 0.5_f32.powf(2.5);
-        brush.options = Some(Arc::new(layer_core::BrushOptions {
-            recursive_mixing: true, ..Default::default()
-        }));
-        brush.contact = Some(layer_core::BrushContact::default());
-        brush.wet_mix.pull = 0.25;
-        brush.validate().unwrap();
-        let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
-        assert_eq!(brush.execution, layer_core::BrushExecution::Dry);
-        assert_eq!(style.execution, layer_core::BrushExecution::Wet);
-        assert_eq!(style.opacity, 0.);
-        let mut control = brush.clone();
-        control.opacity = 0.5;
-        assert_eq!(stroke(control), (true, true));
-        assert_eq!(stroke(brush), (false, false));
     }
 
     #[test]
@@ -13382,7 +13337,7 @@ mod tests {
 
     #[test]
     fn a_correction_left_at_the_queue_head_keeps_the_tip() {
-        let (mut producer, mut engine) = material_stroke(DefaultBrushPreset::LoadedOil);
+        let (mut producer, mut engine) = material_stroke(DefaultBrushPreset::NaturalBlender);
         let count = 1200;
         for index in 0..count {
             let t = index as f32 / (count - 1) as f32;
@@ -13431,7 +13386,7 @@ mod tests {
 
     #[test]
     fn material_input_backlog_is_consumed_in_bounded_frames() {
-        for preset in [DefaultBrushPreset::LoadedOil, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::DitherBlender, DefaultBrushPreset::LiquifyPush] {
+        for preset in [DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::DitherBlender, DefaultBrushPreset::LiquifyPush] {
             let (mut producer, mut engine) = material_stroke(preset);
             let count = MATERIAL_STROKE_SAMPLES;
             queue_material_samples(&mut producer, 0..count);
@@ -13610,7 +13565,7 @@ mod tests {
         for preset in layer_core::DefaultBrushPreset::ALL {
             let base = default_brush(preset);
             let style = DabStyle::for_brush(&base, StrokeTool::Brush);
-            let wet = style.stamp_wet_mix() || style.execution == BrushExecution::Wet;
+            let wet = style.stamp_wet_mix();
             let blender = matches!(style.execution, BrushExecution::Smudge | BrushExecution::Liquify);
             if !wet && !blender { continue; }
             for (label, diam, pressure) in [
@@ -13957,7 +13912,7 @@ mod tests {
         let mut smudge = default_brush(DefaultBrushPreset::NaturalBlender);
         smudge.diameter = 40.0;
         for brush in [BrushSnapshot::default(), smudge] {
-            let chunked = brush.execution_class() == BrushExecution::Smudge;
+            let chunked = brush.execution == BrushExecution::Smudge;
             let render = |one_event_per_frame: bool, feedback: bool| {
                 let (mut producer, mut engine) = engine("cadence", 256, 256);
                 engine.set_brush(brush.clone()).unwrap();
@@ -14103,13 +14058,6 @@ mod tests {
                 },
             }
         };
-
-        let mut wet = Vec::new();
-        push_batches(&mut wet, &test_dabs, make_batch(BrushExecution::Wet, 0, 7));
-        assert_eq!(
-            wet.iter().map(|batch| batch.dab_count).collect::<Vec<_>>(),
-            vec![3, 3, 1]
-        );
 
         let smudge_dabs = vec![Dab { radii: [10.0, 10.0], motion: [0.05, 0.0], ..test_dabs[0] }; MAX_SMUDGE_DABS_PER_BATCH + 1];
         let counts = |dabs: &[Dab], kind| {
@@ -17083,10 +17031,10 @@ mod tests {
         }
         assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
 
-        let mut legacy_wet = dry.clone();
-        legacy_wet.execution = BrushExecution::Wet;
+        let mut smudge = dry.clone();
+        smudge.execution = BrushExecution::Smudge;
         assert_eq!(
-            engine.settle_last_stroke(crate::LiveBrushEdit::replace(legacy_wet)),
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(smudge)),
             crate::LiveEditSubmitResult::Accepted
         );
         render_live_frame(&mut engine, 280_000_000);

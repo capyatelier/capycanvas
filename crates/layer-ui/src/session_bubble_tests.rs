@@ -2944,36 +2944,23 @@ fn blender_profiles_match_primary_controls_and_default_bubbles_on_every_platform
 }
 
 #[test]
-fn blender_hidden_pickup_and_persistence_values_survive_profile_projection_and_restore() {
+fn hidden_ring_memberships_and_blender_values_survive_profile_projection_and_restore() {
     for platform in Platform::ALL {
-        let mut s = session(platform);
-        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WetBlender as u32 }).unwrap();
-        for (id, value) in [("average_pickup", 0.5), ("persistence", 2.), ("average_pickup", 0.)] {
-            s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
-        }
-        assert!(!s.state.tool_settings.iter().any(|c| c.id == "persistence"));
-        assert_eq!(s.engine.configured_brush().wet_mix.stretch, 2.);
-        let saved = serde_json::to_string(&s.editing_state()).unwrap();
         let mut restored = session(platform);
-        restored.restore_editing(serde_json::from_str(&saved).unwrap()).unwrap();
-        restored.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WetBlender as u32 }).unwrap();
-        assert_eq!(restored.engine.configured_brush().wet_mix.stretch, 2.);
-        restored.dispatch(UiAction::SetToolSetting { id: "average_pickup".into(), value: 0.5 }).unwrap();
-        assert_eq!(restored.state.tool_settings.iter().find(|c| c.id == "persistence").unwrap().value, 2.);
+        let pen = DefaultBrushPreset::GPen as u32;
+        let taper = |mode: layer_core::TaperMode| UiAction::SetToolSetting { id: "taper".into(), value: f32::from(mode as u8) };
+        let toggle = |s: &mut UiSession<_>, setting: &str| act(s, BubbleAction::ToggleRingSetting { brush: pen, setting: setting.into() });
+        restored.dispatch(UiAction::SelectBrush { id: pen }).unwrap();
+        restored.dispatch(taper(layer_core::TaperMode::Fixed)).unwrap();
         restored.set_viewport(VIEW, [1200, 900]).unwrap();
-        let id = take(&mut restored, brush(DefaultBrushPreset::WetBlender), FAR);
-        for setting in ["dilution", "persistence", "size", "hardness"] {
-            act(&mut restored, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::WetBlender as u32, setting: setting.into() }).unwrap();
-        }
-        restored.dispatch(UiAction::SetToolSetting { id: "average_pickup".into(), value: 0. }).unwrap();
-        assert!(act(&mut restored, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::WetBlender as u32, setting: "angle".into() }).is_err(), "hidden stored memberships count toward six arcs");
-        act(&mut restored, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::WetBlender as u32, setting: "hardness".into() }).unwrap();
-        restored.dispatch(UiAction::SetToolSetting { id: "average_pickup".into(), value: 0.5 }).unwrap();
-        if view(&restored, id).rings.is_empty() { tap(&mut restored, id); }
-        assert_eq!(view(&restored, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>(), ["pull", "average_pickup", "dilution", "persistence", "size"], "hidden membership survives editing another arc in its original order");
-        assert_eq!(restored.engine.configured_brush().wet_mix.stretch, 2.);
-        restored.dispatch(UiAction::ResetToolSetting { id: "persistence".into() }).unwrap();
-        assert_eq!(restored.engine.configured_brush().wet_mix.stretch, layer_core::default_brush(DefaultBrushPreset::WetBlender).wet_mix.stretch);
+        let id = take(&mut restored, brush(DefaultBrushPreset::GPen), FAR);
+        for setting in ["taper_start", "size", "opacity", "taper_end", "roundness"] { toggle(&mut restored, setting).unwrap(); }
+        restored.dispatch(taper(layer_core::TaperMode::Off)).unwrap();
+        assert_eq!(view(&restored, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>(), ["smoothing_strength", "size", "opacity", "roundness"]);
+        assert!(toggle(&mut restored, "flow").is_err(), "hidden stored memberships count toward six arcs");
+        toggle(&mut restored, "roundness").unwrap();
+        restored.dispatch(taper(layer_core::TaperMode::Fixed)).unwrap();
+        assert_eq!(view(&restored, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>(), ["smoothing_strength", "taper_start", "size", "opacity", "taper_end"], "hidden membership survives editing another arc in its original order");
         let mut hidden = restored.editing_state();
         hidden.tools.overrides.insert(DefaultBrushPreset::Blur as u32, [("pull".into(), 0.37), ("paint".into(), 0.23), ("dilution".into(), 0.41)].into());
         restored.restore_editing(hidden).unwrap();
@@ -2984,7 +2971,7 @@ fn blender_hidden_pickup_and_persistence_values_survive_profile_projection_and_r
         assert_eq!(restored.engine.configured_brush().wet_mix.dilution, 0.41);
         restored.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::MixingBrush as u32 }).unwrap();
         let primary: Vec<_> = restored.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength")).map(|c| c.id).collect();
-        assert_eq!(primary, ["paint", "pull"]);
+        assert_eq!(primary, ["charge", "pull"]);
     }
 }
 

@@ -1411,7 +1411,7 @@ fn mask_strokes_explain_dry_coverage_once_per_mask_session() {
     stroke(&mut s, 1);
     assert_eq!(s.state.notice, None, "a dry brush paints masks as configured");
     let mut brush = s.engine.configured_brush().clone();
-    brush.execution = layer_core::BrushExecution::Wet;
+    brush.execution = layer_core::BrushExecution::Smudge;
     s.engine.set_brush(brush).unwrap();
     let revision = s.engine.document().revision;
     stroke(&mut s, 10);

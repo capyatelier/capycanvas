@@ -124,8 +124,8 @@ Size and Strength usually come first. Clear Water and Lifting Brush omit
 Strength because they apply no fresh pigment. Immutable
 brush capabilities and execution family choose the remaining primary controls;
 changing a value to zero does not change that layout. Dry media place Texture
-strength before Material hardness. Wet paint
-promotes Paint and Pull, watercolor promotes Water load (and Tip angle for Flat
+strength before Material hardness. Mixing stamps
+promote Paint and Pull, watercolor promotes Water load (and Tip angle for Flat
 and Filbert tips), and smudge promotes Pull. Ordinary brushes promote Hardness
 when applicable. A promoted field appears once, without a category heading.
 

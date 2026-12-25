@@ -192,6 +192,9 @@ measured on low and mid tiers:
   and Spray Can rates held; Soft Eraser flick p99 27.3 → 35.2 ms from one block.
   Airbrush and Smarden still miss rate and gap. Hard Eraser's held edge stays
   scalloped until it settles or lifts.
+- Blenders on mixing stamps (2026-12-25, `a69ff71e91` → `b283c4e150`; TB336FU
+  standing in for the TCL, 300 px fresh/s): Wet Blender 31.1 → 70.6, Color Mixer
+  38.1 → 70.7, Split Pickup 51.2 → 73.7. Worst median gap p99 86.8 → 27.2 ms.
 - Wet stamp mixing (2026-12-21, `5451060b4f` → `945b4a13cc`, landed
   `89aa3af62f`, TCL): Oil Paint 110/512 px held 16.7/3.8 fresh/s and Bristle Dab
   82/512 px held 6.2/1.0 on bare paint and wet crossings, all shared misses. Wet

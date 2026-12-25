@@ -75,7 +75,7 @@ fn tufts(rotation_jitter: f32, size_jitter: f32) -> BrushShape {
 }
 
 fn oil_load(pull: f32, charge_depletion: f32, attack: f32, blur: f32) -> BrushWetMix {
-    BrushWetMix { attack, blur, wetness: 0.12, ..paint_load(pull, charge_depletion) }
+    BrushWetMix { attack, blur, ..paint_load(pull, charge_depletion) }
 }
 
 fn drawing_tooth(mode: GrainBlendMode, depth: f32, contrast: f32) -> Option<BrushGrain> {
@@ -103,7 +103,7 @@ fn paint_load(pull: f32, charge_depletion: f32) -> BrushWetMix {
     BrushWetMix { pull, charge_depletion, mix_space: ColorMixSpace::Paint, ..Default::default() }
 }
 
-fn smear(pull: f32) -> BrushWetMix {
+pub(crate) fn smear(pull: f32) -> BrushWetMix {
     BrushWetMix { charge: 0., attack: 0., dilution: 1., pull, mix_space: ColorMixSpace::Paint, ..Default::default() }
 }
 
@@ -850,7 +850,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ..Default::default()
             },
             mappings: Arc::from([size(0.69, 1.), flow(0.59, 1., 0.7), pressure(BrushTarget::GrainDepth, 1., 0.72, 1.)]),
-            wet_mix: BrushWetMix { dilution: 0.56, pull: 0.25, wetness: 0.28, charge_depletion: 0.012, mix_space: ColorMixSpace::Paint, ..Default::default() },
+            wet_mix: BrushWetMix { dilution: 0.56, pull: 0.25, charge_depletion: 0.012, mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
         }),
         P::CoffeeGouacheWash => in_own_frame(|| {

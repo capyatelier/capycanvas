@@ -177,7 +177,7 @@ impl Canvas {
 
 #[test]
 fn a_stroke_refused_its_own_memory_after_it_drew_commits_what_it_drew_once_and_the_next_stroke_commits() {
-    for preset in [layer_core::DefaultBrushPreset::LiquifyPush, layer_core::DefaultBrushPreset::LoadedOil] {
+    for preset in [layer_core::DefaultBrushPreset::LiquifyPush, layer_core::DefaultBrushPreset::DitherBlender] {
         let mut canvas = Canvas::photo(384);
         canvas.brush(preset, 740.);
         let (document, before, shown, refusals) = (canvas.engine.document().clone(), canvas.memory(), canvas.pixels(), canvas.engine.metrics().stroke_memory_refusals);

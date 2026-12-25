@@ -17,7 +17,7 @@ fn dry_coverage(p: vec2<i32>) -> f32 {
     return textureLoad(stroke_coverage_texture, dry_texel(p), 0).r;
 }
 fn dry_stroke_start(p: vec2<i32>) -> vec4<f32> {
-    return textureLoad(reservoir_texture, dry_texel(p), 0);
+    return textureLoad(stroke_start_texture, dry_texel(p), 0);
 }
 
 fn preview_origin(p: vec2<i32>) -> vec2<i32> {
@@ -62,5 +62,5 @@ fn gather_display(@builtin(global_invocation_id) id: vec3<u32>) {
     let texel = vec2<i32>(id.xy);
     if style.flags.w < 1.5 { textureStore(display_original, texel, preview_paint(source_11, p)); }
     textureStore(display_coverage, texel, vec4<f32>(preview_average(stroke_coverage_texture, p).r, 0., 0., 1.));
-    textureStore(display_start, texel, preview_paint(reservoir_texture, p));
+    textureStore(display_start, texel, preview_paint(stroke_start_texture, p));
 }

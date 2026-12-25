@@ -43,7 +43,6 @@ pub(crate) const SCATTER_SPRAY: ControlProfile = ControlProfile::new(&["scatter_
 pub(crate) const HARDNESS_OPACITY: ControlProfile = ControlProfile::new(&["hardness"], &["opacity"]);
 pub(crate) const HARDNESS: ControlProfile = ControlProfile::new(&["hardness"], &[]);
 pub(crate) const GENERIC_MASK_STAMP: ControlProfile = ControlProfile::new(&["spacing"], &["opacity"]);
-pub(crate) const GENERIC_WET: ControlProfile = ControlProfile::new(&["paint", "pull"], &[]);
 
 pub(crate) const WATERCOLOR_ROUND: ControlProfile = ControlProfile::new(&["water_load"], &["pull", "watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]);
 pub(crate) const WATERCOLOR_CHISEL: ControlProfile = ControlProfile::new(&["water_load", "angle"], &["pull", "watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]);
@@ -56,21 +55,6 @@ pub(crate) const WIDE_SOFT_BLENDER: ControlProfile = ControlProfile::with_sectio
 pub(crate) const CHAMOIS: ControlProfile = ControlProfile::with_sections(&["grain_depth"], &["pull", "spread", "streaks"], &[("pull", B), ("spread", B), ("streaks", B)]);
 pub(crate) const WATERCOLOR_BLENDER: ControlProfile = ControlProfile::with_sections(&["pull", "spacing"], &["spread"], &[("spread", B)]);
 pub(crate) const NATURAL_BLENDER: ControlProfile = ControlProfile::with_sections(&["pull", "streaks"], &["hardness", "grain_depth", "spread"], &[("grain_depth", B), ("spread", B)]);
-pub(crate) const WET_BLENDER: ControlProfile = ControlProfile::with_sections(
-    &["pull", "average_pickup"],
-    &["persistence", "paint", "pressure_refill", "dilution"],
-    &[("paint", B), ("pressure_refill", B), ("persistence", B), ("dilution", B)],
-);
-pub(crate) const COLOR_MIXER: ControlProfile = ControlProfile::with_sections(
-    &["average_pickup", "persistence"],
-    &["paint", "dilution", "pressure_refill", "pull"],
-    &[("paint", B), ("dilution", B), ("pressure_refill", B), ("pull", B)],
-);
-pub(crate) const SPLIT_PICKUP: ControlProfile = ControlProfile::with_sections(
-    &["pull", "average_pickup"],
-    &["angle", "dilution", "roundness"],
-    &[("dilution", B), ("paint", B), ("pressure_refill", B), ("persistence", B)],
-);
 
 pub(crate) fn for_blender(kind: BlenderKind) -> &'static ControlProfile {
     match kind {

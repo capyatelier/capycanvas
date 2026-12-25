@@ -13830,14 +13830,14 @@ mod tests {
         );
         assert_eq!(s.engine.brush(), &active);
         assert_eq!(
-            s.engine.configured_brush().execution_class(),
+            s.engine.configured_brush().execution,
             layer_core::BrushExecution::Liquify
         );
         s.pen(event(&s, 2, PenPhase::Up, 1.0));
         s.frame(20_000_000, 28_000_000).unwrap();
         assert_eq!(
             s.engine.backend().last_style.as_ref().unwrap().execution,
-            original.execution_class()
+            original.execution
         );
         invoke(&mut s, CommandId::Pen);
         assert_eq!(s.engine.configured_brush(), &original);
@@ -13942,7 +13942,7 @@ mod tests {
         s.frame(20_000_000, 28_000_000).unwrap();
         assert_eq!(
             s.engine.backend().last_style.as_ref().unwrap().execution,
-            original.execution_class()
+            original.execution
         );
         s.pen(event(&s, 3, PenPhase::Down, 1.0));
         s.pen(event(&s, 4, PenPhase::Up, 1.0));

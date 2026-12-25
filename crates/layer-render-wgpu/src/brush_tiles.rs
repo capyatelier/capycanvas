@@ -799,8 +799,8 @@ mod tests {
         let edged = layer_render::DabStyle { rendering: layer_core::BrushRendering { edge_after_stroke: true, ..dry.rendering }, ..dry.clone() };
         assert!(pages(&batch(&edged, 1), &unfed[..1]).is_empty());
         assert_eq!(pages(&batch(&edged, 1), &[fed]), [[3, 0]]);
-        let wet = crate::tests::test_style(BrushExecution::Wet);
-        assert_eq!(pages(&batch(&wet, 1), &unfed[..1]).len(), 4);
+        let smudge = crate::tests::test_style(BrushExecution::Smudge);
+        assert_eq!(pages(&batch(&smudge, 1), &unfed[..1]).len(), 4);
     }
 
     #[test]

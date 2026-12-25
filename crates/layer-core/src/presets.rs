@@ -2,9 +2,9 @@ use crate::{
     AssetId, BrushAccumulation, BrushBlendMode, BrushColorDynamics, BrushCombine, BrushContact, BrushCurve,
     BrushDeform, BrushExecution, BrushGrain, BrushMapping, BrushPath,
     BrushRendering, BrushSensor, BrushShape, BrushSnapshot, BrushTarget, BrushTip, BrushTransport,
-    BrushWetMix, BlenderKind, BrushBlender, ColorMixSpace, LiquifyMode, WatercolorTip, WetTransparency,
+    BrushWetMix, BlenderKind, BrushBlender, ColorMixSpace, LiquifyMode, WatercolorTip,
 };
-use crate::stamp_presets::{flow, pressure, size, speed, tilt};
+use crate::stamp_presets::{flow, pressure, size, smear, speed, tilt};
 use std::sync::Arc;
 
 pub const WATERCOLOR_TIP_TEXTURE_ASSET: &str = "builtin:brush-tip/watercolor-ragged-v1";
@@ -422,23 +422,16 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             hardness: 0.54,
             flow: 0.48,
             spacing: 0.05,
-            execution: BrushExecution::Wet,
             wet_mix: BrushWetMix {
-                amount_of_paint: 0.42,
-                density: 0.76,
-                charge: 0.88,
+                charge: 0.37,
                 charge_depletion: 0.16,
                 dilution: 0.24,
                 attack: 0.68,
-                pull: 0.64,
+                pull: 0.7,
                 blur: 0.18,
                 wetness_jitter: 0.12,
-                wetness: 0.68,
                 mix_space: ColorMixSpace::Paint,
-                average: 0.0,
-                refill: 0.0,
-                stretch: 0.0,
-                transparency: WetTransparency::Fill,
+                ..BrushWetMix::default()
             },
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.18, 0.72)]),
             ..BrushSnapshot::default()
@@ -498,17 +491,13 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         DefaultBrushPreset::Marbling => in_own_frame(|| blender(BlenderKind::Marbling, BlenderSpec { rate: 30.0, pull: 0.4, character: 1.0, scale: 0.45, ..BlenderSpec::BASE })),
         DefaultBrushPreset::CombBlender => in_own_frame(|| blender(BlenderKind::Comb, BlenderSpec { reach: 0.35, rate: 14.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })),
         DefaultBrushPreset::DitherBlender => in_own_frame(|| blender(BlenderKind::Dither, BlenderSpec { reach: 0.08, rate: 6.0, hardness: 0.9, ..BlenderSpec::BASE })),
-        DefaultBrushPreset::WetBlender => wet_blender(0.85, 0.15, 0.0),
+        DefaultBrushPreset::WetBlender => in_own_frame(|| mixing_stamp(0.65, 0.5, 0.02, 0.15)),
         DefaultBrushPreset::SplitPickup => in_own_frame(|| BrushSnapshot {
             tip: BrushTip::Mask(AssetId::from(crate::tip_masks::MIX_SPLIT_NATURAL_01_TIP_ASSET)),
             diameter: 142.0,
-            hardness: 0.94,
-            flow: 0.92,
-            execution: BrushExecution::Wet,
-            wet_mix: BrushWetMix { amount_of_paint: 0.0, density: 0.96, attack: 0.82, pull: 0.93, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
             shape: BrushShape { follow_tilt: 1.0, ..BrushShape::default() },
             mappings: Arc::from([size(0.34, 1.0), pressure(BrushTarget::Pull, 0.48, 1.0, 1.0), tilt(BrushTarget::Aspect, 1.0, 0.75)]),
-            ..blender(BlenderKind::Soft, BlenderSpec::BASE)
+            ..mixing_stamp(0.94, 0.72, 0.02, 0.0)
         }),
         DefaultBrushPreset::CharcoalPalmRub => in_own_frame(|| BrushSnapshot {
             diameter: 165.0,
@@ -525,20 +514,12 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.075, rate: 10.0, pull: 0.6, hardness: 0.58,
                 tip: Tip { pressure_gain: 0.74, engagement: 0.14, recess: 0.4 }, lift: 0.38, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })
         }),
-        DefaultBrushPreset::ColorMixer => in_own_frame(|| {
-            let mut brush = wet_blender(0.3, 1.0, 0.0);
-            brush.wet_mix.stretch = 0.6;
-            brush
-        }),
-        DefaultBrushPreset::MixingBrush => in_own_frame(|| {
-            let mut brush = wet_blender(0.4, 0.0, 0.0);
-            brush.color_rgba_linear = [0.9, 0.86, 0.78, 1.0];
-            brush.hardness = 0.6;
-            brush.wet_mix.amount_of_paint = 0.5;
-            brush.wet_mix.dilution = 0.1;
-            brush.wet_mix.refill = 0.5;
-            brush.mappings = Arc::from([pressure_flow(0.35, 0.65)]);
-            brush
+        DefaultBrushPreset::ColorMixer => in_own_frame(|| mixing_stamp(0.5, 0.6, 0.63, 1.0)),
+        DefaultBrushPreset::MixingBrush => in_own_frame(|| BrushSnapshot {
+            color_rgba_linear: [0.9, 0.86, 0.78, 1.0],
+            wet_mix: BrushWetMix { charge: 0.5, dilution: 0.1, attack: 0.82, pull: 0.7, blur: 0.1, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
+            mappings: Arc::from([pressure_flow(0.35, 0.65)]),
+            ..mixing_stamp(0.6, 0.8, 0.0, 0.0)
         }),
         DefaultBrushPreset::LiquifyEdge => in_own_frame(|| liquify(520., 0.3, 0.16, BrushDeform {
             mode: LiquifyMode::Edge, ..Default::default()
@@ -879,22 +860,22 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             opacity: 0.92,
             spacing: 0.055,
             hardness: 0.48,
-            execution: BrushExecution::Wet,
+            execution: BrushExecution::Dry,
             grain: Some(paper_grain(0.72)),
             rendering: BrushRendering::default(),
-            wet_mix: wet_mix(0.72, 0.38, 0.060, 0.22, 0.28, 0.12),
+            wet_mix: painter_load(0.72, 0.7, 0.060, 0.22, 0.12),
         })),
         DefaultBrushPreset::PaletteKnife => in_own_frame(|| painter_brush(PainterBrushSpec {
             diameter: 560.0,
             aspect: 0.24,
             flow: 0.78,
             opacity: 0.96,
-            spacing: 0.19,
+            spacing: 0.15,
             hardness: 0.32,
-            execution: BrushExecution::Wet,
+            execution: BrushExecution::Dry,
             grain: Some(paper_grain(0.86)),
             rendering: BrushRendering::default(),
-            wet_mix: wet_mix(0.82, 0.88, 0.025, 0.16, 0.18, 0.08),
+            wet_mix: painter_load(1.0, 0.4, 0.025, 0.16, 0.08),
         })),
         DefaultBrushPreset::NaturalBlender => in_own_frame(|| BrushSnapshot {
             blender: BrushBlender { kind: BlenderKind::Soft, reach: 0.12, rate: 16.0, character: 0.35, scale: 0.6,
@@ -1000,20 +981,12 @@ fn blender(kind: BlenderKind, spec: BlenderSpec) -> BrushSnapshot {
     }
 }
 
-fn wet_blender(pull: f32, average: f32, charge_depletion: f32) -> BrushSnapshot {
+fn mixing_stamp(hardness: f32, flow: f32, pull: f32, average: f32) -> BrushSnapshot {
     BrushSnapshot {
-        execution: BrushExecution::Wet,
-        wet_mix: BrushWetMix {
-            amount_of_paint: 0.0,
-            density: 0.92,
-            charge_depletion,
-            attack: 0.82,
-            pull,
-            blur: 0.1,
-            mix_space: ColorMixSpace::Paint,
-            average,
-            ..BrushWetMix::default()
-        },
+        hardness,
+        flow,
+        execution: BrushExecution::Dry,
+        wet_mix: BrushWetMix { average, ..smear(pull) },
         ..blender(BlenderKind::Soft, BlenderSpec::BASE)
     }
 }
@@ -1090,7 +1063,6 @@ fn watercolor_brush(spec: WatercolorBrushSpec) -> BrushSnapshot {
             attack: 0.82,
             pull: spec.pull,
             blur: 0.0,
-            wetness: 0.0,
             mix_space: ColorMixSpace::Oklab,
             ..BrushWetMix::default()
         },
@@ -1174,30 +1146,17 @@ pub(crate) fn fixed_paper_grain(paper_id: &str, depth: f32) -> BrushGrain {
     BrushGrain { texture: Some(AssetId(crate::paper::paper_asset_id(paper_id).into())), ..paper_grain(depth) }
 }
 
-fn wet_mix(
-    amount_of_paint: f32,
-    pull: f32,
-    charge_depletion: f32,
-    dilution: f32,
-    wetness: f32,
-    blur: f32,
-) -> BrushWetMix {
+fn painter_load(charge: f32, pull: f32, charge_depletion: f32, dilution: f32, blur: f32) -> BrushWetMix {
     BrushWetMix {
-        amount_of_paint,
-        density: 0.88,
-        charge: 1.0,
+        charge,
         charge_depletion,
         dilution,
         attack: 0.82,
         pull,
         blur,
         wetness_jitter: 0.10,
-        wetness,
         mix_space: ColorMixSpace::Paint,
-        average: 0.0,
-        refill: 0.0,
-        stretch: 0.0,
-        transparency: WetTransparency::Fill,
+        ..BrushWetMix::default()
     }
 }
 

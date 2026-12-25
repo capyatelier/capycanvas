@@ -332,8 +332,8 @@ Color pickup controls the pulling of paint along the stroke.
 | Watercolor Blender | Color pickup, Spacing | Spread |
 | Hessle | Color pickup, Texture strength | — |
 | Hue Blender | Blend lightness, Spread | Color pickup |
-| Wet Blender | Color pickup, Dilution, Average pickup | Paint load, Pressure refill, Persistence |
-| Color Mixer | Color pickup, Average pickup, Persistence | Paint load, Dilution, Pressure refill |
+| Wet Blender, Split Pickup | Persistence, Average pickup | — |
+| Color Mixer | Average pickup, Persistence | — |
 | Painterly Blender | Spread, Stretch | Color pickup |
 | Comb | Edge keeping, Spread | — |
 | Scatter | Spread, Cell size, Grit | Color pickup |
@@ -342,15 +342,16 @@ Color pickup controls the pulling of paint along the stroke.
 | Crystal | Cell size, Stretch, Spread | — |
 | Dither | Spread, Cell size | — |
 
-Persistence is visible only with nonzero Average pickup. Smudge-based blenders
-hide Paint load and Dilution, which their algorithms do not use. Blur, Sharpen,
+These three replace the released Wet Paint engine: their saved Color pickup and
+Dilution are read but ignored, and a saved Paint load makes them lay color.
+Smudge-based blenders hide Paint load and Dilution, which their algorithms do not use. Blur, Sharpen,
 Crystal, Comb and Dither also hide Color pickup. Hidden settings retain their
 saved values and customized bubble selections. Dither hides Color mixing because
 its whole-color sampling does not use that choice.
 
 Painting brushes retain their own profiles. Mixing Brush in Paint › Oil keeps
 Paint load and Color pickup as primary controls; it lays its color under firm
-pressure and only blends under a light touch. Wet painting brushes keep the
+pressure and only blends under a light touch. Mixing stamps keep the
 remaining pickup controls in Mixing.
 
 Watercolor paints a simulated wash with its own state and passes, and keeps a
@@ -379,7 +380,7 @@ largest value. When the stroke resolves, `S` changes the first tip's paint by
   its peaks, and full coverage follows `S`.
 - **Two colors** (`Color`) applies only to wet stamps. It needs no hits. The
   second image's first layer, read at the tip-local position at the
-  reservoir's scale, mixes fresh paint toward the brush's second color, so one
+  paint load's scale, mixes fresh paint toward the brush's second color, so one
   load carries two colors that turn with the tip.
 
 By default (`SecondColorSource::ColorPanel`), brushes that use a second color

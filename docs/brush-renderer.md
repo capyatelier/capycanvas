@@ -53,7 +53,7 @@ Raster is incremental. A normal display frame processes only contacts generated
 from newly drained samples, applies the batch damage scissor, and keeps the
 updated layer texture for later frames. Predicted contacts use replaceable
 preview storage and never mutate persistent paint, stroke coverage, watercolor
-wetness, reservoir state, or undo history.
+wetness, carried paint, or undo history.
 
 ## Brush range
 
@@ -61,10 +61,10 @@ One contact primitive supports G‑Pen, pencil, eraser, paintbrush, airbrush,
 chalk, marker, scatter/spray, dual texture, blend, smudge, wet mix, and liquify.
 Sensor mappings control geometry, coverage, color, material transfer, and
 deformation. Dry flow configuration remains the exact zero-state fast path.
-Full-opacity Uniform contact profiles, Uniform retouching and wet materials use
+Full-opacity Uniform contact profiles and Uniform retouching use
 stroke-ID-keyed R32Float coverage. Partial-opacity pointwise paint retains one
-immutable RGBA starting page per touched page; loaded wet paint
-uses the spatial GPU reservoir; and smudge uses ordered backtrace advection. Watercolor
+immutable RGBA starting page per touched page; mixing stamps
+carry a spatial GPU paint load; and smudge uses ordered backtrace advection. Watercolor
 injects its accepted dabs into a wash that the GPU keeps simulating on the
 layer's Paper after pen-up, and paces its changes into the layer's own pages.
 The brush carries water and pigment in its own belly and tip. See
@@ -94,12 +94,11 @@ request it.
 The live path has one contiguous contact upload and one small style-table upload.
 Shaders, pipelines, and samplers are prepared. Contact flags and accumulation
 select the material variant for the captured stroke. Startup prepares the brush's
-direct, destination, Liquify and reservoir recipes before input is ready;
+direct, destination and Liquify recipes before input is ready;
 revisiting that style reuses its compiled recipes. Full-opacity Flow contact needs
 no stroke-state page. Destination brushes build small neighborhood bind groups
-for touched sparse pages. Smudge and wet brushes dispatch
-all page jobs of a batch, and a wet batch's reservoir exchange, in one compute
-pass, with color and color-with-coverage kernels; pointwise brushes
+for touched sparse pages. Smudge brushes dispatch
+all page jobs of a batch in one compute pass, with color and color-with-coverage kernels; pointwise brushes
 of every blend mode use dry kernels with color and color-with-coverage entries.
 Both prevent an unused coverage feature from writing its state target. A single pass plan supplies the same attachment decision to page
 allocation, committed rendering, and prediction.

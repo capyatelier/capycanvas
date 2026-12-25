@@ -1085,11 +1085,11 @@ fn a_wide_stroke_crossing_the_view_edge_composes_in_the_contact_it_begins_at_pen
 }
 
 #[derive(PartialEq)]
-enum BrushFamily {DryOrRetouching,Smudge,Wet,Watercolor,Liquify}
+enum BrushFamily {DryOrRetouching,Smudge,Watercolor,Liquify}
 fn brush_family(preset:DefaultBrushPreset)->BrushFamily {
     use layer_core::BrushExecution as E;
     match layer_render::DabStyle::for_brush(&layer_core::default_brush(preset),layer_core::StrokeTool::Brush).execution {
-        E::Dry|E::Clone|E::Heal|E::SpotHeal=>BrushFamily::DryOrRetouching,E::Smudge=>BrushFamily::Smudge,E::Wet=>BrushFamily::Wet,E::Watercolor=>BrushFamily::Watercolor,
+        E::Dry|E::Clone|E::Heal|E::SpotHeal=>BrushFamily::DryOrRetouching,E::Smudge=>BrushFamily::Smudge,E::Watercolor=>BrushFamily::Watercolor,
         E::Liquify=>BrushFamily::Liquify,
     }
 }
@@ -1131,9 +1131,6 @@ fn dry_and_retouching_presets_hold_their_contact_frame_until_pen_up() {presets_h
 
 #[test]
 fn smudge_presets_hold_their_contact_frame_until_pen_up() {presets_hold_their_contact_frame_until_pen_up(BrushFamily::Smudge);}
-
-#[test]
-fn wet_presets_hold_their_contact_frame_until_pen_up() {presets_hold_their_contact_frame_until_pen_up(BrushFamily::Wet);}
 
 #[test]
 fn liquify_presets_hold_their_contact_frame_until_pen_up() {presets_hold_their_contact_frame_until_pen_up(BrushFamily::Liquify);}
@@ -2180,7 +2177,7 @@ fn sized_writers()->Vec<(String,layer_render::DabStyle,bool,usize)> {
     use DefaultBrushPreset::*;
     let style=crate::layer_tests::preset_style;
     let mut writers=vec![("a Pencil".to_string(),style(Pencil),true,1),("a Pencil stored write-only".into(),style(Pencil),false,1),
-        ("a smudge".into(),style(Smudge),true,0),("wet paint".into(),style(WetRound),true,0),("a wet-edged brush".into(),wet_edged_brush(),true,0),
+        ("a smudge".into(),style(Smudge),true,0),("a wet-edged brush".into(),wet_edged_brush(),true,0),
         ("a clone stamp".into(),clone_stamp(),true,1),("a Liquify push".into(),style(LiquifyPush),true,0),("a Liquify twirl".into(),style(LiquifyTwirl),true,0)];
     for cell_size in [1,4,layer_core::BLENDER_CELL_SIZE_LIMIT] {
         writers.push((format!("a Dither blender with {cell_size} px cells"),celled(DitherBlender,cell_size),true,0));
@@ -2352,7 +2349,7 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
     multiply.rendering.blend_mode=layer_core::BrushBlendMode::Multiply;
     let rows=[("a Pencil",style(Pencil),true,1),("an alpha-locked Pencil",locked,true,1),("an ink pen",style(GPen),true,1),
         ("an eraser",erasing,true,1),("a textured flat",style(TexturedFlat),true,1),("a multiply pencil",multiply,true,1),
-        ("a Pencil stored write-only",style(Pencil),false,1),("an ink pen stored write-only",style(GPen),false,1),("a smudge",style(Smudge),true,0),("wet paint",style(WetRound),true,0),
+        ("a Pencil stored write-only",style(Pencil),false,1),("an ink pen stored write-only",style(GPen),false,1),("a smudge",style(Smudge),true,0),
         ("a wet-edged brush",wet_edged_brush(),true,0),
         ("a Dither blender",style(DitherBlender),true,0),("a Dither blender without cells",celled(DitherBlender,1),true,0),("a Scatter blender",style(ScatterBlender),true,0),
         ("a clone stamp",clone_stamp(),true,1),("a clone stamp stored write-only",clone_stamp(),false,1),("a Liquify push",style(LiquifyPush),true,0),
@@ -2361,10 +2358,7 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
         ("a Scatter blender under two tips",style(ScatterBlender),true,2),("a Pencil under two tips",style(Pencil),true,2),
         ("a Pencil stored write-only under two tips",style(Pencil),false,2),("a wet-edged brush under a tip",wet_edged_brush(),true,1),
         ("a Liquify push under a tip",style(LiquifyPush),true,1),("a Liquify twirl under a tip",style(LiquifyTwirl),true,1),
-        ("a Liquify crystals brush under a tip",style(LiquifyCrystals),true,1),
-        ("wet paint under a tip",style(WetRound),true,1),("wet paint under two tips",style(WetRound),true,2),("loaded oil under a tip",style(LoadedOil),true,1),
-        ("a palette knife under two tips",style(PaletteKnife),true,2),("a wet blender under a tip",style(WetBlender),true,1),
-        ("a color mixer under two tips",style(ColorMixer),true,2),("a mixing brush under a tip",style(MixingBrush),true,1)];
+        ("a Liquify crystals brush under a tip",style(LiquifyCrystals),true,1)];
     for (label,style,in_place,tips) in rows {
         Written {label:label.into(),doc:doc.clone(),style,in_place,tips,radius:4.5,at:[300.;2]}.is_bounded_by_its_page_records();
     }
@@ -2386,8 +2380,7 @@ fn each_page_record_bounds_what_its_frame_wrote_at_every_brush_size() {
     let read=|r:&WgpuRasterizer,preview:bool|page_reads(r,target,preview).remove(&[1,1]).expect("the stroke's page is stored");
     for (label,style,inked,tips) in [("a smudge under a tip",style(Smudge),1,1),("a smudge in three batches under two tips",style(Smudge),3,2),
         ("a smudge in two batches under three tips",style(Smudge),2,3),("a Dither blender under a tip",style(DitherBlender),1,1),
-        ("a Scatter blender in two batches under a tip",style(ScatterBlender),2,1),("a Liquify push under a tip",style(LiquifyPush),1,1),
-        ("wet paint in three batches under two tips",style(WetRound),3,2),("loaded oil in two batches under a tip",style(LoadedOil),2,1)] {
+        ("a Scatter blender in two batches under a tip",style(ScatterBlender),2,1),("a Liquify push under a tip",style(LiquifyPush),1,1)] {
         for diameter in [5.,30.,100.,300.,600.,2000.] {
             let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,1);
             let mut r=renderer(&doc);
@@ -2443,9 +2436,6 @@ fn patches_bit_for_bit_for_each_kind_of_page_record(paper:bool) {
         Stroked::new("a page a Scatter blender rewrote in cells",&painted,ScatterBlender,0),
         Stroked {style:clone_stamp(),..Stroked::new("a page a clone stamp copied onto under its tip",&painted,CloneStamp,1)},
         Stroked::new("a page Liquify pushed in place without a tip",&painted,LiquifyPush,0),
-        Stroked::new("a page wet paint transported under a tip",&painted,WetRound,1),
-        Stroked::new("a page loaded oil transported under two tips",&painted,LoadedOil,2),
-        Stroked::new("a page a palette knife transported without a tip",&painted,PaletteKnife,0),
         Stroked::new("a page Liquify pushed in place under a tip",&painted,LiquifyPush,1),
         Stroked::new("a page Liquify twirled in place under a tip",&painted,LiquifyTwirl,1),
         Stroked {style:wet_edged_brush(),..Stroked::new("a page a wet-edged brush drew on in place without a tip",&painted,Pencil,0)},
@@ -2830,7 +2820,7 @@ fn writers()->Vec<(&'static str,layer_render::DabStyle,usize)> {
     use DefaultBrushPreset::*;
     let style=crate::layer_tests::preset_style;
     vec![("a Pencil",style(Pencil),1),("a Pencil",style(Pencil),0),("an eraser",style(Eraser),1),("a paintbrush",style(Paintbrush),1),("a smudge",style(Smudge),0),("a smudge",style(Smudge),1),
-        ("wet paint",style(WetRound),0),("a Dither blender",style(DitherBlender),0),("a Scatter blender",style(ScatterBlender),0),("a clone stamp",retouching(CloneStamp),1),
+        ("a mixing brush",style(WetRound),0),("a Dither blender",style(DitherBlender),0),("a Scatter blender",style(ScatterBlender),0),("a clone stamp",retouching(CloneStamp),1),
         ("a Liquify push",style(LiquifyPush),0),("a wet-edged brush",wet_edged_brush(),0)]
 }
 

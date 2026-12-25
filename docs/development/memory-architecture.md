@@ -540,7 +540,7 @@ it controls, and the page cache serves everything else:
   view and the rest of the UI keep moving. Dry brushes that don't read the
   destination draw their existing preview tail over the fallback at once, and
   the exact ink replaces it when the tiles arrive. Brushes that read the
-  destination (smudge, wet paint, blur) wait for their own neighbourhood: by
+  destination (smudge, mixing stamps, blur) wait for their own neighbourhood: by
   estimate, a page-cache hit costs tens of microseconds and a 512 px brush's
   nine tiles from an SSD a few milliseconds, about a frame of ink delay.
 - **Slow storage degrades, never blocks.** On a slow or removable drive the view

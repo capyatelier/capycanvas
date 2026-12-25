@@ -664,7 +664,7 @@ pub fn is_live_edit_eligible(
     target: Option<SourceTarget>,
 ) -> bool {
     matches!(target, Some(SourceTarget::Paint(_) | SourceTarget::Coverage(_)))
-        && brush.execution_class() == BrushExecution::Dry
+        && brush.execution == BrushExecution::Dry
 }
 
 pub(crate) fn live_dab_is_fed(style: &DabStyle, dab: &Dab) -> bool {
@@ -1458,7 +1458,7 @@ mod tests {
         let mut non_stamp_count = 0usize;
         for preset in DefaultBrushPreset::ALL {
             let brush = default_brush(preset);
-            let expect = brush.execution_class() == BrushExecution::Dry;
+            let expect = brush.execution == BrushExecution::Dry;
             if brush.is_stamp() && brush.mixes_stamp_paint() {
                 stamp_wet_count += 1;
             }

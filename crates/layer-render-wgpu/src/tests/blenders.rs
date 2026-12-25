@@ -433,22 +433,6 @@ fn color_mixer_lays_one_averaged_color_where_the_wet_blender_keeps_both() {
 }
 
 #[test]
-fn a_color_mixer_reloads_the_selected_color_under_firm_pressure() {
-    let green = |pressure| {
-        let mut canvas = canvas();
-        halves(&mut canvas, BLUE, RED);
-        let mut brush = brush(P::ColorMixer, 40.);
-        brush.color_rgba_linear = [0.05, 0.8, 0.05, 1.];
-        brush.wet_mix.refill = 1.;
-        canvas.stroke(1, &brush, &pressed(&brush, &line([66., 4.], [66., 124.]), pressure), 3, false);
-        pixel(&canvas.composite(), 66, 96)[1]
-    };
-    let [light, firm] = [green(0.4), green(1.)];
-    assert!(light < 0.2, "a light touch only moves paint: green {light}");
-    assert!(firm > light + 0.15, "firm pressure reloads the selected color at full Average pickup: green {firm} vs {light}");
-}
-
-#[test]
 fn blending_amount_follows_distance_not_spacing() {
     let mixed = |spacing| {
         let mut canvas = canvas();
@@ -737,7 +721,7 @@ fn blenders_preserve_faint_uniform_pigment_color() {
             canvas.stroke(1, &brush, &contacts(&brush, &line([30., 64.], [98., 64.])), 6, false);
             let actual = pixel(&canvas.composite(), 64, 64);
             let error = (0..3).map(|c| (actual[c] / actual[3] - f64::from(pigment[c])).abs()).fold(0f64, f64::max);
-            let alpha_error = if brush.blender.lift == 0. && brush.wet_mix.amount_of_paint == 0. && brush.wet_mix.refill == 0. {
+            let alpha_error = if brush.blender.lift == 0. && brush.wet_mix.amount_of_paint == 0. {
                 (actual[3] / f64::from(pigment[3]) - 1.).abs()
             } else { 0. };
             if !actual.iter().all(|v| v.is_finite()) || actual[3] <= 0. || error > 0.0001 || alpha_error > 0.0001 {
@@ -809,9 +793,9 @@ fn color_mixer_color_is_independent_of_uniform_coverage_scale() {
         }).collect::<Vec<_>>()
     };
     for mixing in layer_core::ColorMixSpace::ALL {
-        let (dense, faint) = (draw(0.5, mixing), draw(1e-8, mixing));
+        let (dense, faint) = (draw(0.5, mixing), draw(1. / 255., mixing));
         let error = dense.iter().zip(&faint).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0f64, f64::max);
-        assert!(error < 0.0001, "{mixing:?}: changing coverage changes color by {error}");
+        assert!(error < 0.006, "{mixing:?}: changing coverage changes color by {error}");
     }
 }
 

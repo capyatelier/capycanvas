@@ -89,7 +89,6 @@ fn destination(start: Start) -> Cow<'static, str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Entries {
     Kernel(Start, Blend),
-    Transport(bool, crate::destination_material::Taps, bool),
     Blend(crate::destination_material::Blender),
 }
 
@@ -142,46 +141,34 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
             include_str!("material_pointwise.wgsl"),
             preview,
             "fn material_result(p:vec4<f32>)->MaterialOutput {return pointwise_material_result(p);}"]),
-        _ => {
-            let name=match operation {M::Smudge=>"smudge",M::Wet=>"wet",_=>unreachable!("liquify reconstructs its original source")};
-            let [width,height]=crate::destination_material::workgroup(operation);
-            let dither=matches!(entries,Entries::Blend(blender) if blender.kind==layer_core::BlenderKind::Dither);
-            let cells=matches!(entries,Entries::Blend(blender) if blender.cells);
-            let scatter=matches!(entries,Entries::Blend(blender) if blender.kind==layer_core::BlenderKind::Scatter);
-            let pigment=match entries {Entries::Transport(_,_,pigment)=>pigment,Entries::Blend(blender)=>blender.pigment,Entries::Kernel(..)=>false};
-            let mut source=format!("const DITHER_BLENDER: bool = {dither};\nconst DITHER_CELLS: bool = {cells};\nconst PIGMENT: bool = {pigment};\n{}\n{}\n\
+        M::Smudge => {
+            let Entries::Blend(blender)=entries else {unreachable!("Smudge compiles its blender")};
+            let dither=blender.kind==layer_core::BlenderKind::Dither;
+            let scatter=blender.kind==layer_core::BlenderKind::Scatter;
+            let [width,height]=crate::destination_material::WORKGROUP;
+            let mut source=format!("const DITHER_BLENDER: bool = {dither};\nconst DITHER_CELLS: bool = {};\nconst PIGMENT: bool = {};\n{}\n{}\n\
                 const TRANSPORT_WORKGROUP_X: u32 = {width}u;\nconst TRANSPORT_WORKGROUP_Y: u32 = {height}u;\n\
-                fn operation_fragment(p:vec2<f32>,w:vec2<f32>,f:u32,c:u32)->MaterialOutput {{return {name}_fragment(p,w,f,c);}}\n\
                 fn operation_color(w:vec2<f32>,r:MaterialOutput)->vec4<f32> {{return {color};}}\n",
-                include_str!("paint_mix.wgsl"),
-                include_str!("material_transport.wgsl"), color=if dither {
-                    "working_clamp(dither_color(w,r))"
-                } else { "r.color" });
-            if let Entries::Blend(blender)=entries {
-                if dither || scatter { source+=include_str!("material_cells.wgsl"); }
-                if dither { source+=include_str!("material_dither.wgsl"); }
-                else if scatter { source+=include_str!("material_scatter.wgsl"); }
-                else { source+=&format!("const BLENDER: u32 = {}u;\nconst BLEND_PAPER: bool = {};\nconst BLEND_LIFT: bool = {};\nconst BLEND_TAPS: u32 = {}u;\n{}",
-                    blender.kind as u8, blender.paper, blender.lift, if blender.paper {11} else {12}, include_str!("material_blend.wgsl"));
-                }
+                blender.cells, blender.pigment, include_str!("paint_mix.wgsl"),
+                include_str!("material_transport.wgsl"), color=if dither {"working_clamp(dither_color(w,r))"} else {"r.color"});
+            if dither || scatter { source+=include_str!("material_cells.wgsl"); }
+            if dither { source+=include_str!("material_dither.wgsl"); }
+            else if scatter { source+=include_str!("material_scatter.wgsl"); }
+            else { source+=&format!("const BLENDER: u32 = {}u;\nconst BLEND_PAPER: bool = {};\nconst BLEND_LIFT: bool = {};\nconst BLEND_TAPS: u32 = {}u;\n{}",
+                blender.kind as u8, blender.paper, blender.lift, if blender.paper {11} else {12}, include_str!("material_blend.wgsl"));
             }
-            let far=matches!(entries,Entries::Transport(_,crate::destination_material::Taps::Far,_));
-            source+=if far {include_str!("material_gather.wgsl")} else {include_str!("material_neighborhood.wgsl")};
-            if operation==M::Wet {source+=&format!("const RESERVOIR_TEXELS: u32 = {RESERVOIR_SIZE}u;\nconst PICKUP_TAPS: u32 = {}u;\nconst AVERAGE_TAPS: u32 = {}u;\n{}{}",
-                crate::destination_material::PICKUP_TAPS,crate::destination_material::AVERAGE_TAPS,include_str!("material_reservoir.wgsl"),
-                if far {include_str!("reservoir_gather.wgsl")} else {""});}
             source.into()
         }
+        M::Liquify => unreachable!("liquify reconstructs its original source"),
     };
     let entry=match entries {
         Entries::Kernel(..) => include_str!("material_compute.wgsl"),
         Entries::Blend(blender) if blender.kind == layer_core::BlenderKind::Scatter => include_str!("material_scatter_cells.wgsl"),
         Entries::Blend(blender) if blender.cells => include_str!("material_dither_cells.wgsl"),
-        Entries::Transport(..) | Entries::Blend(..) => include_str!("material_destination.wgsl"),
+        Entries::Blend(..) => include_str!("material_destination.wgsl"),
     };
     let blend_kind = match entries {
         Entries::Kernel(_, blend) => blend,
-        Entries::Transport(blended, _, _) => if blended { Blend::Other } else { Blend::Normal },
         Entries::Blend(..) => Blend::Normal,
     };
     let blend = blend_source(blend_kind);
@@ -1339,10 +1326,8 @@ mod tests {
                         let entries: &[&str] = if operation == MaterialOperation::Deposit { &["compute_color"] } else { &["compute_color", "compute_coverage"] };
                         entries.iter().map(move |&entry| (Entries::Kernel(start, blend), operation, entry))
                     }));
-                let kernels = destination::OPERATIONS.into_iter()
-                    .filter(|&operation| blend != Blend::Multiply && (destination::blended(operation) || !is_blended))
-                    .flat_map(|operation| [destination::Taps::Near, destination::Taps::Far].into_iter().flat_map(move |taps| destination::entries(operation, taps).iter()
-                        .flat_map(move |&entry| destination::blenders(operation).into_iter().map(move |blender| (destination::module(operation, is_blended, blender, taps), operation, entry.name())))));
+                let kernels = destination::blenders().into_iter().filter(|_| !is_blended).flat_map(|blender| [destination::Entry::Color, destination::Entry::Coverage]
+                    .map(|entry| (Entries::Blend(blender), MaterialOperation::Smudge, entry.name())));
                 for (entries, operation, entry) in pointwise.chain(kernels) {
                     let source = material_source(Default::default(), sampling, entries, u32::MAX, operation);
                     assert_logical_operators_grouped(&source);
@@ -1381,7 +1366,6 @@ mod tests {
         let clone = names(&[include_str!("retouch_sample.wgsl"), include_str!("material_clone.wgsl")], &["clone_source_at"]);
         let blend = names(&[include_str!("blend_modes.wgsl")], &["blend"]);
         let pointwise = names(&[include_str!("material_pointwise.wgsl")], &[]);
-        let fragments = ["smudge_fragment", "wet_fragment"];
         let absent = |present: &BTreeSet<String>, feature: &BTreeSet<String>, what: &str| {
             let found: Vec<_> = present.intersection(feature).collect();
             assert!(found.is_empty(), "{what} reaches {found:?}");
@@ -1407,20 +1391,12 @@ mod tests {
                 absent(&present, &fine_completion, &format!("{preset:?} broad completion"));
             }
         }
-        use crate::destination_material::{self as destination, Entry, Taps};
-        let gathered = names(&[include_str!("material_gather.wgsl"), include_str!("reservoir_gather.wgsl")], &["pulled_pickup", "exchange_pickup", "footprint_tap"]);
+        use crate::destination_material::{self as destination, Entry};
         for flags in [0, 128, u32::MAX] {
-            for operation in destination::OPERATIONS {
-                for taps in [Taps::Near, Taps::Far] {
-                    for &entry in destination::entries(operation, taps) {
-                        let what = format!("{operation:?} {taps:?} {entry:?} {flags:#x}");
-                        let present = compiled(destination::module(operation, false, destination::PLAIN, taps), flags, operation, entry.name());
-                        for feature in [&relief, &clone, &pointwise, &blend] { absent(&present, feature, &what); }
-                        assert_eq!(present.is_disjoint(&gathered), taps == Taps::Near, "{what} reads gathered taps only in a far kernel: {:?}", present.intersection(&gathered).collect::<Vec<_>>());
-                        let operations: Vec<_> = fragments.iter().filter(|f| present.contains(**f)).collect();
-                        assert_eq!(operations.len(), usize::from(!matches!(entry, Entry::Reservoir | Entry::Gather | Entry::ReservoirGather)), "{what} reaches {operations:?}");
-                    }
-                }
+            for (blender, entry) in destination::blenders().into_iter().flat_map(|blender| [Entry::Color, Entry::Coverage].map(|entry| (blender, entry))) {
+                let what = format!("{blender:?} {entry:?} {flags:#x}");
+                let present = compiled(Entries::Blend(blender), flags, MaterialOperation::Smudge, entry.name());
+                for feature in [&relief, &clone, &pointwise, &blend] { absent(&present, feature, &what); }
             }
         }
         for start in [Start::Stored, Start::Sampled] {

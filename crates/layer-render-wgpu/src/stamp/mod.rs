@@ -23,7 +23,7 @@ use binning::{
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
     RESOLVE_SHARP_GRAIN, RESOLVE_WET_HOLDS_ALPHA, ResolveParams,
-    TileJob, WET_STEP_DIAMETERS, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes,
+    TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes,
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
     hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
@@ -1094,7 +1094,7 @@ fn prepare_wet_microbatch(
         } else {
             (dab.contact[2] - cursor.distance).max(0.0)
         };
-        let factors = stamp_wet_dab_factors(style, &dab, cursor.exchanged, travelled / WET_STEP_DIAMETERS);
+        let factors = stamp_wet_dab_factors(style, &dab, cursor.exchanged, travelled / layer_core::BrushWetMix::PULL_STEP_DIAMETERS);
         unevened = wet_unevened(unevened, style.wet_mix.average, travelled);
         let rounding_phase = if style.wet_mix.average > 0.0 { (cursor.exchanged as f32 * 0.618_034).fract() } else { 0.0 };
         *cursor = WetCursor { exchanged: cursor.exchanged.wrapping_add(1), distance: dab.contact[2] };

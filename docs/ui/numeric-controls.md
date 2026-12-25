@@ -115,9 +115,9 @@ positions follow Size and Strength and supply the default bubble arcs. Secondary
 Blender controls precede Tip; Smoothing follows the primary controls.
 Common control definitions retain their field bindings, labels and numeric
 constraints. Applicability filters the presented controls independently of
-stored-value access, validation and reset defaults. For example, Persistence
-appears only when Average pickup is nonzero, while its stored value survives
-being hidden. Profiles are built-in UI metadata; saved numeric overrides and
+stored-value access, validation and reset defaults. For example, Tip angle
+appears only for Flat and Filbert watercolor tips, while its stored value
+survives being hidden. Profiles are built-in UI metadata; saved numeric overrides and
 customized bubble selections retain their existing stable IDs.
 
 `NumericOperation` handles formatting, stepping, value scrubbing with its

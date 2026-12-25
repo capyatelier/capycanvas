@@ -301,25 +301,24 @@ impl Definition {
             "taper_start_share" | "taper_end_share" => taper(|mode| mode == TaperMode::Proportional),
             "taper_pointiness" => taper(|mode| matches!(mode, TaperMode::Fixed | TaperMode::Proportional)),
             "watercolor_strength" => brush.wet_mix.dilution < 1.,
-            "spacing" => brush.contact.is_none() || brush.execution_class() == BrushExecution::Watercolor,
+            "spacing" => brush.contact.is_none() || brush.execution == BrushExecution::Watercolor,
             "spacing_jitter" | "count" | "count_jitter" | "scatter_along" | "scatter_across"
             | "scatter_bias" | "flip_x" | "flip_y" => brush.is_stamp(),
             "timed_emission" => supports_timed_emission(brush),
-            "flow@random" | "opacity@random" => brush.execution_class() != BrushExecution::Watercolor,
+            "flow@random" | "opacity@random" => brush.execution != BrushExecution::Watercolor,
             "wet_edge" | "burnt_edge" => edged_stamp(brush),
             "size_jitter" | "rotation_jitter" => supports_tip_variation(brush),
             "grain_depth" => brush.contact.is_none_or(|c| c.paper > 0.0),
-            "paint" | "dilution" => brush.execution_class() != BrushExecution::Smudge,
-            "pull" => brush.execution_class() != BrushExecution::Smudge || !matches!(brush.blender.kind,
+            "paint" | "dilution" => brush.execution != BrushExecution::Smudge,
+            "pull" => brush.execution != BrushExecution::Smudge || !matches!(brush.blender.kind,
                 BlenderKind::Blur | BlenderKind::Sharpen | BlenderKind::Crystal | BlenderKind::Comb | BlenderKind::Dither),
-            "persistence" => brush.wet_mix.average > 0.,
             id if retired(id) => false,
             _ => true,
         }
     }
 
     fn panel_hidden(&self, brush: &BrushSnapshot) -> bool {
-        brush.execution_class() == BrushExecution::Watercolor && match self.id {
+        brush.execution == BrushExecution::Watercolor && match self.id {
             "angle" => !chisel(brush),
             id => WATERCOLOR_HIDDEN.contains(&id),
         }
@@ -756,12 +755,12 @@ fn grain<T>(brush: &mut BrushSnapshot, field: fn(&mut layer_core::BrushGrain) ->
 
 fn lays_no_pigment(brush: &BrushSnapshot) -> bool {
     brush.moves_paint_only()
-        || (brush.execution_class() == BrushExecution::Watercolor
+        || (brush.execution == BrushExecution::Watercolor
             && (brush.wet_mix.amount_of_paint <= 0.0 || brush.wet_mix.dilution >= 1.0))
 }
 
 fn can_paint_color(brush: &BrushSnapshot) -> bool {
-    !matches!(brush.execution_class(), BrushExecution::Smudge | BrushExecution::Liquify)
+    !matches!(brush.execution, BrushExecution::Smudge | BrushExecution::Liquify)
         && !brush.execution.retouches()
 }
 
@@ -777,7 +776,7 @@ pub(crate) fn paints_color_for(base_preset: u32, brush: &BrushSnapshot) -> bool 
     if !can_paint_color(brush) {
         return false;
     }
-    if (matches!(brush.execution_class(), BrushExecution::Wet | BrushExecution::Watercolor) || brush.is_stamp())
+    if (brush.execution == BrushExecution::Watercolor || brush.is_stamp())
         && preset.is_some_and(|p| !lays_no_pigment(&layer_core::default_brush(p)))
     {
         return true;
@@ -801,6 +800,45 @@ pub(crate) fn is_color_setting(id: &str) -> bool {
             | "stroke_lightness_jitter"
             | "stroke_secondary_jitter"
     )
+}
+
+fn drags_as_stamp(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp() && brush.moves_paint_only()
+}
+
+pub(crate) fn released_as_wet_paint(base_preset: u32, brush_type: Option<crate::BrushType>) -> bool {
+    use layer_core::DefaultBrushPreset::{ColorMixer, LoadedOil, MixingBrush, PaletteKnife, SplitPickup, WetBlender, WetRound};
+    brush_type.map_or_else(
+        || [WetRound, LoadedOil, PaletteKnife, MixingBrush, WetBlender, ColorMixer, SplitPickup].iter().any(|&preset| preset as u32 == base_preset),
+        |kind| kind == crate::BrushType::WetPaint,
+    )
+}
+
+pub(crate) fn carries_by_persistence(base_preset: u32, brush: &BrushSnapshot) -> bool {
+    drags_as_stamp(brush) && released_as_wet_paint(base_preset, None)
+}
+
+pub(crate) fn load_paint(mut brush: BrushSnapshot, amount: f32) -> BrushSnapshot {
+    if drags_as_stamp(&brush) && amount > 0. {
+        (brush.wet_mix.dilution, brush.wet_mix.attack) = (0., 1.);
+    }
+    brush.wet_mix.charge = amount;
+    brush
+}
+
+fn get_persistence(brush: &BrushSnapshot) -> Option<f32> {
+    drags_as_stamp(brush).then(|| match brush.wet_mix.pull {
+        pull if pull <= 0. => 0.,
+        pull => (-layer_core::BrushWetMix::PULL_STEP_DIAMETERS / pull.min(0.999).log2()).min(4.),
+    })
+}
+
+fn set_persistence(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let Some(current) = get_persistence(brush) else { return false };
+    if value != current {
+        brush.wet_mix.pull = if value <= 0. { 0. } else { (-layer_core::BrushWetMix::PULL_STEP_DIAMETERS / value).exp2() };
+    }
+    true
 }
 
 const STROKE_START: u8 = 4;
@@ -864,7 +902,7 @@ fn set_proportion(brush: &mut BrushSnapshot, value: f32) -> bool {
 }
 
 fn watercolor_strength(brush: &BrushSnapshot) -> Option<f32> {
-    (brush.execution_class() == BrushExecution::Watercolor).then(|| layer_core::watercolor_strength(brush.wet_mix.amount_of_paint))
+    (brush.execution == BrushExecution::Watercolor).then(|| layer_core::watercolor_strength(brush.wet_mix.amount_of_paint))
 }
 
 fn set_watercolor_strength(brush: &mut BrushSnapshot, value: f32) -> bool {
@@ -874,7 +912,7 @@ fn set_watercolor_strength(brush: &mut BrushSnapshot, value: f32) -> bool {
 }
 
 fn get_edge_softness(brush: &BrushSnapshot) -> Option<f32> {
-    (brush.execution_class() == BrushExecution::Watercolor).then_some(1.0 - brush.hardness)
+    (brush.execution == BrushExecution::Watercolor).then_some(1.0 - brush.hardness)
 }
 
 fn set_edge_softness(brush: &mut BrushSnapshot, value: f32) -> bool {
@@ -886,7 +924,7 @@ fn set_edge_softness(brush: &mut BrushSnapshot, value: f32) -> bool {
 }
 
 fn get_watercolor_character(brush: &BrushSnapshot) -> Option<f32> {
-    brush.contact.filter(|_| brush.execution_class() == BrushExecution::Watercolor)
+    brush.contact.filter(|_| brush.execution == BrushExecution::Watercolor)
         .map(|contact| contact.fiber_strength / layer_core::WATERCOLOR_FIBER_PER_CHARACTER)
 }
 
@@ -1037,7 +1075,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         label: MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP,
         group: MessageId::TOOL_SETTING_GROUP_TIP,
         toggle: false,
-        applicable: |b| b.execution_class() == BrushExecution::Watercolor,
+        applicable: |b| b.execution == BrushExecution::Watercolor,
         options: || WATERCOLOR_TIPS.iter().map(|(tip, label)| (*tip as u8, *label)).collect(),
         get: |b| b.shape.watercolor_tip as u8,
         set: |b, v| WATERCOLOR_TIPS.iter().find(|(tip, _)| *tip as u8 == v).map(|(tip, _)| b.shape.watercolor_tip = *tip).is_some(),
@@ -1157,7 +1195,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
 }
 
 pub(crate) fn retired(id: &str) -> bool {
-    matches!(id, "edge_width" | "wet_flow" | "dry_flow" | "distance" | "bristle_load" | "bristle_scale")
+    matches!(id, "edge_width" | "wet_flow" | "dry_flow" | "distance" | "bristle_load" | "bristle_scale" | "pressure_refill")
 }
 
 pub(crate) fn supersedes(id: &str) -> Option<&'static str> {
@@ -1601,22 +1639,18 @@ pub(crate) fn group_order(id: &str) -> usize {
 }
 
 pub(crate) fn mixes_color(b: &BrushSnapshot) -> bool {
-    b.is_stamp()
-        || matches!(
-            b.execution_class(),
-            BrushExecution::Wet | BrushExecution::Smudge | BrushExecution::Watercolor
-        )
+    b.is_stamp() || matches!(b.execution, BrushExecution::Smudge | BrushExecution::Watercolor)
 }
 
 pub(crate) fn is_stamp_mixing_setting(id: &str) -> bool {
     matches!(
         id,
-        "dilution" | "charge" | "attack" | "pull" | "charge_depletion" | "blur" | "wetness_jitter" | "average_pickup"
+        "dilution" | "charge" | "attack" | "pull" | "charge_depletion" | "blur" | "wetness_jitter" | "average_pickup" | "persistence"
     )
 }
 
 pub(crate) fn color_mixing_available(brush: &BrushSnapshot) -> bool {
-    mixes_color(brush) && !(brush.execution_class() == BrushExecution::Smudge && brush.blender.kind == BlenderKind::Dither)
+    mixes_color(brush) && !(brush.execution == BrushExecution::Smudge && brush.blender.kind == BlenderKind::Dither)
 }
 
 pub(crate) fn color_mixing_available_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
@@ -1624,7 +1658,7 @@ pub(crate) fn color_mixing_available_for(base_preset: u32, brush: &BrushSnapshot
 }
 
 pub(crate) fn color_mixing_in_settings(brush: &BrushSnapshot) -> bool {
-    color_mixing_available(brush) && brush.execution_class() != BrushExecution::Watercolor
+    color_mixing_available(brush) && brush.execution != BrushExecution::Watercolor
 }
 
 pub(crate) fn color_mixing_in_settings_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
@@ -1684,7 +1718,7 @@ pub(crate) fn supports_dynamic(brush: &BrushSnapshot, base: &str) -> bool {
         "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width" => {
             textured(brush)
         }
-        "opacity" => brush.execution_class() != BrushExecution::Smudge,
+        "opacity" => brush.execution != BrushExecution::Smudge,
         _ => true,
     }
 }
@@ -2015,9 +2049,9 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("charge_depletion", MessageId::TOOL_SETTING_PAINT_FADE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge_depletion)).editor().neutral(0.0),
     Definition::field("blur", MessageId::TOOL_SETTING_BLUR, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
     Definition::field("wetness_jitter", MessageId::TOOL_SETTING_WETNESS_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.wetness_jitter)).editor().neutral(0.0),
-    Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.is_stamp() || b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
-    Definition::field("persistence", MessageId::TOOL_SETTING_PERSISTENCE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), four_times, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.stretch)).neutral(0.0),
-    Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.refill)).neutral(0.0),
+    Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
+    Definition::custom("persistence", MessageId::TOOL_SETTING_PERSISTENCE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), four_times, get_persistence, set_persistence).neutral(0.0),
+    Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |_| None).neutral(0.0),
     Definition::field("spread", MessageId::TOOL_SETTING_SPREAD, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| !matches!(kind, BlenderKind::Knife | BlenderKind::Marbling)).then_some(&mut b.blender.reach)),
     Definition::field("streaks", MessageId::TOOL_SETTING_STREAKS, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| matches!(kind, BlenderKind::Soft | BlenderKind::Bristle | BlenderKind::Knife)).then_some(&mut b.blender.character)),
     Definition::field("sharpness", MessageId::TOOL_SETTING_SHARPNESS, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), four_times, |b| blender(b, |kind| kind == BlenderKind::Sharpen).then_some(&mut b.blender.character)),
@@ -2191,6 +2225,7 @@ pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localiz
 
 fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool, keep: impl Fn(&str, &str) -> bool) -> Vec<ToolSetting> {
     let profile = crate::tools::control_profile_for(preset, brush);
+    let replaced = if carries_by_persistence(preset, brush) { "pull" } else { "persistence" };
     let mut controls = DEFINITIONS
         .iter()
         .enumerate()
@@ -2198,7 +2233,8 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if !keep(d.id, d.group.map_or("", MessageId::key)) || !d.applicable(brush) || panel && d.panel_hidden(brush) || !second_tip_shows(preset, d.id, brush) { return None; }
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
-                && !(matches!(d.id, "pull" | "average_pickup") && brush.moves_paint_only()) { return None; }
+                && !(matches!(d.id, "pull" | "persistence" | "average_pickup") && brush.moves_paint_only()) { return None; }
+            if d.id == replaced { return None; }
             let value = d.get(brush)?;
             let rank = match d.id {
                 "size" => Some(0),
@@ -2503,9 +2539,9 @@ mod tests {
             (DefaultBrushPreset::Marbling, &["swirl", "swirl_size"], &["spread", "cell_size"]),
             (DefaultBrushPreset::CombBlender, &["spread", "edge_keeping"], &["streaks"]),
             (DefaultBrushPreset::TextureBlender, &["texture_kept", "detail_size"], &["stretch"]),
-            (DefaultBrushPreset::ColorMixer, &["pull", "average_pickup", "persistence", "pressure_refill"], &["spread"]),
-            (DefaultBrushPreset::WetBlender, &["average_pickup", "persistence", "pressure_refill"], &["spread"]),
-            (DefaultBrushPreset::MixingBrush, &["average_pickup", "pressure_refill"], &["persistence", "spread"]),
+            (DefaultBrushPreset::ColorMixer, &["average_pickup", "persistence"], &["pull", "pressure_refill", "spread"]),
+            (DefaultBrushPreset::WetBlender, &["average_pickup", "persistence"], &["pull", "pressure_refill", "spread"]),
+            (DefaultBrushPreset::TexturedSmear, &["pull", "average_pickup"], &["persistence", "spread"]),
             (DefaultBrushPreset::AcrylicRound, &["pull", "average_pickup"], &["persistence", "spread"]),
             (DefaultBrushPreset::GPen, &[], &["spread", "average_pickup", "streaks"]),
         ] {
@@ -2516,8 +2552,13 @@ mod tests {
         let crystal = edit(&default_brush(DefaultBrushPreset::CrystalBlender), "cell_size", 0.3, &english).unwrap();
         assert_eq!(crystal.blender.scale, 0.3);
         assert!(edit(&crystal, "swirl", 1., &english).is_err());
-        let wet = edit(&default_brush(DefaultBrushPreset::WetBlender), "average_pickup", 0.5, &english).unwrap();
-        assert_eq!(edit(&wet, "persistence", 2., &english).unwrap().wet_mix.stretch, 2.);
+        let mixer = default_brush(DefaultBrushPreset::ColorMixer);
+        assert!((value(&mixer, "persistence").unwrap() - 0.6).abs() < 0.005);
+        for (persistence, pull) in [(0., 0.), (0.4, 0.5), (0.8, 0.5f32.sqrt())] {
+            let edited = edit(&mixer, "persistence", persistence, &english).unwrap();
+            assert!((edited.wet_mix.pull - pull).abs() < 1e-6, "{persistence}: {}", edited.wet_mix.pull);
+            assert!((value(&edited, "persistence").unwrap() - persistence).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -2649,7 +2690,7 @@ mod tests {
             assert!(!choice("watercolor_tip").unwrap().applies(&default_brush(preset)));
         }
         let wet: Vec<_> = controls(DefaultBrushPreset::WetRound as u32, &default_brush(DefaultBrushPreset::WetRound), &english).into_iter().map(|c| c.id).collect();
-        assert!(["flow", "paint", "dilution", "opacity", "hardness"].iter().all(|id| wet.contains(id)), "{wet:?}");
+        assert!(["flow", "charge", "dilution", "opacity", "hardness"].iter().all(|id| wet.contains(id)), "{wet:?}");
     }
 
     #[test]

@@ -1492,7 +1492,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
 }
 
 #[test]
-fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
+fn liquify_hides_stamp_controls_and_type_switch_drops_them() {
     use crate::{BrushSettingsAction, BrushSettingsSection, BrushType};
 
     let liquify = open_brush_settings(DefaultBrushPreset::LiquifyPush);
@@ -1521,31 +1521,11 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
     assert!(view.tip_well.is_none());
     assert!(view.group(BrushSettingsSection::Color).is_none());
 
-    let wet = open_brush_settings(DefaultBrushPreset::WetRound);
-    let wet_view = wet.state.brush_settings.as_ref().unwrap();
-    for hidden in [
-        "spacing_jitter",
-        "count",
-        "count_jitter",
-        "scatter_along",
-        "scatter_across",
-        "scatter_bias",
-        "scatter_radial",
-        "timed_emission",
-        "flip_x",
-        "flip_y",
-        "size_jitter",
-        "rotation_jitter",
-    ] {
-        assert!(!shows(wet_view, hidden), "Wet paint must hide {hidden}");
-    }
-    assert!(wet_view.tip_well.is_none());
-
     let eraser = open_brush_settings(DefaultBrushPreset::Eraser);
     assert!(eraser.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).is_none());
 
     let mut spray = open_brush_settings(DefaultBrushPreset::Spray);
-    spray.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: BrushType::WetPaint } }).unwrap();
+    spray.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: BrushType::DryMedia } }).unwrap();
     let rebased = spray.engine.configured_brush();
     assert_eq!(rebased.shape.count, 1);
     assert_eq!(rebased.path.jitter_along, 0.0);
@@ -1555,12 +1535,12 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
     assert_eq!(rebased.shape.rotation_jitter, 0.0);
     let spray_view = spray.state.brush_settings.as_ref().unwrap();
     assert!(!shows(spray_view, "count") && !shows(spray_view, "scatter_along") && !shows(spray_view, "scatter_across"));
-    let notice = spray.state.notice.as_ref().expect("Spray to Wet paint raises dropped-settings notice");
+    let notice = spray.state.notice.as_ref().expect("Spray to Dry media raises dropped-settings notice");
     for label in ["Count", "Scatter along", "Scatter across", "Spacing variation", "Count variation", "Rotation variation"] {
         assert!(notice.text.contains(label), "notice should name {label}: {}", notice.text);
     }
 
-    for preset in [DefaultBrushPreset::LiquifyPush, DefaultBrushPreset::WetRound] {
+    for preset in [DefaultBrushPreset::LiquifyPush, DefaultBrushPreset::Pencil] {
         let base = layer_core::default_brush(preset);
         let mut polluted = base.clone();
         polluted.shape.count = 7;
@@ -3320,7 +3300,6 @@ fn brush_type_tooltips_match_approved_english_and_exist_in_every_language() {
         (BrushType::Stamp, "A stamp image is placed over and over along the stroke, at a set distance apart. Close together, the stamps overlap into a solid line. Pen pressure, tilt and speed can change the size, rotation and opacity of each stamp, and jitter adds random variation."),
         (BrushType::DryMedia, "Graphite simulation, also used for charcoal, chalk and crayon. A pressure map is calculated from a 3D pen tip and a height map of the paper, so light strokes only color the raised grain. A non-linear contact equation simulates the hardness of the material: hard pencils need more pressure to make a dark mark."),
         (BrushType::Ink, "A nib shape is swept along the stroke to draw one continuous line, instead of a row of stamps. Pressure changes the size of the nib, which sets the width of the line. A flat, angled nib draws thick lines in one direction and thin lines in the other, like a calligraphy pen."),
-        (BrushType::WetPaint, "Simulation of the paint carried on a brush. The brush is loaded with your color when the stroke starts. As it moves, it picks up color from the layer and mixes it in. Pigment mixing uses the Kubelka-Munk model of real paint, so blue and yellow make green."),
         (BrushType::Watercolor, "Live fluid simulation, 60 steps a second. A lattice Boltzmann solver moves water through the paper in cells 4-8 pixels wide. A second, coarser solver in the Stable Fluids family pushes open puddles around."),
         (BrushType::Blender, "Smears the color already on the layer, without adding any of its own. Each point under the brush takes color from where the brush just came from, so colors stretch along the stroke and mix with what is there."),
         (BrushType::Liquify, "Warps the image instead of painting on it. Each stroke changes a displacement map, which stores how far every point has moved. The image is always redrawn from the original using that map, so going over the same area many times doesn't blur it."),

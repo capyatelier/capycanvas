@@ -163,7 +163,6 @@ pub(crate) struct WetDepositDabs {
     pub second_lod: [f32; 4],
 }
 
-pub const WET_STEP_DIAMETERS: f32 = 0.4;
 const AVERAGE_STEP_DIAMETERS: f32 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

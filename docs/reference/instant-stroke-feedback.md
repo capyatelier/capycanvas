@@ -9,7 +9,7 @@ this repository. See [publication notes](../development/publication.md#publicati
 
 The shared engine implements this model for every current brush execution
 class. Dry source-over prediction uses a transparent sparse GPU overlay; dry
-erase, non-normal blend, smudge, wet paint, and liquify use an exact
+erase, non-normal blend, smudge, mixing stamps, and liquify use an exact
 copy-on-write branch of the touched sparse pages. Both paths invoke the same
 brush shaders as committed drawing.
 
@@ -76,7 +76,7 @@ position and commits that result without an intermediate blank frame.
 
 ## Destination-aware brushes
 
-The same model extends to smudge, wet paint, and liquify by treating preview as
+The same model extends to smudge, mixing stamps, and liquify by treating preview as
 a speculative branch of all mutable brush state, not merely an alpha overlay:
 
 ```text
@@ -86,13 +86,13 @@ preview state      = replay(provisional tail, fork(stable checkpoint))
 
 Each update discards the old branch, commits newly finalized contacts, and
 replays the bounded tail from the new checkpoint. Current destination-aware GPU
-preview reads committed coverage and, for loaded wet paint, reservoir state,
+preview reads committed coverage and, for mixing stamps, the carried paint,
 carries color within the provisional batch, and writes only private color
 pages. Watercolor previews sample same-layer committed pigment, use private
 coverage/color/wetness page pairs, receive the same three transport stages,
 and use the same live composition edge. Only the material-state damage halo is
 copied into the recyclable wetness pages.
-Preview deliberately does not advance the committed reservoir or deposit
+Preview deliberately does not advance the committed paint load or deposit
 persistent material state. Future time-evolving water/pigment fields must gain
 equivalent private preview state.
 Long-running diffusion, drying, or dripping should initially operate only on
@@ -107,7 +107,7 @@ brush semantics.
 ## Correctness and acceptance
 
 - Finalized output is independent of display-frame cadence and input batching.
-- Provisional work never advances document history, random state, reservoirs,
+- Provisional work never advances document history, random state, paint loads,
   or time-based paint accumulation.
 - Dab spacing, texture randomness, pressure, tilt, and twist remain continuous
   across the finalized/provisional frontier.

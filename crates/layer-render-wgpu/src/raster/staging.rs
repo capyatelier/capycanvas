@@ -1221,17 +1221,10 @@ impl WgpuRasterizer {
         for (_,_,stroke,predicted,surface) in restore.starts.iter().filter(|(id,at,..)|*id==target && *at==coordinate) {
             visit(BrushSlot::State(scene::sources::BrushState::Start(*stroke),*predicted),Some(surface));
         }
-        visit(BrushSlot::State(scene::sources::BrushState::Reservoir,false),None);
-        for surface in [&self.reservoir.primary,&self.reservoir.secondary] {visit(BrushSlot::State(scene::sources::BrushState::Reservoir,false),Some(surface));}
-        if let Some(surfaces)=self.reservoir.predicted.as_ref().filter(|_|predicted) {
-            visit(BrushSlot::State(scene::sources::BrushState::Reservoir,true),None);
-            for surface in surfaces {visit(BrushSlot::State(scene::sources::BrushState::Reservoir,true),Some(surface));}
-        }
         Ok(())
     }
     pub(crate) fn prepare_raster_outputs(&mut self,packet:FramePacket<'_>,plans:&[Vec<BrushTile>])->bool {
         if let Some(batch)=packet.dab_batches.last() {self.live_stroke=Some(batch.stroke_id);}
-        self.prepare_predicted_reservoir(packet.dab_batches);
         if let Some(ready)=self.prepare_raster_plan(packet,plans) {return ready;}
         self.clip_wet_growth();
         self.prepare_raster_plan(packet,plans).expect("a required raster plan cannot refuse optional growth")
@@ -1240,15 +1233,11 @@ impl WgpuRasterizer {
         let retained=source_access::retained_targets(packet.scene);
         let reset=packet.reset_layers||packet.document_extent!=self.document_extent;
         let mut required:BTreeMap<SourceTarget,BTreeSet<[u32;2]>>=BTreeMap::new();
-        for (index,(batch,tiles)) in packet.dab_batches.iter().zip(plans).enumerate() {
+        for (batch,tiles) in packet.dab_batches.iter().zip(plans) {
             if matches!(batch.target,SourceTarget::Paint(_)) {
                 let coordinates=required.entry(batch.target).or_default();
                 coordinates.extend(tiles.iter().flat_map(|tile|source_access::neighborhood(tile.coordinate,self.material_offsets(batch))));
                 coordinates.extend(tiles.iter().map(|tile|tile.coordinate));
-                if batch.style.execution==BrushExecution::Wet
-                    && let Some(dabs)=packet.dabs.get(batch.first_dab as usize..batch.first_dab as usize+batch.dab_count as usize) {
-                    crate::destination_material::read_pages(packet.dab_batches,index,dabs,packet.scene.target_extent(batch.target),|page|{coordinates.insert(page);});
-                }
                 if batch.style.stamp_starts_from_canvas(false)
                     || batch.style.stamp_wet_mix() && (batch.kind!=DabBatchKind::Preview || batch.stroke_id.is_transient()) {
                     let extent=packet.scene.target_extent(batch.target);

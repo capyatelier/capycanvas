@@ -15,7 +15,7 @@ another rasterizer. This keeps one numerical implementation as brushes gain
 destination-dependent behavior.
 
 The engine implements solid/textured dry contacts and destination-aware
-smudge, spatial-reservoir wet transfer, layer-wide watercolor, uniform
+smudge, mixing stamps, layer-wide watercolor, uniform
 accumulation, live and optional post-stroke edges, blend, and liquify contacts.
 The same packet and native UI boundary select all of them.
 
@@ -70,8 +70,7 @@ ABI.
 
 One semantic model does not mean one pipeline. A renderer-private
 `BrushPassPlan` compiles each frozen batch style once into its raster family,
-typed material operation, sparse state attachments, reservoir use, and edge
-work. Allocation, committed rendering, and prediction consume that same plan.
+typed material operation, sparse state attachments, and edge work. Allocation, committed rendering, and prediction consume that same plan.
 Readiness keys include the blend mode, which selects the material module;
 returning to a blend reuses its prepared pipelines.
 The selected pipeline is prepared before pen-down:
@@ -176,7 +175,7 @@ The full brush retains three kinds of state.
 
 ### Brush state
 
-- a double-buffered 64×64 RGBA32Float reservoir for brush-local spatial paint;
+- a 64×64 half-float RGBA load for the brush-local paint of mixing stamps;
 - loaded color/material and water;
 - contact orientation and the previous pose.
 
@@ -234,8 +233,7 @@ structure-tensor streamline for Comb.
 The 128 px trace and 112 px radius keep
 every sample inside the page's 3×3 neighbourhood, so these kernels need no
 gather, and a sample inside the page's own texture skips the neighbourhood
-switch. They do not use the wet-paint reservoir, and only the Tissue's and
-Chamois's lift lowers alpha.
+switch. Only the Tissue's and Chamois's lift lowers alpha.
 
 Grainy's paper regression bounds its gain so every sampled pigment retains a
 nonnegative weight. Its weaker Oklab chroma response reassociates chroma with
@@ -315,27 +313,6 @@ only explicit post-stroke edges need their total destination dose. This
 classification uses static bounds and selection, including donors not yet
 reached by the tip. A new stroke resets it through the usual stroke owner check.
 
-Wet paint uses the separate reservoir path. Loaded oils and palette knives keep
-spatial brush-local state:
-
-```text
-reservoir_new(u) = ordered_exchange(
-    reservoir_old(u),
-    sample(canvas_old, previous_contact_pose(u)),
-    pickup × contact(u)
-)
-
-dragged(x) = sample(canvas_old, x - smear × a(x) × motion)
-source(x) = mix(dragged(x), reservoir(local(x)), dilution, paint_amount)
-canvas_new(x) = deposit(canvas_old(x), source(x), density × attack × a(x))
-```
-
-Reservoir exchange and deposition weight straight colours by their pigment
-coverage, including faint pickup. With no loaded paint or refill, Wet Blender
-and Color Mixer raise coverage only toward sampled coverage. Repeated contact
-does not turn uniformly faint paint opaque; density controls transfer rather
-than inventing coverage.
-
 Watercolor carries clean paint and picked-up pigment in separate belly and
 tip compartments. Its accepted dabs exchange pigment with the paper. The wash
 keeps flowing and drying on its own clock after pen-up. For the simulation
@@ -349,10 +326,6 @@ inner band, and faint outer bleed from the wetness boundary. Overlapping wet
 regions do not create internal edges, and dry paint outside the wetness field
 is not classified as watercolor.
 
-The reservoir is initialized from selected pigment once at stroke start. Every
-new contact exchanges with canvas color; selected pigment is not injected again
-per dab. Wet contacts are submitted in ordered microbatches of at most three to
-bound ping-pong/pass overhead without returning to display-frame-rate exchange.
 Smudge uses deterministic chunks of at most six contacts, additionally bounded
 by 0.24 diameters of the tip's long axis or 128 px of travel, and by damage.
 Its incomplete live chunk and the predicted contacts are rendered through the
@@ -360,37 +333,22 @@ replaceable GPU preview in one pass up to the travel limit, and become
 persistent only at a stable chunk boundary or pen-up, so results do not depend
 on display cadence. Liquify composes its coordinate map in deterministic chunks
 of at most eight contacts. Contact placement and dynamics are sequential CPU
-work; canvas sampling, coverage, material transfer, state writes, reservoir
-exchange, and deformation are parallel GPU work. Non-watercolor wet brushes keep
-no canvas wetness; their state is the reservoir.
+work; canvas sampling, coverage, material transfer, state writes and
+deformation are parallel GPU work.
 
 ## Read/write rule
 
 A destination-aware pass never samples and writes the same texture subresource
 in place. It reads an immutable source view and writes a destination view, then
-swaps them. The same rule applies to the brush reservoir. This is deterministic,
+swaps them. This is deterministic,
 removes data races between neighboring pixels, and stays within portable WebGPU
 resource rules. It also makes damaged-region checkpoints possible for undo.
 
-Smudge and wet brushes write their destination pages from
+Smudge brushes write their destination pages from
 compute kernels through write-only storage. A page job stores the material
 result inside its dirty rectangle and the unchanged source texel elsewhere,
 including stroke coverage, so no page copy or coverage clear precedes it. One compute pass,
-shared by a frame's consecutive batches,
-dispatches every job of a batch and, after a wet batch's jobs, its reservoir
-exchange: always for a committed batch, and for a predicted batch only when a
-later predicted batch of its stroke reads the result. An exchange binds the
-pages its contacts' footprints reach, up to the three by three block that holds
-most of them; taps on any other page are first gathered, one dispatch per nine
-such pages over only the reservoir texels whose taps can reach them. A Wet page
-whose pulled pickups reach beyond
-the pages around it gathers its taps from every page it reads before its job
-runs, over the part of its dirty rectangle the batch damages: each pixel finds
-its position once and stores every tap that falls on a bound page. A gather
-binds only the colour of the pages it reads. Jobs and exchanges whose taps stay
-within three by three pages run kernels compiled without gathered taps; the
-others run separate far kernels. At stroke start the exchange begins from
-the selected pigment instead of the stored reservoir. Tile records for all of a
+shared by a frame's consecutive batches, dispatches every job of a batch. Tile records for all of a
 frame's batches follow one another and upload before the frame's other commands.
 Each dispatch is its own WebGPU usage scope, so a
 later dispatch reads earlier writes in recorded order. Only a job that binds
@@ -412,7 +370,7 @@ inside `layer-render-wgpu`.
 ## Ordering and batching
 
 Dry contacts may be instanced together because fixed-function blending preserves
-their draw order. Wet paint uses ordered microbatches of at most three contacts.
+their draw order.
 Smudge contacts are reverse-composed in deterministic chunks of at most six;
 distance-normalized influence keeps strength stable when spacing changes, while
 short chunks bound the visual approximation to sequential destination feedback.
@@ -464,9 +422,9 @@ Implemented now:
 - grain coverage;
 - pressure/dynamics-resolved ordered contacts;
 - premultiplied paint and erase;
-- blend modes, smudge pickup/pull/blur, wet deposition, and per-brush color
+- blend modes, smudge pickup/pull/blur, and per-brush color
   mixing in Oklab, linear light or encoded (Classic) values;
-- a persistent spatial wet-brush reservoir with deterministic charge depletion;
+- mixing stamps that carry a spatial load with deterministic charge depletion;
 - a simulated Watercolor wash that flows, grows and dries on the layer's Paper
   after pen-up and is paced into the layer's pages;
 - the live wetness-driven morphology edge of saved watercolor layers;

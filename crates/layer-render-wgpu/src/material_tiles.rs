@@ -20,7 +20,6 @@ impl WgpuRasterizer {
                         &mut self.paint_layers.iter_mut().find(|layer|layer.id==batch.target).ok_or(GpuRasterError::MissingPaintLayer(batch.target))?.coverage_pages};
                     pages.iter_mut().find(|page|page.matches(publication.coordinate,&batch.style)).ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?.state=Some(state);
                 },
-                MaterialOutputKind::Reservoir=>self.reservoir.state=Some(state),
             }
         }
         Ok(())
@@ -45,8 +44,6 @@ impl WgpuRasterizer {
         context: BrushEncodingContext<'_>,
     ) -> Result<(), GpuRasterError> {
         let tiles = self.accepted_material_tiles(batch,context)?;
-        let batch_dabs =
-            &context.dabs[batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize];
         let preview = context.target.is_preview();
         let in_place = self.in_place_dry_material(batch);
         let from_persistent = context.target
@@ -127,7 +124,7 @@ impl WgpuRasterizer {
                 .map(|(i, j)| material_sources::dry_record(j.local, j.dabs.clone(), mappings.get(i).map_or([0; 16], |m| m.words))), encoder)?
         } else { 0 };
         if transported {
-            self.encode_transport_jobs(encoder, batch_index, batch, batch_dabs, &jobs, layer_index, context.target)?;
+            self.encode_transport_jobs(encoder, batch_index, batch, &jobs, layer_index, context.target)?;
         }
         let mut publications=Vec::with_capacity(jobs.len()*2);
         let mut written=Vec::with_capacity(jobs.len()*2);

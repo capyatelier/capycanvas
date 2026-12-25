@@ -8,7 +8,7 @@ fn transport_result(id: vec2<u32>) -> MaterialOutput {
 }
 
 fn transport_original(p: vec2<i32>) -> vec4<f32> {
-    if DITHER_BLENDER { return textureLoad(reservoir_texture, p, 0); }
+    if DITHER_BLENDER { return textureLoad(stroke_start_texture, p, 0); }
     return textureLoad(source_11, p, 0);
 }
 

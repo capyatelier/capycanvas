@@ -382,7 +382,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let target = if settings.retouch.is_some() { document.try_drawing_content() } else { document.try_drawing_target() }.ok()?;
         let erases = matches!(event.tool, ToolKind::Eraser) || event.flags.contains(SampleFlags::INVERTED) || settings.tool == StrokeTool::Eraser;
         if !matches!(target, SourceTarget::Paint(_)) || erases || settings.retouch.is_some()
-            || settings.brush.execution_class() != BrushExecution::Watercolor { return Some((target, None)); }
+            || settings.brush.execution != BrushExecution::Watercolor { return Some((target, None)); }
         let owner = document.target_owner(target).and_then(|owner| document.scene().occurrence(owner))?;
         let selection = document.working.selection.as_ref()
             .map(|selection| Arc::new(selection.translated(layer_core::offsets::point(document.target_offset(target).map(|v| -v)))));

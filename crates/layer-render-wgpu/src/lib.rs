@@ -103,7 +103,6 @@ mod object_image_mips;
 mod moving_projection;
 use moving_projection::MovingProjection;
 pub use scene::sources::PreparedSourcePixels as PreparedImagePixels;
-pub use stamp::binning::WET_STEP_DIAMETERS;
 pub use object_image_mips::{prepare_image_tile, prepare_raster_tile,prepare_image_tile_from_bytes,prepare_raster_tile_from_bytes};
 pub use object_sampling::prepare_nearest_coordinates;
 #[cfg(target_arch = "wasm32")]
@@ -214,7 +213,6 @@ const PAGE_SIZE: u32 = 256;
 // fits the portable sixteen sampled-texture bindings per shader stage.
 const SOURCE_SLOTS: usize = 16;
 const SCALAR_PAGE_BYTES: u64 = PAGE_SIZE as u64 * PAGE_SIZE as u64;
-const RESERVOIR_SIZE: u32 = 64;
 
 pub(crate) fn initialized_buffer(device: &wgpu::Device, descriptor: &wgpu::util::BufferInitDescriptor<'_>) -> Result<wgpu::Buffer, GpuRasterError> {
     let size = descriptor.contents.len() as u64;
@@ -622,24 +620,7 @@ enum MaterialOperation {
     Coverage = 1,
     Liquify = 2,
     Smudge = 3,
-    Wet = 4,
     Clone = 6,
-}
-
-/// What a material pass reads besides its destination page.
-#[derive(Clone, Copy)]
-enum MaterialInputs<'a> {
-    /// The pages around the destination.
-    Neighborhood,
-    /// The colour of up to nine donor pages, in slot order, and nothing else.
-    Donors(&'a [[u32; 2]]),
-    /// The colour of up to nine pages a Wet exchange reads, in slot order,
-    /// and the brush reservoir.
-    Exchange([Option<[u32; 2]>; 9]),
-    /// A gathered sample field.
-    /// A retouching source's target and reference pages, in the eight slots
-    /// around the destination.
-    Retouch(&'a [wgpu::TextureView; 8]),
 }
 
 /// Brushes whose output pixels read only the same pixel of their destination
@@ -764,7 +745,6 @@ impl BrushPassPlan {
         let material = match style.execution {
             BrushExecution::Liquify => MaterialOperation::Liquify,
             BrushExecution::Smudge => MaterialOperation::Smudge,
-            BrushExecution::Wet => MaterialOperation::Wet,
             BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal => MaterialOperation::Clone,
             BrushExecution::Dry | BrushExecution::Watercolor if coverage => MaterialOperation::Coverage,
             BrushExecution::Dry | BrushExecution::Watercolor => MaterialOperation::Deposit,
@@ -830,16 +810,7 @@ struct MaterialState {
 impl MaterialState {
     fn matches(&self,stroke:StrokeId,input:&raster::contents::Intent)->bool {self.stroke==stroke && self.input.same_selection(input)}
 }
-struct BrushReservoir {
-    state:Option<MaterialState>,
-    primary: resident::Resident<PageSurface>,
-    secondary: resident::Resident<PageSurface>,
-    active_secondary: bool,
-    predicted: Option<[resident::Resident<PageSurface>; 2]>,
-    taps: Option<resident::Resident<PageSurface>>,
-}
-
-enum MaterialOutputKind {Color,Coverage,Reservoir}
+enum MaterialOutputKind {Color,Coverage}
 struct MaterialPublication {
     kind:MaterialOutputKind,
     coordinate:[u32;2],
@@ -1301,7 +1272,6 @@ pub struct WgpuRasterizer {
     material_holders: bindings::MaterialHolders,
     #[allow(clippy::type_complexity)]
     material_reads: Option<IdMap<(SourceTarget,[u32;2],Option<scene::PreviewStage>),Option<(source_access::RawTile,bool)>>>,
-    gathered_taps: Option<resident::Resident<PageSurface>>,
     material_jobs: Vec<MaterialJob>,
     dry_jobs: Vec<dry_material::Job>,
     dry_display_inputs: Vec<dry_material::DisplayInputs>,
@@ -1336,7 +1306,6 @@ pub struct WgpuRasterizer {
     empty_tip_array_view: wgpu::TextureView,
     empty_scalar_texture: wgpu::Texture,
     empty_scalar_view: wgpu::TextureView,
-    reservoir: BrushReservoir,
     dab_buffer: wgpu::Buffer,
     dab_capacity_bytes: u64,
     pipelines: Arc<Pipelines>,
@@ -1520,30 +1489,6 @@ impl WgpuRasterizer {
             (zero_pages[0].clone(), zero_pages[0].create_view(&Default::default())), raster_tiers.paint.charge(0));
         let declared_scratch = [device.working_format(), device.scalar_format()]
             .map(|format| create_page_surface(&device, &float_texture_layout, &sampler, [1, 1], format, "declared scratch page", &raster_tiers.paint));
-        let reservoir = BrushReservoir {
-            primary: resident::Resident::unwritten(create_page_surface(
-                &device,
-                &float_texture_layout,
-                &sampler,
-                [RESERVOIR_SIZE, RESERVOIR_SIZE],
-                device.working_format(),
-                "layer brush reservoir A",
-                &raster_tiers.paint,
-            )),
-            secondary: resident::Resident::unwritten(create_page_surface(
-                &device,
-                &float_texture_layout,
-                &sampler,
-                [RESERVOIR_SIZE, RESERVOIR_SIZE],
-                device.working_format(),
-                "layer brush reservoir B",
-                &raster_tiers.paint,
-            )),
-            active_secondary: false,
-            state:None,
-            predicted:None,
-            taps:None,
-        };
         let dab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer dab instances"),
             size: INITIAL_DAB_BYTES,
@@ -1755,7 +1700,6 @@ impl WgpuRasterizer {
             preview_working:None,
             material_holders: Default::default(),
             material_reads: None,
-            gathered_taps: None,
             material_jobs: Vec::new(),
             dry_jobs: Vec::with_capacity(SOURCE_SLOTS),
             dry_display_inputs: Vec::new(),
@@ -1790,7 +1734,6 @@ impl WgpuRasterizer {
             empty_tip_array_view,
             empty_scalar_texture,
             empty_scalar_view,
-            reservoir,
             dab_buffer,
             dab_capacity_bytes: INITIAL_DAB_BYTES,
             pipelines,
@@ -2534,7 +2477,7 @@ impl WgpuRasterizer {
     fn brush_batches_wait(&mut self, packet: FramePacket<'_>) -> Option<frame_demand::UnitWait> {
         let mut compiling = compile::Needs::default();
         let mut texture = None;
-        for (position, batch) in packet.dab_batches.iter().enumerate().filter(|(_, batch)| !watercolor::simulated(batch)) {
+        for batch in packet.dab_batches.iter().filter(|batch| !watercolor::simulated(batch)) {
             if let DabBatchKind::RasterOperation(index) = batch.kind
                 && let Some(operation) = packet.scene.operations(batch.target).and_then(|ops| ops.get(index as usize))
             {
@@ -2566,10 +2509,6 @@ impl WgpuRasterizer {
                 continue;
             }
             let dabs = packet.dabs.get(batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize).unwrap_or_default();
-            let far = destination_material::far_entries(BrushPassPlan::for_style(&batch.style), packet.dab_batches, position, dabs,
-                packet.scene.target_extent(batch.target));
-            self.require_brush(far.into_iter().map(|entry| self.pipelines.destination_material.kernel(&batch.style, destination_material::Taps::Far, entry)),
-                &mut compiling.compute);
             if batch.style.retouch.is_some() {
                 let (render, compute) = self.retouch_pipelines().required(batch.style.execution);
                 self.require_brush(&render, &mut compiling.render);
@@ -2731,12 +2670,6 @@ impl WgpuRasterizer {
         )
     }
 
-    fn prepare_predicted_reservoir(&mut self, batches: &[DabBatch]) {
-        if self.reservoir.predicted.is_some() || !batches.iter().any(|batch| batch.kind == DabBatchKind::Preview && batch.style.execution == BrushExecution::Wet) { return; }
-        self.reservoir.predicted = Some(std::array::from_fn(|_| resident::Resident::unwritten(create_page_surface(&self.device, &self.float_texture_layout, &self.sampler,
-            [RESERVOIR_SIZE; 2], self.device.working_format(), "layer predicted brush reservoir", &self.raster_tiers.paint))));
-    }
-
     fn create_scalar_page_surface(&self, tier: &Arc<residency::Tier>, label: &'static str) -> PageSurface {
         create_page_surface(
             &self.device,
@@ -2879,22 +2812,14 @@ impl WgpuRasterizer {
         coordinate: [u32; 2],
         target: BrushEncodingTarget,
         intent: &raster::contents::Intent,
-        inputs: MaterialInputs<'_>,
+        retouch: Option<&[wgpu::TextureView; 8]>,
         display: Option<usize>,
-        far: Vec<scene::Donor>,
-        donors: Option<&mut Vec<scene::Donor>>,
         encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<bindings::MaterialSources, GpuRasterError> {
         let result=(|| {
             let reads_preview = target.material_source().is_preview();
             let declares_preview = target.is_preview();
-            let donating = matches!(inputs, MaterialInputs::Donors(_) | MaterialInputs::Exchange(_));
-            let offset = |page: [u32; 2]| -> [i32; 2] { std::array::from_fn(|axis| page[axis] as i32 - coordinate[axis] as i32) };
-            let offsets = match inputs {
-                MaterialInputs::Donors(pages) => std::array::from_fn(|i| pages.get(i).copied().map(offset)),
-                MaterialInputs::Exchange(slots) => slots.map(|slot| slot.map(offset)),
-                _ => self.material_offsets(batch),
-            };
+            let offsets = self.material_offsets(batch);
             let mut neighborhood=self.brush_inputs.take().ok_or(GpuRasterError::Invariant("brush inputs are not prepared"))?;
             #[cfg(test)] let _record=scene::sources::record_reads(&neighborhood);
             let source_preview=reads_preview.then_some(scene::PreviewStage::BeforeBatch(batch_index));
@@ -2902,7 +2827,7 @@ impl WgpuRasterizer {
             let retained = stable_blender(&batch.style);
             let mut history=Vec::new();
             let declaration=declares_preview.then(||self.preview_declaration(batch.target).cloned().ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))).transpose()?;
-            let accepting=declaration.as_ref().filter(|_|!donating).filter(|declaration|declaration.accepts(coordinate));
+            let accepting=declaration.as_ref().filter(|declaration|declaration.accepts(coordinate));
             let collecting=accepting.is_some();
             if Self::tracks_stroke_start(batch) && !(declares_preview && !reads_preview) {
                 let committed_start = declaration.as_ref().is_some_and(|declaration|declaration.committed_seed(coordinate));
@@ -2984,12 +2909,12 @@ impl WgpuRasterizer {
                     }
                 }
             }
-            if let MaterialInputs::Retouch(pages) = inputs {
+            if let Some(pages) = retouch {
                 for (slot, page) in [0, 1, 2, 3, 5, 6, 7, 8].into_iter().zip(pages) {
                     views[slot] = page;
                 }
             }
-            let predicted_coverage = if reads_preview && !donating {
+            let predicted_coverage = if reads_preview {
                 self.preview_coverage_pages
                     .iter()
                     .find(|p| p.matches(coordinate, &batch.style))
@@ -2998,7 +2923,6 @@ impl WgpuRasterizer {
             }
             ;
             let coverage_page=predicted_coverage.or_else(|| {
-                if donating {return None;}
                 layer
                     .coverage_pages
                     .iter()
@@ -3014,8 +2938,7 @@ impl WgpuRasterizer {
             }).transpose()?;
             let coverage = coverage_page.as_ref().map_or(if retained { &self.empty_view } else { &self.empty_scalar_view }, |view|view);
             let mut auxiliary_state=None;
-            let auxiliary = if matches!(inputs, MaterialInputs::Donors(_)) {&self.empty_view
-            } else if retained {
+            let auxiliary = if retained {
                 current
             } else if pointwise(&batch.style) {
                 if lies_over_stroke_start(&batch.style) {
@@ -3029,36 +2952,17 @@ impl WgpuRasterizer {
                         auxiliary_state.insert(tile.view)
                     }else {views[4]}
                 }else {&self.empty_view}
-            } else if batch.style.execution==BrushExecution::Wet {
-                let incoming=match &declaration {
-                    Some(declaration)=>declaration.reservoir_input(batch_index)?,
-                    None=>(!batch.stroke_start).then(||self.reservoir.state.as_ref().filter(|state|state.matches(batch.stroke_id,intent))
-                        .map(|state|(state.version.clone(),false)).ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))).transpose()?,
-                };
-                match incoming {
-                    Some((expected,predicted))=>{
-                        let (tile,witness)=neighborhood.brush_state(batch.target,coordinate,scene::sources::BrushState::Reservoir,predicted,&expected,&receipt)?;
-                        let tile=tile.take(&mut complete);
-                        if collecting {history.push(witness);}
-                        auxiliary_state.insert(tile.view)
-                    },
-                    None=>&self.empty_view,
-                }
-            }else {&self.empty_view};
-            if let Some(donors)=donors {
-                donors.extend(offsets.iter().filter_map(|offset|source_access::neighborhood(coordinate,[*offset]).next())
-                    .map(|page|scene::Donor {page,proofs:neighborhood.witnesses(batch.target,RasterPlane::Color,page)}));
-            }
+            } else {&self.empty_view};
             if let Some(declaration)=accepting {
                 let stage=scene::PreviewStage::AfterBatch(batch_index);
-                declaration.accept_reaching_inputs(batch.target,RasterPlane::Color,coordinate,stage,scene::PreviewPass::Color,history.clone(),&far)?;
+                declaration.accept_inputs(batch.target,RasterPlane::Color,coordinate,stage,scene::PreviewPass::Color,history.clone())?;
                 if BrushPassPlan::for_style(&batch.style).coverage {
-                    declaration.accept_reaching_inputs(batch.target,RasterPlane::Color,coordinate,stage,scene::PreviewPass::Coverage,history.clone(),&far)?;
+                    declaration.accept_inputs(batch.target,RasterPlane::Color,coordinate,stage,scene::PreviewPass::Coverage,history.clone())?;
                 }
             }
             let display = display.map(|slot| self.dry_display_inputs[slot].key(self, views));
             let key=self.material_key(std::array::from_fn(|i|match i {9=>coverage,10=>auxiliary,_=>views[i]}));
-            let page_local=!retained && matches!(inputs,MaterialInputs::Neighborhood) && offsets.iter().enumerate().all(|(i,offset)|i==4 || offset.is_none());
+            let page_local=!retained && retouch.is_none() && offsets.iter().enumerate().all(|(i,offset)|i==4 || offset.is_none());
             self.brush_inputs=Some(neighborhood);Ok(bindings::MaterialSources {key,display,page_local,complete})
         })();
         result.map_err(prepared_brush_error)
@@ -3291,6 +3195,7 @@ impl WgpuRasterizer {
         let input=self.raster_intent(target,RasterPlane::Color,coordinate).ok()?;
         let layer=self.paint_layers.iter().find(|layer|layer.id==target)?;
         match pass {
+            scene::PreviewPass::Color=>None,
             scene::PreviewPass::Coverage=>match layer.coverage_pages.iter().find(|page|page.matches(coordinate,&batch.style) && page.owner==Some(batch.stroke_id)) {
                 Some(page)=>page.state.as_ref().filter(|state|state.matches(batch.stroke_id,&input)).map(|state|(vec![state.version.clone()],false)),
                 None=>Some((Vec::new(),false)),
@@ -3301,14 +3206,7 @@ impl WgpuRasterizer {
                 else if from_persistent {Some((vec![input.version().clone()],false))}
                 else {declaration.version(target,RasterPlane::Color,coordinate,declaration.seed_stage(plane,coordinate,pass)?).ok().map(|version|(vec![version],false))}
             },
-            _=>None,
         }
-    }
-
-    fn preview_reservoir_seed(&self,declaration:&scene::PreviewDeclaration)->Option<layer_core::raster::ContentVersion> {
-        let stroke=declaration.reservoir_seed_stroke()?;
-        let input=self.raster_intent(declaration.target(),RasterPlane::Color,[0;2]).ok()?;
-        self.reservoir.state.as_ref().filter(|state|state.matches(stroke,&input)).map(|state|state.version.clone())
     }
 
     fn preview_material_plans(&self,packet:FramePacket<'_>,plans:&[Vec<BrushTile>],from_persistent:bool)->Result<Vec<Vec<BrushTile>>,GpuRasterError> {
@@ -3340,7 +3238,7 @@ impl WgpuRasterizer {
                 if !held.matches_metadata(candidate)?
                     || !held.matches_history(|plane,coordinate,pass|self.preview_seed_versions(held,plane,coordinate,pass,from_persistent)
                         .map(|(versions,_)|scene::PreviewDeclaration::captured_version(pass,&versions)))
-                    || !held.reservoir_seed_matches(self.preview_reservoir_seed(held)) || !held.complete() {
+                    || !held.complete() {
                     all_match=false;break;
                 }
             }
@@ -3352,8 +3250,7 @@ impl WgpuRasterizer {
         for (target,declaration) in declarations {
             let seeds=declaration.required_seed_inputs().into_iter().filter(|(_,coordinate,pass)|*pass==scene::PreviewPass::StrokeStart || !declaration.accepted(*coordinate)).filter_map(|(plane,coordinate,pass)|
                 self.preview_seed_versions(&declaration,plane,coordinate,pass,from_persistent).map(|(versions,committed)|scene::PreviewSeed {plane,coordinate,pass,versions,committed})).collect();
-            let reservoir=self.preview_reservoir_seed(&declaration);
-            let declaration=Arc::new(declaration.with_seed_inputs(seeds)?.with_reservoir_seed(reservoir));
+            let declaration=Arc::new(declaration.with_seed_inputs(seeds)?);
             self.preview_layers.entry(target).or_default().declaration=Some(declaration);
         }
         Ok(false)
@@ -4380,7 +4277,6 @@ impl CanvasRenderer for WgpuRasterizer {
         for page in &self.preview_coverage_pages { page.release_bindings(); }
         for (target, coordinate, views) in retired { self.forget_bindings(Some(target), coordinate, &views, &[]); }
         self.material_holders.release_prediction();
-        (self.reservoir.predicted, self.reservoir.taps, self.gathered_taps) = (None, None, None);
         self.live_stroke = None;
     }
     fn set_transform_preview(
@@ -5417,7 +5313,6 @@ impl WgpuRasterizer {
         let mut dirty = PixelRect::EMPTY;
         if moving_images_changed || stamp_display_dirty { dirty = PixelRect::full(packet.document_extent); }
         let mut new_preview_requires_base = false;
-        let mut preview_has_wet = false;
 
         for (batch, tiles) in packet.dab_batches.iter().zip(&batch_tiles) {
             let start = batch.first_dab as usize;
@@ -5431,7 +5326,6 @@ impl WgpuRasterizer {
                 continue;
             }
             if preview_batch(batch) && !is_stamp_batch(batch) {
-                preview_has_wet |= batch.style.execution == BrushExecution::Wet;
                 new_preview_footprints.entry(batch.target).or_default()
                     .extend(Self::preview_pages(packet.dab_batches, batch, tiles, self.target_extent(batch.target)));
                 let damage = new_preview_damages.entry(batch.target).or_insert(PixelRect::EMPTY);
@@ -5463,7 +5357,7 @@ impl WgpuRasterizer {
             if fill_changed {dirty=dirty.union(fill_damage);}
         }
         if new_preview_footprints.len() > 1
-            && (fill_preview.is_some() || preview_has_wet || new_preview_footprints.keys().any(|id| id.is_coverage()))
+            && (fill_preview.is_some() || new_preview_footprints.keys().any(|id| id.is_coverage()))
         {
             return Err(GpuRasterError::MultiplePreviewLayers);
         }
@@ -6559,18 +6453,6 @@ impl StyleGpu {
             style.rendering.edge_width,
             style.rendering.alpha_threshold,
         ];
-        result.material_a = [
-            style.wet_mix.amount_of_paint,
-            style.wet_mix.density,
-            style.wet_mix.wetness,
-            if style.execution == BrushExecution::Dry { 0. } else { style.wet_mix.dilution },
-        ];
-        result.material_b = [
-            style.wet_mix.attack,
-            style.wet_mix.pull,
-            style.wet_mix.blur,
-            style.wet_mix.wetness_jitter,
-        ];
         result.operation = [first, count, 1, u32::from(style.mode == DabMode::Erase)];
         result.deformation = [
             liquify_mode_code(style.deform.mode),
@@ -6591,9 +6473,6 @@ impl StyleGpu {
             let tooth = if destination_material::blender(style).paper { grain.map_or(0., |grain| grain.depth) * relief } else { 0. };
             result.transport_a = [tooth, blender.pressure_gain, blender.engagement, blender.recess];
             result.transport_b = [blender.lift, 0., 0., 0.];
-        }
-        if style.execution == BrushExecution::Wet {
-            result.deformation = [style.wet_mix.stretch, 0., style.wet_mix.refill, style.wet_mix.average];
         }
         if let Some(contact) = style.contact {
             let paper = contact.paper * grain.map_or(1., |grain| grain.depth) * relief;

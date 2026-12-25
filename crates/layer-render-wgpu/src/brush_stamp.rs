@@ -446,7 +446,7 @@ mod tests {
             320,
             layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
         );
-        let brush = layer_core::default_brush(DefaultBrushPreset::WetRound);
+        let brush = layer_core::BrushSnapshot { diameter: 40., ..layer_core::default_brush(DefaultBrushPreset::GPen) };
         let points: Vec<StrokePoint> = (0..=64)
             .map(|i| StrokePoint {
                 position: Point { x: 40. + 1520. * i as f32 / 64., y: 160. + 90. * (i as f32 * 0.3).sin() },

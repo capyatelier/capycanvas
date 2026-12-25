@@ -11,8 +11,8 @@ Painterly brushes extend the existing incremental wgpu material pass. They are
 not a second renderer and have no CPU pixel implementation. `layer-engine`
 computes sequential input, dynamics, contact placement, stroke distance, and
 explicit stroke start/end boundaries. `layer-render-wgpu` owns every canvas
-sample, transfer, coverage update, reservoir exchange, watercolor wash step and
-write, and edge operation.
+sample, transfer, coverage update, watercolor wash step and write, and edge
+operation.
 
 The renderer implements these bounded kinds of state:
 
@@ -22,9 +22,9 @@ The renderer implements these bounded kinds of state:
 | Starting paint | one immutable sparse RGBA page per touched color page | keyed to layer + stroke ID | partial-opacity pointwise paint, erase and retouch; uniform strokes in a blend mode |
 | Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow, deposit and hold, dry-tooth coverage and packed contact coverage for the sixteen pixels in a cell, extent words, links, paper, coarse momentum grid and per-stroke GPU brush records | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
 | Watercolor wetness | one sparse R32Float surface per saved page; saved as U8/U16 tiles | persistent until merge | material identity and live edges of saved watercolor layers |
-| Wet brush reservoir | two 64×64 RGBA32Float textures | active wet stroke; reused | spatial carried RGB + paint amount for oils |
+| Mixing stamp load | 64×64 half-float RGBA cells in a storage buffer | active mixing stamp stroke; reused | spatial carried RGB + paint amount for oils, acrylics and wet blenders |
 
-Other wet brushes keep their state in the spatial wet reservoir; only saved watercolor
+Mixing stamps keep their state in that load; only saved watercolor
 layers keep wetness on the canvas, while active watercolor strokes use their own
 per-stroke scalar water/pigment belly and tip compartment records. A wetness value at
 or above the 2/255 floor marks watercolor paint and the amount above it is
@@ -37,19 +37,13 @@ layer is therefore not classified as watercolor.
 `DabBatch` now includes `stroke_id`, `stroke_start`, and `stroke_end`. This is the
 only lifecycle contract needed by the renderer:
 
-- `stroke_start` initializes a wet reservoir when needed, releases starting-paint
-  pages and lazily resets coverage pages;
-- every persistent batch processes only newly emitted contacts; wet batches
-  carry the reservoir forward, while smudge and liquify advance their own
-  ordered canvas feedback;
+- `stroke_start` releases starting-paint pages and lazily resets coverage pages;
+- every persistent batch processes only newly emitted contacts; smudge and
+  liquify advance their own ordered canvas feedback;
 - `stroke_end` optionally applies the legacy final edge pass for non-watercolor
   brushes that request it;
-- preview batches fork committed coverage into recyclable sparse scratch and
-  read any wet reservoir state, but cannot mutate persistent color or material
-  state. A predicted wet batch that a later predicted batch of its stroke
-  follows exchanges into a private 64×64 pair instead, named from its
-  predecessor, its contacts and the pages it read, so the next predicted
-  batch carries what it picked up.
+- preview batches fork committed coverage into recyclable sparse scratch, but
+  cannot mutate persistent color or material state.
 
 The engine never merges batches across stroke identity or past a stroke-end
 boundary. Undo and load restore committed pixels. Recent Watercolor history can also
@@ -67,33 +61,24 @@ requested      = coverage × strength × color alpha × density × attack × rem
 next coverage  = coverage_so_far + (1-coverage_so_far) × requested
 source alpha   = opacity × (next coverage-coverage_so_far) / (1-opacity × coverage_so_far)
 pickup         = source(position - motion × pull), optionally blurred
-carried paint  = spatial reservoir sample (wet only)
-paint color    = mix(pickup, carried paint) in the brush's Color mixing space
+paint color    = pickup in the brush's Color mixing space
 color output   = premultiplied source-over(destination, paint color, source alpha)
                  in the document's blend space
 ```
 
 Transparent premultiplied source pixels do not contain a meaningful straight
-RGB value. Wet pickup from an empty pixel preserves carried reservoir pigment,
-and partially covered canvas cannot reduce reservoir amount. Deterministic
-charge depletion is the only current material-loss control. Selected pigment
-loads the wet reservoir once at stroke start and is not reintroduced by later
-contacts.
+RGB value.
 
-A wet brush's Average pickup moves each part of the reservoir toward a
-24-tap average of the paint under the footprint after every contact, from
-spatial pickup at zero to Clip Studio Paint's single averaged Blend color at
-one. Persistence keeps the carried color for a half-life in diameters
-travelled, so spacing does not change it, and Pressure refill reloads the
-selected color under firm pressure while a light touch only moves paint.
-A wet stamp's Transparency sets the alpha it deposits: Fill only raises it,
-Keep leaves each pixel's alpha and mixes color, and Smear moves alpha toward the
-carried paint's, so an empty reservoir thins the paint it crosses.
-Its Average pickup mixes each part of the load toward the average of the load
-under the tip, by that share for every 0.15 diameters travelled, so spacing does
-not change it.
+A mixing stamp carries a 64×64 load of picked-up and fresh paint. Color pickup
+is the share of it kept over each 0.4 diameters travelled; blenders that lay no
+color of their own can show the same value as Persistence, the diameters after
+which half is left. Transparency sets the alpha it deposits: Fill only raises
+it, Keep leaves each pixel's alpha and mixes color, and Smear moves alpha toward
+the carried paint's, so an empty load thins the paint it crosses. Average pickup
+mixes each part of the load toward the average of the load under the tip, by
+that share for every 0.15 diameters travelled. Spacing changes neither.
 
-Smudge and the other blenders do not use that reservoir. Their page kernel
+Smudge and the other blenders do not carry a load. Their page kernel
 reverse-composes the ordered contact motion into one backtrace, samples a field
 chosen by the blender kind from the immutable canvas, and mixes straight color
 in the brush's Color mixing space without lowering existing alpha. This prevents
@@ -103,9 +88,7 @@ marks.
 The CPU precomputes remaining charge as a deterministic exponential of traveled
 stroke distance measured in brush diameters. This scalar is carried in the
 existing fixed-size `Dab.material` field, so charge adds no texture lookup or
-new upload. A spatial reservoir preserves brush-local variation for loaded oil
-and palette-knife marks. Its bounded 64×64 ping-pong exchange runs in the same
-compute pass as a wet microbatch of at most three contacts, after its page jobs. Smudge uses short deterministic
+new upload. Smudge uses short deterministic
 six-contact backtrace chunks with distance-normalized strength; liquify keeps
 immediate one-contact destination ordering.
 
@@ -180,9 +163,8 @@ Dilution, Paint load, Hardness, Spacing, Size variation, Rotation variation and
 the old Character from its panels; their saved values still apply. The retired
 wash keys (`wet_edge`, `edge_width`, `wet_flow`, `dry_flow` and `distance`) are
 hidden from Tool Settings, Tool Options, Brush Settings and bubble rings, while
-remaining readable for saved-data compatibility. Watercolor does not use the
-spatial oil brush reservoir, and Tool Settings hides its Color mixing
-choice, which the wash does not read.
+remaining readable for saved-data compatibility. Tool Settings hides its Color
+mixing choice, which the wash does not read.
 
 Deterministic random rotation and small symmetric size jitter remain contact
 settings for stamped brushes. Swept dry media bypass both variations. The
@@ -276,7 +258,7 @@ localized swatches.
 
 The release harness runs each brush on three fresh canvases, warms the exact
 pipeline outside the timing window, and aggregates all frames rather than
-choosing a favorable repetition. Coverage-only, wet-reservoir,
+choosing a favorable repetition. Coverage-only, mixing-stamp,
 and smudge-advection brushes measure each primitive independently. Combined
 brushes exercise attachment composition. The legacy optional after-stroke edge
 kernel is reported in pen-up timing; the Watercolor wash's steps and layer
@@ -316,8 +298,8 @@ ownership rules:
   to evolve persistent physics;
 - introduce damaged-region checkpoints once state changes with time and can no
   longer be reconstructed from immutable strokes alone;
-- retain the current dry, uniform, bounded smudge, ordered liquify, and bounded wet
-  reservoir paths for brushes that do not request the more expensive simulation.
+- retain the current dry, uniform, bounded smudge, ordered liquify, and mixing
+  stamp paths for brushes that do not request the more expensive simulation.
 
 Watercolor saves the captured pixels in the drawing. Its GPU checkpoints keep
 recent flow available for Undo and Redo while the drawing is open. See

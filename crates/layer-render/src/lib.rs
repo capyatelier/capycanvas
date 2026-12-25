@@ -448,12 +448,12 @@ impl DabStyle {
     }
 
     pub fn for_brush(brush: &layer_core::BrushSnapshot, tool: layer_core::StrokeTool) -> Self {
-        let watercolor_erase = brush.execution_class() == BrushExecution::Watercolor
+        let watercolor_erase = brush.execution == BrushExecution::Watercolor
             && tool == layer_core::StrokeTool::Eraser;
         let execution = if watercolor_erase {
             BrushExecution::Dry
         } else {
-            brush.execution_class()
+            brush.execution
         };
         let diameter = brush.resolved_diameter();
         let contact = if watercolor_erase {

@@ -28,7 +28,7 @@ fn dither_cell_store(id: vec2<u32>) -> DitherCellOutput {
         for (var x = low.x; x < high.x; x += 1) {
             let pixel = vec2<i32>(x, y);
             let point = render_target.origin_extent.xy + vec2<f32>(pixel) + 0.5;
-            var color = textureLoad(reservoir_texture, pixel, 0);
+            var color = textureLoad(stroke_start_texture, pixel, 0);
             if dirty {
                 color = canvas_load(point);
                 if chosen != 0u && brush_selection_at(point) > 0.0 {

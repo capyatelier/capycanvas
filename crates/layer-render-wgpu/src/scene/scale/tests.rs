@@ -2930,7 +2930,7 @@ mod batch_failure;
 fn each_traversal_reads_only_the_inputs_its_declaration_recorded() {
     let extent=[600,300];
     let photo=|width:u32|rgba8_source([width,extent[1]],|x,y|[(x*7) as u8,(y*5) as u8,90,201]);
-    for name in ["decoded","absent","placed-integer","group","pass-through","mask","effect","resident-preview","brush-dry","brush-wet","brush-preview"] {
+    for name in ["decoded","absent","placed-integer","group","pass-through","mask","effect","resident-preview","brush-dry","brush-smudge","brush-preview"] {
         let mut doc=document_at(extent);
         let ink=doc.scene().order()[0];
         match name {
@@ -2959,7 +2959,7 @@ fn each_traversal_reads_only_the_inputs_its_declaration_recorded() {
         if name.starts_with("brush-") {submit_published(&mut r,frame);}
         let preset=match name {
             "brush-dry"=>layer_core::DefaultBrushPreset::Paintbrush,
-            "brush-wet"|"brush-preview"=>layer_core::DefaultBrushPreset::WetRound,
+            "brush-smudge"|"brush-preview"=>layer_core::DefaultBrushPreset::Smudge,
             _=>layer_core::DefaultBrushPreset::GPen,
         };
         let style=crate::layer_tests::preset_style(preset);

@@ -232,7 +232,7 @@ fn toolbar_options_follow_tools_and_preserve_completion_actions() {
         (P::Pencil, vec!["size", "flow", "material_hardness"]),
         (P::GPen, vec!["size", "flow", "smoothing_strength"]),
         (P::HogFlat, vec!["size", "flow", "pull", "charge"]),
-        (P::WetRound, vec!["size", "flow", "paint", "pull"]),
+        (P::WetRound, vec!["size", "flow", "charge", "pull"]),
         (P::WatercolorWash, vec!["size", "watercolor_strength", "water_load"]),
         (P::FlatWash, vec!["size", "watercolor_strength", "water_load", "angle"]),
         (P::Smudge, vec!["size", "flow", "pull"]),
@@ -1500,7 +1500,7 @@ fn slider_stamp_plan_accepts_every_builtin_tool_context() {
         assert_eq!((s.state().toolbar_context().brush,s.state().brush.tool),(choice.id,crate::tools::tool(choice.id)));
         let brush=s.engine.configured_brush();brush.validate().unwrap();
         let strength=ToolbarNumericBinding::BrushStrength.field(s.state()).map(|field|field.value);
-        let colourless=brush.execution_class()==layer_core::BrushExecution::Watercolor && brush.wet_mix.dilution>=1.;
+        let colourless=brush.execution==layer_core::BrushExecution::Watercolor && brush.wet_mix.dilution>=1.;
         assert_eq!(strength.is_some_and(|strength|strength>0.),!colourless,"{}: default Strength",choice.label);
         let (request,extent)=s.stamp_request().unwrap();
         assert!(!request.bounds.is_empty() && extent.is_finite() && extent>0.,"{}: footprint",choice.label);
@@ -1508,7 +1508,7 @@ fn slider_stamp_plan_accepts_every_builtin_tool_context() {
             .into_iter().all(f32::is_finite),"{}: finite bounds",choice.label);
         assert!(!request.dabs.is_empty() && request.dabs.len()<=64,"{}: {} contacts",choice.label,request.dabs.len());
         assert!((0.0..=1.0).contains(&request.style.opacity));
-        assert_eq!((request.style.tip,request.style.execution),(brush.tip.clone(),brush.execution_class()));
+        assert_eq!((request.style.tip,request.style.execution),(brush.tip.clone(),brush.execution));
         let shape_only=matches!(crate::tools::tool(choice.id),Tool::Eraser|Tool::Blend|Tool::Liquify|Tool::Clone|Tool::Heal|Tool::SpotHeal)||brush.moves_paint_only();
         assert_eq!(request.shape_strength,strength.filter(|_|shape_only),"{}: tool semantics",choice.label);
         for dab in request.dabs {

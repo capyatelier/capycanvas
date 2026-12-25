@@ -710,7 +710,7 @@ pub(crate) struct BrushResidents {
     pub preview:Option<Vec<crate::resident::Resident<RawTile>>>,
 }
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
-pub(crate) enum BrushState {Coverage(u32,bool),Start(layer_core::StrokeId),Reservoir}
+pub(crate) enum BrushState {Coverage(u32,bool),Start(layer_core::StrokeId)}
 pub(crate) type PreparedState=std::collections::BTreeMap<(SourceTarget,[u32;2],BrushState),BrushResidents>;
 pub(crate) type PreparedBrush=std::collections::BTreeMap<Address,BrushResidents>;
 #[derive(Clone,Default)]

@@ -482,7 +482,6 @@ fn cold_native_neighborhood_brushes_keep_prediction_and_terminal_backing() {
     for execution in [
         BrushExecution::Dry,
         BrushExecution::Smudge,
-        BrushExecution::Wet,
         BrushExecution::Liquify,
     ] {
         let mut a = document(DocumentColor {
@@ -498,7 +497,6 @@ fn cold_native_neighborhood_brushes_keep_prediction_and_terminal_backing() {
         style.wet_mix.dilution = 0.4;
         style.wet_mix.pull = 0.9;
         style.wet_mix.blur = 1.;
-        style.wet_mix.wetness = 0.7;
         let mut dab = test_dab([257., 255.], [0.1, 0.2, 0.8, 0.7], 0.6);
         dab.radii = [14., 10.];
         dab.motion = [13.25, -24.5];
@@ -550,7 +548,7 @@ fn cold_native_neighborhood_brushes_keep_prediction_and_terminal_backing() {
 
 #[test]
 fn native_cache_keeps_prepared_brush_pages() {
-    for execution in [BrushExecution::Dry, BrushExecution::Wet] {
+    for execution in [BrushExecution::Dry, BrushExecution::Smudge] {
         let mut a = document(DocumentColor { space: RgbSpace::ProPhoto, depth: SampleDepth::U16 });
         let mut b = a.clone();
         let id = target(&a);
@@ -786,7 +784,7 @@ fn native_cache_keeps_dither_originals_after_publication_and_revisits() {
 #[test]
 fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges() {
     for (depth, execution) in [SampleDepth::U8, SampleDepth::U16].into_iter()
-        .flat_map(|depth| [BrushExecution::Dry, BrushExecution::Wet].map(|execution| (depth, execution))) {
+        .flat_map(|depth| [BrushExecution::Dry, BrushExecution::Smudge].map(|execution| (depth, execution))) {
         let mut a = document(DocumentColor { space: RgbSpace::ProPhoto, depth });
         let mut b = a.clone();
         let id = target(&a);
@@ -794,7 +792,6 @@ fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges(
         let mut resident = renderer(&a, RESIDENT);
         let mut bounded = renderer(&b, RESIDENT);
         let mut style = test_style(execution);
-        style.wet_mix.wetness = 0.8;
         style.rendering.accumulation = BrushAccumulation::Uniform;
         style.rendering.edge_after_stroke = true;
         style.rendering.wet_edge = 0.8;

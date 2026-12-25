@@ -637,10 +637,10 @@ fn native_alpha_reuse_only_read_write_dry_kernels_bind_writable_cells() {
                 .then_some((variable.name.clone(), variable.binding.as_ref().map(|binding| (binding.group, binding.binding))))
         }).collect::<Vec<_>>()
     };
-    for taps in [crate::destination_material::Taps::Near, crate::destination_material::Taps::Far] {
-        let transport = crate::dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), crate::dry_material::Entries::Transport(false, taps, false), u32::MAX, MaterialOperation::Wet);
-        assert_eq!(writable(&transport), vec![], "{taps:?} transported material writes no cell flags");
-    }
+    let smudge = crate::tests::test_style(BrushExecution::Smudge);
+    let transport = crate::dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(),
+        crate::dry_material::Entries::Blend(crate::destination_material::blender(&smudge)), u32::MAX, MaterialOperation::Smudge);
+    assert_eq!(writable(&transport), vec![], "transported material writes no cell flags");
     for start in [Start::Stored, Start::Sampled] {
         let kernel = crate::dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), crate::dry_material::Entries::Kernel(start, crate::dry_material::Blend::Normal), u32::MAX, MaterialOperation::Deposit);
         let expected = if start == Start::Stored { vec![(Some("changed_cells".into()), Some((0, 3)))] } else { vec![] };

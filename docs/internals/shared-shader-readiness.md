@@ -11,7 +11,7 @@ and contact flags, so a driver rejection can be traced to its actual recipe.
 Recipes for one dry target share its two coverage-layout pipeline layouts.
 Material paint and compute recipes capture full or partial stroke opacity.
 Partial opacity values remain uniforms and share one prepared recipe. Gathering,
-reservoir exchange, direct drawing and visibility masks retain their own keys.
+direct drawing and visibility masks retain their own keys.
 Once startup is complete, a quiet poll with no Paper or other preparation to
 service checks for a late compiler error and returns, so hosts keep observing
 failures on pipelines requested by a later transform frame.
@@ -32,15 +32,12 @@ selection can wait for compilation, while later selections reuse those handles.
 Startup cannot fail because of shaders needed only by an unused brush.
 Each material operation compiles its own modules, specialized for brushes
 without contact; other contacts share a module that reads each dab's flags.
-Dry kernels for other blend modes and wet material page kernels specialize
-for the brush blend mode. Smudge has one per contact and blender kind.
+Dry kernels for other blend modes specialize for the brush blend mode. Smudge has one per contact and blender kind.
 Non-dry operations exclude dry relief. Deposit and coverage retain their
 captured contact capabilities.
 Material recipes use the captured contact flags, accumulation and blend mode, with
-separate entries for destination targets, gathering and reservoir exchange.
-Smudge and wet brushes prepare their committed page and prediction kernels.
-Wet brushes also prepare reservoir exchange. Distant taps require gathered
-pages and their kernels. Watercolor prepares its required wash simulation, brush exchange and layer writes
+separate entries for destination targets and gathering.
+Smudge brushes prepare their committed page and prediction kernels. Watercolor prepares its required wash simulation, brush exchange and layer writes
 longest-first with its simulation and coarse modules interleaved, and schedules
 ribbon kernels at Ordered priority right behind them. A selected stroke also needs its selection
 clip. A stroke over saved wetness prepares the kernel that bakes those older

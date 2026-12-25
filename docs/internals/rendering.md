@@ -711,7 +711,7 @@ weighted by coverage, independent of display/checker colors.
 
 Paint color mixing (`mix_color` in
 [`material_transport.wgsl`](../../crates/layer-render-wgpu/src/material_transport.wgsl):
-Smudge and blender pickups, the Wet reservoir exchange and Watercolor's
+Smudge and blender pickups and Watercolor's
 same-layer exchange) follows the brush's Color mixing choice (`ColorMixSpace`),
 never the document's blending. The choice is a style uniform, so no brush
 pipeline is specialized for it:

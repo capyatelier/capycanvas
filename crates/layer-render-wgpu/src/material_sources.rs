@@ -241,7 +241,7 @@ impl WgpuRasterizer {
         encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<crate::bindings::MaterialSources, GpuRasterError> {
         let started = self.telemetry.enabled.then(web_time::Instant::now);
-        let result = self.material_bind_group(batch,batch_index, coordinate, target, intent, MaterialInputs::Neighborhood, display, Vec::new(), None, encoder);
+        let result = self.material_bind_group(batch,batch_index, coordinate, target, intent, None, display, encoder);
         self.metrics.material_cpu_ms[4] += elapsed(started);
         result
     }
@@ -269,7 +269,7 @@ impl WgpuRasterizer {
         encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<crate::bindings::MaterialSources, GpuRasterError> {
         let (pages,complete) = self.retouch_pages(mapping, encoder)?;
-        let sources = self.material_bind_group(batch,batch_index, coordinate, target, intent, MaterialInputs::Retouch(&pages), display, Vec::new(), None, encoder)?;
+        let sources = self.material_bind_group(batch,batch_index, coordinate, target, intent, Some(&pages), display, encoder)?;
         Ok(crate::bindings::MaterialSources {complete:sources.complete && complete,..sources})
     }
 }

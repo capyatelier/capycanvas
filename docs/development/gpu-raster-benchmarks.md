@@ -190,13 +190,13 @@ coral/indigo/gold/teal palette over localized color swatches:
 | Opaque Gouache | mixing stamp |
 | Round Watercolor (20) | wash injection, flow and paced layer writes |
 | Wet Watercolor (21) | wetter wash injection, flow and paced layer writes |
-| Loaded Oil Mixer | spatial reservoir |
-| Palette Knife | spatial reservoir |
+| Loaded Oil Mixer | mixing stamp |
+| Palette Knife | mixing stamp |
 | Natural Blender | ordered smudge advection |
 | Dither Blender | three 512 px strokes redistributing the same layer's RGBA samples |
 
 This gives every new state primitive an independent path: coverage-only,
-spatial reservoir, the simulated Watercolor wash, and smudge advection are
+mixing stamps, the simulated Watercolor wash, and smudge advection are
 timed directly. The watercolor cases time the wash's dab injection, steps and
 paced layer writes in the frames they measure; the optional post-stroke edge
 remains in the pen-up distribution only for non-watercolor brushes that request

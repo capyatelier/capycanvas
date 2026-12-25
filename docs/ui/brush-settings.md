@@ -178,10 +178,10 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   full name in its tooltip, a reset dot when changed from the brush's default,
   and a one-line help note under the bar (`BrushSettingsChoice::note`) describing
   the selected mode. The same four-button bar and reset dot appear in the Tool
-  panel (`ToolPanelRow::Segmented`) for wet brushes, Smudge brushes other than
-  Dither, and stamps with wet mixing active; Brush Settings also keeps it on
+  panel (`ToolPanelRow::Segmented`) for Smudge brushes other than
+  Dither and stamps with wet mixing active; Brush Settings also keeps it on
   painting stamps. Watercolor uses its own wash mixing and hides this control.
-  Wet paint presets, Smudge, Hessle, Slaidburn, Blending Stump, Tissue, Chamois, Blending
+  Mixing stamps, Smudge, Hessle, Slaidburn, Blending Stump, Tissue, Chamois, Blending
   Knife and the Textured, Watercolor, Soft, Grainy, Natural, Bristle, Painterly
   and Comb Blenders default to Pigment; the other blenders default to Oklab.
 - **Changes.** A setting that differs from the brush's default has a dot after

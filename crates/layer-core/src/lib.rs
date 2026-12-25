@@ -612,9 +612,9 @@ impl BrushSecondTip {
 #[repr(u8)]
 pub enum BrushExecution {
     #[default]
+    #[serde(alias = "Wet")]
     Dry,
     Smudge,
-    Wet,
     Watercolor,
     Liquify,
     /// Copies the stroke's retouching source through its offset instead of
@@ -1351,7 +1351,7 @@ pub struct BrushWetMix {
     pub density: f32,
     pub charge: f32,
     /// Exponential paint-load loss per brush diameter traveled. Zero keeps the
-    /// initial charge for the whole stroke; the reservoir can still pick up
+    /// initial charge for the whole stroke; the brush can still pick up
     /// canvas color between contacts.
     pub charge_depletion: f32,
     pub dilution: f32,
@@ -1359,26 +1359,21 @@ pub struct BrushWetMix {
     pub pull: f32,
     pub blur: f32,
     pub wetness_jitter: f32,
-    /// Water/material state deposited into the sparse canvas material surface.
-    /// Dry brushes leave this at zero and allocate no material pages.
-    pub wetness: f32,
     #[serde(default, deserialize_with = "deserialize_mix_space_lenient")]
     pub mix_space: ColorMixSpace,
     /// How much each part of the load mixes with the rest of the load: zero
     /// keeps the paint where the tip picked it up, one carries a single color
     /// averaged over the whole tip.
     pub average: f32,
-    /// How much of the selected color firm pressure reloads into each wet
-    /// contact; a light touch only moves the paint already there.
-    pub refill: f32,
-    /// How far an averaged load keeps its color, as a half-life in diameters
-    /// travelled.
-    pub stretch: f32,
     #[serde(default, deserialize_with = "deserialize_transparency_lenient")]
     pub transparency: WetTransparency,
 }
 
 impl BrushWetMix {
+    /// The travel, in brush diameters, over which a mixing stamp keeps `pull`
+    /// of the paint it carries.
+    pub const PULL_STEP_DIAMETERS: f32 = 0.4;
+
     pub fn is_active(&self) -> bool {
         self.dilution > 0.0
             || self.pull > 0.0
@@ -1402,11 +1397,8 @@ impl Default for BrushWetMix {
             pull: 0.0,
             blur: 0.0,
             wetness_jitter: 0.0,
-            wetness: 0.0,
             mix_space: ColorMixSpace::LinearRgb,
             average: 0.0,
-            refill: 0.0,
-            stretch: 0.0,
             transparency: WetTransparency::Fill,
         }
     }
@@ -1740,14 +1732,14 @@ impl BrushSnapshot {
     }
 
     pub fn plain_dry_ink_contact(&self) -> bool {
-        self.execution_class() == BrushExecution::Dry
+        self.execution == BrushExecution::Dry
             && self.tip == BrushTip::AnalyticEllipse
             && self.transport.is_none()
             && self.contact.is_some_and(|contact| contact.dry.is_none())
     }
 
     pub fn needs_document_paper(&self) -> bool {
-        self.grain.is_some() || self.execution_class() == BrushExecution::Watercolor
+        self.grain.is_some() || self.execution == BrushExecution::Watercolor
     }
 
     pub fn supports_native_stamp_grain(&self) -> bool {
@@ -1776,7 +1768,7 @@ impl BrushSnapshot {
         let Some(contact) = &self.contact else { return false };
         contact.dry.is_none() && contact.paper == 0. && contact.edge_roughness == 0.
             && contact.fiber_strength == 0. && contact.depletion == 0.
-            && self.tip == BrushTip::AnalyticEllipse && self.execution_class() == BrushExecution::Dry && self.grain.is_none()
+            && self.tip == BrushTip::AnalyticEllipse && self.execution == BrushExecution::Dry && self.grain.is_none()
             && self.hardness >= contact_presets::PEN_HARDNESS && self.flow >= contact_presets::PEN_FLOW
             && (self.aspect - 1.).abs() < 1e-3 && self.transport.is_none() && self.shape.count <= 1
             && self.shape.size_jitter == 0. && self.shape.count_jitter == 0.
@@ -1786,9 +1778,8 @@ impl BrushSnapshot {
 
     /// Moves or mixes paint already on the canvas without laying its own color.
     pub fn moves_paint_only(&self) -> bool {
-        match self.execution_class() {
+        match self.execution {
             BrushExecution::Smudge | BrushExecution::Liquify => true,
-            BrushExecution::Wet => self.wet_mix.amount_of_paint == 0.0 && self.wet_mix.refill == 0.0,
             BrushExecution::Dry if self.mixes_stamp_paint() => {
                 self.wet_mix.dilution >= 1.0 && self.wet_mix.charge == 0.0 && self.wet_mix.attack == 0.0
             }
@@ -1797,7 +1788,7 @@ impl BrushSnapshot {
     }
 
     pub fn is_stamp(&self) -> bool {
-        is_stamp_config(self.execution_class(), self.contact)
+        is_stamp_config(self.execution, self.contact)
     }
 
     pub fn is_recursive_mixing(&self) -> bool { self.options.as_ref().is_some_and(|o| o.recursive_mixing) }
@@ -1852,7 +1843,7 @@ impl BrushSnapshot {
     }
 
     pub fn uses_second_color(&self) -> bool {
-        if matches!(self.execution_class(), BrushExecution::Smudge | BrushExecution::Liquify)
+        if matches!(self.execution, BrushExecution::Smudge | BrushExecution::Liquify)
             || self.execution.retouches()
             || self.moves_paint_only()
         {
@@ -1899,20 +1890,6 @@ impl BrushSnapshot {
         brush
     }
 
-    pub fn execution_class(&self) -> BrushExecution {
-        match self.execution {
-            BrushExecution::Dry
-                if self.contact.is_some()
-                    && (self.wet_mix.pull > 0.0
-                        || self.wet_mix.blur > 0.0
-                        || self.wet_mix.dilution > 0.0) =>
-            {
-                BrushExecution::Wet
-            }
-            execution => execution,
-        }
-    }
-
     fn validate_advanced(&self) -> Result<(), BrushError> {
         let unit = [
             self.path.spacing_jitter,
@@ -1946,9 +1923,7 @@ impl BrushSnapshot {
             self.wet_mix.pull,
             self.wet_mix.blur,
             self.wet_mix.wetness_jitter,
-            self.wet_mix.wetness,
             self.wet_mix.average,
-            self.wet_mix.refill,
             self.blender.reach,
             self.blender.scale,
             self.blender.recess,
@@ -1964,7 +1939,6 @@ impl BrushSnapshot {
             self.path.continuous_rate_hz,
             self.path.spacing_offset_px,
             self.rendering.edge_width,
-            self.wet_mix.stretch,
             self.blender.rate,
             self.blender.character,
             self.blender.pressure_gain,

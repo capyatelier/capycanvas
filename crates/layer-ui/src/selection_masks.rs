@@ -525,7 +525,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Some("This selection layer is locked");
         }
         (self.layer_interaction.tool == LayerCanvasTool::Paint
-            && self.engine.configured_brush().execution_class() != layer_core::BrushExecution::Dry)
+            && self.engine.configured_brush().execution != layer_core::BrushExecution::Dry)
             .then_some(
                 "Selection masks support dry brushes. Choose an ink, pencil, airbrush, or eraser.",
             )

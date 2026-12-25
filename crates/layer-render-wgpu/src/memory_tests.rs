@@ -1069,7 +1069,7 @@ fn a_restore_drops_backed_color_before_refusing_working_memory() {
     drop(pressure);
 }
 
-fn wet_stroke_on_every_page() -> WgpuRasterizer {
+fn smudge_stroke_on_every_page() -> WgpuRasterizer {
     let side = [8, 8];
     let extent = side.map(|side| PAGE_SIZE * side);
     let doc = layer_core::Document::new(layer_core::PortableId::random(), extent[0], extent[1],
@@ -1081,7 +1081,7 @@ fn wet_stroke_on_every_page() -> WgpuRasterizer {
     let dabs = (0..side[0] * side[1]).map(|index| crate::tests::test_dab(
         [((index % side[0]) * PAGE_SIZE + PAGE_SIZE / 2) as f32, ((index / side[0]) * PAGE_SIZE + PAGE_SIZE / 2) as f32], [0.7, 0.2, 0.1, 1.], 1.)).collect::<Vec<_>>();
     let batch = layer_render::DabBatch { stroke_start: true, stroke_end: false,
-        ..dab_batch(target, crate::tests::test_style(BrushExecution::Wet), layer_core::Rect { min: layer_core::Point { x: 0., y: 0. },
+        ..dab_batch(target, crate::tests::test_style(BrushExecution::Smudge), layer_core::Rect { min: layer_core::Point { x: 0., y: 0. },
             max: layer_core::Point { x: extent[0] as f32, y: extent[1] as f32 } }) };
     submit_published(&mut r, FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..packet(doc.scene(), extent) });
     let end = layer_render::DabBatch { stroke_start: false, stroke_end: true, ..batch };
@@ -1093,7 +1093,7 @@ fn wet_stroke_on_every_page() -> WgpuRasterizer {
 
 #[test]
 fn pressure_retires_every_blend_scratch_page_in_one_pass_over_the_pages() {
-    let mut r = wet_stroke_on_every_page();
+    let mut r = smudge_stroke_on_every_page();
     let scratch = |r: &WgpuRasterizer| r.paint_layers[0].pages.iter().filter(|page| page.secondary.is_some()).count() as u64;
     let pages = r.paint_layers[0].pages.len() as u64;
     assert!(scratch(&r) > 2 * SOURCE_SLOTS as u64, "the fixture retires several batches: {} of {pages} pages hold scratch", scratch(&r));
@@ -1107,7 +1107,7 @@ fn pressure_retires_every_blend_scratch_page_in_one_pass_over_the_pages() {
 
 #[test]
 fn a_modified_pages_spare_is_evictable_and_not_pinned() {
-    let mut r = wet_stroke_on_every_page();
+    let mut r = smudge_stroke_on_every_page();
     r.retire_stroke_sources();
     let pinned = r.pinned_paint_bytes();
     let unpinned = r.paint_memory_bytes() - pinned;
@@ -2340,8 +2340,7 @@ fn the_raster_report_counts_a_page_from_its_creation_without_a_storage_walk() {
 #[test]
 fn zero_pages_and_remembered_selection_pixels_are_charged_to_the_paint_tier() {
     let mut r = legacy_scene_renderer(Default::default());
-    let fixed = r.reservoir.primary.storage_bytes() + r.reservoir.secondary.storage_bytes()
-        + r.declared_scratch.iter().map(PageSurface::storage_bytes).sum::<u64>() + r.zero_pages.iter().map(texture_bytes).sum::<u64>();
+    let fixed = r.declared_scratch.iter().map(PageSurface::storage_bytes).sum::<u64>() + r.zero_pages.iter().map(texture_bytes).sum::<u64>();
     assert_eq!(r.raster_tiers.paint.used(), fixed, "the paint tier holds the immutable zero pages from creation");
     let pixels = Arc::new(layer_core::SelectionPixels::new([8, 1], [0, 0, 8, 1], vec![0x4444]).unwrap());
     let buffer = r.device.create_buffer(&wgpu::BufferDescriptor { label: Some("remembered selection coverage"), size: MIB,
