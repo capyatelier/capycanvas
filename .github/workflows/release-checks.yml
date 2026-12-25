@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - run: python3 -m pip install -r tools/visual/requirements.txt numpy
+      - run: python3 -m pip install -r tools/visual/requirements.txt numpy pytest
       - name: Validate GitHub workflows
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes=
       - name: Python unit tests
@@ -55,7 +55,7 @@ jobs:
           mkdir -p artifacts/release-tests
           failed=0
           for directory in tools/build tools/git tools/devices tools/windows-vm tools/visual tools/prediction tools/performance apps/layer-apple-gpu/tests; do
-            python3 -m unittest discover -s "$directory" -p 'test_*.py' > "artifacts/release-tests/${directory//\//-}.log" 2>&1 || failed=1
+            python3 -m pytest "$directory" > "artifacts/release-tests/${directory//\//-}.log" 2>&1 || failed=1
             cat "artifacts/release-tests/${directory//\//-}.log"
           done
           exit "$failed"
