@@ -92,6 +92,7 @@ command-snap-rulers = Bắt dính vào đường hướng dẫn
 command-delete-ruler = Xóa đường hướng dẫn
 command-pause-ruler = Tạm dừng đường hướng dẫn
 command-center-ruler = Căn giữa trang
+command-new-symmetry-ruler = Đường hướng dẫn đối xứng mới
 command-auto-select = Tự động chọn
 command-fill = Tô đầy
 command-undo = Hoàn tác

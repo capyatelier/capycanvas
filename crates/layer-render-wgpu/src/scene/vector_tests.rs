@@ -177,15 +177,21 @@ fn provisional_strokes_draw_over_the_cached_layer_and_hand_off_without_change() 
     let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
     submit_ready(&mut r, packet(editor.document().scene(), [300, 200]));
     let before = display(&r);
-    let Record::Path(path) = stroke(900, &[[30., 30.], [150., 90.], [280., 40.]], 6., [0.9, 0.1, 0.1, 1.]) else { unreachable!() };
-    let path = Arc::new(path);
-    r.set_vector_preview(Some(layer_render::VectorPreview { owner: layer, path: path.clone(), revision: 1 }));
-    submit_ready(&mut r, FramePacket { composite_all: false, ..packet(editor.document().scene(), [300, 200]) });
-    let drawn = display(&r);
+    let paths = [stroke(900, &[[30., 30.], [150., 90.], [280., 40.]], 6., [0.9, 0.1, 0.1, 0.5]), stroke(901, &[[270., 30.], [150., 90.], [20., 150.]], 6., [0.9, 0.1, 0.1, 0.5])]
+        .map(|record| match record { Record::Path(path) => path, _ => unreachable!() });
+    let mut show = |revision, paths: &[PathItem]| {
+        r.set_vector_preview(Some(layer_render::VectorPreview { owner: layer, paths: paths.into(), revision }));
+        submit_ready(&mut r, FramePacket { composite_all: false, ..packet(editor.document().scene(), [300, 200]) });
+        display(&r)
+    };
+    let drawn = show(1, &paths);
+    let one = show(2, &paths[..1]);
+    assert!(one.iter().zip(&drawn).filter(|(a, b)| (a[0] - b[0]).abs() > 0.01).count() > 250, "a copy that goes leaves nothing behind");
+    assert!(max_error(&show(3, &paths), &drawn) < HALF_FLOAT_ROUNDING);
     let changed = drawn.iter().zip(&before).filter(|(a, b)| (a[0] - b[0]).abs() > 0.01).count();
     eprintln!("preview changed {changed} pixels");
     assert!(changed > 500, "the provisional stroke must show");
-    let object = editor.document().scene().vector_layer(layer).unwrap().insert_front(vec![Record::Path((*path).clone())]);
+    let object = editor.document().scene().vector_layer(layer).unwrap().insert_front(paths.map(Record::Path).into());
     editor.perform(editor.document().vector_object_edit(layer, object).unwrap()).unwrap();
     r.set_vector_preview(None);
     submit_ready(&mut r, FramePacket { composite_all: true, ..packet(editor.document().scene(), [300, 200]) });
@@ -227,15 +233,15 @@ fn crowded_vector_layer_drawing_frames() {
             let mut stroke = Stroke::new(paint([0.8, 0.1, 0.1, 1.]), 6.);
             stroke.cap = Cap::Round; stroke.join = Join::Round;
             let path = PathItem::new(ItemId(u64::MAX - 1), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
-            r.set_vector_preview(Some(layer_render::VectorPreview { owner: layer, path: Arc::new(path), revision: i + 1 }));
+            r.set_vector_preview(Some(layer_render::VectorPreview { owner: layer, paths: [path].into(), revision: i + 1 }));
             frames.push(timed(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) }));
             let mut extra = 0;
             while r.next_frame()==layer_render::FrameDemand::Work && extra < 50 { r.submit(FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap(); r.wait_idle().unwrap(); extra += 1; }
             assert!(extra < 50, "drawing frames settle");
         }
         eprintln!("120 drawing frames took {:.1} ms; changed {} pixels", loop_start.elapsed().as_secs_f64() * 1e3, display(&r).iter().zip(&initial).filter(|(a, b)| (a[0] - b[0]).abs() > 0.05).count());
-        let Some(layer_render::VectorPreview { path, .. }) = r.vector_preview.clone() else { unreachable!() };
-        let object = editor.document().scene().vector_layer(layer).unwrap().insert_front(vec![Record::Path(PathItem { id: ItemId(u64::MAX - 2), ..(*path).clone() })]);
+        let Some(layer_render::VectorPreview { paths, .. }) = r.vector_preview.clone() else { unreachable!() };
+        let object = editor.document().scene().vector_layer(layer).unwrap().insert_front(vec![Record::Path(PathItem { id: ItemId(u64::MAX - 2), ..paths[0].clone() })]);
         let start = std::time::Instant::now();
         editor.perform(editor.document().vector_object_edit(layer, object).unwrap()).unwrap();
         let perform = start.elapsed().as_secs_f64() * 1e3;
@@ -976,8 +982,8 @@ fn crowded_vector_layer_edit_frames() {
         let points: Vec<_> = (0..400).map(|i| Anchor::corner([1200. + (i % 40) as f64 * 70., 1300. + (i / 40) as f64 * 170. + (i % 2) as f64 * 60.])).collect();
         let mut stroke = Stroke::new(paint([0.1, 0.2, 0.9, 1.]), 3.);
         stroke.cap = Cap::Round; stroke.join = Join::Round;
-        let path = Arc::new(PathItem::new(ItemId(u64::MAX - 9), Arc::new(PathGeometry::new(vec![Subpath::new(&points, false)]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)]))));
-        r.set_vector_preview(Some(layer_render::VectorPreview { owner: layer, path, revision: 1 }));
+        let path = PathItem::new(ItemId(u64::MAX - 9), Arc::new(PathGeometry::new(vec![Subpath::new(&points, false)]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
+        r.set_vector_preview(Some(layer_render::VectorPreview { owner: layer, paths: [path].into(), revision: 1 }));
         timed(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
         r.set_vector_preview(None);
         let hidden = timed(&mut r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
@@ -1533,7 +1539,7 @@ fn filling_outside_paths_classifies_captured_pages_in_batches() {
     let view = layer_render::ViewState { width_px: 128, height_px: 128, document_to_surface: [1. / 32., 0., 0., 1. / 32., 0., 0.] };
     let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
     submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
-    let request = layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+    let request = layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
         enclosure: None, contiguous: true, selection: None, request_id: 7,
         source: layer_render::RegionSource::Scene { snapshot: editor.document().snapshot(), scope: layer_core::authored::SceneScope::RawObjects(layer) },
         position: [extent[0] - 2, extent[1] - 2], tolerance: 0.1, refinement: Default::default(), limit: None,
@@ -1717,7 +1723,7 @@ fn crowded_vector_layer_fill_outside_frames() {
         let view = layer_render::ViewState { width_px: 1920, height_px: 1200, document_to_surface: [zoom, 0., 0., zoom, 0., 0.] };
         let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
         submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
-        let request = layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+        let request = layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
             enclosure: None, contiguous: true, selection: None, request_id: 1,
             source: layer_render::RegionSource::Scene { snapshot: editor.document().snapshot(), scope: layer_core::authored::SceneScope::RawObjects(layer) },
             position: [extent[0] - 2, extent[1] - 2], tolerance: 0.1, refinement: Default::default(), limit: None,
@@ -1811,7 +1817,7 @@ fn vector_reference_line_middle_tracks_pressure_stroke_centrelines() {
         let source = RegionSource::reference(snapshot.clone(), reference).unwrap();
         let RegionSource::Scene { snapshot: line_snapshot, scope } = source.clone() else { unreachable!() };
         let position = [center[0] as u32, center[1] as u32];
-        let result = crate::test_support::receive_request(engine.backend_mut(), layer_render::RegionTask::Fill {request:RegionRequest {
+        let result = crate::test_support::receive_request(engine.backend_mut(), layer_render::RegionTask::Fill {request:RegionRequest { trail: None,
             request_id: width as u64, source, position, contiguous: true, tolerance: 0.1,
             refinement: RegionRefinement { close_gaps: false, edges: RegionEdges::LineMiddle, smooth_edges: true },
             limit: None, enclosure: None, selection: None, fill: Some(layer_render::RegionFillQuery { reach: Some(0), ..Default::default() }), reference_count: Some(1),

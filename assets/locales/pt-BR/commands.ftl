@@ -92,6 +92,7 @@ command-snap-rulers = Encaixar nas guias
 command-delete-ruler = Excluir guia
 command-pause-ruler = Pausar guia
 command-center-ruler = Centralizar na página
+command-new-symmetry-ruler = Nova guia de simetria
 command-auto-select = Seleção automática
 command-fill = Preencher
 command-undo = Desfazer

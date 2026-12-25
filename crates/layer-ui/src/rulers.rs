@@ -12,15 +12,47 @@ const OVERLAP: f32 = 0.25;
 const TURN_STEP: f64 = std::f64::consts::FRAC_PI_4;
 const ANGLE_ERROR: f32 = 1e-5;
 const DRAG_CATCH: Catch = Catch { hold: 4., reach: 14. };
-const GUIDE_BLUE: [u8; 3] = [0x1c, 0x71, 0xd8];
-const GUIDE_GRAY: [u8; 3] = [0x77, 0x76, 0x7b];
+const GUIDE_BLUE: HexColor = HexColor([0x1c, 0x71, 0xd8]);
+const GUIDE_GRAY: HexColor = HexColor([0x77, 0x76, 0x7b]);
 const RADIAL_MARK: f32 = 6.;
+const AWAY_MARK: f32 = 6.;
+const AWAY_OPACITY: f32 = 0.6;
+const AWAY_INSET: f32 = 12.;
+pub(super) const GUIDE_COLOR: &str = "guide-color";
+pub(super) const GUIDE_OPACITY: &str = "guide_opacity";
+pub(super) const GUIDE_THICKNESS: &str = "guide_thickness";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RulerAction {
     Symmetry { mode: SymmetryMode, sections: u8 },
     Select { guide: PortableId },
+    Layer { layer: Option<PortableId> },
+    Color { color: HexColor },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuideLook {
+    pub color: HexColor,
+    pub opacity: f32,
+    pub thickness: f32,
+}
+impl Default for GuideLook {
+    fn default() -> Self { Self { color: GUIDE_BLUE, opacity: 1., thickness: 1. } }
+}
+impl GuideLook {
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+    fn opacity_control() -> NumericControl {
+        NumericControl { min: 0.1, soft_min: 0.1, default_value: Some(1.), ..NumericControl::percent() }
+    }
+    fn thickness_control() -> NumericControl {
+        NumericControl { default_value: Some(1.), ..NumericControl::number(1., 6., 0.5, 1).unit("px") }
+    }
+    pub(crate) fn validate(&self) -> Result<(), NumericError> {
+        Self::opacity_control().validate(self.opacity, MessageId::TOOL_SETTING_OPACITY)?;
+        Self::thickness_control().validate(self.thickness, MessageId::BRUSH_SETTINGS_THICKNESS)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -141,6 +173,7 @@ pub(super) fn guide_lines(geometry: RulerGeometry, bounds: Rect, gap: f32) -> Ve
 pub(super) struct RulerInteraction {
     pub kind: RulerKind,
     pub selected: Option<PortableId>,
+    recent_symmetry: Option<PortableId>,
     pub visible: bool,
     pub snapping: bool,
     pub(super) preview: Option<Ruler>,
@@ -151,6 +184,7 @@ impl Default for RulerInteraction {
         Self {
             kind: RulerKind::Straight,
             selected: None,
+            recent_symmetry: None,
             visible: true,
             snapping: true,
             preview: None,
@@ -179,6 +213,7 @@ impl<B: CanvasRenderer> UiSession<B> {
     fn select_ruler(&mut self, ruler: Ruler) {
         self.rulers.selected = Some(ruler.id);
         self.rulers.kind = ruler.geometry.kind();
+        if self.rulers.kind == RulerKind::Symmetry { self.rulers.recent_symmetry = Some(ruler.id); }
         if let LayerCanvasTool::Ruler { kind } = &mut self.layer_interaction.tool { *kind = self.rulers.kind; }
         self.rulers.visible = true;
         self.sync_ruler_snapping();
@@ -200,6 +235,7 @@ impl<B: CanvasRenderer> UiSession<B> {
                     ruler.geometry = ruler.geometry.translated(Point { x: middle.x - center.x, y: middle.y - center.y });
                 })?;
             }
+            CommandId::NewSymmetryRuler => self.add_symmetry()?,
             CommandId::DeleteRuler => {
                 let selected = self.selected_ruler().ok_or("Select a guide first")?;
                 self.edit_rulers(|rulers| rulers.retain(|r| r.id != selected.id))?;
@@ -222,6 +258,8 @@ impl<B: CanvasRenderer> UiSession<B> {
                 let ruler = self.engine.document().rulers().find(|r| r.id == guide).ok_or("Select a guide first")?;
                 self.select_ruler(ruler);
             }
+            RulerAction::Layer { layer } => self.change_ruler(|ruler| ruler.layer = layer)?,
+            RulerAction::Color { color } => self.state.settings.guide_look.color = color,
         }
         self.refresh_tools();
         self.layer_interaction.changed = true;
@@ -251,22 +289,53 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     fn change_ruler(&mut self, change: impl FnOnce(&mut Ruler)) -> Result<(), String> {
         let selected = self.selected_ruler().ok_or("Select a guide first")?.id;
-        self.edit_rulers(|rulers| if let Some(ruler) = rulers.iter_mut().find(|r| r.id == selected) { change(ruler); })
+        let mut ruler = self.engine.document().rulers().find(|r| r.id == selected).ok_or("Select a guide first")?;
+        change(&mut ruler);
+        self.put_ruler(ruler)
+    }
+    fn put_ruler(&mut self, ruler: Ruler) -> Result<(), String> {
+        let doc = self.engine.document();
+        let working = |r: &Ruler| !r.paused && r.geometry.kind() == RulerKind::Symmetry;
+        let rivals: Vec<_> = doc.rulers().filter(|r| r.id != ruler.id && working(&ruler) && working(r) && doc.rulers_share_a_layer(r, &ruler)).map(|r| r.id).collect();
+        self.edit_rulers(|rulers| {
+            for rival in rulers.iter_mut().filter(|r| rivals.contains(&r.id)) { rival.paused = true; }
+            match rulers.iter_mut().find(|r| r.id == ruler.id) {
+                Some(saved) => *saved = ruler,
+                None => rulers.push(ruler),
+            }
+        })
+    }
+    fn add_symmetry(&mut self) -> Result<(), String> {
+        let (center, bounds) = (self.page_middle(), self.page_bounds());
+        let mut taken: Vec<_> = self.engine.document().rulers().filter(|r| r.geometry.kind() == RulerKind::Symmetry)
+            .flat_map(|r| guide_lines(r.geometry, bounds, 0.)).filter_map(|[from, to]| {
+                let angle = (to.y - from.y).atan2(to.x - from.x);
+                let apart = (center.x - from.x) * angle.sin() - (center.y - from.y) * angle.cos();
+                (apart.abs() < 1.).then(|| wrapped(angle, PI))
+            }).collect();
+        taken.sort_by(f32::total_cmp);
+        let free = |index: usize| taken.get(index + 1).copied().unwrap_or(taken[0] + PI) - taken[index];
+        let widest = (0..taken.len()).reduce(|best, next| if free(next) > free(best) + ANGLE_ERROR { next } else { best });
+        let angle = widest.map_or(FRAC_PI_2, |index| wrapped(taken[index] + free(index) * 0.5, PI));
+        let upright = RulerGeometry::from_drag(RulerKind::Symmetry, center, Point { x: center.x, y: center.y * 0.5 });
+        let geometry = if angle == FRAC_PI_2 { upright } else { upright.turned_to(if angle == 0. { 0. } else { angle - PI }) };
+        let guide = Ruler::new(PortableId::random(), geometry);
+        self.put_ruler(guide)?;
+        self.select_ruler(guide);
+        Ok(())
     }
     pub(super) fn choose_guide(&mut self, kind: RulerKind) -> Result<(), String> {
-        let saved = || self.engine.document().rulers().filter(|r| r.geometry.kind() == kind);
-        let found = saved().find(|r| kind == RulerKind::Symmetry && !r.paused).or_else(|| saved().find(|r| Some(r.id) == self.rulers.selected)).or_else(|| saved().next_back());
-        let guide = match found {
-            Some(guide) => guide,
-            None if kind != RulerKind::Symmetry => return Ok(()),
-            None => {
-                let center = self.page_middle();
-                let guide = Ruler::new(PortableId::random(), RulerGeometry::from_drag(RulerKind::Symmetry, center, Point { x: center.x, y: center.y * 0.5 }));
-                self.edit_rulers(|rulers| rulers.push(guide))?;
-                guide
-            }
-        };
-        self.select_ruler(guide);
+        let symmetry = kind == RulerKind::Symmetry;
+        let doc = self.engine.document();
+        let saved = || doc.rulers().filter(|r| r.geometry.kind() == kind);
+        let recent = if symmetry { self.rulers.recent_symmetry } else { self.rulers.selected };
+        let working = symmetry.then(|| doc.symmetry_guide().or_else(|| saved().find(|r| !r.paused))).flatten();
+        let found = working.or_else(|| saved().find(|r| Some(r.id) == recent)).or_else(|| saved().next_back());
+        match found {
+            Some(guide) => self.select_ruler(guide),
+            None if symmetry => self.add_symmetry()?,
+            None => return Ok(()),
+        }
         self.refresh_tools();
         self.layer_interaction.changed = true;
         Ok(())
@@ -274,40 +343,73 @@ impl<B: CanvasRenderer> UiSession<B> {
     pub(super) fn working_symmetry(&self) -> Option<layer_core::Symmetry> {
         (self.rulers.visible && self.rulers.snapping && self.tool_mirrors()).then(|| self.engine.document().symmetry()).flatten()
     }
+    pub(super) fn symmetry_within(&self, [x, y]: [f64; 2]) -> Option<layer_core::Symmetry> {
+        self.working_symmetry().map(|guide| guide.translated(Point { x: -x as f32, y: -y as f32 }))
+    }
     fn tool_mirrors(&self) -> bool {
+        use LayerCanvasTool as Tool;
         match self.layer_interaction.tool {
-            LayerCanvasTool::Paint => self.editing_vector_layer().is_none() && self.engine.configured_brush().execution.mirrors(),
-            LayerCanvasTool::LassoFill | LayerCanvasTool::Figure { .. } => self.vector_figure_layer().is_none(),
+            Tool::Paint => self.engine.configured_brush().execution.mirrors(),
+            Tool::LassoFill | Tool::Figure { .. } | Tool::Region { .. } | Tool::EncloseFill { .. } | Tool::PaintUnfilled { .. } | Tool::Select => true,
+            Tool::Selection { kind } => kind != SelectionTool::Tonal,
             _ => false,
         }
+    }
+    fn guide_leads(&self, ruler: &Ruler) -> bool {
+        ruler.geometry.kind() != RulerKind::Symmetry || self.engine.document().symmetry_guide().is_none_or(|leader| leader.id == ruler.id)
     }
     fn guide_works(&self, ruler: &Ruler) -> bool {
         use LayerCanvasTool as Tool;
         let symmetry = ruler.geometry.kind() == RulerKind::Symmetry;
-        !ruler.paused && match self.layer_interaction.tool {
+        !ruler.paused && self.engine.document().ruler_reaches_active_layer(ruler) && self.guide_leads(ruler) && match self.layer_interaction.tool {
             Tool::Transform => self.operation.snapping && !symmetry,
             Tool::Move if !symmetry => self.operation.snapping,
             Tool::Move | Tool::Ruler { .. } | Tool::Hand | Tool::Zoom | Tool::RotateView | Tool::PickVisible | Tool::PickLayer => self.rulers.snapping,
             tool => self.rulers.snapping && if symmetry { self.tool_mirrors() } else { tool == Tool::Paint },
         }
     }
+    fn guide_rest(&self, ruler: &Ruler, sole: bool) -> Option<std::sync::Arc<str>> {
+        if self.guide_works(ruler) { return None; }
+        let l = self.localization();
+        if ruler.paused { return Some(l.text(MessageId::TOOL_RULER_PAUSED)); }
+        let doc = self.engine.document();
+        if doc.ruler_reaches_active_layer(ruler) { return self.guide_leads(ruler).then(|| l.text(MessageId::TOOL_RULER_SNAP_OFF)); }
+        let layer = doc.scene().occurrence(doc.artwork.occurrences.resolve(ruler.layer?)?)?;
+        if !sole { return Some(layer.name.as_ref().into()); }
+        let mut args = localization::FluentArgs::new();
+        args.set("layer", layer.name.as_ref());
+        Some(l.format(MessageId::TOOL_RULER_ONLY_ON, &args).into())
+    }
     pub(super) fn snapping_rulers(&self) -> impl Iterator<Item = Ruler> + '_ {
-        self.engine.document().rulers().filter(|ruler| self.rulers.visible && !ruler.paused)
+        self.engine.document().working_rulers().filter(|_| self.rulers.visible)
     }
     pub(super) fn ruler_controls(&self) -> Vec<ToolSetting> {
-        let Some(geometry) = self.selected_ruler().map(|r| r.geometry) else { return Vec::new() };
+        let geometry = self.selected_ruler().map(|r| r.geometry);
         let l = self.localization();
         let setting = |id, label_id, numeric, value| ToolSetting {
             preview: false, id, label: l.text(label_id), label_id, group_id: "", group: std::sync::Arc::from(""), numeric, value, details: Default::default(),
         };
-        let sections = geometry.symmetry().map(|guide| {
+        let sections = geometry.and_then(|g| g.symmetry()).map(|guide| {
             let step = if guide.mode == SymmetryMode::Mirror { 2. } else { 1. };
             setting("ruler_sections", MessageId::TOOL_CONTROL_RULER_SECTIONS, NumericControl::number(2., f64::from(layer_core::MAX_SYMMETRY_SECTIONS), step, 0), f32::from(guide.sections))
         });
-        let angle = shown_angle(geometry).map(|angle| {
-            setting("ruler_angle", MessageId::TOOL_CONTROL_TRANSFORM_ANGLE, NumericControl::degrees(0., angle_range(geometry).into()), angle)
+        let angle = geometry.and_then(|g| Some((angle_range(g), shown_angle(g)?))).map(|(range, angle)| {
+            setting("ruler_angle", MessageId::TOOL_CONTROL_TRANSFORM_ANGLE, NumericControl::degrees(0., range.into()), angle)
         });
-        sections.into_iter().chain(angle).collect()
+        let look = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }).then_some(self.state.settings.guide_look).map(|look| [
+            setting(GUIDE_OPACITY, MessageId::TOOL_SETTING_OPACITY, GuideLook::opacity_control(), look.opacity),
+            setting(GUIDE_THICKNESS, MessageId::BRUSH_SETTINGS_THICKNESS, GuideLook::thickness_control(), look.thickness),
+        ]);
+        sections.into_iter().chain(angle).chain(look.into_iter().flatten()).collect()
+    }
+    pub(super) fn set_guide_look(&mut self, id: &str, value: f32) -> Result<bool, String> {
+        let control = self.ruler_controls().into_iter().find(|c| c.id == id).ok_or("Choose the Ruler tool first")?;
+        control.numeric.validate(value, control.label.as_ref()).map_err(|reason| reason.message(self.localization()))?;
+        let look = &mut self.state.settings.guide_look;
+        *(if id == GUIDE_OPACITY { &mut look.opacity } else { &mut look.thickness }) = value;
+        self.refresh_tools();
+        self.layer_interaction.changed = true;
+        Ok(control.value != value)
     }
     pub(super) fn set_ruler_control(&mut self, id: &str, value: f32, commit: bool) -> Result<(), String> {
         self.require_idle()?;
@@ -327,11 +429,12 @@ impl<B: CanvasRenderer> UiSession<B> {
     }
     pub(super) fn commit_ruler_preview(&mut self, creates: bool) -> Result<bool, String> {
         let Some(preview) = self.rulers.preview.take() else { return Ok(false) };
-        self.edit_rulers(|rulers| match rulers.iter_mut().find(|r| r.id == preview.id) {
-            Some(ruler) => ruler.geometry = preview.geometry,
-            None if creates => rulers.push(preview),
+        let saved = self.engine.document().rulers().find(|r| r.id == preview.id);
+        match saved {
+            Some(saved) => self.put_ruler(Ruler { geometry: preview.geometry, ..saved })?,
+            None if creates => self.put_ruler(preview)?,
             None => {}
-        })?;
+        }
         Ok(true)
     }
     pub(super) fn cancel_ruler_preview(&mut self) -> bool {
@@ -357,27 +460,69 @@ impl<B: CanvasRenderer> UiSession<B> {
         if preview || selected { self.refresh_tools(); }
     }
     pub(super) fn ruler_options(&self) -> Vec<ToolOption> {
-        let saved = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }).then(|| self.saved_guides()).flatten();
-        saved.into_iter().chain(self.symmetry_modes()).collect()
+        let ruler = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. });
+        let saved = ruler.then(|| self.saved_guides()).flatten();
+        saved.into_iter().chain(self.symmetry_modes()).chain(self.guide_layers()).chain(ruler.then(|| self.guide_colors())).collect()
+    }
+    pub(super) fn guide_layers(&self) -> Option<ToolOption> {
+        let chosen = self.selected_ruler()?.layer;
+        let l = self.localization();
+        let doc = self.engine.document();
+        let scene = doc.scene();
+        let active = doc.working.occurrence;
+        let folder = active.and_then(|at| scene.parent(at));
+        let item = |label: std::sync::Arc<str>, icon, layer: Option<PortableId>, enabled| ToolSetItem {
+            enabled, disabled_reason: None, tooltip: None, label, icon, selected: enabled && layer == chosen,
+            action: UiAction::Ruler { action: RulerAction::Layer { layer } }, tap_action: None, preview: None, changed: false,
+        };
+        let named = |at| {
+            let occurrence = scene.occurrence(at)?;
+            let group = occurrence.kind() == layer_core::LayerKind::Group;
+            let (kind, icon) = if group { (MessageId::RESOURCES_LAYER_TYPE_GROUP, "layer-group") } else { (MessageId::RESOURCES_FILTER_SCOPE_LAYER, "layers") };
+            Some(item(format!("{} · {}", l.text(kind), occurrence.name).into(), icon, doc.artwork.occurrences.id(at), true))
+        };
+        let elsewhere = chosen.and_then(|layer| doc.artwork.occurrences.resolve(layer)).filter(|at| Some(*at) != active && Some(*at) != folder);
+        let group = folder.and_then(named).unwrap_or_else(|| item(l.text(MessageId::RESOURCES_LAYER_TYPE_GROUP), "layer-group", None, false));
+        let items = std::iter::once(item(l.text(MessageId::RESOURCES_LAYER_ALL_LAYERS), "layers", None, true))
+            .chain(elsewhere.and_then(named)).chain(active.and_then(named)).chain([group]).collect();
+        let before = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }).then_some(GUIDE_OPACITY);
+        Some(guide_choice("ruler-layer", l.text(MessageId::WORKSPACE_PANEL_LAYERS), before, items))
+    }
+    fn guide_colors(&self) -> ToolOption {
+        let l = self.localization();
+        let look = self.state.settings.guide_look;
+        let items = std::iter::once((0, GUIDE_BLUE)).chain(crate::ACCENTS.iter().enumerate().take(crate::ACCENTS.len() - 1).skip(1).map(|(index, &(_, color))| (index, color)))
+            .map(|(index, color)| ToolSetItem {
+                enabled: true, disabled_reason: None, tooltip: None, label: crate::settings::accent_label(index, l).into(), icon: "palette", selected: look.color == color,
+                action: UiAction::Ruler { action: RulerAction::Color { color } }, tap_action: None, preview: None, changed: false,
+            }).collect();
+        ToolOption::Choice {
+            id: GUIDE_COLOR, label: l.text(MessageId::BRUSH_SETTINGS_SECTION_COLOR), segmented: false, labeled: false,
+            columns: None, beside: None, before: Some(GUIDE_OPACITY), heading: Some(l.text(MessageId::SETTINGS_PAGE_APPEARANCE)), reset: Some(crate::ChoiceReset::Item(0)), items,
+        }
     }
     pub(super) fn saved_guides(&self) -> Option<ToolOption> {
-        let selected = self.selected_ruler().map(|r| r.id);
-        let mut counts = std::collections::HashMap::new();
+        let selected = self.selected_ruler();
+        let resting = selected.is_some_and(|ruler| ruler.paused || !self.engine.document().ruler_reaches_active_layer(&ruler));
+        let sole = selected.is_some() && self.engine.document().rulers().count() == 1;
+        let of_kind = |kind| self.engine.document().rulers().filter(move |ruler| ruler.geometry.kind() == kind);
         let items: Vec<_> = self.engine.document().rulers().map(|ruler| {
             let variant = ToolVariant::Ruler { kind: ruler.geometry.kind() };
-            let count = counts.entry(variant).and_modify(|n| *n += 1).or_insert(1);
             let name = variant.label(self.localization());
+            let place = of_kind(ruler.geometry.kind()).take_while(|other| other.id != ruler.id).count() + 1;
+            let name = if of_kind(ruler.geometry.kind()).nth(1).is_none() { name.to_string() } else { format!("{name} {place}") };
             ToolSetItem {
                 enabled: true, disabled_reason: None, tooltip: None, icon: variant.icon(),
-                label: if *count == 1 { name.into() } else { format!("{name} {count}").into() },
+                label: match self.guide_rest(&ruler, sole) {
+                    Some(rest) if sole => rest,
+                    Some(rest) => format!("{rest} · {name}").into(),
+                    None => name.into(),
+                },
                 action: UiAction::Ruler { action: RulerAction::Select { guide: ruler.id } },
-                tap_action: None, selected: selected == Some(ruler.id), preview: None, changed: false,
+                tap_action: None, selected: selected.is_some_and(|r| r.id == ruler.id), preview: None, changed: false,
             }
         }).collect();
-        (items.len() > usize::from(selected.is_some())).then(|| ToolOption::Choice {
-            id: "ruler-guide", label: self.localization().text(MessageId::TOOL_CONTROL_RULER_GUIDE), segmented: false, labeled: false,
-            columns: None, beside: None, before: None, heading: None, reset: None, items,
-        })
+        (items.len() > usize::from(selected.is_some() && !resting)).then(|| guide_choice("ruler-guide", self.localization().text(MessageId::TOOL_CONTROL_RULER_GUIDE), None, items))
     }
     pub(super) fn symmetry_label(&self, mode: SymmetryMode, sections: u8) -> std::sync::Arc<str> {
         let label = match mode { SymmetryMode::Mirror => MessageId::TOOL_SYMMETRY_MIRROR, SymmetryMode::Rotate => MessageId::TOOL_SYMMETRY_ROTATE };
@@ -518,6 +663,11 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         Ok(true)
     }
+    fn logical_work_area(&self) -> Rect {
+        let [x, y, width, height] = self.state.camera.work_area;
+        let scale = self.logical_viewport.map_or(1., |v| v[0] / self.state.camera.viewport[0] as f32);
+        Rect { min: Point { x: x * scale, y: y * scale }, max: Point { x: (x + width) * scale, y: (y + height) * scale } }
+    }
     fn ruler_unit(&self) -> f32 { self.ruler_reach() / HIT_DISTANCE }
     pub(super) fn update_ruler_preview(&mut self) -> bool {
         let (exact, unit, page) = (self.interaction.modifiers.shift, self.ruler_unit(), self.page_size());
@@ -538,23 +688,35 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         let map = self.document_to_logical();
         let bounds = self.page_bounds();
-        let mut line = |from, to, color: [u8; 3]| segments.push(CursorSegment::guide(from, to, color, 1., 1.));
+        let look = self.state.settings.guide_look;
+        let mark = |from, to, color: HexColor, opacity| CursorSegment::guide(from, to, color.0, opacity, look.thickness);
+        let line = |from, to, color| mark(from, to, color, look.opacity);
         let editing = self.guide_bar_tool();
         let preview = self.rulers.preview;
-        let rulers: Vec<_> = self.engine.document().rulers().filter(|r| preview.is_none_or(|p| p.id != r.id)).chain(preview).collect();
+        let mut rulers: Vec<_> = self.engine.document().rulers().filter(|r| preview.is_none_or(|p| p.id != r.id)).chain(preview).collect();
+        rulers.sort_by_key(|ruler| self.guide_works(ruler));
+        let shade = |ruler: &Ruler| if self.guide_works(ruler) { look.color } else { GUIDE_GRAY };
         for ruler in &rulers {
-            let color = if self.guide_works(ruler) { GUIDE_BLUE } else { GUIDE_GRAY };
+            let color = shade(ruler);
             for [from, to] in guide_lines(ruler.geometry, bounds, center_gap(self.ruler_unit())) {
-                line(map(from), map(to), color);
+                segments.push(line(map(from), map(to), color));
             }
             if let RulerGeometry::Radial { center } = ruler.geometry && !editing {
                 let [x, y] = map(center);
-                line([x - RADIAL_MARK, y], [x + RADIAL_MARK, y], color);
-                line([x, y - RADIAL_MARK], [x, y + RADIAL_MARK], color);
+                segments.push(line([x - RADIAL_MARK, y], [x + RADIAL_MARK, y], color));
+                segments.push(line([x, y - RADIAL_MARK], [x, y + RADIAL_MARK], color));
+            }
+        }
+        let repeating = self.working_symmetry().is_some();
+        if let Some(guide) = rulers.iter().find(|r| if editing { self.rulers.selected == Some(r.id) } else { repeating && r.geometry.kind() == RulerKind::Symmetry && self.guide_works(r) }) {
+            let shown = if let RulerGeometry::Radial { center } = guide.geometry { vec![[center; 2]] } else { guide_lines(guide.geometry, bounds, 0.) };
+            let lines: Vec<_> = shown.into_iter().map(|line| line.map(|p| { let [x, y] = map(p); Point { x, y } })).collect();
+            if let Some(away) = away_mark(&lines, self.logical_work_area(), || self.canvas_covers()) {
+                for [from, to] in away { segments.push(mark([from.x, from.y], [to.x, to.y], shade(guide), look.opacity.max(AWAY_OPACITY))); }
             }
         }
         if let Some([from, to]) = self.engine.active_ruler_constraint().and_then(|snap| snap.clipped(bounds)) {
-            line(map(from), map(to), GUIDE_BLUE);
+            segments.push(line(map(from), map(to), look.color));
         }
         for ruler in rulers.iter().filter(|_| editing) {
             let selected = self.rulers.selected == Some(ruler.id);
@@ -566,6 +728,35 @@ impl<B: CanvasRenderer> UiSession<B> {
             }
         }
     }
+}
+
+fn away_mark(lines: &[[Point; 2]], view: Rect, covers: impl FnOnce() -> Vec<Bounds>) -> Option<[[Point; 2]; 2]> {
+    let shows = |&[a, b]: &[Point; 2]| {
+        if (view.min.x..=view.max.x).contains(&a.x) && (view.min.y..=view.max.y).contains(&a.y) { return true; }
+        let mut seen = RulerConstraint { origin: a, direction: None };
+        seen.resolve(b);
+        seen.clipped(view).is_some_and(|[c, d]| {
+            let along = |p: Point| (p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y);
+            along(c).min(along(d)) <= along(b) && along(c).max(along(d)) >= 0.
+        })
+    };
+    if lines.iter().any(shows) { return None; }
+    let middle = Point { x: (view.min.x + view.max.x) * 0.5, y: (view.min.y + view.max.y) * 0.5 };
+    let nearest = lines.iter().map(|&line| nearest_on(line, middle)).min_by(|a, b| apart(*a, middle).total_cmp(&apart(*b, middle)))?;
+    let reach = apart(nearest, middle);
+    let (x, y) = ((nearest.x - middle.x) / reach, (nearest.y - middle.y) / reach);
+    let room = |half: f32, step: f32| (half - AWAY_INSET).max(0.) / step.abs().max(f32::MIN_POSITIVE);
+    let mut out = room((view.max.x - view.min.x) * 0.5, x).min(room((view.max.y - view.min.y) * 0.5, y));
+    let covers = covers();
+    while out > 0. && covers.iter().any(|cover| cover.distance_to([middle.x + x * out, middle.y + y * out]) < AWAY_INSET) {
+        out = (out - AWAY_MARK).max(0.);
+    }
+    let tip = Point { x: middle.x + x * out, y: middle.y + y * out };
+    Some([1., -1.].map(|side| [Point { x: tip.x - (x + y * side) * AWAY_MARK, y: tip.y - (y - x * side) * AWAY_MARK }, tip]))
+}
+
+fn guide_choice(id: &'static str, label: std::sync::Arc<str>, before: Option<&'static str>, items: Vec<ToolSetItem>) -> ToolOption {
+    ToolOption::Choice { id, label, segmented: false, labeled: false, columns: None, beside: None, before, heading: None, reset: None, items }
 }
 
 fn repeating(mut geometry: RulerGeometry, mode: SymmetryMode, sections: u8) -> RulerGeometry {

@@ -1470,6 +1470,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::DeleteRuler => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_DELETE_RULER).to_string(),
                 CommandId::PauseRuler => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_PAUSE_RULER).to_string(),
                 CommandId::CenterRuler => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CENTER_RULER).to_string(),
+                CommandId::NewSymmetryRuler => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_NEW_SYMMETRY_RULER).to_string(),
                 CommandId::AutoSelect => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_AUTO_SELECT).to_string(),
                 CommandId::Fill => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_FILL).to_string(),
                 CommandId::Undo => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_UNDO).to_string(),

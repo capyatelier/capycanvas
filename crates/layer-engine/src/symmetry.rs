@@ -10,13 +10,17 @@ pub(crate) fn placed_copies(style: &DabStyle) -> usize {
 }
 
 pub(crate) fn place(style: &mut DabStyle, contacts: &[Dab], dabs: &mut Vec<Dab>) {
+    place_contacts(style, contacts, dabs);
+    if let Some(symmetry) = &mut style.symmetry { symmetry.placed = true; }
+}
+
+pub(crate) fn place_contacts(style: &DabStyle, contacts: &[Dab], dabs: &mut Vec<Dab>) {
     for contact in contacts {
         dabs.extend(style.placements(*contact).enumerate().map(|(copy, mut dab)| {
             if dab.preview_tag() != DabPreview::Shared { dab.texture_sign[1] = copy as f32; }
             dab
         }));
     }
-    if let Some(symmetry) = &mut style.symmetry { symmetry.placed = true; }
 }
 
 pub(crate) fn place_copies(batches: &mut [DabBatch], dabs: &mut Vec<Dab>) {

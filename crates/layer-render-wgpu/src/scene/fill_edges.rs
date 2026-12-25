@@ -24,6 +24,7 @@ pub(super) struct Capture {
     previous:Option<[u32;2]>,
     top_columns:std::collections::BTreeSet<u32>,
     columns:std::collections::BTreeSet<u32>,
+    preview:bool,
     complete:bool,
 }
 pub(super) struct Precision {params:wgpu::Buffer}
@@ -88,7 +89,7 @@ impl Capture {
             line_seeds:create_color_target(&r.device,[1,lines.max(1) as u32],"fill line seeds").0,external:Vec::new(),
             top:create_color_target(&r.device,[extent[0].min(border_row(r)),extent[0].div_ceil(border_row(r))*HALO],"fill original row border").0,
             left:create_color_target(&r.device,[HALO,SIDE],"fill original page border").0,
-            row:None,previous:None,top_columns:Default::default(),columns:Default::default(),complete:true}
+            row:None,previous:None,top_columns:Default::default(),columns:Default::default(),preview:false,complete:true}
     }
     fn preserve(&mut self,r:&WgpuRasterizer,coordinate:[u32;2],crop:PixelRect,extent:[u32;2],encoder:&mut submission::CommandEncoder) {
         if self.row!=Some(coordinate[1]) {
@@ -188,10 +189,16 @@ impl LineCapture<'_> {
 }
 
 impl Scene {
-    fn fill_target(&mut self,r:&mut WgpuRasterizer,target:SourceTarget,region:PixelRect,texture:&Texture,encoder:&mut submission::CommandEncoder)->Result<bool,GpuRasterError> {
+    fn fill_target(&mut self,r:&mut WgpuRasterizer,target:SourceTarget,preview:bool,region:PixelRect,texture:&Texture,encoder:&mut submission::CommandEncoder)->Result<bool,GpuRasterError> {
         let mut tiles=Vec::new();let mut leases=Vec::new();let mut complete=true;
         for coordinate in page_coordinates(region) {
-            let tile=r.raw_layer_tile(target,coordinate,crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh,encoder)?.map(|tile|tile.take(&mut complete));
+            let drawn=if preview {
+                let version=r.preview_expected(target,RasterPlane::Color,coordinate,PreviewStage::Final)?;let receipt=encoder.submission();
+                r.preview_pages_for(target).iter().find(|page|page.coordinate==coordinate).and_then(|page|page.active().read(version,Some(&receipt)))
+                    .map(|read|source_access::Sampled::new(source_access::RawTile {texture:read.value().texture.clone().into(),view:read.value().view.clone()},read.complete()))
+            }else {None};
+            let tile=match drawn {Some(tile)=>Some(tile),None=>r.raw_layer_tile(target,coordinate,crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh,encoder)?}
+                .map(|tile|tile.take(&mut complete));
             if let Some(tile)=&tile {leases.extend(r.source_tiles.borrow().lease(&tile.view));}
             tiles.push((coordinate,tile));
         }
@@ -206,13 +213,14 @@ impl Scene {
         }
         Ok(complete)
     }
-    pub(super) fn prepare_fill_edges(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,edges:&layer_core::FillEdges,operation:&layer_core::RasterOperation,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
+    pub(super) fn prepare_fill_edges(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,operation:&layer_core::RasterOperation,preview:bool,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
+        let RasterOperationKind::Fill {edges:Some(edges),..}=&operation.kind else {return Ok(());};
         let extent=packet.scene.target_extent(target);let offset=packet.scene.target_offset(target);
         let mut capture=self.fill_capture.take().unwrap_or_else(||Box::new(Capture::new(r,extent,edges.lines.len())));
         capture.external=external(edges,packet,r.fill_preview.as_ref());
         let prepared=r.fill_edges_preflight.as_ref().filter(|state|state.complete).and_then(|state|state.input(target,edges,&capture.external,extent,offset).map(|input|state.line_seeds[input].clone()));
         let region=seed_rect(edges.position,extent);
-        capture.complete=true;
+        (capture.preview,capture.complete)=(preview,true);
         let result=(|| {
             for (index,line) in edges.lines.iter().enumerate() {
                 if capture.external[index] && let Some(prepared)=&prepared {
@@ -222,7 +230,7 @@ impl Scene {
                     copy(encoder,&capture.seed.0,&capture.line_seeds,[0;2],[0,index as u32],[1;2]);
                 }
             }
-            capture.complete&=self.fill_target(r,target,region,&capture.seed,encoder)?;
+            capture.complete&=self.fill_target(r,target,preview,region,&capture.seed,encoder)?;
             capture.mask=coverage(r,operation.coverage.selection.as_ref(),extent,encoder)?;
             capture.precision=Some(Precision::new(r,Some((edges,target))));
             Ok(())
@@ -238,7 +246,7 @@ impl Scene {
         let mut capture=self.fill_capture.take().unwrap();
         let crop=page_rect(coordinate).expand(HALO,extent);
         let result=(|| {
-            capture.complete&=self.fill_target(r,target,crop,&capture.color,encoder)?;
+            capture.complete&=self.fill_target(r,target,capture.preview,crop,&capture.color,encoder)?;
             capture.preserve(r,coordinate,crop,extent,encoder);
             if !band_intersects(operation,coordinate,extent,0) {return Ok(None);}
             encoder.copy_texture_to_texture(capture.seed.0.as_image_copy(),wgpu::TexelCopyTextureInfo {texture:&capture.color.0,
@@ -297,8 +305,8 @@ impl FillEdgesPreflight {
         matches!(&self.wait,crate::frame_demand::UnitWait::Input(crate::frame_demand::Producer::Gpu(prefix),_) if prefix.pending())
     }
     pub(crate) fn serves(&self,fill:&layer_render::FillPreview)->bool {
-        matches!(&fill.operation.kind,RasterOperationKind::Fill {edges:Some(edges),..} if self.inputs.iter().any(|input|input.target==fill.target
-            && matches!(&input.operation.kind,RasterOperationKind::Fill {edges:Some(stored),..} if same_edges(stored,edges))))
+        fill.operations.iter().all(|operation|matches!(&operation.kind,RasterOperationKind::Fill {edges:Some(edges),..} if self.inputs.iter().any(|input|input.target==fill.target
+            && matches!(&input.operation.kind,RasterOperationKind::Fill {edges:Some(stored),..} if same_edges(stored,edges)))))
     }
     fn admit(&mut self,r:&mut WgpuRasterizer)->Result<(),GpuRasterError> {
         let Some((bytes,scratch))=self.unadmitted else {return Ok(());};
@@ -355,7 +363,7 @@ impl WgpuRasterizer {
         let requested:Vec<_>=packet.dab_batches.iter().filter_map(|batch| {
             let DabBatchKind::RasterOperation(index)=batch.kind else {return None;};
             Some((batch.target,packet.scene.operations(batch.target)?.get(index as usize)?,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)),true))
-        }).chain(self.fill_preview.iter().map(|fill|(fill.target,&fill.operation,pixel_rect(fill.operation.bounds(packet.scene.target_extent(fill.target)),packet.scene.target_extent(fill.target)),false)))
+        }).chain(self.fill_preview.iter().flat_map(|fill|fill.operations.iter().map(|operation|(fill.target,operation,pixel_rect(operation.bounds(packet.scene.target_extent(fill.target)),packet.scene.target_extent(fill.target)),false))))
             .filter_map(|(target,operation,damage,committed)| {
                 let RasterOperationKind::Fill {edges:Some(edges),underfill:Some(_),..}=&operation.kind else {return None;};
                 Some((target,operation,damage,external(edges,packet,self.fill_preview.as_ref()),committed))
@@ -480,7 +488,7 @@ mod tests {
             let (mut document,target,operation)=fixture();let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
             submit_ready(&mut r,FramePacket {reset_layers:true,..packet(document.scene(),[384;2])}).unwrap();
             let retained=if preview {
-                r.set_fill_preview(Some(layer_render::FillPreview {transaction:42,revision:0,target,operation:operation.clone()}));
+                r.set_fill_preview(Some(layer_render::FillPreview {transaction:42,revision:0,target,operations:vec![operation.clone()]}));
                 submit_ready(&mut r,packet(document.scene(),[384;2])).unwrap();
                 let state=r.fill_edges_preflight.as_ref().unwrap();assert!(!state.pending());assert!(!state.pages.is_empty());
                 Some((state.line_seeds.clone(),state.steps.len(),state.next))
@@ -500,10 +508,10 @@ mod tests {
     fn equal_preview_key_with_a_different_reference_snapshot_rebuilds_captures() {
         let (document,target,operation)=fixture();let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         submit_ready(&mut r,FramePacket {reset_layers:true,..packet(document.scene(),[384;2])}).unwrap();
-        let mut preview=layer_render::FillPreview {transaction:42,revision:0,target,operation};
+        let mut preview=layer_render::FillPreview {transaction:42,revision:0,target,operations:vec![operation]};
         r.set_fill_preview(Some(preview.clone()));submit_ready(&mut r,packet(document.scene(),[384;2])).unwrap();
         let seeds=r.fill_edges_preflight.as_ref().unwrap().line_seeds.clone();let pixels=r.readback_srgb_rgba8().unwrap();
-        let RasterOperationKind::Fill {edges:Some(edges),..}=&mut preview.operation.kind else {unreachable!()};
+        let RasterOperationKind::Fill {edges:Some(edges),..}=&mut preview.operations[0].kind else {unreachable!()};
         let old=edges.lines[0].snapshot.clone();edges.lines[0].snapshot=Arc::new((*old).clone());
         assert_eq!(old,edges.lines[0].snapshot);assert!(!Arc::ptr_eq(&old,&edges.lines[0].snapshot));
         r.set_fill_preview(Some(preview));submit_ready(&mut r,packet(document.scene(),[384;2])).unwrap();
@@ -559,7 +567,7 @@ mod tests {
         let budget=r.factory.memory_budget().clone();budget.set_ram_override(Some(384<<20));
         r.publish_memory();budget.flush_reports();r.refresh_memory_limits();
         let pressure=budget.admit_import(budget.import_headroom_bytes()).unwrap();r.refresh_memory_limits();
-        let preview=layer_render::FillPreview {transaction:42,revision:0,target,operation};
+        let preview=layer_render::FillPreview {transaction:42,revision:0,target,operations:vec![operation]};
         r.set_fill_preview(Some(preview.clone()));
         let asleep=|r:&WgpuRasterizer|!r.outstanding_terms().iter().any(|(term,_)|matches!(*term,"fill edges"|"fill preview"));
         crate::test_support::prepare_raster(&mut r,|r|if r.prepare_fill_edges(frame) || asleep(r) {Ok(())}else {Err(GpuRasterError::NotReady)}).unwrap();

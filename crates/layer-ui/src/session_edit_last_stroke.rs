@@ -766,10 +766,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         false
     }
 
+    fn preference_setting(&self, id: &str) -> Option<f32> {
+        let settings = &self.state.settings;
+        match id {
+            "drying_time" => Some(settings.watercolor_drying.seconds()),
+            rulers::GUIDE_OPACITY => Some(settings.guide_look.opacity),
+            rulers::GUIDE_THICKNESS => Some(settings.guide_look.thickness),
+            _ => None,
+        }
+    }
+
     pub(super) fn cancel_active_tool_slider(&mut self) -> bool {
         if self.controls.active_setting.as_ref().is_some_and(|e| {
             matches!(e.kind, SettingEditKind::Setting { brush_preset: None, .. })
-                && e.setting_id != "drying_time"
+                && self.preference_setting(&e.setting_id).is_none()
         }) {
             let _ = self.cancel_active_setting_edit();
             return true;
@@ -923,7 +933,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.finish_live_brush_edit(preset, stored_id, before_value, value.unwrap_or(latest_value), *before_values, engine_gesture_id)
             }
             SettingEditKind::Setting { brush_preset, before_value, .. } => {
-                let is_drying = edit.setting_id == "drying_time";
+                let preference = self.preference_setting(&edit.setting_id);
                 match value {
                     Some(v) => {
                         let is_step = self.is_step_setting(&edit.setting_id);
@@ -934,7 +944,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 return Err(err);
                             }
                         };
-                        if save || (is_drying && self.state.settings.watercolor_drying != WatercolorDrying::timed(before_value)) {
+                        if save || preference.is_some_and(|value| value != before_value) {
                             self.request_settings_save()?;
                             r |= regions::HOST | regions::SETTINGS;
                         }
@@ -953,7 +963,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         Ok(self.changed(regions::BRUSH | regions::DOCUMENT, true))
                     }
                     None => {
-                        if is_drying && self.state.settings.watercolor_drying != WatercolorDrying::timed(before_value) {
+                        if preference.is_some_and(|value| value != before_value) {
                             self.request_settings_save()?;
                             return Ok(self.changed(regions::BRUSH | regions::HOST | regions::SETTINGS, false));
                         }
@@ -997,7 +1007,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 regions::BRUSH
             }
             SettingEditKind::Setting { brush_preset: None, before_value, .. } => {
-                let is_drying = edit.setting_id == "drying_time";
+                let preference = self.preference_setting(&edit.setting_id);
                 if self.is_step_setting(&edit.setting_id) {
                     let _ = self.restore_step_cursor();
                     let mut r = regions::BRUSH | regions::DOCUMENT;
@@ -1007,7 +1017,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     regions::BRUSH | regions::DOCUMENT
                 } else {
                     let _ = self.apply_tool_setting(edit.setting_id, before_value, false);
-                    if is_drying { regions::BRUSH | regions::SETTINGS } else { regions::BRUSH | regions::DOCUMENT }
+                    regions::BRUSH | regions::DOCUMENT | if preference.is_some() { regions::SETTINGS } else { 0 }
                 }
             }
         }

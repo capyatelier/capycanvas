@@ -92,6 +92,7 @@ command-snap-rulers = ดูดติดเส้นนำทาง
 command-delete-ruler = ลบเส้นนำทาง
 command-pause-ruler = พักเส้นนำทาง
 command-center-ruler = จัดกลางหน้า
+command-new-symmetry-ruler = เส้นนำทางสมมาตรใหม่
 command-auto-select = เลือกอัตโนมัติ
 command-fill = เติมสี
 command-undo = เลิกทำ

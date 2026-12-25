@@ -288,7 +288,7 @@ pub use numeric::{
     NumericControl, NumericError, WorkspaceValidationError, NumericKind, NumericMapping, NumericOperation, NumericRequest, NumericSliderSnap, NumericValue,
 };
 pub use session::{Notice, NoticeAction, NoticeActionId, refusal_message};
-pub use session::RulerAction;
+pub use session::{GuideLook, RulerAction};
 pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
@@ -664,6 +664,7 @@ command_ids! {
     DeleteRuler,
     PauseRuler,
     CenterRuler,
+    NewSymmetryRuler,
     AutoSelect,
     Fill,
     Undo,
@@ -1039,6 +1040,7 @@ impl CommandId {
             Self::DeleteRuler => "delete",
             Self::PauseRuler => "pause",
             Self::CenterRuler => "cursor-sight",
+            Self::NewSymmetryRuler => "ruler-symmetry",
             Self::AutoSelect => "auto-select",
             Self::Fill => "fill",
             Self::Undo | Self::UndoWorkspace => "undo",
@@ -1361,6 +1363,7 @@ impl CommandId {
             Self::DeleteRuler => MessageId::COMMAND_DELETE_RULER,
             Self::PauseRuler => MessageId::COMMAND_PAUSE_RULER,
             Self::CenterRuler => MessageId::COMMAND_CENTER_RULER,
+            Self::NewSymmetryRuler => MessageId::COMMAND_NEW_SYMMETRY_RULER,
             Self::AutoSelect => MessageId::COMMAND_AUTO_SELECT,
             Self::Fill => MessageId::COMMAND_FILL,
             Self::Undo => MessageId::COMMAND_UNDO,

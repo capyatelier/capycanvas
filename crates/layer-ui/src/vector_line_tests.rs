@@ -346,7 +346,7 @@ fn vector_line_previews_reach_predicted_samples_without_drawing_them() {
         real = document(&s, e.surface_position);
         predicted_reach = document(&s, predicted.surface_position);
     }
-    let preview = &s.engine.backend().vector_preview.as_ref().expect("the line is previewed").path;
+    let preview = &s.engine.backend().vector_preview.as_ref().expect("the line is previewed").paths[0];
     let shown = [farthest(preview, 0, 1.), farthest(preview, 1, -1.)];
     assert!(shown[0] > real[0] + (predicted_reach[0] - real[0]) * 0.5, "the preview reaches ahead: {shown:?} vs {real:?}..{predicted_reach:?}");
     assert!(shown[1] < real[1] + (predicted_reach[1] - real[1]) * 0.5, "the preview turns with the platform prediction: {shown:?} vs {real:?}..{predicted_reach:?}");
@@ -2931,7 +2931,7 @@ fn raster_reference_vector_target(platform: Platform) -> (UiSession<Recorder>, O
 fn vector_trace_reply(s: &mut UiSession<Recorder>, size: u32) {
     let request = s.renderer_mut().region_requests.last().unwrap().clone();
     let pixels = Arc::new(layer_core::SelectionPixels::bytes([size, size], [0, 0, size, size], vec![u32::MAX; size.div_ceil(4) as usize * size as usize]).unwrap());
-    s.renderer_mut().region_reply = Some(layer_render::RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
         placement: layer_core::Affine::IDENTITY, request_id: request.request_id, pixels });
     s.frame(2_000_000_000, 2_000_000_000).unwrap();
 }
@@ -3064,7 +3064,7 @@ fn a_traced_region_fits_two_hundred_holes_within_one_shared_point_budget() {
             break;
         }
     }
-    s.renderer_mut().region_reply = Some(layer_render::RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
         placement: layer_core::Affine::IDENTITY, request_id: request.request_id, pixels });
     s.frame(2_000_000_000, 2_000_000_000).unwrap();
     assert!(s.region_tools.busy());
@@ -3095,7 +3095,7 @@ fn a_large_antialiased_disc_trace_finishes_within_the_existing_frame_quota() {
         words[y as usize * stride + (x / 4) as usize] |= coverage << (x % 4 * 8);
     }}
     let pixels = Arc::new(layer_core::SelectionPixels::bytes(extent, [0, 0, extent[0], extent[1]], words).unwrap());
-    s.renderer_mut().region_reply = Some(layer_render::RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
         placement: layer_core::Affine::IDENTITY, request_id: request.request_id, pixels });
     s.frame(2_000_000_000, 2_000_000_000).unwrap();
     finish_vector_trace(&mut s);
@@ -4024,12 +4024,12 @@ fn holding_a_vector_pen_stroke_snaps_to_shape_and_edit_shape_swaps_close_fits() 
     }
     let hold_pt = [420. + 130. * (std::f64::consts::TAU * 0.98).cos(), 340. + 120. * (std::f64::consts::TAU * 0.98).sin()];
     s.frame(t + 200_000_000, t + 200_000_000).unwrap();
-    assert!(s.renderer_mut().vector_preview.as_ref().is_some_and(|p| p.path.shape.is_none()), "short pause does not snap yet");
+    assert!(s.renderer_mut().vector_preview.as_ref().is_some_and(|p| p.paths[0].shape.is_none()), "short pause does not snap yet");
 
     t += 550_000_000;
     s.frame(t, t).unwrap();
     let preview = s.renderer_mut().vector_preview.as_ref().expect("snapped shape previews before pen-up");
-    assert!(matches!(preview.path.shape.as_deref().map(|sh| sh.kind), Some(ShapeKind::Ellipse)));
+    assert!(matches!(preview.paths[0].shape.as_deref().map(|sh| sh.kind), Some(ShapeKind::Ellipse)));
 
     let before_undo = s.engine.undo_len();
     send(&mut s, PenPhase::Up, hold_pt, t + 10_000_000);

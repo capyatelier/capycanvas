@@ -686,8 +686,7 @@ impl WgpuRasterizer {
             }
         }
         if let Some(fill)=&self.fill_preview && !fill.target.is_coverage() {
-            let damage=pixel_rect(fill.operation.bounds(packet.scene.target_extent(fill.target)),packet.scene.target_extent(fill.target));
-            for coordinate in page_coordinates(damage) {outputs.insert((fill.target,Output::PreviewColor(coordinate)));}
+            outputs.extend(fill_pages(fill,packet.scene.target_extent(fill.target)).map(|coordinate|(fill.target,Output::PreviewColor(coordinate))));
         }
         for (target,c) in self.destination_pages(packet.dab_batches,plans) {
             outputs.insert((target,Output::Color(c)));
@@ -886,7 +885,7 @@ impl WgpuRasterizer {
             let DabBatchKind::RasterOperation(index)=batch.kind else {return None;};
             let operation=packet.scene.operations(batch.target)?.get(index as usize)?;
             scene::reads_coverage_pages(&operation.kind).then(||(batch.target,index,operation,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)),None))
-        }).chain(settlements.iter().map(|settlement|(settlement.target,u32::MAX-1,settlement.operation(),PixelRect::full(packet.scene.target_extent(settlement.target)),Some(settlement)))).collect();
+        }).chain(settlements.iter().map(|settlement|(settlement.target,layer_masks::SETTLE_COMMAND,settlement.operation(),PixelRect::full(packet.scene.target_extent(settlement.target)),Some(settlement)))).collect();
         if self.snapshot_worker || operations.is_empty() {return true;}
         let Some(mut scene)=self.scene.take() else {return true;};
         let result=self.record_restore_uploads(|r,encoder| {
@@ -1258,8 +1257,8 @@ impl WgpuRasterizer {
         for &(target,c) in &self.wet_plan.required {required.entry(target).or_default().insert(c);}
         if let Some(fill)=&self.fill_preview && !fill.target.is_coverage() {
             let extent=packet.scene.target_extent(fill.target);
-            let bounds=scene::operation_read_bounds(&fill.operation,pixel_rect(fill.operation.bounds(extent),extent),extent);
-            required.entry(fill.target).or_default().extend(page_coordinates(bounds));
+            required.entry(fill.target).or_default().extend(fill.operations.iter()
+                .flat_map(|operation|page_coordinates(scene::operation_read_bounds(operation,pixel_rect(operation.bounds(extent),extent),extent))));
         }
         let originals=liquify::Liquify::required_sources(self,packet,plans,&mut required);
         if !originals.staged.is_empty() {return Some(self.rebuild_originals(packet,originals));}

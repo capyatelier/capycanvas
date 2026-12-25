@@ -1261,7 +1261,7 @@ mod tests {
         let compiler=&renderer.startup.as_ref().unwrap().compiler;
         compiler.enqueue(DOCUMENT,move||{let _=entered.send(());let _=held.recv();Ok(())});
         entry.recv_timeout(Duration::from_secs(5)).unwrap();
-        let request=RegionRequest {fill_areas:None,colour_mode:Default::default(),fill:Some(Default::default()),reference_count:None,paper:None,
+        let request=RegionRequest {trail:None,fill_areas:None,colour_mode:Default::default(),fill:Some(Default::default()),reference_count:None,paper:None,
             enclosure:None,contiguous:true,selection:None,request_id:1,source:RegionSource::Composite,position:[0;2],tolerance:0.,refinement:Default::default(),limit:None};
         let accepted=renderer.request_region(RegionTask::Fill {request,target,position:layer_core::Point{x:0.,y:0.}});
         let [opaque,fill,scalar]=renderer.scene_pipelines.fill_pipelines(&renderer.device);

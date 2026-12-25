@@ -4,7 +4,8 @@ use crate::localization::{Localizer, MessageId};
 use super::*;
 use layer_core::{Point, Selection, authored::{OccurrenceHandle,SceneScope,SourceTarget}};
 use layer_render::{RegionRequest,RegionTask,RegionOutput};
-use layer_core::authored::vector::{ContourTrace, PathGeometry, Style, Subpath};
+use layer_core::authored::vector::{ContourTrace, PathGeometry, Style, Subpath, VectorObject, contour_owners};
+use std::collections::BTreeMap;
 #[path="fill_gesture.rs"]
 mod gesture;
 pub use gesture::{FillGestureView,FillPillView};
@@ -55,15 +56,17 @@ struct Target {
     layer: Option<OccurrenceHandle>,
     source: Option<SourceTarget>,
     owner: u64,
+    repeats: Option<RegionRequest>,
     purpose: Purpose,
 }
 struct TraceJob {
     target:Target,
     marching:Option<ContourTrace>,
-    contours:std::collections::VecDeque<Vec<[f64;2]>>,
-    fitting:Option<(layer_engine::PolylineFit,usize)>,
-    subpaths:Vec<Subpath>,
+    contours:std::collections::VecDeque<(usize,Vec<[f64;2]>)>,
+    fitting:Option<(layer_engine::PolylineFit,usize,usize)>,
+    areas:BTreeMap<usize,Vec<Subpath>>,
 }
+struct VectorTrace {source:layer_render::RegionSource,points:Vec<[f64;2]>,filled:Option<VectorObject>}
 impl Target {
     fn current(&self,doc:&layer_core::Document)->bool {
         doc.owner==self.owner && doc.revision==self.revision && doc.working.occurrence==self.layer && doc.working.target==self.source
@@ -72,9 +75,12 @@ impl Target {
 #[derive(Clone, Copy)]
 enum Lines { Tap, Enclosure, Flats }
 
+pub(super) fn repeated_taps(symmetry:Option<layer_core::Symmetry>,point:Point)->Vec<[[f32;2];2]> {
+    symmetry.into_iter().flat_map(layer_core::Symmetry::copies).map(|copy|{let p=copy.point(point);[[p.x,p.y];2]}).collect()
+}
 enum Purpose {
     FlatAreas,
-    Trace {layer:OccurrenceHandle,style:std::sync::Arc<Style>,at_back:bool},
+    Trace {layer:OccurrenceHandle,style:std::sync::Arc<Style>,at_back:bool,seeds:Vec<[f64;2]>,filled:Option<VectorObject>},
     Region {
         operation: Option<layer_core::RasterOperationKind>,
         color: Option<layer_core::color::RgbColor>,
@@ -259,6 +265,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     pub(super) fn region_pen(&mut self, event: PenEvent) {
+        if event.phase==PenPhase::Down {self.layer_interaction.symmetry=self.working_symmetry();}
         if self.fill_pen(event) {return;}
         match event.phase {
             PenPhase::Down => {
@@ -313,7 +320,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let paper=doc.nearest_paper_binding(target);
         let Some(source)=self.region_source(source,None,target,Lines::Flats) else{return Ok(());};
         let reach=self.region_tools.gap_reach.or_else(||(!self.region_tools.refinement.close_gaps).then_some(0)).unwrap_or(16);
-        let request=RegionRequest {fill_areas:Some(FillAreas::TransparentOrWhite),colour_mode:Default::default(),
+        let request=RegionRequest {trail:None,fill_areas:Some(FillAreas::TransparentOrWhite),colour_mode:Default::default(),
             fill:Some(layer_render::RegionFillQuery {reach:Some(reach),..Default::default()}),reference_count,paper,
             enclosure:None,contiguous:false,selection:None,request_id:0,source,position:[0;2],tolerance:self.region_tools.tolerance,
             refinement:layer_render::RegionRefinement {close_gaps:reach>0,edges:layer_render::RegionEdges::LineMiddle,smooth_edges:false},limit:None};
@@ -351,15 +358,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|line|!line.path.hidden && line.path.style.strokes().next().is_some()).collect();
         (raster,lines)
     }
-    fn insert_vector_fills(&mut self,layer:OccurrenceHandle,geometries:Vec<PathGeometry>,style:std::sync::Arc<Style>,at_back:bool)->Result<(),String> {
-        if geometries.is_empty() {return Ok(());}
+    fn insert_vector_fills(&mut self,layer:OccurrenceHandle,filled:Option<VectorObject>,geometries:Vec<PathGeometry>,style:std::sync::Arc<Style>,at_back:bool)->Result<(),String> {
+        if geometries.is_empty() && filled.is_none() {return Ok(());}
         let doc=self.engine.document();
-        let original=doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
+        let original=match filled {Some(filled)=>filled,None=>doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone()};
         let object=self.vector_fill_object(layer,original,geometries,style,at_back)?;
         let edit=doc.vector_object_edit(layer,object).map_err(|e|e.to_string())?;
         self.layer_edit(edit)
     }
-    fn vector_fill_object(&self,layer:OccurrenceHandle,mut object:layer_core::authored::vector::VectorObject,geometries:Vec<PathGeometry>,style:std::sync::Arc<Style>,at_back:bool)->Result<layer_core::authored::vector::VectorObject,String> {
+    fn vector_fill_object(&self,layer:OccurrenceHandle,mut object:VectorObject,geometries:Vec<PathGeometry>,style:std::sync::Arc<Style>,at_back:bool)->Result<VectorObject,String> {
         use layer_core::authored::vector::{FillRule,PathItem,Record};
         let doc=self.engine.document();
         if doc.is_locked(layer) {return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string());}
@@ -389,33 +396,34 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let b=path.geometry.hull();[b[0]+ox,b[1]+oy,b[2]+ox,b[3]+oy].into_iter().zip(hull).all(|(a,b)|(a-b).abs()<=0.5)
             })
         }).map(|face|face.geometry).collect();
-        self.insert_vector_fills(layer,geometries,style,false)?;Ok(true)
+        self.insert_vector_fills(layer,None,geometries,style,false)?;Ok(true)
     }
     fn advance_vector_trace(&mut self)->Result<u32,String> {
         let Some(mut job)=self.region_tools.trace.take() else{return Ok(0);};
         if !job.target.current(self.engine.document()) {self.abandon_region();return Ok(0);}
         if let Some(trace)=&mut job.marching {
-            if let Some(contours)=trace.advance(262_144) {job.contours=contours.into();job.marching=None;}
+            if let Some(contours)=trace.advance(262_144) {
+                let Purpose::Trace {seeds,..}=&job.target.purpose else{return Err("Unexpected region result".into());};
+                job.contours=contour_owners(&contours,seeds).into_iter().zip(contours).collect();job.marching=None;
+            }
             self.region_tools.trace=Some(job);return Ok(0);
         }
         let mut budget=20_000;
         while budget>0 {
             if job.fitting.is_none() {
-                let Some(points)=job.contours.pop_front() else{break;};
-                let count=points.len();job.fitting=Some((layer_engine::PolylineFit::new(points,0.25,true),count));
+                let Some((owner,points))=job.contours.pop_front() else{break;};
+                let count=points.len();job.fitting=Some((layer_engine::PolylineFit::new(points,0.25,true),count,owner));
             }
-            let (fit,count)=job.fitting.as_mut().unwrap();
+            let (fit,count,owner)=job.fitting.as_mut().unwrap();
             if !fit.advance(budget) {self.region_tools.trace=Some(job);return Ok(0);}
             budget=budget.saturating_sub(*count);
-            if let Some(path)=fit.take() {job.subpaths.push(path);}
+            if let Some(path)=fit.take() {job.areas.entry(*owner).or_default().push(path);}
             job.fitting=None;
         }
         if !job.contours.is_empty() {self.region_tools.trace=Some(job);return Ok(0);}
-        if !job.subpaths.is_empty() && let Purpose::Trace {layer,style,at_back}=job.target.purpose {
-            let geometry=PathGeometry::new(job.subpaths).map_err(str::to_string)?;
-            self.insert_vector_fills(layer,vec![geometry],style,at_back)?;return Ok(regions::DOCUMENT);
-        }
-        Ok(0)
+        let Purpose::Trace {layer,style,at_back,filled,..}=job.target.purpose else{return Ok(0);};
+        let geometries=job.areas.into_values().map(PathGeometry::new).collect::<Result<_,_>>().map_err(str::to_string)?;
+        self.insert_vector_fills(layer,filled,geometries,style,at_back)?;Ok(regions::DOCUMENT)
     }
     fn vector_fill_hit<'a>(&self,object:&'a layer_core::authored::vector::VectorObject,local:[f64;2],lines_from:RegionSource)->Option<(layer_core::authored::vector::Position,&'a layer_core::authored::vector::PathItem)> {
         use layer_core::authored::vector::PaintEntry;
@@ -431,31 +439,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         if doc.is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
         let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
         let [ox, oy] = doc.scene().occurrence_offset64(layer);
-        let local = [f64::from(point.x) - ox, f64::from(point.y) - oy];
         let fill = if self.state.colors.transparent() { None } else {
             self.vector_figure_style(FigurePaint::Fill, layer_core::authored::vector::Cap::Butt, layer_core::authored::vector::Join::Miter)?.entries.first().cloned()
         };
-        let found = self.vector_fill_hit(object,local,lines_from).map(|(position, path)| {
+        let (mut changes, mut open) = (BTreeMap::new(), Vec::new());
+        for [x, y] in self.fill_points(self.layer_interaction.symmetry, [point.x.into(), point.y.into()]) {
+            let Some((position, path)) = self.vector_fill_hit(object, [x - ox, y - oy], lines_from) else { open.push([x, y]); continue };
             let paints=path.style.entries.iter().filter_map(|entry|match entry {PaintEntry::Fill(fill)=>Some(&fill.paint),_=>None}).collect::<Vec<_>>();
             let everywhere=self.region_tools.scope==FillScope::Everywhere && !paints.is_empty();
-            let changes=object.paths().filter(|(at,candidate)|*at==position || everywhere && candidate.style.entries.iter()
+            changes.extend(object.paths().filter(|(at,candidate)|*at==position || everywhere && candidate.style.entries.iter()
                 .filter_map(|entry|match entry {PaintEntry::Fill(fill)=>Some(&fill.paint),_=>None}).eq(paints.iter().copied())).filter_map(|(at,candidate)| {
                 let mut entries:Vec<_>=candidate.style.entries.iter().filter(|entry|!matches!(entry,PaintEntry::Fill(_))).cloned().collect();
                 if let Some(fill)=fill.clone() {entries.insert(0,fill);}
                 (*candidate.style.entries!=entries[..]).then(||(at,(!entries.is_empty()).then(||Record::Path(candidate.with_style(std::sync::Arc::new(Style::new(entries)))))))
-            }).collect::<Vec<_>>();
-            (!changes.is_empty()).then(||doc.vector_object_edit(layer,object.replace(changes)).map_err(|e|e.to_string())).transpose()
-        }).transpose()?;
-        if let Some(edit) = found { return edit.map_or(Ok(()), |edit| self.layer_edit(edit)); }
-        if self.state.colors.transparent() { return Ok(()); }
-        let (raster,lines)=self.vector_line_sources(layer,lines_from);
-        if let Some(face)=layer_core::authored::vector::vector_face(&lines,[f64::from(point.x),f64::from(point.y)],
-            self.region_tools.gap_reach.or_else(||(!self.region_tools.refinement.close_gaps).then_some(0)),&[]) {
-            return self.insert_vector_fills(layer,vec![face.geometry],std::sync::Arc::new(Style::new(fill.into_iter().collect())),false);
+            }));
         }
-        if !raster {return Ok(());}
+        if self.state.colors.transparent() { open.clear(); }
+        let reach=self.region_tools.gap_reach.or_else(||(!self.region_tools.refinement.close_gaps).then_some(0));
+        let (raster,lines)=self.vector_line_sources(layer,lines_from);
+        let found:Vec<_>=open.iter().map(|point|layer_core::authored::vector::vector_face(&lines,*point,reach,&[])).collect();
+        let faces=self.distinct_faces(&open,found.clone());
+        let points:Vec<_>=open.into_iter().zip(found).filter(|(_,face)|raster && face.is_none()).map(|(point,_)|point).collect();
+        let filled=(!changes.is_empty() || !faces.is_empty()).then(||self.vector_fill_object(layer,object.replace(changes),faces.into_iter().map(|(_,face)|face.geometry).collect(),std::sync::Arc::new(Style::new(fill.into_iter().collect())),false)).transpose()?;
+        let Some(&[x,y])=points.first() else {return self.insert_vector_fills(layer,filled,Vec::new(),Default::default(),false);};
         if !self.engine.backend().region_fits(doc.composition().size) { return Err(crate::DRAWING_MEMORY_EXCEEDED.into()); }
-        self.request_region_at(point, None, Some(source), None);
+        self.request_region_at(Point {x:x as f32,y:y as f32}, None, Some(VectorTrace {source,points,filled}), None);
         Ok(())
     }
     pub(super) fn region_controls(&self) -> Vec<ToolOption> {
@@ -581,7 +589,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             enclosed,
         }));
     }
-    fn request_region_at(&mut self, point: Point, enclosure: Option<Selection>, from: Option<layer_render::RegionSource>, paint:Option<EnclosurePaint>) {
+    fn request_region_at(&mut self, point: Point, enclosure: Option<Selection>, from: Option<VectorTrace>, paint:Option<EnclosurePaint>) {
         let tolerance=paint.as_ref().map_or(self.region_tools.tolerance,|p|p.tolerance);
         let refinement=paint.as_ref().map_or(self.region_tools.refinement,|p|p.refinement);
         let areas=paint.as_ref().map_or(self.region_tools.fill_areas,|p|p.areas);
@@ -606,7 +614,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let source_target=if mask_target.is_some() {
             self.selection_masks.artwork().and_then(|h|doc.scene().source_target(h))
         } else {doc.drawing_target().or(doc.active_target())};
-        let Some(mut resolved) = self.region_source(source, from.clone(), source_target,if enclosed {Lines::Enclosure}else{Lines::Tap}) else { return };
+        let Some(mut resolved) = self.region_source(source, from.as_ref().map(|from|from.source.clone()), source_target,if enclosed {Lines::Enclosure}else{Lines::Tap}) else { return };
         let reference=source==RegionSource::Reference;
         let mut reference_count=reference.then(||self.engine.document().scene().reference_leaves().len());
         let vector=(fill && mask_target.is_none()).then(||self.editing_vector_layer()).flatten();
@@ -650,9 +658,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.notify_drawing_refusal();
             return;
         }
-        let request = RegionRequest { fill_areas, colour_mode, fill: (fill && !enclosed && self.region_tools.gesture.is_some()).then(||layer_render::RegionFillQuery {
-                reach:self.region_tools.gap_reach.or_else(||(!self.region_tools.refinement.close_gaps).then_some(0)),excluded_seals:Default::default(),
-                trail:self.fill_query_trail()}),
+        let (taps,seeds,filled) = match from {
+            _ if enclosed => Default::default(),
+            Some(mut from) => {
+                let taps=if from.points.len()>1 {from.points.iter().map(|point|[point.map(|v|v as f32);2]).collect()} else {Vec::new()};
+                if !contiguous {from.points.truncate(1);}
+                (taps,from.points,from.filled)
+            }
+            None => (repeated_taps(self.layer_interaction.symmetry, point),Vec::new(),None),
+        };
+        let request = RegionRequest { trail: (!taps.is_empty()).then(|| layer_render::RegionTrail { segments: taps.into(), continued: false, joined: self.region_tools.gesture.is_none() }), fill_areas, colour_mode, fill: (fill && !enclosed && self.region_tools.gesture.is_some()).then(||layer_render::RegionFillQuery {
+                reach:self.region_tools.gap_reach.or_else(||(!self.region_tools.refinement.close_gaps).then_some(0)),excluded_seals:Default::default()}),
             reference_count,
             paper: doc.nearest_paper_binding(doc.drawing_content()),
             enclosure: enclosure.map(std::sync::Arc::new), request_id: self.region_tools.generation,
@@ -683,7 +699,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return;
         }
         if let Some(layer)=vector && let Some(style)=trace_style {
-            self.queue_region(request,Purpose::Trace {layer,style,at_back:true});return;
+            self.queue_region(request,Purpose::Trace {layer,style,at_back:true,seeds,filled});return;
         }
         let (operation,color)=if let Some(paint)=paint {(Some(self.fill_region_operation(&request,paint.operation,reference)),paint.color)}else{(
             fill.then(|| self.fill_region_operation(&request,self.fill_operation(),reference)),
@@ -759,13 +775,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             layer: doc.working.occurrence,
             source:doc.working.target,
             owner:doc.owner,
+            repeats:request.trail.is_some().then(||request.clone()),
             purpose,
         });
         if let Some(gesture)=&mut self.region_tools.gesture {gesture.request=Some(request.clone());}
         self.region_tools.queued = Some(task);
     }
     pub(super) fn queue_selection(&mut self, selection: Selection, options: layer_render::SelectionRefinement) {
-        let request = RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+        let request = RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
             enclosure: None, request_id: 0, contiguous: false, selection: Some(options),
             source: layer_render::RegionSource::Selection(std::sync::Arc::new(selection)),
             position: [0, 0], tolerance: 0., refinement: Default::default(), limit: None,
@@ -817,10 +834,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     RegionOutput::Mask(result)=>result,
                 };
+                if self.region_tools.gesture.is_none() && let Some(next)=result.next && let Some(mut request)=target.repeats {
+                    request.continue_at(next);self.queue_region(request,target.purpose);
+                    return Ok(0);
+                }
                 match target.purpose {
                     Purpose::FlatAreas=>return Err("Unexpected region result".into()),
                     Purpose::Trace {..}=> {
-                        self.region_tools.trace=Some(TraceJob {target,marching:Some(ContourTrace::new((*result.pixels).clone())),contours:Default::default(),fitting:None,subpaths:Vec::new()});
+                        self.region_tools.trace=Some(TraceJob {target,marching:Some(ContourTrace::new((*result.pixels).clone())),contours:Default::default(),fitting:None,areas:Default::default()});
                         return Ok(0);
                     }
                     Purpose::Tonal => {

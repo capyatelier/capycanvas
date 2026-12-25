@@ -121,7 +121,7 @@ fn composite_queries_ignore_inspection_and_need_no_display_texture() {
                 );
             }
         }
-        let selected = crate::test_support::receive_request(&mut r, RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+        let selected = crate::test_support::receive_request(&mut r, RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
             enclosure: None, contiguous: true,
             selection: None,
             request_id: 2,

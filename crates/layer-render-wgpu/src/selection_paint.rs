@@ -142,9 +142,11 @@ impl SelectionPainter {
         }
         // A uniform contact block keeps the portable four-storage-buffer limit.
         // Partitioning retains the same float footprint and blend order.
-        if update.dabs.len() > 64 {
-            for (i, dabs) in update.dabs.chunks(64).enumerate() {
-                let last = (i + 1) * 64 >= update.dabs.len();
+        let copies = update.style.copies();
+        let block = 64 / copies * copies;
+        if update.dabs.len() > block {
+            for (i, dabs) in update.dabs.chunks(block).enumerate() {
+                let last = (i + 1) * block >= update.dabs.len();
                 let part = SelectionPaint {
                     id: update.id,
                     restart: update.restart && i == 0,
@@ -267,6 +269,7 @@ impl SelectionPainter {
             });
         let mut data: Vec<DabGpu> = update.dabs.iter().copied().map(DabGpu::from).collect();
         dry_material::prepare_geometry(&update.style, &mut data);
+        dry_material::mark_copies(&update.style, &mut data);
         // Uniform storage is portable down to 16 KiB. Pad with an existing
         // valid contact; the count excludes unused records.
         let bytes = dab_bytes(&data).to_vec();
@@ -399,7 +402,7 @@ impl SelectionPainter {
             let (tx, delivery) = crate::frame_demand::Delivery::channel(r.device.loss());
             selection_readback::capture_selection(
             &r.device,r.factory.memory_budget().clone(),
-                selection_readback::Capture {buffer:readback.clone(),size:size+32,coverage_size:size,underfill_offset:None,seal_records:0,seed_offset:None},
+                selection_readback::Capture {buffer:readback.clone(),size:size+32,coverage_size:size,underfill_offset:None,seal_records:0,seed_offset:None,next:false},
                 extent,true,update.id,false,
                 tx,
                 |result, changed, _| SelectionPaintResult {

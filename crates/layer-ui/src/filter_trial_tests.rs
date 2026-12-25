@@ -755,7 +755,7 @@ fn m42_preview_masks_reselect_stale_apply_animation_and_scrub_cost() {
     try_filter(&mut s, "gaussian_blur");
     let first_serial = trial_serial(&s);
     let first_tx = s.engine.backend().fill_preview.as_ref().unwrap().transaction;
-    let first_op = s.engine.backend().fill_preview.as_ref().unwrap().operation.clone();
+    let first_op = s.engine.backend().fill_preview.as_ref().unwrap().operations[0].clone();
     assert!(matches!(
         s.engine.backend().fill_preview.as_ref().unwrap().target,
         SourceTarget::Coverage(_)

@@ -187,6 +187,8 @@ pub struct Settings {
     pub gallery_files: crate::gallery::GalleryFiles,
     #[serde(skip_serializing_if = "WatercolorDrying::is_default")]
     pub watercolor_drying: WatercolorDrying,
+    #[serde(skip_serializing_if = "crate::GuideLook::is_default")]
+    pub guide_look: crate::GuideLook,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keymap: Option<crate::keymaps::KeymapRef>,
     /// Per-preset slider values, shared by every placement of that slider.
@@ -334,6 +336,7 @@ impl Default for Settings {
             gallery_order: BTreeMap::new(),
             gallery_files: crate::gallery::GalleryFiles::default(),
             watercolor_drying: WatercolorDrying::default(),
+            guide_look: Default::default(),
             keymap: None,
             slider_bookmarks: BTreeMap::new(),
         }
@@ -423,6 +426,7 @@ impl Settings {
             marks.validate().map_err(|reason| reason.message(localization))?;
         }
         self.new_document.validate().map_err(|error| error.message(localization))?;
+        self.guide_look.validate().map_err(|reason| reason.message(localization))?;
         for id in [PreferenceId::PanSpeed, PreferenceId::ZoomSpeed, PreferenceId::PredictionHorizon] {
             let (control, value, label) = self.numeric_field(id).unwrap();
             control.validate(value, label).map_err(|reason| reason.message(localization))?;
@@ -1179,7 +1183,7 @@ fn zen_label(value: ZenIcon, localizer: &Localizer) -> String {
         ZenIcon::Sleeping => MessageId::SETTINGS_SLEEPING,
     }).to_string()
 }
-fn accent_label(index: usize, localizer: &Localizer) -> String {
+pub(crate) fn accent_label(index: usize, localizer: &Localizer) -> String {
     localizer.text([MessageId::SETTINGS_BLUE, MessageId::SETTINGS_TEAL, MessageId::SETTINGS_GREEN, MessageId::SETTINGS_YELLOW, MessageId::SETTINGS_ORANGE, MessageId::SETTINGS_RED, MessageId::SETTINGS_PINK, MessageId::SETTINGS_PURPLE, MessageId::SETTINGS_SLATE][index]).to_string()
 }
 fn transparency_label(value: crate::Transparency, localizer: &Localizer) -> String {

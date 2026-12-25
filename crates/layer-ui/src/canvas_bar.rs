@@ -187,6 +187,7 @@ pub enum CanvasBarEditorGroup {
     CropAngle,
     PathWidth,
     GuideAngle,
+    GuideLook,
 }
 
 impl CanvasBarEditorGroup {
@@ -200,6 +201,7 @@ impl CanvasBarEditorGroup {
             Self::CropAngle => MessageId::TOOL_CONTROL_CROP_STRAIGHTEN,
             Self::PathWidth => MessageId::RESOURCES_PATH_WIDTH,
             Self::GuideAngle => MessageId::TOOL_CONTROL_TRANSFORM_ANGLE,
+            Self::GuideLook => MessageId::SETTINGS_PAGE_APPEARANCE,
         })
     }
 
@@ -213,6 +215,15 @@ impl CanvasBarEditorGroup {
             Self::CropAngle => &["crop_angle"],
             Self::PathWidth => &["size"],
             Self::GuideAngle => &["ruler_angle"],
+            Self::GuideLook => &[super::rulers::GUIDE_OPACITY, super::rulers::GUIDE_THICKNESS],
+        }
+    }
+
+    pub fn choice_id(self) -> Option<&'static str> {
+        match self {
+            Self::TransformPosition => Some("transform-reference"),
+            Self::GuideLook => Some(super::rulers::GUIDE_COLOR),
+            _ => None,
         }
     }
 
@@ -226,7 +237,7 @@ impl CanvasBarEditorGroup {
             ],
             CanvasBarKind::Crop => &[Self::CropSize, Self::CropAngle],
             CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => &[Self::PathWidth],
-            CanvasBarKind::Guide => &[Self::GuideAngle],
+            CanvasBarKind::Guide => &[Self::GuideAngle, Self::GuideLook],
             _ => &[],
         }
     }
@@ -238,8 +249,9 @@ impl CanvasBarEditorGroup {
     pub fn matches_row(self, row: &crate::ToolPanelRow) -> bool {
         match row {
             crate::ToolPanelRow::Number(n) => self.setting_ids().contains(&n.setting.id),
+            crate::ToolPanelRow::Option(ToolOption::Choice { id, .. }, _) => Some(*id) == self.choice_id(),
             crate::ToolPanelRow::Grid { choice: ToolOption::Choice { id, .. }, numbers, .. } => {
-                (self == Self::TransformPosition && *id == "transform-reference")
+                Some(*id) == self.choice_id()
                     || numbers.iter().any(|n| self.setting_ids().contains(&n.setting.id))
             }
             _ => false,
@@ -856,7 +868,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match self.layer_interaction.tool {
             LayerCanvasTool::Move => {
                 let mut items = Vec::new();
-                if self.active_recent_snap().is_some_and(|snap| selection.items.len() == 1 && selection.items.contains(&snap.item)) {
+                if self.active_recent_snap().is_some_and(|snap| *selection.items == snap.items) {
                     items.push(PlanItem::Menu(CanvasBarMenu::EditShape));
                     items.push(PlanItem::Divider);
                 }
@@ -1031,9 +1043,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let snapping = ContextMenuItem { label: self.localization().text(MessageId::TOOLBAR_SNAP_OBJECTS).to_string(), ..item(&CommandId::TransformSnapping) };
                     sections.push(vec![item(&CommandId::MoveLeaveCopy), snapping]);
                 }
-                if let Some(ToolOption::Choice { label, items, .. }) = self.saved_guides() {
-                    sections.push(vec![ContextMenuItem::submenu(&label, vec![choice_items(&items, true, &Some)])]);
-                }
+                let more = (matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) && self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Symmetry))
+                    .then(|| item(&CommandId::NewSymmetryRuler));
+                sections.push([self.guide_layers(), self.saved_guides()].into_iter().flatten().filter_map(|option| match option {
+                    ToolOption::Choice { label, items, .. } => Some(ContextMenuItem::submenu(&label, vec![choice_items(&items, true, &Some)])),
+                    _ => None,
+                }).chain(more).collect());
                 sections
             }
             CanvasBarKind::CloneSource => {
@@ -1858,6 +1873,14 @@ pub(crate) fn floating_obstacles(resolved: &ResolvedLayout) -> Vec<Bounds> {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
+    pub(super) fn canvas_covers(&self) -> Vec<Bounds> {
+        let Some(viewport) = self.logical_viewport else { return Vec::new() };
+        let resolved = self.layout(viewport);
+        let bars = CanvasBarSlot::ALL.into_iter().filter_map(|slot| Some(self.bar_presentation(slot)?.layout?.bounds));
+        let sliders = resolved.phone.iter().flat_map(|phone| [phone.size, phone.strength]).filter(|slider| slider.width > 0. && slider.height > 0.);
+        floating_obstacles(&resolved).into_iter().chain(bars).chain(sliders).collect()
+    }
+
     fn canvas_bar_area(&self, layout: &ResolvedLayout, viewport: [f32; 2], widen_to: Option<f32>) -> Bounds {
         let mut area = settings_bar_area(layout);
         if let Some(width) = widen_to && area.width < width + 2. * CANVAS_BAR_MARGIN {

@@ -114,6 +114,43 @@ impl ContourTrace {
     }
 }
 
+fn doubled_area(contour: &[[f64; 2]]) -> f64 {
+    contour.iter().zip(contour.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum()
+}
+fn surrounds(contour: &[[f64; 2]], [x, y]: [f64; 2]) -> bool {
+    contour.iter().zip(contour.iter().cycle().skip(1)).filter(|(a, b)| (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1])).count() % 2 == 1
+}
+fn enclosing_contours(contours: &[Vec<[f64; 2]>], outer: &[bool]) -> Vec<usize> {
+    let edges = contours.iter().enumerate().flat_map(|(i, contour)| contour.iter().zip(contour.iter().cycle().skip(1)).map(move |(a, b)| (i, a, b)));
+    let mut crossings: Vec<_> = edges.flat_map(|(i, a, b)| {
+        let row = |y: f64| (y - 0.5).ceil() as i64;
+        (row(a[1].min(b[1]))..row(a[1].max(b[1]))).map(move |row| (row, a[0] + (row as f64 + 0.5 - a[1]) * (b[0] - a[0]) / (b[1] - a[1]), i))
+    }).collect();
+    crossings.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut parents: Vec<_> = (0..contours.len()).collect();
+    let mut found = vec![false; contours.len()];
+    for (at, &(_, _, i)) in crossings.iter().enumerate() {
+        if !std::mem::replace(&mut found[i], true) && !outer[i] && at > 0 { parents[i] = parents[crossings[at - 1].2]; }
+    }
+    parents
+}
+pub fn contour_owners(contours: &[Vec<[f64; 2]>], seeds: &[[f64; 2]]) -> Vec<usize> {
+    if seeds.len() == 1 { return vec![0; contours.len()]; }
+    let areas: Vec<_> = contours.iter().map(|contour| doubled_area(contour)).collect();
+    let outer: Vec<_> = areas.iter().map(|area| *area > 0.).collect();
+    let outers = || (0..contours.len()).filter(|i| outer[*i]);
+    let mut owners: Vec<_> = (0..contours.len()).collect();
+    if !seeds.is_empty() {
+        let gap = |p: [f64; 2], i: usize| contours[i].iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(f64::INFINITY, f64::min);
+        for i in outers() { owners[i] = (0..seeds.len()).min_by(|a, b| gap(seeds[*a], i).total_cmp(&gap(seeds[*b], i))).unwrap(); }
+        for (seed, &p) in seeds.iter().enumerate() {
+            let around = (0..contours.len()).filter(|i| surrounds(&contours[*i], p)).min_by(|a, b| areas[*a].abs().total_cmp(&areas[*b].abs()));
+            if let Some(i) = around.filter(|i| outer[*i]) { owners[i] = seed; }
+        }
+    }
+    enclosing_contours(contours, &outer).into_iter().map(|parent| owners[parent]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +209,21 @@ mod tests {
         assert_eq!(contour.len(), 1);
         assert!(contour[0].iter().any(|p| p[0] == 0.));
         assert!(contour[0].iter().any(|p| p[1] == 9.));
+    }
+    #[test]
+    fn contours_belong_to_the_area_around_them() {
+        let within = |x: u32, y: u32, [left, top, right, bottom]: [u32; 4]| (left..right).contains(&x) && (top..bottom).contains(&y);
+        let contours = trace(mask([64, 32], false, |x, y| {
+            let ring = within(x, y, [30, 2, 60, 30]) && !within(x, y, [34, 6, 48, 26]) && !within(x, y, [50, 8, 56, 14]);
+            if within(x, y, [2, 4, 20, 24]) || ring || within(x, y, [38, 10, 44, 20]) { 4 } else { 0 }
+        }), usize::MAX);
+        let at = |left: f64| contours.iter().position(|contour| (contour.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - left).abs() < 0.75).unwrap();
+        let [square, ring, big_hole, small_hole, island] = [2., 30., 34., 50., 38.].map(at);
+        let owners = |seeds: &[[f64; 2]]| { let owners = contour_owners(&contours, seeds); [square, ring, big_hole, small_hole, island].map(|i| owners[i]) };
+        assert_eq!(contours.len(), 5);
+        assert_eq!(owners(&[]), [square, ring, ring, ring, island]);
+        assert_eq!(owners(&[[32., 20.], [10., 10.], [40., 15.]]), [1, 0, 0, 0, 2]);
+        assert_eq!(owners(&[[10., 10.], [32., 20.]]), [0, 1, 1, 1, 1], "an area no tap reached goes with the nearest one");
+        assert_eq!(owners(&[[10., 10.]]), [0; 5]);
     }
 }

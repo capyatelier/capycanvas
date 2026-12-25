@@ -577,3 +577,42 @@ fn merge_selected_refuses_single_hidden_locked_selection_and_split_clipping_memb
         assert_eq!(doc.merge_refusal(MergeKind::Selected), Some(expected), "case {case}");
     }
 }
+
+#[test]
+fn guides_of_one_layer_follow_it_through_groups_deletion_and_merging() {
+    let mut doc = document(&["Head", "Ink", "Face", "Bottom"]);
+    let (ink, bottom) = (id(&doc, "Ink"), id(&doc, "Bottom"));
+    let group = nest(&mut doc, "Head", &["Ink", "Face"]);
+    let identity = |doc: &Document, at| doc.artwork.occurrences.id(at).unwrap();
+    let guide = |value, layer| crate::Ruler {
+        layer, ..crate::Ruler::new(crate::PortableId::from_bytes([value; 16]), crate::RulerGeometry::Radial { center: Point { x: f32::from(value), y: 2. } })
+    };
+    let all = [guide(1, None), guide(2, Some(identity(&doc, ink))), guide(3, Some(identity(&doc, group)))];
+    doc.apply(doc.ruler_edit(all.to_vec()).unwrap()).unwrap();
+    assert_eq!(roundtrip(&doc).rulers().collect::<Vec<_>>(), all);
+    let working = |doc: &Document, name: &str| {
+        let mut doc = doc.clone();
+        activate(&mut doc, name);
+        doc.working_rulers().map(|r| r.id.bytes()[0]).collect::<Vec<_>>()
+    };
+    for (name, expected) in [("Ink", vec![1, 2, 3]), ("Face", vec![1, 3]), ("Head", vec![1, 3]), ("Bottom", vec![1])] {
+        assert_eq!(working(&doc, name), expected, "{name}");
+    }
+
+    let undo = doc.apply(doc.delete_layers_edit(&[ink]).unwrap()).unwrap();
+    assert_eq!(doc.rulers().collect::<Vec<_>>(), [all[0], all[2]]);
+    assert!(roundtrip(&doc).rulers().eq([all[0], all[2]]));
+    doc.apply(undo).unwrap();
+    assert!(doc.rulers().eq(all));
+
+    activate(&mut doc, "Ink");
+    let undo = merged(&mut doc, MergeKind::Down);
+    let result = doc.working.occurrence.unwrap();
+    assert!(doc.rulers().eq([all[0], guide(2, Some(identity(&doc, result))), all[2]]), "a merged layer keeps its guide");
+    doc.apply(undo).unwrap();
+    assert!(doc.rulers().eq(all));
+
+    merged(&mut doc, MergeKind::Flatten);
+    let flat = Some(identity(&doc, doc.working.occurrence.unwrap()));
+    assert!(doc.rulers().eq([all[0], guide(2, flat), guide(3, flat)]) && doc.scene().occurrence(bottom).is_none());
+}

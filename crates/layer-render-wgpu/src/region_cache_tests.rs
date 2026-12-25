@@ -19,7 +19,7 @@ fn fill_preview_matches_commit_and_swaps_without_changing_the_document() {
     let operation=layer_core::RasterOperation {placement:Affine::IDENTITY,coverage,
         kind:layer_core::RasterOperationKind::Fill {color:[1.,0.,0.,1.],texture:Default::default(),alpha_locked:false,
             edges: None, underfill:Some(rectangle([20,12,24,36]))}};
-    engine.set_fill_preview(Some(layer_render::FillPreview {transaction:1,revision:0,target,operation:operation.clone()}));
+    engine.set_fill_preview(Some(layer_render::FillPreview {transaction:1,revision:0,target,operations:vec![operation.clone()]}));
     flush_engine(&mut engine);
     let shown=engine.backend_mut().readback_srgb_rgba8().unwrap();
     assert_ne!(shown,original);
@@ -28,7 +28,7 @@ fn fill_preview_matches_commit_and_swaps_without_changing_the_document() {
         if !(20..40).contains(&x) || !(12..36).contains(&y) {assert_eq!(&shown[at..at+4],&original[at..at+4]);}
     }}
     let mut swapped=operation.clone();swapped.coverage.selection=Some(rectangle([28,16,36,32]));
-    engine.set_fill_preview(Some(layer_render::FillPreview {transaction:1,revision:1,target,operation:swapped}));
+    engine.set_fill_preview(Some(layer_render::FillPreview {transaction:1,revision:1,target,operations:vec![swapped]}));
     flush_engine(&mut engine);
     assert_ne!(engine.backend_mut().readback_srgb_rgba8().unwrap(),shown);
     engine.set_fill_preview(None);flush_engine(&mut engine);
@@ -64,7 +64,7 @@ fn fill_tolerance_preview_and_commit_keep_the_latest_three_band_mask() {
     let mut latest=None;let mut shown=Vec::new();
     for (revision,tolerance) in [0.1,0.8,0.2].into_iter().enumerate() {
         let mut query=request(source.clone(),rectangle([0,0,1,1]),RegionRefinement {close_gaps:true,edges:RegionEdges::LineMiddle,smooth_edges:true},tolerance);
-        query.enclosure=None;query.position=[85,110];query.fill=Some(layer_render::RegionFillQuery {trail:Some(layer_render::RegionFillTrail {transaction:51,points:Default::default()}),..Default::default()});
+        query.enclosure=None;query.position=[85,110];query.fill=Some(Default::default());
         let result=receive_request(engine.backend_mut(),query);
         assert_eq!(value(&result.pixels,64,128),255);
         assert_eq!(value(&result.pixels,192,128),255);
@@ -74,7 +74,7 @@ fn fill_tolerance_preview_and_commit_keep_the_latest_three_band_mask() {
         let operation=layer_core::RasterOperation {placement:Affine::IDENTITY,coverage,
             kind:layer_core::RasterOperationKind::Fill {color:[1.,0.,0.,1.],texture:Default::default(),alpha_locked:false,
                 edges: None, underfill:result.underfill.map(Selection::pixels)}};
-        engine.set_fill_preview(Some(layer_render::FillPreview {transaction:51,revision:revision as u64,target,operation:operation.clone()}));
+        engine.set_fill_preview(Some(layer_render::FillPreview {transaction:51,revision:revision as u64,target,operations:vec![operation.clone()]}));
         flush_engine(&mut engine);
         shown=engine.backend_mut().readback_srgb_rgba8().unwrap();
         let far=(128*384+320)*4;
@@ -113,7 +113,7 @@ fn fill_amendment_restores_the_original_source_and_keeps_one_undo_entry() {
     assert_eq!(engine.backend_mut().readback_srgb_rgba8().unwrap(),filled);
     engine.preview_edit(replace(&engine,original_source)).unwrap();flush_engine(&mut engine);
     operation.coverage.selection=Some(rectangle([8,8,24,24]));
-    engine.amend_raster_operation(target,operation,checkpoint).unwrap();flush_engine(&mut engine);
+    engine.amend_raster_operations(vec![(target,operation)],checkpoint).unwrap();flush_engine(&mut engine);
     assert_ne!(engine.backend_mut().readback_srgb_rgba8().unwrap(),filled);
     assert!(engine.undo().unwrap());flush_engine(&mut engine);
     assert_eq!(engine.backend_mut().readback_srgb_rgba8().unwrap(),original);assert!(!engine.can_undo());
@@ -537,15 +537,84 @@ fn fill_drag_accumulates_each_crossed_region_without_filling_the_dividing_ink() 
     let source=RegionSource::Scene {snapshot:document.snapshot(),scope:layer_core::SceneScope::Raw(target(&document))};
     let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();frame(&mut r,&document,extent);
     let mut query=request(source,rectangle([0,0,1,1]),exact(),0.);query.enclosure=None;query.position=[40,60];
-    query.fill=Some(layer_render::RegionFillQuery {trail:Some(layer_render::RegionFillTrail {transaction:71,points:Default::default()}),..Default::default()});
-    let first=receive_request(&mut r,query.clone());assert_eq!(first.gaps.unwrap().next,None);
-    query.fill.as_mut().unwrap().trail.as_mut().unwrap().points=vec![[40.,60.],[110.,60.]].into();
-    let path=receive_request(&mut r,query.clone());let next=path.gaps.unwrap().next.unwrap();
-    assert!((71..135).contains(&next[0]),"{next:?}");query.position=next;
-    let complete=receive_request(&mut r,query.clone());assert_eq!(complete.gaps.as_ref().unwrap().next,None);
+    query.fill=Some(Default::default());
+    let first=receive_request(&mut r,query.clone());assert_eq!(first.next,None);
+    query.trail=Some(layer_render::RegionTrail {segments:vec![[[40.,60.],[110.,60.]]].into(),continued:false,joined:true});
+    let path=receive_request(&mut r,query.clone());let next=path.next.unwrap();
+    assert!((71..135).contains(&next[0]),"{next:?}");query.continue_at(next);
+    let complete=receive_request(&mut r,query.clone());assert_eq!(complete.next,None);
     check(&complete,&rectangles(extent,&[[25,21,70,99],[71,21,135,99]]),extent);
-    query.fill.as_mut().unwrap().trail.as_mut().unwrap().transaction=72;
-    let reset=receive_request(&mut r,query);assert!(reset.gaps.unwrap().next.is_some());
+    query.restart();assert_eq!(query.position,[40,60]);
+    let reset=receive_request(&mut r,query);assert!(reset.next.is_some());
+}
+
+#[test]
+fn an_area_repeated_at_other_points_joins_the_selection_it_adds_to() {
+    let extent=[160,120];
+    let alpha=(0..extent[0]*extent[1]).map(|i| {let (x,y)=(i%extent[0],i/extent[0]);
+        f32::from(barrier([24,20,136,100],x,y) || (x==60 || x==99) && (20..100).contains(&y))}).collect::<Vec<_>>();
+    let document=uniform_document(extent,&alpha);
+    let source=RegionSource::Scene {snapshot:document.snapshot(),scope:layer_core::SceneScope::Raw(target(&document))};
+    let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();frame(&mut r,&document,extent);
+    let mut query=request(source,rectangle([0,0,1,1]),exact(),0.);query.enclosure=None;query.position=[40,60];
+    query.selection=Some(layer_render::SelectionRefinement {resize:0,mode:layer_core::SelectionMode::Add,antialias:true,feather:0.,
+        previous:Some(std::sync::Arc::new(rectangle([2,2,10,10]))),source_to_document:Affine::IDENTITY,keep_canvas_edges:false});
+    query.trail=Some(layer_render::RegionTrail {segments:[[40.,60.],[119.,60.],[400.,60.]].map(|p|[p;2]).into(),continued:false,joined:true});
+    let first=receive_request(&mut r,query.clone());
+    assert_eq!([40,119].map(|x|value(&first.pixels,x,60)),[255,0]);
+    query.continue_at(first.next.unwrap());assert_eq!(query.position,[119,60]);
+    let both=receive_request(&mut r,query);assert_eq!(both.next,None);
+    assert_eq!([5,40,80,119].map(|x|value(&both.pixels,x,if x==5 {5}else{60})),[255,255,0,255]);
+}
+
+fn ink_document(extent:[u32;2],ink:impl Fn(u32,u32)->bool)->Document {
+    let mut document=paint_document(extent,"Ink on white");
+    placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|x,y|if ink(x,y) {[0,0,0,255]}else{[255;4]}));
+    document
+}
+
+#[test]
+fn a_fill_dragged_onto_another_color_leaves_areas_beside_it_alone() {
+    let extent=[160,120];
+    let document=ink_document(extent,|x,y|barrier([24,20,136,100],x,y) || (60..63).contains(&x) && (20..100).contains(&y) || (66..136).contains(&x) && (58..100).contains(&y) || (63..66).contains(&x) && y>58);
+    let source=RegionSource::Scene {snapshot:document.snapshot(),scope:layer_core::SceneScope::Raw(target(&document))};
+    let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();frame(&mut r,&document,extent);
+    let mut query=request(source,rectangle([0,0,1,1]),exact(),0.1);query.enclosure=None;query.position=[40,60];query.fill=Some(Default::default());
+    query.trail=Some(layer_render::RegionTrail {segments:vec![[[40.,60.],[90.,60.]]].into(),continued:false,joined:true});
+    let mut result=receive_request(&mut r,query.clone());let mut passes=1;
+    while let Some(next)=result.next {query.continue_at(next);result=receive_request(&mut r,query.clone());passes+=1;}
+    assert_eq!(passes,2);
+    assert_eq!([[40,60],[90,60],[100,40]].map(|[x,y]|value(&result.pixels,x,y)),[255,255,0],"the area above the block was never touched");
+}
+
+#[test]
+fn several_taps_match_each_tap_alone_joined_or_apart() {
+    let extent=[320,120];
+    let eye=|x:u32,y:u32,at:[i32;2]|(x as i32-at[0]).pow(2)+(y as i32-at[1]).pow(2)<400;
+    let eyes=ink_document(extent,|x,y|eye(x,y,[80,60]) || eye(x,y,[232,60]));
+    let boxes=ink_document(extent,|x,y|barrier([40,20,120,100],x,y) || barrier([200,20,280,100],x,y) || barrier([41,21,119,99],x,y) || barrier([201,21,279,99],x,y));
+    let blank=ink_document(extent,|_,_|false);
+    let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    for (name,document,taps) in [("eyes",&eyes,[[75,60],[255,60]]),("thin ink",&boxes,[[42,60],[200,60]]),("one area",&blank,[[75,60],[255,60]])] {
+        frame(&mut r,document,extent);
+        let source=RegionSource::Scene {snapshot:document.snapshot(),scope:layer_core::SceneScope::Raw(target(document))};
+        for fill in [Some(layer_render::RegionFillQuery::default()),None] {
+            let mut tap=request(source.clone(),rectangle([0,0,1,1]),exact(),0.1);tap.enclosure=None;tap.fill=fill;
+            let alone=taps.map(|position|receive_request(&mut r,RegionRequest {position,..tap.clone()}));
+            let seen=|parts:&[&RegionResult]|(0..extent[0]*extent[1]).map(|i|parts.iter().map(|part|value(&part.pixels,i%extent[0],i/extent[0])).max().unwrap()).collect::<Vec<_>>();
+            for (order,joined) in [([0,1],true),([1,0],true),([0,1],false),([1,0],false)] {
+                let at=order.map(|tap|taps[tap]);
+                let mut query=RegionRequest {position:at[0],trail:Some(layer_render::RegionTrail {segments:at.map(|p|[p.map(|v|v as f32);2]).into(),continued:false,joined}),..tap.clone()};
+                let first=receive_request(&mut r,query.clone());
+                check(&first,&seen(&[&alone[order[0]]]),extent);
+                query.continue_at(first.next.unwrap());assert_eq!(query.position,at[1],"{name}");
+                let second=receive_request(&mut r,query);assert_eq!(second.next,None,"{name}");
+                if joined {check(&second,&seen(&[&alone[0],&alone[1]]),extent);}
+                else if name=="one area" {assert_eq!(second.pixels.bounds(),[0;4],"an area already filled is not filled again");}
+                else {check(&second,&seen(&[&alone[order[1]]]),extent);}
+            }
+        }
+    }
 }
 
 #[test]
@@ -938,17 +1007,21 @@ fn drawings_opened_after_fill_taps_on_a_photo_finish_their_region_preparation_an
 }
 
 fn startup_ring_session()->layer_ui::UiSession<WgpuRasterizer> {
-    use layer_ui::{Localizer,UiLanguage,ScreenInfo,UiSession,Platform};
-    let extent=[1440,1080];
-    let mut doc=layer_ui::startup_drawing(Some(ScreenInfo {extent,ppi:None}),&Localizer::new(UiLanguage::English),layer_core::MemoryBudget::process()).unwrap();
-    let SourceTarget::Paint(handle)=doc.drawing_content().unwrap() else {unreachable!()};
-    let image=layer_core::color::source::rgba8_source(extent,|x,y| {
+    startup_session([1440,1080],|x,y| {
         let radius=(x as f32+0.5-720.).hypot(y as f32+0.5-540.);
         [0,0,0,((3.5-(radius-150.).abs()).clamp(0.,1.)*255.).round() as u8]
-    });
+    })
+}
+
+fn startup_session(extent:[u32;2],pixel:impl Fn(u32,u32)->[u8;4]+Sync)->layer_ui::UiSession<WgpuRasterizer> {
+    use layer_ui::{Localizer,UiLanguage,ScreenInfo,UiSession,Platform};
+    let mut doc=layer_ui::startup_drawing(Some(ScreenInfo {extent,ppi:None}),&Localizer::new(UiLanguage::English),layer_core::MemoryBudget::process()).unwrap();
+    let SourceTarget::Paint(handle)=doc.drawing_content().unwrap() else {unreachable!()};
+    let image=layer_core::color::source::rgba8_source(extent,pixel);
     let paint=doc.artwork.paint.get_mut(handle).unwrap();
     paint.domain=image.extent;
     paint.base=Some(layer_core::authored::PaintBase::new(image.into()));
+    assert_eq!(doc.composition().size,extent);
     let r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     UiSession::new(r,doc,[1200,900],Platform::Gtk).unwrap()
 }
@@ -1010,4 +1083,69 @@ fn flat_all_areas_all_visible_layers_fills_a_closed_ring_on_paper() {
     let mut capture=s.engine().backend().snapshot_gpu().capture_scene(doc.snapshot(),SceneScope::Raw(flats),Default::default()).unwrap();
     assert_eq!(capture.read_region([720,540,1,1]).unwrap()[0][3],1.);
     assert_eq!(capture.read_region([920,540,1,1]).unwrap()[0][3],0.);
+}
+
+#[test]
+fn a_mirrored_fill_looks_like_tapping_each_place_in_turn() {
+    use layer_ui::{CommandId,LayerAction,LayerCanvasTool,UiAction};
+    use layer_core::RulerKind;
+    use layer_engine::{PenEvent,PenPhase,SampleFlags,ToolKind};
+    let mix=|a:[f32;4],b:[f32;4],t:f32| {
+        let alpha=a[3]+(b[3]-a[3])*t;
+        std::array::from_fn(|c|if c==3 {alpha as u8}else if alpha==0. {0}else{((a[c]*a[3]+(b[c]*b[3]-a[c]*a[3])*t)/alpha).round() as u8})
+    };
+    let step=|radius:f32,at:f32,soft:f32|((radius-at)/soft+0.5).clamp(0.,1.);
+    let [eye,paper,white,blue]=[[46.,46.,46.,255.],[0.;4],[250.,250.,250.,255.],[60.,110.,220.,255.]];
+    type Shade<'a>=Box<dyn Fn(f32)->[u8;4]+Sync+'a>;
+    let pages:[(&str,Shade);6]=[
+        ("a crisp eye",Box::new(|d|mix(eye,paper,step(d,40.,1.)))),
+        ("a soft eye",Box::new(|d|mix(eye,paper,step(d,34.,8.)))),
+        ("a crisp flat",Box::new(|d|mix(eye,white,step(d,40.,1.)))),
+        ("a soft flat",Box::new(|d|mix(eye,white,step(d,34.,8.)))),
+        ("an outlined flat",Box::new(|d|if d<43. {mix(white,eye,step(d,40.,1.))}else{mix(eye,paper,step(d,46.,1.))})),
+        ("a strip between flats",Box::new(|d|if d<26. {mix(eye,blue,step(d,22.,1.))}else if d<36. {mix(blue,white,step(d,30.,1.))}
+            else if d<44. {mix(white,eye,step(d,42.,1.))}else{mix(eye,white,step(d,46.,1.))})),
+    ];
+    let fill=|rows:std::ops::Range<usize>,from:f32,above:bool,mirrored:bool| {
+        let mut s=startup_session([480,640],|x,y|if y%106<4 {[200,0,0,255]}else{pages[(y/106).min(5) as usize].1((x as f32+0.5-120.).hypot((y%106) as f32+0.5-55.))});
+        let clock=std::time::Instant::now();
+        settle_ring_session(&mut s,&clock);
+        if mirrored {s.dispatch(UiAction::Layer {action:LayerAction::Tool {tool:LayerCanvasTool::Ruler {kind:RulerKind::Symmetry}}}).unwrap();}
+        if above {s.dispatch(UiAction::Invoke {command:CommandId::AddLayer}).unwrap();}
+        s.dispatch(UiAction::Invoke {command:CommandId::Fill}).unwrap();
+        s.dispatch(UiAction::Invoke {command:CommandId::SelectionVisible}).unwrap();
+        s.dispatch(UiAction::SetColor {rgba:[0.9,0.4,0.3,1.]}).unwrap();
+        settle_ring_session(&mut s,&clock);
+        let before=s.renderer_mut().readback_srgb_rgba8().unwrap();let (mut sequence,mut held)=(0,Vec::new());
+        for row in rows.clone() {
+            for at in if mirrored {vec![from]}else{vec![from,480.-from]} {
+                for phase in [PenPhase::Down,PenPhase::Up] {
+                    let [a,b,c,d,x,y]=s.camera().document_to_surface();
+                    let now=clock.elapsed().as_nanos() as u64;let down=row as f32*106.+55.;sequence+=1;
+                    s.pen(PenEvent {device_id:1,sequence,timestamp_ns:now,view_revision:s.camera().revision,
+                        surface_position:Point {x:a*at+c*down+x,y:b*at+d*down+y},
+                        pressure:1.,tilt_radians:[0.;2],twist_radians:0.,distance:0.,phase,tool:ToolKind::Pen,flags:SampleFlags::PRIMARY});
+                    s.frame(now,now).unwrap();
+                    settle_ring_session(&mut s,&clock);
+                    held.push(s.renderer_mut().readback_srgb_rgba8().unwrap());
+                }
+                let [shown,kept]=[held.remove(0),held.remove(0)];
+                assert!(shown.iter().zip(&kept).all(|(a,b)|a.abs_diff(*b)<=1),"{} from {at}, layer above {above}: the held fill must look like the one it leaves",pages[row].0);
+            }
+        }
+        let filled=s.renderer_mut().readback_srgb_rgba8().unwrap();
+        if mirrored {
+            for _ in rows {s.dispatch(UiAction::Invoke {command:CommandId::Undo}).unwrap();settle_ring_session(&mut s,&clock);}
+            assert_eq!(s.renderer_mut().readback_srgb_rgba8().unwrap(),before,"each mirrored fill is one step");
+        }
+        filled
+    };
+    for (rows,from,above) in [(0..6,120.,false),(4..6,360.,false),(4..5,77.,false),(0..6,360.,true)] {
+        let [mirrored,tapped]=[true,false].map(|mirrored|fill(rows.clone(),from,above,mirrored));
+        for row in rows {
+            let band=(row*106+4)*1920..(row+1)*106*1920;
+            let stray=mirrored[band.clone()].chunks(4).zip(tapped[band].chunks(4)).filter(|(a,b)|a.iter().zip(*b).any(|(a,b)|a.abs_diff(*b)>32)).count();
+            assert!(stray<=24,"{} from {from}, layer above {above}: {stray} pixels differ from separate taps",pages[row].0);
+        }
+    }
 }

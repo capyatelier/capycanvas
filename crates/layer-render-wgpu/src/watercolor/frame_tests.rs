@@ -1361,7 +1361,7 @@ fn a_picker_and_a_region_request_lease_their_sources_until_their_results_arrive(
     let deadline = Instant::now() + DEADLINE;
     while r.poll_color_sample().is_none() { assert!(Instant::now() < deadline, "the pick arrives"); std::thread::sleep(Duration::from_millis(1)); }
     assert!(!r.wet.leased(target), "the arrived pick releases its lease");
-    let request = layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None, enclosure: None,
+    let request = layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None, enclosure: None,
         source: layer_render::RegionSource::Scene { snapshot: layer.snapshot(), scope: layer_core::SceneScope::Raw(target) },
         contiguous: true, selection: None, request_id: 4, position: [200, 200], tolerance: 0., limit: None,
         refinement: layer_render::RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false } };
@@ -1472,14 +1472,14 @@ fn fill_reading(layer: &Document, target: SourceTarget, read: SourceTarget) -> l
         lines: vec![layer_core::FillLine { snapshot, scope: layer_core::SceneScope::Raw(read), fill_above: false }] };
     let operation = layer_core::RasterOperation { placement: layer_core::Affine::IDENTITY, coverage, kind: layer_core::RasterOperationKind::Fill {
         color: [0.1, 0.4, 0.7, 1.], texture: Default::default(), alpha_locked: false, underfill: Some(rectangle(252., 256.)), edges: Some(Box::new(edges)) } };
-    layer_render::FillPreview { transaction: 1, revision: 0, target, operation }
+    layer_render::FillPreview { transaction: 1, revision: 0, target, operations: vec![operation] }
 }
 
 #[test]
 fn a_region_request_leases_only_the_layers_its_sources_read() {
     let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, wet, other) = beside_the_wash(&mut r, "region beside a wash");
-    let request = layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None, enclosure: None,
+    let request = layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None, enclosure: None,
         source: layer_render::RegionSource::Scene { snapshot: layer.snapshot(), scope: layer_core::SceneScope::Raw(other) },
         contiguous: true, selection: None, request_id: 5, position: [200, 200], tolerance: 0., limit: None,
         refinement: layer_render::RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false } };

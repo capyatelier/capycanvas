@@ -604,7 +604,7 @@ fn a_shown_fill_or_transform_commit_whose_capture_window_misses_with_nothing_evi
                 layer_core::ImageTransform::affine(Affine([0.5, 0., 0., 1., 256., 0.]))))).unwrap();
             show(&mut engine, |r| r.transforms.as_ref().is_some_and(|transforms| transforms.has_preview()));
         } else {
-            engine.set_fill_preview(Some(layer_render::FillPreview {transaction: 1, revision: 0, target, operation: shown.clone()}));
+            engine.set_fill_preview(Some(layer_render::FillPreview {transaction: 1, revision: 0, target, operations: vec![shown.clone()]}));
             show(&mut engine, |r| r.fill_preview_ready().is_some());
         }
         let case = format!("{} at {}%", if apply { "transform Apply" } else { "fill" }, scale * 100.);

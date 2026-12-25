@@ -933,7 +933,7 @@ fn a_fill_region_classified_from_pixels_a_cold_donor_left_behind_waits_for_them(
     committed_miss(&mut fixture,&style);
     fixture.r.retouch.as_mut().unwrap().take_miss();
     assert!(!committed_complete(&fixture.r,TARGET,[0,0]),"the committed dab left its page incomplete");
-    let request=layer_render::RegionRequest {fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:None,request_id:1,
+    let request=layer_render::RegionRequest {trail:None,fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:None,request_id:1,
         source:layer_render::RegionSource::Source(TARGET),position:[400,96],tolerance:0.,contiguous:true,selection:None,refinement:Default::default(),limit:None,enclosure:None};
     assert!(fixture.r.request_region(request.into()).unwrap());
     let deadline=std::time::Instant::now()+std::time::Duration::from_millis(500);

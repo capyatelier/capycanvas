@@ -92,6 +92,7 @@ command-snap-rulers = Kılavuzlara hizala
 command-delete-ruler = Kılavuzu sil
 command-pause-ruler = Kılavuzu duraklat
 command-center-ruler = Sayfaya ortala
+command-new-symmetry-ruler = Yeni simetri kılavuzu
 command-auto-select = Otomatik seç
 command-fill = Doldur
 command-undo = Geri al

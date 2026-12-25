@@ -544,14 +544,14 @@ impl Lines {
         encoder.copy(self.data.as_ref().unwrap(),u64::from(self.offsets[1]+3)*4,coverage,28,4);
         dispatched
     }
-    pub fn union_trail(&self,input:&Input<'_>,encoder:&mut impl Record,trail:&wgpu::Buffer)->f64 {
-        self.encode(input,encoder,Some(trail),None,vec![("barrier_plane",u64::from(self.offsets[0]),self.params([0;4],[0;4],[5,0,0,0],paper::Grain::FLAT))])
+    pub fn cross_trail(&self,input:&Input<'_>,encoder:&mut impl Record,trail:&wgpu::Buffer,joined:bool)->f64 {
+        self.encode(input,encoder,Some(trail),None,vec![("barrier_plane",u64::from(self.offsets[0]),self.params([0;4],[0;4],[5,u32::from(joined),0,0],paper::Grain::FLAT))])
     }
-    pub fn next_trail(&self,input:&Input<'_>,encoder:&mut impl Record,trail:&wgpu::Buffer,points:&[[f32;2]],limit:Option<&wgpu::Buffer>)->f64 {
+    pub fn next_trail(&self,input:&Input<'_>,encoder:&mut impl Record,trail:&wgpu::Buffer,segments:&[[[f32;2];2]],limit:Option<&wgpu::Buffer>)->f64 {
         let mut count=0u32;let mut data=Vec::new();
-        for segment in points.windows(2) {
+        for segment in segments {
             let steps=((segment[1][0]-segment[0][0]).abs().max((segment[1][1]-segment[0][1]).abs())*2.).ceil().max(1.) as u32;
-            count=count.saturating_add(steps+1);
+            count=count.saturating_add(if segment[0]==segment[1] {1}else{steps+1});
             data.extend([segment[0][0].to_bits(),segment[0][1].to_bits(),segment[1][0].to_bits(),segment[1][1].to_bits(),count,steps]);
         }
         if data.is_empty(){data.extend([0;6]);}
@@ -563,8 +563,8 @@ impl Lines {
         if let Some(limit)=limit {encoder.copy(limit,0,&path,bytes.len() as u64,limit.size());}
         self.encode(input,encoder,Some(trail),Some(&path),vec![
             ("reset_ends",1,self.params([0;4],[0;4],[2,0,1,0],paper::Grain::FLAT)),
-            ("barrier_plane",u64::from(count.max(1)),self.params([bytes.len() as u32/4,u32::from(limit.is_some()),0,0],[0;4],[6,count,points.len().saturating_sub(1) as u32,THIN_CUTOFF],paper::Grain::FLAT)),
-            ("barrier_plane",1,self.params([0;4],[0;4],[7,count,points.len().saturating_sub(1) as u32,0],paper::Grain::FLAT)),
+            ("barrier_plane",u64::from(count.max(1)),self.params([bytes.len() as u32/4,u32::from(limit.is_some()),0,0],[0;4],[6,count,segments.len() as u32,THIN_CUTOFF],paper::Grain::FLAT)),
+            ("barrier_plane",1,self.params([0;4],[0;4],[7,count,segments.len() as u32,0],paper::Grain::FLAT)),
         ])
     }
 
@@ -819,7 +819,7 @@ mod tests {
             let mut valleys=|target_offset:[i64;2]| {
                 let binding=layer_core::paper::PaperBinding {surface:Arc::new(turned_surface(turn)),target_offset};
                 r.prepare_paper_binding(&binding,startup::BRUSH).unwrap();
-                let request=layer_render::RegionRequest {fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:Some(binding),
+                let request=layer_render::RegionRequest {trail:None,fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:Some(binding),
                     enclosure:None,contiguous:true,selection:None,request_id:0,source:layer_render::RegionSource::Composite,position:[0;2],
                     tolerance:0.,refinement:Default::default(),limit:None};
                 let (view,grain,_)=crate::region_requests::RegionRequests::paper(&r,&request).unwrap();

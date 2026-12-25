@@ -92,6 +92,7 @@ command-snap-rulers = 吸附至輔助線
 command-delete-ruler = 刪除輔助線
 command-pause-ruler = 暫停輔助線
 command-center-ruler = 在頁面置中
+command-new-symmetry-ruler = 新增對稱輔助線
 command-auto-select = 自動選取
 command-fill = 填色
 command-undo = 復原

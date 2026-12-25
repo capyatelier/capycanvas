@@ -1745,7 +1745,7 @@ impl BrushStampRequest {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct VectorPreview { pub owner: OccurrenceHandle, pub path: std::sync::Arc<layer_core::authored::vector::PathItem>, pub revision: u64 }
+pub struct VectorPreview { pub owner: OccurrenceHandle, pub paths: std::sync::Arc<[layer_core::authored::vector::PathItem]>, pub revision: u64 }
 /// Selected paths of a vector layer shown moved by `transform`, a document
 /// affine applied to where the document places them, without re-deriving them.
 #[derive(Clone, Debug, PartialEq)]
@@ -2062,16 +2062,28 @@ pub struct RegionRequest {
     pub refinement: RegionRefinement,
     /// Optional limit, expressed in the source's coordinates.
     pub limit: Option<std::sync::Arc<layer_core::Selection>>,
+    pub trail: Option<RegionTrail>,
+}
+impl RegionRequest {
+    pub fn continue_at(&mut self, next: [u32; 2]) {
+        self.position = next;
+        if let Some(trail) = &mut self.trail { trail.continued = true; }
+    }
+    pub fn restart(&mut self) {
+        if let Some(trail) = &mut self.trail {
+            trail.continued = false;
+            if let Some([start, _]) = trail.segments.first() { self.position = start.map(|v| v as u32); }
+        }
+    }
 }
 pub use layer_core::RegionEdges;
 #[derive(Clone, Debug, Default)]
 pub struct RegionFillQuery {
     pub reach: Option<u32>,
     pub excluded_seals: std::sync::Arc<[u32]>,
-    pub trail:Option<RegionFillTrail>,
 }
 #[derive(Clone,Debug)]
-pub struct RegionFillTrail {pub transaction:u64,pub points:std::sync::Arc<[[f32;2]]>}
+pub struct RegionTrail {pub segments:std::sync::Arc<[[[f32;2];2]]>,pub continued:bool,pub joined:bool}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionSeal {
     pub id: u32,
@@ -2081,7 +2093,6 @@ pub struct RegionSeal {
 }
 #[derive(Clone, Debug)]
 pub struct RegionGapMasks {
-    pub next:Option<[u32;2]>,
     pub active: usize,
     pub line_bounded: bool,
     pub seals: std::sync::Arc<[RegionSeal]>,
@@ -2091,7 +2102,7 @@ pub struct FillPreview {
     pub transaction: u64,
     pub revision: u64,
     pub target: SourceTarget,
-    pub operation: layer_core::RasterOperation,
+    pub operations: Vec<layer_core::RasterOperation>,
 }
 impl FillPreview {
     pub fn key(&self)->(u64,u64,SourceTarget) {(self.transaction,self.revision,self.target)}
@@ -2125,6 +2136,7 @@ pub struct RegionResult {
     pub translucent_seed: bool,
     pub colour_on_solid: bool,
     pub gaps: Option<RegionGapMasks>,
+    pub next: Option<[u32; 2]>,
     pub request_id: u64,
     pub tonal_sample: Option<TonalSample>,
     /// Immutable, GPU-generated mask in the source's coordinates.

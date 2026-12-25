@@ -1,6 +1,6 @@
 //! Figure tools use the same GPU paint operation and selection path as fills.
 use crate::*;
-use layer_core::{Figure, RasterOperationKind, Point};
+use layer_core::{Figure, RasterOperationKind, Point, Symmetry, SymmetryCopy, authored::vector::{FillRule, ItemId, PathItem}};
 use layer_render::CanvasRenderer;
 use std::sync::Arc;
 
@@ -105,19 +105,55 @@ impl FigureOptions {
     }
 }
 
-pub(super) fn repeated_path(path: &layer_core::authored::vector::PathItem, symmetry: layer_core::Symmetry) -> Result<layer_core::authored::vector::PathItem, String> {
-    use layer_core::authored::vector::*;
-    let mut subpaths = Vec::new();
-    for copy in symmetry.copies() {
-        let placed = path.geometry.transformed(|[x, y]| {
-            let p = copy.point(Point { x: x as f32, y: y as f32 });
-            [f64::from(p.x), f64::from(p.y)]
-        })?;
-        let placed = PathItem::new(path.id, Arc::new(placed), path.style.clone());
-        let placed = if copy.mirrored() { placed.reversed()? } else { placed };
-        subpaths.extend_from_slice(placed.geometry.subpaths());
+const OVERLAP_TOLERANCE: f64 = 0.25;
+
+pub(super) fn path_copies(path: &PathItem, symmetry: Option<Symmetry>) -> Result<Vec<PathItem>, &'static str> {
+    SymmetryCopy::all(symmetry).zip(path.id.0..).map(|(copy, id)| {
+        Ok(PathItem { id: ItemId(id), ..path.transformed(placement(copy), false)? })
+    }).collect()
+}
+
+pub(super) fn drawn_paths(path: &PathItem, symmetry: Option<Symmetry>) -> Result<Vec<PathItem>, &'static str> {
+    let copies = path_copies(path, symmetry)?;
+    let Some(guide) = symmetry.filter(|_| path.style.translucent()) else { return Ok(copies) };
+    let placed: Vec<_> = guide.copies().collect();
+    let painted = path.painted(OVERLAP_TOLERANCE);
+    let reached: Vec<_> = placed.iter().map(|copy| painted.reached_by(&painted, placement(*copy))).collect();
+    let count = placed.len();
+    let parts: Vec<_> = copies.into_iter().zip(placed.iter().map(|copy| copy.mirrored())).collect();
+    joined_where(&parts, |a, b| reached[if placed[a].mirrored() { a + count - b } else { b + count - a } % count])
+}
+
+pub(super) fn joined_overlaps(parts: Vec<(PathItem, bool)>) -> Result<Vec<PathItem>, &'static str> {
+    let painted: Vec<_> = parts.iter().map(|(path, _)| path.style.translucent().then(|| path.painted(OVERLAP_TOLERANCE))).collect();
+    joined_where(&parts, |a, b| parts[a].0.style.paints_like(&parts[b].0.style)
+        && painted[a].as_ref().zip(painted[b].as_ref()).is_some_and(|(a, b)| a.reached_by(b, placement(SymmetryCopy::IDENTITY))))
+}
+
+fn joined_where(parts: &[(PathItem, bool)], reached: impl Fn(usize, usize) -> bool) -> Result<Vec<PathItem>, &'static str> {
+    let mut groups: Vec<usize> = (0..parts.len()).collect();
+    for a in 0..parts.len() {
+        for b in 0..parts.len() {
+            if groups[a] == groups[b] || !reached(a, b) { continue; }
+            let (kept, joined) = (groups[a].min(groups[b]), groups[a].max(groups[b]));
+            for group in &mut groups { if *group == joined { *group = kept; } }
+        }
     }
-    Ok(PathItem::new(path.id, Arc::new(PathGeometry::new(subpaths)?), path.style.clone()))
+    (0..parts.len()).filter(|group| groups[*group] == *group).map(|group| {
+        let members: Vec<_> = parts.iter().zip(&groups).filter(|(_, of)| **of == group).map(|(part, _)| part.clone()).collect();
+        if let [(only, _)] = &members[..] { return Ok(only.clone()); }
+        Ok(PathItem { fill_rule: FillRule::NonZero, ..one_path(members)? })
+    }).collect()
+}
+
+fn placement(copy: SymmetryCopy) -> layer_core::Affine64 { layer_core::Affine64(copy.affine().0.map(f64::from)) }
+
+pub(super) fn one_path(parts: Vec<(PathItem, bool)>) -> Result<PathItem, &'static str> {
+    PathItem::compound(&parts.into_iter().map(|(path, mirrored)| if mirrored { path.reversed() } else { Ok(path) }).collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(super) fn repeated_path(path: &PathItem, symmetry: Symmetry) -> Result<PathItem, &'static str> {
+    Ok(PathItem { fill_rule: path.fill_rule, ..one_path(path_copies(path, Some(symmetry))?.into_iter().zip(symmetry.copies().map(|copy| copy.mirrored())).collect())? })
 }
 
 impl<B: CanvasRenderer> UiSession<B> {
@@ -189,12 +225,9 @@ impl<B: CanvasRenderer> UiSession<B> {
     fn commit_vector_figure(&mut self, layer: layer_core::authored::OccurrenceHandle, figure: &Figure) -> Result<(), String> {
         if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
         let doc = self.engine.document();
-        let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-        let id = object.allocate_id();
-        let path = self.figure_path(figure, id)?;
-        let edit = doc.vector_object_edit(layer, object.insert_front(vec![layer_core::authored::vector::Record::Path(path)])).map_err(|e| e.to_string())?;
-        self.layer_edit(edit)?;
-        self.select_vector_items(layer, [id].into()).map(|_| ())
+        let id = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?.allocate_id();
+        let drawn = self.add_paths(layer, self.figure_path(figure, id)?, figure.symmetry, None, false)?;
+        self.select_vector_items(layer, drawn).map(|_| ())
     }
     /// Local-space operation snapshot; pointer moves only update the guide.
     pub(super) fn current_figure(&self) -> Option<Figure> {

@@ -30,13 +30,18 @@ struct Hold {
     caption:std::sync::Arc<str>,
     label:std::sync::Arc<str>,
 }
+type Faces=Vec<([f64;2],VectorFace)>;
 type GapView=(bool,usize,Vec<[[f32;2];2]>);
 impl Gesture {
+    fn drag_to(&mut self,point:Point) {
+        let from=std::mem::replace(&mut self.reached,point);if from==point {return;}
+        self.segments.extend(layer_core::SymmetryCopy::all(self.symmetry).map(|copy|[from,point].map(|p|{let p=copy.point(p);[p.x,p.y]})));
+    }
     pub(in crate::session) fn holding(&self)->bool {self.hold.is_some()}
     fn gap_view(&self)->Option<GapView> {
-        if let Some(vector)=&self.vector {return Some((true,vector.active,vector.slots[vector.active].as_ref().and_then(|face|face.as_ref())
-            .into_iter().flat_map(|face|face.seals.iter()).map(|(a,b,_)|[a.map(|v|v as f32),b.map(|v|v as f32)]).collect()));}
-        self.ready.as_ref().map(|ready|ready.result.gaps.as_ref().map_or((false,0,Vec::new()),|masks| {
+        if let Some(vector)=&self.vector {return Some((true,vector.active,vector.slots[vector.active].iter().flatten()
+            .flat_map(|(_,face)|face.seals.iter()).map(|(a,b,_)|[a.map(|v|v as f32),b.map(|v|v as f32)]).collect()));}
+        self.ready.as_ref().map(|ready|ready.gaps.as_ref().map_or((false,0,Vec::new()),|masks| {
             let seals=masks.seals.iter().flat_map(seal_segments).collect();
             (masks.line_bounded,masks.active,seals)
         }))
@@ -49,26 +54,27 @@ pub(super) enum Rollback {
 pub(super) struct VectorFill {
     pub layer:OccurrenceHandle,
     source:RegionSource,
-    point:[f64;2],
+    points:Vec<[f64;2]>,
     pub original:VectorObject,
     pub checkpoint:u64,
     style:std::sync::Arc<Style>,
     preview:std::sync::Arc<Style>,
-    slots:[Option<Option<VectorFace>>;5],
+    slots:[Option<Faces>;5],
     active:usize,
     probed:[f32;2],
-    faces:Vec<VectorFace>,
+    faces:Faces,
 }
 pub(super) struct VectorCompleted {
     checkpoint:u64,
     owner:u64,
     layer:OccurrenceHandle,
     source:RegionSource,
-    path:ItemId,
-    point:[f64;2],
+    fills:Vec<(ItemId,[f64;2],VectorFace)>,
     reach:u32,
     excluded:Vec<SealId>,
-    seals:Vec<([f64;2],[f64;2],SealId)>,
+}
+impl VectorCompleted {
+    fn seals(&self)->impl Iterator<Item=&([f64;2],[f64;2],SealId)> {self.fills.iter().flat_map(|(_,_,face)|&face.seals)}
 }
 pub(super) struct Gesture {
     pub transaction:u64,
@@ -92,7 +98,9 @@ pub(super) struct Gesture {
     pub request:Option<RegionRequest>,
     ready:Option<Ready>,
     revision:u64,
-    path:Vec<[f32;2]>,
+    symmetry:Option<layer_core::Symmetry>,
+    reached:Point,
+    segments:Vec<[[f32;2];2]>,
     pub(super) before:Option<(layer_core::authored::PaintHandle,layer_core::authored::PaintSource)>,
     pub(super) amendment:Option<(u64,layer_core::authored::PaintSource)>,
 }
@@ -104,10 +112,14 @@ pub(super) struct Completed {
     ready:Ready,
 }
 struct Ready {
-    result:layer_render::RegionResult,
-    operation:layer_core::RasterOperationKind,
+    areas:Vec<(layer_render::RegionResult,layer_core::RasterOperationKind)>,
+    next:Option<[u32;2]>,
+    gaps:Option<layer_render::RegionGapMasks>,
     color:Option<layer_core::color::RgbColor>,
     basis:layer_core::Affine,
+}
+impl Ready {
+    fn purpose(&self)->Purpose {Purpose::Region {operation:Some(self.areas.last().unwrap().1.clone()),color:self.color,basis:self.basis}}
 }
 pub(super) struct Reveal {
     transaction:u64,
@@ -116,7 +128,27 @@ pub(super) struct Reveal {
     started:Option<u64>,
     duration:u64,
 }
+fn face_encloses(face:&VectorFace,point:[f64;2],tolerance:f64)->bool {
+    let mut path=PathItem::new(ItemId(0),std::sync::Arc::new(face.geometry.clone()),Default::default());path.fill_rule=FillRule::EvenOdd;
+    path.encloses(point,tolerance)
+}
 impl<R:CanvasRenderer> UiSession<R> {
+    pub(super) fn fill_points(&self,symmetry:Option<layer_core::Symmetry>,point:[f64;2])->Vec<[f64;2]> {
+        let extent=self.engine.document().composition().size.map(f64::from);
+        layer_core::SymmetryCopy::all(symmetry).map(|copy| {let p=copy.point(Point {x:point[0] as f32,y:point[1] as f32});[f64::from(p.x),f64::from(p.y)]})
+            .filter(|[x,y]|(0. ..extent[0]).contains(x) && (0. ..extent[1]).contains(y)).collect()
+    }
+    pub(super) fn vector_faces(&self,layer:OccurrenceHandle,source:RegionSource,points:&[[f64;2]],reach:Option<u32>)->Faces {
+        let (_,lines)=self.vector_line_sources(layer,source);
+        self.distinct_faces(points,points.iter().map(|point|layer_core::authored::vector::vector_face(&lines,*point,reach,&[])))
+    }
+    pub(super) fn distinct_faces(&self,points:&[[f64;2]],found:impl IntoIterator<Item=Option<VectorFace>>)->Faces {
+        let tolerance=0.25*self.document_per_surface_pixel();
+        points.iter().zip(found).fold(Vec::new(),|mut faces:Faces,(point,face)| {
+            if let Some(face)=face && !faces.iter().any(|(_,earlier)|face_encloses(earlier,*point,tolerance)) {faces.push((*point,face));}
+            faces
+        })
+    }
     pub(in crate::session) fn fill_waits_for_commit(&self)->bool {self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.released)}
     pub(in crate::session) fn settled_fill_options(&self)->(f32,Option<u32>,bool) {
         self.region_tools.gesture.as_ref().map_or((self.region_tools.tolerance,self.region_tools.gap_reach,self.region_tools.refinement.close_gaps),
@@ -147,7 +179,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                     && completed.owner==self.engine.document().owner
                     && self.engine.document().drawing_content()==Some(layer_core::SourceTarget::Paint(completed.before.0)));
                 let hit=previous.as_ref().and_then(|completed| {
-                    let masks=completed.ready.result.gaps.as_ref()?;let limit=6.*scale/self.state.camera.zoom;
+                    let masks=completed.ready.gaps.as_ref()?;let limit=6.*scale/self.state.camera.zoom;
                     let ids=masks.seals.iter().filter(|seal|seal_distance([point.x,point.y],seal)<=limit).map(|seal|seal.id).collect::<Vec<_>>();
                     (!ids.is_empty()).then_some(ids)
                 });
@@ -155,11 +187,11 @@ impl<R:CanvasRenderer> UiSession<R> {
                     self.engine.document().artwork.paint.get(handle).cloned().map(|source|(handle,source))
                 }else{None});
                 self.layer_interaction.fill_texture=Some(self.capture_fill_texture());
-                let transaction=self.region_tools.generation;
+                let transaction=self.region_tools.generation;let symmetry=self.working_symmetry();
                 self.region_tools.gesture=Some(Gesture {transaction,owner:self.engine.document().owner,device:event.device_id,started:event.timestamp_ns,start:event.surface_position,point:event.surface_position,
                     tool:event.tool,touch:(event.tool==ToolKind::Finger).then_some(event.device_id),admitted:event.tool!=ToolKind::Finger,released:false,hold:None,waiting:true,tick:0,dragging:false,original_tolerance:self.region_tools.tolerance,
                     original_reach:self.region_tools.gap_reach,original_close:self.region_tools.refinement.close_gaps,vector:None,request:None,ready:None,revision:0,
-                    path:vec![[point.x,point.y]],before,amendment:None});
+                    symmetry,reached:point,segments:region_tools::repeated_taps(symmetry,point),before,amendment:None});
                 if let Some(ids)=hit && let Some(completed)=previous {
                     let after=self.region_tools.gesture.as_ref().unwrap().before.as_ref().unwrap().1.clone();
                     let changed=layer_core::RecordChange::replace(&self.engine.document().artwork.paint,completed.before.0,Some(completed.before.1.clone()));
@@ -169,12 +201,13 @@ impl<R:CanvasRenderer> UiSession<R> {
                     let mut request=completed.request;
                     let query=request.fill.as_mut().unwrap();
                     query.excluded_seals=query.excluded_seals.iter().copied().chain(ids).collect::<Vec<_>>().into();
-                    query.reach=completed.ready.result.gaps.as_ref().map(|masks|layer_render::RegionGapMasks::STOPS[masks.active]);
-                    query.trail=Some(layer_render::RegionFillTrail {transaction,points:Default::default()});
-                    let operation=completed.ready.operation.clone();let color=completed.ready.color;let basis=completed.ready.basis;
-                    let gesture=self.region_tools.gesture.as_mut().unwrap();gesture.before=Some(completed.before);gesture.amendment=Some((completed.checkpoint,after));gesture.ready=Some(completed.ready);
+                    query.reach=completed.ready.gaps.as_ref().map(|masks|layer_render::RegionGapMasks::STOPS[masks.active]);
+                    request.restart();
+                    let purpose=completed.ready.purpose();
+                    let gesture=self.region_tools.gesture.as_mut().unwrap();gesture.before=Some(completed.before);
+                    gesture.segments=request.trail.as_ref().map_or_else(Vec::new,|trail|trail.segments.to_vec());gesture.amendment=Some((completed.checkpoint,after));gesture.ready=Some(completed.ready);
                     if let Err(cause)=self.show_fill_preview(){self.notify(cause);}
-                    self.queue_region(request,Purpose::Region {operation:Some(operation),color,basis});
+                    self.queue_region(request,purpose);
                     return true;
                 }
                 if !self.state.reduced_motion {
@@ -193,7 +226,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                     if gesture.hold.is_none() && (gesture.point.x-gesture.start.x).hypot(gesture.point.y-gesture.start.y)>self.interaction.touch_policy.slop {
                         gesture.dragging=true;
                     }
-                    if gesture.dragging {let p=self.state.camera.input_transform().map(event.surface_position);gesture.path.push([p.x,p.y]);}
+                    if gesture.dragging {gesture.drag_to(self.state.camera.input_transform().map(event.surface_position));}
                 }
                 self.finish_fill_reveal();
                 if let Err(cause)=self.slide_fill_gesture(){self.notify(cause);}
@@ -204,7 +237,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                 if let Some(gesture)=&mut self.region_tools.gesture && gesture.touch.is_some() {
                     gesture.admitted=true;
                 }
-                if let Some(gesture)=&mut self.region_tools.gesture && gesture.dragging {let p=self.state.camera.input_transform().map(event.surface_position);gesture.path.push([p.x,p.y]);}
+                if let Some(gesture)=&mut self.region_tools.gesture && gesture.dragging {gesture.drag_to(self.state.camera.input_transform().map(event.surface_position));}
                 if let Some(gesture)=&mut self.region_tools.gesture {gesture.released=true;}
                 if let Err(cause)=self.continue_fill_trail(){self.notify(cause);}
                 if let Err(cause)=self.commit_fill_gesture(){self.notify(cause);}
@@ -220,7 +253,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             && completed.owner==self.engine.document().owner && completed.layer==layer) else{return Vec::new();};
         let scale=self.logical_viewport.map_or(1.,|logical|self.state.camera.viewport[0] as f32/logical[0]);
         let limit=6.*f64::from(scale/self.state.camera.zoom);
-        completed.seals.iter().filter(|(a,b,_)|segment_distance(point,*a,*b)<=limit).map(|(_,_,id)|*id).collect()
+        completed.seals().filter(|(a,b,_)|segment_distance(point,*a,*b)<=limit).map(|(_,_,id)|*id).collect()
     }
     pub(super) fn tap_vector_fill_seal(&mut self,point:Point)->Result<bool,String> {
         if !matches!(self.layer_interaction.tool,LayerCanvasTool::Region {fill:true,..}) {return Ok(false);}
@@ -229,16 +262,24 @@ impl<R:CanvasRenderer> UiSession<R> {
         let mut completed=self.region_tools.vector_completed.take().unwrap();
         self.abandon_region();self.clear_fill_preview();
         let excluded=completed.excluded.iter().copied().chain(ids).collect::<Vec<_>>();
+        let points:Vec<_>=completed.fills.iter().map(|(_,point,_)|*point).collect();
         let (_,lines)=self.vector_line_sources(layer,completed.source);
-        if let Some(face)=layer_core::authored::vector::vector_face(&lines,completed.point,Some(completed.reach),&excluded) {
+        let found:Vec<_>=points.iter().map(|point|layer_core::authored::vector::vector_face(&lines,*point,Some(completed.reach),&excluded)).collect();
+        if found.iter().all(Option::is_some) {
+            let faces=self.distinct_faces(&points,found);
             let doc=self.engine.document();let object=doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-            if let Some(position)=object.find(completed.path) && let Some(Record::Path(path))=object.record(position) {
-                let [ox,oy]=doc.scene().occurrence_offset64(layer);
+            let [ox,oy]=doc.scene().occurrence_offset64(layer);
+            let (mut changes,mut fills)=(Vec::new(),Vec::new());
+            for (id,point,_) in &completed.fills {
+                let Some(position)=object.find(*id) else{continue;};let Some(Record::Path(path))=object.record(position) else{continue;};
+                let Some((_,face))=faces.iter().find(|(at,_)|at==point) else {changes.push((position,None));continue;};
                 let geometry=face.geometry.transformed(|p|[p[0]-ox,p[1]-oy]).map_err(str::to_string)?;
-                let changed=object.replace([(position,Some(Record::Path(path.with_geometry(std::sync::Arc::new(geometry)))))]);
-                let edit=doc.vector_object_edit(layer,changed).map_err(error)?;
+                changes.push((position,Some(Record::Path(path.with_geometry(std::sync::Arc::new(geometry))))));fills.push((*id,*point,face.clone()));
+            }
+            if !fills.is_empty() {
+                let edit=doc.vector_object_edit(layer,object.replace(changes)).map_err(error)?;
                 self.engine.amend_edit(edit).map_err(error)?;self.layer_interaction.changed=true;
-                completed.checkpoint=self.engine.checkpoint();completed.excluded=excluded;completed.seals=face.seals;
+                completed.checkpoint=self.engine.checkpoint();completed.excluded=excluded;completed.fills=fills;
             }
         }
         self.region_tools.vector_completed=Some(completed);Ok(true)
@@ -248,58 +289,53 @@ impl<R:CanvasRenderer> UiSession<R> {
         if !self.vector_seal_hits(layer,point).is_empty(){return Ok(true);}
         self.region_tools.vector_completed=None;
         let source=self.lines_from(self.region_tools.source[1]);
-        let extent=self.engine.document().composition().size.map(f64::from);
-        if !(0. ..extent[0]).contains(&point[0]) || !(0. ..extent[1]).contains(&point[1]) {return Ok(false);}
+        let symmetry=self.working_symmetry();let points=self.fill_points(symmetry,point);
+        if points.first()!=Some(&point) {return Ok(false);}
         let target=self.engine.document().scene().source_target(layer);
         if self.region_source(source,None,target,Lines::Tap).is_none(){return Ok(false);}
         let doc=self.engine.document();let [ox,oy]=doc.scene().occurrence_offset64(layer);
         let object=doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-        let hit=self.vector_fill_hit(object,[point[0]-ox,point[1]-oy],source);
-        if hit.is_some_and(|(_,path)|path.style.entries.iter().any(|entry|matches!(entry,PaintEntry::Fill(_)))) {return Ok(true);}
+        let hits:Vec<_>=points.iter().map(|[x,y]|self.vector_fill_hit(object,[x-ox,y-oy],source).map(|(_,path)|path)).collect();
+        if hits.iter().flatten().any(|path|path.style.entries.iter().any(|entry|matches!(entry,PaintEntry::Fill(_)))) {return Ok(true);}
         if self.state.colors.transparent(){return Ok(false);}
         let original=object.clone();let checkpoint=self.engine.checkpoint();let style=self.vector_fill_style()?;
         let mut preview=style.as_ref().clone();
         for entry in &mut preview.entries {if let PaintEntry::Fill(fill)=entry && let Paint::Color {color,..}=&mut fill.paint {color.rgba[3]*=0.5;}}
         let (_,lines)=self.vector_line_sources(layer,source);
         let reach=self.region_tools.gap_reach.or_else(||(!self.region_tools.refinement.close_gaps).then_some(0));
-        let face=layer_core::authored::vector::vector_face(&lines,point,reach,&[]);
-        if hit.is_some_and(|(_,path)|face.as_ref().is_none_or(|face|face.boundary.len()==1 && std::ptr::eq(lines[*face.boundary.first().unwrap()].path,path))) {return Ok(true);}
-        let active=layer_render::RegionGapMasks::STOPS.iter().position(|r|Some(*r)==reach.or_else(||face.as_ref().map(|face|face.reach))).unwrap_or(1);
-        let mut slots=std::array::from_fn(|_|None);slots[active]=Some(face.clone());
-        let vector=VectorFill {layer,source,point,original,checkpoint,style,preview:std::sync::Arc::new(preview),slots,active,probed:point.map(|v|v as f32),faces:face.into_iter().collect()};
+        let faces:Vec<_>=points.iter().map(|point|layer_core::authored::vector::vector_face(&lines,*point,reach,&[])).collect();
+        if hits.iter().zip(&faces).any(|(hit,face)|hit.is_some_and(|path|face.as_ref().is_none_or(|face|face.boundary.len()==1 && std::ptr::eq(lines[*face.boundary.first().unwrap()].path,path)))) {return Ok(true);}
+        let active=layer_render::RegionGapMasks::STOPS.iter().position(|r|Some(*r)==reach.or_else(||faces[0].as_ref().map(|face|face.reach))).unwrap_or(1);
+        let faces=self.distinct_faces(&points,faces);
+        let mut slots=std::array::from_fn(|_|None);slots[active]=Some(faces.clone());
+        let vector=VectorFill {layer,source,points,original,checkpoint,style,preview:std::sync::Arc::new(preview),slots,active,probed:point.map(|v|v as f32),faces};
         self.region_tools.gesture=Some(Gesture {transaction:self.region_tools.generation,owner:self.engine.document().owner,device:event.device_id,started:event.timestamp_ns,
             start:event.surface_position,point:event.surface_position,tool:event.tool,touch:(event.tool==ToolKind::Finger).then_some(event.device_id),admitted:event.tool!=ToolKind::Finger,
             released:false,hold:None,waiting:false,tick:0,dragging:false,original_tolerance:self.region_tools.tolerance,original_reach:self.region_tools.gap_reach,
-            original_close:self.region_tools.refinement.close_gaps,vector:Some(vector),request:None,ready:None,revision:0,path:vec![point.map(|v|v as f32)],before:None,amendment:None});
+            original_close:self.region_tools.refinement.close_gaps,vector:Some(vector),request:None,ready:None,revision:0,symmetry,reached:Point {x:point[0] as f32,y:point[1] as f32},segments:Vec::new(),before:None,amendment:None});
         if event.tool!=ToolKind::Finger {self.show_fill_preview()?;}
         Ok(false)
     }
     fn vector_fill_slot(&mut self,slot:usize) {
         let Some(vector)=self.region_tools.gesture.as_ref().and_then(|gesture|gesture.vector.as_ref()).filter(|vector|vector.slots[slot].is_none()) else{return;};
-        let (_,lines)=self.vector_line_sources(vector.layer,vector.source);
-        let face=layer_core::authored::vector::vector_face(&lines,vector.point,Some(layer_render::RegionGapMasks::STOPS[slot]),&[]);
-        self.region_tools.gesture.as_mut().unwrap().vector.as_mut().unwrap().slots[slot]=Some(face);
+        let faces=self.vector_faces(vector.layer,vector.source,&vector.points,Some(layer_render::RegionGapMasks::STOPS[slot]));
+        self.region_tools.gesture.as_mut().unwrap().vector.as_mut().unwrap().slots[slot]=Some(faces);
     }
     fn continue_vector_fill(&mut self)->Result<(),String> {
         let tolerance=0.25*self.document_per_surface_pixel();
         let Some(gesture)=self.region_tools.gesture.as_mut().filter(|gesture|gesture.dragging && gesture.vector.is_some()) else{return Ok(());};
-        let vector=gesture.vector.as_mut().unwrap();let point=*gesture.path.last().unwrap();
-        if point==vector.probed {return Ok(());}vector.probed=point;let point=point.map(f64::from);
-        if vector.faces.iter().any(|face| {
-            let mut path=PathItem::new(ItemId(0),std::sync::Arc::new(face.geometry.clone()),vector.style.clone());path.fill_rule=FillRule::EvenOdd;
-            path.encloses(point,tolerance)
-        }) {return Ok(());}
-        let (layer,source,active)=(vector.layer,vector.source,vector.active);let doc=self.engine.document();let [ox,oy]=doc.scene().occurrence_offset64(layer);
-        if self.vector_fill_hit(doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?,[point[0]-ox,point[1]-oy],source)
-            .is_some_and(|(_,path)|path.style.entries.iter().any(|entry|matches!(entry,PaintEntry::Fill(_)))) {return Ok(());}
-        let (_,lines)=self.vector_line_sources(layer,source);
-        let face=layer_core::authored::vector::vector_face(&lines,point,Some(layer_render::RegionGapMasks::STOPS[active]),&[]);
-        if let Some(face)=face {
-            let vector=self.region_tools.gesture.as_mut().unwrap().vector.as_mut().unwrap();
-            if vector.faces.is_empty() {vector.point=point;}
-            vector.faces.push(face);self.show_fill_preview()?;
-        }
-        Ok(())
+        let vector=gesture.vector.as_mut().unwrap();let point=[gesture.reached.x,gesture.reached.y];
+        if point==vector.probed {return Ok(());}vector.probed=point;
+        let (symmetry,layer,source,active)=(gesture.symmetry,vector.layer,vector.source,vector.active);
+        let vector=self.region_tools.gesture.as_ref().unwrap().vector.as_ref().unwrap();
+        let doc=self.engine.document();let [ox,oy]=doc.scene().occurrence_offset64(layer);let object=doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let points:Vec<_>=self.fill_points(symmetry,point.map(f64::from)).into_iter().filter(|&[x,y]|!vector.faces.iter().any(|(_,face)|face_encloses(face,[x,y],tolerance))
+            && !self.vector_fill_hit(object,[x-ox,y-oy],source).is_some_and(|(_,path)|path.style.entries.iter().any(|entry|matches!(entry,PaintEntry::Fill(_))))).collect();
+        let faces=self.vector_faces(layer,source,&points,Some(layer_render::RegionGapMasks::STOPS[active]));
+        if faces.is_empty() {return Ok(());}
+        let vector=self.region_tools.gesture.as_mut().unwrap().vector.as_mut().unwrap();
+        if vector.faces.is_empty() {vector.points=points;}
+        vector.faces.extend(faces);self.show_fill_preview()
     }
     fn commit_vector_fill(&mut self)->Result<(),String> {
         if !self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.admitted && gesture.released){return Ok(());}
@@ -307,77 +343,81 @@ impl<R:CanvasRenderer> UiSession<R> {
         if self.engine.checkpoint()!=vector.checkpoint || self.engine.document().owner!=gesture.owner {return Ok(());}
         let restore=self.engine.document().vector_object_edit(vector.layer,vector.original.clone()).map_err(error)?;
         self.engine.preview_edit(restore).map_err(error)?;
-        let path=vector.original.allocate_id();
-        let result=self.insert_vector_fills(vector.layer,vector.faces.iter().map(|face|face.geometry.clone()).collect(),vector.style.clone(),false);
+        let result=self.insert_vector_fills(vector.layer,None,vector.faces.iter().map(|(_,face)|face.geometry.clone()).collect(),vector.style.clone(),false);
         if let Err(cause)=result {self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Err(cause);}
-        if let [face]=vector.faces.as_slice() {
-            self.region_tools.vector_completed=Some(VectorCompleted {checkpoint:self.engine.checkpoint(),owner:gesture.owner,layer:vector.layer,source:vector.source,path,point:vector.point,
-                reach:layer_render::RegionGapMasks::STOPS[vector.active],excluded:Vec::new(),seals:face.seals.clone()});
+        if !vector.faces.is_empty() {
+            let fills=vector.original.allocate_ids().zip(&vector.faces).map(|(id,(point,face))|(id,*point,face.clone())).collect();
+            self.region_tools.vector_completed=Some(VectorCompleted {checkpoint:self.engine.checkpoint(),owner:gesture.owner,layer:vector.layer,source:vector.source,fills,
+                reach:layer_render::RegionGapMasks::STOPS[vector.active],excluded:Vec::new()});
         }
         self.refresh_tools();Ok(())
     }
-    pub(in crate::session) fn accept_fill_result(&mut self,result:layer_render::RegionResult,operation:layer_core::RasterOperationKind,
+    pub(in crate::session) fn accept_fill_result(&mut self,mut result:layer_render::RegionResult,operation:layer_core::RasterOperationKind,
         color:Option<layer_core::color::RgbColor>,basis:layer_core::Affine)->Result<u32,String> {
         let Some(gesture)=&mut self.region_tools.gesture else{return Ok(0);};
-        gesture.ready=Some(Ready {result,operation,color,basis});gesture.waiting=false;gesture.revision=gesture.revision.wrapping_add(1);
+        let trail=gesture.request.as_ref().and_then(|request|request.trail.as_ref()).filter(|trail|trail.continued);
+        let mut gaps=result.gaps.take();let mut areas=Vec::new();
+        if trail.is_some() && let (Some(masks),Some(earlier))=(&mut gaps,gesture.ready.as_ref().and_then(|ready|ready.gaps.as_ref())) {
+            masks.active=masks.active.max(earlier.active);masks.line_bounded|=earlier.line_bounded;
+            masks.seals=earlier.seals.iter().chain(masks.seals.iter().filter(|seal|!earlier.seals.contains(seal))).cloned().collect();
+        }
+        let empty=|result:&layer_render::RegionResult|result.pixels.bounds()==[0;4];
+        if trail.is_some_and(|trail|!trail.joined) && let Some(earlier)=gesture.ready.take() {areas=earlier.areas;areas.retain(|(result,_)|!empty(result));}
+        let next=result.next;
+        if areas.is_empty() || !empty(&result) {areas.push((result,operation));}
+        gesture.ready=Some(Ready {areas,next,gaps,color,basis});gesture.waiting=false;gesture.revision=gesture.revision.wrapping_add(1);
         let released=gesture.released;
         self.continue_fill_trail()?;
-        if released {self.commit_fill_gesture()?;}else if self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.admitted){self.show_fill_preview()?;}
+        if released {self.commit_fill_gesture()?;}else if self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.admitted && (gesture.dragging || !gesture.waiting)){self.show_fill_preview()?;}
         self.engage_fill_hold();
         self.publish_fill_gesture()
     }
-    fn fill_payload(&self)->Result<Option<(Selection,layer_core::RasterOperationKind,Option<layer_core::color::RgbColor>)>,String> {
-        let Some(ready)=self.region_tools.gesture.as_ref().and_then(|gesture|gesture.ready.as_ref()) else{return Ok(None);};
-        let mut operation=ready.operation.clone();
-        let selection=Self::apply_region_result(&ready.result,Some(&mut operation),ready.basis)?;
-        Ok(Some((selection,operation,ready.color)))
-    }
-    pub(in crate::session) fn fill_query_trail(&self)->Option<layer_render::RegionFillTrail> {
-        self.region_tools.gesture.as_ref().map(|gesture|layer_render::RegionFillTrail {transaction:gesture.transaction,
-            points:if gesture.dragging {gesture.path.clone().into()}else{Default::default()}})
+    fn fill_areas(ready:&Ready)->Result<Vec<(Option<Selection>,layer_core::RasterOperationKind)>,String> {
+        ready.areas.iter().map(|(result,operation)| {
+            let mut operation=operation.clone();
+            Ok((Some(Self::apply_region_result(result,Some(&mut operation),ready.basis)?),operation))
+        }).collect()
     }
     fn continue_fill_trail(&mut self)->Result<(),String> {
         if self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.vector.is_some()) {return self.continue_vector_fill();}
-        let Some(gesture)=self.region_tools.gesture.as_mut().filter(|gesture|gesture.dragging && !gesture.waiting) else{return Ok(());};
+        let Some(gesture)=self.region_tools.gesture.as_mut().filter(|gesture|!gesture.waiting) else{return Ok(());};
         let Some(ready)=&gesture.ready else{return Ok(());};let Some(request)=&gesture.request else{return Ok(());};
-        let next=ready.result.gaps.as_ref().and_then(|gaps|gaps.next);
-        let changed=request.fill.as_ref().and_then(|fill|fill.trail.as_ref()).is_none_or(|trail|trail.points.as_ref()!=gesture.path);
-        if next.is_none() && !changed {return Ok(());}
+        let next=ready.next;
+        if next.is_none() && request.trail.as_ref().map_or(&[][..],|trail|&trail.segments)==gesture.segments {return Ok(());}
         let mut request=request.clone();request.position=next.unwrap_or(request.position);
-        if let Some(fill)=&mut request.fill {fill.trail=Some(layer_render::RegionFillTrail {transaction:gesture.transaction,points:gesture.path.clone().into()});}
-        let operation=ready.operation.clone();let color=ready.color;let basis=ready.basis;gesture.waiting=true;
-        self.queue_region(request,Purpose::Region {operation:Some(operation),color,basis});Ok(())
+        request.trail=Some(layer_render::RegionTrail {continued:request.trail.is_some(),joined:gesture.dragging || request.trail.is_some_and(|trail|trail.joined),segments:gesture.segments.clone().into()});
+        let purpose=ready.purpose();gesture.waiting=true;
+        self.queue_region(request,purpose);Ok(())
     }
     fn show_fill_preview(&mut self)->Result<(),String> {
         if let Some(vector)=self.region_tools.gesture.as_ref().and_then(|gesture|gesture.vector.as_ref()) {
-            let object=self.vector_fill_object(vector.layer,vector.original.clone(),vector.faces.iter().map(|face|face.geometry.clone()).collect(),vector.preview.clone(),false)?;
+            let object=self.vector_fill_object(vector.layer,vector.original.clone(),vector.faces.iter().map(|(_,face)|face.geometry.clone()).collect(),vector.preview.clone(),false)?;
             let edit=self.engine.document().vector_object_edit(vector.layer,object).map_err(error)?;
             self.engine.preview_edit(edit).map_err(error)?;self.layer_interaction.changed=true;return Ok(());
         }
-        let Some((selection,kind,_))=self.fill_payload()? else{return Ok(());};
-        let (target,operation)=self.paint_operation_data(Some(selection),kind)?;
-        let gesture=self.region_tools.gesture.as_ref().unwrap();
-        self.engine.set_fill_preview(Some(layer_render::FillPreview {transaction:gesture.transaction,revision:gesture.revision,target,operation}));
+        let Some((gesture,ready))=self.region_tools.gesture.as_ref().and_then(|gesture|Some((gesture,gesture.ready.as_ref()?))) else{return Ok(());};
+        let areas=Self::fill_areas(ready)?.into_iter().map(|(selection,kind)|self.paint_operation_data(selection,kind)).collect::<Result<Vec<_>,_>>()?;
+        let target=areas[0].0;
+        let preview=layer_render::FillPreview {transaction:gesture.transaction,revision:gesture.revision,target,operations:areas.into_iter().map(|(_,operation)|operation).collect()};
+        self.engine.set_fill_preview(Some(preview));
         self.region_tools.preview_active=true;
         Ok(())
     }
     fn commit_fill_gesture(&mut self)->Result<(),String> {
         if self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.vector.is_some()) {return self.commit_vector_fill();}
         if !self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.admitted && gesture.released && !gesture.waiting && gesture.ready.is_some()){return Ok(());}
-        let empty=self.region_tools.gesture.as_ref().unwrap().ready.as_ref().unwrap().result.pixels.bounds()==[0;4];
-        let payload=self.fill_payload()?;
-        let gesture=self.region_tools.gesture.take().unwrap();
+        let gesture=self.region_tools.gesture.take().unwrap();let ready=gesture.ready.as_ref().unwrap();
+        let empty=ready.areas.iter().all(|(result,_)|result.pixels.bounds()==[0;4]);
         if self.region_tools.preview_active {self.engine.set_fill_preview(None);self.region_tools.preview_active=false;}
         if empty && gesture.amendment.is_some() {
             self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Ok(());
         }
         if empty {self.finish_fill_reveal();}
-        if !empty && let Some((selection,operation,color))=payload {
-            let committed=(||if let Some((checkpoint,_))=&gesture.amendment {
-                let (target,mut operation)=self.paint_operation_data(Some(selection),operation)?;
-                operation.coverage.target=self.engine.allocate_coverage_handle();operation.coverage.use_.source=operation.coverage.target;
-                self.engine.amend_raster_operation(target,operation,*checkpoint).map_err(error).map(|()|{self.layer_interaction.changed=true;})
-            }else{self.paint_operation(Some(selection),operation,color.as_slice())})();
+        if !empty {
+            let committed=Self::fill_areas(ready).and_then(|areas|if let Some((checkpoint,_))=&gesture.amendment {
+                let operations=self.stored_operations(areas)?;
+                self.engine.amend_raster_operations(operations,*checkpoint).map_err(error).map(|()|{self.layer_interaction.changed=true;})
+            }else{self.paint_operations(areas,ready.color.as_slice())});
             if let Err(cause)=committed {self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Err(cause);}
             if let (Some(before),Some(request),Some(ready))=(gesture.before,gesture.request,gesture.ready) {
                 self.region_tools.completed=Some(Completed {checkpoint:self.engine.checkpoint(),owner:self.engine.document().owner,before,request,ready});
@@ -488,14 +528,14 @@ impl<R:CanvasRenderer> UiSession<R> {
                     request=gesture.request.clone();request.as_mut().unwrap().tolerance=value;
                 }
             }
-            if let Some(request)=request {let ready=gesture.ready.as_ref().unwrap();query=Some((request,ready.operation.clone(),ready.color,ready.basis));gesture.waiting=true;}
+            if let Some(mut request)=request {request.restart();query=Some((request,gesture.ready.as_ref().unwrap().purpose()));gesture.waiting=true;}
         }
         if let Some(slot)=vector_slot {
             self.vector_fill_slot(slot);
             let vector=self.region_tools.gesture.as_mut().unwrap().vector.as_mut().unwrap();
-            vector.faces=vector.slots[slot].as_ref().unwrap().iter().cloned().collect();
+            vector.faces=vector.slots[slot].clone().unwrap();
         }
-        if let Some((request,operation,color,basis))=query {self.queue_region(request,Purpose::Region {operation:Some(operation),color,basis});}
+        if let Some((request,purpose))=query {self.queue_region(request,purpose);}
         if show {self.show_fill_preview()?;}
         Ok(())
     }
@@ -517,11 +557,11 @@ impl<R:CanvasRenderer> UiSession<R> {
             let seals=if gesture.hold.is_some() {gesture.gap_view().into_iter().flat_map(|(_,_,seals)|seals).map(|seal|seal.map(|p|transform(Point{x:p[0],y:p[1]}))).collect::<Vec<_>>()}else{Vec::new()};
             FillGestureView {transaction:gesture.transaction,tip,ring,pill,resize_cursor:gesture.hold.is_some(),seals:seals.into(),tick:gesture.tick}
         }).or_else(||self.region_tools.vector_completed.as_ref().filter(|completed|completed.checkpoint==self.engine.checkpoint()
-            && completed.owner==self.engine.document().owner && self.engine.document().working.occurrence==Some(completed.layer) && !completed.seals.is_empty()).map(|completed| {
-                let seals=completed.seals.iter().map(|(a,b,_)|[a,b].map(|p|transform(Point{x:p[0] as f32,y:p[1] as f32}))).collect::<Vec<_>>();
+            && completed.owner==self.engine.document().owner && self.engine.document().working.occurrence==Some(completed.layer) && completed.seals().next().is_some()).map(|completed| {
+                let seals=completed.seals().map(|(a,b,_)|[a,b].map(|p|transform(Point{x:p[0] as f32,y:p[1] as f32}))).collect::<Vec<_>>();
                 FillGestureView {transaction:0,tip:[0.;2],ring:None,pill:None,seals:seals.into(),tick:0,resize_cursor:false}
             })).or_else(||self.region_tools.completed.as_ref().filter(|completed|completed.checkpoint==self.engine.checkpoint() && completed.owner==self.engine.document().owner)
-            .and_then(|completed|completed.ready.result.gaps.as_ref()).map(|masks| {
+            .and_then(|completed|completed.ready.gaps.as_ref()).map(|masks| {
                 let seals=masks.seals.iter().flat_map(seal_segments)
                     .map(|segment|segment.map(|[x,y]|transform(Point {x,y}))).collect::<Vec<_>>();
                 FillGestureView {transaction:0,tip:[0.;2],ring:None,pill:None,seals:seals.into(),tick:0,resize_cursor:false}

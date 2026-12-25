@@ -257,6 +257,7 @@ workspace-tool-description-snap-rulers = จำกัดเส้นที่ว
 workspace-tool-description-delete-ruler = ลบเส้นนำทางวาดภาพที่เลือก
 workspace-tool-description-pause-ruler = ปิดเส้นนำทางที่เลือกโดยไม่ลบ
 workspace-tool-description-center-ruler = ย้ายเส้นนำทางที่เลือกไปกลางหน้า
+workspace-tool-description-new-symmetry-ruler = เพิ่มเส้นนำทางสมมาตรอีกเส้นและพักเส้นปัจจุบัน
 workspace-tool-description-auto-select = เลือกบริเวณเชื่อมต่อที่มีสีคล้ายกัน
 workspace-tool-description-fill = เติมสีวาดในบริเวณเชื่อมต่อ
 workspace-tool-description-undo = เลิกทำการเปลี่ยนแปลงล่าสุด

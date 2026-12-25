@@ -2413,44 +2413,27 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         self.phone_layout()?;
         let mut primary = self.application_menu(crate::ApplicationMenu::Primary);
         let mut sections = primary.sections.split_off(2);
-        {
-            let fixed = self.state().workspace.layout.fixed_settings();
-            let grid = self.state().effective_phone_grid();
-            let has_picker = |picker| {
-                grid.tiles.iter().any(|t| {
-                    t.kind.control().and_then(|c| c.drawer_picker_in(true)) == Some(picker)
-                })
-            };
-            let mut pickers = Vec::new();
-            if !has_picker(crate::DrawerPicker::FillAndShape) {
-                let mut item = crate::ContextMenuItem::command(
-                    self.localization().text(crate::MessageId::BRUSH_LIBRARY_FILL_AND_SHAPE_TITLE).to_string(),
-                    crate::UiAction::Phone { action: PhoneAction::Picker { picker: crate::DrawerPicker::FillAndShape } },
-                );
-                item.icon = Some("layer-fill-symbolic".into());
+        let fixed = self.state().workspace.layout.fixed_settings();
+        let grid = self.state().effective_phone_grid();
+        let mut pickers = Vec::new();
+        let mut offer = |label: String, picker, icon: &str, enabled| {
+            if !grid.tiles.iter().any(|t| t.kind.control().and_then(|c| c.drawer_picker_in(true)) == Some(picker)) {
+                let mut item = crate::ContextMenuItem::command(label, crate::UiAction::Phone { action: PhoneAction::Picker { picker } });
+                item.icon = Some(icon.into());
+                item.enabled = enabled;
                 pickers.push(item);
             }
-            if fixed && !has_picker(crate::DrawerPicker::Select) {
-                let cmd = self.command(crate::CommandId::Select);
-                let mut item = crate::ContextMenuItem::command(
-                    cmd.label.to_string(),
-                    crate::UiAction::Phone { action: PhoneAction::Picker { picker: crate::DrawerPicker::Select } },
-                );
-                item.icon = Some("layer-select-symbolic".into());
-                item.enabled = cmd.enabled;
-                pickers.push(item);
-            }
-            if fixed && !has_picker(crate::DrawerPicker::Filters) {
-                let mut item = crate::ContextMenuItem::command(
-                    crate::Panel::Adjustments.localized_label(self.localization()).to_string(),
-                    crate::UiAction::Phone { action: PhoneAction::Picker { picker: crate::DrawerPicker::Filters } },
-                );
-                item.icon = Some("layer-adjustments-symbolic".into());
-                pickers.push(item);
-            }
-            if !pickers.is_empty() {
-                sections.insert(0, pickers);
-            }
+        };
+        let fill_and_shape = self.localization().text(crate::MessageId::BRUSH_LIBRARY_FILL_AND_SHAPE_TITLE).to_string();
+        offer(fill_and_shape, crate::DrawerPicker::FillAndShape, "layer-fill-symbolic", true);
+        if fixed {
+            let select = self.command(crate::CommandId::Select);
+            offer(select.label.to_string(), crate::DrawerPicker::Select, "layer-select-symbolic", select.enabled);
+            let filters = crate::Panel::Adjustments.localized_label(self.localization()).to_string();
+            offer(filters, crate::DrawerPicker::Filters, "layer-adjustments-symbolic", true);
+        }
+        if !pickers.is_empty() {
+            sections.insert(0, pickers);
         }
         let list = crate::ContextMenu { title: primary.title.clone(), sections };
         let commands = phone_menu_footer_commands(self.state().platform)

@@ -262,6 +262,7 @@ workspace-tool-description-snap-rulers = Ограничивать мазки н�
 workspace-tool-description-delete-ruler = Удалить выбранную направляющую рисования
 workspace-tool-description-pause-ruler = Отключить выбранную направляющую, не удаляя её
 workspace-tool-description-center-ruler = Переместить выбранную направляющую в середину страницы
+workspace-tool-description-new-symmetry-ruler = Добавить ещё одну направляющую симметрии и приостановить текущую
 workspace-tool-description-auto-select = Выделить связанную область похожего цвета
 workspace-tool-description-fill = Залить связанную область текущим цветом
 workspace-tool-description-undo = Отменить последнее изменение

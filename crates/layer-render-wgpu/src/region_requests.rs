@@ -81,6 +81,7 @@ struct Running {
     /// Pyramid levels this job builds, for later previews.
     levels: Vec<wgpu::Buffer>,
     underfill: Option<(wgpu::Buffer,u64)>,
+    next: Option<wgpu::Buffer>,
 }
 impl RegionRequests {
     fn refinement(request:&RegionRequest)->layer_render::RegionRefinement {
@@ -375,7 +376,7 @@ impl RegionRequests {
         let (paper,grain,radius)=Self::paper(r,request)?;
         let input=flood::Input {device:&r.device,mask:classified,paper:&paper};
         let id=request.request_id;
-        let whole=!request.contiguous || request.enclosure.is_some() || request.fill.as_ref().and_then(|fill|fill.trail.as_ref()).is_some_and(|trail|!trail.points.is_empty());
+        let whole=!request.contiguous || request.enclosure.is_some() || request.trail.is_some();
         let mut scope=self.scope.take().filter(|(scope,_)|*scope==id).map(|(_,scope)|scope);
         if scope.is_none() && !whole && self.cache.as_ref().is_some_and(|cache|cache.sampling==region_sources::Sampling::Retained && cache.seeded!=Some(id)) {
             self.scope=Some((id,Scope::Check(frame_demand::Delivery::from_receiver(self.flood.read_stale(&r.device,encoder),r.device.loss()))));
@@ -650,7 +651,7 @@ impl RegionRequests {
             selection, map, ..
         } = &request.source
         {
-            flood::Region { gaps: None,
+            flood::Region { gaps: None, next: None,
                 coverage: self.resample_mapped(r, &mut encoder, extent, selection, map)?,
                 bounds_offset: 0,
                 underfill: None,
@@ -667,7 +668,7 @@ impl RegionRequests {
                 mapped_at_creation: false,
             });
             encoder.copy_buffer_to_buffer(buffer, 0, &copy, 0, buffer.size());
-            flood::Region { gaps: None,
+            flood::Region { gaps: None, next: None,
                 coverage: copy,
                 bounds_offset: 0,
                 underfill: None,
@@ -690,7 +691,7 @@ impl RegionRequests {
                 },
             };
             if !lines {
-                flood::Region { gaps: None,
+                flood::Region { gaps: None, next: None,
                     coverage: classified,
                     bounds_offset: 0,
                     underfill: None,
@@ -712,7 +713,7 @@ impl RegionRequests {
                     &classified,
                     request.contiguous,
                     request.enclosure.is_some(),
-                    &paper, self.stop_mask.as_ref().map(|stop|(stop,request.fill_areas.is_none())),request.fill.as_ref(),
+                    &paper, self.stop_mask.as_ref().map(|stop|(stop,request.fill_areas.is_none())),request.fill.as_ref(),request.trail.as_ref(),
                     match &self.scope {Some((id,Scope::Known(probe))) if *id==request.request_id=>Some(&probe.flagged),_=>None},
                 )?
             }
@@ -759,7 +760,7 @@ impl RegionRequests {
                 None => None,
             };
             let [w, h] = extent;
-            let underfill = input.underfill;
+            let (underfill, next) = (input.underfill, input.next);
             let job = self.refiner.as_ref().unwrap().job(
                 &r.device,
                 &mut encoder,
@@ -771,14 +772,14 @@ impl RegionRequests {
                 Vec::new(),
             )?;
             let probe = tone.and_then(|t| t.probe);
-            let running = Running { flood, then: Then::Refine(job), request_id: request.request_id, probe, placement: layer_core::Affine::IDENTITY, levels: Vec::new(), underfill };
+            let running = Running { flood, then: Then::Refine(job), request_id: request.request_id, probe, placement: layer_core::Affine::IDENTITY, levels: Vec::new(), underfill, next };
             self.advance(r, encoder, running)?;
             return Ok(true);
         } else {
             (input, extent, false)
         };
         let probe = tone.and_then(|t| t.probe);
-        let running = Running { flood, then: Then::Finish(region, extent, byte_coverage), request_id: request.request_id, probe, placement: layer_core::Affine::IDENTITY, levels: Vec::new(), underfill: None };
+        let running = Running { flood, then: Then::Finish(region, extent, byte_coverage), request_id: request.request_id, probe, placement: layer_core::Affine::IDENTITY, levels: Vec::new(), underfill: None, next: None };
         self.advance(r, encoder, running)?;
         Ok(true)
     }
@@ -891,6 +892,7 @@ impl RegionRequests {
             placement: plan.placement(),
             levels,
             underfill: None,
+            next: None,
         };
         self.advance(r, encoder, running)?;
         Ok(true)
@@ -938,6 +940,7 @@ impl RegionRequests {
         }
         let extent = job.extent();
         region.underfill = running.underfill;
+        region.next = running.next;
         self.finish(r, encoder, region, extent, true, running.request_id, running.probe, running.placement);
         self.refiner.as_mut().unwrap().timed(&r.queue, timing);
         Ok(())
@@ -970,11 +973,12 @@ impl RegionRequests {
         let readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("region history snapshot"),size,
             usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         encoder.copy_buffer_to_buffer(&region.coverage,0,&readback,0,mask_size);
+        if let Some(next)=&region.next {encoder.copy_buffer_to_buffer(next,0,&readback,region.bounds_offset+24,4);}
         if let Some((buffer,offset))=&region.underfill {encoder.copy_buffer_to_buffer(buffer,offset-32,&readback,mask_size,band_size);}
         if let Some(metadata)=seal_metadata {encoder.copy_buffer_to_buffer(metadata,0,&readback,mask_size+band_size,metadata_bytes);}
         if extra_size>0 {encoder.copy_buffer_to_buffer(&self.raw.tonal_statistics,0,&readback,mask_size+band_size+metadata_bytes,extra_size);}
         if let (Some(offset),Some((_,_,Some(seed))))=(seed_offset,&self.fill_seed) {encoder.copy_buffer_to_buffer(seed,0,&readback,offset,16);}
-        let capture=selection_readback::Capture {buffer:readback.clone(),size,seed_offset,coverage_size:region.bounds_offset,
+        let capture=selection_readback::Capture {buffer:readback.clone(),size,seed_offset,next:region.next.is_some(),coverage_size:region.bounds_offset,
             underfill_offset:(band_size>0).then_some(mask_size+32),seal_records:(metadata_bytes/20) as usize};
         self.readback=Some(readback);
         if gaps {encoder.clear_buffer(&region.coverage,24,Some(8));}
@@ -1012,7 +1016,7 @@ impl WgpuRasterizer {
             regions.raw.cancel();regions.flood.cancel_lines();
             if regions.cache.as_ref().is_some_and(|cache|!cache.ready) {regions.cache=None;}
         }
-        regions.preparation=preparation.zip(recipes).map(|(p,recipes)|Preparation {request:RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None,
+        regions.preparation=preparation.zip(recipes).map(|(p,recipes)|Preparation {request:RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None,
             source:p.source.clone(),reference_count:p.reference_count,paper:p.paper.clone(),tolerance:p.tolerance,
             enclosure:None,
             position:[0;2],request_id:0,refinement:p.refinement,contiguous:true,limit:None,selection:None,
@@ -1226,7 +1230,7 @@ pub(crate) mod tests {
     }
 
     fn reference_query(source: RegionSource) -> RegionRequest {
-        RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, source, reference_count: None, paper: None, enclosure: None,
+        RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, source, reference_count: None, paper: None, enclosure: None,
             contiguous: true, selection: None, request_id: 91, position: [32, 32], tolerance: 0.,
             refinement: RegionRefinement { close_gaps: false, edges: layer_render::RegionEdges::Exact, smooth_edges: false }, limit: None }
     }

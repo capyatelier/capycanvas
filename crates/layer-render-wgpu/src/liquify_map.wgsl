@@ -88,54 +88,94 @@ fn liquify_influence(dab: Dab, at: vec2<f32>) -> Influence {
     return Influence(value, gradient * dab.material.w);
 }
 
+struct Warp { position: vec2<f32>, footprint: mat2x2<f32>, influence: Influence }
+
+fn liquify_warp(dab: Dab, copy: u32, at: vec2<f32>, inverse_steps: f32) -> Warp {
+    let influence = liquify_influence(dab, at);
+    let s = influence.value;
+    let gradient = influence.gradient;
+    if s <= 0. { return Warp(at, IDENTITY, influence); }
+    var position = at;
+    var footprint = IDENTITY;
+    let delta = at - dab.center;
+    let mode = LIQUIFY_MODE;
+    if mode == 0u {
+        let motion = dab.motion * inverse_steps;
+        footprint -= outer(motion, gradient);
+        position -= s * motion;
+    } else if mode <= 2u {
+        let amount = select(-.75, .75, (mode == 1u) != (LIQUIFY_COPIES && symmetry_reflects(style.guide, copy)));
+        let angle = amount * s;
+        let rotation = mat2x2(vec2(cos(angle), sin(angle)), vec2(-sin(angle), cos(angle)));
+        footprint = rotation * (IDENTITY + outer(vec2(-delta.y, delta.x), gradient * amount));
+        position = dab.center + rotation * delta;
+    } else if mode <= 4u {
+        let amount = select(-.35, .35, mode == 3u) * inverse_steps;
+        footprint = IDENTITY * (1. + amount * s) + outer(delta, gradient * amount);
+        position += delta * (amount * s);
+    } else if mode == 5u {
+        var section = 0u;
+        if LIQUIFY_COPIES { section = symmetry_section(style.guide, at); }
+        let direction = crystal_direction(symmetry_source(style.guide, section, at), dab) - .5;
+        position += floor(symmetry_turned(style.guide, section, 24. * style.render_mode.w * s * direction) + .5);
+    } else if mode == 6u {
+        let normal = dab.previous_contact.zw;
+        if dot(normal, normal) > 0. {
+            let amount = .35 * inverse_steps;
+            let distance = dot(normal, delta);
+            footprint += outer(normal, amount * (s * normal + distance * gradient));
+            position += normal * (amount * s * distance);
+        }
+    }
+    return Warp(position, footprint, influence);
+}
+
+fn contact_warp(dab: Dab, first: u32, at: vec2<f32>, inverse_steps: f32) -> Warp {
+    var strongest = liquify_warp(dab, 0u, at, inverse_steps);
+    if !LIQUIFY_COPIES { return strongest; }
+    var total = Influence(0., vec2(0.));
+    var offset = vec2(0.);
+    var footprint = mat2x2(vec2(0.), vec2(0.));
+    for (var copy = 0u; copy < symmetry_sections(style.guide); copy++) {
+        var warp = strongest;
+        if copy > 0u { warp = liquify_warp(dabs[first + copy], copy, at, inverse_steps); }
+        let s = warp.influence.value;
+        let moved = warp.position - at;
+        total = Influence(total.value + s, total.gradient + warp.influence.gradient);
+        offset += moved * s;
+        footprint += outer(moved, warp.influence.gradient) + (warp.footprint - IDENTITY) * s;
+        if s > strongest.influence.value { strongest = warp; }
+    }
+    if LIQUIFY_MODE == 5u || total.value <= strongest.influence.value { return strongest; }
+    offset /= total.value;
+    return Warp(at + offset, IDENTITY + (footprint - outer(offset, total.gradient)) * (1. / total.value), strongest.influence);
+}
+
 fn trace_liquify(initial: vec2<f32>) -> Trace {
     var result = Trace(initial, IDENTITY, 1., vec2(0.));
     if style.deformation.z >= 0. { result.restore = style.deformation.z; return result; }
     var footprint = IDENTITY;
-    var remaining = style.operation.y;
+    var copies = 1u;
+    if LIQUIFY_COPIES { copies = symmetry_sections(style.guide); }
+    var remaining = style.operation.y / copies;
     loop {
         if remaining == 0u { break; }
         remaining -= 1u;
-        let dab = dabs[style.operation.x + remaining];
+        let first = style.operation.x + remaining * copies;
+        let dab = dabs[first];
         let steps = max(1u, u32(dab.previous_contact.x));
         let inverse_steps = 1. / f32(steps);
         for (var step = 0u; step < steps; step++) {
-            let influence = liquify_influence(dab, result.position);
-            if influence.value <= 0. { continue; }
-            let s = influence.value;
-            let gradient = influence.gradient;
-            let delta = result.position - dab.center;
-            let mode = LIQUIFY_MODE;
-            var jacobian = IDENTITY;
-            if mode == 0u {
-                let motion = dab.motion * inverse_steps;
-                jacobian -= outer(motion, gradient);
-                result.position -= s * motion;
-            } else if mode <= 2u {
-                let amount = select(-.75, .75, mode == 1u);
-                let angle = amount * s;
-                let rotation = mat2x2(vec2(cos(angle), sin(angle)), vec2(-sin(angle), cos(angle)));
-                jacobian = rotation * (IDENTITY + outer(vec2(-delta.y, delta.x), gradient * amount));
-                result.position = dab.center + rotation * delta;
-            } else if mode <= 4u {
-                let amount = select(-.35, .35, mode == 3u) * inverse_steps;
-                jacobian = IDENTITY * (1. + amount * s) + outer(delta, gradient * amount);
-                result.position += delta * (amount * s);
-            } else if mode == 5u {
-                result.position += floor(24. * style.render_mode.w * s * (crystal_direction(result.position, dab) - .5) + .5);
-            } else if mode == 6u {
-                let normal = dab.previous_contact.zw;
-                if dot(normal, normal) > 0. {
-                    let amount = .35 * inverse_steps;
-                    let distance = dot(normal, delta);
-                    jacobian += outer(normal, amount * (s * normal + distance * gradient));
-                    result.position += normal * (amount * s * distance);
-                }
-            } else {
-                result.gradient = (1. - s) * result.gradient - result.restore * gradient;
+            let warp = contact_warp(dab, first, result.position, inverse_steps);
+            let s = warp.influence.value;
+            if s <= 0. { continue; }
+            if LIQUIFY_MODE == 7u {
+                result.gradient = (1. - s) * result.gradient - result.restore * warp.influence.gradient;
                 result.restore *= 1. - s;
+                continue;
             }
-            footprint = jacobian * footprint;
+            result.position = warp.position;
+            footprint = warp.footprint * footprint;
         }
     }
     return Trace(result.position, footprint, result.restore, result.gradient);

@@ -1,13 +1,16 @@
 use super::*;
-use layer_core::{Edit, Point, authored::{Affine64, VectorItemSelection, vector::{ItemId, PathItem, Position, VectorIndex, VectorObject}}};
+use layer_core::{Edit, Point, authored::{Affine64, VectorItemSelection, vector::{ItemId, PathItem, Position, Record, VectorIndex, VectorObject}}};
 use layer_render::CursorSegment;
-use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
-use super::{transform_frame::{Frame, FrameHandle, about, translation}, vector_properties::{PathStyles, VectorRestyleScrub}};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, sync::Arc};
+use super::{figures::{drawn_paths, joined_overlaps, one_path, path_copies}, transform_frame::{Frame, FrameHandle, about, translation}, vector_points::distance, vector_properties::{PathStyles, VectorRestyleScrub}};
 
 pub(super) const JOIN_TOLERANCE_PX: f64 = 6.;
 pub(super) const PICK_FINGER_PT: f64 = 12.;
 pub(super) const PICK_PRECISE_PT: f64 = 6.;
 pub(super) const DRAG_THRESHOLD_PT: f64 = 3.;
+
+#[derive(Clone)]
+pub(super) struct OpenLine { path: PathItem, subpath: usize, at_end: bool, pub(super) near: [f64; 2], pub(super) far: [f64; 2] }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum VectorTapKey {
@@ -488,23 +491,59 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
         result
     }
-    pub(super) fn selected_open_end(&self, layer: OccurrenceHandle, point: [f64; 2], reach: f64) -> Option<(PathItem, bool)> {
-        let selection = self.selected_vector_items().filter(|selection| selection.layer == layer)?;
-        let object = self.engine.document().scene().vector_layer(layer)?;
-        let near = |p: [f64; 2]| (p[0] - point[0]).hypot(p[1] - point[1]);
-        object.selected(&selection.items).into_iter().filter_map(|path| {
-            let [start, end] = path.open_ends()?;
-            let (distance, at_end) = if near(end) <= near(start) { (near(end), true) } else { (near(start), false) };
-            (distance <= reach).then_some((distance, path, at_end))
-        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, path, at_end)| (path, at_end))
+    pub(super) fn selected_open_lines(&self, layer: OccurrenceHandle, point: [f64; 2], reach: f64) -> impl Iterator<Item = OpenLine> + use<R> {
+        let selection = self.selected_vector_items().filter(|selection| selection.layer == layer);
+        let selected = self.engine.document().scene().vector_layer(layer).zip(selection).map(|(object, selection)| object.selected(&selection.items));
+        let mut found: Vec<_> = selected.iter().flatten().flat_map(|path| path.geometry.subpaths().iter().enumerate().filter_map(move |(subpath, line)| {
+            let [start, end] = line.open_ends()?;
+            let at_end = distance(end, point) <= distance(start, point);
+            let [near, far] = if at_end { [end, start] } else { [start, end] };
+            if distance(near, point) > reach { return None; }
+            Some(OpenLine { path: path.released().ok()?.swap_remove(subpath), subpath, at_end, near, far })
+        })).collect();
+        found.sort_by(|a, b| distance(a.near, point).total_cmp(&distance(b.near, point)));
+        found.into_iter()
     }
-    pub(super) fn continue_path(&self, layer: OccurrenceHandle, original: &PathItem, added: &PathItem, at_end: bool, close: bool) -> Result<layer_core::Edit, String> {
-        let joined = original.joined_ends(added, at_end, false, JOIN_TOLERANCE_PX * self.document_per_surface_pixel()).map_err(str::to_string)?;
-        let joined = if close { joined.closed().map_err(str::to_string)? } else { joined };
+    fn continued_paths(&self, layer: OccurrenceHandle, path: &PathItem, symmetry: Option<layer_core::Symmetry>, continues: OpenLine, close: bool) -> Result<(BTreeSet<ItemId>, Vec<PathItem>), String> {
+        let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let tolerance = JOIN_TOLERANCE_PX * self.document_per_surface_pixel();
+        let far = Point { x: continues.far[0] as f32, y: continues.far[1] as f32 };
+        let mut continues = Some(continues);
+        let (mut longer, mut added) = (BTreeMap::new(), Vec::new());
+        for (copy, path) in layer_core::SymmetryCopy::all(symmetry).zip(path_copies(path, symmetry)?) {
+            let far = copy.point(far);
+            let far = [far.x.into(), far.y.into()];
+            let twin = || self.selected_open_lines(layer, path.open_ends()?[0], tolerance).filter(|line| !longer.contains_key(&(line.path.id, line.subpath)))
+                .min_by(|a, b| { let gap = |line: &OpenLine| distance(line.far, far); gap(a).total_cmp(&gap(b)) });
+            let Some(line) = continues.take().or_else(twin) else {
+                added.push((if close { path.reaching(far)? } else { path }, copy.mirrored()));
+                continue;
+            };
+            let whole = line.path.joined_ends(&path, line.at_end, false, tolerance)?;
+            longer.insert((line.path.id, line.subpath), (if close { whole.closed()? } else { whole }, copy.mirrored()));
+        }
+        let touched: BTreeSet<_> = longer.keys().map(|(id, _)| *id).collect();
+        let mut parts = Vec::new();
+        for path in object.selected(&touched) {
+            let mut lines: Vec<_> = path.released()?.into_iter().enumerate().map(|(subpath, line)| longer.remove(&(path.id, subpath)).unwrap_or((line, false))).collect();
+            parts.push(if lines.len() == 1 { lines.remove(0) } else { (PathItem { fill_rule: path.fill_rule, ..one_path(lines)? }, false) });
+        }
+        Ok((touched, joined_overlaps(parts.into_iter().chain(added).collect())?))
+    }
+    pub(super) fn add_paths(&mut self, layer: OccurrenceHandle, path: PathItem, symmetry: Option<layer_core::Symmetry>, continues: Option<OpenLine>, close: bool) -> Result<BTreeSet<ItemId>, String> {
+        let (touched, paths) = match continues {
+            Some(line) => self.continued_paths(layer, &path, symmetry, line, close)?,
+            None => (BTreeSet::new(), drawn_paths(&path, symmetry)?),
+        };
         let document = self.engine.document();
         let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-        let position = object.find(original.id).ok_or("The path was removed")?;
-        document.vector_object_edit(layer, object.replace([(position, Some(layer_core::authored::vector::Record::Path(joined)))])).map_err(|e| e.to_string())
+        let drawn = paths.iter().map(|path| path.id).collect();
+        let (longer, added): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| touched.contains(&path.id));
+        let mut changes: BTreeMap<_, _> = touched.iter().filter_map(|id| Some((object.find(*id)?, None))).collect();
+        for path in longer { changes.insert(object.find(path.id).ok_or("The path was removed")?, Some(Record::Path(path))); }
+        let edit = document.vector_object_edit(layer, object.replace(changes).insert_front(added.into_iter().map(Record::Path).collect())).map_err(|e| e.to_string())?;
+        self.layer_edit(edit)?;
+        Ok(drawn)
     }
     pub(super) fn deselect_vector_items(&mut self) -> Result<(), String> {
         self.vector_taps.clear_sequence();

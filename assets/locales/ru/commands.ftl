@@ -92,6 +92,7 @@ command-snap-rulers = Привязать к направляющим
 command-delete-ruler = Удалить направляющую
 command-pause-ruler = Приостановить направляющую
 command-center-ruler = В центр страницы
+command-new-symmetry-ruler = Новая направляющая симметрии
 command-auto-select = Автовыбор
 command-fill = Заливка
 command-undo = Отменить

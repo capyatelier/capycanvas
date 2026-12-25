@@ -2329,12 +2329,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                             if self.layer_interaction.tool == LayerCanvasTool::Select {
                                 self.commit_tool_selection(selection)?;
                             } else if matches!(self.layer_interaction.tool, LayerCanvasTool::EncloseFill { .. }) {
-                                self.enclose_fill(selection);
+                                self.enclose_fill(self.repeated_selection(selection));
                             } else if let Some(layer) = self.vector_figure_layer() {
                                 self.lasso_fill_path(layer, &selection)?;
                             } else {
-                                let symmetry = self.layer_interaction.symmetry;
-                                self.fill_selection(match symmetry { Some(guide) => selection.repeated(guide), None => selection })?;
+                                self.fill_selection(self.repeated_selection(selection))?;
                             }
                         }
                     }
@@ -2489,10 +2488,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         kind: layer_core::RasterOperationKind,
         colors: &[layer_core::color::RgbColor],
     ) -> Result<(), String> {
-        let (id,mut operation)=self.paint_operation_data(selection,kind)?;
-        operation.coverage.target=self.engine.allocate_coverage_handle();
-        operation.coverage.use_.source=operation.coverage.target;
-        let paints = match &operation.kind {
+        self.paint_operations(vec![(selection, kind)], colors)
+    }
+    pub(super) fn stored_operations(&mut self, areas: Vec<(Option<Selection>, layer_core::RasterOperationKind)>) -> Result<Vec<(SourceTarget, layer_core::RasterOperation)>, String> {
+        areas.into_iter().map(|(selection, kind)| {
+            let (id, mut operation) = self.paint_operation_data(selection, kind)?;
+            operation.coverage.target = self.engine.allocate_coverage_handle();
+            operation.coverage.use_.source = operation.coverage.target;
+            Ok((id, operation))
+        }).collect()
+    }
+    pub(super) fn paint_operations(
+        &mut self,
+        areas: Vec<(Option<Selection>, layer_core::RasterOperationKind)>,
+        colors: &[layer_core::color::RgbColor],
+    ) -> Result<(), String> {
+        let operations = self.stored_operations(areas)?;
+        let paints = operations.iter().any(|(_, operation)| match &operation.kind {
             layer_core::RasterOperationKind::Fill { color, .. } => color[3] > 0.,
             layer_core::RasterOperationKind::Gradient { gradient, opacity, .. } => {
                 *opacity>0. && gradient.stops.iter().any(|stop| stop.color.rgba[3]>0.)
@@ -2501,8 +2513,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 !figure.erase && figure.colors.iter().any(|c| c[3] > 0.)
             }
             _ => false,
-        };
-        self.engine.append_raster_operation(id,operation).map_err(error)?;
+        });
+        self.engine.insert_with_operations(Vec::new(), operations, None).map_err(error)?;
         if paints {
             for color in colors.iter().rev() {
                 self.state.color_library.record_use(*color);
@@ -2559,12 +2571,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.layer_interaction.tool,
             LayerCanvasTool::Select | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. }
         ) {
-            let symmetry = self.layer_interaction.symmetry.filter(|_| self.layer_interaction.tool == LayerCanvasTool::LassoFill);
-            for copy in layer_core::SymmetryCopy::all(symmetry) { path(&self.layer_interaction.path, false, copy.affine()); }
+            for copy in layer_core::SymmetryCopy::all(self.layer_interaction.symmetry) { path(&self.layer_interaction.path, false, copy.affine()); }
         }
         let outline = self.selection_outline();
         if !outline.is_empty() {
-            path(&outline, true, layer_core::Affine::IDENTITY);
+            for copy in layer_core::SymmetryCopy::all(self.layer_interaction.symmetry) { path(&outline, true, copy.affine()); }
         }
         if let Some(figure) = self.current_figure() {
             let guide = self.figure_guide(&figure);

@@ -260,6 +260,7 @@ workspace-tool-description-snap-rulers = Restringir trazos a las guías de dibuj
 workspace-tool-description-delete-ruler = Eliminar la guía de dibujo seleccionada
 workspace-tool-description-pause-ruler = Desactivar la guía seleccionada y conservarla
 workspace-tool-description-center-ruler = Mover la guía seleccionada al centro de la página
+workspace-tool-description-new-symmetry-ruler = Añadir otra guía de simetría y pausar la actual
 workspace-tool-description-auto-select = Seleccionar una zona conectada de color parecido
 workspace-tool-description-fill = Rellenar una zona conectada con el color de dibujo
 workspace-tool-description-undo = Deshacer el último cambio

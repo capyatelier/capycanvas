@@ -1277,7 +1277,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let ruler = self.active_stroke.as_ref().map_or_else(
             || {
                 self.settings.ruler_snapping.and_then(|reach| {
-                    layer_core::choose_ruler(self.document().rulers(), point.position, reach)
+                    layer_core::choose_ruler(self.document().working_rulers(), point.position, reach)
                 })
             },
             |active| active.ruler,
@@ -1444,8 +1444,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.append_operations(Vec::new(), vec![(id, operation)], None, false, None, None)
     }
 
-    pub fn amend_raster_operation(&mut self,target:SourceTarget,operation:layer_core::RasterOperation,checkpoint:u64)->Result<(),DocumentError> {
-        self.append_operations(Vec::new(),vec![(target,operation)],None,false,Some(checkpoint),None)
+    pub fn amend_raster_operations(&mut self,operations:Vec<(SourceTarget,layer_core::RasterOperation)>,checkpoint:u64)->Result<(),DocumentError> {
+        self.append_operations(Vec::new(),operations,None,false,Some(checkpoint),None)
     }
 
     /// Apply `prefix` edits, such as inserting layers, and run pixel operations
@@ -1539,7 +1539,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 && self.selection_display.is_none()
                 && s.needs_resample(&primary.transform.placement)
         })?;
-        Some(layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+        Some(layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
             enclosure: None, contiguous: false,
             selection: None,
             request_id,
@@ -4449,7 +4449,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(crate) fn snap_to_ruler(&self, event: &PenEvent, transform: &mut ViewTransform, active: Option<layer_core::RulerConstraint>) -> Option<layer_core::RulerConstraint> {
         let point = transform.map(event.surface_position);
         let mut ruler = if event.phase == PenPhase::Down {
-            self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().rulers(), point, reach))
+            self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers(), point, reach))
         } else { active };
         if let Some(snap) = &mut ruler {
             if !event.flags.contains(SampleFlags::PREDICTED) { snap.resolve(point); }
@@ -10899,7 +10899,7 @@ mod tests {
             engine.render_frame().unwrap();
             engine.backend.saw_reset = false;
             let guide = Ruler {
-                paused: false,
+                paused: false, layer: None,
                 id: layer_core::authored::PortableId::random(),
                 geometry: RulerGeometry::from_drag(
                     kind,
@@ -10922,7 +10922,7 @@ mod tests {
             // A subsequent guide change does not redirect an active stroke.
             engine
                 .apply_edit(rulers_edit(engine.document(), vec![Ruler {
-                    paused: false,
+                    paused: false, layer: None,
                     id: layer_core::authored::PortableId::random(),
                     geometry: RulerGeometry::Parallel {
                         start: Point { x: 0., y: 0. },
@@ -11271,7 +11271,7 @@ mod tests {
             .unwrap();
         engine
             .apply_edit(rulers_edit(engine.document(), vec![Ruler {
-                paused: false,
+                paused: false, layer: None,
                 id: layer_core::authored::PortableId::random(),
                 geometry: RulerGeometry::Straight {
                     start: Point { x: 0., y: 32. },
@@ -11318,7 +11318,7 @@ mod tests {
         );
         engine
             .apply_edit(rulers_edit(engine.document(), vec![Ruler {
-                paused: false,
+                paused: false, layer: None,
                 id: layer_core::authored::PortableId::random(),
                 geometry: RulerGeometry::Radial {
                     center: Point { x: 16., y: 32. },

@@ -167,8 +167,11 @@ impl PathItem {
         }).collect()
     }
     pub fn open_ends(&self) -> Option<[[f64; 2]; 2]> {
-        let [subpath] = self.geometry.subpaths() else { return None };
-        (!subpath.closed).then(|| [subpath.anchor(0).point(), subpath.anchor(subpath.len() - 1).point()])
+        if let [subpath] = self.geometry.subpaths() { subpath.open_ends() } else { None }
+    }
+    pub fn reaching(&self, point: [f64; 2]) -> Result<Self, &'static str> {
+        let dot = Subpath::new(&[Anchor::corner(point)], false);
+        self.joined_ends(&self.with_geometry(Arc::new(PathGeometry::new(vec![dot])?)), true, false, 0.)
     }
     pub fn joinable(&self) -> bool { self.open_ends().is_some() }
     pub fn joined(&self, other: &PathItem, tolerance: f64) -> Result<Self, &'static str> {
@@ -219,8 +222,8 @@ impl PathItem {
         Ok(PathItem { fill_rule: FillRule::EvenOdd, ..combined })
     }
     pub fn released(&self) -> Result<Vec<Self>, &'static str> {
-        let ranges = self.segment_ranges();
-        self.geometry.subpaths().iter().zip(ranges).map(|(subpath, range)| {
+        if self.geometry.subpaths().len() == 1 { return Ok(vec![self.clone()]); }
+        self.geometry.subpaths().iter().zip(self.segment_ranges()).map(|(subpath, range)| {
             self.with_spans(PathGeometry::new(vec![subpath.clone()])?, |profile, width| (width, whole(profile, 1., range.clone()).collect()))
         }).collect()
     }

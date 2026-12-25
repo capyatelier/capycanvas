@@ -87,6 +87,34 @@ fn selection_paint_opacity_accumulates_between_contacts_but_not_within_one() {
 }
 
 #[test]
+fn mirrored_selection_contacts_count_once_where_they_meet() {
+    let mut r = renderer();
+    let guide = layer_core::Symmetry { center: Point { x: 64., y: 64. }, axis: Point { x: 0., y: -1. }, mode: layer_core::SymmetryMode::Mirror, sections: 2 };
+    let mut id = 200;
+    let mut selected = |symmetry: Option<layer_core::Symmetry>, at: f32, contacts: usize| {
+        id += 1;
+        let mut paint = request(id, Selection::empty(), SelectionPaintMode::Add, 1.);
+        paint.style.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+        (paint.dabs[0].center, paint.dabs[0].flow) = (Point { x: at, y: 64. }, 0.01);
+        paint.style.symmetry = symmetry.map(|guide| layer_render::DabSymmetry { guide, placed: false });
+        paint.dabs = std::iter::repeat_n(paint.dabs[0], contacts).flat_map(|dab| paint.style.placements(dab)).collect();
+        paint.style.symmetry.iter_mut().for_each(|symmetry| symmetry.placed = true);
+        assert!(self::paint(&mut r, &paint).unwrap());
+        receive(&mut r, paint)
+    };
+    for contacts in [1, 70] {
+        let (middle, side) = (selected(None, 64., contacts), selected(None, 30., contacts));
+        let (met, apart) = (selected(Some(guide), 64., contacts), selected(Some(guide), 30., contacts));
+        for y in 40..88 {
+            for x in 40..88 { assert!(value(&met, x, y).abs_diff(value(&middle, x, y)) <= 1, "{contacts} at {x},{y}: {} vs {}", value(&met, x, y), value(&middle, x, y)); }
+            for x in 10..50 {
+                for copy in [x, 127 - x] { assert!(value(&apart, copy, y).abs_diff(value(&side, x, y)) <= 1, "{contacts} at {copy},{y}"); }
+            }
+        }
+    }
+}
+
+#[test]
 fn dry_selection_contact_dose_survives_segment_and_update_partitioning() {
     use layer_core::{BrushAccumulation, BrushDryMedia, BrushDryPose};
     let mut r = renderer();

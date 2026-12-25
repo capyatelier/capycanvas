@@ -10,7 +10,8 @@ const DERIVED_BYTES: usize = 256 << 20;
 const MOTION_PIXELS: u64 = 4 << 20;
 const DERIVE_TIME: std::time::Duration = std::time::Duration::from_millis(6);
 type Colors = Arc<[[f32; 4]]>;
-type PreviewGeometry = ((usize, i32, [u64; 2], [i32; 4]), u32, Arc<LevelGeometry>, Colors);
+type DrawnPath = (Arc<LevelGeometry>, u32, Colors);
+type PreviewGeometry = ((usize, i32, [u64; 2], [i32; 4]), Vec<DrawnPath>);
 type ReplacementKey = (ItemId, i32);
 struct Replacement { geometry: Arc<LevelGeometry>, base: Option<u32>, colors: Vec<[f32; 4]>, used: u64, path: PathItem, offset: [u64; 2], clip: [i32; 4] }
 impl Replacement {
@@ -186,9 +187,7 @@ pub(super) fn coalesce(rects: Vec<PixelRect>) -> Vec<PixelRect> {
     spans
 }
 pub(crate) fn preview_bounds(scene: SceneView<'_>, preview: &layer_render::VectorPreview) -> DocRect {
-    let offset = scene.occurrence_offset64(preview.owner);
-    let [x0, y0, x1, y1] = preview.path.bounds();
-    DocRect { min: [(x0 + offset[0]).floor() as i64 - 16, (y0 + offset[1]).floor() as i64 - 16], max: [(x1 + offset[0]).ceil() as i64 + 16, (y1 + offset[1]).ceil() as i64 + 16] }
+    paths_bounds(scene, preview.owner, &preview.paths)
 }
 fn half_widths(path: &PathItem) -> Option<(f64, &layer_core::authored::vector::Subpath, Option<&layer_core::authored::vector::WidthProfile>)> {
     let stroke = path.style.strokes().next()?;
@@ -197,16 +196,21 @@ fn half_widths(path: &PathItem) -> Option<(f64, &layer_core::authored::vector::S
 pub(crate) fn preview_damage(scene: SceneView<'_>, old: Option<&layer_render::VectorPreview>, new: Option<&layer_render::VectorPreview>) -> Vec<DocRect> {
     let whole = |p: &layer_render::VectorPreview| preview_bounds(scene, p);
     let (Some(old), Some(new)) = (old, new) else { return old.into_iter().chain(new).map(whole).collect() };
-    let changed_style = old.owner != new.owner || old.path.style.entries.len() != new.path.style.entries.len()
-        || old.path.style.entries.iter().zip(new.path.style.entries.iter()).any(|(a, b)| match (a, b) {
+    if old.owner != new.owner || old.paths.len() != new.paths.len() { return vec![whole(old), whole(new)]; }
+    let (owner, offset) = (new.owner, scene.occurrence_offset64(new.owner));
+    old.paths.iter().zip(new.paths.iter()).flat_map(|(old, new)| path_damage(offset, old, new)
+        .unwrap_or_else(|| [old, new].map(|path| paths_bounds(scene, owner, std::slice::from_ref(path))).into())).collect()
+}
+fn path_damage(offset: [f64; 2], old: &PathItem, new: &PathItem) -> Option<Vec<DocRect>> {
+    let changed_style = old.style.entries.len() != new.style.entries.len()
+        || old.style.entries.iter().zip(new.style.entries.iter()).any(|(a, b)| match (a, b) {
             (PaintEntry::Stroke(a), PaintEntry::Stroke(b)) => a.paint != b.paint || a.cap != b.cap || a.join != b.join,
             (a, b) => a != b,
         });
-    let (Some((old_half, old_line, old_profile)), Some((new_half, new_line, new_profile)), false) = (half_widths(&old.path), half_widths(&new.path), changed_style) else { return vec![whole(old), whole(new)] };
+    let (Some((old_half, old_line, old_profile)), Some((new_half, new_line, new_profile)), false) = (half_widths(old), half_widths(new), changed_style) else { return None };
     let width = |half: f64, profile: Option<&layer_core::authored::vector::WidthProfile>, i: usize| profile.map_or([half; 2], |p| p.at(i as u32, 0.).map(|f| f * half));
     let shared = old_line.len().min(new_line.len());
     let first = (0..shared).find(|&i| old_line.anchor(i) != new_line.anchor(i) || width(old_half, old_profile, i) != width(new_half, new_profile, i)).unwrap_or(shared).saturating_sub(1);
-    let offset = scene.occurrence_offset64(new.owner);
     let mut bounds: Option<[f64; 4]> = None;
     for (line, half, profile) in [(old_line, old_half, old_profile), (new_line, new_half, new_profile)] {
         for i in first..line.len() {
@@ -215,7 +219,7 @@ pub(crate) fn preview_damage(scene: SceneView<'_>, old: Option<&layer_render::Ve
             bounds = Some(layer_core::authored::vector::union(bounds, [p[0] - r, p[1] - r, p[0] + r, p[1] + r]));
         }
     }
-    bounds.map(|[x0, y0, x1, y1]| DocRect { min: [(x0 + offset[0]).floor() as i64 - 1, (y0 + offset[1]).floor() as i64 - 1], max: [(x1 + offset[0]).ceil() as i64 + 1, (y1 + offset[1]).ceil() as i64 + 1] }).into_iter().collect()
+    Some(bounds.map(|[x0, y0, x1, y1]| DocRect { min: [(x0 + offset[0]).floor() as i64 - 1, (y0 + offset[1]).floor() as i64 - 1], max: [(x1 + offset[0]).ceil() as i64 + 1, (y1 + offset[1]).ceil() as i64 + 1] }).into_iter().collect())
 }
 fn level_tiles(level: i32, extent: [u32; 2]) -> [i32; 2] {
     extent.map(|v| (display_mips::doc_to_texel_ceil(v, level) as i32).div_euclid(TILE) + 1)
@@ -388,7 +392,7 @@ impl Scene {
     }
     pub(super) fn vector_tile(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, owner: OccurrenceHandle, coordinate: [u32; 2]) -> Result<usize, GpuRasterError> {
         let origin = coordinate.map(|v| i64::from(v * PAGE_SIZE));
-        let preview = r.vector_preview.as_ref().filter(|p| self.object_display && p.owner == owner).map(|p| p.path.clone());
+        let preview = r.vector_preview.as_ref().filter(|p| self.object_display && p.owner == owner).map(|p| p.paths.clone());
         let batch = self.vectors.batch_with(packet.scene, owner, None, origin, 0, [PAGE_SIZE; 2], packet.document_extent, Self::vector_palette(r, packet), preview.as_ref(), false);
         let output = self.alloc(r, wgpu::Color::TRANSPARENT)?;
         if batch.tile_count() > 0 { self.jobs.push(Job::Vector(Box::new(VectorJob { batch, output: self.pool[output].view.clone() }))); }
@@ -743,7 +747,7 @@ impl Vectors {
         batch
     }
     #[expect(clippy::too_many_arguments, reason = "Entry lookup names the layer, slots, placement, level, window tiles, extent and budget")]
-    fn entries(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2], budgeted: bool) -> (Vec<(Arc<LevelGeometry>, u32, Colors)>, bool) {
+    fn entries(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2], budgeted: bool) -> (Vec<DrawnPath>, bool) {
         let scale = display_mips::texels_per_doc(level);
         let doc = level_tiles(level, extent);
         let integer_offset = offset.map(|v| v as i64);
@@ -788,7 +792,7 @@ impl Vectors {
         (entries, skipped)
     }
     #[expect(clippy::too_many_arguments, reason = "A window names its layer, the paths it leaves out, placement, level, extent, color domain and provisional path")]
-    fn batch_with(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, excluded: Option<&BTreeSet<ItemId>>, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace), preview: Option<&Arc<PathItem>>, display: bool) -> Batch {
+    fn batch_with(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, excluded: Option<&BTreeSet<ItemId>>, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace), preview: Option<&Arc<[PathItem]>>, display: bool) -> Batch {
         let mut batch = Batch::default();
         let at = Waiting { owner, origin, level, size, extent };
         let Some((handle, slots, offset)) = self.window_slots(scene, at, palette, excluded) else { return batch };
@@ -799,37 +803,33 @@ impl Vectors {
             self.deferred = true;
             self.waiting.push(at);
         }
-        let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
-        if let Some(path) = preview {
-            let clip = window_clip(origin, level, size, extent);
-            let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, clip };
-            let key = (Arc::as_ptr(path) as usize, level, offset.map(f64::to_bits), clip);
-            if self.preview.as_ref().is_none_or(|p| p.0 != key) {
-                if let Some(previous) = self.preview.take() { pool.retire(previous.1, &previous.2); }
-                let geometry = Arc::new(tiles::derive(path, &frame));
-                if let Some(base) = pool.allocate(&geometry) { self.preview = Some((key, base, geometry, colors(path, palette).collect())); }
-            }
-            if let Some((_, base, geometry, colors)) = &self.preview { entries.push((geometry.clone(), *base, colors.clone())); }
-        }
+        if let Some(paths) = preview { entries.extend_from_slice(self.preview_paths(paths, offset, level, window_clip(origin, level, size, extent), palette)); }
         let layers: Vec<Layer> = entries.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
         batch.build(&layers, level_origin, size);
         batch
     }
     #[expect(clippy::too_many_arguments, reason = "A preview window names its path, placement, level, extent and color domain")]
-    pub fn preview_batch(&mut self, path: &Arc<PathItem>, offset: [f64; 2], origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
-        let clip = window_clip(origin, level, size, extent);
-        let key = (Arc::as_ptr(path) as usize, level, offset.map(f64::to_bits), clip);
-        let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
-        if self.preview.as_ref().is_none_or(|p| p.0 != key) {
-            if let Some(previous) = self.preview.take() { pool.retire(previous.1, &previous.2); }
-            let geometry = Arc::new(tiles::derive(path, &Frame { scale: display_mips::texels_per_doc(level), origin: offset, clip }));
-            let Some(base) = pool.allocate(&geometry) else { return Batch::default() };
-            self.preview = Some((key, base, geometry, colors(path, palette).collect()));
-        }
-        let (_, base, geometry, colors) = self.preview.as_ref().unwrap();
+    pub fn preview_batch(&mut self, paths: &Arc<[PathItem]>, offset: [f64; 2], origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
+        let drawn = self.preview_paths(paths, offset, level, window_clip(origin, level, size, extent), palette);
+        let layers: Vec<Layer> = drawn.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
         let mut batch = Batch::default();
-        batch.build(&[Layer { geometry, base: *base, colors }], origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
+        batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
+    }
+    fn preview_paths(&mut self, paths: &Arc<[PathItem]>, offset: [f64; 2], level: i32, clip: [i32; 4], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> &[DrawnPath] {
+        let key = (Arc::as_ptr(paths).cast::<PathItem>() as usize, level, offset.map(f64::to_bits), clip);
+        if self.preview.as_ref().is_none_or(|(shown, _)| *shown != key) {
+            let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
+            for (geometry, base, _) in self.preview.take().into_iter().flat_map(|(_, drawn)| drawn) { pool.retire(base, &geometry); }
+            let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, clip };
+            let drawn = paths.iter().rev().filter_map(|path| {
+                let geometry = Arc::new(tiles::derive(path, &frame));
+                let base = pool.allocate(&geometry)?;
+                Some((geometry, base, colors(path, palette).collect()))
+            }).collect();
+            self.preview = Some((key, drawn));
+        }
+        self.preview.as_ref().map_or(&[], |(_, drawn)| drawn)
     }
     #[expect(clippy::too_many_arguments, reason = "A replacement batch names its paths, placement, level, window, extent and color domain")]
     pub fn replacement_batch(&mut self, paths: &[PathItem], offset: [f64; 2], origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {

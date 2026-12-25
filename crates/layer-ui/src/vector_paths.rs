@@ -1,11 +1,12 @@
 use super::*;
-use layer_core::{Point, authored::vector::{Anchor, AnchorKind, Cap, Join, PathGeometry, PathItem, Record, Subpath}};
+use super::{figures::{drawn_paths, repeated_path}, vector_moves::OpenLine};
+use layer_core::{Point, Symmetry, authored::vector::{Anchor, AnchorKind, Cap, Join, PathGeometry, PathItem, Subpath}};
 use layer_engine::SampleFlags;
 use layer_render::CursorSegment;
 use std::sync::Arc;
 
 #[derive(Clone)]
-struct Draft { layer: OccurrenceHandle, paint: Option<SourceTarget>, origin: [f64; 2], anchors: Vec<Anchor>, dragging: bool, handle_drag: bool, continues: Option<(PathItem, [f64; 2], bool)> }
+struct Draft { layer: OccurrenceHandle, paint: Option<SourceTarget>, origin: [f64; 2], anchors: Vec<Anchor>, dragging: bool, handle_drag: bool, continues: Option<OpenLine>, symmetry: Option<Symmetry> }
 
 #[derive(Clone, Default)]
 pub(super) struct VectorPaths { draft: Option<Draft>, revision: u64, closing: bool }
@@ -67,18 +68,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Down => {
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 if self.vector_paths.draft.as_ref().is_some_and(|draft| draft.layer != layer) { self.cancel_vector_path(); }
+                let symmetry = self.symmetry_within([ox, oy]);
                 let reach = self.vector_pick_reach(event.tool);
                 let near = |p: [f64; 2]| (p[0] - point[0]).hypot(p[1] - point[1]) <= reach;
-                let first = self.vector_paths.draft.as_ref().filter(|draft| draft.anchors.len() >= 2).map(|draft| draft.continues.as_ref().map_or(draft.anchors[0].point(), |(_, far, _)| *far));
-                if first.is_some_and(near) {
+                let closes = match self.vector_paths.draft.as_ref().filter(|draft| draft.anchors.len() >= 2) {
+                    Some(draft) if draft.continues.is_some() => {
+                        let joined = self.selected_open_lines(layer, draft.anchors[0].point(), super::vector_moves::JOIN_TOLERANCE_PX * self.document_per_surface_pixel()).find(|line| near(line.far));
+                        let closes = joined.is_some();
+                        if closes { self.vector_paths.draft.as_mut().unwrap().continues = joined; }
+                        closes
+                    }
+                    draft => draft.is_some_and(|draft| near(draft.anchors[0].point())),
+                };
+                if closes {
                     self.vector_paths.closing = true;
                     self.show_vector_path_preview()?;
                     return Ok(true);
                 }
-                if self.vector_paths.draft.is_none() && paint.is_none() && let Some((original, at_end)) = self.selected_open_end(layer, point, reach) {
-                    let [start, end] = original.open_ends().unwrap();
-                    let (from, far) = if at_end { (end, start) } else { (start, end) };
-                    self.vector_paths.draft = Some(Draft { layer, paint, origin: [ox, oy], anchors: vec![Anchor::corner(from)], dragging: true, handle_drag: false, continues: Some((original, far, at_end)) });
+                if self.vector_paths.draft.is_none() && paint.is_none() && let Some(continues) = self.selected_open_lines(layer, point, reach).next() {
+                    self.vector_paths.draft = Some(Draft { layer, paint, origin: [ox, oy], anchors: vec![Anchor::corner(continues.near)], dragging: true, handle_drag: false, continues: Some(continues), symmetry });
                     self.show_vector_path_preview()?;
                     self.layer_interaction.changed = true;
                     return Ok(true);
@@ -91,7 +99,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     None => point,
                 };
-                let draft = self.vector_paths.draft.get_or_insert(Draft { layer, paint, origin: [ox, oy], anchors: Vec::new(), dragging: false, handle_drag: false, continues: None });
+                let draft = self.vector_paths.draft.get_or_insert(Draft { layer, paint, origin: [ox, oy], anchors: Vec::new(), dragging: false, handle_drag: false, continues: None, symmetry });
                 draft.anchors.push(Anchor::corner(point));
                 draft.dragging = true;
                 draft.handle_drag = false;
@@ -116,7 +124,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
         Ok(true)
     }
-    fn drafted_path(&self, closed: bool) -> Result<Option<(OccurrenceHandle, PathItem)>, String> {
+    fn drafted_path(&self, closed: bool) -> Result<Option<(OccurrenceHandle, PathItem, Option<Symmetry>)>, String> {
         let (Some(draft), Some(paint)) = (&self.vector_paths.draft, self.vector_path_paint()) else { return Ok(None) };
         if draft.anchors.len() < 2 { return Ok(None); }
         let geometry = PathGeometry::new(vec![Subpath::new(&draft.anchors, closed)]).map_err(str::to_string)?;
@@ -125,14 +133,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(_) => layer_core::authored::vector::ItemId(1),
             None => self.engine.document().scene().vector_layer(draft.layer).ok_or("The vector layer was removed")?.allocate_id(),
         };
-        Ok(Some((draft.layer, PathItem::new(id, Arc::new(geometry), Arc::new(style)))))
+        Ok(Some((draft.layer, PathItem::new(id, Arc::new(geometry), Arc::new(style)), draft.symmetry)))
     }
     pub(super) fn show_vector_path_preview(&mut self) -> Result<(), String> {
         let on_paint = self.vector_paths.draft.as_ref().is_some_and(|draft| draft.paint.is_some());
-        let preview = self.drafted_path(self.vector_paths.closing)?.filter(|_| !on_paint).map(|(owner, path)| {
+        let preview = self.drafted_path(self.vector_paths.closing)?.filter(|_| !on_paint).map(|(owner, path, symmetry)| {
             self.vector_paths.revision += 1;
-            layer_render::VectorPreview { owner, path: Arc::new(path), revision: self.vector_paths.revision }
-        });
+            drawn_paths(&path, symmetry).map(|paths| layer_render::VectorPreview { owner, paths: paths.into(), revision: self.vector_paths.revision })
+        }).transpose()?;
         self.engine.backend_mut().set_vector_preview(preview);
         Ok(())
     }
@@ -151,22 +159,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.cancel_vector_path();
             return Err(self.localization().text(refusal).to_string());
         }
-        let continues = self.vector_paths.draft.as_ref().and_then(|draft| draft.continues.as_ref().map(|(original, _, at_end)| (original.clone(), *at_end)));
+        let continues = self.vector_paths.draft.as_ref().and_then(|draft| draft.continues.clone());
         let paint = self.vector_paths.draft.as_ref().and_then(|draft| draft.paint);
         let drafted = self.drafted_path(closed && continues.is_none());
         self.cancel_vector_path();
-        let Some((layer, path)) = drafted? else { return Ok(()) };
-        if paint.is_some() { return self.paint_path(path); }
-        let (id, edit) = match continues {
-            Some((original, at_end)) => (original.id, self.continue_path(layer, &original, &path, at_end, closed)?),
-            None => {
-                let document = self.engine.document();
-                let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-                (path.id, document.vector_object_edit(layer, object.insert_front(vec![Record::Path(path)])).map_err(|e| e.to_string())?)
-            }
-        };
-        self.layer_edit(edit)?;
-        self.select_vector_items(layer, [id].into()).map(|_| ())
+        let Some((layer, path, symmetry)) = drafted? else { return Ok(()) };
+        if paint.is_some() { return self.paint_path(match symmetry { Some(guide) => repeated_path(&path, guide)?, None => path }); }
+        let drawn = self.add_paths(layer, path, symmetry, continues, closed)?;
+        self.select_vector_items(layer, drawn).map(|_| ())
     }
     pub(super) fn lasso_fill_path(&mut self, layer: OccurrenceHandle, outline: &layer_core::Selection) -> Result<(), String> {
         if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
@@ -179,14 +179,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect();
         if subpaths.is_empty() { return Ok(()); }
         let style = self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?;
-        let document = self.engine.document();
-        let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-        let id = object.allocate_id();
+        let id = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.allocate_id();
         let mut path = PathItem::new(id, Arc::new(PathGeometry::new(subpaths).map_err(str::to_string)?), Arc::new(style));
         path.fill_rule = layer_core::authored::vector::FillRule::EvenOdd;
-        let edit = document.vector_object_edit(layer, object.insert_front(vec![Record::Path(path)])).map_err(|e| e.to_string())?;
-        self.layer_edit(edit)?;
-        self.select_vector_items(layer, [id].into()).map(|_| ())
+        let symmetry = self.layer_interaction.symmetry.map(|guide| guide.translated(Point { x: -ox as f32, y: -oy as f32 }));
+        let drawn = self.add_paths(layer, path, symmetry, None, false)?;
+        self.select_vector_items(layer, drawn).map(|_| ())
     }
     pub(super) fn cancel_vector_path(&mut self) -> bool {
         self.vector_paths.closing = false;
@@ -220,9 +218,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let point = |p: [f64; 2]| map(Point { x: (p[0] + ox) as f32, y: (p[1] + oy) as f32 });
         if draft.paint.is_some() && draft.anchors.len() >= 2 && let Ok(geometry) = PathGeometry::new(vec![Subpath::new(&draft.anchors, false)]) {
             let tolerance = 0.25 / f64::from(self.state.camera.zoom.max(1e-3));
-            for segment in geometry.segments() {
-                let mut last = point(segment.from);
-                segment.flatten(tolerance, |p, _| { let next = point(p); segments.push(CursorSegment { from: last, to: next, distance: 0., marker: 0., scale: 1. }); last = next; });
+            for copy in layer_core::SymmetryCopy::all(draft.symmetry) {
+                let point = |[x, y]: [f64; 2]| { let p = copy.point(Point { x: x as f32, y: y as f32 }); point([p.x.into(), p.y.into()]) };
+                for segment in geometry.segments() {
+                    let mut last = point(segment.from);
+                    segment.flatten(tolerance, |p, _| { let next = point(p); segments.push(CursorSegment { from: last, to: next, distance: 0., marker: 0., scale: 1. }); last = next; });
+                }
             }
         }
         let half = super::operation::HANDLE_HALF_SIZE;
@@ -240,7 +241,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let raw = [f64::from(to.x) - ox, f64::from(to.y) - oy];
             let reach = self.vector_pick_reach(event.tool);
             let close_target = (draft.anchors.len() >= 2).then(|| {
-                draft.continues.as_ref().map_or((draft.anchors[0].point(), draft.anchors[0].incoming()), |(_, far, _)| (*far, *far))
+                draft.continues.as_ref().map_or((draft.anchors[0].point(), draft.anchors[0].incoming()), |line| (line.far, line.far))
             });
             let closing = close_target.filter(|(p, _)| (p[0] - raw[0]).hypot(p[1] - raw[1]) <= reach);
             let (end_pt, end_in) = match closing {

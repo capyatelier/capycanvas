@@ -156,6 +156,18 @@ fn watercolor_paints_mirror_images() {
     mirror_images(washes, 64, 3.);
 }
 
+#[test]
+fn liquify_moves_mirror_images() {
+    let warps = |brush: &BrushSnapshot| brush.execution == BrushExecution::Liquify && brush.deform.mode != layer_core::LiquifyMode::Reconstruct;
+    mirror_images(presets(warps), 4, 2.);
+}
+
+#[test]
+fn turned_liquify_matches() {
+    use DefaultBrushPreset::*;
+    copies_match((SymmetryMode::Mirror, 16), quarter, [LiquifyPush, LiquifyTwirl, LiquifyPinch].into_iter(), 8, 3.);
+}
+
 fn quarter(x: usize, y: usize) -> [usize; 2] { [511 - y, x] }
 
 #[test]
@@ -182,7 +194,7 @@ fn a_stroke_along_the_axis_lays_what_one_stroke_lays() {
     use DefaultBrushPreset::*;
     let mut canvas = canvas(false);
     let down = |first| stroke(first, 60, |t| ([256., 100. + 300. * t], 0.7));
-    for (index, preset) in [GPen, Pencil, Airbrush, WetRound, Smudge, WatercolorWash].into_iter().enumerate() {
+    for (index, preset) in [GPen, Pencil, Airbrush, WetRound, Smudge, WatercolorWash, LiquifyPush, LiquifyPinch].into_iter().enumerate() {
         let first = 10_000 * (index as u64 + 1);
         let brush = plain(preset, 60.);
         let mut results = [None, Some(guide(SymmetryMode::Mirror, 2))].into_iter().enumerate().map(|(turn, geometry)| {

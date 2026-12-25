@@ -92,6 +92,7 @@ command-snap-rulers = An Hilfslinien ausrichten
 command-delete-ruler = Hilfslinie löschen
 command-pause-ruler = Hilfslinie pausieren
 command-center-ruler = Auf der Seite zentrieren
+command-new-symmetry-ruler = Neue Symmetriehilfslinie
 command-auto-select = Automatisch auswählen
 command-fill = Füllung
 command-undo = Rückgängig

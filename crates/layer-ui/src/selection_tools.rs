@@ -373,39 +373,52 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
         Ok(())
     }
+    pub(super) fn repeated_selection(&self, selection: Selection) -> Selection {
+        match self.layer_interaction.symmetry {
+            Some(guide) => selection.repeated(guide),
+            None => selection,
+        }
+    }
     pub(super) fn commit_tool_selection(&mut self, selection: Selection) -> Result<(), String> {
-        if let Some(options) = self.selection_refinement(layer_core::Affine::IDENTITY) {
-            self.queue_selection(selection, options);
+        let selection = self.repeated_selection(selection);
+        if self.refines_selection() || self.layer_interaction.symmetry.is_some() {
+            self.queue_selection(selection, self.selection_combination(layer_core::Affine::IDENTITY));
             Ok(())
         } else {
             self.set_mask_coverage(layer_core::SelectionTarget::Current, selection)
                 .map(|_| ())
         }
     }
+    fn refines_selection(&self) -> bool {
+        let options = &self.selection_tools.options;
+        self.effective_selection_mode() != SelectionMode::New || !options.antialias || options.feather > 0.
+    }
     pub(super) fn selection_refinement(
         &self,
         basis: layer_core::Affine,
     ) -> Option<layer_render::SelectionRefinement> {
+        self.refines_selection().then(|| self.selection_combination(basis))
+    }
+    fn selection_combination(&self, basis: layer_core::Affine) -> layer_render::SelectionRefinement {
         let options = &self.selection_tools.options;
         let mode = self.effective_selection_mode();
-        (mode != SelectionMode::New || !options.antialias || options.feather > 0.)
-            .then(|| layer_render::SelectionRefinement {
-                resize: 0,
-                mode,
-                antialias: options.antialias,
-                feather: options.feather,
-                previous: if mode == SelectionMode::New {
-                    None
-                } else {
-                    self.engine
-                        .document()
-                        .working.selection
-                        .clone()
-                        .map(std::sync::Arc::new)
-                },
-                source_to_document: basis,
-                keep_canvas_edges: false,
-            })
+        layer_render::SelectionRefinement {
+            resize: 0,
+            mode,
+            antialias: options.antialias,
+            feather: options.feather,
+            previous: if mode == SelectionMode::New {
+                None
+            } else {
+                self.engine
+                    .document()
+                    .working.selection
+                    .clone()
+                    .map(std::sync::Arc::new)
+            },
+            source_to_document: basis,
+            keep_canvas_edges: false,
+        }
     }
     pub(super) fn selection_pen(
         &mut self,
@@ -449,6 +462,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             PenPhase::Down => {
                 self.selection_tools.contact = true;
+                if self.layer_interaction.path.is_empty() { self.layer_interaction.symmetry = self.working_symmetry(); }
                 if kind.geometric() {
                     self.layer_interaction.path = vec![p, p];
                 } else {

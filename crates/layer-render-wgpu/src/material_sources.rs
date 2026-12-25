@@ -116,7 +116,8 @@ pub(super) fn sample_rect(batch: &DabBatch, dabs: &[Dab], at: [u32; 2]) -> Rect 
                     } else {
                         -1.
                     };
-                    bounds = swept_rotation(bounds, dab.center, direction * amount * 0.75);
+                    let turned = swept_rotation(bounds, dab.center, direction * amount * 0.75);
+                    bounds = if batch.style.copies() > 1 { turned.union(swept_rotation(bounds, dab.center, -direction * amount * 0.75)) } else { turned };
                     [0.; 2]
                 }
                 LiquifyMode::Pinch | LiquifyMode::Expand => {

@@ -32,6 +32,18 @@ fn symmetry_source(guide: vec4<f32>, copy: u32, pos: vec2<f32>) -> vec2<f32> {
     return symmetry_image(guide, select((sections - copy) % sections, copy, symmetry_reflects(guide, copy)), pos);
 }
 
+fn symmetry_section(guide: vec4<f32>, pos: vec2<f32>) -> u32 {
+    let sections = symmetry_sections(guide);
+    let middle = guide.z + 3.1415927 / f32(sections);
+    var nearest = 0u;
+    var reach = -1e30;
+    for (var k = 0u; k < sections; k++) {
+        let along = dot(symmetry_source(guide, k, pos) - guide.xy, vec2<f32>(cos(middle), sin(middle)));
+        if along > reach { nearest = k; reach = along; }
+    }
+    return nearest;
+}
+
 fn symmetry_claim(lead: f32) -> f32 {
     return exp(clamp(64.0 * lead, -40.0, 40.0));
 }

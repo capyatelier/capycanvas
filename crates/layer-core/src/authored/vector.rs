@@ -11,11 +11,11 @@ mod outline;
 mod ops_tests;
 mod points;
 mod trace;
-pub use erase::{EraseMode, Eraser};
+pub use erase::{EraseMode, Eraser, Painted};
 pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
 pub use points::{AnchorRef, SegmentHit};
 pub use index::VectorIndex;
-pub use trace::ContourTrace;
+pub use trace::{ContourTrace, contour_owners};
 
 pub const ANCHOR_RUN: usize = 256;
 pub const CHUNK_RECORDS: usize = 64;
@@ -132,6 +132,7 @@ impl Subpath {
         AnchorIter { subpath: self, front: 0, back: self.len }
     }
     pub fn to_vec(&self) -> Vec<Anchor> { self.anchors().copied().collect() }
+    pub fn open_ends(&self) -> Option<[[f64; 2]; 2]> { (!self.closed).then(|| [self.anchor(0).point(), self.anchor(self.len - 1).point()]) }
     pub fn segment_count(&self) -> usize { if self.closed { self.len } else { self.len.saturating_sub(1) } }
     pub fn segment(&self, index: usize) -> Segment {
         let (a, b) = (self.anchor(index), self.anchor((index + 1) % self.len));
@@ -351,6 +352,15 @@ impl Style {
     }
     pub fn reach(&self) -> f64 {
         self.entries.iter().map(|e| if let PaintEntry::Stroke(s) = e { s.reach() } else { 0. }).fold(0., f64::max)
+    }
+    pub fn translucent(&self) -> bool {
+        self.entries.iter().filter_map(|e| match e { PaintEntry::Fill(f) => f.paint.rgb(), PaintEntry::Stroke(s) => s.paint.rgb(), PaintEntry::Opaque(_) => None }).any(|color| color.rgba[3] < 1.)
+    }
+    pub fn paints_like(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len() && self.entries.iter().zip(&other.entries).all(|entries| match entries {
+            (PaintEntry::Stroke(a), PaintEntry::Stroke(b)) => *a == Stroke { width: a.width, profile: a.profile.clone(), ..b.clone() },
+            (a, b) => a == b,
+        })
     }
     pub fn strokes(&self) -> impl Iterator<Item = &Stroke> {
         self.entries.iter().filter_map(|e| if let PaintEntry::Stroke(s) = e { Some(s) } else { None })

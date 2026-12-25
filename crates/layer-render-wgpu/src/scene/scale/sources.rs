@@ -69,7 +69,7 @@ impl Prepared {
 pub(crate) struct Sources {
     pub(super) entries: HashMap<SourceTarget, Source>,
     pub(super) object_moving: Option<OccurrenceHandle>,
-    pub(in crate::scene) vector_preview: Option<(OccurrenceHandle, Arc<layer_core::authored::vector::PathItem>, DocRect)>,
+    pub(in crate::scene) vector_preview: Option<(OccurrenceHandle, Arc<[layer_core::authored::vector::PathItem]>, DocRect)>,
     pub(in crate::scene) vector_motion: Option<(layer_render::VectorMotion, DocRect)>,
     pub(in crate::scene) motion_split: Option<super::super::MotionSplit>,
     pub(in crate::scene) moving: Option<(OccurrenceHandle, super::super::vectors::Moving)>,

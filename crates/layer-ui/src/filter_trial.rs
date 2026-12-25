@@ -324,7 +324,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         );
         if install_mask {
             let preview = mask_preview.map(|(transaction, target, operation)| {
-                layer_render::FillPreview { transaction, revision: 0, target, operation }
+                layer_render::FillPreview { transaction, revision: 0, target, operations: vec![operation] }
             });
             self.engine.set_fill_preview(preview);
         }

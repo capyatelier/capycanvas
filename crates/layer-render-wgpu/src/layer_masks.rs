@@ -73,6 +73,8 @@ impl MaskPage {
     }
 }
 pub(super) type CommandCoverage = (SourceTarget, u32, bool);
+pub(super) const SETTLE_COMMAND: u32 = u32::MAX;
+pub(super) fn preview_command(index: usize) -> u32 { SETTLE_COMMAND - 1 - index as u32 }
 
 pub(super) fn underfill_coverage(operation: &layer_core::RasterOperation) -> Option<layer_core::CoverageSnapshot> {
     let layer_core::RasterOperationKind::Fill { underfill: Some(selection), .. } = &operation.kind else { return None; };
@@ -320,7 +322,7 @@ impl MaskRenderer {
             let DabBatchKind::RasterOperation(index) = batch.kind else { return None; };
             let operation = scene.operations(batch.target)?.get(index as usize)?;
             Some(((batch.target, index, false), operation))
-        }).chain(fill.map(|fill|((fill.target,u32::MAX,false),&fill.operation))).collect();
+        }).chain(fill.into_iter().flat_map(|fill|fill.operations.iter().enumerate().map(|(index,operation)|((fill.target,preview_command(index),false),operation)))).collect();
         let coverages: BTreeMap<_, _> = commands.iter().flat_map(|(key, operation)| {
             std::iter::once((*key, operation.coverage.clone())).chain(underfill_coverage(operation).map(|coverage| ((key.0, key.1, true), coverage)))
         }).collect();
@@ -489,10 +491,11 @@ impl WgpuRasterizer {
         &mut self,
         packet: FramePacket<'_>,
         fill: &layer_render::FillPreview,
+        operation: &layer_core::RasterOperation,
         encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<(), GpuRasterError> {
         let extent = packet.scene.target_extent(fill.target);
-        let damage = pixel_rect(fill.operation.bounds(extent), extent);
+        let damage = pixel_rect(operation.bounds(extent), extent);
         for coordinate in page_coordinates(damage) {
             let key = (fill.target, coordinate);
             let receipt = encoder.submission();
@@ -508,12 +511,12 @@ impl WgpuRasterizer {
             {
                 continue;
             }
-            let Some(source) = self.layer_masks.command_pages.get(&((fill.target, u32::MAX, false), coordinate)).cloned() else {
+            let Some(source) = self.layer_masks.command_pages.get(&((fill.target, preview_command(0), false), coordinate)).cloned() else {
                 continue;
             };
             let name = crate::raster::contents::command_mask(
-                &fill.operation.coverage.source,
-                fill.operation.coverage.selection.as_ref(),
+                &operation.coverage.source,
+                operation.coverage.selection.as_ref(),
                 coordinate,
             )?;
             let read = source.read(name, Some(&receipt))?;
@@ -713,16 +716,16 @@ mod tests {
         let preview=|selection:layer_core::Selection| {
             let mut coverage=layer_core::CoverageSnapshot::reveal_all(document.artwork.coverage.next_handle(),extent,[0;2]);
             coverage.source.default_coverage=0.;coverage.selection=Some(selection);
-            layer_render::FillPreview {transaction:1,revision:1,target,operation:layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,coverage,
-                kind:layer_core::RasterOperationKind::Fill {color:[0.1,0.4,0.7,1.],texture:Default::default(),alpha_locked:false,edges:None,underfill:None}}}
+            layer_render::FillPreview {transaction:1,revision:1,target,operations:vec![layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,coverage,
+                kind:layer_core::RasterOperationKind::Fill {color:[0.1,0.4,0.7,1.],texture:Default::default(),alpha_locked:false,edges:None,underfill:None}}]}
         };
         for fill in [preview(enclosed()),preview(enclosed())] {
             let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
             r.layer_masks.prepare(&r.device,&mut encoder,(document.scene(),&[],Some(&fill)),extent,false,&mut r.selection_clip).unwrap();
-            let coverage=&fill.operation.coverage;
+            let coverage=&fill.operations[0].coverage;
             for coordinate in [[0,0],[1,0]] {
                 let name=crate::raster::contents::command_mask(&coverage.source,coverage.selection.as_ref(),coordinate).unwrap();
-                assert!(r.layer_masks.command_pages[&((target,u32::MAX,false),coordinate)].read(name,Some(&encoder.submission())).is_ok(),
+                assert!(r.layer_masks.command_pages[&((target,preview_command(0),false),coordinate)].read(name,Some(&encoder.submission())).is_ok(),
                     "the preview's page {coordinate:?} holds its own selection's name");
             }
             r.uploads.finish(&encoder);encoder.submit(&r.queue);

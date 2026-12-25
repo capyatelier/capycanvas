@@ -388,7 +388,7 @@ fn finger_withdrawal_preserves_a_preexisting_polygon_or_vector_path_draft() {
         assert!(finger_sample(&mut s, 2, ContactPhase::Down, [600., 600.], 410).cancel_paint);
         if vector {
             let restored = s.engine.backend().vector_preview.as_ref().unwrap();
-            assert_eq!(restored.path, preview.unwrap().path);
+            assert_eq!(restored.paths, preview.unwrap().paths);
             assert!(restored.revision > closing_revision.unwrap());
         }
         finger_sample(&mut s, 1, ContactPhase::Up, [200., 300.], 430);

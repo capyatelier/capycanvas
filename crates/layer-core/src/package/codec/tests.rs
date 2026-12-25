@@ -129,10 +129,11 @@ fn symmetry_and_paused_guides_reopen_as_saved_and_later_kinds_are_preserved() {
             RulerGeometry::Symmetry {center:Point {x:4.5,y:8.},end:Point {x:4.5,y:2.},mode,sections:sections as u8})]);
         assert_eq!(saved(&artwork),symmetry(name,sections));
     }
-    let paused=json!([{"id":id,"geometry":{"kind":"radial","center":[1.0,2.0]},"paused":true}]);
-    let artwork=editable(guides(paused.clone()));
-    assert!(artwork.guides.iter().next().unwrap().2.rulers[0].paused);
-    assert_eq!(saved(&artwork),paused);
+    let layered=json!([{"id":id,"geometry":{"kind":"radial","center":[1.0,2.0]},"paused":true,"layer":identity(71)}]);
+    let artwork=editable(guides(layered.clone()));
+    let ruler=artwork.guides.iter().next().unwrap().2.rulers[0];
+    assert_eq!((ruler.paused,ruler.layer),(true,Some(identity(71))));
+    assert_eq!(saved(&artwork),layered);
     for later in [symmetry("mirror",5),symmetry("rotate",17),symmetry("rotate",900),symmetry("spiral",4)] {
         let outcome=open(backing(guides(later)),Default::default(),&AtomicBool::new(false)).unwrap();
         assert!(!matches!(outcome,OpenOutcome::Candidate {..}),"{outcome:?}");

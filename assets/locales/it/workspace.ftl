@@ -260,6 +260,7 @@ workspace-tool-description-snap-rulers = Vincola i tratti alle guide di disegno
 workspace-tool-description-delete-ruler = Elimina la guida di disegno selezionata
 workspace-tool-description-pause-ruler = Disattiva la guida selezionata senza eliminarla
 workspace-tool-description-center-ruler = Sposta la guida selezionata al centro della pagina
+workspace-tool-description-new-symmetry-ruler = Aggiungi un’altra guida di simmetria e metti in pausa quella attuale
 workspace-tool-description-auto-select = Seleziona un'area contigua di colore simile
 workspace-tool-description-fill = Riempi un'area contigua con il colore del disegno
 workspace-tool-description-undo = Annulla l'ultima modifica

@@ -30,7 +30,7 @@ fn demanded(renderer: &WgpuRasterizer, class: Class) -> HashSet<usize> {
 }
 
 fn request(fill: bool, refinement: layer_render::RegionRefinement) -> RegionRequest {
-    RegionRequest { fill_areas: None, colour_mode: Default::default(),
+    RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(),
         fill: fill.then(Default::default), reference_count: None, paper: None,
         enclosure: None, contiguous: true, selection: None, request_id: 1,
         source: RegionSource::Composite, position: [0; 2], tolerance: 0.,

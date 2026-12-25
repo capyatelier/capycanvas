@@ -496,12 +496,11 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     renderer.set_paper_overlay(Some(paper.clone()));
     renderer.set_clipping_preview(true, false);
     use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
-    let path = Arc::new(PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([2., 3.])], false)]).unwrap()), Arc::default()));
+    let paths: Arc<[PathItem]> = [PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([2., 3.])], false)]).unwrap()), Arc::default())].into();
     let owner = document.scene().order()[0];
-    renderer.set_vector_preview(Some(layer_render::VectorPreview { owner, path: path.clone(), revision: 7 }));
+    renderer.set_vector_preview(Some(layer_render::VectorPreview { owner, paths: paths.clone(), revision: 7 }));
     let items = Arc::new([ItemId(1)].into());
     renderer.set_vector_motion(Some(layer_render::VectorMotion { owner, items: Arc::clone(&items), transform: Default::default() }));
-    let paths: Arc<[PathItem]> = [PathItem::clone(&path)].into();
     renderer.set_vector_motion_paths(Some(paths.clone()));
     let selected = layer_core::authored::VectorItemSelection { layer: owner, items };
     renderer.set_vector_selection(Some(&selected));
@@ -515,7 +514,7 @@ fn nonink_overlay_changes_wait_for_frame_submission() {
     assert_eq!(first.overlays.paper, Some(paper));
     assert_eq!(first.overlays.paper_generation, 1);
     assert_eq!(first.overlays.clipping, [true, false]);
-    assert!(Arc::ptr_eq(&first.overlays.vector_preview.as_ref().unwrap().path, &path));
+    assert!(Arc::ptr_eq(&first.overlays.vector_preview.as_ref().unwrap().paths, &paths));
     assert_eq!(first.overlays.vector_motion.as_ref().unwrap().owner, owner);
     assert!(Arc::ptr_eq(first.overlays.vector_motion_paths.as_ref().unwrap(), &paths));
     assert_eq!((first.overlays.vector_selection.as_ref(), first.overlays.working_layer), (Some(&selected), Some(owner)));
@@ -2503,7 +2502,7 @@ fn worker_completes_region_without_polling() {
     let mut failed = None;
     for (request_id, position) in [(1, [120, 200]), (2, [780, 200])] {
         harness.pause_before_sleep.store(8, Ordering::Release);
-        assert!(harness.worker.request_region(layer_render::RegionTask::Mask(layer_render::RegionRequest {
+        assert!(harness.worker.request_region(layer_render::RegionTask::Mask(layer_render::RegionRequest { trail: None,
             source: source.clone(),
             reference_count: None,
             paper: None,
@@ -2693,7 +2692,7 @@ fn worker_drives_background_region_cache_when_idle_without_polling() {
 fn worker_ignores_stale_region_generation_and_serves_replacement_after_cancel() {
     let mut harness = QuietWorker::start([64, 64], false);
     let make_request = |request_id: u64, position: [u32; 2]| {
-        layer_render::RegionTask::Mask(layer_render::RegionRequest {
+        layer_render::RegionTask::Mask(layer_render::RegionRequest { trail: None,
             fill_areas: None,
             colour_mode: Default::default(),
             fill: None,
@@ -3837,13 +3836,13 @@ fn frame_requests_ink_tracks_dabs_and_new_vector_previews() {
     let document = layer_ui::new_drawing(64, 64, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
     let owner = document.scene().order()[0];
     use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
-    let path = Arc::new(PathItem::new(
+    let paths: Arc<[PathItem]> = [PathItem::new(
         ItemId(1),
         Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([2., 3.])], false)]).unwrap()),
         Arc::default(),
-    ));
+    )].into();
     let preview = |revision| Overlays {
-        vector_preview: Some(layer_render::VectorPreview { owner, path: path.clone(), revision }),
+        vector_preview: Some(layer_render::VectorPreview { owner, paths: paths.clone(), revision }),
         ..Overlays::default()
     };
     let rev1 = preview(1);

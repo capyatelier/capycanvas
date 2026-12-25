@@ -2465,7 +2465,7 @@ impl CanvasRenderer for RenderWorker {
         if self.overlays.crop != overlay { Arc::make_mut(&mut self.overlays).crop = overlay; }
     }
     fn set_vector_preview(&mut self, preview: Option<layer_render::VectorPreview>) {
-        let key = |value: &layer_render::VectorPreview| (value.owner, Arc::as_ptr(&value.path), value.revision);
+        let key = |value: &layer_render::VectorPreview| (value.owner, Arc::as_ptr(&value.paths), value.revision);
         if self.overlays.vector_preview.as_ref().map(key) != preview.as_ref().map(key) {
             Arc::make_mut(&mut self.overlays).vector_preview = preview;
         }

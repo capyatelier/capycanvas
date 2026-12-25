@@ -260,6 +260,7 @@ workspace-tool-description-snap-rulers = 將筆跡限制在繪畫輔助線上
 workspace-tool-description-delete-ruler = 刪除所選繪畫輔助線
 workspace-tool-description-pause-ruler = 停用所選輔助線但保留它
 workspace-tool-description-center-ruler = 將所選輔助線移到頁面中間
+workspace-tool-description-new-symmetry-ruler = 再新增一條對稱輔助線，並暫停目前的
 workspace-tool-description-auto-select = 選取色彩相近的連通區域
 workspace-tool-description-fill = 以繪畫色彩填色連通區域
 workspace-tool-description-undo = 復原上一次變更

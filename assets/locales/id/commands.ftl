@@ -179,6 +179,7 @@ command-delete-ruler = Hapus garis bantu
 
 command-pause-ruler = Jeda garis bantu
 command-center-ruler = Pusatkan di halaman
+command-new-symmetry-ruler = Garis bantu simetri baru
 command-auto-select = Seleksi otomatis
 
 command-fill = Isi

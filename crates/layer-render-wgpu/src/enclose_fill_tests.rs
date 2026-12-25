@@ -31,7 +31,7 @@ fn frame(r: &mut WgpuRasterizer, document: &Document, extent: [u32; 2]) {
     submit_ready(r, FramePacket { reset_layers: true, ..packet(document.scene(), extent) }).unwrap();
 }
 fn request(source: RegionSource, enclosure: Selection, refinement: RegionRefinement, tolerance: f32) -> RegionRequest {
-    RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+    RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
         request_id: 91,
         source,
         contiguous: true,
@@ -85,7 +85,7 @@ fn fill_region_seed_opacity_matches_the_raw_target_texel() {
         placement::occurrence_mut(&mut doc).offset=[5,7];
         frame(&mut r,&doc,[16;2]);
         let target=placement::target(&doc);
-        let query=RegionRequest {fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:None,
+        let query=RegionRequest {trail:None,fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:None,
             request_id:1,source:RegionSource::Composite,contiguous:true,position:[6,8],tolerance:0.,
             refinement:exact(),limit:None,enclosure:None,selection:None};
         for (position,expected) in [(Point{x:1.,y:1.},alpha.is_none_or(|alpha|alpha<boundary)),
@@ -911,7 +911,7 @@ fn swept_footprint(r:&mut WgpuRasterizer)->Selection {
     use layer_engine::{PenEvent,PenPhase,PressureCurve,SampleFlags,SelectionStroke,ToolKind,ViewTransform};
     let brush=layer_core::BrushSnapshot {diameter:64.,hardness:1.,flow:1.,spacing:0.08,
         color_rgba_linear:[1.;4],mappings:Arc::from([]),..Default::default()};
-    let mut stroke=SelectionStroke::new(71,brush,ViewTransform::IDENTITY,PressureCurve::default(),None);
+    let mut stroke=SelectionStroke::new(71,brush,ViewTransform::IDENTITY,PressureCurve::default(),None,None);
     let mut dabs=Vec::new();
     for (index,(phase,position)) in [(PenPhase::Down,[48.,48.]),(PenPhase::Move,[80.,48.]),(PenPhase::Up,[80.,48.])].into_iter().enumerate() {
         stroke.push(PenEvent {device_id:1,sequence:index as u64+1,timestamp_ns:(index as u64+1)*16_000_000,

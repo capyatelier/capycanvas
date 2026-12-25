@@ -1,7 +1,8 @@
 use super::*;
-use layer_core::authored::vector::{Cap, Eraser, ItemId, Join, Paint, PaintEntry, PathItem, Record, Stroke, Style, VectorObject};
+use super::{figures::drawn_paths, vector_moves::OpenLine};
+use layer_core::{Point, Symmetry, SymmetryCopy, authored::vector::{Cap, Eraser, ItemId, Join, Paint, PaintEntry, PathItem, Record, Stroke, Style, VectorObject}};
 use layer_engine::{SampleFlags, SnappedCandidate, SnappedShapeKind, SnappedShapeSet, VectorSample, VectorStroke};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 const LINE_TOLERANCE: f64 = 0.5;
 const SNAP_HOLD_NS: u64 = 500_000_000;
@@ -13,7 +14,8 @@ struct Line {
     stroke: VectorStroke,
     paint: Paint,
     shown: Vec<VectorSample>,
-    continues: Option<(PathItem, bool)>,
+    continues: Option<OpenLine>,
+    symmetry: Option<Symmetry>,
     surface_length: f32,
     last_surface: [f32; 2],
     still_anchor: [f32; 2],
@@ -25,14 +27,15 @@ struct Line {
 
 pub(super) struct RecentSnap {
     pub(super) layer: OccurrenceHandle,
-    pub(super) item: ItemId,
+    pub(super) items: BTreeSet<ItemId>,
     pub(super) revision: u64,
     pub(super) set: SnappedShapeSet,
     paint: Paint,
     width: f64,
+    symmetry: Option<Symmetry>,
 }
 
-struct Erasing { layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
+struct Erasing { symmetry: Option<Symmetry>, layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
 
 #[derive(Default)]
 pub(super) struct VectorLines {
@@ -301,7 +304,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     f64::from(self.engine.configured_brush().diameter).max(1.) * 0.5
                 };
-                self.vector_lines.erasing = Some(Erasing { layer, original: object.clone(), current: object.clone(), shown: object, last: local, pending: vec![local], radius, mode });
+                let symmetry = self.symmetry_within(offset);
+                self.vector_lines.erasing = Some(Erasing { symmetry, layer, original: object.clone(), current: object.clone(), shown: object, last: local, pending: vec![local], radius, mode });
                 Ok(())
             }
             PenPhase::Move => { self.queue_vector_erase(point); Ok(()) }
@@ -321,10 +325,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn erase_queued_samples(&mut self) {
         let Some(erasing) = &mut self.vector_lines.erasing else { return };
-        let erasers: Vec<Eraser> = std::mem::take(&mut erasing.pending).into_iter().map(|local| {
-            let eraser = Eraser { from: erasing.last, to: local, radius: erasing.radius };
-            erasing.last = local;
-            eraser
+        let erasers: Vec<Eraser> = std::mem::take(&mut erasing.pending).into_iter().flat_map(|local| {
+            let (from, radius) = (std::mem::replace(&mut erasing.last, local), erasing.radius);
+            SymmetryCopy::all(erasing.symmetry).map(move |copy| {
+                let place = |[x, y]: [f64; 2]| { let p = copy.point(Point { x: x as f32, y: y as f32 }); [p.x.into(), p.y.into()] };
+                Eraser { from: place(from), to: place(local), radius }
+            })
         }).collect();
         if let Some(erased) = erasing.current.erase_along(&mut self.vector_moves.index.borrow_mut(), &erasers, erasing.mode) { erasing.current = erased; }
     }
@@ -371,7 +377,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let offset = self.engine.document().scene().occurrence_offset64(layer);
                 let p = self.state.camera.input_transform().map(event.surface_position);
                 let local = [f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]];
-                let continues = self.selected_open_end(layer, local, 6. * self.document_per_surface_pixel());
+                let continues = self.selected_open_lines(layer, local, super::vector_moves::JOIN_TOLERANCE_PX * self.document_per_surface_pixel()).next();
                 let stroke = self.engine.begin_vector_stroke(self.vector_lines.revision + 1, event, offset, LINE_TOLERANCE * self.document_per_surface_pixel());
                 let surface = [event.surface_position.x, event.surface_position.y];
                 self.vector_lines.line = Some(Line {
@@ -380,6 +386,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     paint: Paint::color(color),
                     shown: Vec::new(),
                     continues,
+                    symmetry: self.symmetry_within(offset),
                     surface_length: 0.,
                     last_surface: surface,
                     still_anchor: surface,
@@ -446,11 +453,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             (2. * samples.iter().map(|s| s.1).sum::<f64>() / samples.len() as f64).clamp(0.5, max_width)
         };
         let owner = line.layer;
-        let preview_path = snapped_path(ItemId(1), &line.paint, width, set.current());
+        let Ok(paths) = drawn_paths(&snapped_path(ItemId(1), &line.paint, width, set.current()), line.symmetry) else { return false };
         line.snapped = Some((set, width));
         line.snapped_shown = true;
         self.vector_lines.revision += 1;
-        let preview = layer_render::VectorPreview { owner, path: Arc::new(preview_path), revision: self.vector_lines.revision };
+        let preview = layer_render::VectorPreview { owner, paths: paths.into(), revision: self.vector_lines.revision };
         self.engine.backend_mut().set_vector_preview(Some(preview));
         true
     }
@@ -472,9 +479,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let samples = line.stroke.preview(Some(now_ns), Some(presentation_ns));
         if samples == line.shown { return; }
         let Some(preview) = layer_engine::polyline(&samples) else { return };
+        let Ok(paths) = drawn_paths(&path(ItemId(1), &line.paint, preview), line.symmetry) else { return };
         line.shown = samples;
         self.vector_lines.revision += 1;
-        let preview = layer_render::VectorPreview { owner: line.layer, path: Arc::new(path(ItemId(1), &line.paint, preview)), revision: self.vector_lines.revision };
+        let preview = layer_render::VectorPreview { owner: line.layer, paths: paths.into(), revision: self.vector_lines.revision };
         self.engine.backend_mut().set_vector_preview(Some(preview));
     }
     pub(super) fn cancel_vector_stroke(&mut self) -> bool {
@@ -489,32 +497,23 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn finish_vector_line(&mut self) -> Result<(), String> {
         let Some(line) = self.vector_lines.line.take() else { return Ok(()) };
         let result = (|| {
+            let id = self.engine.document().scene().vector_layer(line.layer).ok_or("The vector layer was removed")?.allocate_id();
             if let Some((set, width)) = line.snapped {
-                let document = self.engine.document();
-                let object = document.scene().vector_layer(line.layer).ok_or("The vector layer was removed")?;
-                let id = object.allocate_id();
-                let item = snapped_path(id, &line.paint, width, set.current());
-                let edit = document.vector_object_edit(line.layer, object.insert_front(vec![Record::Path(item)])).map_err(|e| e.to_string())?;
-                self.layer_edit(edit)?;
+                let items = self.add_paths(line.layer, snapped_path(id, &line.paint, width, set.current()), line.symmetry, None, false)?;
                 self.vector_lines.recent_snap = (set.candidates.len() > 1).then(|| RecentSnap {
                     layer: line.layer,
-                    item: id,
+                    items,
                     revision: self.engine.document().revision,
                     set,
                     paint: line.paint,
                     width,
+                    symmetry: line.symmetry,
                 });
                 self.layer_interaction.changed = true;
                 return Ok(());
             }
             let Some(fitted) = line.stroke.fitted() else { return Ok(()) };
-            let document = self.engine.document();
-            let object = document.scene().vector_layer(line.layer).ok_or("The vector layer was removed")?;
-            let edit = match &line.continues {
-                Some((original, at_end)) => self.continue_path(line.layer, original, &path(original.id, &line.paint, fitted), *at_end, false)?,
-                None => document.vector_object_edit(line.layer, object.insert_front(vec![Record::Path(path(object.allocate_id(), &line.paint, fitted))])).map_err(|e| e.to_string())?,
-            };
-            self.layer_edit(edit)?;
+            self.add_paths(line.layer, path(id, &line.paint, fitted), line.symmetry, line.continues, false)?;
             self.layer_interaction.changed = true;
             Ok(())
         })();
@@ -528,13 +527,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             return None;
         }
         let object = document.scene().vector_layer(snap.layer)?;
-        object.paths().any(|(_, p)| p.id == snap.item).then_some(snap)
+        snap.items.iter().all(|id| object.find(*id).is_some()).then_some(snap)
     }
     pub(super) fn recent_snap_bounds(&self) -> Option<[f32; 4]> {
         let snap = self.active_recent_snap()?;
         let document = self.engine.document();
         let object = document.scene().vector_layer(snap.layer)?;
-        let (_, path) = object.paths().find(|(_, p)| p.id == snap.item)?;
+        let (_, path) = object.paths().find(|(_, p)| Some(&p.id) == snap.items.first())?;
         let [ox, oy] = document.scene().occurrence_offset64(snap.layer);
         let [x0, y0, x1, y1] = path.bounds();
         Some([(x0 + ox) as f32, (y0 + oy) as f32, (x1 + ox) as f32, (y1 + oy) as f32])
@@ -545,7 +544,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         had
     }
     pub(super) fn choose_snapped_shape(&mut self, index: usize) -> Result<(), String> {
-        let (layer, item_id, paint, width, candidate) = {
+        let (layer, items, shapes) = {
             let Some(snap) = self.active_recent_snap() else {
                 return Ok(());
             };
@@ -555,16 +554,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             if snap.set.chosen == index {
                 return Ok(());
             }
-            (snap.layer, snap.item, snap.paint.clone(), snap.width, candidate)
+            (snap.layer, snap.items.clone(), drawn_paths(&snapped_path(snap.items.first().copied().ok_or("The shape was removed")?, &snap.paint, snap.width, &candidate), snap.symmetry)?)
         };
         let document = self.engine.document();
         let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-        let (position, _) = object.paths().find(|(_, p)| p.id == item_id).ok_or("The shape was removed")?;
-        let replacement = snapped_path(item_id, &paint, width, &candidate);
-        let edit = document.vector_object_edit(layer, object.with_paths(vec![(position, replacement)]).map_err(str::to_string)?).map_err(|e| e.to_string())?;
+        let drawn = shapes.iter().map(|shape| shape.id).collect();
+        let mut shapes = Some(shapes.into_iter().map(Record::Path).collect::<Vec<_>>());
+        let changes = object.selected_paths(&items).into_iter().map(|(position, _)| (position, shapes.take().unwrap_or_default())).collect();
+        let edit = document.vector_object_edit(layer, object.splice(changes)).map_err(|e| e.to_string())?;
         self.layer_edit(edit)?;
         if let Some(snap) = self.vector_lines.recent_snap.as_mut() {
             snap.set.chosen = index;
+            snap.items = drawn;
             snap.revision = self.engine.document().revision;
         }
         self.layer_interaction.changed = true;

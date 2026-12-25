@@ -29,11 +29,13 @@ pub struct Ruler {
     pub geometry: RulerGeometry,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<crate::authored::PortableId>,
 }
 
 impl Ruler {
     pub fn new(id: crate::authored::PortableId, geometry: RulerGeometry) -> Self {
-        Self { id, geometry, paused: false }
+        Self { id, geometry, paused: false, layer: None }
     }
 }
 
@@ -204,9 +206,6 @@ where
         .rev()
         .filter_map(|r| {
             let r = r.borrow();
-            if r.paused {
-                return None;
-            }
             let (a, b) = r.geometry.handles();
             let delta = sub(point, a);
             let (distance, origin, direction) = match r.geometry {
@@ -227,12 +226,12 @@ where
         .map(|(_, snap)| snap)
 }
 
-pub(crate) fn validate_rulers(rulers: &[Ruler]) -> Result<(), DocumentError> {
-    if rulers.len() > MAX_RULERS {
-        return Err(DocumentError::InvalidRuler("Too many rulers"));
-    }
+pub(crate) fn validate_rulers<'a>(rulers: impl IntoIterator<Item = &'a Ruler>) -> Result<(), DocumentError> {
     let mut ids = std::collections::BTreeSet::new();
     for r in rulers {
+        if ids.len() >= MAX_RULERS {
+            return Err(DocumentError::InvalidRuler("Too many rulers"));
+        }
         if r.id.bytes() == [0; 16] || !ids.insert(r.id) {
             return Err(DocumentError::InvalidRuler("Invalid or duplicate ruler ID"));
         }
@@ -244,9 +243,42 @@ pub(crate) fn validate_rulers(rulers: &[Ruler]) -> Result<(), DocumentError> {
 impl crate::Document {
     pub fn rulers(&self) -> impl DoubleEndedIterator<Item = Ruler> + '_ {
         self.artwork.guides.iter().flat_map(|(_, _, g)| g.rulers.iter().copied())
+            .filter(|r| r.layer.is_none_or(|layer| self.artwork.occurrences.resolve(layer).is_some()))
+    }
+    pub fn working_rulers(&self) -> impl DoubleEndedIterator<Item = Ruler> + '_ {
+        self.rulers().filter(|r| !r.paused && self.ruler_reaches_active_layer(r))
+    }
+    pub fn ruler_reaches_active_layer(&self, ruler: &Ruler) -> bool {
+        self.ruler_reaches(ruler, self.working.occurrence)
+    }
+    fn ruler_reaches(&self, ruler: &Ruler, from: Option<crate::OccurrenceHandle>) -> bool {
+        self.ruler_distance(ruler, from).is_some()
+    }
+    fn ruler_distance(&self, ruler: &Ruler, from: Option<crate::OccurrenceHandle>) -> Option<usize> {
+        let Some(layer) = ruler.layer else { return Some(usize::MAX) };
+        let (owner, scene) = (self.artwork.occurrences.resolve(layer), self.scene());
+        std::iter::successors(from, |at| scene.parent(*at)).position(|at| Some(at) == owner)
+    }
+    pub fn rulers_share_a_layer(&self, a: &Ruler, b: &Ruler) -> bool {
+        let owner = |ruler: &Ruler| ruler.layer.and_then(|layer| self.artwork.occurrences.resolve(layer));
+        a.layer.is_none() || b.layer.is_none() || self.ruler_reaches(a, owner(b)) || self.ruler_reaches(b, owner(a))
+    }
+    pub fn symmetry_guide(&self) -> Option<Ruler> {
+        self.working_rulers().filter(|r| r.geometry.kind() == RulerKind::Symmetry)
+            .min_by_key(|r| self.ruler_distance(r, self.working.occurrence))
     }
     pub fn symmetry(&self) -> Option<Symmetry> {
-        self.rulers().filter(|r| !r.paused).find_map(|r| r.geometry.symmetry())
+        self.symmetry_guide()?.geometry.symmetry()
+    }
+    pub(crate) fn rulers_moved_to_layer(&self, from: &std::collections::BTreeSet<crate::OccurrenceHandle>, to: crate::authored::PortableId) -> Option<crate::Edit> {
+        let before: Vec<_> = self.rulers().collect();
+        let moves = |layer| self.artwork.occurrences.resolve(layer).is_some_and(|owner| from.contains(&owner));
+        let mut after: Vec<_> = before.iter().map(|r| Ruler { layer: r.layer.map(|layer| if moves(layer) { to } else { layer }), ..*r }).collect();
+        let target = self.artwork.occurrences.resolve(to);
+        let working = |r: &Ruler| !r.paused && r.geometry.kind() == RulerKind::Symmetry && (r.layer == Some(to) || self.ruler_reaches(r, target));
+        let kept = self.symmetry_guide().filter(|lead| after.iter().any(|r| r.id == lead.id && working(r))).or_else(|| after.iter().copied().find(working));
+        for ruler in after.iter_mut().filter(|r| working(r) && Some(r.id) != kept.map(|k| k.id)) { ruler.paused = true; }
+        (after != before).then(|| self.ruler_edit(after).ok()).flatten()
     }
     pub fn ruler_edit(&self, rulers: Vec<Ruler>) -> Result<crate::Edit, DocumentError> {
         use crate::authored::*;
@@ -282,16 +314,16 @@ mod tests {
     }
     #[test]
     fn constraints_are_local_stable_and_compose_with_affine_views() {
-        let line = Ruler { paused: false, id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) } };
+        let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) });
         assert!(choose_ruler([line], p(30., 40.), 12.).is_none());
         let snap = choose_ruler([line], p(30., 14.), 12.).unwrap();
         near(snap.project(p(200., 60.)), p(200., 10.));
-        let parallel = Ruler { paused: false, id: identity(2), geometry: RulerGeometry::Parallel { start: p(0., 0.), end: p(10., 10.) } };
+        let parallel = Ruler::new(identity(2), RulerGeometry::Parallel { start: p(0., 0.), end: p(10., 10.) });
         let snap = choose_ruler([parallel, line], p(30., 40.), 12.).unwrap();
         near(snap.project(p(40., 40.)), p(35., 45.));
         let snap = choose_ruler([parallel, line], p(30., 14.), 12.).unwrap();
         near(snap.project(p(40., 80.)), p(40., 10.));
-        let radial = Ruler { paused: false, id: identity(3), geometry: RulerGeometry::Radial { center: p(5., 5.) } };
+        let radial = Ruler::new(identity(3), RulerGeometry::Radial { center: p(5., 5.) });
         let mut snap = choose_ruler([radial], p(5., 5.), 12.).unwrap();
         assert_eq!(snap.direction, None);
         snap.resolve(p(15., 15.));
@@ -306,12 +338,11 @@ mod tests {
         near(clipped[1], p(80., 80.));
     }
     #[test]
-    fn a_paused_or_symmetry_guide_never_steers_a_stroke() {
+    fn a_symmetry_guide_never_steers_a_stroke() {
         let line = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 10.), end: p(100., 10.) });
         let mirror = Ruler::new(identity(2), RulerGeometry::from_drag(RulerKind::Symmetry, p(50., 50.), p(50., 0.)));
         assert!(choose_ruler([mirror], p(50., 50.), 12.).is_none());
         assert!(choose_ruler([line, mirror], p(50., 10.), 12.).is_some());
-        assert!(choose_ruler([Ruler { paused: true, ..line }, mirror], p(50., 10.), 12.).is_none());
     }
     #[test]
     fn symmetry_guides_keep_their_sections_while_they_move_and_turn() {
@@ -341,7 +372,7 @@ mod tests {
             crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
         ));
         let paint = editor.document().artwork.paint.clone();
-        let ruler = Ruler { paused: false, id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) } };
+        let ruler = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) });
         editor.perform(editor.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
         assert!(editor.next_history_edit(false).is_some_and(|e| !e.changes_image(editor.document())));
         editor.undo().unwrap();
@@ -353,8 +384,8 @@ mod tests {
         for bad in [
             vec![ruler, ruler],
             vec![Ruler { id: identity(0), ..ruler }],
-            vec![Ruler { paused: false, id: identity(2), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(0., 0.) } }],
-            vec![Ruler { paused: false, id: identity(2), geometry: RulerGeometry::Radial { center: p(f32::NAN, 0.) } }],
+            vec![Ruler::new(identity(2), RulerGeometry::Straight { start: p(0., 0.), end: p(0., 0.) })],
+            vec![Ruler::new(identity(2), RulerGeometry::Radial { center: p(f32::NAN, 0.) })],
             vec![Ruler::new(identity(2), RulerGeometry::Symmetry { center: p(0., 0.), end: p(0., 9.), mode: SymmetryMode::Mirror, sections: 5 })],
             vec![Ruler::new(identity(2), RulerGeometry::Symmetry { center: p(0., 0.), end: p(0., 9.), mode: SymmetryMode::Rotate, sections: 17 })],
         ] {
@@ -382,7 +413,7 @@ mod tests {
             PortableId::random(), 128, 128,
             crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
         ));
-        let ruler = Ruler { paused: false, id: identity(1), geometry: RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) } };
+        let ruler = Ruler::new(identity(1), RulerGeometry::Straight { start: p(0., 0.), end: p(10., 20.) });
         editor.perform(editor.document().ruler_edit(vec![ruler]).unwrap()).unwrap();
         let guides = editor.document().artwork.guides.clone();
         editor.perform(editor.document().ruler_edit(Vec::new()).unwrap()).unwrap();

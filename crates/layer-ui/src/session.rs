@@ -189,7 +189,7 @@ pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
-pub use rulers::RulerAction;
+pub use rulers::{GuideLook, RulerAction};
 pub(crate) use canvas_bar::brush_bar_key_id;
 pub use canvas_bar::{BRUSH_LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
@@ -3395,7 +3395,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::WarpGridThree | CommandId::WarpGridFour | CommandId::WarpGridFive => {
                 idle && matches!(transform_choice(id), Some(TransformChoice::Cells(cells)) if self.warp_grid_available(cells))
             }
-            CommandId::ShowRulers => idle,
+            CommandId::ShowRulers | CommandId::NewSymmetryRuler => idle,
             CommandId::SnapRulers => idle && self.rulers.visible,
             CommandId::DeleteRuler | CommandId::PauseRuler => idle && self.selected_ruler().is_some(),
             CommandId::CenterRuler => idle && self.selected_ruler().is_some_and(|r| r.geometry.center().is_some()),
@@ -3810,7 +3810,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | C::SelectAll | C::Deselect | C::InvertSelection | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection
                 | C::BorderSelection | C::SmoothSelection | C::TransformSelectionOutline | C::FillSelection | C::ClearSelected
                 | C::ClearOutside | C::CompleteSelection | C::CancelSelection | C::RemoveSelectionPoint | C::CropCanvasToSelection
-                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::DeleteRuler | C::ClearLayer | C::Cut
+                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::NewSymmetryRuler | C::DeleteRuler | C::ClearLayer | C::Cut
                 | C::DiscardPaintEdits | C::RasterizeSource | C::RasterizeLayer | C::MergeDown | C::MergeVisible | C::FlattenImage
                 | C::StampVisible | C::MergeGroup | C::Trim | C::LiquifyReset
             ) || (mask_editing && self.command_canvas_tool(*command).is_some_and(LayerCanvasTool::returns_to_artwork)),
@@ -4276,7 +4276,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             &action,
             UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. }
         );
-        let mut save_settings = matches!(&action, UiAction::SetTheme { .. } | UiAction::ZoomTool { .. });
+        let mut save_settings = matches!(&action, UiAction::SetTheme { .. } | UiAction::ZoomTool { .. } | UiAction::Ruler { action: RulerAction::Color { .. } });
         let mut changed_layer_rows: Option<Vec<layer_core::authored::OccurrenceHandle>> = None;
         let host_report=action.is_host_report();
         let (mut changed, mut wake) = match action {
@@ -7282,7 +7282,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((DOCUMENT | COMMANDS | BRUSH, true))
             }
             CommandId::PlacementOriginalSize => Err(self.localization().text(MessageId::COMMANDS_ORIGINAL_SIZE_SELECT_IMAGES).to_string().into()),
-            CommandId::ShowRulers | CommandId::SnapRulers | CommandId::PauseRuler | CommandId::CenterRuler | CommandId::DeleteRuler => {
+            CommandId::ShowRulers | CommandId::SnapRulers | CommandId::PauseRuler | CommandId::CenterRuler | CommandId::NewSymmetryRuler | CommandId::DeleteRuler => {
                 self.ruler_command(command)?;
                 Ok((BRUSH | DOCUMENT, true))
             }
@@ -8356,6 +8356,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_crop_control(&id, value)?;
             return Ok((BRUSH | DOCUMENT, true, false));
         }
+        if [rulers::GUIDE_OPACITY, rulers::GUIDE_THICKNESS].contains(&id.as_str()) {
+            return Ok((BRUSH | DOCUMENT | SETTINGS, true, self.set_guide_look(&id, value)?));
+        }
         if id.starts_with("ruler_") {
             self.set_ruler_control(&id, value, record_history)?;
             return Ok((BRUSH | DOCUMENT, true, false));
@@ -8725,6 +8728,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .chain(guides.then_some([CommandId::SnapRulers, CommandId::ShowRulers]).into_iter().flatten())
                 .chain(guide.map(|_| CommandId::PauseRuler))
                 .chain(guide.filter(|r| r.geometry.center().is_some()).map(|_| CommandId::CenterRuler))
+                .chain(guide.filter(|r| !moving && r.geometry.kind() == RulerKind::Symmetry).map(|_| CommandId::NewSymmetryRuler))
                 .chain(guides.then_some(CommandId::DeleteRuler))
                 .chain(mixing.then_some(tool_settings::COLOR_MIXING_COMMANDS).into_iter().flatten())
                 .chain(arranging.then_some([CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]).into_iter().flatten())
@@ -8827,7 +8831,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map(ToolSetting::ungrouped)
                 .chain(self.region_tools.controls(&self.state.localization).into_iter().filter(|c| c.id == "grain_depth"))
                 .collect()
-        } else if self.guide_bar_tool() && self.selected_ruler().is_some() {
+        } else if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) || self.guide_bar_tool() && self.selected_ruler().is_some() {
             self.ruler_controls()
         } else if let Some(width) = self.selected_vector_outline_width() {
             vec![ToolSetting {
@@ -12650,7 +12654,7 @@ mod tests {
         assert_eq!(scope,&SceneScope::All);
         assert_eq!(snapshot.artwork,s.engine.document().artwork);
         assert!(request.limit.is_none());
-        s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             tonal_sample: None,
             placement: layer_core::Affine::IDENTITY,
             request_id: request.request_id,
@@ -12701,7 +12705,7 @@ mod tests {
             request.limit.as_ref().unwrap().affine,
             layer_core::Affine::IDENTITY
         );
-        s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             tonal_sample: None,
             placement: layer_core::Affine::IDENTITY,
             request_id: request.request_id,
@@ -12734,7 +12738,7 @@ mod tests {
         let request = s.renderer_mut().region_requests.last().unwrap().clone();
         let before = s.engine.document().working.selection.clone();
         invoke(&mut s, CommandId::Hand);
-        s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             tonal_sample: None,
             placement: layer_core::Affine::IDENTITY,
             request_id: request.request_id,
@@ -12763,7 +12767,7 @@ mod tests {
             snapshot.view().with_scope(scope).order().iter().copied().filter(|h| snapshot.view().with_scope(scope).includes(*h) && snapshot.view().occurrence(*h).unwrap().visible).collect::<Vec<_>>(),
             [id]
         );
-        s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             tonal_sample: None,
             placement: layer_core::Affine::IDENTITY,
             request_id: request.request_id,
@@ -12791,7 +12795,7 @@ mod tests {
             value: 0.75,
         })
         .unwrap();
-        s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             tonal_sample: None,
             placement: layer_core::Affine::IDENTITY,
             request_id: request.request_id,
@@ -12826,7 +12830,7 @@ mod tests {
         assert!(s.frame_demand() != layer_render::FrameDemand::Work, "the renderer, not the tool, asks for frames while its request runs");
         assert!(!s.renderer_mut().shader_idle.get().1, "speculative compiles wait while a region request sleeps");
         let request_id = s.renderer_mut().region_requests[0].request_id;
-        s.renderer_mut().region_reply = Some(layer_render::RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id,
             pixels: std::sync::Arc::new(layer_core::SelectionPixels::new([8, 1], [0, 0, 8, 1], vec![0x44444444]).unwrap()) });
         s.frame(3, 3).unwrap();
@@ -12861,7 +12865,7 @@ mod tests {
         assert_eq!(s.renderer_mut().region_requests.len(), 3);
 
         let request_id = s.renderer_mut().region_requests[2].request_id;
-        s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+        s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None,
             translucent_seed: false,
             colour_on_solid: false,
             gaps: None,

@@ -2486,7 +2486,7 @@ fn direct_touch_cancel_matrix_covers_orders_guards_switch_async_and_android_case
     let fill_req = fill_s.renderer_mut().region_requests.last().unwrap().clone();
     touch(&mut fill_s, 1, ContactPhase::Cancel, [200., 240.], 25, TouchCancelReason::Rollback);
     let fill_px = std::sync::Arc::new(layer_core::SelectionPixels::bytes([8, 1], [0, 0, 8, 1], vec![0xffffffff; 2]).unwrap());
-    fill_s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+    fill_s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None,
         translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
         request_id: fill_req.request_id, pixels: fill_px, placement: layer_core::Affine::IDENTITY, tonal_sample: None,
     });
@@ -2729,7 +2729,7 @@ fn nonfinite_cancel_cancels_active_fill_gesture_without_blur() {
     let req = s.renderer_mut().region_requests.last().unwrap().clone();
     touch(&mut s, 1, ContactPhase::Cancel, [f32::NAN, f32::NAN], 25);
     let px = std::sync::Arc::new(layer_core::SelectionPixels::bytes([8, 1], [0, 0, 8, 1], vec![0xffffffff; 2]).unwrap());
-    s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None,
         translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
         request_id: req.request_id, pixels: px, placement: layer_core::Affine::IDENTITY, tonal_sample: None,
     });

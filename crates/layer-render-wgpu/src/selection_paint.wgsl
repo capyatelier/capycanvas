@@ -44,10 +44,13 @@ fn paint(@builtin(global_invocation_id) id: vec3<u32>) {
         let flowing = params.uniform_stroke == 0u;
         if params.fresh != 0u { value = 0.; }
         let field = contact_field(p);
+        var held = 0.;
         for(var i=0u;i<params.count;i++) {
             let d = contacts.values[i];
             let coverage = brush_footprint(d,p,field);
-            let alpha = brush_alpha(d,coverage);
+            let alpha = max(brush_alpha(d,coverage),select(0.,held,joins_contact(d)));
+            held = alpha;
+            if i+1u<params.count && joins_contact(contacts.values[i+1u]) { continue; }
             if flowing {
                 value += (1.-value)*alpha;
             }

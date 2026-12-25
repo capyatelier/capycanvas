@@ -543,7 +543,7 @@ pub(super) struct Scene {
     edge_binding: wgpu::BindGroup,
 }
 
-pub(super) enum PaintOperation<'a> { Stored(usize),Preview(&'a layer_core::RasterOperation),Settle(&'a Settlement) }
+pub(super) enum PaintOperation<'a> { Stored(usize),Preview(&'a layer_render::FillPreview,usize),Settle(&'a Settlement) }
 
 #[derive(Clone)]
 pub(crate) struct Settlement {
@@ -1960,8 +1960,8 @@ impl Scene {
         let handle = packet.scene.source_owner(target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
         let (operation_index,op,preview)=match operation {
             PaintOperation::Stored(index)=>(index,&packet.scene.operations(target).ok_or(GpuRasterError::MissingPaintLayer(target))?[index],false),
-            PaintOperation::Preview(operation)=>(u32::MAX as usize,operation,true),
-            PaintOperation::Settle(settlement)=>(u32::MAX as usize-1,settlement.operation(),false),
+            PaintOperation::Preview(fill,index)=>(layer_masks::preview_command(index) as usize,&fill.operations[index],true),
+            PaintOperation::Settle(settlement)=>(layer_masks::SETTLE_COMMAND as usize,settlement.operation(),false),
         };
         let extent = packet.scene.target_extent(target);
         match &op.kind {
@@ -2006,7 +2006,7 @@ impl Scene {
             Ok::<_, GpuRasterError>((view, tile.grain(binding), strength * r.papers.relief(&id).unwrap()))
         }).transpose()?;
         let edge_settings=match &op.kind {RasterOperationKind::Fill {edges:Some(edges),underfill:Some(_),..}=>Some(edges.as_ref()),_=>None};
-        if let Some(edges)=edge_settings {self.prepare_fill_edges(r,packet,target,edges,op,encoder)?;}
+        if edge_settings.is_some() {self.prepare_fill_edges(r,packet,target,op,preview,encoder)?;}
         let Some(stored_index) = r.paint_layers.iter().position(|l| l.id == target) else {
             return Ok(());
         };
@@ -2038,8 +2038,9 @@ impl Scene {
         };
         for &c in &coordinates {
             let intent=r.raster_intent(target,RasterPlane::Color,c)?;
-            let input=preview.then(||r.preview_expected(target,RasterPlane::Color,c,PreviewStage::BeforeFill)).transpose()?;
             let ticket=preview.then(||r.preview_version(target,RasterPlane::Color,c,PreviewStage::Final)).transpose()?;
+            let input=ticket.as_ref().map(|ticket|if r.preview_pages_for(target).iter().any(|page|page.coordinate==c && page.active().has_name(ticket.version())) {Ok(ticket.version().clone())}
+                else {r.preview_expected(target,RasterPlane::Color,c,PreviewStage::BeforeFill)}).transpose()?;
             let pages=if preview {r.preview_pages_mut(target).ok_or(GpuRasterError::Invariant("prepared fill preview state is inconsistent"))?}else {&mut r.paint_layers[stored_index].pages};
             let page=pages.iter_mut().find(|page|page.coordinate==c).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?;
             let receipt=encoder.submission();
@@ -2698,7 +2699,7 @@ impl Scene {
     }
 
     pub(crate) fn prepare_scale_sources(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>,batch_tiles:&[Vec<crate::brush_tiles::BrushTile>]) {
-        self.scale_sources.vector_preview = r.vector_preview.as_ref().zip(r.vector_preview_shown).map(|(p, (_, _, bounds))| (p.owner, p.path.clone(), bounds));
+        self.scale_sources.vector_preview = r.vector_preview.as_ref().zip(r.vector_preview_shown).map(|(p, (_, _, bounds))| (p.owner, p.paths.clone(), bounds));
         self.scale_sources.vector_motion = r.composed_vector_motion().cloned();
         self.scale_sources.motion_split = r.vector_motion_split.clone();
         self.scale_sources.moving = r.vector_motion_drawn.as_ref().map(|(motion, _)| (motion.owner, vectors::Moving(motion.items.clone())));

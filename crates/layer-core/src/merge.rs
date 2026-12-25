@@ -238,6 +238,7 @@ impl Document {
             stack.entries.retain(|entry| *entry != upper);
             edits.push(Edit::Stack(RecordChange::replace(&self.artwork.stacks, h, Some(stack)).ok()?));
         }
+        edits.extend(self.rulers_moved_to_layer(&BTreeSet::from([upper]), self.artwork.occurrences.id(lower)?));
         edits.extend(self.removal_edits(&BTreeSet::from([upper])).ok()?);
         let mut working = self.working.clone();
         working.occurrence = Some(lower);
@@ -511,7 +512,7 @@ impl Document {
         let removed: BTreeSet<_> = if m.anchor.is_some() { m.members.union(&m.discarded).copied().collect() } else { Default::default() };
         result.reference = removed.iter().any(|h| scene.occurrence(*h).is_some_and(|o| o.reference));
         let occurrence = RecordChange::insert(&self.artwork.occurrences, result);
-        let result = occurrence.handle;
+        let (result, identity) = (occurrence.handle, occurrence.id);
         let containing = m.anchor.and_then(|h| scene.stack(h)).unwrap_or(self.composition().result);
         let mut edits = vec![Edit::Paint(paint), Edit::Occurrence(occurrence)];
         for (h, _, before) in self.artwork.stacks.iter() {
@@ -526,6 +527,7 @@ impl Document {
                 edits.push(Edit::Stack(RecordChange::replace(&self.artwork.stacks, h, Some(stack)).map_err(|_| MergeRefusal::NoLayer)?));
             }
         }
+        edits.extend(self.rulers_moved_to_layer(&removed, identity));
         edits.extend(self.removal_edits(&removed).map_err(|_| MergeRefusal::NoLayer)?);
         for h in m.released {
             let mut o = scene.occurrence(h).unwrap().clone();

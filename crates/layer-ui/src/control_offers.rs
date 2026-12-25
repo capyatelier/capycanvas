@@ -925,7 +925,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             operation_serial: if self.operation.active() { self.operation.serial() } else { 0 },
             crop_serial: if self.cropping() { self.controls.crop_serial } else { 0 },
             snap: (context.kind == CanvasBarKind::VectorSnap)
-                .then(|| self.active_recent_snap().map(|s| (s.revision, occurrence_token(s.layer), s.item)))
+                .then(|| self.active_recent_snap().and_then(|s| Some((s.revision, occurrence_token(s.layer), *s.items.first()?))))
                 .flatten(),
         }
     }
@@ -950,10 +950,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             for &group in CanvasBarEditorGroup::for_bar_kind(bar.context.kind).iter().filter(|g| g.offered_in(&self.state)) {
                 builder.push_kind(target, OfferKind::OpenBarEditor(bar.context, group));
                 for &id in group.setting_ids() { builder.push_setting(target, id); }
-                if group == CanvasBarEditorGroup::TransformPosition {
-                    for opt in self.state.tool_extra.iter().filter(|o| matches!(o, ToolOption::Choice { id: "transform-reference", .. })) {
-                        builder.push_option(target, opt);
-                    }
+                for opt in self.state.tool_extra.iter().filter(|o| matches!(o, ToolOption::Choice { id, .. } if Some(*id) == group.choice_id())) {
+                    builder.push_option(target, opt);
                 }
             }
         }

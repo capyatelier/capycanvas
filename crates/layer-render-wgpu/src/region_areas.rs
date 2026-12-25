@@ -67,7 +67,7 @@ impl AreasJob {
                 || self.request.source.sources().iter().any(|source|!matches!(source,layer_render::RegionSource::Composite|layer_render::RegionSource::Source(_)|layer_render::RegionSource::Objects(_)|layer_render::RegionSource::Scene {..}))
                 || self.request.fill_areas!=Some(layer_core::FillAreas::TransparentOrWhite) || self.request.enclosure.is_some()
                 || self.request.selection.is_some() || self.request.limit.is_some()
-                || self.request.fill.as_ref().is_some_and(|fill|fill.trail.is_some() || !fill.excluded_seals.is_empty() || fill.reach.is_some_and(|reach|!layer_render::RegionGapMasks::STOPS.contains(&reach))) {return Err(GpuRasterError::InvalidExtent);}
+                || self.request.trail.is_some() || self.request.fill.as_ref().is_some_and(|fill|!fill.excluded_seals.is_empty() || fill.reach.is_some_and(|reach|!layer_render::RegionGapMasks::STOPS.contains(&reach))) {return Err(GpuRasterError::InvalidExtent);}
             if !flood::fits(r.document_extent,&r.device.limits()) {return Err(GpuRasterError::SizeOverflow);}
             r.prepare_source_backing()?;
             let pages=r.document_extent.map(|n|u64::from(n.div_ceil(PAGE_SIZE)));
@@ -166,7 +166,7 @@ mod tests {
         drop(receive(&mut r,&document));
         let mut write=crate::submission::CommandEncoder::new(&r.device,&wgpu::CommandEncoderDescriptor {label:Some("held region cache write")});
         r.regions.as_mut().unwrap().cache.as_mut().unwrap().lastwrite=Some(write.submission());
-        let request=RegionRequest {request_id:85,source:RegionSource::Source(crate::layer_tests::placement::target(&document)),position:[0,0],tolerance:0.1,
+        let request=RegionRequest {trail:None,request_id:85,source:RegionSource::Source(crate::layer_tests::placement::target(&document)),position:[0,0],tolerance:0.1,
             contiguous:false,selection:None,limit:None,enclosure:None,reference_count:None,paper:None,fill:None,fill_areas:Some(layer_core::FillAreas::TransparentOrWhite),
             colour_mode:Default::default(),refinement:RegionRefinement {close_gaps:false,edges:RegionEdges::LineMiddle,smooth_edges:false}};
         assert!(r.request_region(RegionTask::FlatAreas(request)).unwrap());

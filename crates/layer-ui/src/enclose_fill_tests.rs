@@ -22,7 +22,7 @@ mod enclose_fill_checks {
 
     fn reply(s: &mut UiSession<Recorder>, request: &RegionRequest) -> Arc<SelectionPixels> {
         let pixels = Arc::new(SelectionPixels::bytes([8, 1], [0, 0, 8, 1], vec![0xffffffff; 2]).unwrap());
-        s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             request_id: request.request_id, pixels: pixels.clone(),
             placement: layer_core::Affine::IDENTITY, tonal_sample: None,
         });
@@ -52,7 +52,7 @@ mod enclose_fill_checks {
                 let result=s.renderer_mut().region_reply.as_mut().unwrap();result.translucent_seed=translucent_seed;
                 result.pixels=Arc::new(SelectionPixels::bytes([64;2],[0,0,64,64],vec![u32::MAX;1024]).unwrap());
                 s.frame(30_000_000,30_000_000).unwrap();
-                let preview=s.renderer_mut().fill_preview.as_ref().unwrap().operation.clone();
+                let preview=s.renderer_mut().fill_preview.as_ref().unwrap().operations[0].clone();
                 assert_eq!(fill_edges(&preview.kind).position,local);assert_eq!(fill_edges(&preview.kind).translucent_seed,translucent_seed);
                 contact(&mut s,PenPhase::Up,[40.,60.]);s.frame(40_000_000,40_000_000).unwrap();
                 let (committed_target,committed)=s.engine.backend().pending_operations.last().unwrap();assert_eq!(*committed_target,target);
@@ -100,7 +100,7 @@ mod enclose_fill_checks {
                         _=>layer_render::RegionColourMode::AlphaBorder,
                     };
                     assert_eq!(request.colour_mode,mode);
-                    let operation=if tool==CommandId::Fill {s.renderer_mut().fill_preview.as_ref().unwrap().operation.clone()}
+                    let operation=if tool==CommandId::Fill {s.renderer_mut().fill_preview.as_ref().unwrap().operations[0].clone()}
                         else{s.engine.document().target_operations(s.engine.document().drawing_target().unwrap()).unwrap().last().unwrap().clone()};
                     let edges=fill_edges(&operation.kind);
                     assert_eq!(edges.position,Point {x:request.position[0] as f32,y:request.position[1] as f32});assert_eq!(edges.tolerance,request.tolerance);
@@ -183,7 +183,7 @@ mod enclose_fill_checks {
             let mut s=session(platform);invoke(&mut s,CommandId::Fill);
             contact(&mut s,PenPhase::Down,[100.,160.]);s.frame(20_000_000,20_000_000).unwrap();
             let request=s.renderer_mut().region_requests.last().unwrap().clone();reply(&mut s,&request);
-            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {next:None,active:2,line_bounded:true,seals:Default::default()});
+            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {active:2,line_bounded:true,seals:Default::default()});
             s.frame(520_000_000,520_000_000).unwrap();
             let pill=s.state.fill_gesture.as_ref().unwrap().pill.as_ref().unwrap();
             assert!(pill.bounds.y+pill.bounds.height<s.state.fill_gesture.as_ref().unwrap().tip[1]);
@@ -195,7 +195,7 @@ mod enclose_fill_checks {
             let mut same=event(&s,3,PenPhase::Move,1.);same.surface_position=end;s.pen(same);s.frame(535_000_000,535_000_000).unwrap();
             assert_eq!(s.renderer_mut().region_requests.len(),2);
             let latest=s.renderer_mut().region_requests.last().unwrap().clone();reply(&mut s,&latest);
-            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {next:None,active:4,line_bounded:true,seals:Default::default()});
+            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {active:4,line_bounded:true,seals:Default::default()});
             s.frame(536_000_000,536_000_000).unwrap();assert!(s.state.fill_gesture.as_ref().unwrap().pill.is_some());
             let mut same=event(&s,4,PenPhase::Move,1.);same.surface_position=end;s.pen(same);s.frame(537_000_000,537_000_000).unwrap();
             assert_eq!(s.renderer_mut().region_requests.len(),2);
@@ -226,7 +226,7 @@ mod enclose_fill_checks {
             let mut s=session(platform);invoke(&mut s,CommandId::Fill);
             contact(&mut s,PenPhase::Down,[40.,60.]);s.frame(20_000_000,20_000_000).unwrap();
             let request=s.renderer_mut().region_requests.last().unwrap().clone();reply(&mut s,&request);
-            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {next:None,active:2,line_bounded:true,
+            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {active:2,line_bounded:true,
                 seals:vec![layer_render::RegionSeal {id:7,start:[100,80],bend:None,end:[104,80]}].into()});
             s.frame(30_000_000,30_000_000).unwrap();contact(&mut s,PenPhase::Up,[40.,60.]);s.frame(40_000_000,40_000_000).unwrap();s.frame(50_000_000,50_000_000).unwrap();
             let first=s.engine.checkpoint();assert!(s.engine.can_undo());
@@ -249,7 +249,7 @@ mod enclose_fill_checks {
             let mut s=session(platform);invoke(&mut s,CommandId::Fill);
             contact(&mut s,PenPhase::Down,[100.,160.]);s.frame(20_000_000,20_000_000).unwrap();
             let request=s.renderer_mut().region_requests.last().unwrap().clone();reply(&mut s,&request);
-            if line {s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {next:None,active:2,line_bounded:true,seals:Default::default()});}
+            if line {s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {active:2,line_bounded:true,seals:Default::default()});}
             s.frame(520_000_000,520_000_000).unwrap();
             assert!(s.state.fill_gesture.as_ref().unwrap().pill.is_some());
             let view=s.state.fill_gesture.as_ref().unwrap();let track=view.pill.as_ref().unwrap().track;
@@ -281,17 +281,91 @@ mod enclose_fill_checks {
             contact(&mut s,PenPhase::Move,[100.,60.]);contact(&mut s,PenPhase::Move,[180.,60.]);contact(&mut s,PenPhase::Up,[180.,60.]);
             reply(&mut s,&first);s.frame(30_000_000,30_000_000).unwrap();s.frame(40_000_000,40_000_000).unwrap();
             let second=s.renderer_mut().region_requests.last().unwrap().clone();
-            assert_ne!(first.request_id,second.request_id);assert_eq!(second.fill.as_ref().unwrap().trail.as_ref().unwrap().points.len(),4);
+            assert_ne!(first.request_id,second.request_id);assert_eq!(second.trail.as_ref().unwrap().segments.len(),2);
             assert!(!s.engine.can_undo());reply(&mut s,&second);
-            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {next:Some([121,60]),active:0,line_bounded:true,seals:Default::default()});
+            let result=s.renderer_mut().region_reply.as_mut().unwrap();result.next=Some([121,60]);
+            result.gaps=Some(layer_render::RegionGapMasks {active:0,line_bounded:true,seals:Default::default()});
             s.frame(50_000_000,50_000_000).unwrap();s.frame(60_000_000,60_000_000).unwrap();
             let last=s.renderer_mut().region_requests.last().unwrap().clone();assert_eq!(last.position,[121,60]);assert!(!s.engine.can_undo());
             reply(&mut s,&last);
-            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {next:None,active:0,line_bounded:true,seals:Default::default()});
+            s.renderer_mut().region_reply.as_mut().unwrap().gaps=Some(layer_render::RegionGapMasks {active:0,line_bounded:true,seals:Default::default()});
             s.frame(70_000_000,70_000_000).unwrap();s.frame(80_000_000,80_000_000).unwrap();
             let edges=fill_edges(&s.engine.backend().pending_operations.last().unwrap().1.kind);
             assert_eq!(edges.position,Point {x:121.,y:60.});assert_eq!(edges.tolerance,last.tolerance);
             assert!(s.engine.can_undo());invoke(&mut s,CommandId::Undo);assert!(!s.engine.can_undo());
+        }
+    }
+
+    fn mirror_page(s:&mut UiSession<Recorder>)->[[f32;2];2] {
+        let [w,h]=s.engine.document().composition().size.map(|side|side as f32);
+        let mirror=layer_core::RulerGeometry::Symmetry {center:Point {x:w/2.,y:h/2.},end:Point {x:w/2.,y:0.},mode:layer_core::SymmetryMode::Mirror,sections:2};
+        s.layer_edit(s.engine.document().ruler_edit(vec![layer_core::Ruler::new(layer_core::authored::PortableId::random(),mirror)]).unwrap()).unwrap();
+        [[40.,60.],[w-40.,60.]]
+    }
+    fn pixel(point:[f32;2])->[u32;2] {point.map(|v|v as u32)}
+    fn taps(request:&RegionRequest)->Vec<[u32;2]> {request.trail.as_ref().unwrap().segments.iter().map(|segment|pixel(segment[1])).collect()}
+    fn newest(s:&mut UiSession<Recorder>)->RegionRequest {s.renderer_mut().region_requests.last().unwrap().clone()}
+
+    #[test]
+    fn fills_repeat_at_the_mirrored_point_and_keep_every_area_when_a_seal_is_opened() {
+        for dragged in [false,true] {
+            let mut s=session(Platform::Web);let [tap,copy]=mirror_page(&mut s);let before=s.engine.checkpoint();
+            if dragged {invoke(&mut s,CommandId::SnapRulers);}
+            invoke(&mut s,CommandId::Fill);
+            contact(&mut s,PenPhase::Down,tap);s.frame(20_000_000,20_000_000).unwrap();
+            if dragged {contact(&mut s,PenPhase::Move,copy);}
+            let mut now=30_000_000;
+            let mut settle=|s:&mut UiSession<Recorder>,next:Option<[f32;2]>,seal:u32| {
+                let request=newest(s);reply(s,&request);
+                let result=s.renderer_mut().region_reply.as_mut().unwrap();result.next=next.map(pixel);
+                result.gaps=Some(layer_render::RegionGapMasks {active:seal as usize,line_bounded:true,
+                    seals:vec![layer_render::RegionSeal {id:seal,start:[100*seal,80],bend:None,end:[100*seal+4,80]}].into()});
+                for _ in 0..2 {s.frame(now,now).unwrap();now+=10_000_000;}
+                request
+            };
+            if dragged {settle(&mut s,None,1);}
+            let first=settle(&mut s,Some(copy),1);
+            contact(&mut s,PenPhase::Up,if dragged {copy}else{tap});
+            assert_eq!(s.engine.checkpoint(),before,"the fill waits for its other area");
+            let second=settle(&mut s,None,2);
+            if dragged {settle(&mut s,None,2);}
+            assert_eq!((first.position,second.position),(pixel(tap),pixel(copy)));
+            assert!(second.trail.as_ref().unwrap().continued);
+            if !dragged {assert_eq!(taps(&first),[tap,copy].map(pixel));}
+            assert_ne!(s.engine.checkpoint(),before);assert_eq!(s.state.fill_gesture.as_ref().unwrap().seals.len(),2,"both areas show their closed gaps");
+
+            contact(&mut s,PenPhase::Down,[102.,80.]);s.frame(400_000_000,400_000_000).unwrap();
+            let amended=settle(&mut s,Some(copy),2);
+            assert_eq!((amended.position,amended.fill.unwrap().excluded_seals.as_ref()),(pixel(tap),&[1][..]));
+            let trail=amended.trail.unwrap();assert!(!trail.continued && !trail.segments.is_empty());
+            contact(&mut s,PenPhase::Up,[102.,80.]);
+            assert_eq!(settle(&mut s,None,2).position,pixel(copy),"opening a gap keeps the other area");
+            invoke(&mut s,CommandId::Undo);assert_eq!(s.engine.checkpoint(),before);
+        }
+    }
+
+    #[test]
+    fn auto_select_mask_fills_and_enclosures_repeat_across_the_mirror() {
+        for quick_mask in [false,true] {
+            let mut s=session(Platform::Web);let [tap,copy]=mirror_page(&mut s);
+            if quick_mask {invoke(&mut s,CommandId::QuickMask);}
+            invoke(&mut s,if quick_mask {CommandId::Fill}else{CommandId::AutoSelect});
+            contact(&mut s,PenPhase::Down,tap);contact(&mut s,PenPhase::Up,tap);
+            for now in [2,3] {s.frame(now,now).unwrap();}
+            let first=newest(&mut s);assert_eq!(taps(&first),[tap,copy].map(pixel));
+            reply(&mut s,&first);s.renderer_mut().region_reply.as_mut().unwrap().next=Some(pixel(copy));
+            for now in [4,5,6] {s.frame(now,now).unwrap();}
+            assert!(s.engine.document().working.selection.is_none() && s.renderer_mut().region_reply.is_none());
+            let second=newest(&mut s);assert!(second.position==pixel(copy) && second.trail.as_ref().unwrap().continued);
+            if !quick_mask {
+                let both=reply(&mut s,&second);for now in [7,8] {s.frame(now,now).unwrap();}
+                assert_eq!(s.engine.document().working.selection,Some(Selection::pixels(both)));
+            }
+        }
+        for mirrored in [false,true] {
+            let mut s=session(Platform::Web);if mirrored {mirror_page(&mut s);}
+            invoke(&mut s,CommandId::EncloseFill);enclose(&mut s);s.frame(1,1).unwrap();
+            assert_eq!(newest(&mut s).enclosure.unwrap().copies().count(),1+usize::from(mirrored));
         }
     }
 
@@ -761,7 +835,7 @@ mod enclose_fill_checks {
         enclose(&mut s);
         s.frame(2, 2).unwrap();
         let request = s.renderer_mut().region_requests.last().unwrap().clone();
-        s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        s.renderer_mut().region_reply = Some(RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             request_id: request.request_id,
             pixels: Arc::new(SelectionPixels::bytes([8, 1], [0; 4], vec![0; 2]).unwrap()),
             placement: layer_core::Affine::IDENTITY, tonal_sample: None,
@@ -937,7 +1011,7 @@ mod enclose_fill_checks {
             assert!(s.renderer_mut().selection_updates.last().unwrap().finish);
         }
         fn region_reply(s:&mut UiSession<Recorder>,request:&layer_render::RegionRequest) {
-            s.renderer_mut().region_reply=Some(layer_render::RegionResult { translucent_seed: false,request_id:request.request_id,
+            s.renderer_mut().region_reply=Some(layer_render::RegionResult { next: None, translucent_seed: false,request_id:request.request_id,
                 pixels:Arc::new(SelectionPixels::bytes([4,1],[0,0,4,1],vec![0xffffffff]).unwrap()),
                 colour_on_solid:false,gaps:None,underfill:None,placement:layer_core::Affine::IDENTITY,tonal_sample:None});
         }
@@ -1294,7 +1368,7 @@ mod fill_option_checks {
                 assert!(s.renderer_mut().region_requests.is_empty());
                 let request=s.renderer_mut().flat_requests.last().unwrap().clone();
                 assert_eq!(request.tolerance,0.37);assert_eq!(request.fill.as_ref().unwrap().reach,Some(expected));
-                assert!(request.fill.as_ref().unwrap().trail.is_none());
+                assert!(request.trail.is_none());
                 assert_eq!(request.fill_areas,Some(FillAreas::TransparentOrWhite));
                 assert_eq!(request.refinement.edges,layer_render::RegionEdges::LineMiddle);
                 assert_eq!(request.refinement.close_gaps,expected>0);assert!(!request.refinement.smooth_edges);

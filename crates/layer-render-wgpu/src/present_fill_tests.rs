@@ -56,7 +56,7 @@ fn fill_reveal_presents_before_after_and_circles_without_raster_work() {
     engine.set_fill_reveal(Some(reveal));engine.render_frame().unwrap();
     assert_eq!(capture(&mut presenter,&engine),before);
     assert_eq!(presenter.fill_before.as_ref().map(|(id,_)|*id),Some(7));
-    engine.set_fill_preview(Some(FillPreview {transaction:7,revision:0,target,operation:operation.clone()}));
+    engine.set_fill_preview(Some(FillPreview {transaction:7,revision:0,target,operations:vec![operation.clone()]}));
     flush_engine(&mut engine);
     engine.set_fill_reveal(Some(FillReveal {radius:128.,..reveal}));engine.render_frame().unwrap();
     let after=capture(&mut presenter,&engine);
@@ -83,7 +83,7 @@ fn fill_reveal_presents_before_after_and_circles_without_raster_work() {
     assert!(presenter.fill_before.is_none());assert_eq!(work(&engine),raster_work);
     engine.set_fill_preview(None);flush_engine(&mut engine);
     assert_eq!(capture(&mut presenter,&engine),before);
-    engine.set_fill_preview(Some(FillPreview {transaction:8,revision:0,target,operation}));flush_engine(&mut engine);
+    engine.set_fill_preview(Some(FillPreview {transaction:8,revision:0,target,operations:vec![operation]}));flush_engine(&mut engine);
     assert_eq!(capture(&mut presenter,&engine),after);
     assert!(presenter.fill_before.is_none());
     engine.set_fill_preview(None);flush_engine(&mut engine);
@@ -95,8 +95,8 @@ fn fill_reveal_presents_before_after_and_circles_without_raster_work() {
 fn a_dropped_fill_frame_is_not_ready_and_the_next_frame_draws_its_fill() {
     let extent=[32;2];
     let document=paint_document(extent,"Dropped fill frame");
-    let fill=|revision,color| FillPreview {transaction:1,revision,target:target(&document),operation:RasterOperation {placement:Affine::IDENTITY,
-        coverage:reveal_all(extent,[0;2]),kind:RasterOperationKind::Fill {color,texture:Default::default(),alpha_locked:false,edges:None,underfill:None}}};
+    let fill=|revision,color| FillPreview {transaction:1,revision,target:target(&document),operations:vec![RasterOperation {placement:Affine::IDENTITY,
+        coverage:reveal_all(extent,[0;2]),kind:RasterOperationKind::Fill {color,texture:Default::default(),alpha_locked:false,edges:None,underfill:None}}]};
     let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
     let mut presenter=crate::test_support::float_presenter(&r);
     let shown=|presenter:&mut ViewportPresenter,r:&WgpuRasterizer| {

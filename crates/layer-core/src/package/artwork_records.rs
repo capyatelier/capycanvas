@@ -165,11 +165,12 @@ fn symmetry_mode_name(mode:SymmetryMode)->&'static str {match mode {SymmetryMode
 fn encode_guides(guides:&Guides)->Result<Value,String> {
     if guides.rulers.len()>crate::rulers::MAX_RULERS {return Err("Too many rulers".into());}
     let mut seen=BTreeSet::new(); let mut rulers=Vec::new();
-    for crate::Ruler {id,geometry,paused} in &guides.rulers {
+    for crate::Ruler {id,geometry,paused,layer} in &guides.rulers {
         if !seen.insert(*id) {return Err("Duplicate ruler identity".into());} geometry.validate().map_err(|e|e.to_string())?;
         let geometry=match *geometry {RulerGeometry::Straight {start,end}=>json!({"kind":"straight","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Parallel {start,end}=>json!({"kind":"parallel","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?}),
             RulerGeometry::Symmetry {center,end,mode,sections}=>json!({"kind":"symmetry","center":v::encode_point(center)?,"end":v::encode_point(end)?,"mode":symmetry_mode_name(mode),"sections":sections})};
         let mut ruler=json!({"id":id,"geometry":geometry}).as_object().unwrap().clone();set_bool(&mut ruler,"paused",*paused,false);
+        if let Some(layer)=layer {ruler.insert("layer".into(),json!(layer));}
         rulers.push(Value::Object(ruler));
     }
     Ok(if rulers.is_empty() {json!({})} else {json!({"rulers":rulers})})
@@ -177,7 +178,7 @@ fn encode_guides(guides:&Guides)->Result<Value,String> {
 fn decode_guides(value:&Value)->DecodeResult<Guides> {
     let data=fields(value,&["rulers"])?; let mut rulers=Vec::new(); let mut seen=BTreeSet::new();
     if let Some(value)=data.get("rulers") {let records=list(value)?;if records.len()>crate::rulers::MAX_RULERS {return Err(DecodeError::Unsupported("Too many rulers".into()));}for ruler in records {
-        let ruler=fields(ruler,&["id","geometry","paused"])?; let id=v::string(v::required(ruler,"id")?)?.parse::<PortableId>()?;
+        let ruler=fields(ruler,&["id","geometry","paused","layer"])?; let id=v::string(v::required(ruler,"id")?)?.parse::<PortableId>()?;
         if !seen.insert(id) {return Err("Duplicate ruler identity".into());}
         let geometry=v::required(ruler,"geometry")?; let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"kind")?)?;
         let geometry=match kind {"straight"|"parallel"=> {let data=fields(geometry,&["kind","start","end"])?; let start=v::parse_point(v::required(data,"start")?)?; let end=v::parse_point(v::required(data,"end")?)?; if kind=="straight" {RulerGeometry::Straight {start,end}} else {RulerGeometry::Parallel {start,end}}},"radial"=> {let data=fields(geometry,&["kind","center"])?; RulerGeometry::Radial {center:v::parse_point(v::required(data,"center")?)?}},
@@ -189,7 +190,8 @@ fn decode_guides(value:&Value)->DecodeResult<Guides> {
             name=>return Err(DecodeError::Unsupported(format!("Unknown ruler {name}")))};
         let (start,end)=geometry.handles();
         if end==Some(start) {return Err("Ruler endpoints must be distinct".into());}
-        geometry.validate().map_err(|e|DecodeError::Unsupported(e.to_string()))?; rulers.push(crate::Ruler {id,geometry,paused:bool_field(ruler,"paused",false)?});
+        geometry.validate().map_err(|e|DecodeError::Unsupported(e.to_string()))?; let layer=ruler.get("layer").map(|value|Ok::<_,DecodeError>(v::string(value)?.parse::<PortableId>()?)).transpose()?;
+        rulers.push(crate::Ruler {id,geometry,paused:bool_field(ruler,"paused",false)?,layer});
     }} Ok(Guides {rulers})
 }
 

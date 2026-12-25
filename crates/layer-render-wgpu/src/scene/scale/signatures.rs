@@ -351,7 +351,7 @@ impl Prepared {
             let version=ContentVersion::derive(recipe(&(opacity.to_bits(),blend.code(),coverage.to_bits())),&[version]);
             Ok((handle,Definition {version,global:effect.program.analysis().is_some() || effect.program.passes.iter().any(|pass|matches!(pass.sampling,layer_core::EffectSampling::Document))}))
         }).collect::<Result<_,GpuRasterError>>()?;
-        let vector_preview=declared.vector_preview.map(|preview| {let version=path_version(&preview.path);(preview,version)});
+        let vector_preview=declared.vector_preview.map(|preview| {let version=ContentVersion::derive(0,&preview.paths.iter().map(path_version).collect::<Vec<_>>());(preview,version)});
         let vector_motion=declared.vector_motion.map(|motion| {
             let inputs:Vec<_>=std::iter::once(ContentVersion::derive(recipe(&motion.items),&[])).chain(declared.vector_motion_paths.iter().flat_map(|paths|paths.iter().map(path_version))).collect();
             (motion.clone(),ContentVersion::derive(recipe(&motion.transform.0.map(f64::to_bits)),&inputs))
@@ -872,7 +872,7 @@ pub(crate) struct PreviewDeclaration {
     versions:raster::contents::Versions,
     inputs:IdMap<SourceTarget,Input>,
     commands:Vec<PreviewCommand>,
-    fill:Option<PreviewFill>,
+    fill:Option<Vec<PreviewFill>>,
     quality:PreviewQuality,
     seed_inputs:IdMap<AcceptedKey,(ContentVersion,bool)>,
     selection:Option<raster::contents::Intent>,
@@ -914,7 +914,7 @@ impl PreviewDeclaration {
         for &target in &targets {versions.insert(target,r.raster_versions(packet.scene,target)?);}
         let mut declarations=Self::from_plans_all(packet,versions,inputs,quality,fill,plans,stamps)?;
         for (&target,declaration) in &mut declarations {
-            if let Some(fill)=&mut declaration.fill {
+            for fill in declaration.fill.iter_mut().flatten() {
                 fill.coverage=Some(r.coverage_versions(&fill.operation.coverage)?);
             }
             declaration.selection=Some(r.raster_intent(target,source_plane(target),[0;2])?);
@@ -959,11 +959,11 @@ impl PreviewDeclaration {
             if target_fill.is_none() && commands.iter().all(|command|command.outputs.is_empty()) {
                 continue;
             }
-            let target_fill=target_fill.map(|fill| {
-                let operation=fill.operation;let definition=operation_version(&operation,inputs.get(&target))?;
+            let target_fill=target_fill.map(|fill|fill.operations.into_iter().map(|operation| {
+                let definition=operation_version(&operation,inputs.get(&target))?;
                 let coverage=match raster::contents::declared_coverage_versions(&operation.coverage.source) {Ok(versions)=>Some(versions),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>None,Err(error)=>return Err(error)};
                 Ok(PreviewFill {operation,definition,coverage})
-            }).transpose()?;
+            }).collect::<Result<Vec<_>,GpuRasterError>>()).transpose()?;
             let mut target_inputs=IdMap::default();
             if let Some(input)=inputs.get(&target) {target_inputs.insert(target,input.clone());}
             let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color));context.tag(&packet.blend_space);
@@ -1024,7 +1024,7 @@ impl PreviewDeclaration {
     pub fn accepted(&self,coordinate:[u32;2])->bool {self.stamps.as_ref().is_some_and(|(stamps,_)|stamps.accepted.lock().unwrap().contains(&coordinate))}
     pub fn accepts(&self,coordinate:[u32;2])->bool {self.stamps.as_ref().is_none_or(|(stamps,_)|stamps.accepted.lock().unwrap().insert(coordinate))}
     pub fn affects(&self,region:PixelRect)->bool {
-        self.fill.as_ref().is_some_and(|fill| {
+        self.fill.iter().flatten().any(|fill| {
             if self.target.is_coverage()
                 && fill.operation.kind == layer_core::RasterOperationKind::Coverage
                 && fill.operation.coverage.selection.is_none()
@@ -1136,7 +1136,7 @@ impl PreviewDeclaration {
                 if !self.target.is_coverage() {inputs.push(self.versions.region(RasterPlane::WatercolorWetness,needed));}
             }
         }
-        if matches!(stage,PreviewStage::Final) && let Some(fill)=&self.fill {
+        for fill in self.fill.iter().flatten().filter(|_|matches!(stage,PreviewStage::Final)) {
             inputs.push(fill.definition.clone());
             let coverage=&fill.operation.coverage;let local=DocRect::from(region).translated(coverage.use_.offset.map(|value|-value)).in_frame(coverage.source.domain);
             if let Some(versions)=&fill.coverage {inputs.push(versions.region(RasterPlane::Mask,local));}
@@ -1163,7 +1163,7 @@ impl PreviewDeclaration {
         let mut inputs=vec![self.versions.root(source_plane(self.target))];
         if !self.target.is_coverage() {inputs.push(self.versions.root(RasterPlane::WatercolorWetness));}
         for command in &self.commands {inputs.push(command.definition.clone().ok_or(GpuRasterError::NotReady)?);}
-        if let Some(fill)=&self.fill {inputs.push(fill.definition.clone());inputs.push(fill.coverage.as_ref().ok_or(GpuRasterError::NotReady)?.root(RasterPlane::Mask));}
+        for fill in self.fill.iter().flatten() {inputs.push(fill.definition.clone());inputs.push(fill.coverage.as_ref().ok_or(GpuRasterError::NotReady)?.root(RasterPlane::Mask));}
         Ok(ContentVersion::derive(recipe(&(self.context,self.target)),&inputs))
     }
     pub fn authored_version(&self)->Result<ContentVersion,GpuRasterError> {
@@ -1341,7 +1341,7 @@ pub(super) mod tests {
         let document=editor.document();let still=prepared(document).authored_revision(&whole).unwrap();
         let posed=Prepared::from_scene(packet(document.scene(),document.composition().size),Declared {
             vector_motion:Some(layer_render::VectorMotion {owner:bottom,items,transform:Affine64([1.,0.,0.,1.,12.,-5.])}),
-            vector_preview:Some(layer_render::VectorPreview {owner:bottom,path:Arc::new(path()),revision:1}),..Default::default()}).unwrap();
+            vector_preview:Some(layer_render::VectorPreview {owner:bottom,paths:[path()].into(),revision:1}),..Default::default()}).unwrap();
         assert_eq!(posed.authored_revision(&whole).unwrap(),still,"a pose and a path preview change no authored content");
         assert_eq!(posed.authored_revision(&split).unwrap(),still,"splitting the stack around the moving paths regroups the same content");
         let mut hidden=document.scene().occurrence(middle).unwrap().clone();hidden.visible=false;
@@ -1653,13 +1653,13 @@ pub(super) mod tests {
     fn fill_uses_actual_operation_definition_and_coverage() {
         let (document,target)=document();let operation=layer_core::RasterOperation {placement:Default::default(),coverage:layer_core::CoverageSnapshot::reveal_all(layer_core::CoverageHandle::from_index(0),document.composition().size,[0;2]),
             kind:layer_core::RasterOperationKind::Fill {texture:Default::default(),color:[1.,0.,0.,1.],alpha_locked:false,edges:None,underfill:None}};
-        let fill=layer_render::FillPreview {transaction:3,revision:7,target,operation};let first=declaration(&document,&[],&[],Some(fill.clone()));
+        let fill=layer_render::FillPreview {transaction:3,revision:7,target,operations:vec![operation]};let first=declaration(&document,&[],&[],Some(fill.clone()));
         let pixels=first.version(target,RasterPlane::Color,[0;2],PreviewStage::Final).unwrap();
         let mut ids=fill.clone();ids.transaction+=1;ids.revision+=1;
         assert_eq!(pixels.matches(&declaration(&document,&[],&[],Some(ids)).version(target,RasterPlane::Color,[0;2],PreviewStage::Final).unwrap()),Some(true));
-        let mut coverage=fill.clone();coverage.operation.coverage.source.default_coverage=0.5;
+        let mut coverage=fill.clone();coverage.operations[0].coverage.source.default_coverage=0.5;
         assert_eq!(pixels.matches(&declaration(&document,&[],&[],Some(coverage)).version(target,RasterPlane::Color,[0;2],PreviewStage::Final).unwrap()),Some(false));
-        let mut colour=fill;if let layer_core::RasterOperationKind::Fill {color,..}=&mut colour.operation.kind {*color=[0.,1.,0.,1.];}
+        let mut colour=fill;if let layer_core::RasterOperationKind::Fill {color,..}=&mut colour.operations[0].kind {*color=[0.,1.,0.,1.];}
         assert_eq!(pixels.matches(&declaration(&document,&[],&[],Some(colour)).version(target,RasterPlane::Color,[0;2],PreviewStage::Final).unwrap()),Some(false));
     }
 

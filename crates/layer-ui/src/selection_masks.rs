@@ -780,7 +780,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 self.queue_mask_region(
                     SelectionTarget::Current,
-                    layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+                    layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
                         enclosure: None, request_id: 0,
                         contiguous: false,
                         source,
@@ -816,7 +816,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     };
                     self.queue_mask_region(
                         SelectionTarget::Current,
-                        layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+                        layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
                             enclosure: None, request_id: 0,
                             contiguous: false,
                             source: layer_render::RegionSource::Selection(Arc::new(selection)),

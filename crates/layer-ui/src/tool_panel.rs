@@ -216,19 +216,21 @@ impl UiState {
                 let opening = |own: bool| self.tool_extra.iter().filter(move |o| matches!(o,
                     ToolOption::Choice { id: opt_id, before: Some(id), heading, .. }
                         if *id == control.id && heading.is_some() == own && *opt_id != crate::tool_settings::TAPER));
+                if group.is_empty() { rows.extend(opening(false).map(option)); }
                 for choice in opening(true) {
                     if let ToolOption::Choice { id, heading: Some(text), .. } = choice { rows.push(ToolPanelRow::Heading { id, text: text.clone() }); }
                     rows.push(option(choice));
                 }
                 let beside = self.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { beside: Some(id), .. } if *id == control.id));
-                if !group.is_empty() { rows.push(ToolPanelRow::Heading { id: control.id, text: control.group.clone() }); }
+                let titled = !group.is_empty();
+                if titled { rows.push(ToolPanelRow::Heading { id: control.id, text: control.group.clone() }); }
                 if !taper_emitted && control.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()
                     && let Some(taper_opt) = taper_option
                 {
                     rows.push(option(taper_opt));
                     taper_emitted = true;
                 }
-                rows.extend(opening(false).map(option));
+                if titled { rows.extend(opening(false).map(option)); }
                 match beside.map(option) {
                     Some(ToolPanelRow::Option(choice @ ToolOption::Choice { columns: Some(_), .. }, _)) => {
                         rows.push(ToolPanelRow::Grid { choice, numbers: Vec::new() });

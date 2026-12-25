@@ -28,7 +28,7 @@ mod resident;
 mod residency;
 use layer_core::raster::RasterPlane;
 use submission::ColorPass;
-use pixel_rect::{DocRect, PixelRect, page_coordinates, page_rect, pixel_rect};
+use pixel_rect::{DocRect, PixelRect, fill_pages, page_coordinates, page_rect, pixel_rect};
 use raster::staging::Output as RasterOutput;
 
 use layer_core::{
@@ -4805,8 +4805,8 @@ impl WgpuRasterizer {
             required.compute.extend(self.selection_clip.pipelines().into_iter().cloned());
         }
         if let Some(fill)=&self.fill_preview {
-            let pipeline=scene::operation_pipeline(&fill.operation.kind).unwrap_or(0);
-            required.render.extend([self.scene_pipelines.pipeline[pipeline].clone(),self.layer_masks.initialize.clone()]);
+            required.render.extend(fill.operations.iter().map(|operation|self.scene_pipelines.pipeline[scene::operation_pipeline(&operation.kind).unwrap_or(0)].clone())
+                .chain([self.layer_masks.initialize.clone()]));
             required.compute.extend(self.selection_clip.pipelines().into_iter().cloned());
         }
         if let Some(preview)=preview.filter(|_|!self.snapshot_worker) && let Ok(Some(request))=self.reduced_transform_request(packet) {
@@ -4846,7 +4846,7 @@ impl WgpuRasterizer {
             && !self.wet.writing()
     }
     fn fill_preview_lease(&self,fill:&layer_render::FillPreview)->watercolor::Lease {
-        self.wet.lease(std::iter::once(fill.target).chain(scene::fill_edges::line_reads(&fill.operation)))
+        self.wet.lease(std::iter::once(fill.target).chain(fill.operations.iter().flat_map(scene::fill_edges::line_reads)))
     }
     fn fill_preview_drawn(&self)->Option<(u64,u64,SourceTarget)> {
         self.fill_preview_shown.as_ref().filter(|(_,receipt)|!receipt.discarded()).map(|(key,_)|*key)
@@ -5354,12 +5354,11 @@ impl WgpuRasterizer {
         }
         let preview_dirty = new_preview_damages.values().fold(PixelRect::EMPTY, |bounds, &damage| bounds.union(damage));
         if let Some(fill)=&fill_preview {
-            let damage=pixel_rect(fill.operation.bounds(packet.scene.target_extent(fill.target)),packet.scene.target_extent(fill.target));
-            let fill_damage=page_coordinates(damage).fold(PixelRect::EMPTY,|bounds,page|bounds.union(page_rect(page)))
-                .intersect(PixelRect::full(packet.scene.target_extent(fill.target)));
+            let extent=packet.scene.target_extent(fill.target);
+            let fill_damage=fill_pages(fill,extent).fold(PixelRect::EMPTY,|bounds,page|bounds.union(page_rect(page))).intersect(PixelRect::full(extent));
             if !fill.target.is_coverage() {
                 new_preview_requires_base=true;
-                new_preview_footprints.insert(fill.target,page_coordinates(damage).collect());
+                new_preview_footprints.insert(fill.target,fill_pages(fill,extent).collect());
                 new_preview_damages.insert(fill.target,fill_damage);
             }
             if fill_changed {dirty=dirty.union(fill_damage);}
@@ -5999,12 +5998,13 @@ impl WgpuRasterizer {
         {
             self.layer_masks.previews.retain(|(target,_),_|*target!=previous);
         }
-        if let Some(fill)=&fill_preview && fill.target.is_coverage() && fill.operation.kind==layer_core::RasterOperationKind::Coverage {
-            self.apply_coverage_fill_preview(packet,fill,&mut encoder)?;
+        if let Some(fill)=&fill_preview && fill.target.is_coverage() && let [operation]=&fill.operations[..] && operation.kind==layer_core::RasterOperationKind::Coverage {
+            self.apply_coverage_fill_preview(packet,fill,operation,&mut encoder)?;
         } else if fill_changed && let Some(fill)=&fill_preview {
             let mut scene=self.scene.take().map(Ok).unwrap_or_else(||scene::Scene::new(self))?;
-            let fill_damage=new_preview_damages.get(&fill.target).copied().unwrap_or(PixelRect::EMPTY);
-            let result=scene.apply_operation(self,packet,fill.target,scene::PaintOperation::Preview(&fill.operation),fill_damage,&mut encoder);
+            let extent=packet.scene.target_extent(fill.target);
+            let result=fill.operations.iter().enumerate().try_for_each(|(index,operation)|
+                scene.apply_operation(self,packet,fill.target,scene::PaintOperation::Preview(fill,index),pixel_rect(operation.bounds(extent),extent),&mut encoder));
             self.scene=Some(scene);
             result?;
         }

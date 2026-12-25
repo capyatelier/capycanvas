@@ -28,7 +28,7 @@ fn anchor_of(object: &VectorObject, r: PointRef) -> Option<Anchor> {
     let subpath = path_of(object, r.path)?.geometry.subpaths().get(r.at.subpath as usize)?;
     ((r.at.anchor as usize) < subpath.len()).then(|| *subpath.anchor(r.at.anchor as usize))
 }
-fn distance(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+pub(super) fn distance(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
 fn bend_anchor(anchor: Anchor, outgoing: bool, push: [f64; 2]) -> Anchor {
     let current = if outgoing { anchor.out_handle() } else { anchor.in_handle() };
     let handle = [current[0] + push[0], current[1] + push[1]];

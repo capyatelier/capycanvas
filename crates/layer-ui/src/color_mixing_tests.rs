@@ -689,7 +689,7 @@ fn an_image_derived_selection_on_a_wet_layer_reads_it_without_a_capture() {
     for _ in 0..10 { if s.renderer_mut().region_requests.len() > requests { break; } frame(&mut s); }
     let request = s.renderer_mut().region_requests.last().unwrap().clone();
     assert!(!s.engine.wet_refresh_pending() && s.engine.document().target_raster(target).unwrap().identity() == stroke, "a selection reads the wet pages without refreshing the layer");
-    s.renderer_mut().region_reply = Some(layer_render::RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
         tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id: request.request_id,
         pixels: std::sync::Arc::new(layer_core::SelectionPixels::new([8, 1], [0, 0, 8, 1], vec![0x44444444]).unwrap()) });
     frame(&mut s);

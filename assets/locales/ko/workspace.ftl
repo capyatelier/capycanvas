@@ -260,6 +260,7 @@ workspace-tool-description-snap-rulers = 획을 그리기 안내선에 맞춥니
 workspace-tool-description-delete-ruler = 선택한 그리기 안내선을 삭제합니다.
 workspace-tool-description-pause-ruler = 선택한 안내선을 지우지 않고 끕니다.
 workspace-tool-description-center-ruler = 선택한 안내선을 페이지 가운데로 옮깁니다.
+workspace-tool-description-new-symmetry-ruler = 대칭 안내선을 추가하고 지금 것은 일시 중지합니다.
 workspace-tool-description-auto-select = 비슷한 색상이 연결된 영역을 선택합니다.
 workspace-tool-description-fill = 연결된 영역을 그리기 색상으로 채웁니다.
 workspace-tool-description-undo = 마지막 변경을 실행 취소합니다.

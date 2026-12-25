@@ -475,6 +475,7 @@ fn complete_settings()->Settings {
         "pen_buttons":{"pen.button.primary":{"drawing":"command.Redo"}},
     });
     for (key,v) in options.as_object().unwrap() {value[key]=v.clone();}
+    value["guide_look"]=json!({"color":"#e62d42","opacity":0.5,"thickness":2.});
     value["gallery_sidebar_hidden"]=true.into();
     value["gallery_sidebar_width"]=320.0.into();
     value["gallery_added_folders"]=json!([{"id":"art","label":"Art","place":"Nextcloud","token":"/home/painter/Nextcloud/Art"}]);

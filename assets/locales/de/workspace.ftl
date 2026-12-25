@@ -260,6 +260,7 @@ workspace-tool-description-snap-rulers = Pinselstriche auf Zeichenhilfslinien be
 workspace-tool-description-delete-ruler = Die ausgewählte Zeichenhilfslinie löschen
 workspace-tool-description-pause-ruler = Die ausgewählte Hilfslinie ausschalten und behalten
 workspace-tool-description-center-ruler = Die ausgewählte Hilfslinie in die Seitenmitte verschieben
+workspace-tool-description-new-symmetry-ruler = Eine weitere Symmetriehilfslinie hinzufügen und die bisherige pausieren
 workspace-tool-description-auto-select = Einen zusammenhängenden Bereich ähnlicher Farbe auswählen
 workspace-tool-description-fill = Einen zusammenhängenden Bereich mit der Zeichenfarbe füllen
 workspace-tool-description-undo = Die letzte Änderung rückgängig machen

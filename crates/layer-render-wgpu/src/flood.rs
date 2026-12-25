@@ -20,7 +20,7 @@ pub(super) struct Flood {
     capacity: u64,
     empty: wgpu::Buffer,
     lines: lines::Lines,
-    trail:Option<(u64,[u32;2],wgpu::Buffer)>,
+    trail:Option<([u32;2],wgpu::Buffer)>,
     unlabeled: wgpu::Buffer,
 }
 const STAGES: [&str; 12] = ["initialize", "merge", "mark_exterior", "export_border", "seam_merge", "propagate_flags", "resolve_seed", "component_mask", "finish_attempt", "restore_components", "pack", "area_tokens"];
@@ -37,6 +37,7 @@ pub(super) struct Region {
     pub bounds_offset: u64,
     pub underfill: Option<(wgpu::Buffer, u64)>,
     pub gaps: Option<GapRegions>,
+    pub next: Option<wgpu::Buffer>,
 }
 const WORD_PASS_NANOSECONDS: f64 = 2.;
 pub(super) trait Encode:FnOnce(&mut crate::submission::CommandEncoder)+wgpu::WasmNotSend+'static {}
@@ -140,7 +141,7 @@ pub(super) fn fits(extent: [u32; 2], limits: &wgpu::Limits) -> bool {
 }
 impl Flood {
     pub fn storage_bytes(&self) -> u64 {
-        self.capacity + self.empty.size() + self.lines.storage_bytes()+self.trail.as_ref().map_or(0,|(_,_,buffer)|buffer.size())
+        self.capacity + self.empty.size() + self.lines.storage_bytes()+self.trail.as_ref().map_or(0,|(_,buffer)|buffer.size())
     }
     pub fn new(device: &PipelineDevice) -> Self {
         let shader = Deferred::wgsl(device, "connected region", compose_wgsl(&[
@@ -226,7 +227,7 @@ impl Flood {
     #[allow(clippy::too_many_arguments)]
     pub fn probe_scope(&mut self,device:&PipelineDevice,chunks:&mut Chunks,extent:[u32;2],seed:[u32;2],tolerance:f32,classified:&wgpu::Buffer,paper:&wgpu::TextureView,stop:Option<(&wgpu::Buffer,bool)>)->Result<mpsc::Receiver<Result<ScopeProbe,GpuRasterError>>,GpuRasterError> {
         let open=RegionRefinement {close_gaps:false,edges:layer_render::RegionEdges::Exact,smooth_edges:false};
-        self.encode_input(device,chunks,extent,seed,tolerance,None,open,classified,true,false,paper,stop,None,None)?;
+        self.encode_input(device,chunks,extent,seed,tolerance,None,open,classified,true,false,paper,stop,None,None,None)?;
         let mut probe=None;
         chunks.op(|encoder|{probe=Some(self.lines.probe_scope(&Input {device,mask:classified,paper},encoder,seed));0.});
         Ok(probe.unwrap())
@@ -328,10 +329,10 @@ impl Flood {
         paper: &wgpu::TextureView,
         stop: Option<(&wgpu::Buffer, bool)>,
         fill: Option<&layer_render::RegionFillQuery>,
+        trail: Option<&layer_render::RegionTrail>,
         reach: Option<&[[u32;2]]>,
     ) -> Result<Region, GpuRasterError> {
         let requested_close=refinement.close_gaps;
-        let trail=fill.and_then(|fill|fill.trail.as_ref()).filter(|trail|!trail.points.is_empty());
         let close=fill.is_none_or(|fill|fill.reach!=Some(0));
         let multiple=fill.is_some() && close && contiguous && self.lines.has_seals();
         let refinement=RegionRefinement {close_gaps:close && (refinement.close_gaps || multiple) && self.lines.has_seals(),..refinement};
@@ -352,10 +353,10 @@ impl Flood {
         let labels = Labels::sized(extent, &limit, FLOOD_WINDOW).or_else(||Labels::new(extent, &limit)).ok_or(GpuRasterError::SizeOverflow)?;
         let mask_bytes = u64::from(w.div_ceil(32)) * u64::from(h) * 4;
         if let Some(trail)=trail {
-            if self.trail.as_ref().is_none_or(|(id,size,_)|*id!=trail.transaction || *size!=extent) {
+            if !trail.continued || self.trail.as_ref().is_none_or(|(size,_)|*size!=extent) {
                 let buffer=device.create_buffer(&wgpu::BufferDescriptor {label:Some("fill crossed regions"),size:32+mask_bytes,
                     usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
-                chunks.op(|encoder|{encoder.clear(&buffer,0,None);0.});self.trail=Some((trail.transaction,extent,buffer));
+                chunks.op(|encoder|{encoder.clear(&buffer,0,None);0.});self.trail=Some((extent,buffer));
             }
         }else{self.trail=None;}
         if classified.size() < mask_bytes {
@@ -381,15 +382,14 @@ impl Flood {
         let coverage=device.create_buffer(&wgpu::BufferDescriptor {label:Some("connected coverage"),
             size:(bounds_offset+32+if band {32+words*4}else{0}).next_multiple_of(16),
             usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-        let mut region=Region {underfill:band.then(||(coverage.clone(),bounds_offset+64)),coverage,bounds_offset,gaps:None};
-        let summary: Vec<u8> = [0,0,w,h,0,1,0,0,w,h,0,0,0,active,u32::MAX].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut region=Region {underfill:band.then(||(coverage.clone(),bounds_offset+64)),coverage,bounds_offset,gaps:None,next:self.trail.as_ref().map(|(_,buffer)|buffer.clone())};
+        let summary: Vec<u8> = [0,0,w,h,0,1,0,0,w,h,0,0,0,active].into_iter().flat_map(u32::to_ne_bytes).collect();
         let summary = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("flood summary"),contents:&summary,usage:wgpu::BufferUsages::COPY_SRC,
         });
         chunks.op(|encoder| {
             encoder.copy(&summary,0,&region.coverage,0,32);
             encoder.copy(&summary,32,&region.coverage,region.bounds_offset,20);
-            encoder.copy(&summary,56,&region.coverage,region.bounds_offset+24,4);
             if band {encoder.copy(&summary,32,&region.coverage,region.bounds_offset+32,20);}
             0.
         });
@@ -532,7 +532,7 @@ impl Flood {
             }
         }
         chunks.op(|encoder|lines.thin(&input,encoder,&region.coverage,if attempts>1 && !enclosed {attempts}else{0}));
-        if let Some((_,_,trail))=&self.trail {chunks.op(|encoder|lines.union_trail(&input,encoder,trail));}
+        if let Some(request)=trail && let Some((_,trail))=&self.trail {chunks.op(|encoder|lines.cross_trail(&input,encoder,trail,request.joined));}
         if fill.is_some() && contiguous {chunks.op(|encoder|lines.boundary(&input,encoder,&region.coverage));}
         if let Some(metadata)=&seal_metadata {chunks.op(|encoder|lines.capture_seals(&input,encoder,metadata,store,(labels.seed+40) as u32));}
         if enclosed {chunks.op(|encoder|run(encoder,if attempts>1 {2}else{0},0,0,&["restore_components"]));}
@@ -556,10 +556,8 @@ impl Flood {
                 if multiple {encoder.copy(store,(labels.seed+40)*4,&region.coverage,24,4);}
                 else{encoder.copy(&summary,52,&region.coverage,24,4);}
             }
-            if let Some(points)=fill.and_then(|fill|fill.trail.as_ref()).map(|trail|trail.points.as_ref())
-                && let Some((_,_,trail))=&self.trail {
-                dispatched+=lines.next_trail(&input,encoder,trail,points,selection);
-                encoder.copy(trail,0,&region.coverage,region.bounds_offset+24,4);
+            if let Some(request)=trail && let Some((_,trail))=&self.trail {
+                dispatched+=lines.next_trail(&input,encoder,trail,&request.segments,selection);
             }
             dispatched
         });

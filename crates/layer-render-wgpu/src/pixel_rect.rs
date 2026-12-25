@@ -152,6 +152,10 @@ pub(super) fn page_coordinates(rect: PixelRect) -> impl DoubleEndedIterator<Item
     ys.flat_map(move |y| xs.clone().map(move |x| [x, y]))
 }
 
+pub(super) fn fill_pages(fill: &layer_render::FillPreview, extent: [u32; 2]) -> impl Iterator<Item = [u32; 2]> {
+    fill.operations.iter().flat_map(move |operation| page_coordinates(pixel_rect(operation.bounds(extent), extent)))
+}
+
 pub(super) fn pixel_rect(rect: layer_core::Rect, extent: [u32; 2]) -> PixelRect {
     if rect.is_empty() {
         return PixelRect::EMPTY;

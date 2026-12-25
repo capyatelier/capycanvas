@@ -769,10 +769,14 @@ fn check_seeds(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgrou
     if a!=b && ((a|b)&0x7fffffffu)!=0u {atomicOr(&cached[line.offsets.y+2u],1u);}
 }
 
-fn trail_point(index:u32)->vec2<i32> {
+fn rejected()->bool {return atomicLoad(&cached[line.offsets.y+2u])!=0u;}
+fn trail_segment(index:u32)->u32 {
     var low=0u;var high=line.options.z;
     loop {if low>=high {break;}let mid=(low+high)/2u;if second[mid*6u+4u]<=index {low=mid+1u;}else{high=mid;}}
-    let at=low*6u;var previous=0u;if low>0u {previous=second[at-2u];}
+    return low*6u;
+}
+fn trail_point(at:u32,index:u32)->vec2<i32> {
+    var previous=0u;if at>0u {previous=second[at-2u];}
     let start=vec2(bitcast<f32>(second[at]),bitcast<f32>(second[at+1u]));
     let end=vec2(bitcast<f32>(second[at+2u]),bitcast<f32>(second[at+3u]));
     return vec2<i32>(floor(mix(start,end,f32(index-previous)/f32(second[at+5u]))));
@@ -781,7 +785,8 @@ fn trail_point(index:u32)->vec2<i32> {
 fn barrier_plane(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) groups:vec3<u32>){
     let index=id.x+id.y*groups.x*64u+line.job.x;
     if line.options.x==6u {
-        if index>=line.options.y {return;}let p=trail_point(index);if !valid(p){return;}
+        if index<max(first[1],1u) || index>=line.options.y || rejected() {return;}
+        let segment=trail_segment(index);let p=trail_point(segment,index);if !valid(p){return;}
         if line.core.y!=0u {
             let base=line.core.x;let q=vec2<i32>(floor(vec2<f32>(p)+.5-bitcast<vec2<f32>>(vec2(second[base+6u],second[base+7u]))))-vec2<i32>(vec2(second[base],second[base+1u]));
             let size=vec2(second[base+2u],second[base+3u]);let bytes=second[base+5u]==2u;
@@ -792,18 +797,25 @@ fn barrier_plane(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgr
             }
             if covered==(second[base+4u]!=0u) {return;}
         }
-        if ink(p) && distance(middle(p))<=line.options.w {return;}
-        let at=u32(p.y)*line.extent.z+u32(p.x)/32u;
-        if (first[8u+at]&(1u<<(u32(p.x)%32u)))==0u {atomicMin(&cached[line.offsets.y+3u],index);}
+        if second[segment]!=second[segment+2u] || second[segment+1u]!=second[segment+3u] {
+            if ink(p) && distance(middle(p))<=line.options.w {return;}
+            let at=u32(p.y)*line.extent.z+u32(p.x)/32u;
+            if (first[8u+at]&(1u<<(u32(p.x)%32u)))!=0u {return;}
+        }
+        atomicMin(&cached[line.offsets.y+3u],index);
         return;
     }
     if line.options.x==7u {
-        if index==0u {let next=atomicLoad(&cached[line.offsets.y+3u]);first[0u]=INVALID;if next!=INVALID {first[0u]=point(vec2<u32>(trail_point(next)));}}
+        if index!=0u || rejected() {return;}
+        let next=atomicLoad(&cached[line.offsets.y+3u]);first[0]=INVALID;first[1]=line.options.y;
+        if next!=INVALID {first[0]=point(vec2<u32>(trail_point(trail_segment(next),next)));first[1]=next+1u;}
         return;
     }
     if index>=line.offsets.x{return;}
     if line.options.x==5u {
-        let bits=first[8u+index]|atomicLoad(&eligible[index]);first[8u+index]=bits;atomicStore(&eligible[index],bits);return;
+        if rejected() {return;}
+        let earlier=first[8u+index];let bits=atomicLoad(&eligible[index]);first[8u+index]=earlier|bits;
+        atomicStore(&eligible[index],select(bits&~earlier,bits|earlier,line.options.y!=0u));return;
     }
     if line.options.x==3u {
         let bits=atomicLoad(&eligible[index]);

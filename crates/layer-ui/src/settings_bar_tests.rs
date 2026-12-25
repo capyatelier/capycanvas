@@ -792,14 +792,14 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                                 for &id in group.setting_ids() {
                                     bar_numeric.insert(id);
                                 }
-                                if group == CanvasBarEditorGroup::TransformPosition {
-                                    bar_choices.insert("transform-reference");
-                                }
+                                bar_choices.extend(group.choice_id());
                             }
                         }
                         UiAction::Control { input } => {
-                            if let Some(UiAction::Invoke { command }) = s.preview_control_action(input) {
-                                bar_commands.insert(*command);
+                            match s.preview_control_action(input) {
+                                Some(UiAction::Invoke { command }) => { bar_commands.insert(*command); }
+                                Some(UiAction::Ruler { action: RulerAction::Layer { .. } }) => { bar_choices.insert("ruler-layer"); }
+                                _ => {}
                             }
                         }
                         _ => {}

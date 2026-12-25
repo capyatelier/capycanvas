@@ -92,6 +92,7 @@ command-snap-rulers = Snap to guides
 command-delete-ruler = Delete guide
 command-pause-ruler = Pause guide
 command-center-ruler = Center on page
+command-new-symmetry-ruler = New symmetry guide
 command-auto-select = Auto select
 command-fill = Fill
 command-undo = Undo

@@ -3501,7 +3501,7 @@ mod tests {
                 let pixels = std::sync::Arc::new(
                     layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff804020]).unwrap(),
                 );
-                self.region = Some(layer_render::RegionOutput::Mask(layer_render::RegionResult {
+                self.region = Some(layer_render::RegionOutput::Mask(layer_render::RegionResult { next: None,
                     translucent_seed: false,
                     colour_on_solid: false,
                     gaps: None,

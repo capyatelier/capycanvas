@@ -20,7 +20,7 @@ fn consume(fixture:&mut Harness,consumer:Consumer) {
             let extent=fixture.engine.document().composition().size;
             let point=[256,120];
             let result=crate::test_support::receive_request(fixture.engine.backend_mut(),RegionTask::Fill {
-                request:RegionRequest {fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:None,
+                request:RegionRequest {trail:None,fill_areas:None,colour_mode:Default::default(),fill:None,reference_count:None,paper:None,
                     request_id:41,source:RegionSource::Source(target),contiguous:true,position:point,tolerance:0.,
                     refinement:RegionRefinement {close_gaps:false,edges:RegionEdges::Exact,smooth_edges:false},
                     limit:None,enclosure:None,selection:None},target,position:Point{x:point[0] as f32,y:point[1] as f32}});

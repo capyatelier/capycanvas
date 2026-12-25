@@ -115,7 +115,7 @@ fn reference_fill(reference:&WgpuRasterizer,extent:[u32;2],cold:bool,preview:boo
         edges:Some(Box::new(layer_core::FillEdges { translucent_seed: false,snapshot:snapshot.clone(),position:Point {x:240.,y:240.},tolerance:0.,colour_on_solid:false,
             lines:references.iter().enumerate().map(|(index,reference)|layer_core::FillLine {snapshot:snapshot.clone(),scope:layer_core::SceneScope::Raw(*reference),fill_above:index==1}).collect()})),
         underfill:Some(rectangle([0,252,extent[0],264]))}};
-    if preview {engine.set_fill_preview(Some(layer_render::FillPreview {transaction:42,revision:0,target,operation}));}
+    if preview {engine.set_fill_preview(Some(layer_render::FillPreview {transaction:42,revision:0,target,operations:vec![operation]}));}
     else {engine.append_raster_operation(target,operation).unwrap();}
     flush_engine(&mut engine);
     assert_eq!(engine.can_undo(),!preview);assert!(!engine.raster_backing_pending());

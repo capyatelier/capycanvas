@@ -92,6 +92,7 @@ command-snap-rulers = Aligner sur les repères
 command-delete-ruler = Supprimer le repère
 command-pause-ruler = Suspendre le repère
 command-center-ruler = Centrer sur la page
+command-new-symmetry-ruler = Nouveau repère de symétrie
 command-auto-select = Sélection automatique
 command-fill = Remplissage
 command-undo = Annuler

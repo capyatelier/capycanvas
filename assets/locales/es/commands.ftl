@@ -92,6 +92,7 @@ command-snap-rulers = Ajustar a guías
 command-delete-ruler = Eliminar guía
 command-pause-ruler = Pausar guía
 command-center-ruler = Centrar en la página
+command-new-symmetry-ruler = Nueva guía de simetría
 command-auto-select = Seleccionar automáticamente
 command-fill = Rellenar
 command-undo = Deshacer

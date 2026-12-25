@@ -296,6 +296,39 @@ pub(super) fn crossing(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Op
     ((0. ..=1.).contains(&t) && (0. ..=1.).contains(&u)).then_some(t)
 }
 
+fn painted_rings(path: &PathItem, tolerance: f64) -> Vec<Vec<[f64; 2]>> {
+    path.style.entries.iter().flat_map(|entry| match entry {
+        PaintEntry::Fill(_) => path.geometry.subpaths().iter().map(|subpath| polyline(subpath, tolerance).into_iter().map(|(p, _)| p).collect()).collect(),
+        PaintEntry::Stroke(stroke) if stroke.width > 0. => path.stroke_outline(stroke, tolerance),
+        _ => Vec::new(),
+    }).filter(|ring: &Vec<_>| !ring.is_empty()).collect()
+}
+fn sides(ring: &[[f64; 2]]) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+    ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))
+}
+
+pub struct Painted<'a> { path: &'a PathItem, rings: Vec<Vec<[f64; 2]>>, edges: Edges }
+impl PathItem {
+    pub fn painted(&self, tolerance: f64) -> Painted<'_> {
+        let rings = painted_rings(self, tolerance);
+        let edges = Edges::new(rings.iter().flat_map(|ring| sides(ring)).map(|(a, b)| Edge { a, b, segment: Segment { from: a, control: [a, b], to: b }, from: 0., to: 1., base: 0., subpath: 0, index: 0 }).collect());
+        Painted { path: self, rings, edges }
+    }
+}
+impl Painted<'_> {
+    pub fn reached_by(&self, other: &Painted, placement: Affine64) -> bool {
+        other.rings.iter().any(|ring| {
+            let placed: Vec<_> = ring.iter().map(|p| placement.map(*p)).collect();
+            let mut crossed = false;
+            for (a, b) in sides(&placed) {
+                self.edges.near(a, b, &mut |edge| crossed = crossed || crossing(a, b, edge.a, edge.b).is_some());
+                if crossed { break; }
+            }
+            crossed || self.path.hit(placed[0], 0.)
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Edge { pub a: [f64; 2], pub b: [f64; 2], pub segment: Segment, pub from: f64, pub to: f64, pub base: f64, pub subpath: usize, pub index: usize }
 pub(super) fn path_edges(subpath: &Subpath, id: usize, tolerance: f64) -> Vec<Edge> {

@@ -1589,7 +1589,7 @@ fn a_new_stroke_prepares_the_displaced_footprint_of_its_saved_field() {
 #[test]
 fn liquify_shaders_store_footprints_without_hlsl_matrix_member_setters() {
     let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let shaders=(0..8).flat_map(|mode|[false,true].map(|analytic|super::map_shader(mode,analytic))).chain([ORIGINAL_BINDINGS,WHOLE_BINDINGS].map(|count|super::color_shader(&r.device,count)));
+    let shaders=(0..32).map(|i|super::map_shader(i/4,i&2!=0,i&1!=0)).chain([ORIGINAL_BINDINGS,WHOLE_BINDINGS].map(|count|super::color_shader(&r.device,count)));
     for source in shaders {
         let module=naga::front::wgsl::parse_str(&source).unwrap();
         let info=naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all()).validate(&module).unwrap();

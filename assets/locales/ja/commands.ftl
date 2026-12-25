@@ -92,6 +92,7 @@ command-snap-rulers = ガイドにスナップ
 command-delete-ruler = ガイドを削除
 command-pause-ruler = ガイドを一時停止
 command-center-ruler = ページの中央に配置
+command-new-symmetry-ruler = 新しい対称ガイド
 command-auto-select = 自動選択
 command-fill = 塗りつぶし
 command-undo = 元に戻す

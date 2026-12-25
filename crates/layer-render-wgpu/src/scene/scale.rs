@@ -2189,7 +2189,7 @@ impl Evaluator<'_> {
         self.materialize(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false }, output)
     }
     fn vector_preview(&mut self, owner: OccurrenceHandle, output: Option<Target>) -> Result<Value, GpuRasterError> {
-        let Some((_, path, bounds)) = self.scene.scale_sources.vector_preview.clone().filter(|(o, ..)| *o == owner) else { return self.materialize(Value::Color([0.; 4]), output) };
+        let Some((_, paths, bounds)) = self.scene.scale_sources.vector_preview.clone().filter(|(o, ..)| *o == owner) else { return self.materialize(Value::Color([0.; 4]), output) };
         if bounds.intersect(self.region).is_empty() { return self.materialize(Value::Color([0.; 4]), output); }
         let mut target = self.target()?;
         let align = display_mips::doc_align(target.plan.level);
@@ -2198,7 +2198,7 @@ impl Evaluator<'_> {
         target.plan.doc_bounds = window; target.plan.size = display_mips::texel_size(size, target.plan.level); target.plan.bounds = PixelRect::full(size);
         let plan = target.plan;
         let offset = self.packet.scene.occurrence_offset64(owner);
-        let batch = self.scene.vectors.preview_batch(&path, offset, window.min, plan.level, plan.size, self.packet.document_extent, Scene::vector_palette(self.r, self.packet));
+        let batch = self.scene.vectors.preview_batch(&paths, offset, window.min, plan.level, plan.size, self.packet.document_extent, Scene::vector_palette(self.r, self.packet));
         self.scene.jobs.push(Job::Clear(target.view.clone(), wgpu::Color::TRANSPARENT));
         if batch.tile_count() > 0 {
             self.scene.jobs.push(super::Job::Vector(Box::new(super::vectors::VectorJob { batch, output: target.view.clone() })));

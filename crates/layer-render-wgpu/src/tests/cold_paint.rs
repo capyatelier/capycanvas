@@ -289,7 +289,7 @@ fn cold_native_color_composition_sampling_and_thumbnails_match_resident_tiles() 
                 }
             }
             let region = |r: &mut WgpuRasterizer| {
-                crate::test_support::receive_request(r, layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
+                crate::test_support::receive_request(r, layer_render::RegionRequest { trail: None, fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
                         enclosure: None, contiguous: true,
                         selection: None,
                         request_id: 9,

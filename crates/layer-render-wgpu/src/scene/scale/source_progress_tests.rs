@@ -273,7 +273,7 @@ fn fill_preview_becomes_ready_after_deferred_object_composition() {
     let operation=layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,
         coverage:CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(),extent,[0;2]),
         kind:layer_core::RasterOperationKind::Fill {color:[1.,0.,0.,1.],texture:Default::default(),alpha_locked:false,edges: None, underfill:None}};
-    r.set_fill_preview(Some(layer_render::FillPreview {transaction:91,revision:3,target,operation}));
+    r.set_fill_preview(Some(layer_render::FillPreview {transaction:91,revision:3,target,operations:vec![operation]}));
     crate::test_support::submit_ready(&mut r,frame).unwrap();
     r.wait_idle().unwrap();
     assert!(crate::scene::scale::tests::publication_pending(&r),"cold fine objects must defer the first preview composition");

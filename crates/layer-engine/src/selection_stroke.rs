@@ -3,6 +3,7 @@
 use crate::input::to_stroke_point;
 use crate::{DabGenerator, PenEvent, PenPhase, PressureCurve, SampleFlags, ViewTransform};
 use crate::brush::tapers;
+use crate::symmetry::place_contacts;
 use layer_core::{BrushSnapshot, Point, Selection, StrokeId};
 use layer_render::Dab;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ pub struct SelectionStroke {
     curve: PressureCurve,
     start_ns: u64,
     loops: Option<Loops>,
+    style: layer_render::DabStyle,
 }
 impl SelectionStroke {
     pub fn new(
@@ -25,6 +27,7 @@ impl SelectionStroke {
         transform: ViewTransform,
         curve: PressureCurve,
         close_distance: Option<f32>,
+        symmetry: Option<layer_core::Symmetry>,
     ) -> Self {
         let [a, b, c, d, _, _] = transform.surface_to_document;
         let scale = a.hypot(b).max(c.hypot(d));
@@ -34,6 +37,8 @@ impl SelectionStroke {
         let mut generator = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(id), &brush);
         let snap = close_distance.unwrap_or(0.) * scale;
+        let mut style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        style.symmetry = symmetry.map(|guide| layer_render::DabSymmetry { guide, placed: false });
         Self {
             id,
             replay_points: Vec::new(),
@@ -44,13 +49,16 @@ impl SelectionStroke {
             curve,
             start_ns: 0,
             loops: close_distance.map(|_| Loops::new(snap)),
+            style,
         }
     }
     pub fn input_budget_exhausted(&self) -> bool {
         self.real_points >= crate::canvas::MAX_CONTACT_POINTS
     }
     pub fn style(&self) -> layer_render::DabStyle {
-        layer_render::DabStyle::for_brush(&self.brush, layer_core::StrokeTool::Brush)
+        let mut style = self.style.clone();
+        if let Some(symmetry) = &mut style.symmetry { symmetry.placed = true; }
+        style
     }
     /// Predicted samples and late correction deliveries cannot close a loop.
     pub fn push(&mut self, event: PenEvent, dabs: &mut Vec<Dab>) -> Vec<Selection> {
@@ -74,16 +82,20 @@ impl SelectionStroke {
         // Masks accumulate real contacts without artwork's disposable tail
         // preview. Publish the swept endpoint on every sample so large nibs
         // do not wait half a diameter before their coverage refreshes.
+        let mut contacts = Vec::new();
         if event.phase == PenPhase::Up {
-            self.generator.append_end(point, &self.brush, dabs);
-            self.generator.finish(&self.brush, dabs);
+            self.generator.append_end(point, &self.brush, &mut contacts);
+            self.generator.finish(&self.brush, &mut contacts);
         } else {
-            self.generator.append(point, &self.brush, dabs);
-            self.generator.flush_contact(&self.brush, dabs);
+            self.generator.append(point, &self.brush, &mut contacts);
+            self.generator.flush_contact(&self.brush, &mut contacts);
         }
-        self.loops
-            .as_mut()
-            .map_or_else(Vec::new, |loops| loops.push(point.position))
+        place_contacts(&self.style, &contacts, dabs);
+        let areas = self.loops.as_mut().map_or_else(Vec::new, |loops| loops.push(point.position));
+        match self.style.symmetry {
+            Some(symmetry) => areas.into_iter().map(|area| area.repeated(symmetry.guide)).collect(),
+            None => areas,
+        }
     }
     /// End taper depends on completed path length. The caller replaces the
     /// provisional footprint, retaining the same immutable starting coverage.
@@ -111,7 +123,11 @@ impl SelectionStroke {
                 generator.flush_contact(&stroke.brush, &mut dabs);
             }
         }
-        generator.shape_final(&stroke.brush, &mut dabs, 0).then_some(dabs)
+        generator.shape_final(&stroke.brush, &mut dabs, 0).then(|| {
+            let mut placed = Vec::new();
+            place_contacts(&self.style, &dabs, &mut placed);
+            placed
+        })
     }
     pub fn cursor(&self, event: PenEvent) -> Vec<Dab> {
         let mut point = to_stroke_point(event, self.transform, self.curve.clone(), self.start_ns);
@@ -297,7 +313,7 @@ mod tests {
             for scale in [0.1_f32, 1., 10.] { for drag in [false, true] {
                 let transform = ViewTransform { surface_to_document: [scale.recip(), 0., 0., scale.recip(), 0., 0.], ..ViewTransform::IDENTITY };
                 let brush = default_brush(preset);
-                let mut stroke = SelectionStroke::new(1, brush.clone(), transform, PressureCurve::default(), None);
+                let mut stroke = SelectionStroke::new(1, brush.clone(), transform, PressureCurve::default(), None, None);
                 let mut live = Vec::new();
                 let mut pen = crate::test_support::event(1, PenPhase::Down, 32.);
                 pen.pressure = 0.2;
@@ -321,7 +337,7 @@ mod tests {
                     assert_eq!(live.iter().filter(|dab|dab.is_completion()).count(),2,"{preset:?}: both ends complete");
                 } else {
                     assert_eq!(live.len(), 1, "{preset:?}");
-                    let mut reference = SelectionStroke::new(1, brush, transform, PressureCurve::default(), None);
+                    let mut reference = SelectionStroke::new(1, brush, transform, PressureCurve::default(), None, None);
                     let mut peak = Vec::new();
                     reference.push(crate::PenEvent {phase: PenPhase::Down, pressure: 0.8, ..pen}, &mut peak);
                     reference.push(pen, &mut peak);
@@ -338,7 +354,7 @@ mod tests {
             .find(|brush| brush.is_stamp() && !brush.wet_mix.is_active()).unwrap();
         brush.second_tip = Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, spacing: 0.005, count: 16, ..Default::default() });
         assert!(brush.active_second_tip().is_some());
-        let mut stroke = SelectionStroke::new(1, brush, ViewTransform::IDENTITY, PressureCurve::default(), None);
+        let mut stroke = SelectionStroke::new(1, brush, ViewTransform::IDENTITY, PressureCurve::default(), None, None);
         let mut live = Vec::new();
         for (sequence, phase, at) in [(1, PenPhase::Down, 32.), (2, PenPhase::Move, 400.), (3, PenPhase::Up, 800.)] {
             stroke.push(crate::test_support::event(sequence, phase, at), &mut live);
@@ -355,7 +371,7 @@ mod tests {
             for (taper, x, replays) in [([2., 0.], 200., true), ([0., 2.], 200., true), ([2., 2.], 32., false)] {
                 let mut brush = layer_core::default_brush(preset);
                 brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: taper, ..Default::default() };
-                let mut stroke = SelectionStroke::new(1, brush, ViewTransform::IDENTITY, PressureCurve::default(), None);
+                let mut stroke = SelectionStroke::new(1, brush, ViewTransform::IDENTITY, PressureCurve::default(), None, None);
                 let mut live = Vec::new();
                 for (sequence, phase, at) in [(1, PenPhase::Down, 32.), (2, PenPhase::Move, (32. + x) / 2.), (3, PenPhase::Up, x)] {
                     stroke.push(crate::test_support::event(sequence, phase, at), &mut live);
@@ -375,6 +391,7 @@ mod tests {
             brush,
             ViewTransform::IDENTITY,
             PressureCurve::default(),
+            None,
             None,
         );
         let mut live = Vec::new();

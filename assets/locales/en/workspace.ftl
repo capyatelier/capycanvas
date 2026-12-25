@@ -260,6 +260,7 @@ workspace-tool-description-snap-rulers = Constrain strokes to drawing guides
 workspace-tool-description-delete-ruler = Delete the selected drawing guide
 workspace-tool-description-pause-ruler = Turn the selected guide off and keep it
 workspace-tool-description-center-ruler = Move the selected guide to the middle of the page
+workspace-tool-description-new-symmetry-ruler = Add another symmetry guide and pause the current one
 workspace-tool-description-auto-select = Select a connected area of similar color
 workspace-tool-description-fill = Fill a connected area with the drawing color
 workspace-tool-description-undo = Undo the last change

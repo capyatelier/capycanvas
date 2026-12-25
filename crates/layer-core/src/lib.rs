@@ -636,7 +636,7 @@ impl BrushExecution {
     }
 
     pub fn mirrors(self) -> bool {
-        !self.retouches() && self != Self::Liquify
+        !self.retouches()
     }
 
     /// Retouching executions that copy through an offset from a source point.
@@ -2816,7 +2816,7 @@ impl Document {
         for (_, _, s) in self.artwork.selections.iter() {
             s.selection.validate()?;
         }
-        crate::rulers::validate_rulers(&self.rulers().collect::<Vec<_>>())?;
+        crate::rulers::validate_rulers(self.artwork.guides.iter().flat_map(|(_, _, g)| &g.rulers))?;
         for (_, _, o) in self.artwork.outputs.iter() {
             o.sdr
                 .validate()

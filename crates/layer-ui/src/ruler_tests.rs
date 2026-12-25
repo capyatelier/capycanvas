@@ -90,10 +90,123 @@ fn choosing_symmetry_prefers_a_working_guide() {
     assert_eq!(s.rulers.selected, Some(second.id));
     invoke(&mut s, CommandId::PauseRuler);
     assert!(s.command(CommandId::PauseRuler).selected);
-    s.rulers.selected = Some(first.id);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: first.id } }).unwrap();
+    pick_ruler(&mut s, RulerKind::Straight);
     pick_ruler(&mut s, RulerKind::Symmetry);
     assert_eq!(s.rulers.selected, Some(first.id), "else the one selected last");
     assert!(guides(&s).iter().all(|g| g.paused), "selecting never resumes");
+}
+
+#[test]
+fn a_new_symmetry_guide_never_hides_an_earlier_one() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let angles = |s: &UiSession<Recorder>| guides(s).iter().map(|g| (f64::from(g.geometry.angle().unwrap()).to_degrees() * 2.).round().rem_euclid(360.) / 2.).collect::<Vec<_>>();
+    for _ in 0..4 { invoke(&mut s, CommandId::NewSymmetryRuler); }
+    assert_eq!(angles(&s), [90., 0., 45., 135., 22.5], "each new line takes the middle of the widest free angle");
+    for sections in [2, 4, 6, 16] {
+        let mut s = page_session();
+        pick_ruler(&mut s, RulerKind::Symmetry);
+        s.dispatch(UiAction::Ruler { action: RulerAction::Symmetry { mode: layer_core::SymmetryMode::Mirror, sections } }).unwrap();
+        invoke(&mut s, CommandId::NewSymmetryRuler);
+        let clear = 180. / f64::from(sections);
+        let apart = (angles(&s)[1] - 90.).rem_euclid(clear * 2.);
+        assert!((apart - clear).abs() < 0.5, "×{sections} already draws a line at {}°", angles(&s)[1]);
+    }
+}
+
+#[test]
+fn a_working_mirror_line_shows_over_a_paused_one() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let working = guides(&s)[0];
+    let over = layer_core::Ruler { paused: true, ..layer_core::Ruler::new(layer_core::authored::PortableId::random(), working.geometry) };
+    s.layer_edit(s.engine.document().ruler_edit(vec![working, over]).unwrap()).unwrap();
+    invoke(&mut s, CommandId::Brush);
+    let mut segments = Vec::new();
+    s.append_ruler_overlay(&mut segments);
+    let shades: Vec<_> = segments.iter().map(|line| line.distance).collect();
+    assert_ne!(shades.first(), shades.last());
+    s.layer_edit(s.engine.document().ruler_edit(vec![working]).unwrap()).unwrap();
+    segments.clear();
+    s.append_ruler_overlay(&mut segments);
+    assert_eq!(shades.last(), segments.last().map(|line| &line.distance));
+}
+
+#[test]
+fn merging_layers_pauses_the_guide_that_gives_way() {
+    let mut s = page_session();
+    layer(&mut s, LayerAction::NewVector);
+    let below = s.engine.document().working.occurrence.unwrap();
+    layer(&mut s, LayerAction::NewVector);
+    let above = s.engine.document().working.occurrence.unwrap();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    invoke(&mut s, CommandId::NewSymmetryRuler);
+    let doc = s.engine.document();
+    let bound: Vec<_> = guides(&s).into_iter().zip([below, above]).map(|(guide, layer)| layer_core::Ruler { paused: false, layer: doc.artwork.occurrences.id(layer), ..guide }).collect();
+    s.layer_edit(doc.ruler_edit(bound.clone()).unwrap()).unwrap();
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    let working = s.working_symmetry();
+    assert_eq!(working, bound[1].geometry.symmetry());
+    invoke(&mut s, CommandId::MergeDown);
+    assert_eq!(guides(&s).iter().map(|g| (g.id, g.paused, g.layer)).collect::<Vec<_>>(), [(bound[0].id, true, bound[0].layer), (bound[1].id, false, bound[0].layer)]);
+    assert_eq!(s.working_symmetry(), working, "strokes keep repeating as they did before the merge");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(guides(&s), bound);
+}
+
+#[test]
+fn a_new_guide_can_be_added_with_the_canvas_bar_hidden() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let offers = |s: &UiSession<Recorder>| s.state.tool_actions.iter().any(|action| action.command == CommandId::NewSymmetryRuler);
+    assert!(offers(&s));
+    pick_ruler(&mut s, RulerKind::Straight);
+    assert!(!offers(&s));
+}
+
+#[test]
+fn one_symmetry_guide_works_on_a_layer_at_a_time() {
+    let mut s = page_session();
+    let paused = |s: &UiSession<Recorder>| guides(s).iter().map(|g| g.paused).collect::<Vec<_>>();
+    let act = |s: &mut UiSession<Recorder>, action| { s.dispatch(UiAction::Ruler { action }).unwrap(); };
+    let active = |s: &UiSession<Recorder>| { let doc = s.engine.document(); doc.artwork.occurrences.id(doc.working.occurrence.unwrap()) };
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    invoke(&mut s, CommandId::NewSymmetryRuler);
+    assert_eq!(paused(&s), [true, false], "a new guide takes over");
+    let [first, second] = guides(&s)[..] else { panic!() };
+    assert_eq!(s.rulers.selected, Some(second.id));
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(paused(&s), [false], "in one undo step");
+    invoke(&mut s, CommandId::Redo);
+    act(&mut s, RulerAction::Select { guide: first.id });
+    assert_eq!(paused(&s), [true, false], "selecting never resumes");
+    invoke(&mut s, CommandId::PauseRuler);
+    assert_eq!(paused(&s), [false, true], "resuming one pauses the other");
+    act(&mut s, RulerAction::Symmetry { mode: layer_core::SymmetryMode::Rotate, sections: 5 });
+    assert_eq!(paused(&s), [false, true]);
+
+    let below = active(&s);
+    act(&mut s, RulerAction::Layer { layer: below });
+    invoke(&mut s, CommandId::AddLayer);
+    let ink = active(&s);
+    act(&mut s, RulerAction::Select { guide: second.id });
+    act(&mut s, RulerAction::Layer { layer: ink });
+    invoke(&mut s, CommandId::PauseRuler);
+    assert_eq!(paused(&s), [false, false], "guides on separate layers leave each other alone");
+    invoke(&mut s, CommandId::Brush);
+    assert_eq!(s.working_symmetry().unwrap().sections, 2);
+    let mut segments = Vec::new();
+    s.append_ruler_overlay(&mut segments);
+    let shades: std::collections::BTreeSet<_> = segments.iter().map(|line| line.distance.to_bits()).collect();
+    assert_eq!(shades.len(), 2, "only the guide of this layer is colored");
+    let owner = s.engine.document().artwork.occurrences.resolve(below.unwrap()).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(owner), mask: false } }).unwrap();
+    assert_eq!(s.working_symmetry().unwrap().sections, 5);
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    assert_eq!(s.rulers.selected, Some(first.id), "Symmetry finds the guide of this layer");
+    act(&mut s, RulerAction::Layer { layer: None });
+    assert_eq!(paused(&s), [false, true], "reaching every layer takes over from the other");
 }
 
 #[test]
@@ -330,7 +443,12 @@ fn ruler_settings_reach_any_saved_guide() {
     assert_eq!(s.selected_ruler().unwrap().id, rulers[0].id, "the guide bar's menu reaches the others");
     pick_ruler(&mut s, RulerKind::Straight);
     let items = saved(&s).unwrap();
-    assert_eq!(items.iter().map(|i| i.label.as_ref()).collect::<Vec<_>>(), ["Radial", "Radial 2"]);
+    assert_eq!(items.iter().map(|i| i.label.as_ref()).collect::<Vec<_>>(), ["Radial 1", "Radial 2"]);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: rulers[0].id } }).unwrap();
+    invoke(&mut s, CommandId::PauseRuler);
+    assert_eq!(saved(&s).unwrap()[0].label.as_ref(), "Paused · Radial 1", "a narrow field shows why it rests");
+    invoke(&mut s, CommandId::Undo);
+    pick_ruler(&mut s, RulerKind::Straight);
     assert!(s.state.settings_bar_items().unwrap().1.iter().any(|entry| entry.id == "ruler-guide" && entry.visible && entry.item.is_some()), "the fixed bar offers it");
     invoke(&mut s, CommandId::ShowRulers);
     s.dispatch(items[1].action.clone()).unwrap();
@@ -373,13 +491,19 @@ fn a_guide_is_gray_when_it_has_no_effect() {
         (LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Fill }, &working),
         (LayerCanvasTool::LassoFill, &working),
         (LayerCanvasTool::Hand, &working),
-        (LayerCanvasTool::Region { fill: true, source: RegionSource::Auto }, &off),
+        (LayerCanvasTool::Region { fill: true, source: RegionSource::Auto }, &working),
+        (LayerCanvasTool::Region { fill: false, source: RegionSource::Auto }, &working),
+        (LayerCanvasTool::EncloseFill { source: RegionSource::Auto }, &working),
+        (LayerCanvasTool::Select, &working),
+        (LayerCanvasTool::Selection { kind: SelectionTool::Brush }, &working),
+        (LayerCanvasTool::Selection { kind: SelectionTool::Tonal }, &off),
+        (LayerCanvasTool::SelectColor { source: RegionSource::Auto }, &off),
         (LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear }, &off),
     ] {
         s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
         assert_eq!(&lines(&s), colored, "{tool:?}");
     }
-    for (command, colored) in [(CommandId::Eraser, &working), (CommandId::Clone, &off), (CommandId::Liquify, &off), (CommandId::Brush, &working)] {
+    for (command, colored) in [(CommandId::Eraser, &working), (CommandId::Clone, &off), (CommandId::Liquify, &working), (CommandId::Brush, &working)] {
         invoke(&mut s, command);
         assert_eq!(&lines(&s), colored, "{command:?}");
     }
@@ -471,7 +595,7 @@ fn the_symmetry_menu_changes_mode_and_sections_in_one_step() {
     invoke(&mut s, CommandId::Undo);
     assert_eq!(guides(&s), rotated);
     let ids = |s: &UiSession<Recorder>| s.state.tool_settings.iter().map(|c| c.id).collect::<Vec<_>>();
-    assert_eq!(ids(&s), ["ruler_sections", "ruler_angle"]);
+    assert_eq!(ids(&s)[..2], ["ruler_sections", "ruler_angle"]);
     assert!(s.state.tool_extra.iter().any(|o| matches!(o, ToolOption::Choice { id: "symmetry-mode", items, .. } if items[1].selected)));
     s.dispatch(UiAction::SetToolSetting { id: "ruler_sections".into(), value: 9. }).unwrap();
     assert_eq!(selected_symmetry(&s).sections, 9);
@@ -497,8 +621,9 @@ fn the_guide_bar_offers_what_each_guide_can_do() {
         let labels: Vec<_> = bar.items.iter().map(|i| i.label.as_ref()).filter(|l| !l.is_empty()).collect();
         assert_eq!(labels, own.into_iter().collect::<Vec<_>>(), "{kind:?}");
         assert_eq!(more(&s)[..rest.len()], rest, "{kind:?}");
-        let angle = CanvasBarEditorGroup::for_bar_kind(CanvasBarKind::Guide)[0];
-        assert_eq!(angle.offered_in(&s.state), kind != RulerKind::Radial, "{kind:?}");
+        assert_eq!(more(&s).iter().any(|label| label == "New symmetry guide"), kind == RulerKind::Symmetry, "{kind:?}: {:?}", more(&s));
+        assert_eq!(CanvasBarEditorGroup::GuideAngle.offered_in(&s.state), kind != RulerKind::Radial, "{kind:?}");
+        assert!(CanvasBarEditorGroup::GuideLook.offered_in(&s.state));
         assert_eq!(s.command(CommandId::CenterRuler).enabled, s.selected_ruler().unwrap().geometry.center().is_some());
         if kind == RulerKind::Radial {
             invoke(&mut s, CommandId::CenterRuler);
@@ -637,4 +762,639 @@ fn a_repeated_polygon_keeps_one_winding() {
     assert_eq!(turns, [turns[0]; 2]);
     let [left, _, right, _] = repeated.geometry.hull();
     assert!((left + right - 2. * f64::from(symmetry.center.x)).abs() < 0.01);
+}
+
+#[test]
+fn a_guide_can_belong_to_one_layer_or_the_group_around_it() {
+    let mut s = page_session();
+    let layer = |s: &mut UiSession<Recorder>, action| { s.dispatch(UiAction::Layer { action }).unwrap(); };
+    let active = |s: &UiSession<Recorder>| s.engine.document().working.occurrence.unwrap();
+    let options = |s: &UiSession<Recorder>| s.state.tool_settings_panel().rows.into_iter().find_map(|row| match row {
+        ToolPanelRow::Option(ToolOption::Choice { id: "ruler-layer", items, .. }, _) => Some(items),
+        _ => None,
+    }).unwrap();
+    let labels = |s: &UiSession<Recorder>| options(s).into_iter().map(|i| (i.label.to_string(), i.enabled, i.selected)).collect::<Vec<_>>();
+    let below = active(&s);
+    invoke(&mut s, CommandId::AddLayer);
+    let ink = active(&s);
+    layer(&mut s, LayerAction::Rename { id: occurrence_token(ink), name: "Ink".into() });
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    assert_eq!(labels(&s), [("All layers".into(), true, true), ("Layer · Ink".into(), true, false), ("Group".into(), false, false)]);
+    let own = options(&s)[1].action.clone();
+    s.dispatch(own).unwrap();
+    let mirrors = |s: &mut UiSession<Recorder>| { invoke(s, CommandId::Brush); let on = s.working_symmetry().is_some(); invoke(s, CommandId::Ruler); on };
+    assert!(mirrors(&mut s));
+
+    layer(&mut s, LayerAction::GroupSelected);
+    let group = active(&s);
+    layer(&mut s, LayerAction::Rename { id: occurrence_token(group), name: "Head".into() });
+    layer(&mut s, LayerAction::Select { id: occurrence_token(ink), mask: false });
+    assert_eq!(labels(&s), [("All layers".into(), true, false), ("Layer · Ink".into(), true, true), ("Group · Head".into(), true, false)]);
+
+    layer(&mut s, LayerAction::Select { id: occurrence_token(below), mask: false });
+    assert!(!mirrors(&mut s), "another layer paints one side");
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    assert_eq!(options(&s)[1].label.as_ref(), "Layer · Ink", "the row says where the guide works");
+    assert!(options(&s)[1].selected);
+    layer(&mut s, LayerAction::Select { id: occurrence_token(ink), mask: false });
+    let around = options(&s)[2].action.clone();
+    s.dispatch(around).unwrap();
+    assert!(mirrors(&mut s));
+    let saved = guides(&s);
+    layer(&mut s, LayerAction::Select { id: occurrence_token(group), mask: false });
+    invoke(&mut s, CommandId::DeleteLayer);
+    assert!(guides(&s).is_empty() && s.selected_ruler().is_none(), "a guide goes with its group");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(guides(&s), saved);
+}
+
+#[test]
+fn guide_color_opacity_and_thickness_are_kept_for_every_drawing() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let line = |s: &UiSession<Recorder>| { let mut segments = Vec::new(); s.append_ruler_overlay(&mut segments); segments[0] };
+    let plain = line(&s);
+    let colors = s.state.tool_settings_panel().rows.into_iter().find_map(|row| match row {
+        ToolPanelRow::Option(ToolOption::Choice { id: "guide-color", items, .. }, _) => Some(items),
+        _ => None,
+    }).unwrap();
+    assert_eq!(colors.iter().map(|i| i.label.as_ref()).collect::<Vec<_>>(), ["Blue", "Teal", "Green", "Yellow", "Orange", "Red", "Pink", "Purple"]);
+    assert!(colors[0].selected);
+    let rows = s.state.tool_settings_panel().rows;
+    let look: Vec<_> = rows.iter().filter(|row| CanvasBarEditorGroup::GuideLook.matches_row(row)).collect();
+    assert_eq!(look.len(), 3, "color, opacity and thickness open together from the bar");
+    let place = |id| rows.iter().position(|row| matches!(row, ToolPanelRow::Option(ToolOption::Choice { id: found, .. }, _) | ToolPanelRow::Heading { id: found, .. } if *found == id)).unwrap();
+    assert!(place("ruler-layer") < place("guide-color"), "Layers stays with the guide, above Appearance");
+    s.dispatch(colors[5].action.clone()).unwrap();
+    assert_ne!(line(&s).distance, plain.distance);
+    for (id, value, gesture_id) in [("guide_opacity", 0.4, 7), ("guide_thickness", 3., 8)] {
+        s.dispatch(UiAction::ToolSettingContact { id: id.into(), phase: ContactPhase::Down, value: None, gesture_id }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: id.into(), phase: ContactPhase::Move, value: Some(value), gesture_id }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: id.into(), phase: ContactPhase::Up, value: None, gesture_id }).unwrap();
+    }
+    assert_eq!(line(&s).marker, -3.);
+    let saved: Settings = serde_json::from_value(serde_json::to_value(&s.state.settings).unwrap()).unwrap();
+    assert_eq!(saved.guide_look, GuideLook { color: crate::ACCENTS[5].1, opacity: 0.4, thickness: 3. });
+    assert!(serde_json::to_value(Settings::default()).unwrap().get("guide_look").is_none());
+    let mut broken = serde_json::to_value(&saved).unwrap();
+    broken["guide_look"]["opacity"] = 9.into();
+    assert!(serde_json::from_value::<Settings>(broken).unwrap().validate().is_err());
+}
+
+#[test]
+fn a_gray_guide_says_why() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let shown = |s: &UiSession<Recorder>| s.saved_guides().and_then(|option| match option {
+        ToolOption::Choice { items, .. } => items.iter().find(|item| item.selected).map(|item| item.label.to_string()),
+        _ => None,
+    });
+    assert_eq!(shown(&s), None, "a guide at work needs no words");
+    invoke(&mut s, CommandId::PauseRuler);
+    assert_eq!(shown(&s).as_deref(), Some("Paused"), "one guide needs no name");
+    invoke(&mut s, CommandId::SnapRulers);
+    assert_eq!(shown(&s).as_deref(), Some("Paused"), "with Snap off, resuming still matters");
+    invoke(&mut s, CommandId::SnapRulers);
+    invoke(&mut s, CommandId::PauseRuler);
+    let layer = s.engine.document().artwork.occurrences.id(s.engine.document().working.occurrence.unwrap());
+    let name = s.engine.document().scene().occurrence(s.engine.document().working.occurrence.unwrap()).unwrap().name.clone();
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer } }).unwrap();
+    assert_eq!(shown(&s), None);
+    invoke(&mut s, CommandId::AddLayer);
+    let offered = |s: &UiSession<Recorder>| s.state.tool_extra.iter().find_map(|option| match option {
+        ToolOption::Choice { id: "ruler-guide", items, .. } => Some(items[0].label.to_string()),
+        _ => None,
+    });
+    assert_eq!(offered(&s), Some(format!("Only on {name}")), "Tool Settings follows the active layer");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(offered(&s), None);
+    invoke(&mut s, CommandId::SnapRulers);
+    assert_eq!(shown(&s), None, "Snap itself shows that it is off");
+}
+
+#[test]
+fn a_mirror_line_out_of_view_leaves_a_mark_at_the_edge() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let drawn = |s: &UiSession<Recorder>| { let mut segments = Vec::new(); s.append_ruler_overlay(&mut segments); segments };
+    invoke(&mut s, CommandId::Brush);
+    assert_eq!(drawn(&s).len(), 1);
+    let [x, y, width, height] = s.state.camera.work_area;
+    let resting = s.state.camera.translation[0];
+    s.state.camera.translation[0] += 2. * (x + width);
+    let away = drawn(&s);
+    assert_eq!(away.len(), 3, "the line, out of view, and an arrow");
+    let look = s.state.settings.guide_look;
+    s.state.settings.guide_look.opacity = 0.1;
+    let faint = drawn(&s);
+    assert_ne!(faint[0].distance, away[0].distance);
+    s.state.settings.guide_look.opacity = 0.6;
+    assert_eq!(faint[1].distance, drawn(&s)[1].distance, "the arrow never fades with the line");
+    s.state.settings.guide_look = look;
+    let scale = s.logical_viewport.map_or(1., |v| v[0] / s.state.camera.viewport[0] as f32);
+    for arm in &away[1..] {
+        assert!((arm.to[0] - ((x + width) * scale - 12.)).abs() < 0.01 && arm.from[0] < arm.to[0], "it points right, toward the line: {arm:?}");
+        assert!((arm.to[1] - (y + height * 0.5) * scale).abs() < 0.01);
+    }
+    let viewport = s.logical_viewport.unwrap();
+    let group = s.layout(viewport).groups[0].id;
+    let [right, middle] = away[1].to;
+    s.dispatch(UiAction::MoveGroup { group, target: DockTarget::Float { position: [right - 60., middle - 20.] }, viewport }).unwrap();
+    let panel = s.layout(viewport).groups.into_iter().find(|g| g.id == group && g.floating).unwrap().bounds;
+    for arm in &drawn(&s)[1..] {
+        assert!(arm.to[0] <= panel.x - 12. && arm.to[0] > panel.x - 24., "it stays clear of a panel over the edge: {arm:?} {panel:?}");
+    }
+    invoke(&mut s, CommandId::Clone);
+    assert_eq!(drawn(&s).len(), 1, "a tool that doesn't mirror has nothing to point out");
+    invoke(&mut s, CommandId::Brush);
+    invoke(&mut s, CommandId::SnapRulers);
+    assert_eq!(drawn(&s).len(), 1);
+    s.state.camera.translation[0] = resting;
+    invoke(&mut s, CommandId::SnapRulers);
+    pick_ruler(&mut s, RulerKind::Radial);
+    guide_drag(&mut s, &[[100., 100.]]);
+    let beside = drawn(&s).len();
+    s.state.camera.translation[0] -= 2. * (x + width);
+    let away = drawn(&s);
+    assert_eq!(away.len(), beside + 2, "a selected guide out of view is pointed out while it is edited");
+    invoke(&mut s, CommandId::PauseRuler);
+    let paused = drawn(&s);
+    assert_eq!(paused.len(), away.len());
+    assert!(paused.iter().zip(&away).filter(|(paused, away)| paused.distance != away.distance).count() >= 2, "and turns gray with its guide");
+}
+
+fn mirrored_vector_page() -> (UiSession<Recorder>, OccurrenceHandle, layer_core::Symmetry) {
+    let mut s = page_session();
+    layer(&mut s, LayerAction::NewVector);
+    let target = s.engine.document().working.occurrence.unwrap();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let guide = selected_symmetry(&s);
+    (s, target, guide)
+}
+
+fn page_drag(s: &mut UiSession<Recorder>, first: u64, points: &[[f64; 2]]) {
+    let points: Vec<Point> = points.iter().map(|p| surface_at(s, *p)).collect();
+    press(s, first, &points);
+}
+
+fn vector_paths_on(s: &UiSession<Recorder>, target: OccurrenceHandle) -> Vec<layer_core::authored::vector::PathItem> {
+    s.engine.document().scene().vector_layer(target).unwrap().paths().map(|(_, path)| path.clone()).collect()
+}
+
+fn hulls_mirror(paths: &[layer_core::authored::vector::PathItem], guide: layer_core::Symmetry) {
+    let hulls: Vec<_> = paths.iter().map(|path| path.geometry.hull()).collect();
+    let across = 2. * f64::from(guide.center.x);
+    for [left, top, right, bottom] in &hulls {
+        let twin = [across - right, *top, across - left, *bottom];
+        assert!(hulls.iter().any(|hull| hull.iter().zip(&twin).all(|(a, b)| (a - b).abs() < 0.05)), "{twin:?} in {hulls:?}");
+    }
+}
+
+#[test]
+fn every_vector_tool_draws_separate_mirrored_paths_in_one_step() {
+    for expected in [1, 2] {
+        for tool in [
+            LayerCanvasTool::Paint,
+            LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Both },
+            LayerCanvasTool::Figure { shape: FigureShape::Polygon, paint: FigurePaint::Fill },
+            LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline },
+            LayerCanvasTool::LassoFill,
+        ] {
+            let (mut s, target, guide) = mirrored_vector_page();
+            if expected == 1 { invoke(&mut s, CommandId::DeleteRuler); }
+            if tool == LayerCanvasTool::Paint { s.select_brush(DefaultBrushPreset::GPen as u32).unwrap(); }
+            else { s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap(); }
+            let checkpoint = s.engine.checkpoint();
+            let x = f64::from(guide.center.x);
+            if matches!(tool, LayerCanvasTool::Figure { shape: FigureShape::Path, .. }) {
+                for (i, at) in [[x - 300., 200.], [x - 120., 240.]].into_iter().enumerate() { page_drag(&mut s, 10 + 5 * i as u64, &[at, at]); }
+                let previews = s.engine.backend().vector_preview.as_ref().unwrap().paths.len();
+                assert_eq!(previews, expected, "{tool:?} previews every copy");
+                invoke(&mut s, CommandId::FinishPath);
+            } else {
+                page_drag(&mut s, 10, &[[x - 300., 200.], [x - 200., 210.], [x - 120., 320.], [x - 260., 400.]]);
+            }
+            let paths = vector_paths_on(&s, target);
+            assert_eq!(paths.len(), expected, "{tool:?}");
+            if expected == 2 { hulls_mirror(&paths, guide); }
+            if tool != LayerCanvasTool::Paint {
+                assert_eq!(s.engine.document().working.vector_items.as_ref().unwrap().items.len(), expected, "{tool:?} selects every copy");
+            }
+            invoke(&mut s, CommandId::Undo);
+            assert_eq!(s.engine.checkpoint(), checkpoint, "{tool:?} is one undo step");
+        }
+    }
+}
+
+#[test]
+fn a_mirrored_vector_line_continues_on_both_sides() {
+    let (mut s, target, guide) = mirrored_vector_page();
+    let x = f64::from(guide.center.x);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    page_drag(&mut s, 10, &[[x - 400., 200.], [x - 350., 230.], [x - 300., 200.]]);
+    let first = vector_paths_on(&s, target);
+    let checkpoint = s.engine.checkpoint();
+    s.select_vector_items(target, first.iter().map(|path| path.id).collect()).unwrap();
+    page_drag(&mut s, 30, &[[x - 300., 200.], [x - 250., 170.], [x - 200., 240.]]);
+    let longer = vector_paths_on(&s, target);
+    assert_eq!(longer.iter().map(|path| path.id).collect::<Vec<_>>(), first.iter().map(|path| path.id).collect::<Vec<_>>());
+    assert!(longer.iter().zip(&first).all(|(after, before)| after.geometry.subpaths()[0].len() > before.geometry.subpaths()[0].len()));
+    hulls_mirror(&longer, guide);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+
+    s.select_vector_items(target, [first[0].id].into()).unwrap();
+    page_drag(&mut s, 50, &[[x - 300., 200.], [x - 250., 170.], [x - 200., 240.]]);
+    assert_eq!(vector_paths_on(&s, target).len(), 3, "a side left out of the selection gets its own line");
+}
+
+#[test]
+fn closing_a_path_that_starts_on_the_mirror_closes_its_twin() {
+    for (reversed, opacity, items) in [(false, 1., 2), (true, 1., 2), (false, 0.5, 1), (true, 0.5, 1)] {
+        let (mut s, target, guide) = mirrored_vector_page();
+        let x = f64::from(guide.center.x);
+        let mut corners = [[x - 300., 200.], [x, 300.], [x - 250., 420.]];
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } } }).unwrap();
+        s.dispatch(UiAction::SetBrushOpacity { value: opacity }).unwrap();
+        let tap = |s: &mut UiSession<Recorder>, first, at| page_drag(s, first, &[at, at]);
+        if reversed { corners.swap(0, 1); }
+        tap(&mut s, 10, corners[0]);
+        tap(&mut s, 20, corners[1]);
+        invoke(&mut s, CommandId::FinishPath);
+        if reversed { corners.swap(0, 1); }
+        for (first, at) in [(30, corners[1]), (40, corners[2]), (50, corners[0])] { tap(&mut s, first, at); }
+        let paths = vector_paths_on(&s, target);
+        assert_eq!(paths.len(), items, "at {opacity}");
+        let sides: Vec<_> = paths.iter().flat_map(|path| path.released().unwrap()).collect();
+        assert_eq!(sides.len(), 2);
+        assert!(sides.iter().all(|path| path.geometry.subpaths()[0].closed && path.geometry.subpaths()[0].len() == 3), "{paths:?}");
+        hulls_mirror(&sides, guide);
+    }
+}
+
+#[test]
+fn closing_one_selected_side_draws_the_whole_way_on_the_other() {
+    let (mut s, target, guide) = mirrored_vector_page();
+    let x = f64::from(guide.center.x);
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } } }).unwrap();
+    let tap = |s: &mut UiSession<Recorder>, first, at| page_drag(s, first, &[at, at]);
+    let corners = [[x - 300., 200.], [x - 200., 300.], [x - 100., 180.]];
+    tap(&mut s, 10, corners[0]);
+    tap(&mut s, 20, corners[1]);
+    invoke(&mut s, CommandId::FinishPath);
+    let [near, other] = vector_paths_on(&s, target).try_into().unwrap();
+    s.select_vector_items(target, [near.id].into()).unwrap();
+    for (first, at) in [(30, corners[1]), (40, corners[2]), (50, corners[0])] { tap(&mut s, first, at); }
+    let paths = vector_paths_on(&s, target);
+    assert_eq!(paths.len(), 3);
+    let find = |id| paths.iter().find(|path| path.id == id).unwrap();
+    assert!(find(near.id).geometry.subpaths()[0].closed);
+    assert_eq!(find(other.id), &other);
+    let added = paths.iter().find(|path| ![near.id, other.id].contains(&path.id)).unwrap();
+    let points: Vec<_> = added.geometry.subpaths()[0].anchors().map(|anchor| anchor.point()).collect();
+    assert_eq!(points, [corners[1], corners[2], corners[0]].map(|[px, y]| [2. * x - px, y]));
+}
+
+#[test]
+fn a_translucent_path_continued_over_the_mirror_stays_even() {
+    let (mut s, target, guide) = mirrored_vector_page();
+    let x = f64::from(guide.center.x);
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } } }).unwrap();
+    s.dispatch(UiAction::SetBrushOpacity { value: 0.5 }).unwrap();
+    let tap = |s: &mut UiSession<Recorder>, first, at| page_drag(s, first, &[at, at]);
+    tap(&mut s, 10, [x - 300., 200.]);
+    tap(&mut s, 20, [x - 200., 300.]);
+    invoke(&mut s, CommandId::FinishPath);
+    let apart = vector_paths_on(&s, target);
+    assert_eq!(apart.len(), 2);
+    let checkpoint = s.engine.checkpoint();
+    tap(&mut s, 30, [x - 200., 300.]);
+    tap(&mut s, 40, [x + 100., 300.]);
+    let shapes = |paths: &[layer_core::authored::vector::PathItem]| paths.iter().map(|path| path.geometry.subpaths().len()).collect::<Vec<_>>();
+    assert_eq!(shapes(&s.engine.backend().vector_preview.as_ref().unwrap().paths), [2]);
+    invoke(&mut s, CommandId::FinishPath);
+    let over = vector_paths_on(&s, target);
+    assert_eq!(shapes(&over), [2]);
+    assert_eq!(over[0].id, apart[0].id);
+    tap(&mut s, 50, [x + 100., 300.]);
+    tap(&mut s, 60, [x + 100., 400.]);
+    invoke(&mut s, CommandId::FinishPath);
+    let longer = vector_paths_on(&s, target);
+    assert_eq!(shapes(&longer), [2]);
+    assert!(longer[0].geometry.subpaths().iter().all(|line| line.len() == 4));
+    hulls_mirror(&longer[0].released().unwrap(), guide);
+    for _ in 0..2 { invoke(&mut s, CommandId::Undo); }
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+}
+
+#[test]
+fn lines_that_share_an_end_each_continue_with_their_own_copy() {
+    for (opacity, items) in [(1., 4), (0.5, 1)] {
+        let (mut s, target, guide) = mirrored_vector_page();
+        s.dispatch(UiAction::Ruler { action: RulerAction::Symmetry { mode: layer_core::SymmetryMode::Mirror, sections: 4 } }).unwrap();
+        let [x, y] = [guide.center.x, guide.center.y].map(f64::from);
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } } }).unwrap();
+        s.dispatch(UiAction::SetBrushOpacity { value: opacity }).unwrap();
+        for (first, at) in [(10, [x, y]), (20, [x - 200., y - 60.])] { page_drag(&mut s, first, &[at, at]); }
+        invoke(&mut s, CommandId::FinishPath);
+        for (first, at) in [(30, [x, y]), (40, [x + 40., y + 180.]), (50, [x + 200., y + 60.])] { page_drag(&mut s, first, &[at, at]); }
+        let paths = vector_paths_on(&s, target);
+        assert_eq!(paths.len(), items, "at {opacity}");
+        let wedges: Vec<_> = paths.iter().flat_map(|path| path.released().unwrap()).collect();
+        assert_eq!(wedges.len(), 4);
+        for wedge in &wedges {
+            assert!(wedge.geometry.subpaths()[0].closed);
+            let [left, top, right, bottom] = wedge.geometry.hull();
+            assert!((right - left - 200.).abs() < 0.5 && (bottom - top - 180.).abs() < 0.5, "{wedges:?}");
+        }
+    }
+}
+
+#[test]
+fn translucent_copies_that_meet_are_one_even_shape() {
+    let (mut s, target, guide) = mirrored_vector_page();
+    let x = f64::from(guide.center.x);
+    let figure = |shape, paint| LayerCanvasTool::Figure { shape, paint };
+    for (tool, points, opacity, expected) in [
+        (figure(FigureShape::Rectangle, FigurePaint::Fill), vec![[x - 100., 200.], [x + 40., 300.]], 0.5, 1),
+        (figure(FigureShape::Rectangle, FigurePaint::Fill), vec![[x - 100., 200.], [x + 40., 300.]], 1., 2),
+        (figure(FigureShape::Rectangle, FigurePaint::Fill), vec![[x - 100., 200.], [x - 40., 300.]], 0.5, 2),
+        (figure(FigureShape::Line, FigurePaint::Outline), vec![[x - 100., 200.], [x + 40., 300.]], 0.5, 1),
+        (LayerCanvasTool::LassoFill, vec![[x - 100., 200.], [x + 40., 210.], [x + 40., 300.], [x - 100., 300.]], 0.5, 1),
+        (LayerCanvasTool::LassoFill, vec![[x - 100., 200.], [x - 40., 210.], [x - 40., 300.], [x - 100., 300.]], 0.5, 2),
+    ] {
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+        s.dispatch(UiAction::SetBrushOpacity { value: opacity }).unwrap();
+        page_drag(&mut s, 10, &points);
+        let paths = vector_paths_on(&s, target);
+        assert_eq!(paths.len(), expected, "{tool:?} at {opacity}");
+        if expected == 1 && tool != figure(FigureShape::Line, FigurePaint::Outline) {
+            let middle = [x, 250.];
+            assert!(paths[0].encloses(middle, 0.01), "the overlap stays filled: {tool:?}");
+        }
+        invoke(&mut s, CommandId::Undo);
+        s.frame(5_000_000_000, 5_000_000_000).unwrap();
+    }
+}
+
+#[test]
+fn only_translucent_copies_that_overlap_become_one_shape() {
+    use layer_core::{SymmetryMode::{Mirror, Rotate}, authored::vector::*};
+    let center = Point { x: 200., y: 200. };
+    let line = |points: &[[f64; 2]], width| {
+        let paint = Paint::color(layer_core::color::RgbColor::new(Default::default(), [0., 0., 0., 0.5]).unwrap());
+        let stroke = Stroke { cap: Cap::Round, join: Join::Round, ..Stroke::new(paint, width) };
+        let anchors: Vec<_> = points.iter().map(|p| Anchor::new([200. + p[0], 200. + p[1]], [0.; 2], [0.; 2], AnchorKind::CORNER)).collect();
+        PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])))
+    };
+    let hook: &[[f64; 2]] = &[[-60., -20.], [40., -20.], [40., -60.]];
+    for (points, width, mode, sections, expected) in [
+        (hook, 8., Rotate, 2, vec![1, 1]),
+        (hook, 44., Rotate, 2, vec![2]),
+        (&[[-60., 30.], [-4., 30.]], 6., Mirror, 2, vec![1, 1]),
+        (&[[-60., 30.], [-4., 30.]], 9., Mirror, 2, vec![2]),
+        (&[[-60., 30.], [10., 30.]], 6., Mirror, 4, vec![2, 2]),
+        (&[[-60., 30.], [-60., -10.]], 6., Mirror, 4, vec![2, 2]),
+        (&[[-60., 30.], [-60., -10.], [10., -10.]], 6., Mirror, 4, vec![4]),
+        (&[[-60., 0.], [-60., -80.]], 6., Rotate, 4, vec![1; 4]),
+        (&[[-60., 0.], [-60., -80.], [-80., -80.], [90., -80.]], 6., Rotate, 4, vec![4]),
+    ] {
+        let guide = layer_core::Symmetry { center, axis: Point { x: 0., y: 1. }, mode, sections };
+        let paths = crate::session::figures::drawn_paths(&line(points, width), Some(guide)).unwrap();
+        let joined: Vec<_> = paths.iter().map(|path| path.geometry.subpaths().len()).collect();
+        assert_eq!(joined, expected, "{points:?} {width} px wide, {mode:?} {sections}");
+        let ids: std::collections::BTreeSet<_> = paths.iter().map(|path| path.id).collect();
+        assert_eq!(ids.len(), paths.len());
+    }
+}
+
+#[test]
+fn a_line_held_into_a_shape_and_its_edit_change_every_copy() {
+    use layer_core::authored::vector::ShapeKind;
+    let (mut s, target, guide) = mirrored_vector_page();
+    let x = f64::from(guide.center.x);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    let around = |i: u64| { let a = std::f64::consts::TAU * i as f64 / 48. * 0.98; [x - 300. + 130. * a.cos(), 340. + 120. * a.sin()] };
+    let at = |s: &mut UiSession<Recorder>, i: u64, phase, time: u64| {
+        let mut e = event(s, i + 1, phase, 0.7);
+        (e.timestamp_ns, e.surface_position) = (time, surface_at(s, around(i.min(47))));
+        s.pen(e);
+        s.frame(time, time).unwrap();
+    };
+    for i in 0..48 { at(&mut s, i, if i == 0 { PenPhase::Down } else { PenPhase::Move }, 1_000_000_000 + i * 10_000_000); }
+    s.frame(2_500_000_000, 2_500_000_000).unwrap();
+    at(&mut s, 48, PenPhase::Up, 2_600_000_000);
+    let kinds = |s: &UiSession<Recorder>| vector_paths_on(s, target).iter().map(|path| path.shape.as_deref().map(|shape| shape.kind)).collect::<Vec<_>>();
+    assert_eq!(kinds(&s), [Some(ShapeKind::Ellipse); 2]);
+    hulls_mirror(&vector_paths_on(&s, target), guide);
+    let round = vector_paths_on(&s, target);
+    s.choose_snapped_shape(1).unwrap();
+    let oval = vector_paths_on(&s, target);
+    assert!(oval.iter().zip(&round).all(|(after, before)| after.id == before.id && after.geometry != before.geometry));
+    hulls_mirror(&oval, guide);
+}
+
+#[test]
+fn the_eraser_reaches_vector_paths_on_both_sides() {
+    let (mut s, target, guide) = mirrored_vector_page();
+    let x = f64::from(guide.center.x);
+    let posts = [x - 200., x + 200.];
+    put_paths(&mut s, target, posts.iter().zip(1..).map(|(&x, id)| straight(id, &[[x, 100.], [x, 500.]], false)).collect());
+    let checkpoint = s.engine.checkpoint();
+    invoke(&mut s, CommandId::Eraser);
+    s.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+    for (mode, left) in [(CommandId::EraseTouchedPart, 4), (CommandId::EraseWholePaths, 0)] {
+        invoke(&mut s, mode);
+        page_drag(&mut s, 10, &[[x - 240., 300.], [x - 200., 300.], [x - 160., 300.]]);
+        assert_eq!(vector_paths_on(&s, target).len(), left, "{mode:?}");
+        invoke(&mut s, CommandId::Undo);
+        s.frame(5_000_000_000, 5_000_000_000).unwrap();
+        assert_eq!(s.engine.checkpoint(), checkpoint, "{mode:?} is one undo step");
+    }
+}
+
+#[test]
+fn a_fill_on_a_vector_layer_fills_every_copy() {
+    use layer_core::authored::vector::PaintEntry;
+    let (mut s, target, guide) = mirrored_vector_page();
+    let x = f64::from(guide.center.x);
+    let sides = [[x - 200., 200.], [x + 200., 200.], [x - 200., 400.], [x + 200., 400.], [x, 600.]].into_iter().flat_map(|[x, y]| {
+        [[[x - 50., y - 50.], [x + 50., y - 50.]], [[x + 50., y - 50.], [x + 50., y + 50.]], [[x + 50., y + 50.], [x - 50., y + 50.]], [[x - 50., y + 50.], [x - 50., y - 50.]]]
+    }).zip(1..).map(|(side, id)| straight(id, &side, false)).collect();
+    put_paths(&mut s, target, sides);
+    let checkpoint = s.engine.checkpoint();
+    let fills = |s: &UiSession<Recorder>| vector_paths_on(s, target).iter().flat_map(|path| path.style.entries.iter())
+        .filter_map(|entry| match entry { PaintEntry::Fill(fill) => Some(fill.paint.rgb().unwrap().rgba), _ => None }).collect::<Vec<_>>();
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Editing } }).unwrap();
+    for (points, filled) in [(vec![[x - 200., 200.]; 2], 2), (vec![[x - 200., 200.], [x - 200., 300.], [x - 200., 400.]], 4), (vec![[x - 10., 600.]; 2], 1)] {
+        page_drag(&mut s, 10, &points);
+        assert_eq!(fills(&s).len(), filled, "{points:?}");
+        invoke(&mut s, CommandId::Undo);
+        s.frame(5_000_000_000, 5_000_000_000).unwrap();
+        assert_eq!(s.engine.checkpoint(), checkpoint, "one undo step");
+    }
+    page_drag(&mut s, 10, &[[x - 200., 200.]; 2]);
+    s.dispatch(UiAction::SetColor { rgba: [0.9, 0.1, 0.2, 1.] }).unwrap();
+    page_drag(&mut s, 20, &[[x + 200., 200.]; 2]);
+    assert!(fills(&s).len() == 2 && fills(&s).iter().all(|color| color[0] > 0.8), "a tap on one side recolors both: {:?}", fills(&s));
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::EncloseFill { source: RegionSource::Editing } }).unwrap();
+    page_drag(&mut s, 30, &[[x - 280., 320.], [x - 120., 320.], [x - 120., 480.], [x - 280., 480.], [x - 280., 330.]]);
+    s.frame(6_000_000_000, 6_000_000_000).unwrap();
+    assert_eq!(fills(&s).len(), 4, "{:?}", s.state.notice);
+}
+
+fn trace_boxes(s: &mut UiSession<Recorder>, boxes: &[[u32; 4]]) {
+    let size = s.engine.document().composition().size;
+    let mut pixels = vec![0u8; (size[0].next_multiple_of(4) * size[1]) as usize];
+    for &[left, top, right, bottom] in boxes {
+        for y in top..bottom { for x in left..right { pixels[(y * size[0].next_multiple_of(4) + x) as usize] = 255; } }
+    }
+    let words: Vec<u32> = pixels.as_chunks::<4>().0.iter().map(|bytes| u32::from_le_bytes(*bytes)).collect();
+    let request_id = s.renderer_mut().region_requests.last().unwrap().request_id;
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult { next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
+        placement: layer_core::Affine::IDENTITY, request_id, pixels: Arc::new(layer_core::SelectionPixels::bytes(size, [0, 0, size[0], size[1]], words).unwrap()) });
+    s.frame(2_000_000_000, 2_000_000_000).unwrap();
+    finish_vector_trace(s);
+}
+
+type TracePage = (UiSession<Recorder>, OccurrenceHandle, [[f64; 2]; 2], [[u32; 4]; 2]);
+fn mirrored_trace_page() -> TracePage {
+    let (mut s, target) = raster_reference_vector_target(Platform::Gtk);
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let x = selected_symmetry(&s).center.x;
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Reference } }).unwrap();
+    let boxes = [[x as u32 - 120, 100, x as u32 - 40, 160], [x as u32 + 40, 100, x as u32 + 120, 160]];
+    (s, target, [[f64::from(x) - 80., 130.], [f64::from(x) + 80., 130.]], boxes)
+}
+
+#[test]
+fn a_traced_fill_keeps_each_mirrored_area_its_own_shape() {
+    let (mut s, target, points, boxes) = mirrored_trace_page();
+    let checkpoint = s.engine.checkpoint();
+    page_drag(&mut s, 200, &[points[0]; 2]);
+    trace_boxes(&mut s, &boxes);
+    let paths = vector_paths_on(&s, target);
+    assert_eq!(paths.len(), 2);
+    for (path, enclosed) in paths.iter().zip([[true, false], [false, true]]) { assert_eq!(points.map(|p| path.encloses(p, 0.01)), enclosed); }
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+    invoke(&mut s, CommandId::EncloseFill);
+    invoke(&mut s, CommandId::SelectionReference);
+    let [left, top, right, bottom] = boxes[0].map(f64::from);
+    page_drag(&mut s, 300, &[[left - 20., top - 20.], [right + 20., top - 20.], [right + 20., bottom + 20.], [left - 20., bottom + 20.]]);
+    trace_boxes(&mut s, &boxes);
+    assert_eq!(vector_paths_on(&s, target).len(), 2, "enclosed areas are separate too");
+}
+
+#[test]
+fn one_tap_recolors_a_shape_and_traces_its_empty_twin() {
+    use layer_core::authored::vector::{Fill, Paint, PaintEntry, Style};
+    for tapped in [0, 1] {
+        let (mut s, target, points, boxes) = mirrored_trace_page();
+        let [left, top, right, bottom] = boxes[0].map(f64::from);
+        let mut filled = straight(1, &[[left, top], [right, top], [right, bottom], [left, bottom]], true);
+        filled.style = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None })]));
+        put_paths(&mut s, target, vec![filled]);
+        let original = vector_paths_on(&s, target);
+        let checkpoint = s.engine.checkpoint();
+        s.dispatch(UiAction::SetColor { rgba: [0.9, 0.1, 0.2, 1.] }).unwrap();
+        page_drag(&mut s, 200, &[points[tapped]; 2]);
+        trace_boxes(&mut s, &boxes[1..]);
+        let paths = vector_paths_on(&s, target);
+        assert_eq!(paths.len(), 2, "tapped side {tapped}");
+        assert!(points.iter().all(|p| paths.iter().any(|path| path.encloses(*p, 0.01))));
+        assert!(paths.iter().all(|path| matches!(&path.style.entries[..], [PaintEntry::Fill(fill)] if fill.paint.rgb().unwrap().rgba[0] > 0.8)));
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!((s.engine.checkpoint(), vector_paths_on(&s, target)), (checkpoint, original), "one undo step");
+    }
+}
+
+#[test]
+fn a_tap_keeps_the_symmetry_it_started_with() {
+    for tool in [LayerCanvasTool::Region { fill: false, source: RegionSource::Visible }, LayerCanvasTool::Region { fill: true, source: RegionSource::Visible }] {
+        for vector in [false, true] {
+            for snapped in [false, true] {
+                let mut s = page_session();
+                if vector { layer(&mut s, LayerAction::NewVector); }
+                pick_ruler(&mut s, RulerKind::Symmetry);
+                s.layer_action(LayerAction::Tool { tool }).unwrap();
+                s.rulers.snapping = snapped;
+                pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);
+                s.rulers.snapping = !snapped;
+                pen_at(&mut s, 11, PenPhase::Up, [100., 100.]);
+                s.frame(300_000_000, 300_000_000).unwrap();
+                let taps = s.renderer_mut().region_requests.last().unwrap().trail.as_ref().map_or(1, |trail| trail.segments.len());
+                assert_eq!(taps, if snapped { 2 } else { 1 }, "{tool:?} on a vector layer: {vector}");
+            }
+        }
+    }
+}
+
+#[test]
+fn opening_a_gap_on_one_side_keeps_the_twin_in_the_same_step() {
+    let (mut s, target) = vector_gap_fill_session(Platform::Gtk, &[[100., 100.]], false);
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    let x = f64::from(selected_symmetry(&s).center.x);
+    let mut lines = vector_paths_on(&s, target);
+    lines.push(straight(20, &[[20., 20.], [x - 20., 20.], [x - 20., 380.], [20., 380.]], true));
+    let twins: Vec<_> = lines.iter().zip(30..).map(|(line, id)| straight(id, &line.geometry.subpaths()[0].anchors().map(|a| [2. * x - a.point()[0], a.point()[1]]).collect::<Vec<_>>(), line.geometry.subpaths()[0].closed)).collect();
+    lines.extend(twins);
+    put_paths(&mut s, target, lines.clone());
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Editing } }).unwrap();
+    let mut editing = s.editing_state();
+    editing.region_gap_reach = Some(48);
+    s.restore_editing(editing).unwrap();
+    let checkpoint = s.engine.checkpoint();
+    page_drag(&mut s, 10, &[[200., 200.]; 2]);
+    let fills = |s: &UiSession<Recorder>| vector_paths_on(s, target).into_iter().filter(|path| path.style.strokes().next().is_none()).collect::<Vec<_>>();
+    let before = fills(&s);
+    assert_eq!(before.len(), 2);
+    assert_eq!(s.state.fill_gesture.as_ref().unwrap().seals.len(), 2, "both sides show their closed gap");
+    for (first, gap, opened) in [(20, [200., 100.], [true, false]), (30, [2. * x - 200., 100.], [true, true])] {
+        page_drag(&mut s, first, &[gap; 2]);
+        let after = fills(&s);
+        assert_eq!(after.len(), 2);
+        let reaches = |p: [f64; 2]| after.iter().any(|path| path.encloses(p, 0.01));
+        assert_eq!([reaches([40., 40.]), reaches([2. * x - 40., 40.])], opened);
+        assert!(reaches([200., 200.]) && reaches([2. * x - 200., 200.]));
+    }
+    invoke(&mut s, CommandId::Undo);
+    s.frame(5_000_000_000, 5_000_000_000).unwrap();
+    assert_eq!((s.engine.checkpoint(), vector_paths_on(&s, target).len()), (checkpoint, lines.len()), "one undo step");
+}
+
+#[test]
+fn selection_tools_mirror_what_they_select() {
+    let area = [[60., 60.], [160., 60.], [160., 140.], [60., 140.], [60., 62.]];
+    for command in [CommandId::RectangleSelect, CommandId::EllipseSelect, CommandId::Lasso, CommandId::PolygonSelect, CommandId::SelectionBrush, CommandId::QuickMask] {
+        for mirrored in [true, false] {
+            let mut s = page_session();
+            pick_ruler(&mut s, RulerKind::Symmetry);
+            let guide = selected_symmetry(&s);
+            invoke(&mut s, command);
+            s.rulers.snapping = mirrored;
+            assert_eq!(s.working_symmetry(), mirrored.then_some(guide), "{command:?}");
+            if command == CommandId::PolygonSelect {
+                for (i, at) in area[..4].iter().enumerate() { page_drag(&mut s, 10 + 5 * i as u64, &[*at; 2]); }
+                invoke(&mut s, CommandId::CompleteSelection);
+                s.frame(1_000_000_000, 1_000_000_000).unwrap();
+            } else {
+                page_drag(&mut s, 10, if command == CommandId::RectangleSelect || command == CommandId::EllipseSelect { &area[..3] } else { &area });
+            }
+            let backend = s.engine.backend();
+            let twin = |p: Point| Point { x: 2. * guide.center.x - p.x, y: p.y };
+            let near = |a: Point, b: Point| (a.x - b.x).hypot(a.y - b.y) < 0.1;
+            let both = if let Some(update) = backend.selection_updates.last() {
+                let spots: Vec<Point> = update.dabs.iter().map(|dab| dab.center).collect();
+                spots.iter().all(|&p| spots.iter().any(|&q| near(twin(p), q)))
+            } else if let Some(request) = backend.region_requests.last() {
+                let layer_render::RegionSource::Selection(selection) = &request.source else { panic!("{command:?}") };
+                [110., 2. * guide.center.x - 110.].iter().all(|&x| selection.coverage_at(Point { x, y: 100. }) == 1.)
+            } else {
+                let selection = s.engine.document().working.selection.as_ref().unwrap();
+                selection.coverage_at(Point { x: 110., y: 100. }) == 1. && selection.coverage_at(twin(Point { x: 110., y: 100. })) == 1.
+            };
+            assert_eq!(both, mirrored, "{command:?}");
+        }
+    }
 }

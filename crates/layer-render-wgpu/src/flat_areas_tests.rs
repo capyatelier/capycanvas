@@ -15,7 +15,7 @@ pub(crate) fn frame(r:&mut WgpuRasterizer,document:&Document,extent:[u32;2]) {
 }
 pub(crate) fn receive(r:&mut WgpuRasterizer,document:&Document)->RasterRevision {receive_source(r,RegionSource::Source(target(document)),false)}
 fn receive_source(r:&mut WgpuRasterizer,source:RegionSource,close_gaps:bool)->RasterRevision {
-    let request=RegionRequest {request_id:83,source,position:[0,0],tolerance:0.1,
+    let request=RegionRequest {trail:None,request_id:83,source,position:[0,0],tolerance:0.1,
         contiguous:false,selection:None,limit:None,enclosure:None,reference_count:None,paper:None,fill:None,fill_areas:Some(layer_core::FillAreas::TransparentOrWhite),
         colour_mode:Default::default(),refinement:RegionRefinement {close_gaps,edges:RegionEdges::LineMiddle,smooth_edges:false}};
     assert!(r.request_region(RegionTask::FlatAreas(request)).unwrap());
@@ -84,7 +84,7 @@ fn connected_word_runs_match_cpu_flood_across_window_and_canvas_edges() {
         let document=source(extent,|x,y|ink[(y*1900+x)as usize]);frame(&mut r,&document,extent);
         for position in seeds {
             assert!(!ink[(position[1]*1900+position[0])as usize],"plane={plane} seed={position:?} is ink");
-            let result=crate::test_support::receive_request(&mut r,RegionRequest {request_id:plane as u64,source:RegionSource::Source(target(&document)),position,
+            let result=crate::test_support::receive_request(&mut r,RegionRequest {trail:None,request_id:plane as u64,source:RegionSource::Source(target(&document)),position,
                 tolerance:0.,contiguous:true,selection:None,limit:None,enclosure:None,reference_count:None,paper:None,fill:None,fill_areas:None,colour_mode:Default::default(),
                 refinement:RegionRefinement {close_gaps:false,edges:RegionEdges::Exact,smooth_edges:false}});
             let selected=labels[(position[1]*1900+position[0])as usize];
@@ -111,7 +111,7 @@ fn a_flat_areas_piece_in_flight_asks_for_no_frame_until_its_submission_completes
     let document=source(extent,|x,y|border([12,12,117,85],x,y));
     let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();frame(&mut r,&document,extent);
     drop(receive(&mut r,&document));
-    let request=RegionRequest {request_id:84,source:RegionSource::Source(target(&document)),position:[0,0],tolerance:0.1,
+    let request=RegionRequest {trail:None,request_id:84,source:RegionSource::Source(target(&document)),position:[0,0],tolerance:0.1,
         contiguous:false,selection:None,limit:None,enclosure:None,reference_count:None,paper:None,fill:None,fill_areas:Some(layer_core::FillAreas::TransparentOrWhite),
         colour_mode:Default::default(),refinement:RegionRefinement {close_gaps:false,edges:RegionEdges::LineMiddle,smooth_edges:false}};
     assert!(r.request_region(RegionTask::FlatAreas(request)).unwrap());

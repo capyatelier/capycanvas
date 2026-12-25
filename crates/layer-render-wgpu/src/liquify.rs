@@ -294,7 +294,7 @@ pub(super) struct Pipelines {
     color_layout: crate::bindings::Layout,
     map_sources: [crate::bindings::Layout; 2],
     color_sources: [crate::bindings::Layout; 2],
-    update: [Deferred<wgpu::ComputePipeline>; 16],
+    update: [Deferred<wgpu::ComputePipeline>; 32],
     pub reconstruct: [Deferred<wgpu::ComputePipeline>; 2],
     pub mips: display_mips::Pipelines,
 }
@@ -315,10 +315,10 @@ fn source_bindings(integer: bool, count: usize) -> String {
     source
 }
 
-fn map_shader(mode: u32, analytic: bool) -> String {
-    let source = compose_wgsl(&[&format!("const LIQUIFY_MODE: u32 = {mode}u;\nconst LIQUIFY_ANALYTIC: bool = {analytic};"),
+fn map_shader(mode: u32, analytic: bool, copies: bool) -> String {
+    let source = compose_wgsl(&[&format!("const LIQUIFY_MODE: u32 = {mode}u;\nconst LIQUIFY_ANALYTIC: bool = {analytic};\nconst LIQUIFY_COPIES: bool = {copies};"),
         include_str!("brush_types.wgsl"), include_str!("brush_textures.wgsl"),
-        include_str!("liquify_update.wgsl"), include_str!("liquify_map.wgsl"), &source_bindings(true, map_bindings(mode)),
+        include_str!("symmetry.wgsl"), include_str!("liquify_update.wgsl"), include_str!("liquify_map.wgsl"), &source_bindings(true, map_bindings(mode)),
         &dry_material::coverage_source(0),
         if analytic { include_str!("selection_absent.wgsl") } else { include_str!("selection_clip.wgsl") }]);
     let source = dry_material::specialize_contact(source, 0).into_owned();
@@ -354,7 +354,7 @@ pub(super) fn color_shader(device: &PipelineDevice, count: usize) -> String {
 impl Pipelines {
     pub fn update(&self, style: &layer_render::DabStyle) -> &Deferred<wgpu::ComputePipeline> {
         let analytic = matches!(style.tip, BrushTip::AnalyticEllipse) && style.grain.is_none() && style.selection.is_none();
-        &self.update[liquify_mode_code(style.deform.mode) as usize * 2 + usize::from(analytic)]
+        &self.update[liquify_mode_code(style.deform.mode) as usize * 4 + usize::from(analytic) * 2 + usize::from(style.symmetry.is_some())]
     }
     pub fn reconstruct_for(&self, extent: [u32; 2]) -> &Deferred<wgpu::ComputePipeline> {
         &self.reconstruct[usize::from(Layout::of(extent).whole)]
@@ -400,8 +400,8 @@ impl Pipelines {
             let source = Deferred::wgsl(&r.device, label, code);
             Deferred::compute(&r.device, label, &layout, &source, entry)
         };
-        let update = std::array::from_fn(|i| make("liquify compose coordinates", &map_layout, &map_sources[usize::from(map_bindings(i as u32 / 2) == 12)],
-            map_shader(i as u32 / 2, i % 2 == 1), "update_map", true));
+        let update = std::array::from_fn(|i| make("liquify compose coordinates", &map_layout, &map_sources[usize::from(map_bindings(i as u32 / 4) == 12)],
+            map_shader(i as u32 / 4, i / 2 % 2 == 1, i % 2 == 1), "update_map", true));
         let reconstruct = std::array::from_fn(|i| make("liquify reconstruct original", &color_layout, &color_sources[i],
             color_shader(&r.device, [ORIGINAL_BINDINGS, WHOLE_BINDINGS][i]), "reconstruct", false));
         Self { map_layout, color_layout, map_sources, color_sources, update, reconstruct,

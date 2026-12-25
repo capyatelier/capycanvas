@@ -92,6 +92,7 @@ command-snap-rulers = 안내선에 스냅
 command-delete-ruler = 안내선 삭제
 command-pause-ruler = 안내선 일시 중지
 command-center-ruler = 페이지 가운데로
+command-new-symmetry-ruler = 새 대칭 안내선
 command-auto-select = 자동 선택
 command-fill = 채우기
 command-undo = 실행 취소

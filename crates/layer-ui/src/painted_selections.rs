@@ -180,6 +180,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.camera.input_transform(),
                 PressureCurve::default(),
                 None,
+                None,
             ),
             before: None,
             chunks: VecDeque::from([(Vec::new(), Some(Arc::new(area)))]),
@@ -231,6 +232,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.selection_paint_brush(),
                 self.state.camera.input_transform(),
                 self.engine.configured_pressure_curve().clone(),
+                None,
                 None,
             )
             .cursor(event)
@@ -354,6 +356,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .logical_viewport
                         .map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]),
                 ),
+                self.working_symmetry(),
             );
             let paint=unfilled.then(||self.capture_enclosure_paint());
             self.painted_selections.gestures.push_back(Gesture {
@@ -448,6 +451,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             let layer_render::RegionOutput::Mask(result)=result else{return Err("Unexpected mask region capture".into());};
             if result.request_id != job.request.request_id {
                 return Err("Unexpected mask region capture".into());
+            }
+            if let Some(next) = result.next {
+                job.request.continue_at(next);
+                job.started = false;
+                return Ok(0);
             }
             let selection = Selection::pixels(result.pixels)
                 .transformed(job.basis)
