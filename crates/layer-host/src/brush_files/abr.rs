@@ -8,7 +8,8 @@ use layer_core::paper::paper_id_from_asset;
 use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
-    BrushTip, DefaultBrushPreset, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, SCATTER_DYNAMIC_DIAMETERS,
+    BrushTip, DefaultBrushPreset, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, MAX_SECOND_TIP_COUNT, SCATTER_DYNAMIC_DIAMETERS,
+    SecondTipMode,
 };
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
@@ -247,6 +248,43 @@ pub(super) fn pattern_to_gray(p: &PsdPattern) -> Option<(u32, u32, Vec<u8>)> {
     Some((dw, dh, pixels))
 }
 
+fn sampled_tip(
+    sample: &AbrSample, (flip_x, flip_y): (bool, bool),
+    cache: &mut HashMap<(String, bool, bool), (String, bool)>,
+    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    budget: &mut BrushJobBudget,
+) -> Result<(String, bool), BrushImportRefusal> {
+    let key = (sample.id.clone(), flip_x, flip_y);
+    if let Some(hit) = cache.get(&key) { return Ok(hit.clone()); }
+    let stored = store_tip_asset(sample.width, sample.height, &sample_to_u8(sample, flip_x, flip_y), assets, budget)?;
+    cache.insert(key, stored.clone());
+    Ok(stored)
+}
+
+fn second_tip_mode(code: &str) -> Option<SecondTipMode> {
+    match code {
+        "Mltp" | "multiply" => Some(SecondTipMode::Multiply),
+        "linearHeight" => Some(SecondTipMode::LinearHeight),
+        _ => None,
+    }
+}
+
+fn second_tip_settings(dual: &Descriptor, second: &Descriptor, size: f32) -> Vec<(String, f32)> {
+    let mut settings = vec![
+        ("second_size", desc_num(second, "Dmtr").map_or(1.0, |v| v as f32 / size).clamp(0.05, 4.0)),
+        ("second_spacing", desc_pct(second, "Spcn").unwrap_or(0.25).clamp(0.005, 10.0)),
+        ("second_roundness", desc_pct(second, "Rndn").unwrap_or(1.0).clamp(0.02, 1.0)),
+        ("second_angle", normalize_angle_radians(-(desc_num(second, "Angl").unwrap_or(0.0) as f32).to_radians())),
+        ("second_count", desc_num(dual, "Cnt ").map_or(1.0, |v| v.round().clamp(1.0, f64::from(MAX_SECOND_TIP_COUNT)) as f32)),
+    ];
+    if desc_bool(dual, "useScatter") == Some(true) {
+        let reach = desc_obj(dual, "scatterDynamics").and_then(|v| desc_pct(v, "jitter")).unwrap_or(0.0).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS);
+        settings.push(("second_scatter_across", reach));
+        if desc_bool(dual, "bothAxes") == Some(true) { settings.push(("second_scatter_along", reach)); }
+    }
+    settings.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
+}
+
 fn falling_curve(end: f32) -> Vec<[f32; 2]> {
     if end >= 1.0 { return FALLING_CURVE.to_vec(); }
     vec![[0.0, 1.0], [end * 0.9, 0.1], [end, 0.0], [1.0, 0.0]]
@@ -349,15 +387,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let tip = if let Some(sid) = desc_text(brsh, "sampledData") {
                 if let Some((&k, &sample)) = samples_by_id.get_key_value(sid.as_str()) {
                     used_samples.insert(k);
-                    let cache_key = (sid.clone(), flip_x_static, flip_y_static);
-                    let (asset, ds) = if let Some(hit) = tip_cache.get(&cache_key) {
-                        hit.clone()
-                    } else {
-                        let pixels = sample_to_u8(sample, flip_x_static, flip_y_static);
-                        let stored = store_tip_asset(sample.width, sample.height, &pixels, &mut assets, budget)?;
-                        tip_cache.insert(cache_key, stored.clone());
-                        stored
-                    };
+                    let (asset, ds) = sampled_tip(sample, (flip_x_static, flip_y_static), &mut tip_cache, &mut assets, budget)?;
                     any_downsampled |= ds;
                     let diam = desc_num(brsh, "Dmtr").map(|v| v as f32).unwrap_or_else(|| sample.width.max(sample.height) as f32);
                     settings.insert("size".into(), diam.clamp(0.5, pixel_size_limit(brsh)));
@@ -494,9 +524,6 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     push_note(&mut notes, BrushImportNote::AbrColorPurityLeftOff);
                 }
             }
-            if desc_obj(preset, "dualBrush").and_then(|d| desc_bool(d, "useDualBrush")) == Some(true) {
-                push_note(&mut notes, BrushImportNote::AbrDualBrushFirstTipOnly);
-            }
             if desc_bool(preset, "Wtdg") == Some(true) {
                 push_note(&mut notes, BrushImportNote::AbrWetEdgesLeftOff);
             }
@@ -547,6 +574,25 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     }
                 }
             }
+            let mut second_tip = None;
+            if let Some(dual) = desc_obj(preset, "dualBrush").filter(|dual| desc_bool(dual, "useDualBrush") == Some(true)) {
+                let mode = desc_enum(dual, "BlnM").as_deref().and_then(second_tip_mode).filter(|_| !settings.contains_key("color_mixing"));
+                let second = mode.and_then(|mode| desc_obj(dual, "Brsh").map(|second| (mode, second)));
+                let tip = second.and_then(|(_, second)| {
+                    let Some(id) = desc_text(second, "sampledData") else { return Some(Ok((SavedBrushTip::Round, false))) };
+                    let flips = |key| desc_bool(second, key) == Some(true);
+                    let stored = sampled_tip(samples_by_id.get(id.as_str())?, (flips("flipX"), flips("flipY")), &mut tip_cache, &mut assets, budget);
+                    Some(stored.map(|(asset, ds)| (SavedBrushTip::Image { asset }, ds)))
+                }).transpose()?;
+                if let Some((mode, second)) = second && let Some((tip, ds)) = tip {
+                    any_downsampled |= ds;
+                    settings.insert("second_mode".into(), f32::from(mode as u8));
+                    settings.extend(second_tip_settings(dual, second, settings["size"]));
+                    second_tip = Some(tip);
+                } else {
+                    push_note(&mut notes, BrushImportNote::AbrDualBrushFirstTipOnly);
+                }
+            }
             let raw_name = desc_text(preset, "Nm  ").unwrap_or_default();
             let name = if raw_name.trim().is_empty() { format!("Brush {}", idx + 1) } else { raw_name.trim().to_string() };
             let set = abr.folders.get(idx).and_then(|path| ensure_folder_set(path, &mut manifest.sets, &mut sets_by_path));
@@ -559,7 +605,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set, settings, colors: BTreeMap::new(), curves,
-                tip: Some(tip), second_tip: None, texture, brush_type: None, options: None, meta: None,
+                tip: Some(tip), second_tip, texture, brush_type: None, options: None, meta: None,
             });
         }
         for (idx, sample) in abr.samples.iter().enumerate() {

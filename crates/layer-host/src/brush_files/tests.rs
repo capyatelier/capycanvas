@@ -232,6 +232,51 @@ fn photoshop_fades_keep_the_length_of_each_control() {
 }
 
 #[test]
+fn photoshop_dual_brushes_paint_through_their_second_tip() {
+    let dual = |mode: &str, second: Descriptor, both: bool| Value::Descriptor(
+        Descriptor::new("dualBrush")
+            .with("useDualBrush", Value::Boolean(true))
+            .with("BlnM", en("BlnM", mode))
+            .with("Brsh", Value::Descriptor(second.with("Dmtr", unit_f(b"#Pxl", 60.0)).with("Spcn", unit_f(b"#Prc", 40.0)).with("Rndn", unit_f(b"#Prc", 50.0)).with("Angl", unit_f(b"#Ang", 90.0))))
+            .with("useScatter", Value::Boolean(true))
+            .with("bothAxes", Value::Boolean(both))
+            .with("Cnt ", Value::Double(3.0))
+            .with("scatterDynamics", brvr(0, 150.0, 0.0)),
+    );
+    let sampled = |id: &str| Descriptor::new("sampledBrush").with("sampledData", txt(id));
+    let presets = [
+        photoshop_round("Masked").with("dualBrush", dual("Mltp", sampled("speckle"), false)),
+        photoshop_round("Washed").with("dualBrush", dual("linearHeight", Descriptor::new("computedBrush"), true)),
+        photoshop_round("Burnt").with("dualBrush", dual("CBrn", sampled("speckle"), false)),
+        photoshop_round("Lost").with("dualBrush", dual("Mltp", sampled("absent"), false)),
+        photoshop_round("Wet").with("dualBrush", dual("Mltp", sampled("speckle"), false))
+            .with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("wet", unit_f(b"#Prc", 50.0)))),
+    ];
+    let speckle = AbrSample { id: "speckle".into(), width: 16, height: 16, depth: 8, data: vec![90; 256] };
+    let read = |presets: &[Descriptor]| {
+        let abr = write_v6_folders(2, std::slice::from_ref(&speckle), &[], presets, &vec![vec![]; presets.len()], true).unwrap();
+        read_abr(&abr, "dual.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap()
+    };
+    let whole = read(&presets[..2]);
+    assert_eq!((whole.manifest.brushes.len(), &whole.notes[..]), (2, &[][..]));
+    for (brush, (mode, images, along)) in whole.manifest.brushes.iter().zip([(layer_core::SecondTipMode::Multiply, 1, 0.0), (layer_core::SecondTipMode::LinearHeight, 0, 1.5)]) {
+        let snapshot = brush.to_snapshot().unwrap();
+        let style = layer_render::DabStyle::for_brush(&snapshot, layer_core::StrokeTool::Brush);
+        let second = layer_render::stamp_second_field(&style, false).unwrap();
+        assert_eq!((second.mode, second.tip.assets().len(), second.strength), (mode, images, 1.0));
+        assert_eq!((second.size, second.spacing, second.roundness, second.count), (2.0, 0.4, 0.5, 3));
+        assert_eq!((second.scatter_across, second.scatter_along), (1.5, along));
+        assert!((second.angle + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+    for preset in &presets[2..] {
+        let first_only = read(std::slice::from_ref(preset));
+        assert_eq!(first_only.manifest.brushes[0].second_tip, None);
+        assert!(first_only.manifest.brushes[0].to_snapshot().unwrap().second_tip.is_none());
+        assert_eq!(first_only.notes, [BrushImportNote::AbrDualBrushFirstTipOnly]);
+    }
+}
+
+#[test]
 fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reader() {
     let tip_px = vec![220u8; 16 * 16];
     let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_px);

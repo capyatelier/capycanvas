@@ -12,13 +12,12 @@ apps, such as Krita's `.kpp` and `.bundle`, don't import.
 
 ## Brushes with two tips
 
-Capy can't import the two parts of a dual brush together. When the main brush
-imports, only that part is kept. A brush can still cycle through several images
-for one tip.
+Capy imports both parts of some Photoshop dual brushes. From the other apps, only
+the main brush is kept. A brush can still cycle through several images for one tip.
 
 | Source | Today | What import needs |
 | --- | --- | --- |
-| Photoshop Dual Brush | First tip only; reported when Dual Brush is on | Read the dual brush's own tip, size, spacing, scatter, count, flip and mode, and check each combination against a reference stroke. Try Mask for Multiply |
+| Photoshop Dual Brush | Multiply and Linear Height import as Mask and Wash, with the second tip's own image, size, spacing, angle, scatter and count. The other modes, and dual mixer brushes, keep the first tip only and are reported. Flip and a soft edge on a round second tip are lost | The other modes, and a check of each combination against a reference stroke |
 | Procreate dual brushes | First brush only; reported when the brush contains `Sub01/Brush.archive` | Map the second brush's shape, size, spacing, scatter, rotation and combine mode |
 | Clip Studio 2nd brush tip | **Silent.** Only the main brush imports | Read the second tip when `Variant.UseDualBrush` is on and map its settings and blend mode |
 
