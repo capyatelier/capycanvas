@@ -414,7 +414,8 @@ impl SavedBrushImages<'_> {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrushValues {
-    pub baseline: Option<BrushFields>,
+    #[serde(default)]
+    pub recipe: Option<layer_core::recipe::SavedRecipe>,
     #[serde(default)]
     pub generation: Option<u64>,
     pub overrides: BrushFields,
@@ -1959,11 +1960,9 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub curves: &'a CurveOverrides,
     pub default_curves: &'a CurveOverrides,
     pub tip_override: Option<&'a SavedBrushTip>,
-    pub default_tip: Option<&'a SavedBrushTip>,
     pub second_tip_override: Option<&'a SavedBrushTip>,
-    pub default_second_tip: Option<&'a SavedBrushTip>,
     pub texture_override: Option<&'a SavedBrushTexture>,
-    pub default_texture: Option<&'a SavedBrushTexture>,
+    pub default_texture: &'a SavedBrushTexture,
     pub default_brush_type: Option<BrushType>,
     pub tip_library: &'a [crate::paper_library::PaperEntry],
     pub paper_library: &'a [crate::paper_library::PaperEntry],
@@ -2502,10 +2501,8 @@ pub(crate) fn view(
         unused: pen_unused,
     };
     let tip_well = input.brush.is_stamp().then(|| {
-        let current = input.tip_override.cloned()
-            .or_else(|| input.default_tip.cloned())
-            .unwrap_or_else(|| SavedBrushTip::from_tip(&input.brush.tip));
-        let default_tip = input.default_tip.cloned().unwrap_or_else(|| SavedBrushTip::from_tip(&input.defaults.tip));
+        let current = input.tip_override.cloned().unwrap_or_else(|| SavedBrushTip::from_tip(&input.brush.tip));
+        let default_tip = SavedBrushTip::from_tip(&input.defaults.tip);
         tip_well_view(TipTarget::Primary, true, &current, &default_tip, tip_shapes(TipTarget::Primary, layer_core::SecondTipMode::Off), &input, localizer, &about, &command)
     });
     let second_mode = tool_settings::shown_second_tip_mode(input.base_preset, input.brush, input.stroke);
@@ -2520,10 +2517,8 @@ pub(crate) fn view(
             let tip = brush.second_tip.as_ref().map_or(layer_core::BrushTip::AnalyticEllipse, |second| second.tip.clone());
             SavedBrushTip::from_tip(&tool_settings::borrowed_second_tip(mode, &tip, &input.brush.tip).unwrap_or(tip))
         };
-        let current = input.second_tip_override.cloned()
-            .or_else(|| input.default_second_tip.cloned())
-            .unwrap_or_else(|| saved(input.brush));
-        let default_tip = input.default_second_tip.cloned().unwrap_or_else(|| saved(input.defaults));
+        let current = input.second_tip_override.cloned().unwrap_or_else(|| saved(input.brush));
+        let default_tip = saved(input.defaults);
         tip_well_view(TipTarget::Second, enabled, &current, &default_tip, tip_shapes(TipTarget::Second, mode), &input, localizer, &about, &command)
     });
     for (well, section) in [(&tip_well, BrushSettingsSection::Tip), (&second_tip_well, BrushSettingsSection::SecondTip)] {
@@ -2532,15 +2527,8 @@ pub(crate) fn view(
         }
     }
     let texture_well = if tool_settings::takes_texture(input.brush) {
-        let current_texture = input
-            .texture_override
-            .cloned()
-            .or_else(|| input.default_texture.cloned())
-            .unwrap_or_else(|| SavedBrushTexture::from_grain(input.brush.grain.as_ref()));
-        let default_texture = input
-            .default_texture
-            .cloned()
-            .unwrap_or_else(|| SavedBrushTexture::from_grain(input.defaults.grain.as_ref()));
+        let default_texture = input.default_texture.clone();
+        let current_texture = input.texture_override.unwrap_or(input.default_texture).clone();
         let texture_changed = current_texture != default_texture;
         let canvas_paper_label = localizer.text(MessageId::BRUSH_SETTINGS_TEXTURE_CANVAS_PAPER);
         let off_label = localizer.text(MessageId::RESOURCES_PAPER_NONE);

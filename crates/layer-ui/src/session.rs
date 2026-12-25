@@ -11619,7 +11619,7 @@ mod tests {
             uid: layer_core::PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
             name: "Backup Pencil".into(),
-            set: None,
+            set: None, recipe: None,
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),

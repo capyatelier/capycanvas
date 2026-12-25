@@ -9,7 +9,7 @@ use super::{
 use crate::paper::paper_id_from_asset;
 use crate::{
     AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSecondTip, BrushSensor, BrushSnapshot, BrushTarget,
-    BrushTip, BrushTipOrder, CurveEvaluator, RuleCurve, SecondColorSource, SecondTipMode, TaperClock, combine,
+    BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, SecondTipMode, TaperClock, combine, curve_value,
 };
 use std::f32::consts::TAU;
 
@@ -233,7 +233,7 @@ fn rule(m: &BrushMapping, target: &'static str, i: usize, fade_steps: u32) -> Op
     let effect = if m.input_min == m.input_max || by == Input::Stamp && fade_steps == 0 {
         Effect::Value(said(output(m, m.input_min)))
     } else {
-        let curve = match own_curve(m) { Some(curve) => Some(exact(curve)?), None => curve(&m.curve)? };
+        let curve = match own_curve(m).and_then(exact) { Some(curve) => Some(curve), None => curve(&m.curve)? };
         Effect::Driven(response(m.sensor, [m.input_min, m.input_max], curve)?, [low, high])
     };
     let id = format!("{i:02}-{}-{target}", by.id());
@@ -259,6 +259,42 @@ fn curve(curve: &BrushCurve) -> Option<Option<Curve>> {
     Some(Some(Curve { points: points.into_iter().map(|i| point(i).map(shortest)).collect(), straight: true }))
 }
 
+pub fn draw_curves<'a>(recipe: &mut Recipe, drawn: impl IntoIterator<Item = &'a [[f32; 2]]>) {
+    let places = BrushCurve::LINEAR.samples;
+    let drawn: Vec<_> = drawn.into_iter().map(|points| (places.map(|x| curve_value(points, x).clamp(0.0, 1.0)), points)).collect();
+    for rule in &mut recipe.main.rules {
+        let Effect::Driven(Response { curve: Some(curve), .. }, _) = &mut rule.effect else { continue };
+        if !curve.straight { continue; }
+        let line = RuleCurve::new(&curve.points.iter().map(|point| point.map(|v| v as f32)).collect::<Vec<_>>(), true);
+        let Some((_, points)) = drawn.iter().find(|(samples, _)| places.map(|x| line.sample(x)) == *samples) else { continue };
+        *curve = Curve { points: points.iter().map(|point| point.map(shortest)).collect(), straight: false };
+    }
+}
+
+pub struct RuleShape {
+    pub target: BrushTarget,
+    pub sensor: BrushSensor,
+    pub points: Vec<[f32; 2]>,
+    pub drawn: bool,
+}
+
+pub fn rule_shapes(recipe: &Recipe) -> impl Iterator<Item = RuleShape> {
+    recipe.main.rules.iter().filter_map(|rule| {
+        let Effect::Driven(response, out) = &rule.effect else { return None };
+        if (rule.target, response.by, &response.curve, out) == ("stamp_opacity", Input::Distance, &None, &[1.0, 0.0]) { return None; }
+        let target = table::setting_on(recipe.main.engine, rule.target)?.target?;
+        let points = response.curve.as_ref().map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], |curve| curve.points.iter().map(|point| point.map(|v| v as f32)).collect());
+        Some(RuleShape { target, sensor: response.by.sensor(), points, drawn: response.curve.as_ref().is_some_and(|curve| !curve.straight) })
+    })
+}
+
+pub fn pressure_curves(recipe: &Recipe) -> impl Iterator<Item = (ResponseChannel, Vec<[f32; 2]>)> {
+    recipe.main.curves.iter().filter_map(|(id, points)| {
+        let curve = CURVES.iter().find(|curve| curve.id == *id)?;
+        Some((curve.channel, points.iter().map(|point| point.map(|v| v as f32)).collect()))
+    })
+}
+
 fn said_by_laws(b: &mut BrushSnapshot, engine: Engine) -> Vec<Rule> {
     let mut said = Vec::new();
     for law in LAWS {
@@ -275,9 +311,8 @@ fn fall_off(b: &BrushSnapshot, left_out: &mut Vec<String>) -> Option<Rule> {
     let widths = Some(b.path.falloff_distance).filter(|widths| *widths > 0.0)?;
     let sizes = || b.mappings.iter().filter(|m| m.target == BrushTarget::Diameter);
     if sizes().next().is_some() { left_out.push("fall off by the size of each stamp".into()); }
-    let pressed = sizes().fold(b.diameter, |size, m| {
-        combine(size, output(m, if m.sensor == BrushSensor::Pressure { 1.0 } else { 0.0 }), m.combine)
-    });
+    let pressed = sizes().filter(|m| m.sensor == BrushSensor::Pressure).fold(b.diameter, |size, m| combine(size, output(m, 1.0), m.combine));
+    let pressed = pressed.clamp(b.bounds.minimum_size, b.bounds.maximum_size);
     let response = Response { by: Input::Distance, range: [0.0, shortest(widths * pressed / b.diameter)], curve: None };
     let effect = Effect::Driven(response, [1.0, 0.0]);
     Some(Rule { id: "fall-off".into(), target: "stamp_opacity", how: How::Multiply, effect, when: When::new(), scale: None })

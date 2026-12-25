@@ -24,12 +24,25 @@ const ID: &str = "0123456789abcdef0123456789abcdef";
 const SHARE: usize = 8;
 
 fn own_brush(base: DefaultBrushPreset, saved: Value) -> ToolMemory {
-    let mut own = json!({"base": base as u32, "name": "Own", "settings": {}});
+    let mut own = json!({"base": base as u32, "name": "Own", "uid": ID});
     own.as_object_mut().unwrap().extend(saved.as_object().unwrap().clone());
     let mut tools = ToolMemory::default();
     tools.brushes.insert(OWN, serde_json::from_value(own).unwrap());
     tools
 }
+
+fn changes(tools: &ToolMemory) -> BrushFields {
+    let ToolMemory { overrides, second_tips, .. } = tools;
+    BrushFields { settings: overrides.get(&OWN).cloned().unwrap_or_default(), second_tip: second_tips.get(&OWN).cloned(), ..Default::default() }
+}
+
+fn beta(tools: &ToolMemory) -> Result<BrushSnapshot, String> {
+    let own = &tools.brushes[&OWN];
+    let (_, [_, painted]) = own.as_the_beta_painted(&changes(tools))?;
+    Ok(settled(own.base, painted))
+}
+
+fn converted(tools: &ToolMemory) -> Result<OldBrush, String> { tools.brushes[&OWN].converted(OWN, &changes(tools)) }
 
 fn difference(place: &str, a: &Value, b: &Value) -> Option<String> {
     let none = &Value::Null;
@@ -80,9 +93,9 @@ fn saved_settings_make_the_same_brush_as_a_recipe() {
         for (n, id) in ids.iter().enumerate().skip(base as usize % SHARE).step_by(SHARE) {
             let value = [0.0, 1.0, 0.3, 2.0, 5.0][(n / SHARE + base as usize) % 5];
             let tools = own_brush(base, json!({"settings": {*id: value}}));
-            let Ok(before) = tools.brush(OWN) else { assert!(tools.old_brush(OWN, ID).is_err(), "{base:?} {id} {value}"); continue };
+            let Ok(before) = beta(&tools) else { assert!(converted(&tools).is_err(), "{base:?} {id} {value}"); continue };
             let before = BrushSnapshot { second_tip: before.second_tip.clone().filter(|second| second.strength > 0.0), ..before };
-            match tools.old_brush(OWN, ID) {
+            match converted(&tools) {
                 Err(why) => wrong.push(format!("{base:?} {id} {value} {why}")),
                 Ok(old) if old.left_out.iter().any(|what| beyond(what)) => {}
                 Ok(old) => {
@@ -141,11 +154,11 @@ fn a_second_tip_stays_if_the_beta_painted_it() {
         let settings: serde_json::Map<_, _> = saved.iter().map(|(id, value)| ((*id).into(), json!(value))).collect();
         let tip = if pictures.is_empty() { json!(crate::SavedBrushTip::Round) } else { image_tip(pictures) };
         let tools = unsaved(own_brush(*base, json!({"settings": settings, "second_tip": tip})), changed);
-        let old = tools.old_brush(OWN, ID).unwrap();
+        let old = converted(&tools).unwrap();
         let (second, color) = (old.recipe.second.as_ref(), old.recipe.main.tip.second_color.as_ref());
         let found = second.map(|second| (second.combine.id(), second.strength, second.part.tip.images.len())).or(color.map(|color| ("color", color.strength, 1)));
         assert_eq!(found, *expected, "{title}");
-        let painted = tools.brush(OWN).unwrap().active_second_tip().map(|second| second.strength).filter(|strength| *strength > 0.0);
+        let painted = beta(&tools).unwrap().active_second_tip().map(|second| second.strength).filter(|strength| *strength > 0.0);
         let unsaved_strength = changed.iter().find(|(id, _)| *id == "second_strength").map(|(_, strength)| *strength).or(old.woken.settings.get("second_strength").copied());
         assert_eq!(unsaved_strength.or(found.map(|(_, strength, _)| strength as f32)).filter(|strength| *strength > 0.0), painted, "{title}");
         assert_eq!(old.left_out, [""; 0], "{title}");
@@ -157,7 +170,7 @@ fn a_second_tip_stays_if_the_beta_painted_it() {
 fn a_second_brush_holds_every_value_a_second_tip_could_have() {
     for (mode, tip) in [1.0, 2.0].into_iter().flat_map(|mode| [(mode, image_tip(&["sweep", "tufts"])), (mode, json!(crate::SavedBrushTip::Round))]) {
         let mut tools = own_brush(DefaultBrushPreset::Paintbrush, json!({"settings": {"second_mode": mode}, "second_tip": tip}));
-        let brush = tools.brush(OWN).unwrap();
+        let brush = beta(&tools).unwrap();
         let controls = crate::tool_settings::controls(DefaultBrushPreset::Paintbrush as u32, &brush, &Localizer::shared(UiLanguage::English));
         let controls: Vec<_> = controls.into_iter().filter(|control| control.id.starts_with("second_") && control.id != "second_mode").collect();
         assert!(controls.len() > 8);
@@ -165,8 +178,8 @@ fn a_second_brush_holds_every_value_a_second_tip_could_have() {
             let settings = &mut tools.brushes.get_mut(&OWN).unwrap().settings;
             settings.extend(controls.iter().map(|control| (control.id.to_owned(), end(control) as f32)));
             settings.insert("second_strength".into(), 0.5);
-            let brush = tools.brush(OWN).unwrap().second_tip.unwrap();
-            let recipe = tools.old_brush(OWN, ID).unwrap().recipe;
+            let brush = beta(&tools).unwrap().second_tip.unwrap();
+            let recipe = converted(&tools).unwrap().recipe;
             assert_eq!(recipe::read(write(&recipe).as_bytes()), Reading::Recipe(Box::new(recipe.clone())));
             let compiled = compile(&recipe, &picture_asset).unwrap();
             let second = compiled.second.unwrap();
@@ -182,7 +195,7 @@ fn a_second_brush_holds_every_value_a_second_tip_could_have() {
 #[test]
 fn an_unsaved_change_never_makes_two_brushes_one() {
     let mask = |picture: &str| own_brush(DefaultBrushPreset::Paintbrush, json!({"settings": {"second_mode": 1.0, "second_strength": 0.0}, "second_tip": image_tip(&[picture])}));
-    let converted = |picture: &str, changed: &[(&str, f32)]| unsaved(mask(picture), changed).old_brush(OWN, ID).unwrap().recipe;
+    let converted = |picture: &str, changed: &[(&str, f32)]| converted(&unsaved(mask(picture), changed)).unwrap().recipe;
     assert_eq!(converted("sweep", &[]), converted("tufts", &[]));
     let [sweep, tufts] = ["sweep", "tufts"].map(|picture| converted(picture, &[("second_strength", 0.7)]));
     let image = |recipe: &Recipe| recipe.second.as_ref().unwrap().part.tip.images[0].image.clone();
@@ -207,15 +220,13 @@ fn unsaved_changes_paint_the_same_on_the_recipe() {
             let mut settings = || -> Vec<_> { (0..3).map(|_| (ids[pick(ids.len())], [0.0, 1.0, 0.3, 2.0, 5.0][pick(5)])).collect() };
             let (saved, changed) = (settings(), settings());
             let own: serde_json::Map<_, _> = saved.iter().map(|(id, value)| ((*id).into(), json!(value))).collect();
-            let tools = unsaved(own_brush(base, json!({"settings": own})), &changed);
-            let Ok(before) = tools.brush(OWN) else { continue };
+            let mut tools = unsaved(own_brush(base, json!({"settings": own})), &changed);
+            let Ok(before) = beta(&tools) else { continue };
             let title = format!("{base:?} {saved:?} then {changed:?}");
-            let old = tools.old_brush(OWN, ID).unwrap_or_else(|why| panic!("{title}: {why}"));
+            let old = converted(&tools).unwrap_or_else(|why| panic!("{title}: {why}"));
             if old.left_out.iter().any(|what| beyond(what)) { continue; }
-            let compiled = compile(&old.recipe, &picture_asset).unwrap().brush;
-            let changes = old.woken.under(&tools.values(OWN).overrides);
-            let now = ToolMemory::configured(base as u32, compiled, &changes.settings, None, &changes.colors, &changes.curves, None, changes.images(), None, None, RgbSpace::Srgb);
-            let what = difference("", &painted(base, &settled(base as u32, now.unwrap())), &painted(base, &before));
+            tools.wake(OWN);
+            let what = difference("", &painted(base, &tools.brush(OWN).unwrap()), &painted(base, &before));
             wrong.extend(what.map(|what| format!("{title} with {:?}: {what}", old.woken)));
         }
         wrong
@@ -255,12 +266,63 @@ fn every_other_saved_field_makes_the_same_brush_as_a_recipe() {
     for (base, saved) in cases {
         let title = format!("{base:?} {saved}");
         let tools = own_brush(base, saved);
-        let before = tools.brush(OWN).unwrap();
-        let old = tools.old_brush(OWN, ID).unwrap_or_else(|why| panic!("{title}: {why}"));
+        let before = beta(&tools).unwrap();
+        let old = converted(&tools).unwrap_or_else(|why| panic!("{title}: {why}"));
         assert_eq!(difference("", &painted(base, &compile(&old.recipe, &picture_asset).unwrap().brush), &painted(base, &before)), None, "{title}");
         assert_eq!(tools.brushes[&OWN].tip.is_some(), old.recipe.main.tip.images.iter().any(|image| [&a, &b].contains(&&image.image)), "{title}");
         assert_eq!(old.recipe.main.texture.is_some(), before.grain.is_some(), "{title}");
         let compiled = compile(&old.recipe, &picture_asset).unwrap().brush;
         assert_eq!((&compiled.tip, compiled.grain.as_ref().map(|grain| &grain.texture)), (&before.tip, before.grain.as_ref().map(|grain| &grain.texture)), "{title}");
+    }
+}
+
+#[test]
+fn the_beta_library_paints_as_it_did() {
+    let file = |name: &str| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-host/tests/compat/1.2.0-beta").join(name)).unwrap();
+    let library = crate::EditingState::restore(&file("library.json"), &Localizer::shared(UiLanguage::English)).tools;
+    let brushes: BTreeMap<u32, BTreeMap<String, BTreeMap<String, Value>>> = serde_json::from_str(&file("painted.json")).unwrap();
+    assert_eq!(brushes.len(), library.brushes.len() + 2);
+    let mut other = Vec::new();
+    for (id, looks) in brushes {
+        let base = library.base(id).unwrap();
+        for (look, changes) in looks {
+            let mut tools = library.clone();
+            if look == "saved" { tools.clear_brush_overrides(id); }
+            let mut then = serde_json::to_value(frozen(base, false).unwrap()).unwrap();
+            for (place, value) in changes {
+                let (parent, member) = place.rsplit_once('/').unwrap();
+                match then.pointer_mut(parent).unwrap() {
+                    Value::Array(items) => items[member.parse::<usize>().unwrap()] = value,
+                    Value::Object(members) if value.is_null() => { members.remove(member); }
+                    parent => parent[member] = value,
+                }
+            }
+            let then: BrushSnapshot = serde_json::from_value(then).unwrap();
+            let now = tools.brush(id).unwrap();
+            let name = library.brushes.get(&id).map_or("a built-in brush", |own| &own.name);
+            other.extend(difference("", &painted(base, &now), &painted(base, &then)).map(|what| format!("{name} {look}: {what}")));
+        }
+    }
+    assert!(other.is_empty(), "{other:#?}");
+}
+
+#[test]
+fn a_rule_keeps_its_condition_through_unsaved_and_saved_changes() {
+    const TURN: &str = "angle@stroke_random";
+    let old = own_brush(DefaultBrushPreset::BandedInk, json!({}));
+    let mut copied = ToolMemory::default();
+    let copy = copied.duplicate(DefaultBrushPreset::BandedInk as u32, &Localizer::shared(UiLanguage::English)).unwrap();
+    for (mut tools, id) in [(old, OWN), (copied, copy)] {
+        let saved = |tools: &ToolMemory| tools.look(id).unwrap().saved.read("").unwrap().main.rules;
+        let before = saved(&tools);
+        let turn = before.iter().position(|rule| rule.target == "angle" && !rule.when.is_empty()).unwrap();
+        tools.overrides.insert(id, BTreeMap::from([(TURN.into(), 0.5)]));
+        assert_eq!(tools.brushes[&id].converted(id, &BrushFields { settings: tools.overrides[&id].clone(), ..Default::default() }).unwrap().woken, BrushFields::default());
+        tools.update_default(id).unwrap();
+        let mut after = saved(&tools);
+        assert_ne!(after[turn].effect, before[turn].effect);
+        after[turn].effect = before[turn].effect.clone();
+        assert_eq!(after, before, "only the amount of the rule changed");
+        assert_eq!(value(&tools.brush(id).unwrap(), TURN), Some(0.5));
     }
 }

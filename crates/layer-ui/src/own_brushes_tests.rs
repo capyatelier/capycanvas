@@ -6,6 +6,19 @@ fn spacing<R: CanvasRenderer>(s: &UiSession<R>) -> f32 {
     tool_settings::value(s.engine.configured_brush(), "spacing").unwrap()
 }
 
+fn as_recipe(brush: &layer_core::BrushSnapshot) -> layer_core::recipe::Recipe {
+    layer_core::recipe::from_snapshot(brush, &"0".repeat(32), "", layer_core::recipe::Tool::Brush, &crate::brush_recipes::picture_name).recipe
+}
+
+fn old_own_brush(base: u32, saved: serde_json::Value) -> (crate::tools::ToolMemory, u32) {
+    let id = tools::OWN_BRUSH_FIRST;
+    let mut own = serde_json::json!({"base": base, "name": "Mine"});
+    own.as_object_mut().unwrap().extend(saved.as_object().unwrap().clone());
+    let mut tools: crate::tools::ToolMemory = serde_json::from_value(serde_json::json!({"brushes": {id.to_string(): own}})).unwrap();
+    tools.drop_unreadable();
+    (tools, id)
+}
+
 #[test]
 fn duplicate_makes_an_own_brush_from_the_current_values_and_keeps_the_original() {
     use crate::BrushSettingsAction;
@@ -21,7 +34,7 @@ fn duplicate_makes_an_own_brush_from_the_current_values_and_keeps_the_original()
     assert_eq!((s.state.brush.preset, s.state.brush.base, s.state.brush.tool), (copy, spray, Tool::Airbrush));
     let view = s.state.brush_settings.clone().unwrap();
     assert_eq!((view.preset, view.title.as_ref(), view.changes, view.own), (copy, "Spray Copy", 0, true));
-    assert_eq!(s.engine.configured_brush(), &edited);
+    assert_eq!(as_recipe(s.engine.configured_brush()), as_recipe(&edited));
     assert_eq!(s.tools.panel.get(&copy), s.tools.panel.get(&spray));
     assert!(s.tools.overrides.contains_key(&spray), "the original keeps its edits");
     let listed = s.state.tool_set.subtools.last().unwrap();

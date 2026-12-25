@@ -811,13 +811,13 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
         s.restore_editing(EditingState::restore(json, &loc)).unwrap();
         s
     };
-    let stamped = |s: &mut UiSession<Recorder>, id: u32, second_tip: Option<&crate::SavedBrushTip>| {
+    let stamped = |s: &mut UiSession<Recorder>, id: u32| {
         s.dispatch(UiAction::SelectBrush { id }).unwrap();
         assert_eq!(s.selected_stroke_tool(), layer_core::StrokeTool::Eraser, "{id}");
         let brush = s.engine.configured_brush().clone();
         assert!(brush.is_stamp() && brush.contact.is_none(), "{id}");
         assert_eq!(brush.tip, tip.to_brush_tip(), "{id}");
-        assert_eq!(brush.second_tip.as_ref().map(|s| &s.tip), second_tip.map(crate::SavedBrushTip::to_brush_tip).as_ref(), "{id}");
+        assert_eq!(brush.second_tip, None, "{id}");
         assert_eq!(crate::tool_settings::value(&brush, "scatter_across"), Some(0.4), "{id}");
         assert_eq!(brush.diameter, 40.0, "{id}");
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
@@ -825,8 +825,8 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
     };
     let mut s = restore(&saved.to_string());
-    stamped(&mut s, eraser, None);
-    stamped(&mut s, own, Some(&second));
+    stamped(&mut s, eraser);
+    stamped(&mut s, own);
     let written = serde_json::to_value(s.editing_state()).unwrap();
     for key in ["overrides", "tips", "brushes"] {
         let keys = |v: &serde_json::Value| v[key].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
@@ -837,16 +837,15 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
     assert_eq!(written["tools"]["brushes"][own.to_string()]["second_tip"], saved["tools"]["brushes"][own.to_string()]["second_tip"]);
 
     let mut reopened = restore(&written.to_string());
-    stamped(&mut reopened, eraser, None);
-    stamped(&mut reopened, own, Some(&second));
+    stamped(&mut reopened, eraser);
+    stamped(&mut reopened, own);
 
     let packed = |s: &UiSession<Recorder>| {
         let pack = s.tools.capture_brush_pack(&BrushExportTarget::Brush { id: own }, &loc).unwrap();
         let pack: BrushArchiveManifest = serde_json::from_str(&serde_json::to_string(&pack).unwrap()).unwrap();
         pack.validate().unwrap();
         let brush = pack.brushes[0].to_snapshot().unwrap();
-        assert!(brush.is_stamp() && brush.tip == tip.to_brush_tip());
-        assert_eq!(brush.second_tip.as_ref().map(|s| &s.tip), Some(&second.to_brush_tip()));
+        assert!(brush.is_stamp() && brush.tip == tip.to_brush_tip() && brush.second_tip.is_none());
         pack
     };
     let ink_over_stamp = |s: &UiSession<Recorder>| {
@@ -869,7 +868,7 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
         typed.dispatch(UiAction::BrushSettings { action: back.clone() }).unwrap();
         assert!(!typed.tools.brush_types.contains_key(&own), "{back:?}");
         typed.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
-        stamped(&mut typed, own, Some(&second));
+        stamped(&mut typed, own);
         packed(&typed);
     }
 
@@ -882,7 +881,7 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
     } }).unwrap();
     let imported = *reopened.tools.brushes.keys().find(|id| !before.contains(id)).expect("imported copy");
     reopened.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::BackToLibrary }).unwrap();
-    stamped(&mut reopened, imported, Some(&second));
+    stamped(&mut reopened, imported);
 
     reopened.dispatch(UiAction::SelectBrush { id: eraser }).unwrap();
     reopened.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();

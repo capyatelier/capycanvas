@@ -120,15 +120,12 @@ pub fn export_package_with_tools(
     let mut allocated = false;
     let mut missing_tools_ref = false;
     let mut record_uid = |map: &mut BTreeMap<u32, layer_ui::PortableId>, id: u32, is_set: bool| match tools.as_deref_mut() {
-        Some(tools) if !map.contains_key(&id) && if is_set { tools.has_own_set(id) } else { tools.has_own_brush(id) } => {
-            let had = if is_set { tools.own_set_uid(id) } else { tools.own_brush_uid(id) }.is_some();
-            if let Some(uid) = if is_set { tools.ensure_set_uid(id) } else { tools.ensure_brush_uid(id) } {
-                allocated |= !had;
-                map.insert(id, uid);
-            }
+        Some(tools) if is_set => {
+            allocated |= tools.has_own_set(id) && tools.own_set_uid(id).is_none();
+            map.extend(tools.ensure_set_uid(id).map(|uid| (id, uid)));
         }
+        Some(tools) => map.extend(tools.own_brush_uid(id).map(|uid| (id, uid))),
         None => missing_tools_ref = true,
-        _ => {}
     };
     visit_entity_controls_mut(&mut content, &mut |control| {
         match control {

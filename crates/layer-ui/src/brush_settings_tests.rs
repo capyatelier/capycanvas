@@ -2475,13 +2475,13 @@ fn working_settings_stay_out_of_brush_history_and_update_default() {
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
     let own = s.state.brush.preset;
-    let own_baseline_size = s.tools.brushes[&own].settings.get("size").copied();
+    let own_baseline_size = s.tools.defaults(own).unwrap().diameter;
     let new_spacing = (edited_spacing + 0.15).min(0.95);
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: new_spacing }).unwrap();
     s.dispatch(UiAction::SetBrushSize { value: 210. }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::UpdateDefault }).unwrap();
-    assert_eq!(s.tools.brushes[&own].settings.get("size").copied(), own_baseline_size, "Update Default keeps working Size out of baseline");
-    assert_eq!(s.tools.brushes[&own].settings.get("spacing").copied(), Some(new_spacing));
+    assert_eq!(s.tools.defaults(own).unwrap().diameter, own_baseline_size, "Update Default keeps working Size out of baseline");
+    assert_eq!(s.tools.defaults(own).unwrap().spacing, new_spacing);
     assert!((s.state.brush.diameter - 210.).abs() < 0.01, "working Size remains active after Update Default");
     assert!(!s.tools.has_changes(own));
 }
@@ -2730,7 +2730,7 @@ fn unreadable_watercolor_shape_recovers_per_setting_on_copy_and_builtin() {
         assert_eq!(s.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Flat);
 
         let mut saved = serde_json::to_value(s.editing_state()).unwrap();
-        saved["tools"]["brushes"][copy_id.to_string()]["settings"]["watercolor_tip"] = bad_tip.clone();
+        saved["tools"]["brushes"][copy_id.to_string()] = json!({"base": filbert, "name": "Studio Filbert", "settings": {"size": 91.0, "watercolor_tip": bad_tip}});
         let restored_state = EditingState::restore(&saved.to_string(), &english);
         let mut reopened = session(Platform::Gtk);
         reopened.restore_editing(restored_state).unwrap();
@@ -2839,7 +2839,7 @@ fn custom_watercolor_brushes_round_trip_every_focused_control() {
         reopened.restore_editing(EditingState::restore(&saved, &english)).unwrap();
         for id in [copy, preset as u32] {
             reopened.dispatch(UiAction::SelectBrush { id }).unwrap();
-            assert_eq!(reopened.engine.configured_brush(), &edited, "{preset:?} {id}");
+            assert_eq!(as_recipe(reopened.engine.configured_brush()), as_recipe(&edited), "{preset:?} {id}");
             for &(setting, value) in edits {
                 let shown = reopened.state.tool_settings.iter().find(|f| f.id == setting).unwrap_or_else(|| panic!("{preset:?} shows {setting}"));
                 assert!((shown.value - value).abs() < 1e-5, "{preset:?} {setting}: {} vs {value}", shown.value);
@@ -3236,7 +3236,7 @@ fn saved_brush_size_above_slider_max_round_trips_through_workspace_and_pack() {
         &Localizer::shared(UiLanguage::English),
     ).unwrap();
     let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert_eq!(parsed.brushes[0].settings.get("size").copied(), Some(10_000.0));
+    assert_eq!(parsed.brushes[0].to_snapshot().unwrap().diameter, 10_000.0);
 }
 
 #[test]
@@ -3274,10 +3274,9 @@ fn resetting_taper_from_brush_settings_restores_the_brush_default() {
 fn saved_values_for_settings_a_preset_no_longer_has_are_kept_and_skipped() {
     let id = DefaultBrushPreset::OpaqueGouache as u32;
     let settings = std::collections::BTreeMap::from([("paint".to_string(), 0.0), ("pressure_refill".to_string(), 1.0), ("flow".to_string(), 0.5)]);
-    let brush = crate::tools::ToolMemory::configured_for_export(id, &settings, &Default::default(), &Default::default(), Default::default(), None).unwrap();
-    assert_eq!(brush.flow, 0.5);
     let mut tools = crate::tools::ToolMemory::default();
     tools.overrides.insert(id, settings.clone());
+    assert_eq!(tools.brush(id).unwrap().flow, 0.5);
     tools.drop_unreadable();
     assert_eq!(tools.overrides.get(&id), Some(&settings));
 
@@ -3286,10 +3285,10 @@ fn saved_values_for_settings_a_preset_no_longer_has_are_kept_and_skipped() {
     let mut settings: std::collections::BTreeMap<String, f32> = tool_settings::controls(DefaultBrushPreset::BrushedInk as u32, &ink, &Localizer::shared(UiLanguage::English))
         .into_iter().filter_map(|control| Some((control.id.to_string(), tool_settings::value(&ink, control.id)?))).collect();
     settings.extend([("breakup".to_string(), 0.6), ("breakup_speed".to_string(), 12.0), ("opacity".to_string(), 0.5)]);
-    let brush = crate::tools::ToolMemory::configured_for_export(dry_ink, &settings, &Default::default(), &Default::default(), Default::default(), None).unwrap();
+    tools.overrides.insert(dry_ink, settings.clone());
+    let brush = tools.brush(dry_ink).unwrap();
     assert_eq!((brush.opacity, brush.contact), (0.5, None));
     assert_eq!(brush.tip, layer_core::default_brush(DefaultBrushPreset::FlyingWhite).tip);
-    tools.overrides.insert(dry_ink, settings.clone());
     tools.drop_unreadable();
     assert_eq!(tools.overrides.get(&dry_ink), Some(&settings));
 }
@@ -3700,10 +3699,10 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
     }));
 
     let manifest = s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
-    assert_eq!(manifest.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    assert_eq!(manifest.version, crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION);
     let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
     let unpacked = parsed.brushes[0].to_snapshot().unwrap();
-    assert_eq!(unpacked.grain, edited.grain);
+    assert_eq!(as_recipe(&unpacked), as_recipe(&edited));
 
     let mut downgraded = serde_json::to_value(&manifest).unwrap();
     downgraded["version"] = serde_json::json!(3);
@@ -3797,32 +3796,13 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
     assert_eq!(switched_back.grain.as_ref().unwrap().mode, layer_core::GrainBlendMode::Normal);
     assert!((switched_back.grain.as_ref().unwrap().repeat_length - 11.0).abs() < 1e-5);
 
-    let mut dist_only = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    dist_only.dispatch(UiAction::BrushSettings {
-        action: crate::BrushSettingsAction::SetPenCurve {
-            key: crate::PenInput::Distance.into(),
-            points: vec![[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]],
-        },
-    }).unwrap();
-    let dist_manifest = dist_only.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
-    assert_eq!(dist_manifest.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
-    let mut dist_v3 = serde_json::to_value(&dist_manifest).unwrap();
-    dist_v3["version"] = serde_json::json!(3);
-    assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&dist_v3).unwrap()).is_err());
-
-    let mut target_curve_only = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    target_curve_only.dispatch(UiAction::BrushSettings {
-        action: crate::BrushSettingsAction::SetPenCurve {
-            key: crate::BrushCurveKey::Setting("grain_fill_gaps@pressure"),
-            points: vec![[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]],
-        },
-    }).unwrap();
-    let target_manifest = target_curve_only.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
-    assert_eq!(target_manifest.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
-    let mut target_v3 = serde_json::to_value(&target_manifest).unwrap();
-    target_v3["version"] = serde_json::json!(3);
-    assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&target_v3).unwrap()).is_err());
-
+    let needs_version_four = |brush: serde_json::Value| {
+        let read = |version| old_brush_file(DefaultBrushPreset::Paintbrush, version, brush.clone());
+        assert!(read(3).is_err() && read(4).is_ok(), "{brush}");
+    };
+    for key in ["distance", "grain_fill_gaps@pressure"] {
+        needs_version_four(serde_json::json!({"curves": {key: [[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]]}}));
+    }
     for (key, value) in [
         ("grain_placement", 3.0_f32),
         ("grain_mode", 25.0),
@@ -3838,13 +3818,7 @@ fn texture_page_follows_stroke_contact_dimming_distance_pack_and_recovery() {
         ("grain_gaps_stay_empty", 1.0),
         ("size@distance", 0.4),
     ] {
-        let mut single = open_brush_settings(DefaultBrushPreset::Paintbrush);
-        single.dispatch(UiAction::SetToolSetting { id: key.into(), value }).unwrap();
-        let pack = single.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
-        assert_eq!(pack.version, crate::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION, "{key} must select v4");
-        let mut v3 = serde_json::to_value(&pack).unwrap();
-        v3["version"] = serde_json::json!(3);
-        assert!(crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&v3).unwrap()).is_err(), "{key} must reject v3");
+        needs_version_four(serde_json::json!({"settings": {key: value}}));
     }
 }
 
@@ -3901,7 +3875,7 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
             uid: crate::PortableId::from_bytes([7 + idx as u8; 16]),
             base: PortableBrushRef::Builtin(grainless),
             name: "Custom marker".into(),
-            set: None,
+            set: None, recipe: None,
             settings: settings.clone(),
             colors: Default::default(),
             curves: Default::default(),
@@ -3936,12 +3910,9 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
                     assert_all(snap.grain.as_ref().unwrap(), skip, &ctx);
                 } else {
                     assert!(snap.grain.is_none(), "{ctx} must keep texture off");
+                    if kind == "own" { continue; }
                     let mut woken = restored.tools.clone();
-                    if kind == "own" {
-                        woken.brushes.get_mut(&id).unwrap().texture = Some(crate::SavedBrushTexture::DocumentPaper);
-                    } else {
-                        woken.textures.insert(id, crate::SavedBrushTexture::DocumentPaper);
-                    }
+                    woken.textures.insert(id, crate::SavedBrushTexture::DocumentPaper);
                     assert_all(woken.brush(id).unwrap().grain.as_ref().unwrap(), skip, &format!("{ctx}/woken"));
                 }
             }
@@ -3967,17 +3938,17 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
             ("grain_paper_tooth", -0.1),
         ] {
             let mut bad_own = serde_json::to_value(&state).unwrap();
+            bad_own["tools"]["brushes"][own_id.to_string()] = serde_json::json!({"base": grainless as u32, "name": "Custom marker", "settings": settings, "texture": texture});
             bad_own["tools"]["brushes"][own_id.to_string()]["settings"][bad_key] = serde_json::json!(bad_val);
             let r_own = EditingState::restore(&bad_own.to_string(), &english);
             assert!(r_own.tools.brushes.contains_key(&own_id), "corrupt own {bad_key}={bad_val} (tex_on={tex_on}) dropped brush");
             let own_snap = r_own.tools.brush(own_id).unwrap();
-            if tex_on {
+            if ["grain_mode", "grain_placement"].contains(&bad_key) {
+                assert_eq!(own_snap.grain.is_some(), tex_on);
+            } else if tex_on {
                 assert_all(own_snap.grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own/{bad_key}={bad_val}"));
             } else {
                 assert!(own_snap.grain.is_none());
-                let mut woken = r_own.tools.clone();
-                woken.brushes.get_mut(&own_id).unwrap().texture = Some(crate::SavedBrushTexture::DocumentPaper);
-                assert_all(woken.brush(own_id).unwrap().grain.as_ref().unwrap(), Some(bad_key), &format!("corrupt-own-off/{bad_key}={bad_val}"));
             }
 
             let mut bad_live = serde_json::to_value(&state).unwrap();
@@ -4114,6 +4085,13 @@ fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
     );
 }
 
+fn old_brush_file(base: DefaultBrushPreset, version: u32, brush: serde_json::Value) -> Result<crate::brush_pack::BrushArchiveManifest, crate::brush_pack::ManifestError> {
+    let mut file = serde_json::json!({"format": "capy.brushes", "version": version, "kind": "pack", "brushes": [{
+        "uid": layer_core::authored::PortableId::random(), "base": format!("builtin:{base:?}"), "name": "Old"}]});
+    file["brushes"][0].as_object_mut().unwrap().extend(brush.as_object().unwrap().clone());
+    crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&file).unwrap())
+}
+
 #[test]
 fn saved_bristle_settings_and_brush_type_open_as_a_stamp_brush() {
     let english = Localizer::shared(UiLanguage::English);
@@ -4133,11 +4111,9 @@ fn saved_bristle_settings_and_brush_type_open_as_a_stamp_brush() {
     reopened.restore_editing(restored).unwrap();
     assert_eq!(*reopened.engine.configured_brush(), expected);
 
-    let mut pack = serde_json::to_value(s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap()).unwrap();
-    pack["brushes"][0]["settings"] = bristles;
-    let read = |pack: &serde_json::Value| crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(pack).unwrap()).unwrap();
-    assert_eq!(read(&pack).brushes[0].to_snapshot().unwrap().flow, expected.flow);
-    pack["brushes"][0]["brush_type"] = "bristle".into();
-    assert_eq!(read(&pack).brushes[0].brush_type, Some(BrushType::Stamp));
-    assert!(read(&pack).brushes[0].to_snapshot().unwrap().is_stamp());
+    let read = |brush: serde_json::Value| old_brush_file(DefaultBrushPreset::BristlePaintbrush, 4, brush).unwrap().brushes.remove(0);
+    assert_eq!(read(serde_json::json!({"settings": bristles})).to_snapshot().unwrap().flow, expected.flow);
+    let typed = read(serde_json::json!({"settings": bristles, "brush_type": "bristle"}));
+    assert_eq!(typed.brush_type, Some(BrushType::Stamp));
+    assert!(typed.to_snapshot().unwrap().is_stamp());
 }

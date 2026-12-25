@@ -16,7 +16,7 @@ export async function checkWorkspaceStore({evaluate}) {
     const normalize = reply => {
       if (reply.type === 'list') reply.value.sort((a,b) => a.id.localeCompare(b.id));
       if (reply.type === 'pending') reply.value.sort((a,b) => a.operation_id.localeCompare(b.operation_id));
-      return {ok:reply};
+      return JSON.parse(JSON.stringify({ok:reply}), (key, value) => key === 'recipe' && typeof value === 'string' ? {...JSON.parse(value), id:null} : value);
     };
     const results = [];
     try {

@@ -1,9 +1,10 @@
 use crate::brush_settings::BrushValues;
 use crate::localization::{Localizer, MessageId};
 use crate::toolbar_preview::SliderBookmarks;
-use crate::tools::{self, Tool, ToolGroup, ToolMemory, OWN_BRUSH_FIRST};
+use crate::tools::{self, OwnBrush, Tool, ToolGroup, ToolMemory, OWN_BRUSH_FIRST};
 use crate::UiAction;
 use layer_core::authored::PortableId;
+use layer_core::recipe::{Recipe, RecipeChange};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
@@ -984,16 +985,6 @@ impl BrushFieldChanges {
         apply_opt_map(&mut current.textures, preset, &self.texture, redo);
         apply_opt_map(&mut current.brush_types, preset, &self.brush_type, redo);
     }
-
-    fn apply_own(&self, own: &mut crate::tools::OwnBrush, redo: bool) {
-        apply_map(&mut own.settings, &self.settings, redo);
-        apply_map(&mut own.colors, &self.colors, redo);
-        apply_map(&mut own.curves, &self.curves, redo);
-        if let Some((b, a)) = &self.tip { own.tip = if redo { a.clone() } else { b.clone() }; }
-        if let Some((b, a)) = &self.second_tip { own.second_tip = if redo { a.clone() } else { b.clone() }; }
-        if let Some((b, a)) = &self.texture { own.texture = if redo { a.clone() } else { b.clone() }; }
-        if let Some((b, a)) = &self.brush_type { own.brush_type = if redo { *a } else { *b }; }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1002,8 +993,10 @@ pub struct BrushValuesDelta {
     pub overrides: BrushFieldChanges,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub eraser_values: MapDelta<String, f32>,
-    #[serde(default, skip_serializing_if = "BrushFieldChanges::is_empty")]
-    pub baseline: BrushFieldChanges,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "RecipeChange::is_empty")]
+    pub recipe: RecipeChange,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<(u64, u64)>,
 }
@@ -1035,19 +1028,19 @@ impl BrushValuesDelta {
         } else {
             BTreeMap::new()
         };
-        let baseline = before.baseline.as_ref().zip(after.baseline.as_ref())
-            .map_or_default(|(b, a)| BrushFieldChanges::diff(b, a, |_| true));
-        let mut delta = Self { overrides, eraser_values, baseline, generation: None };
+        let recipes = before.recipe.as_ref().zip(after.recipe.as_ref()).filter(|(before, after)| before != after);
+        let recipe = recipes.and_then(|(before, after)| Some(RecipeChange::between(&before.read("")?, &after.read("")?))).unwrap_or_default();
+        let mut delta = Self { overrides, eraser_values, baseline: None, recipe, generation: None };
         if !delta.is_empty() && let (Some(bg), Some(ag)) = (before.generation, after.generation) && bg != ag {
             delta.generation = Some((bg, ag));
         }
         delta
     }
 
-    pub fn is_empty(&self) -> bool { self.overrides.is_empty() && self.eraser_values.is_empty() && self.baseline.is_empty() }
+    pub fn is_empty(&self) -> bool { self.overrides.is_empty() && self.eraser_values.is_empty() && self.recipe.is_empty() }
 
     pub fn single_coalesce_key(&self) -> Option<String> {
-        if !self.baseline.is_empty() || !self.eraser_values.is_empty() || !self.overrides.colors.is_empty()
+        if !self.recipe.is_empty() || !self.eraser_values.is_empty() || !self.overrides.colors.is_empty()
             || self.overrides.tip.is_some() || self.overrides.second_tip.is_some() || self.overrides.texture.is_some() || self.overrides.brush_type.is_some()
         {
             return None;
@@ -1067,7 +1060,6 @@ impl BrushValuesDelta {
     pub fn merge(&mut self, next: Self) {
         self.overrides.merge(next.overrides);
         merge_map_delta(&mut self.eraser_values, next.eraser_values);
-        self.baseline.merge(next.baseline);
         if let Some((nb, na)) = next.generation {
             self.generation = Some(match self.generation {
                 Some((ob, _)) => (ob, na),
@@ -1094,16 +1086,12 @@ impl BrushValuesDelta {
         if !skip_working && !check_nested_map(current.eraser_values.get(&preset), &self.eraser_values, redo) {
             return false;
         }
-        if !self.baseline.is_empty() {
-            let Some(own) = current.brushes.get(&preset) else { return false };
-            if !self.baseline.check(
-                Some(&own.settings), Some(&own.colors), Some(&own.curves),
-                own.tip.as_ref(), own.second_tip.as_ref(), own.texture.as_ref(), own.brush_type, redo, false,
-            ) {
-                return false;
-            }
-        }
-        true
+        self.baseline.is_none() && (self.recipe.is_empty() || self.changed_recipe(current, preset, redo).is_some())
+    }
+
+    fn changed_recipe(&self, current: &ToolMemory, preset: u32, redo: bool) -> Option<Recipe> {
+        let recipe = current.look(preset)?.saved.read("")?;
+        if redo { self.recipe.apply(&recipe) } else { self.recipe.clone().inverted().apply(&recipe) }
     }
 
     pub fn can_apply(&self, current: &ToolMemory, preset: u32, redo: bool) -> bool {
@@ -1114,8 +1102,9 @@ impl BrushValuesDelta {
         if !current.exists(preset) { current.clear_brush_overrides(preset); return; }
         self.overrides.apply_overrides(current, preset, redo);
         apply_nested_map(&mut current.eraser_values, preset, &self.eraser_values, redo);
+        let recipe = (!self.recipe.is_empty()).then(|| self.changed_recipe(current, preset, redo)).flatten();
         if let Some(own) = current.brushes.get_mut(&preset) {
-            if !self.baseline.is_empty() { self.baseline.apply_own(own, redo); }
+            if let Some(recipe) = recipe { own.put(&recipe); }
             if let Some((bg, ag)) = self.generation { step_generation(&mut own.generation, bg, ag, redo); }
         }
         current.refresh_compiled_curves(preset);
@@ -1251,10 +1240,14 @@ fn apply_order_deltas<C: Copy + Ord, T: Copy + Eq>(
     }
 }
 
-fn same_own_brush(a: &crate::tools::OwnBrush, b: &crate::tools::OwnBrush) -> bool {
-    a.base == b.base && a.name == b.name && a.settings == b.settings && a.colors == b.colors
-        && a.curves == b.curves && a.tip == b.tip && a.second_tip == b.second_tip && a.texture == b.texture
-        && a.brush_type == b.brush_type && a.options == b.options && a.meta == b.meta && a.generation == b.generation
+pub(crate) fn same_own_brush(id: u32, a: &OwnBrush, b: &OwnBrush) -> bool {
+    a.base == b.base && a.name == b.name && a.meta == b.meta && a.generation == b.generation && same_recipe(id, a, b)
+}
+
+fn same_recipe(id: u32, a: &OwnBrush, b: &OwnBrush) -> bool {
+    let same_fields = || a.settings == b.settings && a.colors == b.colors && a.curves == b.curves && a.tip == b.tip && a.second_tip == b.second_tip
+        && a.texture == b.texture && a.brush_type == b.brush_type && a.options == b.options;
+    a.recipe == b.recipe && (a.recipe.is_some() || same_fields()) || a.look(id).saved == b.look(id).saved
 }
 
 fn same_own_set(a: &OwnSet, b: &OwnSet) -> bool {
@@ -1378,15 +1371,7 @@ fn brush_values_differ(before: &ToolMemory, after: &ToolMemory, id: u32) -> bool
         || before.second_tips.get(&id) != after.second_tips.get(&id)
         || before.textures.get(&id) != after.textures.get(&id)
         || before.brush_types.get(&id) != after.brush_types.get(&id)
-        || before.brushes.get(&id).zip(after.brushes.get(&id)).is_some_and(|(b, a)| {
-            b.settings != a.settings || b.colors != a.colors || b.curves != a.curves
-                || b.tip != a.tip || b.second_tip != a.second_tip || b.texture != a.texture || b.brush_type != a.brush_type || b.options != a.options
-        })
-}
-
-fn strip_brush_uid(mut own: crate::tools::OwnBrush) -> crate::tools::OwnBrush {
-    own.uid = None;
-    own
+        || before.brushes.get(&id).zip(after.brushes.get(&id)).is_some_and(|(before, after)| !same_recipe(id, before, after))
 }
 
 fn strip_set_uid(mut set: OwnSet) -> OwnSet {
@@ -1402,14 +1387,14 @@ impl BrushHistoryPatch {
         for &id in before.brushes.keys().chain(after.brushes.keys()) {
             match (before.brushes.get(&id), after.brushes.get(&id)) {
                 (Some(b), None) => {
-                    brushes.entry(id).or_insert((Some(strip_brush_uid(b.clone())), None));
+                    brushes.entry(id).or_insert((Some(b.clone()), None));
                     if let Some(&epoch) = after.deletion_epochs.get(&id) {
                         deletion_epochs.insert(id, epoch);
                     }
                 }
-                (None, Some(a)) => { brushes.entry(id).or_insert((None, Some(strip_brush_uid(a.clone())))); }
-                (Some(b), Some(a)) if b.base != a.base || b.options != a.options || b.meta != a.meta => {
-                    brushes.entry(id).or_insert((Some(strip_brush_uid(b.clone())), Some(strip_brush_uid(a.clone()))));
+                (None, Some(a)) => { brushes.entry(id).or_insert((None, Some(a.clone()))); }
+                (Some(b), Some(a)) if b.base != a.base || b.meta != a.meta => {
+                    brushes.entry(id).or_insert((Some(b.clone()), Some(a.clone())));
                 }
                 (Some(b), Some(a)) if b.name != a.name => {
                     brush_names.entry(id).or_insert((b.name.clone(), a.name.clone(), b.generation, a.generation));
@@ -1520,7 +1505,7 @@ impl BrushHistoryPatch {
         for (&id, (b, a)) in &self.brushes {
             let (expected, target) = if redo { (b, a) } else { (a, b) };
             let matches = match (current.brushes.get(&id), expected) {
-                (Some(cur), Some(exp)) => same_own_brush(cur, exp) && (redo || b.is_some() || !current.has_changes(id)),
+                (Some(cur), Some(exp)) => same_own_brush(id, cur, exp) && (redo || b.is_some() || !current.has_changes(id)),
                 (None, None) => if !redo && target.is_some() && let Some(&epoch) = self.deletion_epochs.get(&id) {
                     current.deleted.contains_key(&id) && current.deletion_epochs.get(&id).copied() == Some(epoch)
                 } else { true },
@@ -1624,14 +1609,8 @@ impl BrushHistoryPatch {
         for (&id, (b, a)) in &self.brushes {
             match if redo { a } else { b } {
                 Some(own) => {
-                    let mut restored = strip_brush_uid(own.clone());
-                    restored.uid = current
-                        .brushes
-                        .get(&id)
-                        .and_then(|cur| cur.uid)
-                        .or_else(|| current.deleted_brush_uids.remove(&id))
-                        .or(own.uid);
-                    current.brushes.insert(id, restored);
+                    let uid = current.deleted_brush_uids.remove(&id).filter(|_| own.recipe.is_none());
+                    current.brushes.insert(id, OwnBrush { uid: own.uid.or(uid), ..own.clone() });
                     current.deleted.remove(&id);
                     current.deletion_epochs.remove(&id);
                     current.bump_next_brush(id);
@@ -1639,7 +1618,7 @@ impl BrushHistoryPatch {
                 }
                 None => {
                     if let Some(removed) = current.brushes.remove(&id) {
-                        current.record_tombstone(id, removed.base, removed.uid);
+                        current.record_tombstone(id, removed.base, Some(removed.portable_id(id)));
                         if redo && let Some(&epoch) = self.deletion_epochs.get(&id) {
                             current.deletion_epochs.insert(id, epoch);
                             current.next_deletion = current.next_deletion.max(epoch);
@@ -1876,10 +1855,7 @@ fn apply_patch_with_slots(
 
 impl BrushLibraryReceipt {
     pub(crate) fn replay_committed(&self, tools: &mut ToolMemory, tool_slots: &mut crate::ToolSlotMemory) {
-        if let BrushOpEffect::EnsuredUids { brushes, sets } = &self.effect {
-            for &(id, uid) in brushes {
-                if let Some(own) = tools.brushes.get_mut(&id) { own.uid = Some(uid); }
-            }
+        if let BrushOpEffect::EnsuredUids { sets, .. } = &self.effect {
             for &(id, uid) in sets {
                 if let Some(set) = tools.sets.get_mut(&id) { set.uid = Some(uid); }
             }
@@ -2050,9 +2026,9 @@ impl BrushLibraryOp {
                 r.effect = BrushOpEffect::History { redo: *redo, step_id: *step_id, applied_values: Some(*preset) };
                 return Ok(r);
             }
-            Self::EnsureUids { brushes, sets } => {
+            Self::EnsureUids { sets, .. } => {
                 r.effect = BrushOpEffect::EnsuredUids {
-                    brushes: brushes.iter().filter_map(|&id| tools.ensure_brush_uid(id).map(|u| (id, u))).collect(),
+                    brushes: Vec::new(),
                     sets: sets.iter().filter_map(|&id| tools.ensure_set_uid(id).map(|u| (id, u))).collect(),
                 };
                 return Ok(r);
@@ -2681,14 +2657,13 @@ impl ToolMemory {
         self.recent.truncate(MAX_RECENT_BRUSHES);
         self.recent != before
     }
-    pub fn own_brush_uid(&self, id: u32) -> Option<PortableId> { self.brushes.get(&id).and_then(|o| o.uid) }
+    pub fn own_brush_uid(&self, id: u32) -> Option<PortableId> { self.brushes.get(&id).map(|own| own.portable_id(id)) }
     pub fn own_set_uid(&self, id: u32) -> Option<PortableId> { self.sets.get(&id).and_then(|s| s.uid) }
     pub fn has_own_brush(&self, id: u32) -> bool { self.brushes.contains_key(&id) }
     pub fn has_own_set(&self, id: u32) -> bool { self.sets.contains_key(&id) }
-    pub fn ensure_brush_uid(&mut self, id: u32) -> Option<PortableId> { Some(*self.brushes.get_mut(&id)?.uid.get_or_insert_with(PortableId::random)) }
     pub fn ensure_set_uid(&mut self, id: u32) -> Option<PortableId> { Some(*self.sets.get_mut(&id)?.uid.get_or_insert_with(PortableId::random)) }
     pub fn own_brush_uids(&self) -> impl Iterator<Item = (u32, PortableId)> + '_ {
-        self.brushes.iter().filter_map(|(&id, o)| o.uid.map(|uid| (id, uid)))
+        self.brushes.iter().map(|(&id, own)| (id, own.portable_id(id)))
     }
     pub fn own_set_uids(&self) -> impl Iterator<Item = (u32, PortableId)> + '_ {
         self.sets.iter().filter_map(|(&id, s)| s.uid.map(|uid| (id, uid)))

@@ -810,19 +810,19 @@ fn run_ui_portable_export_and_import_suite<S: RawStoreInspect>(
     };
 
     let mut raw: serde_json::Value = serde_json::from_str(&store.raw_editing_json().unwrap()).unwrap();
-    raw["tools"]["brushes"][legacy_brush.to_string()].as_object_mut().unwrap().remove("uid");
+    raw["tools"]["brushes"][legacy_brush.to_string()] = serde_json::json!({"base": DefaultBrushPreset::GPen as u32, "name": "Old Pen", "settings": {"size": 21.0}});
     raw["tools"]["sets"][legacy_set_id.to_string()].as_object_mut().unwrap().remove("uid");
     store.set_raw_editing_json(&raw.to_string());
     pollster::block_on(win.controller.manager.close()).unwrap();
 
     let mut win2 = ControllerWindow::open(store.clone(), platform, 2_000);
-    assert_eq!(win2.editing().tools.own_brush_uid(legacy_brush), None);
+    let brush_uid = win2.editing().tools.own_brush_uid(legacy_brush).unwrap();
     assert_eq!(win2.editing().tools.own_set_uid(legacy_set_id), None);
 
     win2.dispatch(UiAction::SelectBrush { id: legacy_brush });
     win2.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.33 });
     win2.flush_save();
-    assert_eq!(win2.editing().tools.own_brush_uid(legacy_brush), None);
+    assert_eq!(win2.editing().tools.own_brush_uid(legacy_brush), Some(brush_uid));
 
     let mut layout = win2.host.session.state().workspace.layout.clone();
     layout.insert_tools(
@@ -843,7 +843,6 @@ fn run_ui_portable_export_and_import_suite<S: RawStoreInspect>(
     win2.pump();
     let exported1 = win2.controller.take_exported_package().expect("exported package");
     assert_eq!(exported1.kind, PackageKind::WorkspaceBackup);
-    let brush_uid = win2.editing().tools.own_brush_uid(legacy_brush).expect("export assigns brush uid");
     let set_uid = win2.editing().tools.own_set_uid(legacy_set_id).expect("export assigns set uid");
     let gen_after_first = win2.controller.manager.editing_generation();
 
@@ -898,7 +897,7 @@ fn run_ui_portable_export_and_import_suite<S: RawStoreInspect>(
     let mut ambiguous_tools = win2.editing().tools.clone();
     let extra = ambiguous_tools.duplicate(spray, &english).unwrap();
     let mut amb_val = serde_json::to_value(&ambiguous_tools).unwrap();
-    amb_val["brushes"][extra.to_string()]["uid"] = pkg1["portable_brushes"][legacy_brush.to_string()].clone();
+    amb_val["brushes"][extra.to_string()] = serde_json::json!({"base": spray, "name": "Twin", "uid": pkg1["portable_brushes"][legacy_brush.to_string()]});
     let ambiguous_tools: layer_ui::ToolMemory = serde_json::from_value(amb_val).unwrap();
     let amb_err = import_package_with_tools(&exported1.bytes, PackageKind::WorkspaceBackup, 3_200, Some(&ambiguous_tools)).unwrap_err();
     assert!(amb_err.message.contains("Multiple local brushes"), "{}", amb_err.message);
@@ -1218,6 +1217,62 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     wu.pump();
     assert!(serde_json::to_value(&wu.editing().tools).unwrap()["brushes"].as_object().is_none_or(|m| m.is_empty()));
     assert_eq!(wu.editing().preset, spray);
+}
+
+fn run_saved_brush_change_suite<S: RawStoreInspect>(store: S, platform: Platform) {
+    let paintbrush = DefaultBrushPreset::Paintbrush as u32;
+    let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
+    a.dispatch(UiAction::SelectBrush { id: paintbrush });
+    a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
+    a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
+    let own = a.editing().preset;
+    a.flush_save();
+    pollster::block_on(a.controller.manager.close()).unwrap();
+    let mut raw: serde_json::Value = serde_json::from_str(&store.raw_editing_json().unwrap()).unwrap();
+    raw["tools"]["brushes"][own.to_string()] = serde_json::json!({
+        "base": paintbrush, "name": "Old", "settings": {"second_mode": 0.0, "second_strength": 0.7},
+        "second_tip": {"kind": "image", "asset": layer_core::LEAF_TIP_ASSET},
+    });
+    raw["tools"]["overrides"][own.to_string()] = serde_json::json!({"second_mode": 1.0});
+    store.set_raw_editing_json(&raw.to_string());
+
+    let strength = |win: &ControllerWindow<S>| win.host.session.engine().configured_brush().second_tip.as_ref().map(|second| second.strength);
+    let mut a = ControllerWindow::open(store.clone(), platform, 2_000);
+    a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
+    assert_eq!(strength(&a), Some(0.7));
+    a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "second_strength".into() } });
+    assert_eq!(strength(&a), Some(0.0));
+    a.flush_save();
+    let mut b = ControllerWindow::open(store.clone(), platform, 3_000);
+    b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
+    assert_eq!(strength(&b), Some(0.0), "a value that was reset stays reset");
+
+    let paint = |win: &ControllerWindow<S>| { let brush = win.host.session.engine().configured_brush(); (brush.hardness, brush.spacing) };
+    let save = |win: &mut ControllerWindow<S>, setting: &str, value: f32| {
+        pollster::block_on(win.controller.manager.reload_tools()).unwrap();
+        win.pump();
+        win.dispatch(UiAction::SetToolSetting { id: setting.into(), value });
+        win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::UpdateDefault });
+    };
+    let undo_and_reset = |win: &mut ControllerWindow<S>| {
+        win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
+        win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll });
+    };
+    let (hardness, _) = paint(&a);
+    save(&mut a, "hardness", 0.4);
+    save(&mut b, "spacing", 0.5);
+    undo_and_reset(&mut a);
+    assert_eq!((paint(&a), a.host.session.state().notice.is_some()), ((hardness, 0.5), false), "undo keeps what the other window saved");
+    save(&mut a, "hardness", 0.4);
+    save(&mut b, "hardness", 0.6);
+    undo_and_reset(&mut a);
+    assert_eq!((paint(&a), a.host.session.state().notice.is_some()), ((0.6, 0.5), true), "undo leaves a value the other window saved later");
+}
+
+#[test]
+fn a_reset_and_two_windows_change_a_saved_brush_the_same_on_sqlite_and_browser() {
+    run_saved_brush_change_suite(SqliteTestStore::new("saved-brush-change"), Platform::Gtk);
+    run_saved_brush_change_suite(BrowserTestStore::new(), Platform::Web);
 }
 
 #[test]

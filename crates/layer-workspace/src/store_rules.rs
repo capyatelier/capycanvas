@@ -283,7 +283,7 @@ pub(crate) fn merge_editing(current: Option<&str>, batch: &CommitBatch) -> Resul
     let existing = current.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()).filter(serde_json::Value::is_object);
     let mut merged = if let Some(fields) = &batch.editing_fields {
         if fields.iter().any(|p| is_structural_editing_path(p)) { return Err(structural_write_refused()); }
-        let base = match existing {
+        let mut base = match existing {
             Some(base) => base,
             None => serde_json::to_value(layer_ui::EditingState::default())?,
         };
@@ -297,6 +297,8 @@ pub(crate) fn merge_editing(current: Option<&str>, batch: &CommitBatch) -> Resul
                 expanded.push(path.clone());
             }
         }
+        let touched = expanded.iter().filter_map(|path| Some(parse_leaf_brush_target(path)?.0));
+        if let Some(tools) = base.get_mut("tools") { layer_ui::brush_recipes::adopt_recipes(tools, touched); }
         let (live, tombstoned) = (own_brush_ids(&base, "/tools/brushes"), own_brush_ids(&base, "/tools/deleted"));
         let mut bumped_brushes = std::collections::BTreeSet::new();
         for path in &expanded {

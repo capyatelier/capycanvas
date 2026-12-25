@@ -24,9 +24,11 @@ fn each_setting_follows_its_own_pressure_curve_or_the_shared_one() {
         (curve_key("flow@pressure"), curve_points(&[[0., 0.], [1., 1.]])),
         (curve_key("opacity@pressure"), curve_points(&[[0., 0.], [0.4, 0.2], [1., 1.]])),
     ]);
-    let brush = crate::tools::ToolMemory::configured_for_export(
-        layer_core::DefaultBrushPreset::Paintbrush as u32, &settings, &Default::default(), &curves, Default::default(), None,
-    ).unwrap();
+    let id = DefaultBrushPreset::Paintbrush as u32;
+    let mut tools = crate::tools::ToolMemory::default();
+    tools.overrides.insert(id, settings);
+    tools.curves.insert(id, curves);
+    let brush = tools.brush(id).unwrap();
     assert!((pressure_curve_at(&brush, Diameter, 0.4) - 0.75).abs() < 1e-4);
     assert!((pressure_curve_at(&brush, Flow, 0.4) - 0.4).abs() < 1e-4);
     assert!((pressure_curve_at(&brush, Opacity, 0.4) - 0.2).abs() < 1e-4);
@@ -35,13 +37,10 @@ fn each_setting_follows_its_own_pressure_curve_or_the_shared_one() {
 #[test]
 fn a_shared_curve_edit_moves_only_settings_that_follow_it_until_one_rejoins() {
     use layer_core::BrushTarget::{Diameter, Flow};
-    let l = english();
     let flow = curve_key("flow@pressure");
-    let mut tools = crate::tools::ToolMemory::default();
-    let id = tools.duplicate(layer_core::DefaultBrushPreset::Paintbrush as u32, &l).unwrap();
-    let own = tools.brushes.get_mut(&id).unwrap();
-    own.settings.extend([("size@pressure".to_string(), 0.8), ("flow@pressure".to_string(), 1.0)]);
-    own.curves.insert(flow, curve_points(&[[0., 0.], [0.5, 0.1], [1., 1.]]));
+    let (mut tools, id) = old_own_brush(DefaultBrushPreset::Paintbrush as u32, serde_json::json!({
+        "settings": {"size@pressure": 0.8, "flow@pressure": 1.0}, "curves": {"flow@pressure": [[0., 0.], [0.5, 0.1], [1., 1.]]},
+    }));
     let at_half = |tools: &crate::tools::ToolMemory, target| pressure_curve_at(&tools.brush(id).unwrap(), target, 0.5);
     assert!((at_half(&tools, Flow) - 0.1).abs() < 0.02);
 
@@ -64,7 +63,7 @@ fn a_shared_curve_edit_moves_only_settings_that_follow_it_until_one_rejoins() {
     assert!(!tools.follows_shared_curve(id, flow), "drawing the shared shape keeps an own curve");
     tools.use_shared_curve(id, flow).unwrap();
     tools.update_default(id).unwrap();
-    assert!(!tools.brushes[&id].curves.contains_key(&flow));
+    assert!(!tools.saved_curves(id).unwrap().contains_key(&flow));
     assert!((at_half(&tools, Flow) - 0.9).abs() < 0.02);
 }
 
@@ -100,20 +99,17 @@ fn brush_files_with_a_curve_for_one_setting_need_version_three() {
 fn a_library_backup_keeps_own_curves_and_rejoined_settings() {
     let l = english();
     let flow = curve_key("flow@pressure");
-    let mut tools = crate::tools::ToolMemory::default();
-    let id = tools.duplicate(layer_core::DefaultBrushPreset::Paintbrush as u32, &l).unwrap();
-    tools.ensure_brush_uid(id);
-    let own = tools.brushes.get_mut(&id).unwrap();
-    own.settings.insert("flow@pressure".into(), 1.0);
-    own.curves.insert(flow, curve_points(&[[0., 0.], [0.5, 0.1], [1., 1.]]));
+    let (mut tools, id) = old_own_brush(DefaultBrushPreset::Paintbrush as u32, serde_json::json!({
+        "settings": {"flow@pressure": 1.0}, "curves": {"flow@pressure": [[0., 0.], [0.5, 0.1], [1., 1.]]},
+    }));
     tools.use_shared_curve(id, flow).unwrap();
     let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
-    assert_eq!(backup.version, crate::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
+    assert_eq!(backup.version, crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION);
     let read = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&backup).unwrap()).unwrap();
     let mut restored = crate::tools::ToolMemory::default();
     crate::brush_pack::apply_restore_backup(&mut restored, &read, crate::brush_pack::RestoreBackupMode::Replace, &l).unwrap();
-    let restored_id = restored.brushes.iter().find(|(_, brush)| brush.uid == tools.brushes[&id].uid).map(|(&id, _)| id).unwrap();
-    assert_eq!(restored.brushes[&restored_id].curves.get(&flow), Some(&curve_points(&[[0., 0.], [0.5, 0.1], [1., 1.]])));
+    let restored_id = restored.own_brush_uids().find(|(_, uid)| Some(*uid) == tools.own_brush_uid(id)).unwrap().0;
+    assert_eq!(restored.saved_curves(restored_id).unwrap().get(&flow), Some(&curve_points(&[[0., 0.], [0.5, 0.1], [1., 1.]])));
     assert_eq!(restored.curves[&restored_id].get(&flow), Some(&crate::CurveChoice::Shared));
 }
 
@@ -169,24 +165,31 @@ fn brush_settings_switches_the_graph_between_the_shared_curve_and_a_setting_curv
 }
 
 #[test]
-fn a_shared_mark_follows_the_brush_curve_when_the_brush_has_no_curve_of_its_own_for_that_setting() {
-    let l = english();
+fn a_drawn_curve_keeps_its_points_in_a_copy_and_when_changes_are_saved() {
+    let (flow, paintbrush) = (curve_key("flow@pressure"), DefaultBrushPreset::Paintbrush as u32);
     let mut tools = crate::tools::ToolMemory::default();
-    let id = tools.duplicate(layer_core::DefaultBrushPreset::Paintbrush as u32, &l).unwrap();
-    let own = tools.brushes.get_mut(&id).unwrap();
-    own.settings.insert("flow@pressure".into(), 1.0);
-    own.curves.insert(crate::PenInput::Pressure.into(), curve_points(&[[0., 0.], [0.5, 0.9], [1., 1.]]));
+    let points = [vec![[0., 0.], [0.35, 0.72], [1., 1.]], vec![[0., 0.1], [0.61, 0.2], [1., 0.8]]];
+    tools.set_curve(paintbrush, flow, points[0].clone()).unwrap();
+    let copy = tools.duplicate(paintbrush, &english()).unwrap();
+    assert_eq!(tools.saved_curves(copy).unwrap().get(&flow), Some(&curve_points(&points[0])));
+    tools.set_curve(copy, flow, points[1].clone()).unwrap();
+    tools.update_default(copy).unwrap();
+    assert_eq!(tools.saved_curves(copy).unwrap().get(&flow), Some(&curve_points(&points[1])));
+}
+
+#[test]
+fn a_shared_mark_follows_the_brush_curve_when_the_brush_has_no_curve_of_its_own_for_that_setting() {
+    let (mut tools, id) = old_own_brush(DefaultBrushPreset::Paintbrush as u32, serde_json::json!({
+        "settings": {"flow@pressure": 1.0}, "curves": {"pressure": [[0., 0.], [0.5, 0.9], [1., 1.]]},
+    }));
     tools.curves.entry(id).or_default().insert(curve_key("flow@pressure"), crate::CurveChoice::Shared);
     assert!((pressure_curve_at(&tools.brush(id).unwrap(), layer_core::BrushTarget::Flow, 0.5) - 0.9).abs() < 0.02);
 }
 
 #[test]
 fn a_setting_that_rejoins_the_shared_curve_paints_with_the_curve_the_editor_shows() {
-    let l = english();
     let size = curve_key("size@pressure");
-    let mut tools = crate::tools::ToolMemory::default();
-    let id = tools.duplicate(layer_core::DefaultBrushPreset::Monoline as u32, &l).unwrap();
-    tools.brushes.get_mut(&id).unwrap().curves.insert(size, curve_points(&[[0., 0.], [0.5, 0.2], [1., 1.]]));
+    let (mut tools, id) = old_own_brush(DefaultBrushPreset::Paintbrush as u32, serde_json::json!({"curves": {"size@pressure": [[0., 0.], [0.5, 0.2], [1., 1.]]}}));
     assert!(tools.use_shared_curve(id, size).unwrap());
     let shown = crate::brush_settings::compile_brush_curve(&tools.curve_points(id, crate::PenInput::Pressure.into()).unwrap());
     let painted = pressure_curve_at(&tools.brush(id).unwrap(), layer_core::BrushTarget::Diameter, 0.25);
@@ -216,15 +219,10 @@ fn resetting_a_pen_amount_mid_drag_drops_the_drag_on_its_curve() {
 #[test]
 fn natural_evaluator_reuses_unchanged_tables_and_tracks_three_point_edit_and_shared_revert() {
     use layer_core::ResponseChannel::{PressureOverall, PressureSize};
-    let l = english();
-    let mut tools = crate::tools::ToolMemory::default();
-    let id = tools.duplicate(DefaultBrushPreset::Paintbrush as u32, &l).unwrap();
-    let own = tools.brushes.get_mut(&id).unwrap();
-    own.settings.insert("curve_evaluator".into(), 1.0);
-    own.settings.insert("size@pressure".into(), 1.0);
-    own.curves.insert(crate::PenInput::Pressure.into(), curve_points(&[[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]]));
-    own.curves.insert(curve_key("size@pressure"), curve_points(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]]));
-    tools.refresh_all_compiled_curves();
+    let (mut tools, id) = old_own_brush(DefaultBrushPreset::Paintbrush as u32, serde_json::json!({
+        "settings": {"curve_evaluator": 1.0, "size@pressure": 1.0},
+        "curves": {"pressure": [[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]], "size@pressure": [[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]]},
+    }));
 
     let before = tools.brush(id).unwrap();
     let again = tools.brush(id).unwrap();
@@ -233,7 +231,7 @@ fn natural_evaluator_reuses_unchanged_tables_and_tracks_three_point_edit_and_sha
     let natural_half = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]]).sample(0.5);
     let hermite_half = layer_core::curve_value(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]], 0.5);
     assert!((natural_half - hermite_half).abs() > 0.04);
-    assert!((pressure_curve_at(&before, layer_core::BrushTarget::Diameter, 0.5) - natural_half).abs() < 1e-2);
+    assert!((before.natural_curve_sample(PressureSize, 0.5) - natural_half).abs() < 1e-6);
 
     let edited = vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]];
     tools.set_curve(id, curve_key("size@pressure"), edited.clone()).unwrap();

@@ -2887,31 +2887,18 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
-        let configured = crate::ToolMemory::configured_for_export(
-            stamp_id,
-            &settings,
-            &Default::default(),
-            &Default::default(),
-            Default::default(),
-            None,
-        )
-        .unwrap();
+        let open = |settings| {
+            let mut tools = crate::ToolMemory::default();
+            tools.overrides.insert(stamp_id, settings);
+            tools.brush(stamp_id)
+        };
+        let configured = open(settings).unwrap();
         assert_eq!(configured.stabilization.pressure_smoothing, 0.25);
         assert_eq!(configured.path.spacing_offset_px, 0.5);
         assert_eq!(configured.rendering.wet_edge, 0.6);
         assert_eq!(configured.rendering.burnt_edge, 0.35);
 
-        let out_of_range: std::collections::BTreeMap<String, f32> =
-            [("spacing_offset_px".to_owned(), 20.0)].into_iter().collect();
-        assert!(crate::ToolMemory::configured_for_export(
-            stamp_id,
-            &out_of_range,
-            &Default::default(),
-            &Default::default(),
-            Default::default(),
-            None,
-        )
-        .is_err());
+        assert!(open([("spacing_offset_px".to_owned(), 20.0)].into()).is_err());
     }
 
     #[test]

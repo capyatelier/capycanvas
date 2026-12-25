@@ -16,8 +16,27 @@ fn normalize(result: Result<StoreResponse, StoreError>) -> serde_json::Value {
         r
     });
     match result {
-        Ok(r) => serde_json::json!({"ok":r}),
+        Ok(r) => {
+            let mut reply = serde_json::json!({"ok":r});
+            open_recipes(&mut reply);
+            reply
+        }
         Err(e) => serde_json::json!({"error":e.kind}),
+    }
+}
+fn open_recipes(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(open_recipes),
+        Value::Object(members) => for (key, value) in members {
+            if let (Value::String(text), "recipe") = (&mut *value, key.as_str()) {
+                let mut recipe: Value = serde_json::from_str(text).unwrap();
+                recipe["id"] = Value::Null;
+                *value = recipe;
+            }
+            open_recipes(value);
+        },
+        _ => {}
     }
 }
 #[test]

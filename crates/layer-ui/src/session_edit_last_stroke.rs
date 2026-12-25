@@ -513,7 +513,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .settle_last_stroke(LiveBrushEdit::replace(replacement));
             return;
         };
-        if delta.overrides.brush_type.is_some() || delta.baseline.brush_type.is_some() {
+        if delta.overrides.brush_type.is_some() || delta.overrides.is_empty() && !delta.recipe.is_empty() {
             let replacement = self.engine.configured_brush().clone();
             self.engine
                 .settle_last_stroke(LiveBrushEdit::replace(replacement));
@@ -521,7 +521,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let configured = self.engine.configured_brush();
         let mut setting_keys = std::collections::BTreeSet::new();
-        for key in delta.overrides.settings.keys().chain(delta.baseline.settings.keys()) {
+        for key in delta.overrides.settings.keys() {
             setting_keys.insert(key.clone());
         }
         let mut edits = Vec::new();
@@ -540,17 +540,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             .overrides
             .curves
             .keys()
-            .chain(delta.baseline.curves.keys())
             .copied()
             .collect();
-        let tip_change = (delta.overrides.tip.is_some() || delta.baseline.tip.is_some())
+        let tip_change = delta.overrides.tip.is_some()
             .then(|| configured.tip.clone());
-        let second_tip_change = (delta.overrides.second_tip.is_some() || delta.baseline.second_tip.is_some())
+        let second_tip_change = delta.overrides.second_tip.is_some()
             .then(|| configured.second_tip.clone());
-        let texture_change = (delta.overrides.texture.is_some() || delta.baseline.texture.is_some())
+        let texture_change = delta.overrides.texture.is_some()
             .then(|| configured.grain.clone());
         let secondary_color_change = (!delta.overrides.colors.is_empty()
-            || !delta.baseline.colors.is_empty()
             || edits.iter().any(|(id, _)| id == tool_settings::SECOND_COLOR_SOURCE))
             .then_some(configured.color_dynamics.secondary_color_rgba_linear);
         let resolved_curves = mapping_curves_from(configured);

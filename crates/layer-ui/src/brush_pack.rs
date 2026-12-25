@@ -2,15 +2,15 @@ use crate::brush_library::{
     default_set_order, library_tool, seed_set_order_from_legacy, BrushMeta, BrushSetFamily, OwnSet,
     ResolvedLibrary, SetKey, SET_NAME_LIMIT,
 };
-use crate::brush_settings::{BrushType, SavedBrushImages, SavedBrushTexture, SavedBrushTip};
+use crate::brush_recipes::{Look, NEEDS_NEWER, OldBrush, saved_curves};
+use crate::brush_settings::{BrushFields, BrushType, SavedBrushImages, SavedBrushTexture, SavedBrushTip};
 use crate::localization::{Localizer, MessageId};
 use crate::paper_library::{valid_paper_id, BrushAssetCapacity, BrushAssetKind};
 use crate::tools::{self, OwnBrush, Tool, ToolGroup, ToolMemory, OWN_BRUSH_FIRST};
 use layer_core::authored::PortableId;
 use layer_core::color::RgbColor;
-use layer_core::recipe::{Recipe, SavedRecipe};
+use layer_core::recipe::{built_in_picture, table::MainOnly, PictureUse, Recipe, SavedRecipe};
 use layer_core::DefaultBrushPreset;
-use layer_core::recipe::table::MainOnly;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::{fmt, str::FromStr};
@@ -20,6 +20,7 @@ pub const BRUSH_ARCHIVE_VERSION: u32 = 1;
 pub const BRUSH_ARCHIVE_SECOND_TIP_VERSION: u32 = 2;
 pub const BRUSH_ARCHIVE_SETTING_CURVE_VERSION: u32 = 3;
 pub const BRUSH_ARCHIVE_EXTENDED_VERSION: u32 = 4;
+pub const BRUSH_ARCHIVE_RECIPE_VERSION: u32 = 5;
 pub const MAX_BRUSH_ARCHIVE_METADATA: usize = 16 * 1024 * 1024;
 pub const MAX_BRUSH_ARCHIVE_ENTRIES: usize = 2_050;
 pub const MAX_BRUSH_JOB_BRUSHES: usize = 20_000;
@@ -141,6 +142,7 @@ pub struct PackSet {
 pub struct PackBrush {
     pub uid: PortableId, pub base: PortableBrushRef, pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub set: Option<PortableSetRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub recipe: Option<SavedRecipe>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub settings: BTreeMap<String, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub colors: BTreeMap<String, RgbColor>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub curves: crate::CurveOverrides,
@@ -156,11 +158,28 @@ impl PackBrush {
     pub fn base_preset(&self) -> Result<DefaultBrushPreset, String> {
         match self.base { PortableBrushRef::Builtin(p) => Ok(p), PortableBrushRef::Own(_) => Err("Brush base must be a built-in preset".into()) }
     }
-    pub fn required_assets(&self) -> BTreeSet<(BrushAssetKind, String)> { let mut out = BTreeSet::new(); collect_assets(self.images(), &mut out); out }
+    fn from_recipe(recipe: &Recipe, base: DefaultBrushPreset, set: Option<PortableSetRef>, meta: Option<BrushMeta>) -> Result<Self, String> {
+        Ok(Self {
+            uid: recipe.id.parse()?, base: PortableBrushRef::Builtin(base), name: recipe.name.clone(), set, recipe: Some(recipe.into()),
+            settings: BTreeMap::new(), colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta,
+        })
+    }
+    pub fn required_assets(&self) -> BTreeSet<(BrushAssetKind, String)> {
+        let mut out = BTreeSet::new();
+        collect_assets(self.images(), &mut out);
+        if let Some(recipe) = &self.recipe { collect_pictures(recipe, &mut out); }
+        out
+    }
     pub fn images(&self) -> SavedBrushImages<'_> { SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() } }
 }
 
 impl PackBrushOverride {
+    fn fields(&self) -> BrushFields {
+        BrushFields {
+            settings: self.settings.clone(), colors: self.colors.clone(), curves: self.curves.clone(), tip: self.tip.clone(),
+            second_tip: self.second_tip.clone(), texture: self.texture.clone(), brush_type: self.brush_type,
+        }
+    }
     pub fn images(&self) -> SavedBrushImages<'_> { SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() } }
 }
 
@@ -317,6 +336,14 @@ fn collect_assets(images: SavedBrushImages, out: &mut BTreeSet<(BrushAssetKind, 
     }
 }
 
+fn collect_pictures(recipe: &SavedRecipe, out: &mut BTreeSet<(BrushAssetKind, String)>) {
+    out.extend(recipe.pictures().into_iter().filter(|(_, name)| built_in_picture(name).is_none()).filter_map(|(kind, name)| match kind {
+        PictureUse::Tip => Some((BrushAssetKind::Tip, name)),
+        PictureUse::Texture => Some((BrushAssetKind::Texture, name)),
+        PictureUse::Original => None,
+    }));
+}
+
 impl PackBrush {
     pub fn validate_authored(&self) -> Result<(), String> {
         self.to_snapshot().map(|_| ())
@@ -326,11 +353,12 @@ impl PackBrush {
         let PortableBrushRef::Builtin(base) = self.base else {
             return Err("Brush must be based on a built-in preset".into());
         };
-        validate_authored(base, tools::baseline(base, [(&self.settings, self.images(), self.brush_type)]), &self.settings, None, &self.colors, &self.curves, None, self.images(), self.brush_type, self.options.as_ref())
-            .map(|mut brush| {
-                brush.prepare_motion_kernels(None);
-                crate::tool_settings::settled(base as u32, brush)
-            })
+        let mut brush = match &self.recipe {
+            Some(recipe) => Look::read(recipe, &self.name)?.brush,
+            None => validate_authored(base, tools::baseline(base, [(&self.settings, self.images(), self.brush_type)]), &self.settings, None, &self.colors, &self.curves, None, self.images(), self.brush_type, self.options.as_ref())?,
+        };
+        brush.prepare_motion_kernels(None);
+        Ok(crate::tool_settings::settled(base as u32, brush))
     }
 }
 
@@ -363,14 +391,17 @@ impl BrushArchiveManifest {
     }
     pub fn required_assets(&self) -> BTreeSet<(BrushAssetKind, String)> {
         let mut out = BTreeSet::new();
-        for b in &self.brushes { collect_assets(b.images(), &mut out); }
+        for b in &self.brushes { out.append(&mut b.required_assets()); }
         for o in &self.overrides { collect_assets(o.images(), &mut out); }
         out
     }
 
     pub fn abr_assets(&self) -> BTreeSet<(BrushAssetKind, String)> {
         let mut out = BTreeSet::new();
-        for b in &self.brushes { collect_assets(SavedBrushImages { second_tip: None, ..b.images() }, &mut out); }
+        for brush in self.brushes.iter().filter_map(|b| b.to_snapshot().ok()) {
+            let (tip, texture) = (SavedBrushTip::from_tip(&brush.tip), SavedBrushTexture::from_grain(brush.grain.as_ref()));
+            collect_assets(SavedBrushImages { tip: Some(&tip), second_tip: None, texture: Some(&texture) }, &mut out);
+        }
         out
     }
 
@@ -380,7 +411,9 @@ impl BrushArchiveManifest {
         let setting_curves = self.brushes.iter().map(|b| &b.curves).chain(self.overrides.iter().map(|o| &o.curves)).any(uses_setting_curves);
         let second_tip = self.brushes.iter().any(|b| uses_second_tip(&b.settings, b.second_tip.as_ref()))
             || self.overrides.iter().any(|o| uses_second_tip(&o.settings, o.second_tip.as_ref()));
-        if extended {
+        if self.brushes.iter().any(|b| b.recipe.is_some()) {
+            BRUSH_ARCHIVE_RECIPE_VERSION
+        } else if extended {
             BRUSH_ARCHIVE_EXTENDED_VERSION
         } else if setting_curves {
             BRUSH_ARCHIVE_SETTING_CURVE_VERSION
@@ -394,7 +427,7 @@ impl BrushArchiveManifest {
     pub fn validate(&self) -> Result<(), ManifestError> {
         let inv = |msg: &str| ManifestError::Invalid(msg.into());
         if self.format != BRUSH_ARCHIVE_FORMAT { return Err(inv("Not a Capy Canvas brush file")); }
-        if !(BRUSH_ARCHIVE_VERSION..=BRUSH_ARCHIVE_EXTENDED_VERSION).contains(&self.version) { return Err(ManifestError::UnsupportedVersion); }
+        if !(BRUSH_ARCHIVE_VERSION..=BRUSH_ARCHIVE_RECIPE_VERSION).contains(&self.version) { return Err(ManifestError::UnsupportedVersion); }
         if self.required_version() > self.version { return Err(inv("This brush file version can't hold these brush settings")); }
         if self.brushes.len() > MAX_BRUSH_JOB_BRUSHES { return Err(inv("Brush file exceeds brush limit")); }
         if self.kind == BrushArchiveKind::Pack && (!self.layouts.is_empty() || !self.family_layouts.is_empty() || !self.overrides.is_empty() || !self.pins.is_empty() || !self.hidden_sets.is_empty() || !self.hidden_brushes.is_empty() || !self.tiles.is_empty()) {
@@ -414,8 +447,12 @@ impl BrushArchiveManifest {
             if let Some(PortableSetRef::Own(u)) = b.set && !set_uids.contains(&u) {
                 return Err(inv("Brush references a missing set"));
             }
-            let baseline = validate_authored(base, tools::baseline(base, [(&b.settings, b.images(), b.brush_type)]), &b.settings, None, &b.colors, &b.curves, None, b.images(), b.brush_type, b.options.as_ref()).map_err(ManifestError::Invalid)?;
-            baselines.insert(b.uid, (base, baseline, &b.settings, &b.curves));
+            let (baseline, curves) = match &b.recipe {
+                Some(recipe) => Look::read(recipe, &b.name).map(|look| (look.brush, look.curves)),
+                None => validate_authored(base, tools::baseline(base, [(&b.settings, b.images(), b.brush_type)]), &b.settings, None, &b.colors, &b.curves, None, b.images(), b.brush_type, b.options.as_ref())
+                    .map(|brush| (brush, b.curves.clone())),
+            }.map_err(ManifestError::Invalid)?;
+            baselines.insert(b.uid, (base, baseline, b.recipe.is_none().then_some(&b.settings), curves));
         }
         let check_set = |r: PortableSetRef| match r { PortableSetRef::Builtin(_) => Ok(()), PortableSetRef::Own(u) if set_uids.contains(&u) => Ok(()), _ => Err(inv("Manifest references an unknown set")) };
         let check_brush = |r: PortableBrushRef| match r { PortableBrushRef::Builtin(_) => Ok(()), PortableBrushRef::Own(u) if baselines.contains_key(&u) => Ok(()), _ => Err(inv("Manifest references an unknown brush")) };
@@ -445,7 +482,7 @@ impl BrushArchiveManifest {
             if !ov_targets.insert(ov.target) { return Err(ManifestError::DuplicateBrushUid); }
             let (base, baseline, saved_s, saved_c) = match ov.target {
                 PortableBrushRef::Builtin(p) => (p, tools::baseline(p, [(&ov.settings, ov.images(), ov.brush_type)]), None, &empty),
-                PortableBrushRef::Own(u) => { let (b, s, sv, cv) = &baselines[&u]; (*b, s.clone(), Some(*sv), *cv) }
+                PortableBrushRef::Own(u) => { let (b, s, sv, cv) = &baselines[&u]; (*b, s.clone(), *sv, cv) }
             };
             validate_authored(base, baseline, &ov.settings, saved_s, &ov.colors, &ov.curves,
                 Some(saved_c), ov.images(), ov.brush_type, None).map_err(ManifestError::Invalid)?;
@@ -484,7 +521,7 @@ pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, Manif
     let obj = value.as_object_mut().ok_or_else(|| ManifestError::Invalid("Brush manifest must be a JSON object".into()))?;
     if obj.get("format").and_then(|v| v.as_str()) != Some(BRUSH_ARCHIVE_FORMAT) { return Err(ManifestError::Invalid("Not a Capy Canvas brush file".into())); }
     let version = match obj.get("version").and_then(|v| v.as_u64()) {
-        Some(v) if (u64::from(BRUSH_ARCHIVE_VERSION)..=u64::from(BRUSH_ARCHIVE_EXTENDED_VERSION)).contains(&v) => v,
+        Some(v) if (u64::from(BRUSH_ARCHIVE_VERSION)..=u64::from(BRUSH_ARCHIVE_RECIPE_VERSION)).contains(&v) => v,
         Some(_) => return Err(ManifestError::UnsupportedVersion),
         None => return Err(ManifestError::Invalid("Missing brush manifest version".into())),
     };
@@ -550,63 +587,30 @@ pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, Manif
 }
 
 impl ToolMemory {
-    pub fn configured_for_export(
-        base: u32, settings: &BTreeMap<String, f32>, colors: &BTreeMap<String, RgbColor>,
-        curves: &crate::CurveOverrides, images: SavedBrushImages, brush_type: Option<BrushType>,
-    ) -> Result<layer_core::BrushSnapshot, String> {
-        Self::configured(base, tools::baseline(tools::preset(base)?, [(settings, images, brush_type)]), settings, None, colors, curves, None, images, brush_type, None, layer_core::color::RgbSpace::Srgb)
-            .map(|brush| crate::tool_settings::settled(base, brush))
-    }
-
     pub fn collect_referenced_brush_assets(&self) -> BTreeSet<(BrushAssetKind, String)> {
         let mut out = BTreeSet::new();
-        for own in self.brushes.values() { collect_assets(own.images(), &mut out); }
+        for own in self.brushes.values() {
+            collect_assets(own.images(), &mut out);
+            if let Some(recipe) = &own.recipe { collect_pictures(recipe, &mut out); }
+        }
         for tip in self.tips.values().chain(self.second_tips.values()) { collect_assets(SavedBrushImages { tip: Some(tip), ..SavedBrushImages::default() }, &mut out); }
         for tex in self.textures.values() { collect_assets(SavedBrushImages { texture: Some(tex), ..SavedBrushImages::default() }, &mut out); }
         out
     }
 
-    pub fn ids_needing_uids(&self, target: &BrushExportTarget) -> (Vec<u32>, Vec<u32>) {
-        let (mut brushes, mut sets) = (Vec::new(), Vec::new());
-        let mut push_brush = |id: u32| { if id >= OWN_BRUSH_FIRST && self.has_own_brush(id) && self.own_brush_uid(id).is_none() && !brushes.contains(&id) { brushes.push(id); } };
+    pub fn sets_needing_uids(&self, target: &BrushExportTarget) -> Vec<u32> {
+        let unnamed = |id: &u32| self.sets.get(id).is_some_and(|set| set.uid.is_none());
         match target {
-            BrushExportTarget::Brush { id } => push_brush(*id),
-            BrushExportTarget::Set { set } => {
-                if let SetKey::Own(sid) = *set && self.has_own_set(sid) && self.own_set_uid(sid).is_none() { sets.push(sid); }
-                ResolvedLibrary::of(self).brushes_of(*set).iter().copied().for_each(push_brush);
-            }
-            BrushExportTarget::LibraryBackup => {
-                self.brushes.keys().copied().for_each(push_brush);
-                sets.extend(self.sets.iter().filter(|(_, s)| s.uid.is_none()).map(|(&id, _)| id));
-            }
+            BrushExportTarget::Set { set: SetKey::Own(id) } => Some(*id).filter(unnamed).into_iter().collect(),
+            BrushExportTarget::LibraryBackup => self.sets.keys().copied().filter(unnamed).collect(),
+            _ => Vec::new(),
         }
-        (brushes, sets)
     }
 
     fn effective_pack_brush(&self, id: u32, set: Option<PortableSetRef>, l: &Localizer) -> Result<PackBrush, String> {
-        let (own, rebased) = (self.brushes.get(&id), self.brush_types.contains_key(&id));
-        let merge_map = |base: Option<&BTreeMap<_, _>>, ov: Option<&BTreeMap<_, _>>| {
-            let mut m = if rebased { BTreeMap::new() } else { base.cloned().unwrap_or_default() };
-            if let Some(ov) = ov { m.extend(ov.clone()); }
-            m
-        };
-        let mut colors = if rebased { BTreeMap::new() } else { own.map_or_else(BTreeMap::new, |o| o.colors.clone()) };
-        if let Some(ov) = self.colors.get(&id) { colors.extend(ov.clone()); }
-        let empty = crate::CurveOverrides::new();
-        let saved_curves = if rebased { &empty } else { own.map_or(&empty, |o| &o.curves) };
-        let curves = tools::merged_curves(saved_curves, self.curves.get(&id).unwrap_or(&empty));
-        Ok(PackBrush {
-            uid: own.and_then(|o| o.uid).unwrap_or_else(PortableId::random),
-            base: PortableBrushRef::Builtin(self.base(id)?),
-            name: self.label(id, l).ok_or("Unknown brush")?.to_string(),
-            set, settings: merge_map(own.map(|o| &o.settings), self.overrides.get(&id)), colors, curves,
-            tip: self.tips.get(&id).cloned().or_else(|| (!rebased).then(|| own.and_then(|o| o.tip.clone())).flatten()),
-            second_tip: self.second_tips.get(&id).cloned().or_else(|| (!rebased).then(|| own.and_then(|o| o.second_tip.clone())).flatten()),
-            texture: self.textures.get(&id).cloned().or_else(|| (!rebased).then(|| own.and_then(|o| o.texture.clone())).flatten()),
-            brush_type: self.brush_types.get(&id).copied().or_else(|| own.and_then(|o| o.brush_type)),
-            options: (!rebased).then(|| own.and_then(|o| o.options.clone())).flatten(),
-            meta: own.and_then(|o| o.meta.clone()),
-        })
+        let name = self.label(id, l).ok_or("Unknown brush")?.to_string();
+        let recipe = Recipe { name, ..self.recipe_with(id, |_| true)? };
+        PackBrush::from_recipe(&recipe, self.base(id)?, set, self.brushes.get(&id).and_then(|own| own.meta.clone()))
     }
 
     pub fn portable_brush_ref(&self, id: u32) -> Result<PortableBrushRef, String> {
@@ -640,12 +644,9 @@ impl ToolMemory {
                 out.sets.push(PackSet { uid: s.uid.ok_or("Own brush set has no portable UID")?, tool, name: s.name.clone(), origin: s.origin });
             }
             for (&id, own) in &self.brushes {
-                out.brushes.push(PackBrush {
-                    uid: own.uid.ok_or("Own brush has no portable UID")?, base: PortableBrushRef::Builtin(tools::preset(own.base)?),
-                    name: own.name.clone(), set: resolved.set_of(id).map(|s| self.portable_set_ref(s)).transpose()?,
-                    settings: own.settings.clone(), colors: own.colors.clone(), curves: own.curves.clone(),
-                    tip: own.tip.clone(), second_tip: own.second_tip.clone(), texture: own.texture.clone(), brush_type: own.brush_type, options: own.options.clone(), meta: own.meta.clone(),
-                });
+                let recipe = own.look(id).saved.read(&own.name).ok_or(NEEDS_NEWER)?;
+                let set = resolved.set_of(id).map(|s| self.portable_set_ref(s)).transpose()?;
+                out.brushes.push(PackBrush::from_recipe(&recipe, tools::preset(own.base)?, set, own.meta.clone())?);
             }
             out.set_order = resolved.all_sets().iter().filter_map(|&sk| self.portable_set_ref(sk).ok()).collect();
             for (&sk, list) in &self.members { if let Ok(sr) = self.portable_set_ref(sk) { out.members.insert(sr, list.iter().filter_map(|&id| self.portable_brush_ref(id).ok()).collect()); } }
@@ -891,14 +892,13 @@ pub fn abr_export_loss_notes(manifest: &BrushArchiveManifest, l: &Localizer) -> 
         if !notes.contains(&text) { notes.push(text); }
     };
     for b in &manifest.brushes {
-        let Ok(base) = b.base_preset() else { continue };
-        let Ok(snap) = ToolMemory::configured_for_export(base as u32, &b.settings, &b.colors, &b.curves, b.images(), b.brush_type) else { continue };
+        let (Ok(snap), Some(recipe)) = (b.to_snapshot(), b.recipe.as_ref().and_then(|saved| saved.read(&b.name))) else { continue };
         if !snap.is_stamp() || snap.contact.is_some() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_ENGINE); }
         if matches!(snap.tip, layer_core::BrushTip::Masks { ref assets, .. } if assets.len() > 1) { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_MULTI_TIP); }
-        if !b.curves.is_empty() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_CURVES); }
+        if !saved_curves(&recipe).is_empty() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_CURVES); }
         if snap.taper.mode != layer_core::TaperMode::Off { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_TAPER); }
-        if !b.colors.is_empty() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_SECONDARY_COLOR); }
-        if uses_second_tip(&b.settings, b.second_tip.as_ref()) { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_SECOND_TIP); }
+        if recipe.second_color.is_some() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_SECONDARY_COLOR); }
+        if recipe.second.is_some() || recipe.main.tip.second_color.is_some() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_SECOND_TIP); }
         if let Some(grain) = &snap.grain && grain.depth > 0.0
             && grain.texture.as_ref().is_none_or(|a| layer_core::paper::paper_id_from_asset(&a.0).is_none_or(|id| layer_core::paper::built_in_paper(id).is_some()))
         {
@@ -978,11 +978,19 @@ fn allocate_unique_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, or
     Ok(key)
 }
 
-fn own_brush_from_pack(base: u32, name: String, pb: &PackBrush, uid: PortableId, meta: Option<BrushMeta>) -> OwnBrush {
-    OwnBrush {
-        base, name, original: None, settings: pb.settings.clone(), colors: pb.colors.clone(), curves: pb.curves.clone(),
-        tip: pb.tip.clone(), second_tip: pb.second_tip.clone(), texture: pb.texture.clone(), brush_type: pb.brush_type, options: pb.options.clone(), meta, uid: Some(uid), generation: 1,
-    }
+fn own_brush_from_pack(
+    number: u32, name: String, pb: &PackBrush, uid: PortableId, meta: Option<BrushMeta>, unsaved: &BrushFields,
+) -> Result<(OwnBrush, BrushFields), String> {
+    let base = pb.base_preset()? as u32;
+    let OldBrush { mut recipe, woken, .. } = match &pb.recipe {
+        Some(saved) => OldBrush { recipe: saved.read(&pb.name).ok_or(NEEDS_NEWER)?, left_out: Vec::new(), woken: BrushFields::default() },
+        None => OwnBrush {
+            base, name: pb.name.clone(), settings: pb.settings.clone(), colors: pb.colors.clone(), curves: pb.curves.clone(), tip: pb.tip.clone(),
+            second_tip: pb.second_tip.clone(), texture: pb.texture.clone(), brush_type: pb.brush_type, options: pb.options.clone(), ..OwnBrush::default()
+        }.converted(number, unsaved)?,
+    };
+    (recipe.id, recipe.name) = (uid.to_string(), name.clone());
+    Ok((OwnBrush { meta, generation: 1, ..OwnBrush::from_recipe(base, name, &recipe) }, woken.under(unsaved)))
 }
 
 pub(crate) struct ImportPackResult { pub created_sets: Vec<SetKey>, pub created_brushes: Vec<u32>, pub target_sets: Vec<SetKey> }
@@ -1041,8 +1049,8 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
             let resolved = ResolvedLibrary::of(tools);
             let taken: HashSet<String> = resolved.brushes_of(dest_set).iter().filter_map(|&id| tools.label(id, l)).map(|s| s.trim().to_lowercase()).collect();
             let id = tools.alloc_brush_id()?;
-            tools.brushes.insert(id, own_brush_from_pack(pb.base_preset()? as u32, unique_name_in_taken(&pb.name, &taken), pb, PortableId::random(), Some(meta)));
-            tools.refresh_compiled_curves(id);
+            let (own, _) = own_brush_from_pack(id, unique_name_in_taken(&pb.name, &taken), pb, PortableId::random(), Some(meta), &BrushFields::default())?;
+            tools.brushes.insert(id, own);
             let mut members = resolved.brushes_of(dest_set).to_vec();
             members.push(id);
             tools.members.insert(dest_set, members);
@@ -1076,21 +1084,22 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
     }
     let mut brush_map: BTreeMap<_, _> = DefaultBrushPreset::ALL.into_iter().map(|p| (PortableBrushRef::Builtin(p), p as u32)).collect();
     let mut matched_brushes = BTreeSet::new();
-    for pb in &manifest.brushes {
-        let updated = own_brush_from_pack(pb.base_preset()? as u32, pb.name.clone(), pb, pb.uid, pb.meta.clone());
-        let id = match uid_index.resolve_brush(pb.uid, PortableIdentityMode::UniqueMatch).map_err(str::to_string)? {
-            Some(local_id) => {
-                if let Some(ex) = tools.brushes.get_mut(&local_id)
-                    && (ex.base != updated.base || ex.name != updated.name || ex.settings != updated.settings || ex.colors != updated.colors
-                        || ex.curves != updated.curves || ex.tip != updated.tip || ex.second_tip != updated.second_tip || ex.texture != updated.texture || ex.brush_type != updated.brush_type || ex.options != updated.options || ex.meta != updated.meta)
-                { *ex = OwnBrush { generation: ex.generation.wrapping_add(1), ..updated }; }
-                local_id
-            }
-            None => { let id = tools.alloc_brush_id()?; tools.brushes.insert(id, updated); id }
-        };
-        matched_brushes.insert(id); brush_map.insert(PortableBrushRef::Own(pb.uid), id);
-    }
     let replace = mode == RestoreBackupMode::Replace;
+    let mut unsaved: BTreeMap<_, _> = manifest.overrides.iter().map(|ov| (ov.target, ov.fields())).collect();
+    for pb in &manifest.brushes {
+        let local = uid_index.resolve_brush(pb.uid, PortableIdentityMode::UniqueMatch).map_err(str::to_string)?;
+        let id = match local { Some(id) => id, None => tools.alloc_brush_id()? };
+        let target = PortableBrushRef::Own(pb.uid);
+        let changes = unsaved.get(&target).cloned().unwrap_or_else(|| if replace { BrushFields::default() } else { tools.values(id).overrides });
+        let (updated, changes) = own_brush_from_pack(id, pb.name.clone(), pb, pb.uid, pb.meta.clone(), &changes)?;
+        let kept = tools.brushes.get(&id).map(|own| (own.generation, OwnBrush { generation: updated.generation, ..own.clone() }));
+        if !kept.as_ref().is_some_and(|(_, own)| crate::brush_library::same_own_brush(id, own, &updated)) {
+            let generation = kept.map_or(updated.generation, |(generation, _)| generation.wrapping_add(1));
+            tools.brushes.insert(id, OwnBrush { generation, ..updated });
+        }
+        unsaved.insert(target, changes);
+        matched_brushes.insert(id); brush_map.insert(target, id);
+    }
     let unmatched_own: Vec<u32> = if replace {
         for sid in tools.sets.keys().copied().filter(|id| !matched_sets.contains(id)).collect::<Vec<_>>() {
             if let Some(r) = tools.sets.remove(&sid) { tools.record_set_tombstone(sid, r.uid); }
@@ -1099,16 +1108,11 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
         tools.textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.set_order.clear(); tools.members.clear();
         tools.brushes.keys().copied().filter(|id| !matched_brushes.contains(id)).collect()
     } else { Vec::new() };
+    for (target, changes) in unsaved {
+        if let Some(&id) = brush_map.get(&target) { tools.set_changes(id, changes); }
+    }
     for ov in &manifest.overrides {
-        let Some(&id) = brush_map.get(&ov.target) else { continue };
-        set_or_remove(&mut tools.overrides, id, (!ov.settings.is_empty()).then(|| ov.settings.clone()));
-        set_or_remove(&mut tools.colors, id, (!ov.colors.is_empty()).then(|| ov.colors.clone()));
-        set_or_remove(&mut tools.curves, id, (!ov.curves.is_empty()).then(|| ov.curves.clone()));
-        set_or_remove(&mut tools.tips, id, ov.tip.clone());
-        set_or_remove(&mut tools.second_tips, id, ov.second_tip.clone());
-        set_or_remove(&mut tools.textures, id, ov.texture.clone());
-        set_or_remove(&mut tools.brush_types, id, ov.brush_type);
-        set_or_remove(&mut tools.panel, id, ov.panel.clone());
+        if let Some(&id) = brush_map.get(&ov.target) { set_or_remove(&mut tools.panel, id, ov.panel.clone()); }
     }
     let current_res = ResolvedLibrary::of(tools);
     if !manifest.set_order.is_empty() {
@@ -1194,7 +1198,7 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
     Ok(RestoreBackupResult { changed, touched_pins })
 }
 
-fn set_or_remove<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, val: Option<V>) {
+pub(crate) fn set_or_remove<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, val: Option<V>) {
     if let Some(v) = val { map.insert(key, v); } else { map.remove(&key); }
 }
 

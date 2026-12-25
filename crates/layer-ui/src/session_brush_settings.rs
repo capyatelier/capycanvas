@@ -202,7 +202,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.on_live_brush_tip_edited(target);
                         }
                     } else if let brush_settings::SavedBrushTip::Images { assets, .. } = self.tools.tip_of(preset, target)? {
-                        let order = self.tools.own_tip(preset, target).and_then(brush_settings::SavedBrushTip::order).unwrap_or_default();
+                        let order = self.tools.type_tip(preset, target)?.order().unwrap_or_default();
                         self.try_mutate_session(|m| m.tools.set_tip(preset, target, brush_settings::SavedBrushTip::Images { assets, order }))?;
                         self.brush_history.break_coalescing();
                         self.select_brush_preserving_use(preset)?;
@@ -1615,28 +1615,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             self.tools.curves.get(&preset).unwrap_or(&empty_curves)
         };
-        let default_curves = self.tools.brushes.get(&preset).map_or(&empty_curves, |own| &own.curves);
+        let default_curves = self.tools.saved_curves(preset).unwrap_or(&empty_curves);
         let tip_override = self.tools.tips.get(&preset);
         let second_tip_override = self.tools.second_tips.get(&preset);
-        let default_second_tip = self
-            .tools
-            .brushes
-            .get(&preset)
-            .and_then(|own| own.second_tip.as_ref())
-            .filter(|_| !self.tools.brush_types.contains_key(&preset));
-        let default_tip = self
-            .tools
-            .brushes
-            .get(&preset)
-            .and_then(|own| own.tip.as_ref())
-            .filter(|_| !self.tools.brush_types.contains_key(&preset));
         let texture_override = self.tools.textures.get(&preset);
-        let default_texture = self
-            .tools
-            .brushes
-            .get(&preset)
-            .and_then(|own| own.texture.as_ref())
-            .filter(|_| !self.tools.brush_types.contains_key(&preset));
         let tip_library = self.papers.tip_entries.as_deref().unwrap_or(&[]);
         let paper_library = self.papers.entries.as_deref().unwrap_or(&[]);
         let document_paper_key = self.active_document_paper_key();
@@ -1670,8 +1652,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             Vec::new()
         };
-        let base_texture = default_texture.cloned()
-            .unwrap_or_else(|| brush_settings::SavedBrushTexture::from_grain(raw_defaults.grain.as_ref()));
+        let base_texture = brush_settings::SavedBrushTexture::from_grain(raw_defaults.grain.as_ref());
         let texture_dormant = tool_settings::takes_texture(brush) && brush.grain.is_none();
         let second_tip_dormant = tool_settings::waking_second_tip_mode(self.state.brush.base, brush, stroke).is_some();
         let probes = (texture_dormant || second_tip_dormant).then(|| {
@@ -1735,11 +1716,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             curves,
             default_curves,
             tip_override,
-            default_tip,
             second_tip_override,
-            default_second_tip,
             texture_override,
-            default_texture: Some(&base_texture),
+            default_texture: &base_texture,
             default_brush_type,
             tip_library,
             paper_library,
@@ -1779,7 +1758,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if live.keys().any(|key| key.is_setting() && key.input() == pen_input) {
             return true;
         }
-        let saved = self.tools.brushes.get(&preset).map_or(&empty, |own| &own.curves);
+        let saved = self.tools.saved_curves(preset).unwrap_or(&empty);
         let space = self.engine.document().composition().color.space;
         let Ok(defaults) = self.tools.type_defaults_in(preset, space) else {
             return false;

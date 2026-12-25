@@ -3189,6 +3189,7 @@ mod tests {
             base: PortableBrushRef::Builtin(layer_core::DefaultBrushPreset::Paintbrush),
             name: "Imported tip".into(),
             set: None,
+            recipe: None,
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),

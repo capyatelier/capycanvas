@@ -236,15 +236,18 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Save Changes as New Brush place the copy right after its original
   (`OwnBrush::original`), choose it, open its name field and scroll Tool Set to
   it; the editor's Undo removes the copy again.
-  `ToolMemory::brushes` saves each own brush as its built-in base, a name
-  and its own baseline settings; its defaults are the base's with those settings
-  applied, so a new copy shows no changes. Update Default moves the brush's
-  changes into that baseline; Undo restores both. Tool Set lists own brushes after the
+  `ToolMemory::brushes` saves each own brush as a name, its built-in base and a
+  [recipe](../reference/brush-recipe.md) that says how it paints
+  (`OwnBrush::recipe`), so a new copy shows no changes. A brush saved by an older
+  build has settings on top of its base instead; `OwnBrush::converted` reads them
+  as a recipe, and the brush's next change writes it. Update Default puts the
+  brush's changes into the recipe and leaves its other rules and images alone;
+  Undo restores both. Tool Set lists own brushes after the
   built-in brushes of their base's set, with a preview drawn from the brush
   (`brush_swatch`). Every brush preview, built-in or own, draws one sample
   stroke (`BrushPreview`): Procreate's wave and pressure swell across a
-  1600 × 320 canvas at the brush's preview size, which own brushes save as
-  `preview_*` settings and built-in brushes take from their default size,
+  1600 × 320 canvas at the brush's preview size, which brushes
+  imported from Procreate keep in their recipe and others take from their default size,
   kept within 16–100 px. `swatch_stroke` takes the canvas, so parity renders
   draw the same stroke on Procreate's 1060 × 324 canvas
   (`PROCREATE_PREVIEW_CANVAS`). Toolbar tiles, tool slots and bubbles hold built-in

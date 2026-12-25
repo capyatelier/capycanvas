@@ -16,7 +16,7 @@ mod write;
 
 pub use change::RecipeChange;
 pub use compile::{Compiled, CompiledSecond, compile};
-pub use convert::{Converted, from_snapshot};
+pub use convert::{Converted, RuleShape, draw_curves, from_snapshot, pressure_curves, rule_shapes};
 pub use forgive::read_saved;
 pub use needs::asleep;
 pub use pair::beside;

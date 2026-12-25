@@ -317,7 +317,7 @@ fn a_beta_store_opens_and_finishes_its_waiting_brush_changes() {
     };
     let expected = |list: &[(&str, f32)]| list.iter().map(|(name, spacing)| ((*name).to_owned(), *spacing)).collect::<Vec<_>>();
     assert_eq!(brushes(&mut browser), expected(&[
-        ("Imported pictures", 0.2), ("My blender", 0.1), ("Mask", 0.6), ("Curve for one setting", 0.18), ("Blender Copy", 0.4), ("Mask Copy", 0.2), ("G-Pen Copy", 0.18),
+        ("Imported pictures", 0.2), ("My blender", 0.1), ("Mask", 0.6), ("Curve for one setting", 0.12), ("Blender Copy", 0.4), ("Mask Copy", 0.2), ("G-Pen Copy", 0.12),
     ]));
     let StoreResponse::Pending(changes) = browser.execute(StoreRequest::Pending, 2000).unwrap() else { panic!() };
     assert_eq!(changes.len(), 5);
@@ -327,8 +327,8 @@ fn a_beta_store_opens_and_finishes_its_waiting_brush_changes() {
         browser.execute(StoreRequest::ApplyOp { operation_id, owner, op, now }, 2000).unwrap();
     }
     assert_eq!(brushes(&mut browser), expected(&[
-        ("Imported pictures", 0.2), ("Blender", 0.1), ("Mask", 0.2), ("Imported options", 0.15), ("Curve for one setting", 0.18), ("Blender Copy", 0.4),
-        ("Mask Copy", 0.2), ("G-Pen Copy", 0.18), ("My blender Copy", 0.1), ("Mask", 0.2), ("Wash", 0.2), ("Two colors", 0.34), ("Sleeping mask", 0.2),
+        ("Imported pictures", 0.2), ("Blender", 0.1), ("Mask", 0.2), ("Imported options", 0.15), ("Curve for one setting", 0.12), ("Blender Copy", 0.4),
+        ("Mask Copy", 0.2), ("G-Pen Copy", 0.12), ("My blender Copy", 0.1), ("Mask", 0.2), ("Wash", 0.2), ("Two colors", 0.34), ("Sleeping mask", 0.2),
         ("Woken mask", 0.2), ("Unsaved mask", 0.2), ("Mask on a brush that mixes", 0.34),
     ]));
 }

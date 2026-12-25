@@ -88,16 +88,15 @@ fn the_size_shown_for_an_imported_brush_is_the_size_it_paints() {
     let manifest = imported(&[("maxSize", 1.), ("minSize", 0.05), ("plotSpacing", 0.)], &[]);
     let mut earlier = manifest.clone();
     earlier.brushes[0].options.as_mut().unwrap().spacing_caps_size = true;
-    let largest = layer_core::tip_unit_px(true);
     let mut cards = Vec::new();
-    for (manifest, expected) in [(manifest, [4., 300., 1000., 2048.]), (earlier, [12.8 * layer_core::ANALYTIC_UNIT_SCALE, largest, largest, largest])] {
+    for manifest in [manifest, earlier] {
         let (mut session, id) = library(manifest);
         cards.push(card(&mut session, id).dabs);
         session.dispatch(UiAction::SelectBrush { id }).unwrap();
-        for (asked, expected) in [4., 300., 1000., 2048.].into_iter().zip(expected) {
+        for asked in [4., 300., 1000., 2048.] {
             session.dispatch(UiAction::SetBrushSize { value: asked }).unwrap();
             let shown = session.state().brush.diameter;
-            assert!((shown - expected).abs() < 1e-3, "asked {asked}, shown {shown}, expected {expected}");
+            assert!((shown - asked).abs() < 1e-3, "asked {asked}, shown {shown}");
             assert_eq!(session.state().tool_settings.iter().find(|s| s.id == "size").unwrap().value, shown);
             let dabs = draw(session.engine().configured_brush(), &path(&[(0., 0), (40., 40_000)]));
             assert!(dabs.iter().all(|dab| (dab.radii[0] * 2. - shown).abs() < 1e-2), "asked {asked}, shown {shown}, painted {}", dabs[0].radii[0] * 2.);

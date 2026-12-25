@@ -17,7 +17,7 @@ use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush, PortableSetRef,
 };
 use layer_ui::paper_library::{BrushAssetKind, stored_paper};
-use layer_ui::{BrushCurveKey, CurveChoice, PenInput, SavedBrushTexture, SavedBrushTip, ToolMemory};
+use layer_ui::{BrushCurveKey, CurveChoice, PenInput, SavedBrushTexture, SavedBrushTip};
 use psd_format::PsdError;
 use psd_format::abr::{AbrFile, AbrSample, LegacyTip, parse_within, write_v6_folders};
 use psd_format::descriptor::{Descriptor, Id, UnicodeString, Value};
@@ -675,8 +675,9 @@ fn brvr(ctrl: i32, jitter: f32, min: f32, fade: u32) -> Value {
     )
 }
 
-fn mapping_for(brush: &BrushSnapshot, target: BrushTarget) -> (i32, f32, f32) {
+fn mapping_for(brush: &BrushSnapshot, target: BrushTarget) -> (i32, f32, f32, u32) {
     let mut ctrl = 0;
+    let mut fade = brush.path.fade_steps;
     let mut min = 1.0f32;
     let mut jitter = 0.0f32;
     for m in brush.mappings.iter().filter(|m| m.target == target) {
@@ -690,13 +691,13 @@ fn mapping_for(brush: &BrushSnapshot, target: BrushTarget) -> (i32, f32, f32) {
                 let [upright, leaning] = [0.0, 1.0].map(|at| m.output_bias + m.output_scale * m.curve.sample(at));
                 if upright > leaning { ctrl = 3; min = 1.0 - (1.0 - leaning / upright) / FULL_LEAN_OF_PEN_LYING_DOWN; }
             }
-            BrushSensor::FadeSteps if ctrl == 0 => { ctrl = 1; min = 1.0 - amt; }
+            BrushSensor::FadeSteps if ctrl == 0 => { ctrl = 1; min = 1.0 - amt; fade = (m.input_max * fade as f32).round() as u32; }
             BrushSensor::Twist if ctrl == 0 => { ctrl = 8; min = 1.0 - amt; }
             BrushSensor::Random => { jitter = jitter.max(amt); }
             _ => {}
         }
     }
-    (ctrl, jitter, if ctrl == 0 { 0.0 } else { min.clamp(0.0, 1.0) })
+    (ctrl, jitter, if ctrl == 0 { 0.0 } else { min.clamp(0.0, 1.0) }, fade)
 }
 
 fn abr_uuid(seq: usize, key: &str) -> String {
@@ -725,8 +726,7 @@ pub fn export_abr(
     let mut folders: Vec<Vec<String>> = Vec::new();
 
     for b in &manifest.brushes {
-        let base = b.base_preset().map_err(|_| BrushImportRefusal::DamagedFile)?;
-        let snap = ToolMemory::configured_for_export(base as u32, &b.settings, &b.colors, &b.curves, b.images(), b.brush_type).map_err(|_| BrushImportRefusal::DamagedFile)?;
+        let snap = b.to_snapshot().map_err(|_| BrushImportRefusal::DamagedFile)?;
         let roundness = (if snap.aspect > 1.0 { 1.0 / snap.aspect } else { snap.aspect }).clamp(0.01, 1.0);
         let angle_deg = (-snap.angle_radians).to_degrees();
         let tip_asset = match &snap.tip {
@@ -767,10 +767,10 @@ pub fn export_abr(
                 .with("Spcn", abr_pct(snap.spacing.clamp(0.01, 10.0)))
                 .with("Intr", Value::Boolean(true))
         };
-        let (sz_c, sz_j, sz_min) = mapping_for(&snap, BrushTarget::Diameter);
-        let (op_c, op_j, op_min) = mapping_for(&snap, BrushTarget::Opacity);
-        let (fl_c, fl_j, fl_min) = mapping_for(&snap, BrushTarget::Flow);
-        let (rd_c, rd_j, rd_min) = mapping_for(&snap, BrushTarget::Aspect);
+        let (sz_c, sz_j, sz_min, sz_fade) = mapping_for(&snap, BrushTarget::Diameter);
+        let (op_c, op_j, op_min, op_fade) = mapping_for(&snap, BrushTarget::Opacity);
+        let (fl_c, fl_j, fl_min, fl_fade) = mapping_for(&snap, BrushTarget::Flow);
+        let (rd_c, rd_j, rd_min, rd_fade) = mapping_for(&snap, BrushTarget::Aspect);
         let size_jitter = sz_j.max(snap.shape.size_jitter);
         let angle_jitter = (snap.shape.rotation_jitter / FULL_ANGLE_JITTER_TURN).min(1.0);
         let ang_c = if snap.shape.follow_twist > 0.5 { 8 }
@@ -795,31 +795,31 @@ pub fn export_abr(
         if use_tip_dyn {
             preset = preset
                 .with("minimumDiameter", abr_pct(sz_min))
-                .with("szVr", brvr(sz_c, size_jitter, sz_min, snap.path.fade_steps))
+                .with("szVr", brvr(sz_c, size_jitter, sz_min, sz_fade))
                 .with("angleDynamics", brvr(ang_c, angle_jitter, 0.0, snap.path.fade_steps))
                 .with("minimumRoundness", abr_pct(rd_min))
-                .with("roundnessDynamics", brvr(rd_c, rd_j, rd_min, snap.path.fade_steps))
+                .with("roundnessDynamics", brvr(rd_c, rd_j, rd_min, rd_fade))
                 .with("flipX", Value::Boolean(snap.shape.flip_x_probability > 0.0))
                 .with("flipY", Value::Boolean(snap.shape.flip_y_probability > 0.0));
         }
         if use_scatter {
             let scatter = (across_reach.max(along_reach) / FULL_SCATTER_DIAMETERS).min(MAX_ABR_SCATTER);
-            let sc_c = [BrushTarget::ScatterAcross, BrushTarget::ScatterAlong]
+            let (sc_c, sc_fade) = [BrushTarget::ScatterAcross, BrushTarget::ScatterAlong]
                 .into_iter()
-                .map(|target| mapping_for(&snap, target).0)
-                .find(|&ctrl| ctrl != 0)
-                .unwrap_or(0);
-            let (cc, _, _) = mapping_for(&snap, BrushTarget::Count);
+                .map(|target| mapping_for(&snap, target))
+                .find_map(|(ctrl, .., fade)| (ctrl != 0).then_some((ctrl, fade)))
+                .unwrap_or((0, snap.path.fade_steps));
+            let (cc, _, _, cc_fade) = mapping_for(&snap, BrushTarget::Count);
             preset = preset
                 .with("bothAxes", Value::Boolean(along_reach > 0.0))
-                .with("scatterDynamics", brvr(sc_c, scatter, 0.0, snap.path.fade_steps))
+                .with("scatterDynamics", brvr(sc_c, scatter, 0.0, sc_fade))
                 .with("Cnt ", Value::Double(f64::from(snap.shape.count.clamp(1, 16))))
-                .with("countDynamics", brvr(cc, snap.shape.count_jitter, 0.0, snap.path.fade_steps));
+                .with("countDynamics", brvr(cc, snap.shape.count_jitter, 0.0, cc_fade));
         }
         if use_paint_dyn {
             preset = preset
-                .with("opVr", brvr(op_c, op_j, op_min, snap.path.fade_steps))
-                .with("prVr", brvr(fl_c, fl_j, fl_min, snap.path.fade_steps));
+                .with("opVr", brvr(op_c, op_j, op_min, op_fade))
+                .with("prVr", brvr(fl_c, fl_j, fl_min, fl_fade));
         }
         if let Some(grain) = &snap.grain && grain.depth > 0.0
             && let Some(asset) = &grain.texture

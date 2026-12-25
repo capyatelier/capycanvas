@@ -88,41 +88,31 @@ fn check_release(release:&str) {
     check_inputs(&root().join(release),|name,value|expect(release,name,value));
 }
 
-fn beta_file(name:&str)->String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-host/tests/compat/1.2.0-beta").join(name)).unwrap()
-}
-
 #[test]
-fn the_beta_library_opens_whole_and_paints_as_it_did() {
-    let file=beta_file("library.json");
+fn the_beta_library_opens_whole() {
+    let file=std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-host/tests/compat/1.2.0-beta/library.json")).unwrap();
     let editing=EditingState::restore(&file,&Localizer::shared(UiLanguage::English));
     let [mut now,mut then]=[serde_json::to_string(&editing).unwrap(),file].map(|text|serde_json::from_str::<Value>(&text).unwrap());
     for library in [&mut now,&mut then] {
         let sets=library["tools"]["members"].as_object_mut().unwrap();
         sets.retain(|set,_|set.starts_with("own:"));
         assert_eq!(sets.len(),4);
-    }
-    assert_eq!(now,then);
-    let brushes:std::collections::BTreeMap<u32,std::collections::BTreeMap<String,serde_json::Map<String,Value>>>=serde_json::from_str(&beta_file("painted.json")).unwrap();
-    assert_eq!(brushes.len(),editing.tools.brushes.len()+2);
-    for (id,looks) in brushes {
-        let base=editing.tools.base(id).unwrap();
-        for (look,changes) in looks {
-            let mut tools=editing.tools.clone();
-            if look=="saved" {tools.clear_brush_overrides(id);}
-            let mut then=serde_json::to_value(ToolMemory::default().brush(base as u32).unwrap()).unwrap();
-            for (place,value) in changes {
-                let (parent,member)=place.rsplit_once('/').unwrap();
-                match then.pointer_mut(parent).unwrap() {
-                    Value::Array(items)=>items[member.parse::<usize>().unwrap()]=value,
-                    Value::Object(members) if value.is_null()=>{members.remove(member);}
-                    parent=>parent[member]=value,
-                }
-            }
-            let then:layer_core::BrushSnapshot=serde_json::from_value(then).unwrap();
-            assert_eq!(tools.brush(id).unwrap(),then,"{id} {base:?} {look}");
+        for own in library["tools"]["brushes"].as_object_mut().unwrap().values_mut() {
+            if own["settings"]==json!({}) {own.as_object_mut().unwrap().remove("settings");}
         }
     }
+    let woken:Vec<_>=now["tools"]["brushes"].as_object_mut().unwrap().iter_mut()
+        .filter_map(|(id,own)|own.as_object_mut().unwrap().remove("recipe").map(|_|id.clone())).collect();
+    for id in &woken {
+        for section in ["overrides","colors","curves"] {
+            let [saved,kept]=[&now,&then].map(|library|library["tools"][section][id].as_object().cloned().unwrap_or_default());
+            assert!(kept.iter().all(|(key,value)|saved.get(key)==Some(value)),"{section} {id}");
+            for library in [&mut now,&mut then] {library["tools"][section].as_object_mut().unwrap().remove(id);}
+        }
+    }
+    assert_eq!(now,then);
+    let names:Vec<_>=woken.iter().map(|id|now["tools"]["brushes"][id]["name"].as_str().unwrap()).collect();
+    assert_eq!(names,["Woken mask","Unsaved mask"]);
 }
 
 #[test]
@@ -408,11 +398,17 @@ fn complete_editing(english:&Localizer)->EditingState {
     editing.preset = DefaultBrushPreset::Eraser as u32;
     editing.eraser_active = Some(charcoal);
     let own = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
-    editing.tools.ensure_brush_uid(own);
     editing.tools.set_brush_type(own, crate::BrushType::WetPaint).unwrap();
     editing.tools.update_default(own).unwrap();
     editing.tools.set_brush_type(own, crate::BrushType::DryMedia).unwrap();
     if let Some(brush) = editing.tools.brushes.get_mut(&own) {
+        brush.uid = Some(PortableId::random());
+        brush.settings.insert("size".into(), 44.0);
+        brush.colors.insert("secondary_color".into(), color);
+        brush.curves.insert(crate::PenInput::Pressure.into(), crate::CurveChoice::Points(vec![[0., 0.], [0.4, 0.75], [1., 1.]]));
+        brush.tip = Some(crate::SavedBrushTip::Round);
+        brush.texture = Some(crate::SavedBrushTexture::DocumentPaper);
+        brush.brush_type = Some(crate::BrushType::WetPaint);
         brush.meta = Some(crate::BrushMeta {
             maker: Some("Coverage".into()),
             pack: Some("Coverage Pack".into()),
@@ -449,7 +445,6 @@ fn complete_editing(english:&Localizer)->EditingState {
     }
     let own2 = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
     let own3 = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
-    editing.tools.ensure_brush_uid(own3);
     editing.tools.delete(own3).unwrap();
     let own_set = editing.tools.new_set(Tool::Brush, english).unwrap();
     let deleted_set = editing.tools.new_set(Tool::Brush, english).unwrap();

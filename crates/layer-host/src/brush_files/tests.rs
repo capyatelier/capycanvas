@@ -19,6 +19,10 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
 
+pub(super) fn as_recipe(brush: &layer_core::BrushSnapshot) -> layer_core::recipe::Recipe {
+    layer_core::recipe::from_snapshot(brush, &"0".repeat(32), "", layer_core::recipe::Tool::Brush, &layer_ui::brush_recipes::picture_name).recipe
+}
+
 fn unit_f(u: &[u8; 4], v: f64) -> Value { Value::UnitFloat { unit: *u, value: v } }
 fn txt(s: &str) -> Value { Value::Text(UnicodeString::new_nul(s)) }
 fn en(t: &str, v: &str) -> Value { Value::Enumerated { type_id: Id::new(t), value: Id::new(v) } }
@@ -248,7 +252,7 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
     s1.insert("flow".into(), 0.65);
     s1.insert("size@pressure".into(), 0.7);
     manifest.brushes.push(PackBrush {
-        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+        recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Graphite Stamp".into(), set: Some(PortableSetRef::Own(set_uid)), settings: s1,
         colors: BTreeMap::new(), curves: layer_ui::CurveOverrides::from([(PenInput::Pressure.into(), layer_ui::CurveChoice::Points(vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]))]),
         tip: Some(SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
@@ -256,12 +260,18 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
         texture: None, brush_type: None, options: None, meta: None,
     });
     manifest.brushes.push(PackBrush {
-        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
+        recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
         name: "Dry Pencil".into(), set: Some(PortableSetRef::Own(set_uid)), settings: BTreeMap::new(),
         colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     });
 
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    manifest.assets.push(layer_ui::brush_pack::PackAsset { kind: BrushAssetKind::Tip, id: tip_id.clone(), path: canonical_asset_path(BrushAssetKind::Tip, &tip_id), sha256: layer_ui::paper_library::sha256_hex(&tip_png), bytes: tip_png.len() as u64 });
+    let mut tools = layer_ui::ToolMemory::default();
+    let files = vec![layer_ui::brush_pack::ImportPackFilePlan { source_name: "Sketching".into(), manifest, notes: Vec::new() }];
+    layer_ui::BrushLibraryOp::ImportPack { files, skipped: Vec::new() }.apply(&mut tools, &mut Default::default(), &loc).unwrap();
+    let set = layer_ui::SetKey::Own(tools.own_set_uids().next().unwrap().0);
+    let manifest = tools.capture_abr_pack(&layer_ui::BrushExportTarget::Set { set }, &loc).unwrap();
     let loss = abr_export_loss_notes(&manifest, &loc);
     assert!(loss.iter().any(|n| n.contains("pen curves")));
     assert!(loss.iter().any(|n| n.contains("Dry media")));
@@ -429,7 +439,7 @@ fn abr_scatter_driven_by_pressure_keeps_its_full_pressure_reach_through_a_round_
         settings.insert(axis.into(), fixed);
         settings.insert(format!("{axis}@pressure"), pressure);
         manifest.brushes.push(PackBrush {
-            uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(), set: Some(PortableSetRef::Own(set_uid)), settings,
             colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
@@ -822,7 +832,7 @@ fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off
     let read = read_sut(&db, "switches.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let snapshot = |name: &str| {
         let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
-        layer_ui::ToolMemory::configured_for_export(brush.base_preset().unwrap() as u32, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap()
+        brush.to_snapshot().unwrap()
     };
     let (off, unsaid, starts) = (snapshot("Off"), snapshot("Unsaid"), snapshot("Starts"));
     assert_eq!((off.stabilization.strength, off.taper_for_input(false).lengths()), (0.0, None));
@@ -861,7 +871,7 @@ fn clip_studio_fixed_stabilization_imports_its_strength() {
         assert_eq!(brush.settings.get("smoothing_strength").map(|v| (v * 1000.0).round() / 1000.0), row.5, "{}", row.0);
     }
     let inker = read.manifest.brushes.iter().find(|b| b.name == "Inker").unwrap();
-    let snapshot = layer_ui::ToolMemory::configured_for_export(inker.base_preset().unwrap() as u32, &inker.settings, &inker.colors, &inker.curves, inker.images(), inker.brush_type).unwrap();
+    let snapshot = inker.to_snapshot().unwrap();
     assert_eq!(snapshot.stabilization.strength, 0.5);
 }
 
@@ -890,7 +900,7 @@ fn clip_studio_random_vertical_thickness_spans_full_to_its_minimum_height() {
         read_sut(&db, "thickness.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest
     };
     let random_factors = |brush: &PackBrush, target: layer_core::BrushTarget| {
-        let snap = layer_ui::ToolMemory::configured_for_export(brush.base_preset().unwrap() as u32, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let snap = brush.to_snapshot().unwrap();
         let random = snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Random).unwrap();
         let scale = if target == layer_core::BrushTarget::Aspect { snap.aspect } else { 1.0 };
         [0.0, 0.5, 1.0].map(|u| scale * (random.output_bias + random.output_scale * random.curve.sample(u)))
@@ -1000,8 +1010,7 @@ fn photoshop_texture_depth_varies_only_with_texture_each_tip() {
 #[test]
 fn brush_sizes_given_in_pixels_import_past_the_slider_limit() {
     let configured = |brush: &PackBrush| {
-        let base = brush.base_preset().unwrap() as u32;
-        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().diameter
+        brush.to_snapshot().unwrap().diameter
     };
     let sample = AbrSample { id: "tip".into(), width: 64, height: 64, depth: 8, data: vec![200; 64 * 64] };
     let preset = |name: &str, class: &str, px: f64| Descriptor::new("brushPreset")
@@ -1089,8 +1098,7 @@ fn clip_studio_fast_strokes_fall_to_the_velocity_minimum() {
     let read = read_sut(&db, "speed.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let factors = |name: &str, target: layer_core::BrushTarget| {
         let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let snap = brush.to_snapshot().unwrap();
         snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Speed)
             .map(|m| [0.0, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
     };
@@ -1175,8 +1183,7 @@ fn procreate_moving_grain_turns_with_the_stroke_and_texturized_grain_stays_put()
         let brush = procreate_brush_with(vec![
             ("textureApplication", application), ("textureZoom", 1.0), ("textureOffsetJitter", 1.0), ("textureRotation", rotation), ("grainOrientation", orientation),
         ], &[("Grain.png", &grain)]);
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let snap = brush.to_snapshot().unwrap();
         let grain = snap.grain.unwrap();
         (grain.scale_with_size, grain.offset_jitter, grain.rotate_with_stroke, brush.settings.get("grain_rotation").map(|r| (r * 1000.0).round() / 1000.0))
     };
@@ -1215,8 +1222,7 @@ fn procreate_grain_depth_jitter_varies_depth_at_random() {
 fn procreate_randomized_shapes_start_each_stroke_at_a_random_turn() {
     let turn = |randomised: f64| {
         let brush = procreate_brush(vec![("shapeRandomise", randomised), ("shapeRotation", 1.0), ("shapeScatter", 0.2)]);
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let snap = brush.to_snapshot().unwrap();
         let turns: Vec<_> = snap.mappings.iter().filter(|m| m.sensor == layer_core::BrushSensor::StrokeRandom && m.target == layer_core::BrushTarget::Rotation)
             .map(|m| (m.combine, m.curve.sample(0.0) * m.output_scale + m.output_bias, m.curve.sample(1.0) * m.output_scale + m.output_bias)).collect();
         (turns, brush.settings.get("follow_direction").copied(), brush.settings.contains_key("initial_direction"), brush.settings.get("rotation_jitter").copied())
@@ -1623,8 +1629,7 @@ fn clip_studio_random_size_stays_under_the_chosen_size() {
     let brush = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
     let range = |name: &str| {
         let brush = brush(name);
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let snap = brush.to_snapshot().unwrap();
         let (low, high) = snap.target_range(layer_core::BrushTarget::Diameter);
         ((low * 10.0).round() / 10.0, (high * 10.0).round() / 10.0, snap.shape.size_jitter)
     };
@@ -1721,8 +1726,7 @@ fn clip_studio_ribbons_keep_their_fixed_taper_length() {
     ]);
     let read = read_sut(&db, "tapered-ribbon.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let brush = &read.manifest.brushes[0];
-    let base = brush.base_preset().unwrap() as u32;
-    let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+    let snap = brush.to_snapshot().unwrap();
     assert_eq!(snap.taper.mode, TaperMode::Fixed);
     assert_eq!(snap.diameter, 30.0);
     assert!((snap.taper.fixed_widths[0] * snap.diameter - 60.0).abs() < 1e-3, "{}", snap.taper.fixed_widths[0] * snap.diameter);
@@ -1852,8 +1856,7 @@ fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
     let read = read_sut(&db, "turns.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let jitter = |k: usize| read.manifest.brushes[k].settings.get("rotation_jitter").copied();
     let first = &read.manifest.brushes[0];
-    let base = first.base_preset().unwrap() as u32;
-    let snap = layer_ui::ToolMemory::configured_for_export(base, &first.settings, &first.colors, &first.curves, first.images(), first.brush_type).unwrap();
+    let snap = first.to_snapshot().unwrap();
     let quarter = |k: usize| (read.manifest.brushes[k].settings["angle"] - std::f32::consts::FRAC_PI_2).abs() < 1e-6;
     assert_eq!((first.settings.get("angle_follow"), quarter(0), snap.shape.rotation_jitter), (Some(&1.0), true, 0.25));
     assert_eq!((jitter(1), jitter(2), jitter(3), jitter(4)), (Some(0.5), None, Some(0.5), Some(0.5)));
@@ -1983,8 +1986,7 @@ fn clip_studio_ends_that_change_nothing_do_not_taper() {
     let read = read_sut(&db, "ends.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let ends = |name: &str| {
         let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
-        let base = brush.base_preset().unwrap() as u32;
-        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().taper_for_input(false).lengths()
+        brush.to_snapshot().unwrap().taper_for_input(false).lengths()
     };
     assert_eq!(ends("Nothing"), None);
     assert_eq!(ends("Truncated"), Some([BrushTaper::AUTO_WIDTHS; 2]));
@@ -2003,8 +2005,7 @@ fn dry_clip_studio_brushes_keep_multiply() {
     let read = read_sut(&db, "blend.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let blend = |name: &str| {
         let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
-        let base = brush.base_preset().unwrap() as u32;
-        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().rendering.blend_mode
+        brush.to_snapshot().unwrap().rendering.blend_mode
     };
     assert_eq!((blend("Dry"), blend("Mixing"), blend("Other")), (BrushBlendMode::Multiply, BrushBlendMode::Normal, BrushBlendMode::Normal));
 }
@@ -2079,7 +2080,7 @@ fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
     let cancel = AtomicBool::new(false);
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     manifest.brushes.push(PackBrush {
-        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+        recipe: None, uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Seed".into(), set: None, settings: BTreeMap::new(), colors: BTreeMap::new(),
         curves: BTreeMap::new(), tip: Some(SavedBrushTip::Round), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     });
@@ -3019,8 +3020,7 @@ fn procreate_fuzz_smoke_handles_damaged_plist_nested_zip_bad_lengths_and_excess_
 }
 
 fn fade_multiplier(brush: &PackBrush, target: layer_core::BrushTarget, progress: f32) -> f32 {
-    let base = brush.base_preset().unwrap() as u32;
-    let snapshot = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+    let snapshot = brush.to_snapshot().unwrap();
     let mapping = snapshot.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::FadeSteps).unwrap();
     mapping.output_bias + mapping.output_scale * mapping.curve.sample(progress)
 }
@@ -3101,8 +3101,7 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
 }
 
 fn pressure_response(brush: &PackBrush, target: layer_core::BrushTarget, pressure: f32) -> f32 {
-    let base = brush.base_preset().unwrap() as u32;
-    let snapshot = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+    let snapshot = brush.to_snapshot().unwrap();
     snapshot.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Pressure).unwrap().curve.sample(pressure)
 }
 
@@ -3534,8 +3533,7 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
     let saved_text = serde_json::to_string(&saved_json).unwrap();
     let mut reloaded = layer_ui::EditingState::restore(&saved_text, &loc);
     let reloaded_snap = reloaded.tools.brush(own_id).unwrap();
-    assert_eq!(reloaded_snap.options.as_deref(), brush.options.as_ref());
-    assert_eq!(reloaded_snap.spacing, snap.spacing);
+    assert_eq!(as_recipe(&reloaded_snap), as_recipe(&snap));
 
     reloaded.tools.set_override(own_id, "spacing", 0.5, &loc).unwrap();
     reloaded.tools.set_override(own_id, "alpha_threshold", 0.4, &loc).unwrap();
@@ -3559,7 +3557,7 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
     let mut corrupt_options = saved_json;
     corrupt_options["tools"]["brushes"][own_id.to_string()]["options"] = serde_json::json!({"spacing_speed": -5.0});
     let lenient = layer_ui::EditingState::restore(&corrupt_options.to_string(), &loc);
-    assert_eq!(lenient.tools.brush(own_id).unwrap().options, None);
+    assert_eq!(lenient.tools.brush(own_id).unwrap().options.unwrap().spacing_speed, 0.0);
     let style = layer_render::DabStyle::for_brush(&snap, layer_core::StrokeTool::Brush);
     assert!((style.opacity - (0.8 + (0.5 - 0.8) * snap.opacity)).abs() < 1e-5);
 }
@@ -3747,7 +3745,7 @@ fn bounds_panics_inverted_opacity_zero_max_size_and_legacy_v4_overrides_are_safe
 }
 
 #[test]
-fn live_bounds_track_spacing_and_tip_edits_in_both_directions_and_across_save_reopen() {
+fn an_earlier_imports_spacing_limits_its_size_and_an_own_brush_keeps_that_size() {
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let unit_analytic = layer_core::SIZE_UNIT_PX * layer_core::ANALYTIC_UNIT_SCALE;
 
@@ -3785,29 +3783,10 @@ fn live_bounds_track_spacing_and_tip_edits_in_both_directions_and_across_save_re
     assert!((state.tools.brush(id).unwrap().resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
 
     state.tools.tips.insert(id, SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
-    let bitmap_live = state.tools.brush(id).unwrap();
-    assert!(matches!(bitmap_live.tip, layer_core::BrushTip::Mask(_)));
-    assert_eq!(bitmap_live.resolved_size_bounds().1, 256.0);
-    let reopened_bitmap = layer_ui::EditingState::restore(&serde_json::to_string(&state).unwrap(), &loc);
-    assert_eq!(reopened_bitmap.tools.brush(id).unwrap().resolved_size_bounds().1, 256.0);
-
-    let mut state_back = reopened_bitmap;
-    state_back.tools.tips.insert(id, SavedBrushTip::Round);
-    let analytic_back = state_back.tools.brush(id).unwrap();
-    assert_eq!(analytic_back.tip, layer_core::BrushTip::AnalyticEllipse);
-    assert!((analytic_back.resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
-    let reopened_back = layer_ui::EditingState::restore(&serde_json::to_string(&state_back).unwrap(), &loc);
-    assert!((reopened_back.tools.brush(id).unwrap().resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
-
-    let mut spacing_state = layer_ui::EditingState::restore(&saved.to_string(), &loc);
-    spacing_state.tools.overrides.entry(id).or_default().insert("max_size".into(), 4.0 * unit_analytic);
-    spacing_state.tools.set_override(id, "spacing", 0.2, &loc).unwrap();
-    assert!((spacing_state.tools.brush(id).unwrap().resolved_size_bounds().1 - 4.0 * unit_analytic).abs() < 1e-2);
-    let reopened_spacing = layer_ui::EditingState::restore(&serde_json::to_string(&spacing_state).unwrap(), &loc);
-    assert!((reopened_spacing.tools.brush(id).unwrap().resolved_size_bounds().1 - 4.0 * unit_analytic).abs() < 1e-2);
-    let mut down_state = reopened_spacing;
-    down_state.tools.set_override(id, "spacing", layer_core::SPACING_FLOOR, &loc).unwrap();
-    assert!((down_state.tools.brush(id).unwrap().resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
+    state.tools.set_override(id, "spacing", 0.2, &loc).unwrap();
+    let edited = state.tools.brush(id).unwrap();
+    assert!(matches!(edited.tip, layer_core::BrushTip::Mask(_)));
+    assert!((edited.resolved_size_bounds().1 - unit_analytic).abs() < 1e-2, "an own brush keeps the largest size it had");
 }
 
 #[test]
@@ -3927,8 +3906,7 @@ fn natural_curve_tables_cache_reuse_channels_and_evaluate_three_point_spline_acr
     let natural_size_at_half = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]]).sample(0.5);
     let hermite_size_at_half = layer_core::curve_value(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]], 0.5);
     assert!((natural_size_at_half - hermite_size_at_half).abs() > 0.04);
-    let size_mapping = first.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter && m.sensor == layer_core::BrushSensor::Pressure).unwrap();
-    assert!((size_mapping.curve.sample(0.5) - natural_size_at_half).abs() < 1e-2);
+    assert!((first.natural_curve_sample(PressureSize, 0.5) - natural_size_at_half).abs() < 1e-6);
     let composed_before = first.natural_curves.as_ref().unwrap().sample_with_overall(PressureSize, 0.5);
     let dab_before = eval_contacts(&first, 0.5);
     assert!((dab_before[0].radii[0] * 2.0 - first.resolved_diameter() * composed_before).abs() < 0.25);

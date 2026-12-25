@@ -7265,6 +7265,7 @@ mod tests {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
             name: "Picker Ink".into(),
             set: None,
+            recipe: None,
             settings: Default::default(),
             colors: Default::default(),
             curves: Default::default(),
@@ -11213,6 +11214,7 @@ mod tests {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
             name: "Clean Ink".into(),
             set: None,
+            recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
@@ -11256,6 +11258,7 @@ mod tests {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Blocked Tip".into(),
             set: None,
+            recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
             second_tip: None, texture: None, brush_type: None, options: None, meta: None,

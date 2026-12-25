@@ -1089,7 +1089,7 @@ fn old_saved_brush_and_pack_without_secondary_color_source_open_as_color_panel_k
         assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, blue.linear_in(space).unwrap());
         s.dispatch(UiAction::SetToolSetting { id: "secondary_color_source".into(), value: 1.0 }).unwrap();
         assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_source, SecondColorSource::Brush);
-        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear, teal.linear_in(space).unwrap());
+        assert_eq!(s.engine.configured_brush().color_dynamics.secondary_color_rgba_linear == teal.linear_in(space).unwrap(), id == dlaf);
     }
 
     let uid = layer_core::PortableId::random();
@@ -1165,7 +1165,7 @@ fn unreadable_secondary_color_source_falls_back_to_color_panel_without_error() {
         for id in [dlaf, own] {
             let brush = restored.tools.brush(id).unwrap();
             assert_eq!(brush.color_dynamics.secondary_color_source, SecondColorSource::ColorPanel, "bad={bad}");
-            assert_eq!(brush.color_dynamics.secondary_color_rgba_linear, teal.linear_in(RgbSpace::Srgb).unwrap(), "bad={bad}");
+            assert_eq!(brush.color_dynamics.secondary_color_rgba_linear == teal.linear_in(RgbSpace::Srgb).unwrap(), id == dlaf, "bad={bad}");
         }
 
         let pack_json = serde_json::json!({

@@ -804,10 +804,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                             BrushExportTarget::Set { set } if !self.state.library_faces.resolved.has_set(*set) => return Err("Unknown brush set".into()),
                             _ => {}
                         }
-                        let (brushes, sets) = self.tools.ids_needing_uids(&target);
-                        if !brushes.is_empty() || !sets.is_empty() {
+                        let sets = self.tools.sets_needing_uids(&target);
+                        if !sets.is_empty() {
                             self.pending_brush_export = Some(target);
-                            extra_regions |= self.run_brush_library_op(BrushLibraryOp::EnsureUids { brushes, sets })?;
+                            extra_regions |= self.run_brush_library_op(BrushLibraryOp::EnsureUids { brushes: Vec::new(), sets })?;
                         } else {
                             self.request(HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::Export { target } })?;
                             extra_regions |= crate::regions::HOST;

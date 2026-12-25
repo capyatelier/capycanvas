@@ -40,7 +40,6 @@ fn set_key_serde_and_resolved_library_enforces_invariants_without_mutating() {
     let gpen = DefaultBrushPreset::GPen as u32;
     let eraser = DefaultBrushPreset::Eraser as u32;
     let own = mem.duplicate(gpen, &english).unwrap();
-    mem.brushes.get_mut(&own).unwrap().uid = None;
 
     let set_a = mem.new_set(Tool::Brush, &english).unwrap();
     let set_b = mem.new_set(Tool::Pen, &english).unwrap();
@@ -51,7 +50,6 @@ fn set_key_serde_and_resolved_library_enforces_invariants_without_mutating() {
 
     let resolved = ResolvedLibrary::of(&mem);
     assert_eq!(mem, before);
-    assert_eq!(mem.own_brush_uid(own), None);
 
     assert_eq!(resolved.set_of(gpen), Some(set_a));
     assert_eq!(resolved.set_of(own), Some(set_a));
@@ -356,7 +354,7 @@ fn lenient_restore_preserves_valid_library_entries_and_drops_malformed_siblings(
     value["tools"]["brushes"][own.to_string()]["meta"] = serde_json::json!("not-meta");
 
     let restored = EditingState::restore(&value.to_string(), &english);
-    assert_eq!(restored.tools.own_brush_uid(own), None);
+    assert_eq!(restored.tools.brushes[&own].uid, None);
     assert!(restored.tools.brushes[&own].meta.is_none());
     assert!(restored.tools.sets.contains_key(&1));
     assert_eq!(restored.tools.sets.len(), 1);
@@ -774,8 +772,7 @@ fn independent_field_undo_pin_neighbors_rename_uid_and_slot_create_undo_work_loc
 
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let copy = s.state.brush.preset;
-    assert_eq!(s.tools.own_brush_uid(copy), None);
-    let uid = s.mutate_session(|m| m.tools.ensure_brush_uid(copy)).unwrap().expect("export assigns uid");
+    let uid = s.tools.own_brush_uid(copy).unwrap();
     brush_settings(&mut s, BrushSettingsAction::Rename { id: copy, name: "Renamed Copy".into() }).unwrap();
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert_eq!(s.tools.own_brush_uid(copy), Some(uid));
@@ -1004,18 +1001,7 @@ fn group_move_undo_restores_adjacent_order_and_ten_thousand_brush_move_uses_line
         big.brushes.insert(id, crate::OwnBrush {
             base: DefaultBrushPreset::Paintbrush as u32,
             name: format!("B{i}"),
-            settings: std::collections::BTreeMap::new(),
-            colors: std::collections::BTreeMap::new(),
-            curves: std::collections::BTreeMap::new(),
-            tip: None,
-            second_tip: None,
-            texture: None,
-            brush_type: None,
-            options: None,
-            original: None,
-            uid: None,
-            meta: None,
-            generation: 0,
+            ..Default::default()
         });
         members.push(id);
     }
@@ -1094,18 +1080,7 @@ fn large_selection_drop_refusal_and_destination_submenu_stay_linear() {
             m.tools.brushes.insert(id, crate::OwnBrush {
                 base: DefaultBrushPreset::Paintbrush as u32,
                 name: format!("Brush {i}"),
-                settings: std::collections::BTreeMap::new(),
-                colors: std::collections::BTreeMap::new(),
-                curves: std::collections::BTreeMap::new(),
-                tip: None,
-                second_tip: None,
-                texture: None,
-                brush_type: None,
-                options: None,
-                original: None,
-                uid: None,
-                meta: None,
-                generation: 0,
+                ..Default::default()
             });
             ids.push(id);
         }
@@ -1186,12 +1161,12 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let orig = s.state.brush.preset;
     brush_settings(&mut s, BrushSettingsAction::Rename { id: orig, name: "Original Ink".into() }).unwrap();
-    assert!(s.tools.own_brush_uid(orig).is_none());
+    let orig_uid = s.tools.own_brush_uid(orig).unwrap();
 
     brush_library(&mut s, BrushLibraryAction::RequestExport {
         target: BrushExportTarget::Brush { id: orig },
     }).unwrap();
-    let orig_uid = s.tools.own_brush_uid(orig).expect("export allocates portable UID");
+    assert_eq!(s.tools.own_brush_uid(orig), Some(orig_uid));
     assert!(s.state.requests.iter().any(|r| matches!(
         &r.kind,
         HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::Export { target: BrushExportTarget::Brush { id } } } if *id == orig
@@ -1253,7 +1228,7 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
                 uid: draw_uid,
                 base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
                 name: "Pack GPen".into(),
-                set: None,
+                set: None, recipe: None,
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
                 tip: None, second_tip: None, texture: None, brush_type: None, options: None,
                 meta: Some(BrushMeta { maker: Some("Momo".into()), ..Default::default() }),
@@ -1262,7 +1237,7 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
                 uid: erase_uid,
                 base: PortableBrushRef::Builtin(tools::preset(Tool::Eraser.default_preset()).unwrap()),
                 name: "Pack Eraser".into(),
-                set: None,
+                set: None, recipe: None,
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
                 tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
             },
@@ -1443,17 +1418,7 @@ fn own_brush_preview_settings_survive_loading_and_set_its_preview() {
         base: DefaultBrushPreset::Paintbrush as u32,
         name: "Mine".into(),
         settings: settings.clone(),
-        colors: std::collections::BTreeMap::new(),
-        curves: std::collections::BTreeMap::new(),
-        tip: None,
-        second_tip: None,
-        texture: None,
-        brush_type: None,
-        options: None,
-        original: None,
-        uid: None,
-        meta: None,
-        generation: 0,
+        ..Default::default()
     });
     memory.drop_unreadable();
     assert_eq!(memory.brushes.get(&id).map(|own| &own.settings), Some(&settings));
@@ -1463,51 +1428,22 @@ fn own_brush_preview_settings_survive_loading_and_set_its_preview() {
 }
 
 #[test]
-fn imported_brush_swatch_draws_its_saved_preview_on_the_preview_canvas() {
-    use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef};
-    use layer_core::authored::PortableId;
-
+fn own_brush_swatch_draws_its_saved_preview_on_the_preview_canvas() {
     let mut s = session_with(StampRecorder::default(), Platform::Gtk);
-    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenLibrary }).unwrap();
-
-    let wash_settings = std::collections::BTreeMap::from([
-        ("size".into(), 71.0),
-        ("hardness".into(), 1.0),
-        ("spacing".into(), 0.01),
-        ("roundness".into(), 1.0),
-        ("flow@pressure".into(), 1.0),
-        (crate::PREVIEW_SIZE.into(), 120.0),
-        (crate::PREVIEW_PRESSURE_MIN.into(), 0.5),
-        ("overlap".into(), layer_core::BrushAccumulation::Flow as u8 as f32),
-    ]);
-    let pack = BrushArchiveManifest {
-        kind: BrushArchiveKind::Pack,
-        brushes: vec![PackBrush {
-            uid: PortableId::random(),
-            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-            name: "Watercolor Wash".into(),
-            set: None,
-            settings: wash_settings,
-            colors: Default::default(),
-            curves: Default::default(),
-            tip: Some(crate::SavedBrushTip::Round),
-            second_tip: None,
-            texture: None,
-            brush_type: None,
-            options: None,
-            meta: None,
-        }],
-        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
+    let saved = |settings: &[(&str, f32)]| crate::OwnBrush {
+        base: DefaultBrushPreset::Paintbrush as u32, name: "Saved".into(), tip: Some(crate::SavedBrushTip::Round),
+        settings: settings.iter().map(|(id, value)| (id.to_string(), *value)).collect(), ..Default::default()
     };
-    s.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::CommitImportPack {
-            files: vec![ImportPackFilePlan { source_name: "photoshop-brushes.abr".into(), manifest: pack, notes: Vec::new() }],
-            skipped: Vec::new(),
-        },
-    }).unwrap();
-    let imported_set = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap().active_set().unwrap();
-    let swatch_id = ResolvedLibrary::of(&s.tools).brushes_of(imported_set)[0];
-    assert!(s.brush_swatch(swatch_id, None).unwrap().is_none());
+    let [wash, dry] = [tools::OWN_BRUSH_FIRST, tools::OWN_BRUSH_FIRST + 1];
+    let mut editing = s.editing_state();
+    editing.tools.brushes.insert(wash, saved(&[
+        ("size", 71.0), ("hardness", 1.0), ("spacing", 0.01), ("roundness", 1.0), ("flow@pressure", 1.0),
+        (crate::PREVIEW_SIZE, 120.0), (crate::PREVIEW_PRESSURE_MIN, 0.5), ("overlap", layer_core::BrushAccumulation::Flow as u8 as f32),
+    ]));
+    editing.tools.brushes.insert(dry, saved(&[("size", 60.0), ("dilution", 0.7), ("pull", 0.5), (crate::PREVIEW_WET_MIX, 0.0)]));
+    s.restore_editing(editing).unwrap();
+
+    assert!(s.brush_swatch(wash, None).unwrap().is_none());
     let (_, req) = s.renderer_mut().requests.last().cloned().expect("swatch request");
     assert_eq!(req.size, crate::SWATCH_FRAME);
     assert_eq!(
@@ -1524,40 +1460,8 @@ fn imported_brush_swatch_draws_its_saved_preview_on_the_preview_canvas() {
     let (least, most) = flows.iter().fold((f32::MAX, 0.0f32), |(least, most), &flow| (least.min(flow), most.max(flow)));
     assert!(least > 0.55 && most > 0.95, "pressure swells from the preview's least pressure: {least}..{most}");
 
-    let dry_preview_pack = BrushArchiveManifest {
-        kind: BrushArchiveKind::Pack,
-        brushes: vec![PackBrush {
-            uid: PortableId::random(),
-            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-            name: "Dry Preview Wet Brush".into(),
-            set: None,
-            settings: std::collections::BTreeMap::from([
-                ("size".into(), 60.0),
-                ("dilution".into(), 0.7),
-                ("pull".into(), 0.5),
-                (crate::PREVIEW_WET_MIX.into(), 0.0),
-            ]),
-            colors: Default::default(),
-            curves: Default::default(),
-            tip: Some(crate::SavedBrushTip::Round),
-            second_tip: None,
-            texture: None,
-            brush_type: None,
-            options: None,
-            meta: None,
-        }],
-        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
-    };
-    s.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::CommitImportPack {
-            files: vec![ImportPackFilePlan { source_name: "wet.brush".into(), manifest: dry_preview_pack, notes: Vec::new() }],
-            skipped: Vec::new(),
-        },
-    }).unwrap();
-    let dry_set = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap().active_set().unwrap();
-    let dry_id = ResolvedLibrary::of(&s.tools).brushes_of(dry_set)[0];
-    assert!(s.tools.brush(dry_id).unwrap().wet_mix.dilution > 0.5);
-    assert!(s.brush_swatch(dry_id, None).unwrap().is_none());
+    assert!(s.tools.brush(dry).unwrap().wet_mix.dilution > 0.5);
+    assert!(s.brush_swatch(dry, None).unwrap().is_none());
     let (_, dry_req) = s.renderer_mut().requests.last().cloned().expect("dry preview swatch request");
     assert_eq!(dry_req.style.wet_mix.dilution, 0.0, "preview_wet_mix=0 suppresses wet mix in swatches only");
 }
@@ -1951,7 +1855,7 @@ fn issue_28_brush_library_state_persists_across_quit_and_reopen() {
     assert_eq!(resolved.brushes_of(dup_set).len(), 2);
     assert!(reopened.tools.pins.contains(&own_a));
     assert_eq!(reopened.tools.brushes.get(&own_a).unwrap().name, "Studio Ink");
-    assert!((reopened.tools.brushes.get(&own_a).unwrap().settings.get("hardness").copied().unwrap() - 0.25).abs() < 1e-5);
+    assert!((reopened.tools.defaults(own_a).unwrap().hardness - 0.25).abs() < 1e-5);
     assert!(!reopened.tools.overrides.contains_key(&own_a));
     assert!((reopened.tools.overrides.get(&own_b).unwrap().get("spacing").copied().unwrap() - 0.42).abs() < 1e-5);
     assert!(!reopened.tools.overrides.contains_key(&builtin_reset));
@@ -2282,7 +2186,7 @@ fn direct_import_makes_one_set_per_file_selects_it_and_shows_undo_toast() {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(),
-            set: None,
+            set: None, recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
@@ -2410,7 +2314,7 @@ fn direct_import_reports_file_notes_and_skipped_files_with_undo() {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(),
-            set: None,
+            set: None, recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
@@ -2466,7 +2370,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(base),
             name: name.into(),
-            set: None,
+            set: None, recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
@@ -2761,7 +2665,7 @@ fn direct_import_puts_refused_filenames_before_notes_in_first_lines() {
             uid: PortableId::random(),
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Imported Brush".into(),
-            set: None,
+            set: None, recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],

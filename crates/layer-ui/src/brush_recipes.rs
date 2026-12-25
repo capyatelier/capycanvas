@@ -1,14 +1,24 @@
-use crate::brush_settings::{BrushFields, BrushValues, rebase_brush_onto};
-use crate::tool_settings::{StrokeUse, every_id, is_second_tip_setting, settle_for, value};
-use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, finalize_brush, tool};
+use crate::brush_pack::set_or_remove;
+use crate::brush_settings::{BrushFields, rebase_brush_onto, valid_curve_choice};
+use crate::profile_library::profile_identity;
+use crate::tool_settings::{StrokeUse, dynamic_for, every_id, is_second_tip_setting, settle_for, value};
+use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, defaults, finalize_brush, preset, tool};
+use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, PenInput};
+use layer_core::authored::PortableId;
 use layer_core::color::RgbSpace;
 use layer_core::paper::{paper_asset_id, paper_id_from_asset};
-use layer_core::recipe::{self, Converted, PictureUse, Recipe, built_in_picture, built_in_picture_name, differences, from_snapshot};
+use layer_core::recipe::{
+    self, Compiled, Converted, Engine, Join, PictureUse, Recipe, RuleShape, SavedRecipe, built_in_picture, built_in_picture_name, differences, draw_curves,
+    from_snapshot, pressure_curves, rule_shapes, updated,
+};
 use layer_core::tip_masks::{tip_asset_id, tip_id_from_asset};
 use layer_core::{AssetId, BrushSecondTip, BrushSnapshot, DefaultBrushPreset, SecondTipMode};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, OnceLock};
 
+pub(crate) const NEEDS_NEWER: &str = "This brush requires a newer version of Capy Canvas";
 const FROZEN: &str = include_str!("../../../assets/brushes/beta-built-ins.jsonl");
 
 pub fn picture_name(asset: &AssetId) -> String {
@@ -44,9 +54,12 @@ struct Frozen {
 }
 
 fn frozen(base: DefaultBrushPreset, stamp: bool) -> Option<BrushSnapshot> {
-    let start = format!("{{\"base\":{},\"stamp\":{stamp},", base as u32);
-    let line = FROZEN.lines().find(|line| line.starts_with(&start))?;
-    Some(serde_json::from_str::<Frozen>(line).expect("a frozen brush").brush)
+    type Line = (&'static str, OnceLock<BrushSnapshot>);
+    static LINES: LazyLock<HashMap<&str, Line>> = LazyLock::new(|| {
+        FROZEN.lines().filter_map(|line| Some((line.split_once(",\"brush\"")?.0, (line, OnceLock::new())))).collect()
+    });
+    let (line, brush) = LINES.get(&*format!("{{\"base\":{},\"stamp\":{stamp}", base as u32))?;
+    Some(brush.get_or_init(|| serde_json::from_str::<Frozen>(line).expect("a frozen brush").brush).clone())
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +70,7 @@ pub struct OldBrush {
 }
 
 impl BrushFields {
-    fn under(&self, changes: &Self) -> Self {
+    pub(crate) fn under(&self, changes: &Self) -> Self {
         let mut both = changes.clone();
         for (id, value) in &self.settings { both.settings.entry(id.clone()).or_insert(*value); }
         for (id, color) in &self.colors { both.colors.entry(id.clone()).or_insert(*color); }
@@ -74,46 +87,175 @@ impl BrushFields {
     }
 }
 
-impl ToolMemory {
-    pub fn old_brush(&self, id: u32, recipe_id: &str) -> Result<OldBrush, String> {
-        let BrushValues { baseline: Some(own), overrides: unsaved, .. } = self.values(id) else { return Err("Unknown brush".into()) };
-        let OwnBrush { name, options, .. } = &self.brushes[&id];
-        let base = self.base(id)?;
-        let (number, tool) = (base as u32, tool(base as u32));
-        let swept = frozen(base, false).expect("a frozen brush");
-        let mut brush = baseline_of(swept, frozen(base, true), [&own, &unsaved].map(|layer| (&layer.settings, layer.images(), layer.brush_type)));
-        if let Some(target) = own.brush_type { brush = rebase_brush_onto(&brush, target, || frozen(target.template_preset(), false).expect("a frozen template")); }
-        let mut brush = Self::apply_values(number, brush, &own.settings, &own.colors, own.images(), own.brush_type, options.as_ref(), RgbSpace::Srgb)?;
-        finalize_brush(number, &mut brush, Some(&own.settings), None, own.brush_type.is_some(), Some(&own.curves), None, None);
-        let at_work = |brush: &BrushSnapshot| {
-            let mut settled = brush.clone();
-            settle_for(number, &mut settled, StrokeUse { erases: tool == Tool::Eraser, coverage: false });
-            settled.second_tip.filter(|second| second.mode != SecondTipMode::Off)
+fn second_at_work(base: u32, brush: &BrushSnapshot) -> Option<BrushSecondTip> {
+    let mut settled = brush.clone();
+    settle_for(base, &mut settled, StrokeUse { erases: tool(base) == Tool::Eraser, coverage: false });
+    settled.second_tip.filter(|second| second.mode != SecondTipMode::Off)
+}
+
+fn second_tip(second: &recipe::Second, painted: &BrushSnapshot) -> BrushSecondTip {
+    BrushSecondTip {
+        tip: painted.tip.clone(),
+        mode: if second.combine == Join::Wash { SecondTipMode::LinearHeight } else { SecondTipMode::Multiply },
+        strength: second.strength as f32,
+        size: (second.size_ratio as f32).clamp(0.05, 4.0),
+        spacing: painted.spacing,
+        roundness: painted.aspect.recip().clamp(0.02, 1.0),
+        angle: painted.angle_radians,
+        follow: painted.shape.follow_direction,
+        rotation_jitter: painted.shape.rotation_jitter,
+        scatter_along: painted.path.jitter_along,
+        scatter_across: painted.path.jitter_across,
+        count: painted.shape.count,
+    }
+}
+
+pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
+    let mut curves: CurveOverrides = pressure_curves(recipe).map(|(channel, points)| (BrushCurveKey::from_response_channel(channel), CurveChoice::Points(points))).collect();
+    let rules: Vec<_> = rule_shapes(recipe).collect();
+    for input in PenInput::ALL {
+        let rules = || rules.iter().filter(|rule| PenInput::of(rule.sensor) == input);
+        let as_many = |rule: &&RuleShape| (rules().filter(|other| (&other.points, other.drawn) == (&rule.points, rule.drawn)).count(), !rule.drawn);
+        let Some(shared) = rules().rev().max_by_key(as_many) else { continue };
+        for rule in rules().filter(|rule| rule.drawn || shared.drawn) {
+            let follows = (&rule.points, rule.drawn) == (&shared.points, shared.drawn);
+            let key = if follows { Some(BrushCurveKey::Input(input)) } else { dynamic_for(rule.target, rule.sensor).map(BrushCurveKey::Setting) };
+            curves.extend(key.map(|key| (key, CurveChoice::Points(rule.points.clone()))));
+        }
+    }
+    curves
+}
+
+#[derive(Clone, Debug)]
+pub struct Look {
+    pub saved: SavedRecipe,
+    pub brush: BrushSnapshot,
+    pub curves: CurveOverrides,
+}
+
+impl Look {
+    pub fn read(saved: &SavedRecipe, name: &str) -> Result<Self, String> {
+        saved.read(name).and_then(|recipe| Self::of(saved.clone(), &recipe)).ok_or_else(|| NEEDS_NEWER.into())
+    }
+
+    fn of(saved: SavedRecipe, recipe: &Recipe) -> Option<Self> {
+        let Compiled { mut brush, second } = recipe::compile(recipe, &picture_asset).ok()?;
+        if let Some((second, painted)) = recipe.second.as_ref().zip(second) { brush.second_tip = Some(second_tip(second, &painted.brush)); }
+        Some(Self { saved, brush, curves: saved_curves(recipe) })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Kept(Arc<(OnceLock<Option<BrushType>>, OnceLock<Look>)>);
+
+impl PartialEq for Kept {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
+impl OwnBrush {
+    pub(crate) fn from_recipe(base: u32, name: String, recipe: &Recipe) -> Self {
+        Self { base, name, recipe: Some(recipe.into()), ..Self::default() }
+    }
+
+    pub(crate) fn images(&self) -> crate::SavedBrushImages<'_> {
+        crate::SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() }
+    }
+
+    pub(crate) fn put(&mut self, recipe: &Recipe) { (self.recipe, self.kept) = (Some(recipe.into()), Kept::default()); }
+
+    pub(crate) fn portable_id(&self, number: u32) -> PortableId {
+        self.recipe.as_ref().and_then(SavedRecipe::id).or(self.uid).unwrap_or_else(|| {
+            let look = Self { name: String::new(), original: None, meta: None, generation: 0, ..self.clone() };
+            let digest = profile_identity(&serde_json::to_vec(&(number, look)).expect("a saved brush is JSON"));
+            digest[..32].parse().expect("half a checksum")
+        })
+    }
+
+    pub(crate) fn other_type(&self) -> Option<BrushType> {
+        let Some(saved) = &self.recipe else { return self.brush_type };
+        *self.kept.0.0.get_or_init(|| {
+            let kind = match saved.engine()? {
+                Engine::Stamp | Engine::Procreate => BrushType::Stamp,
+                Engine::DryMedia => BrushType::DryMedia,
+                Engine::Ink => BrushType::Ink,
+                Engine::Watercolor => BrushType::Watercolor,
+                Engine::Blend | Engine::Filter => BrushType::Blender,
+                Engine::Liquify => BrushType::Liquify,
+                Engine::Retouch => return None,
+            };
+            Some(kind).filter(|kind| preset(self.base).is_ok_and(|base| BrushType::of(&defaults(base)) != Some(*kind)))
+        })
+    }
+
+    pub(crate) fn look(&self, number: u32) -> &Look {
+        self.kept.0.1.get_or_init(|| {
+            let recipe = match &self.recipe {
+                Some(saved) => saved.read(&self.name),
+                None => self.converted(number, &BrushFields::default()).ok().map(|old| old.recipe),
+            };
+            let saved = |recipe: &Recipe| self.recipe.clone().unwrap_or_else(|| recipe.into());
+            recipe.and_then(|recipe| Look::of(saved(&recipe), &recipe)).unwrap_or_else(|| {
+                let brush = defaults(preset(self.base).unwrap_or(DefaultBrushPreset::Paintbrush));
+                let plain = from_snapshot(&brush, &self.portable_id(number).to_string(), &self.name, recipe_tool(tool(self.base)), &picture_name).recipe;
+                Look { saved: saved(&plain), brush, curves: CurveOverrides::new() }
+            })
+        })
+    }
+
+    fn as_the_beta_painted(&self, unsaved: &BrushFields) -> Result<(BrushFields, [BrushSnapshot; 2]), String> {
+        let base = preset(self.base)?;
+        let (swept, stamp) = (frozen(base, false).expect("a frozen brush"), frozen(base, true));
+        let typed = |brush: BrushSnapshot, target: Option<BrushType>| match target {
+            Some(target) => rebase_brush_onto(&brush, target, || frozen(target.template_preset(), false).expect("a frozen template")),
+            None => brush,
         };
-        let changed_from = |brush: &BrushSnapshot, changes: &BrushFields, saved: Option<&BrushFields>| {
-            Self::configured(number, brush.clone(), &changes.settings, saved.map(|own| &own.settings), &changes.colors, &changes.curves,
-                saved.map(|own| &own.curves), changes.images(), changes.brush_type, None, RgbSpace::Srgb)
+        let mut own = BrushFields {
+            settings: self.settings.clone(), colors: self.colors.clone(), curves: self.curves.clone(), tip: self.tip.clone().filter(|tip| tip.is_valid()),
+            second_tip: self.second_tip.clone().filter(|tip| tip.is_valid()), texture: self.texture.clone().filter(|texture| texture.is_valid()), brush_type: self.brush_type,
         };
-        let mut changed = changed_from(&brush, &unsaved, Some(&own))?;
-        changed.second_tip = at_work(&changed);
+        own.colors.retain(|key, color| key == "secondary_color" && color.validate_working_spaces().is_ok());
+        let start = |layers: &[&BrushFields]| baseline_of(swept.clone(), stamp.clone(), layers.iter().map(|layer| (&layer.settings, layer.images(), layer.brush_type)));
+        let first = start(&[&own]);
+        own.brush_type = own.brush_type.filter(|_| BrushType::of(&first).is_some());
+        ToolMemory::retain_settings(base, typed(first, own.brush_type), own.brush_type.is_some(), own.texture.as_ref(), &mut own.settings);
+        let natural = own.settings.get("curve_evaluator") == Some(&1.0);
+        own.curves.retain(|key, choice| valid_curve_choice(*key, choice, false, natural));
+        let options = self.options.as_ref().filter(|options| options.validate().is_ok());
+
+        let brush = typed(start(&[&own, unsaved]), own.brush_type);
+        let mut brush = ToolMemory::apply_values(self.base, brush, &own.settings, &own.colors, own.images(), own.brush_type, options, RgbSpace::Srgb)?;
+        finalize_brush(self.base, &mut brush, Some(&own.settings), None, own.brush_type.is_some(), Some(&own.curves), None, None);
+        let changed = self.changed(&brush, unsaved, Some(&own.settings), &own.curves)?;
+        Ok((own, [brush, changed]))
+    }
+
+    fn changed(&self, brush: &BrushSnapshot, changes: &BrushFields, settings: Option<&BTreeMap<String, f32>>, curves: &CurveOverrides) -> Result<BrushSnapshot, String> {
+        ToolMemory::configured(self.base, brush.clone(), &changes.settings, settings, &changes.colors, &changes.curves, Some(curves), changes.images(), changes.brush_type, None, RgbSpace::Srgb)
+    }
+
+    pub fn converted(&self, number: u32, unsaved: &BrushFields) -> Result<OldBrush, String> {
+        let (own, [mut brush, mut changed]) = self.as_the_beta_painted(unsaved)?;
+        changed.second_tip = second_at_work(self.base, &changed);
         let mut second_strength = None;
-        brush.second_tip = match at_work(&brush) {
+        brush.second_tip = match second_at_work(self.base, &brush) {
             Some(second) if second.strength > 0.0 => Some(second),
             saved => changed.second_tip.clone().filter(|later| saved.as_ref() != Some(later)).map(|later| {
                 second_strength = Some(later.strength).filter(|strength| *strength > 0.0 && !unsaved.settings.contains_key("second_strength"));
                 BrushSecondTip { strength: 0.0, ..saved.unwrap_or(later) }
             }),
         };
-        let recipe_of = |brush: &BrushSnapshot| from_snapshot(brush, recipe_id, name, recipe_tool(tool), &picture_name);
-        let Converted { recipe, mut left_out } = recipe_of(&brush);
-        let compiled = recipe::compile(&recipe, &picture_asset).map_err(|mistakes| mistakes[0].to_string())?.brush;
+        let id = self.portable_id(number).to_string();
+        let recipe_of = |brush: &BrushSnapshot| from_snapshot(brush, &id, &self.name, recipe_tool(tool(self.base)), &picture_name);
+        let Converted { mut recipe, mut left_out } = recipe_of(&brush);
+        draw_curves(&mut recipe, own.curves.values().filter_map(CurveChoice::points));
+        let look = Look::of((&recipe).into(), &recipe).ok_or("This brush has no recipe")?;
         let wanted = recipe_of(&changed).recipe;
-        let missing = |woken: &BrushFields| changed_from(&compiled, &woken.under(&unsaved), None).map_or_else(|why| vec![why], |now| {
+        let missing = |woken: &BrushFields| self.changed(&look.brush, &woken.under(unsaved), None, &look.curves).map_or_else(|why| vec![why], |now| {
             differences(&recipe_of(&BrushSnapshot { second_tip: changed.second_tip.clone(), ..now }).recipe, &wanted)
         });
         let mut woken = BrushFields::default();
         if !missing(&woken).is_empty() {
-            let now = changed_from(&compiled, &unsaved, None)?;
+            let now = self.changed(&look.brush, unsaved, None, &look.curves)?;
             let asleep = every_id().filter(|id| !is_second_tip_setting(id)).filter_map(|id| Some((id, value(&changed, id).filter(|v| value(&now, id) != Some(*v))?)));
             woken.settings.extend(asleep.map(|(id, value)| (id.to_owned(), value)));
             (woken.colors, woken.curves) = (own.colors.clone(), own.curves.clone());
@@ -124,6 +266,65 @@ impl ToolMemory {
         }
         woken.settings.extend(second_strength.map(|strength| ("second_strength".to_owned(), strength)));
         Ok(OldBrush { recipe, left_out, woken })
+    }
+}
+
+pub fn adopt_recipes(tools: &mut Json, touched: impl IntoIterator<Item = u32>) {
+    let old = |id: &u32| tools["brushes"].get(id.to_string()).is_some_and(|own| own.get("recipe").is_none());
+    let old: BTreeSet<_> = touched.into_iter().filter(old).collect();
+    let Some(mut memory) = (!old.is_empty()).then(|| ToolMemory::deserialize(&*tools).ok()).flatten() else { return };
+    memory.brushes.retain(|id, _| old.contains(id));
+    memory.drop_unreadable();
+    for (id, own) in memory.brushes.iter().filter(|(_, own)| own.recipe.is_some()) {
+        let (own_key, unsaved) = (id.to_string(), memory.values(*id).overrides);
+        tools["brushes"][&own_key]["recipe"] = json!(own.recipe);
+        for (section, values) in [("overrides", json!(unsaved.settings)), ("colors", json!(unsaved.colors)), ("curves", json!(unsaved.curves))] {
+            let Json::Object(values) = values else { continue };
+            for (key, value) in values.into_iter().filter(|(key, _)| tools[section][&own_key].get(key).is_none()).collect::<Vec<_>>() { tools[section][&own_key][key] = value; }
+        }
+    }
+}
+
+impl ToolMemory {
+    pub(crate) fn look(&self, id: u32) -> Option<&Look> { self.brushes.get(&id).map(|own| own.look(id)) }
+
+    pub(crate) fn saved_curves(&self, id: u32) -> Option<&CurveOverrides> { self.look(id).map(|look| &look.curves) }
+
+    pub(crate) fn recipe_with(&self, id: u32, keeps: impl Fn(&str) -> bool) -> Result<Recipe, String> {
+        let base = self.base(id)? as u32;
+        let mut values = self.overrides.get(&id).cloned().unwrap_or_default();
+        values.retain(|key, _| keeps(key));
+        let settled = |brush: BrushSnapshot| BrushSnapshot { second_tip: second_at_work(base, &brush), ..brush };
+        let after = settled(self.changed(id, &values, self.textures.get(&id))?);
+        let mut recipe = match self.brushes.get(&id) {
+            Some(own) => {
+                let recipe = own.look(id).saved.read(&own.name).ok_or(NEEDS_NEWER)?;
+                updated(&recipe, &settled(self.defaults(id)?), &after, &picture_name).recipe
+            }
+            None => from_snapshot(&after, &PortableId::random().to_string(), "", recipe_tool(tool(base)), &picture_name).recipe,
+        };
+        draw_curves(&mut recipe, self.curves.get(&id).into_iter().flat_map(BTreeMap::values).filter_map(CurveChoice::points));
+        Ok(recipe)
+    }
+
+    pub(crate) fn wake(&mut self, id: u32) {
+        let unsaved = self.values(id).overrides;
+        let Some(own) = self.brushes.get_mut(&id).filter(|own| own.recipe.is_none()) else { return };
+        let Ok(OldBrush { recipe, woken, .. }) = own.converted(id, &unsaved) else { return };
+        if woken == BrushFields::default() && SavedRecipe::from(&recipe) == own.look(id).saved { return; }
+        own.put(&recipe);
+        self.set_changes(id, woken.under(&unsaved));
+    }
+
+    pub(crate) fn set_changes(&mut self, id: u32, changes: BrushFields) {
+        let BrushFields { settings, colors, curves, tip, second_tip, texture, brush_type } = changes;
+        set_or_remove(&mut self.overrides, id, Some(settings).filter(|settings| !settings.is_empty()));
+        set_or_remove(&mut self.colors, id, Some(colors).filter(|colors| !colors.is_empty()));
+        set_or_remove(&mut self.curves, id, Some(curves).filter(|curves| !curves.is_empty()));
+        set_or_remove(&mut self.tips, id, tip);
+        set_or_remove(&mut self.second_tips, id, second_tip);
+        set_or_remove(&mut self.textures, id, texture);
+        set_or_remove(&mut self.brush_types, id, brush_type);
     }
 }
 

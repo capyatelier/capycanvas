@@ -397,7 +397,7 @@ fn source(app: &str, original: Original, second: Option<Original>) -> Option<Sou
 
 fn imported_brush(name: String, settings: BTreeMap<String, f32>, tip: SavedBrushTip) -> PackBrush {
     PackBrush {
-        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name, set: None, settings,
+        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name, set: None, recipe: None, settings,
         colors: BTreeMap::new(), curves: BTreeMap::new(), tip: Some(tip), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     }
 }

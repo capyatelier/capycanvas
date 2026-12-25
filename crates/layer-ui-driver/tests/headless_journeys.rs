@@ -4454,6 +4454,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
         pack.name = Some("Ink Studio".into());
         pack.brushes.push(PackBrush {
             uid: pack_brush_uid,
+            recipe: None,
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Sumi Wash".into(),
             set: None,
@@ -4558,6 +4559,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: "Dry Reed".into(),
             set: Some(PortableSetRef::Own(backup_set_uid)),
+            recipe: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });

@@ -101,6 +101,7 @@ pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudg
 mod tests {
     use super::*;
     use crate::brush_files::classify::{classify_prefix, PrefixClass, WorkspaceFileKind};
+    use crate::brush_files::tests::as_recipe;
     use layer_core::authored::PortableId;
     use layer_core::DefaultBrushPreset;
     use layer_ui::brush_library::{BrushLibraryOp, SetKey};
@@ -141,7 +142,7 @@ mod tests {
         BrushLibraryOp::RenameBrush { id: own_id, name: "Dry Inker".into() }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
-        let own_uid = tools.ensure_brush_uid(own_id).unwrap();
+        let own_uid = tools.own_brush_uid(own_id).unwrap();
         let curve = vec![[0.0, 0.0], [0.35, 0.72], [1.0, 1.0]];
         tools.set_override(own_id, "size@pressure", 0.73, &loc).unwrap();
         tools.set_override(own_id, "flow@pressure", 0.3, &loc).unwrap();
@@ -187,9 +188,7 @@ mod tests {
         assert_eq!(decoded_pack.manifest.brushes.len(), 1);
         let brush = &decoded_pack.manifest.brushes[0];
         assert_eq!(brush.uid, own_uid);
-        assert_eq!(brush.settings.get("size@pressure"), Some(&0.73));
-        assert_eq!(brush.settings.get("flow@pressure"), Some(&0.3));
-        assert_eq!(brush.curves.get(&PenInput::Pressure.into()), Some(&layer_ui::CurveChoice::Points(curve.clone())));
+        assert_eq!(as_recipe(&brush.to_snapshot().unwrap()), as_recipe(&tools.brush(own_id).unwrap()));
         assert_eq!(decoded_pack.assets.len(), 2);
 
         let backup_manifest = tools
@@ -212,10 +211,10 @@ mod tests {
         let loc = Localizer::shared(UiLanguage::English);
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.2.0-beta");
         let library = layer_ui::EditingState::restore(&std::fs::read_to_string(folder.join("library.json")).unwrap(), &loc).tools;
-        let painted = |tools: &ToolMemory| -> BTreeMap<String, layer_core::BrushSnapshot> {
+        let painted = |tools: &ToolMemory| -> BTreeMap<String, layer_core::recipe::Recipe> {
             let saved = serde_json::to_value(tools).unwrap();
             let brushes = saved["brushes"].as_object().unwrap().iter();
-            brushes.map(|(id, own)| (own["name"].as_str().unwrap().to_owned(), tools.brush(id.parse().unwrap()).unwrap())).collect()
+            brushes.map(|(id, own)| (own["name"].as_str().unwrap().to_owned(), as_recipe(&tools.brush(id.parse().unwrap()).unwrap()))).collect()
         };
         let before = painted(&library);
         let mut seen = BTreeSet::new();
@@ -233,7 +232,7 @@ mod tests {
             let after = painted(&tools);
             assert!(name != "backup" || after.keys().eq(before.keys()));
             for (brush, after) in after {
-                assert!(after == before[&brush], "{name}: {brush}");
+                assert_eq!(after, before[&brush], "{name}: {brush}");
                 if name != "backup" { seen.insert(brush); }
             }
         }
@@ -271,7 +270,6 @@ mod tests {
         BrushLibraryOp::RenameBrush { id: own_id, name: "Leaf".into() }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
-        tools.ensure_brush_uid(own_id);
         tools.tips.insert(own_id, SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) });
         let manifest = tools.capture_brush_pack(&BrushExportTarget::Brush { id: own_id }, &loc).unwrap();
         let mut bytes = Vec::new();
