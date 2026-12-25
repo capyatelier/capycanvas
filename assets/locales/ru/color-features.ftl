@@ -447,3 +447,9 @@ color-features-export-psd-symmetry-guides-dropped = { $count ->
     [few] { $count } направляющие симметрии не будут сохранены в PSD.
    *[other] { $count } направляющих симметрии не будут сохранены в PSD.
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+    [one] 1 направляющая перспективы не будет сохранена в PSD.
+    [few] { $count } направляющие перспективы не будут сохранены в PSD.
+   *[other] { $count } направляющих перспективы не будут сохранены в PSD.
+}

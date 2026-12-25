@@ -45,8 +45,8 @@ pub struct ToolSetPanel {
     panel: Panel,
     pub(crate) scroll: ScrollView,
     press: Option<Box<ChoicePress>>,
-    last_selected: Option<u32>,
-    pending_reveal: Cell<Option<u32>>,
+    last_selected: Option<UiAction>,
+    pending_reveal: RefCell<Option<UiAction>>,
     reveal_offset: Cell<Option<(f32, f32)>>,
     chip_rects: RefCell<Vec<(usize, SetKey, Rect)>>,
 }
@@ -58,7 +58,7 @@ impl ToolSetPanel {
             scroll: ScrollView::new(scroll_key),
             press: None,
             last_selected: None,
-            pending_reveal: Cell::new(None),
+            pending_reveal: RefCell::new(None),
             reveal_offset: Cell::new(None),
             chip_rects: RefCell::new(Vec::new()),
         }
@@ -137,9 +137,9 @@ impl PanelModule for ToolSetPanel {
         if let Some(viewport) = mounted.viewport {
             let content_height = mounted.content_height();
             let mut offset_override = None;
-            if let Some(target_id) = self.pending_reveal.take()
+            if let Some(target) = self.pending_reveal.borrow_mut().take()
                 && viewport.height > 0.0
-                && let Some(index) = view.subtools.iter().position(|item| item.action == UiAction::SelectBrush { id: target_id })
+                && let Some(index) = view.subtools.iter().position(|item| item.action == target)
                 && let Some(rect) = mounted.subtool_rect(index)
             {
                 let max_scroll = (content_height - viewport.height).max(0.0);
@@ -280,17 +280,11 @@ impl PanelModule for ToolSetPanel {
             },
             PanelEvent::Reconcile { snapshot, .. } => {
                 let view = Self::view(self.panel, snapshot);
-                let next_id = view.subtools.iter().find_map(|item| {
-                    item.selected.then_some(&item.action).and_then(|action| match action {
-                        UiAction::SelectBrush { id } => Some(*id),
-                        _ => None,
-                    })
-                });
-                let changed = next_id != self.last_selected;
-                let had_prev = self.last_selected.is_some();
-                self.last_selected = next_id;
-                if changed && had_prev && next_id.is_some() {
-                    self.pending_reveal.set(next_id);
+                let next = view.subtools.iter().find(|item| item.selected).map(|item| item.action.clone());
+                let changed = next != self.last_selected;
+                self.last_selected = next.clone();
+                if changed && next.is_some() {
+                    *self.pending_reveal.borrow_mut() = next;
                     return Update::consumed().with_rebuild();
                 }
                 Update::ignored()

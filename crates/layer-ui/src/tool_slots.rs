@@ -483,6 +483,9 @@ impl ToolSlotId {
                         V::Ruler {
                             kind: RulerKind::Symmetry,
                         },
+                        V::Ruler {
+                            kind: RulerKind::Perspective,
+                        },
                     ]
                 }
             }
@@ -612,6 +615,7 @@ impl ToolVariant {
                 RulerKind::Parallel => "ruler-parallel",
                 RulerKind::Radial => "ruler-radial",
                 RulerKind::Symmetry => "ruler-symmetry",
+                RulerKind::Perspective => "ruler-perspective",
             },
             Self::Gradient {shape}=>match shape {layer_core::GradientShape::Linear=>"gradient",layer_core::GradientShape::Radial=>"gradient-radial",layer_core::GradientShape::Reflected=>"gradient-reflected"},
         }
@@ -671,6 +675,9 @@ impl ToolVariant {
             Self::Ruler {
                 kind: RulerKind::Symmetry,
             } => MessageId::TOOL_RULERS_SYMMETRY,
+            Self::Ruler {
+                kind: RulerKind::Perspective,
+            } => MessageId::TOOL_RULERS_PERSPECTIVE,
             Self::Gradient {shape}=>match shape {layer_core::GradientShape::Linear=>MessageId::RESOURCES_CHOICE_GRADIENT_FILL_STYLE_LINEAR,
                 layer_core::GradientShape::Radial=>MessageId::RESOURCES_CHOICE_GRADIENT_FILL_STYLE_RADIAL,
                 layer_core::GradientShape::Reflected=>MessageId::RESOURCES_CHOICE_GRADIENT_FILL_STYLE_REFLECTED},

@@ -2,7 +2,7 @@ use super::{effect_records, legacy_color_mode, selection_records, manifest::Mani
 use super::RASTER_TILE_SIZE as TILE_SIZE;
 use crate::{authored::*, color::{ColorReduction, DocumentColor, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
     raster::{RasterData, RasterRevision, RasterPlane, RasterWatercolor, TileKey},
-    BlendSpace, LayerBlend, PhotoMetadata, RulerGeometry,SymmetryMode};
+    BlendSpace, LayerBlend, Perspective, PerspectiveDirection, PerspectiveOff, PerspectivePoints, PhotoMetadata, RulerGeometry, SymmetryMode};
 use serde_json::{Map, Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -162,13 +162,71 @@ fn decode_offset(value:&Value)->DecodeResult<[i64;2]> {
     Ok([super::manifest::decimal_i64(&pair[0])?,super::manifest::decimal_i64(&pair[1])?])
 }
 fn symmetry_mode_name(mode:SymmetryMode)->&'static str {match mode {SymmetryMode::Mirror=>"mirror",SymmetryMode::Rotate=>"rotate"}}
+const PERSPECTIVE_DIRECTIONS: [(PerspectiveDirection, &str); 5] = [
+    (PerspectiveDirection::Depth, "depth"),
+    (PerspectiveDirection::Across, "across"),
+    (PerspectiveDirection::Left, "left"),
+    (PerspectiveDirection::Right, "right"),
+    (PerspectiveDirection::Upright, "upright"),
+];
+fn encode_perspective(p:Perspective)->Result<Value,String> {
+    p.validate().map_err(|e|e.to_string())?;
+    let mut map=json!({"kind":"perspective","place":p.place.0.map(f64::from)}).as_object().unwrap().clone();
+    match p.points {
+        PerspectivePoints::One {depth}=>{map.insert("points".into(),"one".into());map.insert("depth".into(),f64::from(depth).into());}
+        PerspectivePoints::Two {left,right}=>{
+            map.insert("points".into(),"two".into());
+            if let Some(v)=left {map.insert("left".into(),f64::from(v).into());}
+            if let Some(v)=right {map.insert("right".into(),f64::from(v).into());}
+        }
+        PerspectivePoints::Three {left,right,upright}=>{
+            map.insert("points".into(),"three".into());
+            if let Some(v)=left {map.insert("left".into(),f64::from(v).into());}
+            if let Some(v)=right {map.insert("right".into(),f64::from(v).into());}
+            if let Some(u)=upright {map.insert("upright".into(),v::encode_point(u)?);}
+        }
+        PerspectivePoints::Isometric=>{map.insert("points".into(),"isometric".into());}
+    }
+    if !p.off.is_empty() {
+        let dirs=p.points.directions();
+        let off:Vec<_>=(0..3).filter(|&slot|p.off.contains(slot)).map(|slot|Value::String(PERSPECTIVE_DIRECTIONS.iter().find(|(d,_)|*d==dirs[slot]).unwrap().1.into())).collect();
+        map.insert("off".into(),Value::Array(off));
+    }
+    Ok(Value::Object(map))
+}
+fn decode_perspective(geometry:&Value)->DecodeResult<Perspective> {
+    let kind=v::string(v::required(geometry.as_object().ok_or("Expected ruler geometry")?,"points")?)?;
+    let (data,points)=match kind {
+        "one"=>{let data=fields(geometry,&["kind","place","points","depth","off"])?;(data,PerspectivePoints::One {depth:v::finite_f32(v::required(data,"depth")?)?})}
+        "two"=>{let data=fields(geometry,&["kind","place","points","left","right","off"])?;(data,PerspectivePoints::Two {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?})}
+        "three"=>{let data=fields(geometry,&["kind","place","points","left","right","upright","off"])?;(data,PerspectivePoints::Three {left:data.get("left").map(v::finite_f32).transpose()?,right:data.get("right").map(v::finite_f32).transpose()?,upright:data.get("upright").map(v::parse_point).transpose()?})}
+        "isometric"=>{let data=fields(geometry,&["kind","place","points","off"])?;(data,PerspectivePoints::Isometric)}
+        name=>return Err(DecodeError::Unsupported(format!("Unknown perspective points {name}"))),
+    };
+    let values=v::array(v::required(data,"place")?,6)?;let mut place=[0.;6];for (slot,value) in place.iter_mut().zip(values) {*slot=v::finite_f32(value)?;}
+    let place=crate::Affine(place);if place.inverse().is_none() {return Err("Singular perspective transform".into());}
+    let mut off=PerspectiveOff::EMPTY;
+    if let Some(value)=data.get("off") {
+        let dirs=points.directions();
+        for entry in list(value)? {
+            let name=v::string(entry)?;
+            let slot=PERSPECTIVE_DIRECTIONS.iter().find(|(_,s)|*s==name).and_then(|(d,_)|dirs.iter().position(|x|x==d))
+                .ok_or_else(||DecodeError::Unsupported(format!("Unknown perspective direction {name}")))?;
+            if off.contains(slot) {return Err("Duplicate perspective direction".into());}
+            off.set(slot,true);
+        }
+    }
+    if let PerspectivePoints::Two {left:Some(l),right:Some(r)}|PerspectivePoints::Three {left:Some(l),right:Some(r),..}=points && l==r {return Err("Ruler endpoints must be distinct".into());}
+    Ok(Perspective {place,points,off})
+}
 fn encode_guides(guides:&Guides)->Result<Value,String> {
     if guides.rulers.len()>crate::rulers::MAX_RULERS {return Err("Too many rulers".into());}
     let mut seen=BTreeSet::new(); let mut rulers=Vec::new();
     for crate::Ruler {id,geometry,paused,layer} in &guides.rulers {
         if !seen.insert(*id) {return Err("Duplicate ruler identity".into());} geometry.validate().map_err(|e|e.to_string())?;
         let geometry=match *geometry {RulerGeometry::Straight {start,end}=>json!({"kind":"straight","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Parallel {start,end}=>json!({"kind":"parallel","start":v::encode_point(start)?,"end":v::encode_point(end)?}),RulerGeometry::Radial {center}=>json!({"kind":"radial","center":v::encode_point(center)?}),
-            RulerGeometry::Symmetry {center,end,mode,sections}=>json!({"kind":"symmetry","center":v::encode_point(center)?,"end":v::encode_point(end)?,"mode":symmetry_mode_name(mode),"sections":sections})};
+            RulerGeometry::Symmetry {center,end,mode,sections}=>json!({"kind":"symmetry","center":v::encode_point(center)?,"end":v::encode_point(end)?,"mode":symmetry_mode_name(mode),"sections":sections}),
+            RulerGeometry::Perspective(perspective)=>encode_perspective(perspective)?};
         let mut ruler=json!({"id":id,"geometry":geometry}).as_object().unwrap().clone();set_bool(&mut ruler,"paused",*paused,false);
         if let Some(layer)=layer {ruler.insert("layer".into(),json!(layer));}
         rulers.push(Value::Object(ruler));
@@ -187,6 +245,7 @@ fn decode_guides(value:&Value)->DecodeResult<Guides> {
                 let sections=v::required(data,"sections")?.as_u64().ok_or("Expected a whole number of symmetry sections")?;
                 let sections=u8::try_from(sections).map_err(|_|DecodeError::Unsupported("Too many symmetry sections".into()))?;
                 RulerGeometry::Symmetry {center:v::parse_point(v::required(data,"center")?)?,end:v::parse_point(v::required(data,"end")?)?,mode,sections}},
+            "perspective"=>RulerGeometry::Perspective(decode_perspective(geometry)?),
             name=>return Err(DecodeError::Unsupported(format!("Unknown ruler {name}")))};
         let (start,end)=geometry.handles();
         if end==Some(start) {return Err("Ruler endpoints must be distinct".into());}

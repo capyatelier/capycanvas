@@ -2292,6 +2292,18 @@ fn sf13_reports_inverted_mask_diagonal_guides_and_layer_color_modes() {
 }
 
 #[test]
+fn perspective_guides_are_left_out_of_psd_and_reported() {
+    let mut artwork = Artwork::new([16, 16]).unwrap();
+    let guide = layer_core::Perspective::preset(layer_core::PerspectivePreset::TwoPoint, Point { x: 16., y: 16. }, None);
+    artwork.guides.insert(PortableId::random(), Guides {
+        rulers: vec![Ruler::new(PortableId::random(), RulerGeometry::Perspective(guide))],
+    }).unwrap();
+    let analysis = analyze_psd_export(&artwork).unwrap();
+    assert!(analysis.report.items.iter().any(|i| i.kind == ExportChangeKind::PerspectiveGuidesDropped { dropped: 1 }));
+    assert!(!analysis.report.items.iter().any(|i| matches!(i.kind, ExportChangeKind::NonOrthogonalGuidesDropped { .. } | ExportChangeKind::SymmetryGuidesDropped { .. })));
+}
+
+#[test]
 fn m15_cancellation_aborts_streaming_encode_and_writer() {
     struct CancelAfterFirstWrite<'a> {
         inner: std::io::Cursor<Vec<u8>>,

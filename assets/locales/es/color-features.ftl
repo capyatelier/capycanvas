@@ -444,3 +444,8 @@ color-features-export-psd-symmetry-guides-dropped = { $count ->
     [one] 1 guía de simetría no se guardará en el PSD.
    *[other] { $count } guías de simetría no se guardarán en el PSD.
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+    [one] 1 guía de perspectiva no se guardará en el PSD.
+   *[other] { $count } guías de perspectiva no se guardarán en el PSD.
+}

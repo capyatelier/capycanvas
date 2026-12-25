@@ -552,6 +552,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.discard_unsubmitted_input();
         self.poll_file_boundary();
         self.input_pending = false;
+        self.cancel_perspective_rechoose();
         self.pen_contact = false;
         self.discard_render_requests();
         self.retire_renderer_work();

@@ -438,3 +438,7 @@ color-features-export-psd-guides-dropped = { $count ->
 color-features-export-psd-symmetry-guides-dropped = { $count ->
    *[other] 対称ガイド { $count } 本は PSD に保存されません。
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+   *[other] 遠近ガイド { $count } 本は PSD に保存されません。
+}

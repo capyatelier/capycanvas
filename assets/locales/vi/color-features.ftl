@@ -441,3 +441,7 @@ color-features-export-psd-guides-dropped = { $count ->
 color-features-export-psd-symmetry-guides-dropped = { $count ->
    *[other] { $count } đường hướng dẫn đối xứng sẽ không được lưu trong PSD.
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+   *[other] { $count } đường hướng dẫn phối cảnh sẽ không được lưu trong PSD.
+}

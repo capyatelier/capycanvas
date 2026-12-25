@@ -438,3 +438,7 @@ color-features-export-psd-guides-dropped = { $count ->
 color-features-export-psd-symmetry-guides-dropped = { $count ->
    *[other] 대칭 안내선 { $count }개는 PSD에 저장되지 않습니다.
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+   *[other] 원근 안내선 { $count }개는 PSD에 저장되지 않습니다.
+}

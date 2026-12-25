@@ -438,3 +438,7 @@ color-features-export-psd-guides-dropped = { $count ->
 color-features-export-psd-symmetry-guides-dropped = { $count ->
    *[other] { $count } 條對稱輔助線不會儲存到 PSD。
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+   *[other] { $count } 條透視輔助線不會儲存到 PSD。
+}

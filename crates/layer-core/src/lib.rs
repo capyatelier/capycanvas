@@ -74,7 +74,11 @@ pub use layers::*;
 mod figures;
 pub use figures::{Figure, FigurePaint, FigureShape, ellipse_outline};
 mod rulers;
-pub use rulers::{Ruler, RulerConstraint, RulerGeometry, RulerKind, choose_ruler};
+pub use rulers::{
+    PERSPECTIVE_CHOOSE_PX, Perspective, PerspectiveDirection, PerspectiveOff, PerspectivePoints,
+    PerspectivePreset, PerspectiveTarget, Ruler, RulerConstraint, RulerGeometry, RulerKind,
+    choose_ruler,
+};
 mod symmetry;
 pub use symmetry::{MAX_SYMMETRY_SECTIONS, Symmetry, SymmetryCopy, SymmetryMode};
 mod affine;
@@ -175,6 +179,13 @@ impl From<&str> for AssetId {
 pub struct Point {
     pub x: f32,
     pub y: f32,
+}
+
+impl Point {
+    #[inline]
+    pub fn distance(self, other: Self) -> f32 {
+        (self.x - other.x).hypot(self.y - other.y)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

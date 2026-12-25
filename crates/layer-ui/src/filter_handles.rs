@@ -140,6 +140,15 @@ pub(crate) fn gradient_endpoints_ref(
     }
 }
 
+pub(super) fn append_square_handle(segments: &mut Vec<CursorSegment>, at: [f32; 2], size: f32, filled: bool) {
+    if filled {
+        segments.push(CursorSegment { from: [at[0] - size, at[1] - size], to: [at[0] + size, at[1] + size], distance: 0., marker: 2., scale: 1. });
+    } else {
+        let corners = [[at[0] - size, at[1] - size], [at[0] + size, at[1] - size], [at[0] + size, at[1] + size], [at[0] - size, at[1] + size]];
+        for i in 0..4 { segments.push(CursorSegment { from: corners[i], to: corners[(i + 1) % 4], distance: 0., marker: 1., scale: 1. }); }
+    }
+}
+
 pub(super) fn append_handle_marker(segments: &mut Vec<CursorSegment>, at: [f32; 2], sight: bool) {
     let half = if sight { SIGHT_HALF_SIZE } else { super::operation::HANDLE_HALF_SIZE };
     segments.push(CursorSegment {

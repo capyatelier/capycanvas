@@ -1311,7 +1311,7 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
             (ToolSlotId::Fill, "Fill", 4),
             (ToolSlotId::Gradient, "Gradient", 3),
             (ToolSlotId::Figure, "Shape", 6),
-            (ToolSlotId::Ruler, "Ruler", 4),
+            (ToolSlotId::Ruler, "Ruler", 5),
         ],
     );
     assert_eq!(tp.rows.len(), 4);

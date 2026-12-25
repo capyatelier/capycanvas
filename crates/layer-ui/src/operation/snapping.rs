@@ -78,13 +78,14 @@ impl Snapping {
             let along = (correction.x * normal.x + correction.y * normal.y) / denominator;
             Some(Point { x: direction.x * along, y: direction.y * along })
         };
-        let held = self.ruler.map(|mut ruler| { ruler.resolve(position); ruler })
-            .filter(|ruler| project(*ruler).is_some_and(|offset| length(offset) <= 10. * units));
+        let held = self.ruler.map(|mut ruler| { ruler.resolve_at(position, 1. / units.max(1e-6)); ruler })
+            .filter(|ruler| ruler.direction.is_some() && project(*ruler).is_some_and(|offset| length(offset) <= 10. * units));
         let candidate = held.or_else(|| {
             self.rulers.iter().filter_map(|ruler| {
                 let at = if matches!(ruler.geometry, RulerGeometry::Straight { .. }) { position } else { origin };
                 let mut constraint = layer_core::choose_ruler(std::slice::from_ref(ruler), at, 6. * units)?;
-                constraint.resolve(position);
+                constraint.resolve_at(position, 1. / units.max(1e-6));
+                constraint.direction?;
                 let distance = length(project(constraint)?);
                 (distance <= 6. * units).then_some((distance, ruler.id, constraint))
             }).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(_, _, constraint)| constraint)

@@ -421,12 +421,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let [ox, oy] = doc.scene().occurrence_offset64(layer);
         let point = |p: [f64; 2]| map(Point { x: (p[0] + ox) as f32, y: (p[1] + oy) as f32 });
         let half = super::operation::HANDLE_HALF_SIZE;
-        let mut square = |at: [f32; 2], size: f32, filled: bool| if filled {
-            segments.push(CursorSegment { from: [at[0] - size, at[1] - size], to: [at[0] + size, at[1] + size], distance: 0., marker: 2., scale: 1. });
-        } else {
-            let corners = [[at[0] - size, at[1] - size], [at[0] + size, at[1] - size], [at[0] + size, at[1] + size], [at[0] - size, at[1] + size]];
-            for i in 0..4 { segments.push(CursorSegment { from: corners[i], to: corners[(i + 1) % 4], distance: 0., marker: 1., scale: 1. }); }
-        };
         let mut handles = Vec::new();
         for path in self.edited_paths(object) {
             let id = path.id;
@@ -434,7 +428,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 for (i, anchor) in subpath.anchors().enumerate() {
                     let r = PointRef { path: id, at: AnchorRef { subpath: s as u32, anchor: i as u32 } };
                     let selected = self.point_selected(object, r);
-                    square(point(anchor.point()), half, selected);
+                    super::filter_handles::append_square_handle(segments, point(anchor.point()), half, selected);
                     if selected { handles.push(*anchor); }
                 }
             }

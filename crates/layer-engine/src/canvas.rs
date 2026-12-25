@@ -4462,7 +4462,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.settings.ruler_snapping.and_then(|reach| layer_core::choose_ruler(self.document().working_rulers(), point, reach))
         } else { active };
         if let Some(snap) = &mut ruler {
-            if !event.flags.contains(SampleFlags::PREDICTED) { snap.resolve(point); }
+            if !event.flags.contains(SampleFlags::PREDICTED) {
+                let m = transform.surface_to_document;
+                let screen_per_doc = 1. / (m[0].hypot(m[1]).max(1e-6) * self.settings.display_scale.max(1e-6));
+                snap.resolve_at(point, screen_per_doc);
+            }
             transform.surface_to_document = snap.transform(transform.surface_to_document);
         }
         ruler
@@ -11417,6 +11421,123 @@ mod tests {
                 .iter()
                 .all(|p| (p.position.y - 27.).abs() < 0.001)
         );
+    }
+
+    #[test]
+    fn perspective_ruler_picks_nearest_direction_ignores_predictions_and_handles_off_and_on_point() {
+        use layer_core::{Perspective, PerspectiveOff, PerspectivePreset, Ruler, RulerGeometry};
+        let page = Point { x: 200., y: 200. };
+        let sample = |seq, phase, p: [f32; 2], flags| {
+            let mut e = event(seq, phase, 0.);
+            e.surface_position = Point { x: p[0], y: p[1] };
+            e.flags = flags;
+            e
+        };
+        for preset in [
+            PerspectivePreset::OnePoint,
+            PerspectivePreset::TwoPoint,
+            PerspectivePreset::ThreePoint,
+            PerspectivePreset::Isometric,
+        ] {
+            let guide = Perspective::preset(preset, page, None);
+            let start = Point { x: 40., y: 150. };
+            let targets = guide.targets();
+            for (slot, target) in targets.into_iter().enumerate() {
+                let dir = Perspective::target_direction(target, start).unwrap();
+                for sign in [1.0f32, -1.0f32] {
+                    let (mut producer, mut engine) = engine("persp", 200, 200);
+                    engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+                    engine.set_display_scale(2.0);
+                    engine.apply_edit(rulers_edit(engine.document(), vec![Ruler::new(
+                        layer_core::authored::PortableId::random(),
+                        RulerGeometry::Perspective(guide),
+                    )])).unwrap();
+                    producer.push(sample(1, PenPhase::Down, [start.x, start.y], SampleFlags::PRIMARY)).unwrap();
+                    engine.render_frame().unwrap();
+                    assert!(engine.active_ruler_constraint().unwrap().direction.is_none());
+
+                    let near = [start.x + dir.x * sign * 8., start.y + dir.y * sign * 8.];
+                    producer.push(sample(2, PenPhase::Move, near, SampleFlags::PRIMARY)).unwrap();
+                    engine.render_frame().unwrap();
+                    assert!(engine.active_ruler_constraint().unwrap().direction.is_none(), "{preset:?} slot {slot}: 4 screen px stays on start");
+                    assert!(engine.builder.real_points().iter().all(|p| (p.position.x - start.x).hypot(p.position.y - start.y) < 0.01));
+
+                    let perp = Point { x: -dir.y, y: dir.x };
+                    let pred = [start.x + perp.x * 60., start.y + perp.y * 60.];
+                    producer.push(sample(3, PenPhase::Move, pred, SampleFlags::PREDICTED)).unwrap();
+                    engine.render_frame().unwrap();
+                    assert!(engine.active_ruler_constraint().unwrap().direction.is_none(), "{preset:?} slot {slot}: prediction never picks");
+
+                    let far = [start.x + dir.x * sign * 24., start.y + dir.y * sign * 24.];
+                    producer.push(sample(4, PenPhase::Move, far, SampleFlags::PRIMARY)).unwrap();
+                    engine.render_frame().unwrap();
+                    let picked = engine.active_ruler_constraint().unwrap().direction.unwrap();
+                    assert!((picked.x * dir.y - picked.y * dir.x).abs() < 0.001, "{preset:?} slot {slot} sign {sign}: picked {picked:?} vs {dir:?}");
+
+                    let end = [start.x + dir.x * sign * 50. + perp.x * 20., start.y + dir.y * sign * 50. + perp.y * 20.];
+                    producer.push(sample(5, PenPhase::Up, end, SampleFlags::PRIMARY)).unwrap();
+                    engine.render_frame().unwrap();
+                    let stroke = engine.completed_stroke.as_ref().unwrap();
+                    assert!(stroke.points.iter().all(|p| ((p.position.x - start.x) * dir.y - (p.position.y - start.y) * dir.x).abs() < 0.01));
+                }
+            }
+        }
+
+        let one = Perspective::preset(PerspectivePreset::OnePoint, page, None);
+        let vp = Point { x: 100., y: 100. };
+        for (move_to, expect_dir) in [([140., 102.], Point { x: 1., y: 0. }), ([130., 130.], Point { x: 0.707_106_77, y: 0.707_106_77 })] {
+            let (mut producer, mut engine) = engine("persp-vp", 200, 200);
+            engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+            engine.apply_edit(rulers_edit(engine.document(), vec![Ruler::new(
+                layer_core::authored::PortableId::random(),
+                RulerGeometry::Perspective(one),
+            )])).unwrap();
+            producer.push(sample(1, PenPhase::Down, [vp.x, vp.y], SampleFlags::PRIMARY)).unwrap();
+            producer.push(sample(2, PenPhase::Move, move_to, SampleFlags::PRIMARY)).unwrap();
+            engine.render_frame().unwrap();
+            let picked = engine.active_ruler_constraint().unwrap().direction.unwrap();
+            assert!((picked.x * expect_dir.y - picked.y * expect_dir.x).abs() < 0.01, "on point {move_to:?}: got {picked:?}");
+            producer.push(sample(3, PenPhase::Up, move_to, SampleFlags::PRIMARY)).unwrap();
+            engine.render_frame().unwrap();
+        }
+
+        let mut all_off = one;
+        all_off.off = PerspectiveOff::EMPTY;
+        for slot in 0..3 { all_off.off.set(slot, true); }
+        let mut only_vertical = one;
+        only_vertical.off.set(0, true);
+        only_vertical.off.set(1, true);
+        {
+            let (mut producer, mut engine) = engine("persp-off", 200, 200);
+            engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+            engine.apply_edit(rulers_edit(engine.document(), vec![Ruler::new(
+                layer_core::authored::PortableId::random(),
+                RulerGeometry::Perspective(only_vertical),
+            )])).unwrap();
+            producer.push(sample(1, PenPhase::Down, [40., 150.], SampleFlags::PRIMARY)).unwrap();
+            producer.push(sample(2, PenPhase::Move, [80., 150.], SampleFlags::PRIMARY)).unwrap();
+            producer.push(sample(3, PenPhase::Up, [80., 180.], SampleFlags::PRIMARY)).unwrap();
+            engine.render_frame().unwrap();
+            assert!(engine.completed_stroke.as_ref().unwrap().points.iter().all(|p| (p.position.x - 40.).abs() < 0.01));
+        }
+
+        let stroke_dabs = |rulers: Vec<Ruler>| {
+            let (mut producer, mut engine) = engine("persp-unchanged", 200, 200);
+            engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+            if !rulers.is_empty() {
+                engine.apply_edit(rulers_edit(engine.document(), rulers)).unwrap();
+            }
+            producer.push(sample(1, PenPhase::Down, [30., 40.], SampleFlags::PRIMARY)).unwrap();
+            producer.push(sample(2, PenPhase::Move, [70., 65.], SampleFlags::PRIMARY)).unwrap();
+            producer.push(sample(3, PenPhase::Up, [110., 80.], SampleFlags::PRIMARY)).unwrap();
+            engine.render_frame().unwrap();
+            engine.backend.persistent.clone()
+        };
+        let baseline = stroke_dabs(Vec::new());
+        assert_eq!(stroke_dabs(vec![Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(all_off))]), baseline);
+        let mut paused = Ruler::new(layer_core::authored::PortableId::random(), RulerGeometry::Perspective(one));
+        paused.paused = true;
+        assert_eq!(stroke_dabs(vec![paused]), baseline);
     }
 
     #[test]

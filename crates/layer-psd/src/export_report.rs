@@ -53,6 +53,7 @@ pub enum ExportChangeKind {
     LayerColorModeToRgb,
     NonOrthogonalGuidesDropped { dropped: usize },
     SymmetryGuidesDropped { dropped: usize },
+    PerspectiveGuidesDropped { dropped: usize },
     GeneratorAsPixels { effect_id: String, effect_name: String },
     FilterMergedIntoLayer { effect_id: String, effect_name: String },
     FilterMergedWithBelow { effect_id: String, effect_name: String },
@@ -266,10 +267,11 @@ pub fn analyze_psd_export(artwork: &Artwork) -> Result<PsdExportAnalysis, PsdExp
         });
     }
 
-    let (symmetry, angled) = count_dropped_guides(artwork);
+    let (symmetry, perspective, angled) = count_dropped_guides(artwork);
     for (dropped, kind) in [
         (angled, ExportChangeKind::NonOrthogonalGuidesDropped { dropped: angled }),
         (symmetry, ExportChangeKind::SymmetryGuidesDropped { dropped: symmetry }),
+        (perspective, ExportChangeKind::PerspectiveGuidesDropped { dropped: perspective }),
     ] {
         if dropped > 0 {
             state.items.push(ExportChangeItem { kind, layer_id: None, layer_name: None });
@@ -370,8 +372,8 @@ fn has_visible_artwork_above(scene: SceneView<'_>, paper: OccurrenceHandle) -> b
     })
 }
 
-fn count_dropped_guides(artwork: &Artwork) -> (usize, usize) {
-    let (mut symmetry, mut angled) = (0usize, 0usize);
+fn count_dropped_guides(artwork: &Artwork) -> (usize, usize, usize) {
+    let (mut symmetry, mut perspective, mut angled) = (0usize, 0usize, 0usize);
     for (_, _, guides) in artwork.guides.iter() {
         for ruler in &guides.rulers {
             let orthogonal = match &ruler.geometry {
@@ -383,6 +385,10 @@ fn count_dropped_guides(artwork: &Artwork) -> (usize, usize) {
                     symmetry += 1;
                     continue;
                 }
+                RulerGeometry::Perspective(_) => {
+                    perspective += 1;
+                    continue;
+                }
                 _ => false,
             };
             if !orthogonal {
@@ -390,7 +396,7 @@ fn count_dropped_guides(artwork: &Artwork) -> (usize, usize) {
             }
         }
     }
-    (symmetry, angled)
+    (symmetry, perspective, angled)
 }
 
 struct Analyzer<'a> {

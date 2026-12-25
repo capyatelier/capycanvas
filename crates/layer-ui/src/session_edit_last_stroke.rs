@@ -772,6 +772,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             "drying_time" => Some(settings.watercolor_drying.seconds()),
             rulers::GUIDE_OPACITY => Some(settings.guide_look.opacity),
             rulers::GUIDE_THICKNESS => Some(settings.guide_look.thickness),
+            rulers::GUIDE_LINES => Some(f32::from(settings.guide_look.lines)),
             _ => None,
         }
     }

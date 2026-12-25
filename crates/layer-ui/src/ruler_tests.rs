@@ -658,16 +658,19 @@ fn the_guide_bar_offers_what_each_guide_can_do() {
         (RulerKind::Parallel, None, vec!["Pause guide", "Show guides"]),
         (RulerKind::Radial, None, vec!["Pause guide", "Center on page", "Show guides"]),
         (RulerKind::Symmetry, Some("Mirror ×2"), vec!["Pause guide", "Center on page", "Show guides"]),
+        (RulerKind::Perspective, Some("1 point"), vec!["Pause guide", "Center on page", "Show guides"]),
     ] {
         pick_ruler(&mut s, kind);
-        if kind != RulerKind::Symmetry { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
+        if !kind.exclusive() { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
         let bar = s.state.canvas_bar.clone().unwrap();
         let labels: Vec<_> = bar.items.iter().map(|i| i.label.as_ref()).filter(|l| !l.is_empty()).collect();
         assert_eq!(labels, own.into_iter().collect::<Vec<_>>(), "{kind:?}");
         assert_eq!(more(&s)[..rest.len()], rest, "{kind:?}");
         assert_eq!(more(&s).iter().any(|label| label == "New symmetry guide"), kind == RulerKind::Symmetry, "{kind:?}: {:?}", more(&s));
+        assert_eq!(more(&s).iter().any(|label| label == "New perspective guide"), kind == RulerKind::Perspective, "{kind:?}: {:?}", more(&s));
         assert_eq!(CanvasBarEditorGroup::GuideAngle.offered_in(&s.state), kind != RulerKind::Radial, "{kind:?}");
         assert!(CanvasBarEditorGroup::GuideLook.offered_in(&s.state));
+        assert_eq!(s.state.tool_settings.iter().any(|c| c.id == rulers::GUIDE_LINES), kind == RulerKind::Perspective, "{kind:?}");
         assert_eq!(s.command(CommandId::CenterRuler).enabled, s.selected_ruler().unwrap().geometry.center().is_some());
         if kind == RulerKind::Radial {
             invoke(&mut s, CommandId::CenterRuler);
@@ -690,9 +693,9 @@ fn delete_never_lands_where_snap_was() {
         };
         let idle = s.state.settings_bar.clone().unwrap();
         let idle_layout = measured_bar_layout_in(&mut s, CanvasBarSlot::Settings, measure(&idle, 40.)).unwrap();
-        for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry] {
+        for kind in [RulerKind::Straight, RulerKind::Parallel, RulerKind::Radial, RulerKind::Symmetry, RulerKind::Perspective] {
             pick_ruler(&mut s, kind);
-            if kind != RulerKind::Symmetry { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
+            if !kind.exclusive() { guide_drag(&mut s, &[[30., 40.], [90., 160.]]); }
             let bar = s.state.canvas_bar.clone().unwrap();
             let layout = measured_bar_layout(&mut s, CanvasBarMeasure { completion: Vec::new(), ..measure(&bar, 40.) }).unwrap();
             let was = snap(&idle, idle_layout, CommandId::SnapRulers).unwrap();
@@ -746,7 +749,7 @@ fn a_phone_reaches_rulers_from_its_menu_when_the_grid_has_no_button_for_them() {
         let symmetry = picker.rows.iter().find(|row| row.item.label.as_ref() == "Symmetry").unwrap();
         s.dispatch(symmetry.item.action.clone()).unwrap();
         assert_eq!(s.selected_ruler().map(|r| r.geometry.kind()), Some(RulerKind::Symmetry), "{preset:?}");
-        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Parallel", "Radial", "Symmetry"], "{preset:?} keeps the picker open");
+        assert_eq!(shown_picker(&s).unwrap().3, ["Straight", "Parallel", "Radial", "Symmetry", "Perspective"], "{preset:?} keeps the picker open");
     }
 }
 
@@ -878,7 +881,7 @@ fn guide_color_opacity_and_thickness_are_kept_for_every_drawing() {
     }
     assert_eq!(line(&s).marker, -3.);
     let saved: Settings = serde_json::from_value(serde_json::to_value(&s.state.settings).unwrap()).unwrap();
-    assert_eq!(saved.guide_look, GuideLook { color: crate::ACCENTS[5].1, opacity: 0.4, thickness: 3. });
+    assert_eq!(saved.guide_look, GuideLook { color: crate::ACCENTS[5].1, opacity: 0.4, thickness: 3., ..GuideLook::default() });
     assert!(serde_json::to_value(Settings::default()).unwrap().get("guide_look").is_none());
     let mut broken = serde_json::to_value(&saved).unwrap();
     broken["guide_look"]["opacity"] = 9.into();
@@ -1441,4 +1444,577 @@ fn selection_tools_mirror_what_they_select() {
             assert_eq!(both, mirrored, "{command:?}");
         }
     }
+}
+
+fn selected_perspective(s: &UiSession<Recorder>) -> layer_core::Perspective {
+    s.selected_ruler().unwrap().geometry.perspective().unwrap()
+}
+
+#[test]
+fn perspective_menu_presets_directions_edge_sets_delete_point_lines_angle_and_search() {
+    let mut s = page_session();
+    assert_eq!(ToolSlotId::Ruler.variants().last().copied(), Some(ToolVariant::Ruler { kind: RulerKind::Perspective }));
+
+    for (query, found) in [("perspective", "Perspective"), ("vanishing point", "Perspective")] {
+        invoke(&mut s, CommandId::SearchCommands);
+        search_for(&mut s, query);
+        let labels: Vec<_> = search_view(&s).results.iter().map(|r| r.label.to_string()).collect();
+        assert!(labels.iter().any(|l| l.contains(found)), "{query}: {labels:?}");
+        search_action(&mut s, CommandSearchAction::Close);
+    }
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    let button = |s: &UiSession<Recorder>| s.state.canvas_bar.as_ref().unwrap().items[1].label.to_string();
+    let points_menu = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_choice_menu(bar.context, CanvasBarMenu::Perspective.id()).unwrap()
+    };
+    let choose_points = |s: &mut UiSession<Recorder>, label: &str| {
+        let item = points_menu(s).sections.concat().into_iter().find(|i| i.label == label).unwrap();
+        s.dispatch(item.action.unwrap()).unwrap();
+        s.frame(9, 9).unwrap();
+    };
+
+    assert_eq!(button(&s), "1 point");
+    assert!(s.state.tool_extra.iter().all(|o| !matches!(o, ToolOption::Choice { id: "perspective-edge-sets", .. })), "1 point hides Edge sets in Tool panel");
+    let lines_control = s.state.tool_settings.iter().find(|c| c.id == rulers::GUIDE_LINES).unwrap();
+    assert_eq!(lines_control.numeric.kind, NumericKind::Slider, "Lines uses slider kind");
+    assert_eq!((lines_control.numeric.min, lines_control.numeric.max, lines_control.numeric.step, lines_control.numeric.digits), (0., 24., 1., 0));
+    assert_eq!(NumericControl::number(0., 24., 1., 0).kind, NumericKind::Number, "NumericControl::number itself stays unchanged");
+    let menu_labels: Vec<_> = points_menu(&s).sections.concat().into_iter().map(|i| (i.label, i.selected)).collect();
+    assert_eq!(menu_labels, vec![
+        ("1 point".into(), Some(true)),
+        ("2 points".into(), Some(false)),
+        ("3 points".into(), Some(false)),
+        ("Isometric".into(), Some(false)),
+    ]);
+
+    let horizon_y = selected_perspective(&s).origin().y;
+    choose_points(&mut s, "2 points");
+    assert_eq!(button(&s), "2 points");
+    assert!((selected_perspective(&s).origin().y - horizon_y).abs() < 1e-3);
+    choose_points(&mut s, "3 points");
+    assert_eq!(button(&s), "3 points");
+    let p3 = selected_perspective(&s);
+    choose_points(&mut s, "2 points");
+    assert_eq!(button(&s), "2 points");
+    let p2 = selected_perspective(&s);
+    assert!((p2.origin().y - p3.origin().y).abs() < 1e-3);
+    choose_points(&mut s, "1 point");
+    assert_eq!(button(&s), "1 point");
+    assert!((selected_perspective(&s).origin().y - p2.origin().y).abs() < 1e-3);
+
+    choose_points(&mut s, "2 points");
+    let dir_items = |s: &UiSession<Recorder>| match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Checklist { id: "perspective-directions", .. })).unwrap() {
+        ToolOption::Checklist { items, .. } => items.clone(),
+        _ => unreachable!(),
+    };
+    let edge_items = |s: &UiSession<Recorder>| match s.state.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: "perspective-edge-sets", .. })).unwrap() {
+        ToolOption::Choice { items, .. } => items.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(dir_items(&s).iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), vec![("Left", true), ("Right", true), ("Upright", true)]);
+    assert_eq!(edge_items(&s).iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), vec![("Nearest", true), ("Left", false), ("Right", false)]);
+
+    let undo_before = s.engine.undo_len();
+    s.dispatch(dir_items(&s)[0].action.clone()).unwrap();
+    assert_eq!(s.engine.undo_len(), undo_before + 1, "Directions toggle is an Undo step");
+    assert_eq!(dir_items(&s).iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), vec![("Left", false), ("Right", true), ("Upright", true)]);
+
+    let off_pt_before = selected_perspective(&s).targets()[0];
+    invoke(&mut s, CommandId::FlipImageHorizontal);
+    assert!(selected_perspective(&s).sides_swapped());
+    assert_eq!(dir_items(&s).iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), vec![("Left", true), ("Right", false), ("Upright", true)], "flipped picture keeps same line off and swaps Left/Right labels");
+    if let (layer_core::PerspectiveTarget::Point(before), layer_core::PerspectiveTarget::Point(after)) = (off_pt_before, selected_perspective(&s).targets()[0]) {
+        let width = s.engine.document().composition().size[0] as f32;
+        assert!((after.x - (width - before.x)).abs() < 1e-2 && (after.y - before.y).abs() < 1e-2);
+    } else {
+        panic!("expected vanishing point");
+    }
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::Undo);
+    assert!(selected_perspective(&s).off.is_empty());
+
+    s.dispatch(edge_items(&s)[1].action.clone()).unwrap();
+    assert_eq!(edge_items(&s).iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), vec![("Nearest", false), ("Left", true), ("Right", false)]);
+    let more_items = |s: &UiSession<Recorder>| {
+        let bar = s.state.canvas_bar.clone().unwrap();
+        s.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat()
+    };
+    assert!(!more_items(&s).iter().any(|i| i.label == "Directions" || i.label == "Edge sets"), "desktop Tool panel owns Directions and Edge sets");
+    let delete_pt = more_items(&s).into_iter().find(|i| i.label == "Delete point").expect("Delete point offered when point selected");
+    s.dispatch(delete_pt.action.unwrap()).unwrap();
+    assert_eq!(button(&s), "1 point", "bar counts remaining points");
+    assert_eq!(dir_items(&s).len(), 3);
+    assert_eq!(edge_items(&s).len(), 3, "both sides stay listed");
+    assert!(!more_items(&s).iter().any(|i| i.label == "Delete point"), "cannot delete last remaining side");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(button(&s), "2 points");
+
+    choose_points(&mut s, "Isometric");
+    assert_eq!(button(&s), "Isometric");
+    assert!(s.state.tool_extra.iter().all(|o| !matches!(o, ToolOption::Choice { id: "perspective-edge-sets", .. })), "Edge sets hidden for Isometric");
+
+    let angle_val = |s: &UiSession<Recorder>| s.state.tool_settings.iter().find(|c| c.id == "ruler_angle").unwrap().value;
+    s.dispatch(UiAction::ToolSettingContact { id: "ruler_angle".into(), phase: ContactPhase::Down, value: Some(15f32.to_radians()), gesture_id: 41 }).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "ruler_angle".into(), phase: ContactPhase::Move, value: Some(1.2f32.to_radians()), gesture_id: 41 }).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "ruler_angle".into(), phase: ContactPhase::Up, value: Some(1.2f32.to_radians()), gesture_id: 41 }).unwrap();
+    assert!(angle_val(&s).abs() < 1e-4, "Angle slider catches at level");
+
+    s.dispatch(UiAction::SetToolSetting { id: "ruler_angle".into(), value: 20f32.to_radians() }).unwrap();
+    assert!((angle_val(&s) - 20f32.to_radians()).abs() < 1e-3);
+    invoke(&mut s, CommandId::CenterRuler);
+    assert!(angle_val(&s).abs() < 1e-4 && (selected_perspective(&s).origin().x - page_middle(&s).x).abs() < 1e-2 && (selected_perspective(&s).origin().y - page_middle(&s).y).abs() < 1e-2);
+
+    let fan_count = |s: &UiSession<Recorder>| {
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        segs.iter().filter(|seg| (seg.distance as u32 & 63) < 40).count()
+    };
+    assert!(fan_count(&s) > 0);
+    s.dispatch(UiAction::SetToolSetting { id: rulers::GUIDE_LINES.into(), value: 0. }).unwrap();
+    assert_eq!(s.state.settings.guide_look.lines, 0);
+    assert_eq!(fan_count(&s), 0, "Lines=0 hides fan");
+    s.dispatch(UiAction::SetToolSetting { id: rulers::GUIDE_LINES.into(), value: 16. }).unwrap();
+    assert_eq!(s.state.settings.guide_look.lines, 16);
+    let saved: Settings = serde_json::from_value(serde_json::to_value(&s.state.settings).unwrap()).unwrap();
+    assert_eq!(saved.guide_look.lines, 16);
+    let mut broken = serde_json::to_value(&saved).unwrap();
+    broken["guide_look"]["lines"] = 99.into();
+    assert!(serde_json::from_value::<Settings>(broken).unwrap().validate().is_err());
+
+    let mut tablet = sketch_session();
+    pick_ruler(&mut tablet, RulerKind::Perspective);
+    let tablet_more = |tablet: &UiSession<Recorder>| {
+        let bar = tablet.state.canvas_bar.clone().unwrap();
+        tablet.canvas_bar_menu(bar.context, bar.items.len()).unwrap().sections.concat().into_iter().map(|i| i.label).collect::<Vec<_>>()
+    };
+    let more_1pt = tablet_more(&tablet);
+    assert!(more_1pt.iter().any(|l| l == "Directions") && !more_1pt.iter().any(|l| l == "Edge sets"), "1 point hides Edge sets in ⋮: {more_1pt:?}");
+    tablet.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    let more_2pt = tablet_more(&tablet);
+    assert!(more_2pt.iter().any(|l| l == "Directions") && more_2pt.iter().any(|l| l == "Edge sets"), "2 points shows Directions and Edge sets in ⋮: {more_2pt:?}");
+    tablet.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Move } }).unwrap();
+    let more_move = tablet_more(&tablet);
+    assert!(more_move.iter().any(|l| l == "Directions") && !more_move.iter().any(|l| l == "Edge sets"), "Move ⋮ keeps Directions and hides Edge sets: {more_move:?}");
+    tablet.dispatch(UiAction::Invoke { command: CommandId::Ruler }).unwrap();
+    tablet.dispatch(UiAction::Ruler { action: RulerAction::DeletePerspectivePoint { slot: 1 } }).unwrap();
+    let more_2pt_one_parallel = tablet_more(&tablet);
+    assert!(more_2pt_one_parallel.iter().any(|l| l == "Edge sets"), "2 points with one side parallel keeps Edge sets in ⋮: {more_2pt_one_parallel:?}");
+}
+
+#[test]
+fn perspective_direct_manipulation_dragging_edges_rest_and_away_arrows() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Perspective);
+    let unit = s.ruler_unit();
+    let mid = page_middle(&s);
+
+    let drag_doc = |s: &mut UiSession<Recorder>, pts: &[[f32; 2]]| {
+        for (i, &[x, y]) in pts.iter().enumerate() {
+            let phase = if i == 0 { PenPhase::Down } else if i + 1 == pts.len() { PenPhase::Up } else { PenPhase::Move };
+            pen_at(s, 100 + i as u64, phase, [x, y]);
+        }
+    };
+
+    let edge_choice = |s: &UiSession<Recorder>| match s.perspective_edge_sets().unwrap() {
+        ToolOption::Choice { items, .. } => items.into_iter().find(|i| i.selected).unwrap().label.to_string(),
+        _ => unreachable!(),
+    };
+    let undo_before = s.engine.undo_len();
+    assert!(s.perspective_edge_sets().is_none(), "1 point offers no Edge sets");
+    drag_doc(&mut s, &[[mid.x, mid.y], [mid.x, mid.y]]);
+    assert_eq!(s.engine.undo_len(), undo_before, "tapping 1-point Depth makes no undo step");
+    assert_eq!(s.active_edge_target(selected_perspective(&s)), None, "tapping the sole point on 1 point picks nothing");
+
+    drag_doc(&mut s, &[[mid.x, mid.y], [mid.x + 120., mid.y + 60.]]);
+    assert_eq!(s.engine.undo_len(), undo_before + 1);
+    let layer_core::PerspectiveTarget::Point(vp) = selected_perspective(&s).targets()[0] else { panic!() };
+    assert!((vp.x - (mid.x + 120.)).abs() < 1. && (vp.y - (mid.y + 60.)).abs() < 1.);
+    assert!((selected_perspective(&s).origin().y - (mid.y + 60.)).abs() < 1., "1-point drag brings horizon along");
+
+    let horizon_before = selected_perspective(&s).origin();
+    drag_doc(&mut s, &[[mid.x - 100., horizon_before.y], [mid.x - 100. + 3. * unit, horizon_before.y - 80.]]);
+    let horizon_after = selected_perspective(&s).origin();
+    assert!((horizon_after.x - horizon_before.x).abs() < 1e-2, "horizon drag catches straight up and down");
+    assert!((horizon_after.y - (horizon_before.y - 80.)).abs() < 1.);
+
+    invoke(&mut s, CommandId::CenterRuler);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    let mut segs = Vec::new();
+    s.append_ruler_overlay(&mut segs);
+    let away_tips: Vec<[f32; 2]> = segs.windows(2).filter_map(|w| {
+        let short = |seg: &layer_render::CursorSegment| (seg.from[0] - seg.to[0]).hypot(seg.from[1] - seg.to[1]) < 12.;
+        (w[0].marker < 0. && w[1].marker < 0. && short(&w[0]) && short(&w[1]) && w[0].to == w[1].to).then_some(w[0].to)
+    }).collect();
+    assert_eq!(away_tips.len(), 2, "both 2-point vanishing points start out of view with arrows");
+    let tip0 = away_tips[0];
+    let scale = s.logical_viewport.map_or(1., |v| s.state.camera.viewport[0] as f32 / v[0]);
+    let tip_doc = s.state.camera.input_transform().map(Point { x: tip0[0] * scale, y: tip0[1] * scale });
+    let undo_tap = s.engine.undo_len();
+    drag_doc(&mut s, &[[tip_doc.x, tip_doc.y], [tip_doc.x + 25. * unit, tip_doc.y + 25. * unit]]);
+    assert_eq!(s.engine.undo_len(), undo_tap);
+    assert_eq!(edge_choice(&s), "Nearest", "pulling away from an away arrow does not pick its point");
+    drag_doc(&mut s, &[[tip_doc.x, tip_doc.y], [tip_doc.x, tip_doc.y]]);
+    assert_eq!(s.engine.undo_len(), undo_tap);
+    assert_eq!(edge_choice(&s), "Left", "tapping out-of-view arrow selects its point");
+    drag_doc(&mut s, &[[tip_doc.x, tip_doc.y], [tip_doc.x, tip_doc.y]]);
+    assert_eq!(edge_choice(&s), "Nearest");
+
+    let p_before = selected_perspective(&s);
+    let start = [mid.x, mid.y + 120.];
+    let undo_edge = s.engine.undo_len();
+    pen_at(&mut s, 200, PenPhase::Down, start);
+    pen_at(&mut s, 201, PenPhase::Move, [start[0] - 80. * unit, start[1] - 40. * unit]);
+    pen_at(&mut s, 202, PenPhase::Move, [start[0] - 2. * unit, start[1] - 1. * unit]);
+    s.frame(1_000_000_000, 1_000_000_000).unwrap();
+    s.frame(1_200_000_000, 1_200_000_000).unwrap();
+    assert_eq!(selected_perspective(&s), p_before, "resting at start resets edge preview");
+    pen_at(&mut s, 203, PenPhase::Move, [start[0] + 90. * unit, start[1] - 45. * unit]);
+    pen_at(&mut s, 204, PenPhase::Up, [start[0] + 90. * unit, start[1] - 45. * unit]);
+    assert_eq!(s.engine.undo_len(), undo_edge + 1, "completed edge is one Undo step");
+    assert_ne!(selected_perspective(&s), p_before);
+
+    let after_edge = selected_perspective(&s);
+    let undo_discard = s.engine.undo_len();
+    pen_at(&mut s, 210, PenPhase::Down, start);
+    pen_at(&mut s, 211, PenPhase::Move, [start[0] + 60. * unit, start[1] - 30. * unit]);
+    pen_at(&mut s, 212, PenPhase::Up, [start[0] + 3. * unit, start[1]]);
+    assert_eq!(s.engine.undo_len(), undo_discard, "lifting near start discards edge without Undo");
+    assert_eq!(selected_perspective(&s), after_edge);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectiveEdge { slot: Some(0) } }).unwrap();
+    drag_doc(&mut s, &[start, [start[0] + 100. * unit, start[1]]]);
+    assert_eq!(selected_perspective(&s).point_count(), 1, "chosen side becomes parallel on level edge");
+    assert!(s.perspective_edge_sets().is_some(), "2 points with one parallel side keeps Edge sets");
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    let page = s.page_size();
+    let two_in_view = layer_core::Perspective {
+        place: layer_core::Affine::translation(mid),
+        points: layer_core::PerspectivePoints::Two { left: Some(-page.x * 0.25), right: Some(page.x * 0.25) },
+        off: Default::default(),
+    };
+    let id = s.selected_ruler().unwrap().id;
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(two_in_view))).unwrap();
+    let [layer_core::PerspectiveTarget::Point(left_pt), layer_core::PerspectiveTarget::Point(right_pt), _] = selected_perspective(&s).targets() else { panic!() };
+    let map = s.document_to_logical();
+    let left_log = map(left_pt);
+    let right_log = map(right_pt);
+    let mut unpicked_segs = Vec::new();
+    s.append_ruler_overlay(&mut unpicked_segs);
+    assert_eq!(unpicked_segs.iter().filter(|seg| seg.marker == 2.).count(), 2, "both points are white squares when none is picked");
+
+    drag_doc(&mut s, &[[left_pt.x, left_pt.y], [left_pt.x, left_pt.y]]);
+    assert_eq!(edge_choice(&s), "Left");
+    let mut picked_segs = Vec::new();
+    s.append_ruler_overlay(&mut picked_segs);
+    assert!(picked_segs.iter().all(|seg| seg.marker != 5.), "picked point never turns into a center sight");
+    let squares: Vec<_> = picked_segs.iter().filter(|seg| seg.marker == 2.).collect();
+    assert_eq!(squares.len(), 1, "only the picked point is a filled white square");
+    assert!(((squares[0].from[0] + squares[0].to[0]) * 0.5 - left_log[0]).abs() < 1.);
+    let outline_near = |at: [f32; 2]| picked_segs.iter().filter(|seg| seg.marker == 1.
+        && ((seg.from[0] + seg.to[0]) * 0.5 - at[0]).abs() <= 10.
+        && ((seg.from[1] + seg.to[1]) * 0.5 - at[1]).abs() <= 10.).count();
+    assert_eq!(outline_near(left_log), 4, "picked point has one outer outline around its square");
+    assert_eq!(outline_near(right_log), 4, "unpicked point is drawn as an outline like vector_points");
+    drag_doc(&mut s, &[[left_pt.x, left_pt.y], [left_pt.x, left_pt.y]]);
+    assert_eq!(edge_choice(&s), "Nearest");
+}
+
+#[test]
+fn perspective_side_arrows_sit_on_the_horizon_and_fall_back_when_horizon_leaves_view() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::ThreePoint } }).unwrap();
+    let mid = page_middle(&s);
+    let id = s.selected_ruler().unwrap().id;
+    let tilted = layer_core::Perspective {
+        place: layer_core::Affine::around(Point::default(), [1., 1.], 12f32.to_radians(), Point { x: mid.x, y: mid.y - 260. }),
+        points: layer_core::PerspectivePoints::Three { left: Some(-2400.), right: Some(2400.), upright: Some(Point { x: 0., y: 2400. }) },
+        off: Default::default(),
+    };
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(tilted))).unwrap();
+
+    let view = s.logical_work_area();
+    let view_mid_y = (view.min.y + view.max.y) * 0.5;
+    let map = s.document_to_logical();
+    let o = { let [x, y] = map(tilted.origin()); Point { x, y } };
+    let u_doc = tilted.horizon_axis().unwrap();
+    let u_next = { let [x, y] = map(Point { x: tilted.origin().x + u_doc.x, y: tilted.origin().y + u_doc.y }); Point { x, y } };
+    let u_len = (u_next.x - o.x).hypot(u_next.y - o.y);
+    let u = Point { x: (u_next.x - o.x) / u_len, y: (u_next.y - o.y) / u_len };
+
+    let marks = s.perspective_away_marks(tilted);
+    assert_eq!(marks.len(), 3, "Left, Right and Upright all have away arrows");
+    for (slot, tip, wings) in &marks {
+        if *slot < 2 {
+            let perp = ((tip.x - o.x) * u.y - (tip.y - o.y) * u.x).abs();
+            assert!(perp < 1., "side slot {slot} arrow tip sits on the tilted horizon (perp={perp})");
+            assert!((tip.y - view_mid_y).abs() > 25., "side slot {slot} arrow follows moved horizon instead of view middle");
+            let avg_tail = Point { x: (wings[0][0].x + wings[1][0].x) * 0.5, y: (wings[0][0].y + wings[1][0].y) * 0.5 };
+            let aim_len = (tip.x - avg_tail.x).hypot(tip.y - avg_tail.y);
+            let aim = Point { x: (tip.x - avg_tail.x) / aim_len, y: (tip.y - avg_tail.y) / aim_len };
+            assert!((aim.x * u.x + aim.y * u.y).abs() > 0.99, "side slot {slot} arrow points along horizon");
+        }
+    }
+
+    let offscreen_horizon = layer_core::Perspective {
+        place: layer_core::Affine::translation(Point { x: mid.x, y: -5000. }),
+        points: layer_core::PerspectivePoints::Two { left: Some(-2400.), right: Some(2400.) },
+        off: Default::default(),
+    };
+    s.put_ruler(layer_core::Ruler::new(id, layer_core::RulerGeometry::Perspective(offscreen_horizon))).unwrap();
+    let fallback_marks = s.perspective_away_marks(offscreen_horizon);
+    assert_eq!(fallback_marks.len(), 2, "side arrows still appear via fallback when horizon is out of view");
+}
+
+#[test]
+fn one_perspective_guide_works_per_layer_with_pause_layers_merge_and_semicolon() {
+    let mut s = page_session();
+    let base = s.engine.document().artwork.occurrences.id(s.engine.document().working.occurrence.unwrap());
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let top = s.engine.document().artwork.occurrences.id(s.engine.document().working.occurrence.unwrap());
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    invoke(&mut s, CommandId::CenterRuler);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    let first = s.selected_ruler().unwrap();
+    invoke(&mut s, CommandId::NewPerspectiveRuler);
+    let second = s.selected_ruler().unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.geometry, first.geometry, "New perspective guide keeps horizon, uprights and points");
+    assert!(guides(&s).iter().find(|r| r.id == first.id).unwrap().paused, "first pauses when second shares layer");
+    assert!(!guides(&s).iter().find(|r| r.id == second.id).unwrap().paused);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: top } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: first.id } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: base } }).unwrap();
+    invoke(&mut s, CommandId::PauseRuler);
+    assert!(guides(&s).iter().all(|r| !r.paused), "separate layers let both stay active");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(s.engine.document().artwork.occurrences.resolve(top.unwrap()).unwrap()), mask: false } }).unwrap();
+    assert_eq!(s.engine.document().leading_guide(RulerKind::Perspective).map(|r| r.id), Some(second.id));
+    invoke(&mut s, CommandId::MergeDown);
+    s.frame(1, 1).unwrap();
+    assert_eq!(guides(&s).iter().filter(|r| !r.paused).count(), 1, "merging layers leaves one working perspective guide");
+
+    invoke(&mut s, CommandId::Brush);
+    key(&mut s, ";", true, false, false);
+    assert!(!s.rulers.snapping);
+    key(&mut s, ";", false, false, false);
+    assert!(!s.rulers.snapping);
+    key(&mut s, ";", true, false, false);
+    key(&mut s, ";", false, false, false);
+    assert!(s.rulers.snapping);
+}
+
+#[test]
+fn paused_unsnapped_hidden_and_hidden_layer_perspective_guides() {
+    let mut s = page_session();
+    let base_occ = s.engine.document().working.occurrence.unwrap();
+    let base_id = s.engine.document().artwork.occurrences.id(base_occ);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let top_occ = s.engine.document().working.occurrence.unwrap();
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    invoke(&mut s, CommandId::Brush);
+
+    let quiet_color = (layer_render::CursorSegment::guide([0., 0.], [1., 1.], [0x77, 0x76, 0x7b], 1., 1.).distance as u32) >> 6;
+    let active_color = (layer_render::CursorSegment::guide([0., 0.], [1., 1.], [0x1c, 0x71, 0xd8], 1., 1.).distance as u32) >> 6;
+    let inspect = |s: &mut UiSession<Recorder>| {
+        let p = on_surface(s, Point { x: 400., y: 350. });
+        let e = layer_engine::PenEvent {
+            device_id: 1, sequence: 1, phase: PenPhase::Hover, surface_position: p,
+            pressure: 0., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., timestamp_ns: 1_000_000,
+            tool: layer_engine::ToolKind::Pen, view_revision: s.state.camera.revision, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        s.cursor_input(Some(e));
+        let mut segs = Vec::new();
+        s.append_ruler_overlay(&mut segs);
+        let strong = segs.iter().filter(|seg| (seg.distance as u32 & 63) >= 62).count();
+        let faint = segs.iter().filter(|seg| (seg.distance as u32 & 63) < 40).count();
+        let colors: Vec<_> = segs.iter().map(|seg| (seg.distance as u32) >> 6).collect();
+        (segs.len(), strong, faint, colors)
+    };
+
+    let (_, strong, faint, colors) = inspect(&mut s);
+    assert_eq!(strong, 4, "active: horizon + 3 hover directions");
+    assert!(faint >= 10 && colors.iter().all(|&c| c == active_color));
+
+    invoke(&mut s, CommandId::SnapRulers);
+    let (_, strong, faint, colors) = inspect(&mut s);
+    assert_eq!(strong, 1, "snap off: horizon only, no hover lines");
+    assert!(faint >= 10 && colors.iter().all(|&c| c == quiet_color), "snap off draws fan and horizon in quiet gray");
+    invoke(&mut s, CommandId::SnapRulers);
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    invoke(&mut s, CommandId::PauseRuler);
+    invoke(&mut s, CommandId::Brush);
+    let (_, strong, faint, colors) = inspect(&mut s);
+    assert_eq!(strong, 1, "paused: horizon only, no hover lines");
+    assert!(faint >= 10 && colors.iter().all(|&c| c == quiet_color), "paused draws fan and horizon in quiet gray");
+    pick_ruler(&mut s, RulerKind::Perspective);
+    invoke(&mut s, CommandId::PauseRuler);
+
+    invoke(&mut s, CommandId::ShowRulers);
+    invoke(&mut s, CommandId::Brush);
+    assert_eq!(inspect(&mut s).0, 0, "Show guides off hides everything");
+    invoke(&mut s, CommandId::ShowRulers);
+
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: base_id } }).unwrap();
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: base_id } }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Visibility { id: occurrence_token(base_occ), value: false } }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(base_occ), mask: false } }).unwrap();
+    invoke(&mut s, CommandId::Brush);
+    assert!(s.working_symmetry().is_some(), "symmetry stays active on its own hidden layer");
+    let (_, strong_hidden_active, faint_hidden_active, colors_hidden_active) = inspect(&mut s);
+    assert_eq!(strong_hidden_active, 5, "perspective matches symmetry on its own hidden layer: symmetry axis + horizon + 3 hover directions");
+    assert!(faint_hidden_active >= 10 && colors_hidden_active.iter().all(|&c| c == active_color));
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(top_occ), mask: false } }).unwrap();
+    assert!(s.working_symmetry().is_none(), "symmetry bound to hidden base layer rests on visible top layer");
+    let (_, strong_other, faint_other, colors_other) = inspect(&mut s);
+    assert_eq!(strong_other, 2, "guide bound to hidden base layer rests on visible top layer: symmetry axis + horizon only");
+    assert!(faint_other >= 10 && colors_other.iter().all(|&c| c == quiet_color));
+}
+
+#[test]
+fn switching_layers_selects_the_leading_exclusive_guide_while_manual_choice_sticks() {
+    let mut s = page_session();
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let layer_a_id = s.engine.document().artwork.occurrences.id(layer_a);
+    invoke(&mut s, CommandId::AddLayer);
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let layer_b_id = s.engine.document().artwork.occurrences.id(layer_b);
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_a), mask: false } }).unwrap();
+
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: layer_a_id } }).unwrap();
+    let guide_a = s.selected_ruler().unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_b), mask: false } }).unwrap();
+    invoke(&mut s, CommandId::NewPerspectiveRuler);
+    let guide_b = s.selected_ruler().unwrap();
+    assert_ne!(guide_a.id, guide_b.id);
+    assert_eq!(guide_b.layer, layer_b_id);
+    assert!(!s.engine.document().rulers().find(|r| r.id == guide_a.id).unwrap().paused);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_a), mask: false } }).unwrap();
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(guide_a.id));
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_b), mask: false } }).unwrap();
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(guide_b.id));
+
+    let before_a = s.engine.document().rulers().find(|r| r.id == guide_a.id).unwrap();
+    let before_b = s.engine.document().rulers().find(|r| r.id == guide_b.id).unwrap();
+    guide_drag(&mut s, &[[250., 450.], [340., 360.]]);
+    assert_eq!(s.engine.document().rulers().find(|r| r.id == guide_a.id).unwrap(), before_a);
+    assert_ne!(s.engine.document().rulers().find(|r| r.id == guide_b.id).unwrap(), before_b);
+
+    s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: guide_a.id } }).unwrap();
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(guide_a.id));
+    s.force_refresh_document_for_test();
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(guide_a.id));
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_a), mask: false } }).unwrap();
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(guide_a.id));
+    invoke(&mut s, CommandId::ShowRulers);
+    assert!(!s.rulers.visible);
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_b), mask: false } }).unwrap();
+    assert!(!s.rulers.visible && s.rulers.selected == Some(guide_b.id));
+    invoke(&mut s, CommandId::ShowRulers);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_a), mask: false } }).unwrap();
+    pick_ruler(&mut s, RulerKind::Symmetry);
+    s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: layer_a_id } }).unwrap();
+    let sym_a = s.selected_ruler().unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_b), mask: false } }).unwrap();
+    invoke(&mut s, CommandId::NewSymmetryRuler);
+    let sym_b = s.selected_ruler().unwrap();
+    assert_eq!(sym_b.layer, layer_b_id);
+    assert!(!s.engine.document().rulers().find(|r| r.id == sym_a.id).unwrap().paused);
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_a), mask: false } }).unwrap();
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(sym_a.id));
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_b), mask: false } }).unwrap();
+    assert_eq!(s.selected_ruler().map(|r| r.id), Some(sym_b.id));
+}
+
+#[test]
+fn new_exclusive_guide_inherits_leading_layer_scope_and_undoes_in_one_step() {
+    for (kind, new_cmd) in [
+        (RulerKind::Perspective, CommandId::NewPerspectiveRuler),
+        (RulerKind::Symmetry, CommandId::NewSymmetryRuler),
+    ] {
+        let mut s = page_session();
+        let layer_a = s.engine.document().working.occurrence.unwrap();
+        let layer_a_id = s.engine.document().artwork.occurrences.id(layer_a);
+        s.dispatch(UiAction::Layer { action: LayerAction::New { group: true, clipped: false } }).unwrap();
+        let folder = s.engine.document().working.occurrence.unwrap();
+        let folder_id = s.engine.document().artwork.occurrences.id(folder);
+        s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+        let child_1 = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+        let child_2 = s.engine.document().working.occurrence.unwrap();
+        assert_eq!(s.engine.document().scene().parent(child_1), Some(folder));
+        assert_eq!(s.engine.document().scene().parent(child_2), Some(folder));
+
+        let ruler_of = |s: &UiSession<Recorder>, id| s.engine.document().rulers().find(|r| r.id == id);
+
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(layer_a), mask: false } }).unwrap();
+        pick_ruler(&mut s, kind);
+        let all_1 = s.selected_ruler().unwrap();
+        assert_eq!(all_1.layer, None);
+        invoke(&mut s, new_cmd);
+        let all_2 = s.selected_ruler().unwrap();
+        assert_eq!(all_2.layer, None, "{kind:?}: replacing all-layers guide stays all-layers");
+        assert!(ruler_of(&s, all_1.id).unwrap().paused);
+        invoke(&mut s, CommandId::Undo);
+        assert!(ruler_of(&s, all_2.id).is_none());
+        assert!(!ruler_of(&s, all_1.id).unwrap().paused, "{kind:?}: undo wakes replaced all-layers guide");
+
+        s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: all_1.id } }).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: layer_a_id } }).unwrap();
+        invoke(&mut s, new_cmd);
+        let one_2 = s.selected_ruler().unwrap();
+        assert_eq!(one_2.layer, layer_a_id, "{kind:?}: replacing single-layer guide keeps that layer");
+        assert!(ruler_of(&s, all_1.id).unwrap().paused);
+        invoke(&mut s, CommandId::Undo);
+        assert!(ruler_of(&s, one_2.id).is_none());
+        assert!(!ruler_of(&s, all_1.id).unwrap().paused, "{kind:?}: undo wakes replaced single-layer guide");
+
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(child_1), mask: false } }).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: all_1.id } }).unwrap();
+        s.dispatch(UiAction::Ruler { action: RulerAction::Layer { layer: folder_id } }).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(child_2), mask: false } }).unwrap();
+        invoke(&mut s, new_cmd);
+        let folder_2 = s.selected_ruler().unwrap();
+        assert_eq!(folder_2.layer, folder_id, "{kind:?}: replacing folder guide from sibling keeps folder");
+        assert!(ruler_of(&s, all_1.id).unwrap().paused);
+        invoke(&mut s, CommandId::Undo);
+        assert!(ruler_of(&s, folder_2.id).is_none());
+        assert!(!ruler_of(&s, all_1.id).unwrap().paused, "{kind:?}: undo wakes replaced folder guide");
+
+        s.dispatch(UiAction::Ruler { action: RulerAction::Select { guide: all_1.id } }).unwrap();
+        invoke(&mut s, CommandId::PauseRuler);
+        assert!(s.engine.document().rulers().all(|r| r.paused));
+        invoke(&mut s, new_cmd);
+        let fresh = s.selected_ruler().unwrap();
+        assert_eq!(fresh.layer, None, "{kind:?}: all paused gives all layers");
+    }
+}
+
+#[test]
+fn choosing_two_points_from_stripped_three_points_updates_the_bar() {
+    let mut s = page_session();
+    pick_ruler(&mut s, RulerKind::Perspective);
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::ThreePoint } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::DeletePerspectivePoint { slot: 2 } }).unwrap();
+    s.dispatch(UiAction::Ruler { action: RulerAction::DeletePerspectivePoint { slot: 0 } }).unwrap();
+    let bar_label = |s: &UiSession<Recorder>| s.state.canvas_bar.as_ref().unwrap().items.iter().find_map(|i| (!i.label.is_empty()).then(|| i.label.to_string())).unwrap();
+    assert_eq!(bar_label(&s), "1 point");
+    s.dispatch(UiAction::Ruler { action: RulerAction::PerspectivePreset { preset: layer_core::PerspectivePreset::TwoPoint } }).unwrap();
+    assert_eq!(bar_label(&s), "2 points");
 }

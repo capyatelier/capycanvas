@@ -89,6 +89,7 @@ pub enum CanvasBarMenu {
     WarpGrid,
     EditShape,
     Symmetry,
+    Perspective,
 }
 impl CanvasBarMenu {
     pub fn id(self) -> &'static str {
@@ -100,6 +101,7 @@ impl CanvasBarMenu {
             Self::WarpGrid => "warp_grid",
             Self::EditShape => "edit_shape",
             Self::Symmetry => "symmetry",
+            Self::Perspective => "perspective",
         }
     }
     pub fn label(self, localizer: &Localizer) -> std::sync::Arc<str> {
@@ -111,6 +113,7 @@ impl CanvasBarMenu {
             Self::WarpGrid => MessageId::TOOL_ACTION_GROUP_TRANSFORM_WARP_GRID,
             Self::EditShape => MessageId::TOOLBAR_EDIT_SHAPE,
             Self::Symmetry => MessageId::TOOL_RULERS_SYMMETRY,
+            Self::Perspective => MessageId::TOOL_RULERS_PERSPECTIVE,
         })
     }
     pub fn icon(self) -> Option<&'static str> {
@@ -120,7 +123,7 @@ impl CanvasBarMenu {
             Self::Mask => Some("mask"),
             Self::Refine => Some("feather"),
             Self::WarpGrid => Some("warp"),
-            Self::EditShape | Self::Symmetry => None,
+            Self::EditShape | Self::Symmetry | Self::Perspective => None,
         }
     }
     /// The command a host that does not open the menu runs.
@@ -129,14 +132,14 @@ impl CanvasBarMenu {
             Self::Copy => Some(CommandId::CopySelectionToLayer),
             Self::Mask => Some(CommandId::MaskSelection),
             Self::Refine => Some(CommandId::FeatherSelection),
-            Self::Adjust | Self::WarpGrid | Self::EditShape | Self::Symmetry => None,
+            Self::Adjust | Self::WarpGrid | Self::EditShape | Self::Symmetry | Self::Perspective => None,
         }
     }
     /// Commands whose state the menu button shows.
     fn shown(self) -> &'static [CommandId] {
         match self {
             Self::WarpGrid => &WARP_GRIDS,
-            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry => &[],
+            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry | Self::Perspective => &[],
         }
     }
 }
@@ -215,7 +218,7 @@ impl CanvasBarEditorGroup {
             Self::CropAngle => &["crop_angle"],
             Self::PathWidth => &["size"],
             Self::GuideAngle => &["ruler_angle"],
-            Self::GuideLook => &[super::rulers::GUIDE_OPACITY, super::rulers::GUIDE_THICKNESS],
+            Self::GuideLook => &[super::rulers::GUIDE_OPACITY, super::rulers::GUIDE_THICKNESS, super::rulers::GUIDE_LINES],
         }
     }
 
@@ -503,6 +506,8 @@ pub(super) struct CanvasBarKey {
     transaction: u64,
     guide: Option<layer_core::PortableId>,
     symmetry: Option<(layer_core::SymmetryMode, u8)>,
+    perspective: Option<layer_core::PerspectivePreset>,
+    delete_point: Option<usize>,
     snap_choice: Option<(u64, usize)>,
     label: Option<CanvasBarCaption>,
     narrow: bool,
@@ -840,6 +845,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let own = match self.selected_ruler()?.geometry.kind() {
             RulerKind::Straight => Some(PlanItem::Command(CommandId::StraightenToGuide)),
             RulerKind::Symmetry => Some(PlanItem::Menu(CanvasBarMenu::Symmetry)),
+            RulerKind::Perspective => Some(PlanItem::Menu(CanvasBarMenu::Perspective)),
             RulerKind::Parallel | RulerKind::Radial => None,
         };
         Some(Plan {
@@ -1039,16 +1045,32 @@ impl<R: CanvasRenderer> UiSession<R> {
             CanvasBarKind::Guide => {
                 let centered = self.selected_ruler().is_some_and(|r| r.geometry.center().is_some());
                 let mut sections = vec![[CommandId::PauseRuler].iter().chain(centered.then_some(&CommandId::CenterRuler)).chain([&CommandId::ShowRulers]).map(item).collect()];
+                let submenu = |option| match option {
+                    ToolOption::Choice { label, items, .. } => Some(ContextMenuItem::submenu(&label, vec![choice_items(&items, true, &Some)])),
+                    ToolOption::Checklist { label, items, .. } => Some(ContextMenuItem::submenu(&label, vec![choice_items(&items, false, &Some)])),
+                    _ => None,
+                };
                 if self.fixed_settings_presented() && self.layer_interaction.tool == LayerCanvasTool::Move {
                     let snapping = ContextMenuItem { label: self.localization().text(MessageId::TOOLBAR_SNAP_OBJECTS).to_string(), ..item(&CommandId::TransformSnapping) };
                     sections.push(vec![item(&CommandId::MoveLeaveCopy), snapping]);
                 }
-                let more = (matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) && self.selected_ruler().is_some_and(|r| r.geometry.kind() == RulerKind::Symmetry))
-                    .then(|| item(&CommandId::NewSymmetryRuler));
-                sections.push([self.guide_layers(), self.saved_guides()].into_iter().flatten().filter_map(|option| match option {
-                    ToolOption::Choice { label, items, .. } => Some(ContextMenuItem::submenu(&label, vec![choice_items(&items, true, &Some)])),
+                let ruler_tool = matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. });
+                if self.fixed_settings_presented() {
+                    let perspective: Vec<_> = [self.perspective_directions(), ruler_tool.then(|| self.perspective_edge_sets()).flatten()].into_iter().flatten().filter_map(submenu).collect();
+                    if !perspective.is_empty() { sections.push(perspective); }
+                }
+                let more = ruler_tool.then(|| self.selected_ruler().and_then(|r| match r.geometry.kind() {
+                    RulerKind::Symmetry => Some(item(&CommandId::NewSymmetryRuler)),
+                    RulerKind::Perspective => Some(item(&CommandId::NewPerspectiveRuler)),
                     _ => None,
-                }).chain(more).collect());
+                })).flatten();
+                let delete_point = ruler_tool.then(|| self.deletable_perspective_point()).flatten().map(|slot| {
+                    ContextMenuItem::command(
+                        self.localization().text(MessageId::TOOL_PERSPECTIVE_DELETE_POINT).as_ref(),
+                        UiAction::Ruler { action: RulerAction::DeletePerspectivePoint { slot: slot as u8 } },
+                    )
+                });
+                sections.push([self.guide_layers(), self.saved_guides()].into_iter().flatten().filter_map(submenu).chain(more).chain(delete_point).collect());
                 sections
             }
             CanvasBarKind::CloneSource => {
@@ -1250,6 +1272,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             transaction: if self.operation.active() { self.operation.serial() } else { 0 },
             guide: self.selected_ruler().map(|r| r.id).filter(|_| plan.kind == CanvasBarKind::Guide),
             symmetry: self.selected_ruler().and_then(|r| r.geometry.symmetry()).map(|guide| (guide.mode, guide.sections)),
+            perspective: self.selected_ruler().and_then(|r| r.geometry.perspective()).map(|guide| guide.active_preset()),
+            delete_point: self.deletable_perspective_point(),
             snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),
             label: plan.label.clone(),
             narrow: narrow.filter(|(kind, _)| *kind == plan.kind).map_or_else(|| self.canvas_bar_narrow(plan.kind), |(_, value)| value),
@@ -1604,8 +1628,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn canvas_bar_menu_item(&self, menu: CanvasBarMenu) -> CanvasBarItem {
-        let current = match (menu, self.selected_ruler().and_then(|r| r.geometry.symmetry())) {
-            (CanvasBarMenu::Symmetry, Some(guide)) => Some(self.symmetry_label(guide.mode, guide.sections)),
+        let current = match (menu, self.selected_ruler().map(|r| r.geometry)) {
+            (CanvasBarMenu::Symmetry, Some(layer_core::RulerGeometry::Symmetry { mode, sections, .. })) => Some(self.symmetry_label(mode, sections)),
+            (CanvasBarMenu::Perspective, Some(layer_core::RulerGeometry::Perspective(guide))) => Some(self.perspective_label(guide.active_preset())),
             _ => menu.shown().iter().find(|&&id| self.published_command(id).selected).map(|&id| self.bar_label(id)),
         };
         CanvasBarItem {
@@ -1721,6 +1746,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ],
             CanvasBarMenu::Adjust => vec![self.selection_filter_items()],
             CanvasBarMenu::Symmetry => self.symmetry_menu(),
+            CanvasBarMenu::Perspective => self.perspective_menu(),
             CanvasBarMenu::EditShape => self.active_recent_snap().map(|snap| {
                 vec![snap.set.candidates.iter().enumerate().map(|(index, candidate)| ContextMenuItem {
                     selected: Some(index == snap.set.chosen),

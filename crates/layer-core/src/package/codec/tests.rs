@@ -139,6 +139,76 @@ fn symmetry_and_paused_guides_reopen_as_saved_and_later_kinds_are_preserved() {
         assert!(!matches!(outcome,OpenOutcome::Candidate {..}),"{outcome:?}");
     }
 }
+
+#[test]
+fn perspective_guides_save_reopen_for_all_four_forms_and_reject_unknown_members() {
+    use crate::{Affine, Perspective, PerspectiveOff, PerspectivePoints, RulerGeometry};
+    let bytes = serialize(&prepare(&fixture(SampleDepth::U8), true));
+    let record = |manifest: &Value| manifest["objects"].as_array().unwrap().iter().position(|r| r["type"] == "capy.guides/1").unwrap();
+    let guides = |rulers: Value| rewrite(&bytes, |manifest| { let index = record(manifest); manifest["objects"][index]["data"]["rulers"] = rulers; });
+    let saved = |artwork: &Artwork| { let manifest = manifest_of(&serialize(&prepare(artwork, true))); manifest["objects"][record(&manifest)]["data"]["rulers"].clone() };
+    let id = identity(72);
+    let place = Affine([1., 0.25, -0.25, 1., 120., 80.]);
+    let mut off_one = PerspectiveOff::EMPTY;
+    off_one.set(0, true);
+    off_one.set(2, true);
+    let mut off_two = PerspectiveOff::EMPTY;
+    off_two.set(1, true);
+    let cases = [
+        (
+            Perspective { place, points: PerspectivePoints::One { depth: 42.5 }, off: off_one },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"one","depth":42.5,"off":["depth","upright"]}}]),
+        ),
+        (
+            Perspective { place, points: PerspectivePoints::Two { left: Some(-300.), right: None }, off: PerspectiveOff::EMPTY },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"two","left":-300.0}}]),
+        ),
+        (
+            Perspective { place, points: PerspectivePoints::Three { left: Some(-240.), right: Some(260.), upright: Some(Point { x: 0., y: 640. }) }, off: off_two },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"three","left":-240.0,"right":260.0,"upright":[0.0,640.0],"off":["right"]}}]),
+        ),
+        (
+            Perspective { place, points: PerspectivePoints::Three { left: Some(-240.), right: Some(260.), upright: None }, off: PerspectiveOff::EMPTY },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"three","left":-240.0,"right":260.0}}]),
+        ),
+        (
+            Perspective { place, points: PerspectivePoints::Isometric, off: PerspectiveOff::EMPTY },
+            json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.25,-0.25,1.0,120.0,80.0],"points":"isometric"}}]),
+        ),
+    ];
+    for (perspective, expected) in cases {
+        let artwork = editable(guides(expected.clone()));
+        assert_eq!(artwork.guides.iter().next().unwrap().2.rulers, [crate::Ruler::new(id, RulerGeometry::Perspective(perspective))]);
+        assert_eq!(saved(&artwork), expected);
+    }
+    let unknown_members = [
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"four"}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"distance":500.0}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"grid":{"size":32.0}}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"one","depth":0.0,"off":["left"]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"two","left":-10.0,"off":["depth"]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"isometric","off":["extra"]}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"two"}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"two","left":-10.0,"upright":[0.0,20.0]}}]),
+        json!([{"id":id,"geometry":{"kind":"ellipse","center":[10.0,10.0]}}]),
+    ];
+    for future in unknown_members {
+        let outcome = open(backing(guides(future.clone())), Default::default(), &AtomicBool::new(false)).unwrap();
+        assert!(matches!(outcome, OpenOutcome::Preserved { .. }), "{future}: {outcome:?}");
+    }
+    let invalid = [
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[0.0,0.0,0.0,0.0,0.0,0.0],"points":"isometric"}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"two","left":10.0,"right":10.0}}]),
+        json!([{"id":id,"geometry":{"kind":"perspective","place":[1.0,0.0,0.0,1.0,0.0,0.0],"points":"isometric","off":["left","left"]}}]),
+    ];
+    for bad in invalid {
+        let outcome = open(backing(guides(bad.clone())), Default::default(), &AtomicBool::new(false)).unwrap();
+        assert!(
+            matches!(outcome, OpenOutcome::RecoveredView { cause: Some(PackageCause::Damaged), .. } | OpenOutcome::Failure { cause: Some(PackageCause::Damaged), .. }),
+            "{bad}: {outcome:?}"
+        );
+    }
+}
 #[test]
 fn object_layer_fixtures_reopen_and_save_the_same_records() {
     for fixed in [include_bytes!("fixtures/shared-image-objects.capy").as_slice(), include_bytes!("fixtures/vector-objects.capy"),

@@ -18993,6 +18993,42 @@ fn tool_set_reveals_newly_duplicated_offscreen_brush() {
 }
 
 #[test]
+fn tool_set_reveals_selected_offscreen_ruler() {
+    let viewport = [1100.0, 620.0];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: true },
+    });
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Brushes) {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Brushes });
+    }
+    let mut host = WorkspaceHost::new();
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    session.dispatch(UiAction::Layer {
+        action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_core::RulerKind::Perspective } },
+    }).unwrap();
+    snap = snap_from(&mut session, Some(&snap), 2);
+    host.update_snapshot(snap.clone(), 1_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+
+    let brushes_key = crate::panel_ctx::scroll_keys::for_panel(Panel::Brushes);
+    let binding = host.latest_layout().scroll_bindings.get(&brushes_key).copied().expect("Brushes scroll binding");
+    assert!(binding.max_scroll_y > 0.0);
+    assert!(binding.built_offset_y > 0.0);
+    assert!((host.scroll_offset(brushes_key) - binding.built_offset_y).abs() < 0.5);
+
+    let mut fresh = WorkspaceHost::new();
+    fresh.update_snapshot(snap, 2_000_000);
+    let _ = fresh.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let fresh_binding = fresh.latest_layout().scroll_bindings.get(&brushes_key).copied().expect("Fresh Brushes scroll binding");
+    assert!(fresh_binding.built_offset_y > 0.0);
+    assert!((fresh.scroll_offset(brushes_key) - fresh_binding.built_offset_y).abs() < 0.5);
+}
+
+#[test]
 fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;

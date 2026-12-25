@@ -444,3 +444,8 @@ color-features-export-psd-symmetry-guides-dropped = { $count ->
     [one] 1 simetri kılavuzu PSD’ye kaydedilmeyecek.
    *[other] { $count } simetri kılavuzu PSD’ye kaydedilmeyecek.
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+    [one] 1 perspektif kılavuzu PSD’ye kaydedilmeyecek.
+   *[other] { $count } perspektif kılavuzu PSD’ye kaydedilmeyecek.
+}

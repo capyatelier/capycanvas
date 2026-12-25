@@ -429,3 +429,7 @@ color-features-export-psd-guides-dropped = { $count ->
 color-features-export-psd-symmetry-guides-dropped = { $count ->
    *[other] เส้นนำทางสมมาตร { $count } เส้นจะไม่ถูกบันทึกใน PSD
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+   *[other] เส้นนำทางทัศนียภาพ { $count } เส้นจะไม่ถูกบันทึกใน PSD
+}

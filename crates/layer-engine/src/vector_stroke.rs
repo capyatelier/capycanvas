@@ -35,6 +35,7 @@ impl VectorStroke {
             tip: PreviewTip::default(), feedback, surface, dabs: Vec::new(), fit, id }
     }
     pub fn brush(&self) -> &BrushSnapshot { &self.brush }
+    pub fn ruler(&self) -> Option<RulerConstraint> { self.ruler }
     pub fn corrects(&self, event: &PenEvent) -> bool {
         event.flags.contains(SampleFlags::CORRECTION) && self.estimates.contains_key(&(event.device_id, event.sequence))
     }

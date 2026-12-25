@@ -444,3 +444,8 @@ color-features-export-psd-symmetry-guides-dropped = { $count ->
     [one] 1 Symmetrie-Hilfslinie wird nicht in der PSD gespeichert.
    *[other] { $count } Symmetrie-Hilfslinien werden nicht in der PSD gespeichert.
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+    [one] 1 Perspektiv-Hilfslinie wird nicht in der PSD gespeichert.
+   *[other] { $count } Perspektiv-Hilfslinien werden nicht in der PSD gespeichert.
+}

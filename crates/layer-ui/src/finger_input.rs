@@ -127,6 +127,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.admit_pen(event);
             }
         }
+        self.cancel_perspective_rechoose();
         if let Some(pointer) = pointer {
             self.clone_source_input(pointer.id, ContactPhase::Cancel, pointer.position);
             let _ = self.cancel_filter_handle_drag();

@@ -799,6 +799,8 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                             match s.preview_control_action(input) {
                                 Some(UiAction::Invoke { command }) => { bar_commands.insert(*command); }
                                 Some(UiAction::Ruler { action: RulerAction::Layer { .. } }) => { bar_choices.insert("ruler-layer"); }
+                                Some(UiAction::Ruler { action: RulerAction::PerspectiveDirection { .. } }) => { bar_checklists.insert("perspective-directions"); }
+                                Some(UiAction::Ruler { action: RulerAction::PerspectiveEdge { .. } }) => { bar_choices.insert("perspective-edge-sets"); }
                                 _ => {}
                             }
                         }

@@ -42,6 +42,7 @@ pub const TOOL_CURSOR_ICONS: &[(&str, &str)] = &[
     ("ruler-parallel", "3da39e680ef233d328fc6a46c162b84a9e178709475f04776935eddbbe290827"),
     ("ruler-radial", "a93909a534e85020e981f6c2db03dec650e3ac3b43fe1cad13f9ef7d43be695e"),
     ("ruler-symmetry", "22d382e92bcbe44b7cf48eed8c922558d10cac40121c5d3945a6837df46fda7b"),
+    ("ruler-perspective", "f9324203032a866d84d99c0a417676c76c0e0bc10e8b679cea4d785f0dfe793d"),
     ("ink", "d9f54094a93f1726480bd85f3c1e53d7f4792c16db0d0fa2de04202679aba5b2"),
     ("charcoal", "35cafc4a1b7e6dfec58c780431e3a5f11d8207231d7d442bdf6797d1c79b3e0b"),
 ];
@@ -89,6 +90,7 @@ pub const TOOL_CURSOR_HOTSPOTS: &[[f32; 2]] = &[
     [8.0, 8.0],
     [2.5, 13.0],
     [2.0, 14.0],
+    [8.0, 8.0],
     [8.0, 8.0],
     [8.0, 8.0],
     [8.0, 8.0],

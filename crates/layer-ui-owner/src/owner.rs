@@ -1966,7 +1966,7 @@ impl OwnerRuntime {
         let force_notify_ui = matches!(source, SnapshotSource::Action) || batched || ack_advanced;
         let effective_source = if force_notify_ui { SnapshotSource::Action } else { source };
         change.regions |= std::mem::take(&mut self.batch_regions);
-        if force_notify_ui || change.regions != 0 { self.update_cursor(); }
+        if force_notify_ui || change.regions != 0 || change.presentation_wake { self.update_cursor(); }
         if change.regions & layer_ui::regions::SETTINGS != 0 { self.request_language(); }
         self.dispatch_host_requests(&mut change);
         if self.awaiting_document_frame.is_some() {
@@ -18529,5 +18529,132 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cancelled_ruler_strokes_clear_held_line_without_hover() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.worker.publish_backing();
+        let finish_startup = |owner: &mut super::fixture::OwnerFixture| {
+            for _ in 0..4 {
+                owner.turn();
+                owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+                owner.worker.show_drawing();
+                let _ = owner.worker.complete_launch_frame();
+            }
+        };
+        finish_startup(&mut owner);
+        owner.settle(32);
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Monoline as u32 });
+        finish_startup(&mut owner);
+        owner.settle(32);
+
+        let strong_guides = |owner: &super::fixture::OwnerFixture| {
+            owner.session().engine().backend().cursor.iter().filter(|seg| seg.marker < 0. && (seg.distance as u32 & 63) >= 62).count()
+        };
+        let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2], dt_ms: u64| {
+            owner.clock.advance_ms(dt_ms);
+            let t = owner.clock.now_ns();
+            owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                id,
+                phase,
+                position_physical: pos,
+                time: InputTimestamp { event_ns: t, receipt_ns: t },
+                route: ContactRoute::Direct,
+                gestures_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback,
+                navigation_only: false,
+            }]));
+        };
+        let check_cleared = |owner: &mut super::fixture::OwnerFixture, label: &str| {
+            owner.worker.take_frames();
+            owner.turn();
+            assert_eq!(strong_guides(owner), 1, "{label}: cursor drops held line on the very next frame without hover");
+            assert!(owner.session().engine().active_ruler_constraint().is_none(), "{label}: engine dropped constraint");
+            if owner.runtime().needs_present {
+                owner.worker.take_frames();
+                owner.turn();
+            }
+            assert!(owner.worker.take_frames() > 0, "{label}: cleared cursor frame went out with no event");
+            assert_eq!(strong_guides(owner), 1, "{label}: held line stays gone");
+            assert!(!owner.runtime().needs_present, "{label}: no extra present left pending");
+        };
+
+        owner.dispatch(UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::FingerDrawing,
+                value: layer_ui::PreferenceValue::Choice(
+                    layer_ui::FingerDrawing::ALL.iter().position(|m| *m == layer_ui::FingerDrawing::On).unwrap() as u32,
+                ),
+            },
+        });
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_core::RulerKind::Perspective } } });
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Brush });
+        finish_startup(&mut owner);
+        assert_eq!(strong_guides(&owner), 1, "idle 1-point guide shows horizon only");
+
+        let [wx, wy, ww, wh] = owner.state().camera.work_area;
+        let start = [wx + ww * 0.45, wy + wh * 0.6];
+        let far = [start[0] + 120., start[1]];
+        let near = [start[0] + 2., start[1]];
+        let other = [wx + ww * 0.3, wy + wh * 0.3];
+
+        touch(&mut owner, 1, ContactPhase::Down, start, 16);
+        owner.turn();
+        touch(&mut owner, 1, ContactPhase::Move, far, 16);
+        for _ in 0..3 { owner.turn(); }
+        assert!(owner.session().engine().has_active_stroke(), "touch drag starts an active stroke");
+        assert!(owner.session().engine().active_ruler_constraint().is_some(), "stroke holds a ruler direction");
+        assert_eq!(strong_guides(&owner), 2, "drawing along a direction shows the held line");
+        touch(&mut owner, 1, ContactPhase::Move, near, 16);
+        touch(&mut owner, 1, ContactPhase::Up, near, 16);
+        check_cleared(&mut owner, "7px discard");
+
+        owner.clock.advance_ms(500);
+        touch(&mut owner, 2, ContactPhase::Down, start, 16);
+        owner.turn();
+        touch(&mut owner, 2, ContactPhase::Move, far, 16);
+        for _ in 0..3 { owner.turn(); }
+        assert_eq!(strong_guides(&owner), 2, "stroke 2 holds line before Escape");
+        owner.clock.advance_ms(16);
+        let esc = ctk::KeyPress { keysym: 0xff1b, utf8: String::new(), modifiers: Default::default() };
+        owner.send(OwnerMsg::Key { key: esc, pressed: true, input_ns: owner.clock.now_ns(), divider: None });
+        check_cleared(&mut owner, "Escape while drawing");
+        touch(&mut owner, 2, ContactPhase::Up, far, 16);
+        for _ in 0..3 { owner.turn(); }
+
+        owner.clock.advance_ms(500);
+        touch(&mut owner, 3, ContactPhase::Down, start, 16);
+        owner.turn();
+        touch(&mut owner, 3, ContactPhase::Move, far, 16);
+        owner.turn();
+        assert_eq!(strong_guides(&owner), 2, "stroke 3 holds line before second finger");
+        touch(&mut owner, 4, ContactPhase::Down, other, 16);
+        check_cleared(&mut owner, "second finger on perspective guide");
+        touch(&mut owner, 3, ContactPhase::Up, far, 16);
+        touch(&mut owner, 4, ContactPhase::Up, other, 16);
+        for _ in 0..3 { owner.turn(); }
+
+        owner.clock.advance_ms(500);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Ruler });
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::DeleteRuler });
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_core::RulerKind::Straight } } });
+        for _ in 0..3 { owner.turn(); }
+        touch(&mut owner, 5, ContactPhase::Down, [start[0] - 80., start[1]], 16);
+        owner.turn();
+        touch(&mut owner, 5, ContactPhase::Move, [start[0] + 180., start[1]], 16);
+        touch(&mut owner, 5, ContactPhase::Up, [start[0] + 180., start[1]], 16);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Brush });
+        finish_startup(&mut owner);
+        assert_eq!(strong_guides(&owner), 1, "idle straight ruler shows one line");
+        owner.clock.advance_ms(500);
+        touch(&mut owner, 6, ContactPhase::Down, start, 16);
+        owner.turn();
+        touch(&mut owner, 6, ContactPhase::Move, far, 16);
+        owner.turn();
+        assert_eq!(strong_guides(&owner), 2, "active straight ruler stroke holds its line");
+        touch(&mut owner, 7, ContactPhase::Down, other, 16);
+        check_cleared(&mut owner, "second finger on straight ruler");
     }
 }

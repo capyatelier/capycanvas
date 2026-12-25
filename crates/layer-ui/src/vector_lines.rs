@@ -24,6 +24,14 @@ struct Line {
     snapped: Option<(SnappedShapeSet, f64)>,
     snapped_shown: bool,
 }
+impl Line {
+    fn allows_shape_snap(&self) -> bool {
+        self.snapped.is_none()
+            && self.continues.is_none()
+            && !self.stroke.ruler().is_some_and(|r| r.is_perspective())
+            && self.surface_length >= SNAP_MIN_LENGTH_PX
+    }
+}
 
 pub(super) struct RecentSnap {
     pub(super) layer: OccurrenceHandle,
@@ -35,7 +43,7 @@ pub(super) struct RecentSnap {
     symmetry: Option<Symmetry>,
 }
 
-struct Erasing { symmetry: Option<Symmetry>, layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
+struct Erasing { symmetry: Option<Symmetry>, ruler: Option<layer_core::RulerConstraint>, layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
 
 #[derive(Default)]
 pub(super) struct VectorLines {
@@ -52,6 +60,9 @@ impl VectorLines {
     pub fn active(&self) -> bool { self.line.is_some() }
     pub fn erasing(&self) -> bool { self.erasing.is_some() }
     pub fn erase_waiting(&self) -> bool { self.erasing.as_ref().is_some_and(|erasing| !erasing.pending.is_empty()) }
+    pub fn active_ruler(&self) -> Option<layer_core::RulerConstraint> {
+        self.line.as_ref().and_then(|line| line.stroke.ruler()).or_else(|| self.erasing.as_ref().and_then(|erasing| erasing.ruler))
+    }
 }
 
 fn path(id: ItemId, paint: &Paint, line: (layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::WidthProfile>, f64)) -> PathItem {
@@ -287,8 +298,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn vector_erase_pen(&mut self, event: PenEvent) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED) || event.flags.contains(SampleFlags::CORRECTION) { return Ok(()); }
-        let p = self.state.camera.input_transform().map(event.surface_position);
-        let point = [f64::from(p.x), f64::from(p.y)];
+        let raw = self.state.camera.input_transform().map(event.surface_position);
         match event.phase {
             PenPhase::Down => {
                 self.cancel_vector_erase();
@@ -297,7 +307,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let document = self.engine.document();
                 let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
                 let offset = document.scene().occurrence_offset64(layer);
-                let local = [point[0] - offset[0], point[1] - offset[1]];
+                let ruler = (self.rulers.visible && self.rulers.snapping)
+                    .then(|| layer_core::choose_ruler(document.working_rulers(), raw, self.ruler_reach()))
+                    .flatten();
+                let p = ruler.map_or(raw, |r| r.project(raw));
+                let local = [f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]];
                 let mode = self.state.settings.vector_eraser.mode();
                 let radius = if self.state.settings.vector_eraser == VectorEraser::ToIntersection {
                     super::vector_moves::JOIN_TOLERANCE_PX * self.document_per_surface_pixel()
@@ -305,12 +319,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     f64::from(self.engine.configured_brush().diameter).max(1.) * 0.5
                 };
                 let symmetry = self.symmetry_within(offset);
-                self.vector_lines.erasing = Some(Erasing { symmetry, layer, original: object.clone(), current: object.clone(), shown: object, last: local, pending: vec![local], radius, mode });
+                self.vector_lines.erasing = Some(Erasing { symmetry, ruler, layer, original: object.clone(), current: object.clone(), shown: object, last: local, pending: vec![local], radius, mode });
                 Ok(())
             }
-            PenPhase::Move => { self.queue_vector_erase(point); Ok(()) }
+            PenPhase::Move => { self.queue_vector_erase(raw); Ok(()) }
             PenPhase::Up => {
-                self.queue_vector_erase(point);
+                self.queue_vector_erase(raw);
                 self.erase_queued_samples();
                 self.finish_vector_erase()
             }
@@ -318,10 +332,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Hover => Ok(()),
         }
     }
-    fn queue_vector_erase(&mut self, point: [f64; 2]) {
+    fn queue_vector_erase(&mut self, raw: Point) {
+        let scale = 1. / self.ruler_unit().max(1e-6);
         let Some(erasing) = &mut self.vector_lines.erasing else { return };
+        let p = if let Some(ruler) = erasing.ruler.as_mut() {
+            ruler.resolve_at(raw, scale);
+            ruler.project(raw)
+        } else {
+            raw
+        };
         let offset = self.engine.document().scene().occurrence_offset64(erasing.layer);
-        erasing.pending.push([point[0] - offset[0], point[1] - offset[1]]);
+        erasing.pending.push([f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]]);
     }
     fn erase_queued_samples(&mut self) {
         let Some(erasing) = &mut self.vector_lines.erasing else { return };
@@ -411,8 +432,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         line.still_anchor = surface;
                         line.still_event_ns = event.timestamp_ns;
                         line.still_frame_ns = None;
-                    } else if line.continues.is_none()
-                        && line.surface_length >= SNAP_MIN_LENGTH_PX
+                    } else if line.allows_shape_snap()
                         && event.timestamp_ns.saturating_sub(line.still_event_ns) >= SNAP_HOLD_NS
                     {
                         should_snap = true;
@@ -440,7 +460,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn try_snap_active_line(&mut self) -> bool {
         let Some(line) = &mut self.vector_lines.line else { return false };
-        if line.snapped.is_some() || line.continues.is_some() || line.surface_length < SNAP_MIN_LENGTH_PX {
+        if !line.allows_shape_snap() {
             return false;
         }
         let samples = line.stroke.samples();
@@ -463,7 +483,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn sync_vector_line_preview(&mut self, now_ns: u64, presentation_ns: u64) {
         let should_snap = self.vector_lines.line.as_mut().is_some_and(|line| {
-            if line.snapped.is_some() || line.continues.is_some() || line.surface_length < SNAP_MIN_LENGTH_PX {
+            if !line.allows_shape_snap() {
                 return false;
             }
             let since = *line.still_frame_ns.get_or_insert(now_ns);

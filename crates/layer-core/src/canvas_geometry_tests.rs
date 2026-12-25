@@ -649,6 +649,44 @@ fn image_size_scales_layers_selections_guides_and_effect_reference() {
 }
 
 #[test]
+fn perspective_guides_survive_crop_resize_straighten_flip_and_undo() {
+    let page = Point { x: 512., y: 256. };
+    let mut doc = fixture();
+    let original = crate::Perspective::preset(crate::PerspectivePreset::ThreePoint, page, None);
+    let guide = crate::Ruler::new(PortableId::from_bytes([9; 16]), crate::RulerGeometry::Perspective(original));
+    let mut editor = Editor::new(doc.clone());
+    editor.perform(editor.document().ruler_edit(vec![guide]).unwrap()).unwrap();
+    doc = editor.document().clone();
+    let ops = [
+        CanvasGeometry::crop(CanvasRect { origin: [40, 20], size: [360, 180] }),
+        CanvasGeometry::resize([512, 256], [768, 192], Interpolation::Linear),
+        straighten(&doc, 0.18, CanvasRect { origin: [0, 0], size: [512, 256] }, false),
+        CanvasGeometry::orient([512, 256], ImageOrientation::FlipHorizontal),
+        CanvasGeometry::orient([512, 256], ImageOrientation::FlipVertical),
+    ];
+    let sample = Point { x: 180., y: 160. };
+    for geometry in ops {
+        let mut editor = Editor::new(doc.clone());
+        let plan = doc.canvas_geometry_plan(&geometry, limits()).unwrap();
+        let to_canvas = geometry.to_canvas();
+        editor.perform(Edit::Batch(plan.edits)).unwrap();
+        let after = editor.document().rulers().next().unwrap().geometry.perspective().unwrap();
+        assert_eq!(after, original.transformed(to_canvas));
+        let moved_sample = to_canvas.map(sample);
+        for (before_t, after_t) in original.targets().into_iter().zip(after.targets()) {
+            let d0 = crate::Perspective::target_direction(before_t, sample).unwrap();
+            let d1 = crate::Perspective::target_direction(after_t, moved_sample).unwrap();
+            let step = to_canvas.map(Point { x: sample.x + d0.x * 40., y: sample.y + d0.y * 40. });
+            let raw = Point { x: step.x - moved_sample.x, y: step.y - moved_sample.y };
+            let len = raw.x.hypot(raw.y);
+            assert!((d1.x * raw.y / len - d1.y * raw.x / len).abs() < 1e-4);
+        }
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.document().rulers().collect::<Vec<_>>(), vec![guide]);
+    }
+}
+
+#[test]
 fn resampled_tile_predictions_count_only_the_result() {
     let doc = tiled();
     let color = doc.composition().color;

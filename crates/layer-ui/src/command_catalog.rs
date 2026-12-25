@@ -366,6 +366,11 @@ fn entry(
                 tool: LayerCanvasTool::Ruler { kind: RulerKind::Symmetry },
             },
         } => Some(MessageId::COMMANDS_ALIAS_SYMMETRY),
+        UiAction::Layer {
+            action: LayerAction::Tool {
+                tool: LayerCanvasTool::Ruler { kind: RulerKind::Perspective },
+            },
+        } => Some(MessageId::COMMANDS_ALIAS_PERSPECTIVE),
         _ => None,
     };
     let english = Localizer::shared(UiLanguage::English);

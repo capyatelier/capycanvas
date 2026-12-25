@@ -804,3 +804,7 @@ color-features-export-psd-guides-dropped = { $count ->
 color-features-export-psd-symmetry-guides-dropped = { $count ->
    *[other] { $count } garis bantu simetri tidak akan disimpan di PSD.
 }
+
+color-features-export-psd-perspective-guides-dropped = { $count ->
+   *[other] { $count } garis bantu perspektif tidak akan disimpan di PSD.
+}

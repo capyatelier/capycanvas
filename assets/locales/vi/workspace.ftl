@@ -260,6 +260,7 @@ workspace-tool-description-delete-ruler = Xóa đường hướng dẫn vẽ đ�
 workspace-tool-description-pause-ruler = Tắt đường hướng dẫn đã chọn mà không xóa
 workspace-tool-description-center-ruler = Đưa đường hướng dẫn đã chọn về giữa trang
 workspace-tool-description-new-symmetry-ruler = Thêm một đường hướng dẫn đối xứng và tạm dừng đường hiện tại
+workspace-tool-description-new-perspective-ruler = Thêm một đường hướng dẫn phối cảnh và tạm dừng đường hiện tại
 workspace-tool-description-auto-select = Chọn vùng liền nhau có màu tương tự
 workspace-tool-description-fill = Tô vùng liền nhau bằng màu vẽ
 workspace-tool-description-undo = Hoàn tác thay đổi cuối

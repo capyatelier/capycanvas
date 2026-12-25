@@ -261,6 +261,7 @@ workspace-tool-description-delete-ruler = Supprimer le repère de dessin sélect
 workspace-tool-description-pause-ruler = Désactiver le repère sélectionné sans le supprimer
 workspace-tool-description-center-ruler = Placer le repère sélectionné au milieu de la page
 workspace-tool-description-new-symmetry-ruler = Ajouter un autre repère de symétrie et suspendre l’actuel
+workspace-tool-description-new-perspective-ruler = Ajouter un autre repère de perspective et suspendre l’actuel
 workspace-tool-description-auto-select = Sélectionner une zone contiguë de couleur similaire
 workspace-tool-description-fill = Remplir une zone contiguë avec la couleur de dessin
 workspace-tool-description-undo = Annuler la dernière modification

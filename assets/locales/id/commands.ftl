@@ -180,6 +180,7 @@ command-delete-ruler = Hapus garis bantu
 command-pause-ruler = Jeda garis bantu
 command-center-ruler = Pusatkan di halaman
 command-new-symmetry-ruler = Garis bantu simetri baru
+command-new-perspective-ruler = Garis bantu perspektif baru
 command-auto-select = Seleksi otomatis
 
 command-fill = Isi
@@ -1323,4 +1324,5 @@ command-edit-last-stroke = Perbarui Goresan Terakhir
 commands-help-edit-last-stroke = Goresan terakhir digambar ulang saat Anda mengubah pengaturan kuas.
 commands-alias-edit-last-stroke = kuas langsung gambar ulang goresan edit goresan terakhir
 commands-alias-symmetry = cermin menggambar cermin panduan gambar penggaris simetris
+commands-alias-perspective = titik hilang kisi perspektif penggaris perspektif
 commands-alias-pause-ruler = matikan simetri matikan garis bantu

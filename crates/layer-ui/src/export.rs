@@ -728,11 +728,17 @@ pub fn format_psd_export_change(
             args.set("count", *dropped);
             localizer.format(M::COLOR_FEATURES_EXPORT_PSD_ALPHA_LIMIT, &args)
         }
-        K::NonOrthogonalGuidesDropped { dropped } | K::SymmetryGuidesDropped { dropped } => {
+        K::NonOrthogonalGuidesDropped { dropped }
+        | K::SymmetryGuidesDropped { dropped }
+        | K::PerspectiveGuidesDropped { dropped } => {
             let mut args = crate::FluentArgs::new();
             args.set("count", *dropped);
-            let symmetry = matches!(item.kind, K::SymmetryGuidesDropped { .. });
-            localizer.format(if symmetry { M::COLOR_FEATURES_EXPORT_PSD_SYMMETRY_GUIDES_DROPPED } else { M::COLOR_FEATURES_EXPORT_PSD_GUIDES_DROPPED }, &args)
+            let message = match item.kind {
+                K::SymmetryGuidesDropped { .. } => M::COLOR_FEATURES_EXPORT_PSD_SYMMETRY_GUIDES_DROPPED,
+                K::PerspectiveGuidesDropped { .. } => M::COLOR_FEATURES_EXPORT_PSD_PERSPECTIVE_GUIDES_DROPPED,
+                _ => M::COLOR_FEATURES_EXPORT_PSD_GUIDES_DROPPED,
+            };
+            localizer.format(message, &args)
         }
     }
 }

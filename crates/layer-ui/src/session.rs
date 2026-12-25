@@ -160,6 +160,10 @@ mod region_tools;
 pub use region_tools::{FillScope,FillGestureView,FillPillView};
 #[path = "rulers.rs"]
 pub(crate) mod rulers;
+#[path = "perspective_guides.rs"]
+mod perspective_guides;
+#[path = "ruler_choosing.rs"]
+mod ruler_choosing;
 #[path = "canvas_bar.rs"]
 mod canvas_bar;
 #[path = "notices.rs"]
@@ -1216,6 +1220,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.update_canvas_cursor(&mut view).then_some(view)
     }
 
+    pub(super) fn cursor_hidden(&self, resizing: bool, straight_line: bool, painting: bool) -> bool {
+        self.eyedropper.picking.previous.is_some()
+            || !resizing && !straight_line && (self.interaction.navigation.is_some() || self.interaction.pointer.is_some_and(|p| !p.paint))
+            || resizing && !painting
+            || self.layer_interaction.tool.navigation().is_some()
+            || self.interaction.facts.popup_open
+            || self.state.settings_open
+            || self.state.customization.header_editing
+            || self.touch.is_active() && !self.interaction.pointer.is_some_and(|p| self.finger.owns(p.id))
+    }
+
+    pub(super) fn paint_cursor_blocked(&self, event: &PenEvent) -> bool {
+        let erasing = self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() || self.erasing_event(event);
+        if self.engine.configured_brush().execution == layer_core::BrushExecution::Liquify && !self.selection_stroke_active() {
+            matches!(self.engine.stroke_refusal(event), Some(refusal) if refusal != layer_engine::StrokeRefusal::DryMask)
+        } else {
+            self.engine.document().drawing_target().is_none() && !self.vector_brush_accepts(erasing)
+        }
+    }
+
     /// Refill a host-owned cursor buffer without discarding its capacity.
     /// All hosts consume the same GPU segments and outline geometry.
     pub fn update_canvas_cursor(&mut self, view: &mut CanvasCursor) -> bool {
@@ -1237,24 +1261,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let blocked = if self.selection_masks.target().is_some() { self.mask_brush_reason().is_some() }
             else { self.layer_interaction.tool.draws()
             && if painting {
-                if self.engine.configured_brush().execution == layer_core::BrushExecution::Liquify && !self.selection_stroke_active() {
-                    matches!(self.engine.stroke_refusal(&event), Some(refusal) if refusal != layer_engine::StrokeRefusal::DryMask)
-                } else {
-                    self.engine.document().drawing_target().is_none() && !self.vector_brush_accepts(erasing)
-                }
+                self.paint_cursor_blocked(&event)
             }
                 else { (match self.layer_interaction.tool {
                     LayerCanvasTool::Figure { shape, .. } if self.figure_options.needs_path(shape) => self.state.colors.transparent(),
                     _ => false,
                 }) || self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts() } };
-        if !resizing && !straight_line && (self.interaction.navigation.is_some() || self.interaction.pointer.is_some_and(|p| !p.paint))
-            || resizing && !painting
-            || self.layer_interaction.tool.navigation().is_some()
-            || self.interaction.facts.popup_open
-            || self.state.settings_open
-            || self.state.customization.header_editing
-            || self.touch.is_active() && !self.interaction.pointer.is_some_and(|p| self.finger.owns(p.id))
-        {
+        if self.cursor_hidden(resizing, straight_line, painting) {
             return false;
         }
         let scale = self.surface_scale();
@@ -1934,7 +1947,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(reply);
                         }
-                        let cancelled = self.cancel_layer_gesture()? | self.cancel_vector_stroke() | self.cancel_straight_line(true);
+                        let cancelled = self.cancel_layer_gesture()? | self.cancel_perspective_rechoose() | self.cancel_vector_stroke() | self.cancel_straight_line(true);
                         if cancelled || !self.canvas_contact_idle() {
                             if cancelled {
                                 self.interaction.pointer = None;
@@ -3395,7 +3408,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::WarpGridThree | CommandId::WarpGridFour | CommandId::WarpGridFive => {
                 idle && matches!(transform_choice(id), Some(TransformChoice::Cells(cells)) if self.warp_grid_available(cells))
             }
-            CommandId::ShowRulers | CommandId::NewSymmetryRuler => idle,
+            CommandId::ShowRulers | CommandId::NewSymmetryRuler | CommandId::NewPerspectiveRuler => idle,
             CommandId::SnapRulers => idle && self.rulers.visible,
             CommandId::DeleteRuler | CommandId::PauseRuler => idle && self.selected_ruler().is_some(),
             CommandId::CenterRuler => idle && self.selected_ruler().is_some_and(|r| r.geometry.center().is_some()),
@@ -3810,7 +3823,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | C::SelectAll | C::Deselect | C::InvertSelection | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection
                 | C::BorderSelection | C::SmoothSelection | C::TransformSelectionOutline | C::FillSelection | C::ClearSelected
                 | C::ClearOutside | C::CompleteSelection | C::CancelSelection | C::RemoveSelectionPoint | C::CropCanvasToSelection
-                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::NewSymmetryRuler | C::DeleteRuler | C::ClearLayer | C::Cut
+                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::PauseRuler | C::CenterRuler | C::NewSymmetryRuler | C::NewPerspectiveRuler | C::DeleteRuler | C::ClearLayer | C::Cut
                 | C::DiscardPaintEdits | C::RasterizeSource | C::RasterizeLayer | C::MergeDown | C::MergeVisible | C::FlattenImage
                 | C::StampVisible | C::MergeGroup | C::Trim | C::LiquifyReset
             ) || (mask_editing && self.command_canvas_tool(*command).is_some_and(LayerCanvasTool::returns_to_artwork)),
@@ -6258,6 +6271,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended || self.content_bounds.baking() || self.workspace_transition {
             return Ok(());
         }
+        let Some(event) = self.rechoose_correction(event) else { return Ok(()) };
         if !self.correct_vector_line(event) {
             self.pen.push(event)?;
         }
@@ -6274,6 +6288,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
             && matches!(event.phase, PenPhase::Up | PenPhase::Cancel)
         {
+            if self.cancel_perspective_rechoose() { return; }
             self.pen_contact = false;
             if self.engine.has_active_stroke() || self.engine.has_pending_input() {
                 let _ = self.pen.push(PenEvent { phase: PenPhase::Cancel, ..*event });
@@ -6346,11 +6361,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         let layer_tool = self.layer_interaction.tool != LayerCanvasTool::Paint;
-        let erasing = !layer_tool && (self.vector_lines.erasing()
-            || (event.phase == PenPhase::Down && self.vector_erasing_layer(self.erasing_event(&event)).is_some()));
-        let drawing = !layer_tool && !erasing && (self.vector_lines.active()
-            || (event.phase == PenPhase::Down && self.vector_drawing_layer().is_some()));
-        if layer_tool || erasing || drawing {
+        if layer_tool {
             if event.phase == PenPhase::Down {
                 self.cancel_active_live_slider();
                 self.cancel_active_tool_slider();
@@ -6359,17 +6370,51 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
-            let result = if layer_tool { self.layer_pen(event) } else if erasing { self.vector_erase_pen(event) } else { self.vector_line_pen(event) };
-            if let Err(error) = result {
-                if layer_tool { let _ = self.cancel_layer_gesture(); }
+            if let Err(error) = self.layer_pen(event) {
+                let _ = self.cancel_layer_gesture();
                 self.notify(error);
             }
-            if layer_tool && matches!(event.phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel) {
+            if matches!(event.phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel) {
                 let settled = if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) { self.settle_open_step() } else { 0 };
                 if settled != 0 || self.refresh_commands() {
                     self.defer_publication(UiChange { regions: regions::COMMANDS, ..Default::default() });
                 }
             }
+            self.input_pending = true;
+            return Ok(());
+        }
+        let target = self.rechoose_target(&event).unwrap_or_else(|| {
+            if self.vector_lines.erasing()
+                || (event.phase == PenPhase::Down && self.vector_erasing_layer(self.erasing_event(&event)).is_some())
+            {
+                ruler_choosing::RechooseTarget::VectorErase
+            } else if self.vector_lines.active()
+                || (event.phase == PenPhase::Down && self.vector_drawing_layer().is_some())
+            {
+                ruler_choosing::RechooseTarget::VectorLine
+            } else {
+                ruler_choosing::RechooseTarget::Paint
+            }
+        });
+        self.rechoose_pen(target, event)
+    }
+
+    fn deliver_paint_event(&mut self, target: ruler_choosing::RechooseTarget, event: PenEvent) -> Result<(), PenEvent> {
+        if target != ruler_choosing::RechooseTarget::Paint {
+            if event.phase == PenPhase::Down {
+                self.cancel_active_live_slider();
+                self.cancel_active_tool_slider();
+                self.cancel_active_live_curve();
+                self.engine.invalidate_live_edit();
+            }
+            self.retire_paint_contact_if_held(&event);
+            if self.contact_waits_for_raster_backing(&event) { return Err(event); }
+            let result = if target == ruler_choosing::RechooseTarget::VectorErase {
+                self.vector_erase_pen(event)
+            } else {
+                self.vector_line_pen(event)
+            };
+            if let Err(error) = result { self.notify(error); }
             self.input_pending = true;
             return Ok(());
         }
@@ -6721,7 +6766,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let timers = [self.touch_repeat_pending().then(|| self.touch.contacts.repeat_deadline()),
             self.layer_interaction.touches.pending().then(|| self.layer_interaction.touches.hold_deadline()),
             self.brush_asset_hold_deadline(),
-            self.last_stroke_outline_deadline().map(Some)];
+            self.last_stroke_outline_deadline().map(Some),
+            self.perspective_rechoose_deadline()];
         timers.into_iter().flatten().fold(FrameDemand::Wait, |demand, deadline| demand.sooner(self.deadline(deadline)))
     }
     fn deadline(&self, deadline_ns: Option<u64>) -> FrameDemand {
@@ -6796,6 +6842,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.sync_crop_overlay();
         self.sync_paper_preview(now_ns);
         self.sync_moving_pixels();
+        let active_ruler = self.active_ruler_constraint();
+        if self.advance_perspective_rechoose(now_ns) { changed |= regions::DOCUMENT; }
         self.sync_vector_line_preview(now_ns, presentation_ns);
         let (preview, trial_preview) = self.sync_previews(now_ns, presentation_ns);
         if trial_preview { changed |= regions::SETTINGS_BAR; }
@@ -6971,7 +7019,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             analyses_changed != 0 || tonal_changed || self.engine.document().working.generation != working_generation
                 || matches!(self.frame_demand(), FrameDemand::Animate | FrameDemand::Work),
         ));
-        change.presentation_wake |= transition_changed;
+        change.presentation_wake |= transition_changed || self.active_ruler_constraint() != active_ruler;
         change.cancel_finger = gestured.cancel_finger;
         Ok(change)
     }
@@ -7282,7 +7330,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((DOCUMENT | COMMANDS | BRUSH, true))
             }
             CommandId::PlacementOriginalSize => Err(self.localization().text(MessageId::COMMANDS_ORIGINAL_SIZE_SELECT_IMAGES).to_string().into()),
-            CommandId::ShowRulers | CommandId::SnapRulers | CommandId::PauseRuler | CommandId::CenterRuler | CommandId::NewSymmetryRuler | CommandId::DeleteRuler => {
+            CommandId::ShowRulers | CommandId::SnapRulers | CommandId::PauseRuler | CommandId::CenterRuler | CommandId::NewSymmetryRuler | CommandId::NewPerspectiveRuler | CommandId::DeleteRuler => {
                 self.ruler_command(command)?;
                 Ok((BRUSH | DOCUMENT, true))
             }
@@ -8356,7 +8404,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_crop_control(&id, value)?;
             return Ok((BRUSH | DOCUMENT, true, false));
         }
-        if [rulers::GUIDE_OPACITY, rulers::GUIDE_THICKNESS].contains(&id.as_str()) {
+        if [rulers::GUIDE_OPACITY, rulers::GUIDE_THICKNESS, rulers::GUIDE_LINES].contains(&id.as_str()) {
             return Ok((BRUSH | DOCUMENT | SETTINGS, true, self.set_guide_look(&id, value)?));
         }
         if id.starts_with("ruler_") {
@@ -8728,7 +8776,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .chain(guides.then_some([CommandId::SnapRulers, CommandId::ShowRulers]).into_iter().flatten())
                 .chain(guide.map(|_| CommandId::PauseRuler))
                 .chain(guide.filter(|r| r.geometry.center().is_some()).map(|_| CommandId::CenterRuler))
-                .chain(guide.filter(|r| !moving && r.geometry.kind() == RulerKind::Symmetry).map(|_| CommandId::NewSymmetryRuler))
+                .chain(guide.filter(|_| !moving).and_then(|r| match r.geometry.kind() {
+                    RulerKind::Symmetry => Some(CommandId::NewSymmetryRuler),
+                    RulerKind::Perspective => Some(CommandId::NewPerspectiveRuler),
+                    _ => None,
+                }))
                 .chain(guides.then_some(CommandId::DeleteRuler))
                 .chain(mixing.then_some(tool_settings::COLOR_MIXING_COMMANDS).into_iter().flatten())
                 .chain(arranging.then_some([CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]).into_iter().flatten())
@@ -12894,7 +12946,7 @@ mod tests {
         s.frame(1, 1).unwrap();
         invoke(&mut s, CommandId::Ruler);
         assert!(s.state.tool_set.groups.is_empty());
-        assert_eq!(s.state.tool_set.subtools.len(), 4);
+        assert_eq!(s.state.tool_set.subtools.len(), 5);
         assert_eq!(s.state.tool_actions.len(), 3);
         assert!(s.command(CommandId::ShowRulers).checkable);
         assert!(s.command(CommandId::SnapRulers).checkable);
