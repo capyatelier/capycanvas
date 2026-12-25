@@ -850,6 +850,42 @@ fn painterly_blends_high_contrast_hdr_without_a_variance_ceiling() {
     }
 }
 
+#[test]
+fn painterly_blender_pulls_paint_in_the_stroke_direction() {
+    let stroke = |from, to| {
+        let mut canvas = canvas();
+        halves(&mut canvas, BLUE, RED);
+        let brush = brush(P::PainterlyBlender, 48.);
+        let dabs = contacts(&brush, &line(from, to));
+        canvas.stroke(1, &brush, &dabs, 6, false);
+        canvas.composite()
+    };
+
+    let right = stroke([24., 64.], [104., 64.]);
+    let pushed_blue = pixel(&right, 72, 64);
+    let pulled_back_red = pixel(&right, 58, 64);
+    assert!(
+        pushed_blue[2] > f64::from(RED[2]) + 0.15,
+        "left-to-right stroke should push BLUE past x=66 into RED: {pushed_blue:?}"
+    );
+    assert!(
+        pulled_back_red[0] < f64::from(BLUE[0]) + 0.05,
+        "left-to-right stroke should not pull RED backwards into BLUE: {pulled_back_red:?}"
+    );
+
+    let left = stroke([104., 64.], [24., 64.]);
+    let pushed_red = pixel(&left, 60, 64);
+    let pulled_back_blue = pixel(&left, 74, 64);
+    assert!(
+        pushed_red[0] > f64::from(BLUE[0]) + 0.15,
+        "right-to-left stroke should push RED past x=66 into BLUE: {pushed_red:?}"
+    );
+    assert!(
+        pulled_back_blue[2] < f64::from(RED[2]) + 0.05,
+        "right-to-left stroke should not pull BLUE backwards into RED: {pulled_back_blue:?}"
+    );
+}
+
 fn dither_cell_pattern(canvas: &mut Canvas, color: impl Fn(u32, u32) -> [f32; 4]) {
     let mut dab = test_dab([128.; 2], [1.; 4], 1.);
     dab.radii = [10000.; 2];

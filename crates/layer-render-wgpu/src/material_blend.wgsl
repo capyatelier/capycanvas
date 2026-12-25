@@ -381,7 +381,7 @@ fn painterly_field(contact: BlendContact, world: vec2<f32>) -> vec4<f32> {
             spread += dot(deviation, deviation) * (3.0 - 2.0 * side);
             sum += sample;
         }
-        let variance = (spread / 18.0 + 0.00002) * (1.0 - 0.5 * cos(heading));
+        let variance = (spread / 18.0 + 0.00002) * (1.0 + 0.5 * cos(heading));
         if sector == 0u || variance < lowest {
             lowest = variance;
             best = sum;
