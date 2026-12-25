@@ -594,6 +594,38 @@ impl DrawerConnection {
         shapes
     }
 }
+fn opening_edge(docked: Option<Edge>, axis: Axis, anchor: Bounds, available: Bounds, viewport: [f32; 2]) -> Edge {
+    match docked {
+        Some(Edge::Top) => Edge::Bottom,
+        Some(Edge::Bottom) => Edge::Top,
+        Some(Edge::Left) => Edge::Right,
+        Some(Edge::Right) => Edge::Left,
+        None if axis == Axis::Horizontal => {
+            if anchor.y + anchor.height * 0.5 < available.y + available.height * 0.5 { Edge::Bottom } else { Edge::Top }
+        }
+        None => if anchor.x + anchor.width * 0.5 < viewport[0] * 0.5 { Edge::Right } else { Edge::Left },
+    }
+}
+
+impl DockLayout {
+    pub fn toolbar_menu_anchor(&self, target: crate::ContextTarget, at: Bounds, resolved: &crate::ResolvedLayout) -> Option<(Bounds, Edge)> {
+        use crate::ContextTarget as C;
+        let group = match target {
+            C::Ribbon { panel } | C::Tile { panel, .. } => self.panel_group(panel)?,
+            C::ToolVariants { anchor } => self.panel_group(anchor.tile()?.panel)?,
+            C::Group { group } => group,
+            _ => return None,
+        };
+        let toolbar = resolved.groups.iter().find(|g| g.id == group && g.tiles.is_some() && !g.tabs_visible)?;
+        let bar = toolbar.bounds;
+        let edge = opening_edge(self.group_edge(group), toolbar.axis, bar, resolved.work_area, resolved.viewport);
+        Some((match edge {
+            Edge::Top | Edge::Bottom => Bounds { y: bar.y, height: bar.height, ..at },
+            Edge::Left | Edge::Right => Bounds { x: bar.x, width: bar.width, ..at },
+        }, edge))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawerSource {
     pub anchor: Bounds,
@@ -1384,26 +1416,7 @@ impl ContentDrawer {
             let max_bottom = bar_area.y + bar_area.height - clearance;
             available.height = available.height.min((max_bottom - available.y).max(1.0));
         }
-        let direction = match edge {
-            Some(Edge::Top) => Edge::Bottom,
-            Some(Edge::Bottom) => Edge::Top,
-            Some(Edge::Left) => Edge::Right,
-            Some(Edge::Right) => Edge::Left,
-            None if axis == Axis::Horizontal => {
-                if anchor.y + anchor.height * 0.5 < available.y + available.height * 0.5 {
-                    Edge::Bottom
-                } else {
-                    Edge::Top
-                }
-            }
-            None => {
-                if anchor.x + anchor.width * 0.5 < viewport[0] * 0.5 {
-                    Edge::Right
-                } else {
-                    Edge::Left
-                }
-            }
-        };
+        let direction = opening_edge(edge, axis, anchor, available, viewport);
         let tile_scale = self.tile_scale_in(layout, &resolved);
         let natural_widths = self.column_widths_scaled(viewport[0], tile_scale);
         let gaps = (natural_widths.len() - 1) as f32;

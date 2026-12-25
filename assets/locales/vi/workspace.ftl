@@ -439,7 +439,6 @@ workspace-auto-hide-menu = Tự động ẩn
 workspace-apply-columns-menu = Áp dụng cho mọi cột
 workspace-add-tools-menu = Thêm công cụ…
 workspace-show-tab-bar-menu = Hiện thanh thẻ
-workspace-toolbar-configuration-hint = Thêm nút ở đây; kéo nút trong bản xem trước để sắp xếp lại.
 workspace-panel-configuration-hint = Chọn điều khiển hiển thị trong bảng.
 workspace-configure-title = Cấu hình { $name }
 workspace-picker-header-title = Thêm công cụ vào thanh tiêu đề

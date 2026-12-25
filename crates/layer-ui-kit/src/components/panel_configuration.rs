@@ -5,16 +5,8 @@ use ctk_scene::{Radii, Rect, TextAlign, TextMeasureRequest};
 use layer_ui::{DockLayout, Panel, PanelControl, PanelExpansion, PanelView};
 
 use super::controls::{TextRole, paint_text_styled};
-use super::form::paint_card;
-use crate::metrics::configuration::{BUTTON_ROW_HEIGHT, CHECK_MARGIN, COMMAND_COLUMNS, COMMAND_GAP, GAP, JOIN, MARGIN, ROW_SPACING};
+use crate::metrics::configuration::{COMMAND_COLUMNS, COMMAND_GAP, GAP, JOIN, MARGIN, ROW_SPACING};
 use crate::{CAPY_METRICS, CapyButton, CapyCheckbox, CapyTheme};
-
-pub struct ConfigurationOption<'a> {
-    pub label: &'a str,
-    pub hint: &'a str,
-    pub selected: Option<bool>,
-    pub enabled: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigurationField { Slider, Color, Menu, SizePresets, Commands }
@@ -62,7 +54,6 @@ pub struct PanelConfiguration<'a> {
     pub title: &'a str,
     pub hint: &'a str,
     pub checks: Vec<(&'a str, bool, Option<ConfigurationField>, Vec<&'a str>)>,
-    pub sections: Vec<Vec<ConfigurationOption<'a>>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,8 +63,6 @@ pub struct PanelConfigurationLayout {
     pub checks: Vec<Rect>,
     pub fields: Vec<Option<Rect>>,
     pub commands: Vec<Rect>,
-    pub cards: Vec<Rect>,
-    pub options: Vec<Vec<Rect>>,
     pub height: f32,
 }
 
@@ -89,9 +78,6 @@ impl<'a> PanelConfiguration<'a> {
             hint: &view.configuration_hint,
             checks: view.controls.iter().map(|control| (control.label.as_ref(), control.visible_in_panel, ConfigurationField::of(control.control),
                 control.commands.iter().map(|(_, label)| label.as_ref()).collect())).collect(),
-            sections: view.toolbar_options.iter().map(|section| section.iter().filter(|item| item.action.is_some()).map(|item| ConfigurationOption {
-                label: &item.label, hint: &item.hint, selected: item.selected, enabled: item.enabled,
-            }).collect()).collect(),
         }
     }
 
@@ -124,21 +110,8 @@ impl<'a> PanelConfiguration<'a> {
             let field_width = if *kind == Some(ConfigurationField::Color) { theme.metrics.control_height * 2.0 } else { row.width };
             (Rect::new(row.x, row.y, row.width, check), field.map(|height| Rect::new(row.x, row.y + check + ROW_SPACING, field_width, height)))
         }).unzip();
-        let separator = theme.metrics.boxed_list.separator;
-        let (mut cards, mut options) = (Vec::new(), Vec::new());
-        for section in self.sections.iter().filter(|section| !section.is_empty()) {
-            let heights: Vec<f32> = section.iter().map(|o| if o.selected.is_some() { check + CHECK_MARGIN * 2.0 } else { BUTTON_ROW_HEIGHT }).collect();
-            let card = place(heights.iter().sum::<f32>() + separator * heights.len().saturating_sub(1) as f32);
-            let mut top = card.y;
-            options.push(heights.iter().map(|&h| {
-                let row = Rect::new(card.x, top, card.width, h);
-                top += h + separator;
-                row
-            }).collect());
-            cards.push(card);
-        }
         let height = (y - GAP + MARGIN - area.y).max(0.0);
-        PanelConfigurationLayout { title, hint, checks, fields, commands, cards, options, height }
+        PanelConfigurationLayout { title, hint, checks, fields, commands, height }
     }
 
     pub fn paint_frame<O>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, layout: &PanelConfigurationLayout) {
@@ -146,13 +119,6 @@ impl<'a> PanelConfiguration<'a> {
         paint_text_styled(ctx, layout.title, self.title, heading, ink, TextAlign::Start, Some(1));
         let (body, dim) = TextRole::BodySecondary.resolve(theme);
         paint_text_styled(ctx, layout.hint, self.hint, body, dim, TextAlign::Start, None);
-        let separator = theme.metrics.boxed_list.separator;
-        for (card, rows) in layout.cards.iter().zip(&layout.options) {
-            paint_card(ctx, theme, *card, theme.metrics.form.list_radius);
-            for row in rows.iter().skip(1) {
-                ctx.declare(Rect::new(row.x, row.y - separator, row.width, separator)).fill(theme.palette.card_shade).finish();
-            }
-        }
     }
 
     pub fn paint_command<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, label: &str, state: Interaction) {
@@ -161,26 +127,6 @@ impl<'a> PanelConfiguration<'a> {
 
     pub fn paint_check<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, label: &str, on: bool, state: Interaction) {
         Checkbox { class: CapyCheckbox::Dialog, rect, checked: on, label: Some(label), state }.paint(ctx, theme);
-    }
-
-    pub fn paint_option<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, option: &ConfigurationOption<'_>, state: Interaction) {
-        let state = state.with(Interaction::DISABLED, !option.enabled);
-        if let Some(on) = option.selected {
-            let inner = Rect::new(rect.x + CHECK_MARGIN, rect.y + CHECK_MARGIN, (rect.width - CHECK_MARGIN * 2.0).max(0.0), (rect.height - CHECK_MARGIN * 2.0).max(0.0));
-            Checkbox { class: CapyCheckbox::Radio, rect: inner, checked: on, label: Some(option.label), state }.paint(ctx, theme);
-            return;
-        }
-        if option.hint.is_empty() {
-            Button::new(CapyButton::Ghost, rect).label(option.label).state(state).paint(ctx, theme);
-            return;
-        }
-        Button::new(CapyButton::Ghost, rect).state(state).paint(ctx, theme);
-        let pad = theme.metrics.spacing.xl;
-        let (body, ink) = TextRole::Body.resolve(theme);
-        let (_, dim) = TextRole::BodySecondary.resolve(theme);
-        let line = Rect::new(rect.x + pad, rect.y + (rect.height - body.line_height) * 0.5, (rect.width - pad * 2.0).max(0.0), body.line_height);
-        paint_text_styled(ctx, line, option.label, body, ink, TextAlign::Start, Some(1));
-        paint_text_styled(ctx, line, option.hint, body, dim, TextAlign::End, Some(1));
     }
 }
 

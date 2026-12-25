@@ -851,7 +851,6 @@ workspace-add-tools-menu = Tambah Alat…
 
 workspace-show-tab-bar-menu = Tampilkan bilah tab
 
-workspace-toolbar-configuration-hint = Tambah tombol di sini; seret tombol dalam pratinjau untuk mengubah urutannya.
 
 workspace-panel-configuration-hint = Pilih kontrol yang ditampilkan dalam panel.
 

@@ -2816,21 +2816,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .position(|g| g.id == expansion.group)?;
             let mut group = resolved.groups.remove(index);
             group.bounds = preview;
-            if let Some(tiles) = &group.tiles {
-                group.tiles = Some(toolbar_tile_layout(
-                    preview.width,
-                    group.body().height,
-                    group.axis,
-                    self.state
-                        .workspace
-                        .layout
-                        .panel(group.active)
-                        .ok()?
-                        .tiles(),
-                    !group.tabs_visible,
-                    tiles.tile_style,
-                ));
-            }
             resolved.groups.push(group);
         }
         // Moving a complete floating group must not target its own tab area.
@@ -5994,7 +5979,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .state
                 .customization
                 .expanded
-                .and_then(|panel| layout.active_panel(panel));
+                .and_then(|panel| layout.active_panel(panel))
+                .filter(|panel| panel.kind() == PanelKind::Content);
         }
         if self.state.customization.drawer.is_some()
             && ((tool_before != (self.state.brush.tool, self.layer_interaction.tool) && !choosing_selection && !configuring_picker && !self.slot_drawer_matches())
@@ -15360,7 +15346,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["New Toolbar…", "Manage Toolbars…"]
         );
-        let options = s.panel_view(Panel::Toolbar).unwrap().toolbar_options;
+        let options = s.state.workspace.layout.toolbar_options(Panel::Toolbar).unwrap();
         assert!(
             !options
                 .iter()

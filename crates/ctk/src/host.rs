@@ -678,7 +678,7 @@ pub fn open_menu_popup<C, S, PK, PM>(
     key: PK,
     title: String,
     sections: Vec<Vec<PopupItemSpec<PM>>>,
-    anchor: Rect,
+    anchor: impl Into<crate::overlay::PopupAnchor>,
     style: &MenuStyle,
     input_ns: u64,
     opener: Option<(MountId, Option<NodeId>)>,

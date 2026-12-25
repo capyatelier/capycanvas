@@ -942,7 +942,7 @@ fn configuration_rows(audit: &mut Audit) {
         }
     }
     audit.rows += 1;
-    let (scene, snap, viewport) = configured_scene(Panel::Toolbar, [POLICY_SHORT_VIEWPORT.0, POLICY_SHORT_VIEWPORT.1]);
+    let (scene, snap, viewport) = configured_scene(Panel::Sizes, [POLICY_SHORT_VIEWPORT.0, POLICY_SHORT_VIEWPORT.1]);
     let rig = ClaimRig { scenes: vec![(scene, snap, viewport)], scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
     let host = rig.host(scene);
     let layout = host.latest_layout();

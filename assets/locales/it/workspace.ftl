@@ -440,7 +440,6 @@ workspace-auto-hide-menu = Nascondi automaticamente
 workspace-apply-columns-menu = Applica a tutte le colonne
 workspace-add-tools-menu = Aggiungi strumenti…
 workspace-show-tab-bar-menu = Mostra barra delle schede
-workspace-toolbar-configuration-hint = Aggiungi pulsanti qui; trascina i pulsanti nell'anteprima per riordinarli.
 workspace-panel-configuration-hint = Scegli i controlli mostrati nel pannello.
 workspace-configure-title = Configura { $name }
 workspace-picker-header-title = Aggiungi strumenti alla barra del titolo

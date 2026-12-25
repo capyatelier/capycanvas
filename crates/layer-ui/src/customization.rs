@@ -780,7 +780,8 @@ impl WorkspaceState {
 pub(crate) fn menu_keeps_open(action: &UiAction) -> bool {
     matches!(action.unscoped(), UiAction::Bubble { action: BubbleAction::Option { .. } | BubbleAction::ToggleSliders { .. } | BubbleAction::ToggleRingSetting { .. } }
         | UiAction::WorkspaceManager { command: crate::WorkspaceCommand::ShowInSwitcher { .. } }
-        | UiAction::Phone { action: crate::PhoneAction::SwapSides | crate::PhoneAction::MenuOpen { .. } })
+        | UiAction::Phone { action: crate::PhoneAction::SwapSides | crate::PhoneAction::MenuOpen { .. } }
+        | UiAction::Customize { action: CustomizationAction::SetTileStyle { .. } })
 }
 impl ContextMenuItem {
     pub fn keep_open(&self) -> bool {
@@ -951,11 +952,18 @@ impl DockLayout {
                 let p = self.panel(panel)?;
                 let mut sections = vec![self.hide_tab_items(target, localization)?];
                 sections.extend(self.column_sections(self.panel_group(panel), localization));
-                sections.push(self.panel_actions(p, localization));
+                if panel.kind() == PanelKind::Tiles {
+                    sections.extend(self.toolbar_options_localized(panel, localization)?);
+                } else {
+                    sections.push(self.panel_actions(p, localization));
+                }
                 (p.menu_name(localization), sections)
             }
             ContextTarget::Group { group } => {
-                let mut sections = vec![self.tab_style_items(group, localization)?, self.hide_tab_items(target, localization)?];
+                let mut sections = match self.group_panels(group)? {
+                    [panel] if panel.kind() == PanelKind::Tiles => self.toolbar_options_localized(*panel, localization)?,
+                    _ => vec![self.tab_style_items(group, localization)?, self.hide_tab_items(target, localization)?],
+                };
                 sections.extend(self.column_sections(Some(group), localization));
                 sections.extend([
                     if let [panel] = self.group_panels(group)?
@@ -1051,6 +1059,7 @@ impl DockLayout {
                     choices.push(sliders);
                     sections.insert(0, choices);
                 }
+                sections.extend(self.toolbar_options_localized(panel, localization)?.into_iter().skip(1));
                 (tool_choice_localized(t.control, localization).label, sections)
             }
             ContextTarget::Ribbon { panel } => {
@@ -1179,10 +1188,6 @@ impl DockLayout {
         let name = p.menu_name(localization);
         Ok(vec![
             vec![
-                ContextMenuItem::edit(
-                    customization_text(localization, MessageId::WORKSPACE_CONFIGURE_MENU, &[("name", name.clone())]),
-                    CustomizationAction::ShowAllControls { panel },
-                ),
                 ContextMenuItem::edit(
                     localization.text(MessageId::WORKSPACE_ADD_TOOLS_MENU).to_string(),
                     CustomizationAction::InsertTools {
@@ -1870,7 +1875,6 @@ pub struct PanelView {
     pub title: String,
     pub icon: &'static str,
     pub tile_style: TileStyle,
-    pub toolbar_options: Vec<Vec<ContextMenuItem>>,
     pub expanded: bool,
     pub configuration_title: String,
     pub configuration_hint: std::sync::Arc<str>,
@@ -1884,18 +1888,11 @@ pub(crate) struct PanelCopy {
     pub library_revision: u64,
     pub title: std::sync::Arc<str>,
     pub configuration_title: std::sync::Arc<str>,
-    toolbar_options: Vec<Vec<ContextMenuItem>>,
     tiles: Vec<(u32, ToolChoice, std::sync::Arc<str>)>,
 }
 impl PanelCopy {
     pub fn new(state: &UiState, config: &PanelConfig) -> Self {
         let localization = &state.localization;
-        let toolbar_options = if config.id.kind() == PanelKind::Tiles {
-            let mut options = state.workspace.layout.toolbar_options_localized(config.id, localization).expect("validated toolbar");
-            options[0].remove(0);
-            ContextMenu { title: String::new(), sections: options }
-                .with_shortcuts_localized(&state.settings, state.platform, localization).sections
-        } else { Vec::new() };
         let tiles = config.tiles().iter().map(|tile| {
             let (choice, tooltip) = tile_copy(state, tile.control);
             (tile.id, choice, tooltip.into())
@@ -1905,7 +1902,7 @@ impl PanelCopy {
             library_revision: state.library_faces.revision,
             title: config.title_localized(localization).into(),
             configuration_title: customization_text(localization, MessageId::WORKSPACE_CONFIGURE_TITLE, &[("name", config.menu_name(localization))]).into(),
-            toolbar_options, tiles,
+            tiles,
         }
     }
 }
@@ -2028,14 +2025,9 @@ pub(crate) fn panel_view(state: &UiState, panel: Panel, copy: &PanelCopy) -> Res
         title: copy.title.to_string(),
         icon: config.icon(),
         tile_style: config.tile_style,
-        toolbar_options: copy.toolbar_options.clone(),
         expanded,
         configuration_title: copy.configuration_title.to_string(),
-        configuration_hint: if panel.kind() == crate::PanelKind::Tiles {
-            localization.text(MessageId::WORKSPACE_TOOLBAR_CONFIGURATION_HINT)
-        } else {
-            localization.text(MessageId::WORKSPACE_PANEL_CONFIGURATION_HINT)
-        },
+        configuration_hint: localization.text(MessageId::WORKSPACE_PANEL_CONFIGURATION_HINT),
         controls,
         tiles,
     })
@@ -2689,6 +2681,9 @@ impl CustomizationState {
             }
             ShowAllControls { panel } => {
                 layout.panel(panel)?;
+                if panel.kind() == PanelKind::Tiles {
+                    return Err("Choose a panel".into());
+                }
                 let group = layout.panel_group(panel).ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_PANEL_IS_NOT_DOCKED).to_string())?;
                 // Configuration extends an ordinary panel, not the compact
                 // column's content drawer. Reveal its normal source first.
@@ -3739,7 +3734,7 @@ mod tests {
                 .unwrap()
                 .sections[0][0]
                 .label,
-            "Configure Paint toolbar…"
+            "Add Tools…"
         );
         assert!(
             layout

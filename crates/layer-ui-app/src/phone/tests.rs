@@ -18760,9 +18760,10 @@ fn disabled_and_enabled_toolbar_tiles_open_edit_menu_anchored_to_tile_without_ru
                 && matches!(i.action, Some(UiAction::Customize { action: CustomizationAction::InsertTools { panel: p, before: Some(b) } }) if p == panel && b == tile_id)),
             "desktop {label}: long-press menu must offer Insert Tools… before tile {tile_id}",
         );
+        let bar = host.latest_layout().resolved.as_ref().unwrap().groups.iter().find(|g| g.active == panel).unwrap().bounds;
         assert_eq!(
-            popup.anchor_rect, tile_rect,
-            "desktop {label}: popover anchor must equal pressed tile rect",
+            popup.anchor_rect, ctk_scene::Rect::new(bar.x, tile_rect.y, bar.width, tile_rect.height),
+            "desktop {label}: the menu opens level with the pressed tile, clear of its toolbar",
         );
         let _ = host.dispatch_pointer(PointerEvent::from_source(
             PointerSource::Touch { id: 21 }, PointerPhase::Up, center, vp, now + 16 * MS,

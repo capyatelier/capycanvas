@@ -132,10 +132,9 @@ picker's availability rules.
   render them. Manager selection is transient, not saved workspace data.
 - A built-in-panel tab or body opens **Configure Tool Set panel…** and
   **Hide Tool Set panel** (using its actual
-  name). A toolbar tab/body has **Configure Tools toolbar…** and
-  **Hide Tools toolbar**, likewise using its actual name; display and management
-  options are in its configuration column. Pressing a tab selects it immediately;
-  configuration opens through its context menu. Inputs retain native behavior.
+  name). A toolbar tab has the toolbar options below. Pressing a tab selects it
+  immediately; configuration opens through its context menu. Inputs retain native
+  behavior.
 - Empty tab-header space and the group grip target the whole tab group:
   **Automatic** (default), **Icons and active tab name**, **Icons and names**, **Names only**, **Icons only**,
   **Add built-in panel** / **Add Toolbar** submenus,
@@ -164,18 +163,20 @@ picker's availability rules.
   flag and adopts that group's display style. Dropping on the canvas
   keeps the tab hidden; the menu can show it again. Moving an already-floating
   panel preserves its current choice. Multi-tab groups always show their tabs.
-- A ribbon tile targets that tile: **Remove Tool**, **Insert Tools…**.
-  Empty standalone ribbon space and its grip target the toolbar: configuration,
-  append tools, tile style, rename, duplicate, **Show in Zen mode** and hide.
+- Toolbars have no configuration column: `toolbar_options_localized` lists every
+  option in the menu. Empty ribbon space, the grip and the tab of a toolbar offer
+  **Add Tools…**, tile style, rename, duplicate, **Show in Zen mode** and hide. A
+  ribbon tile offers its own items, **Remove Tool** and **Insert Tools…** first,
+  then the same options. Choosing a tile style keeps the menu open so sizes can be
+  compared on the toolbar.
   Show in Zen mode keeps that docked toolbar while Zen hides other chrome; it is
   off for every toolbar by default and is one layout undo step.
-  Configure, Rename, Duplicate and Hide include the actual toolbar
+  Rename, Duplicate and Hide include the actual toolbar
   name; generic creation/addition entries use “toolbar.” Duplicate suggests a
   unique editable name. Names are case-insensitively unique across built-in panels and
-  toolbars. Delete is absent from toolbar menus and configuration columns;
+  toolbars. Delete is absent from toolbar menus;
   management lives under Workspace. Its confirmation explains Workspace Undo
-  with the current shortcut. A tabbed
-  toolbar keeps the group grip; its configuration column contains these options.
+  with the current shortcut. A tabbed toolbar keeps the group grip.
 - Empty toolbar space, panel-body gaps, collapsed-column space and unused title-bar
   editing space accept touch/pen holds and secondary clicks on every host. Background
   menu targets never create a drag transaction. Native editors, sliders, buttons
@@ -184,13 +185,15 @@ picker's availability rules.
   precedence over their surrounding background. Moving before the hold cancels
   it, cancellation closes its menu, and release after a hold keeps the menu open.
   Pointer menus anchor to the contact, constrained to the window edges; keyboard
-  menus anchor to their focused control. A new contact, source removal or window
+  menus anchor to their focused control. Menus opened from a toolbar instead sit
+  beside it, towards the canvas, with the gap other menus keep from their button,
+  and follow it when its tile style changes (`DockLayout::toolbar_menu_anchor`). A new contact, source removal or window
   deactivation retires a pending menu reply.
 - Drag pickup, including inside drawers and on collapsed-column icons, follows
   the [drag and reorder convention](drag-and-reorder.md). Secondary click and
   touch/pen holds open the same menu, and the deepest applicable target wins.
   Menus inside text inputs remain native.
-- **Configure <name> panel…** / **Configure <name> toolbar…** raises the existing tab group and animates its bounds
+- **Configure <name> panel…** raises the existing tab group and animates its bounds
   into a two-column layout. The original column remains a live preview of the
   compact panel; a wider configuration column opens on the canvas-facing side.
   Its controls edit the same Rust state, and visibility checkboxes immediately

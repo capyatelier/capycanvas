@@ -175,7 +175,7 @@ pub(crate) fn open_context_menu(
     }
     let (target, hold) = ctx.parts().context_target(hit, snap)?;
     if long_press && !hold { return None; }
-    let contact = contact.filter(|_| !(long_press && matches!(target, ContextTarget::Tile { .. } | ContextTarget::PhoneTile { .. })));
+    let contact = contact.filter(|_| !matches!(target, ContextTarget::Tile { .. }) && !(long_press && matches!(target, ContextTarget::PhoneTile { .. })));
     target_menu(snap, target, widget, contact, (hit.mount, opener)).map(ctk::Update::intent)
 }
 

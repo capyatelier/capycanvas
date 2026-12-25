@@ -437,7 +437,6 @@ workspace-auto-hide-menu = ซ่อนอัตโนมัติ
 workspace-apply-columns-menu = ใช้กับทุกคอลัมน์
 workspace-add-tools-menu = เพิ่มเครื่องมือ…
 workspace-show-tab-bar-menu = แสดงแถบแท็บ
-workspace-toolbar-configuration-hint = เพิ่มปุ่มที่นี่ ลากปุ่มในตัวอย่างเพื่อเรียงใหม่
 workspace-panel-configuration-hint = เลือกตัวควบคุมที่แสดงในแผง
 workspace-configure-title = ตั้งค่า { $name }
 workspace-picker-header-title = เพิ่มเครื่องมือในแถบชื่อเรื่อง

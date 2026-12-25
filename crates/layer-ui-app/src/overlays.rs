@@ -1129,12 +1129,27 @@ fn menu_is_live(
     }
 }
 
+fn placed_anchor(snap: &layer_ui::UiSnapshot, key: &AppPopupKey, anchor: Rect, viewport: [f32; 2]) -> ctk::overlay::PopupAnchor {
+    let clear = key.context_target().and_then(|target| snap.layout_input
+        .toolbar_menu_anchor(target, layer_ui_kit::rect_to_bounds(anchor), &snap.layout_input.resolve(viewport)));
+    clear.map_or(anchor.into(), |(bounds, edge)| ctk::overlay::PopupAnchor {
+        rect: layer_ui_kit::bounds_to_rect(bounds),
+        side: match edge {
+            layer_ui::Edge::Top => ctk::PlacementSide::Top,
+            layer_ui::Edge::Bottom => ctk::PlacementSide::Bottom,
+            layer_ui::Edge::Left => ctk::PlacementSide::Left,
+            layer_ui::Edge::Right => ctk::PlacementSide::Right,
+        },
+    })
+}
+
 pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer_ui::UiSnapshot>, theme: Option<&layer_ui_kit::CapyTheme>) -> bool {
     let (Some(snap), Some(key)) = (state.snapshot.as_deref(), state.popups.open_menu_key()) else { return false };
     let style = theme.map_or_else(|| menu_style_for_state(state, Some(key)), |t| menu_style(t, Some(key)));
     let sections = key.model(snap, previous)
         .map(|model| menu_sections(&model, snap.settings.platform, &snap.settings.localization));
-    state.popups.refresh_menu(sections, &style)
+    let anchor = state.popups.root_menu().map(|root| placed_anchor(snap, key, root.anchor_rect, state.layout.viewport));
+    state.popups.refresh_menu(sections, anchor, &style)
 }
 
 pub(crate) fn open_menu(
@@ -1149,6 +1164,7 @@ pub(crate) fn open_menu(
     if !menu_is_live(state, components.mounts(), snap, key, opener, matches!(key, AppPopupKey::LayerBlend { .. }).then_some((&*state.layout.hits, &state.layout.parts))) { return false; }
     let sections = menu_sections(&model, snap.settings.platform, &snap.settings.localization);
     let style = menu_style_for_state(state, Some(key));
+    let anchor = placed_anchor(snap, key, anchor, state.layout.viewport);
     let pages = matches!(key, AppPopupKey::WorkspaceSwitcher | AppPopupKey::WorkspaceOptions | AppPopupKey::WorkspaceOptionsAt);
     let opened = open_menu_popup(
         components, state, key.clone(), model.title.clone(), sections,

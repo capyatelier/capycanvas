@@ -1079,7 +1079,8 @@ fn clicking_a_finger_drawing_button_opens_its_choices_beneath_it_and_a_choice_se
         let popup = host.active_menu_popup().expect("finger drawing menu").clone();
         assert!(popup.items.iter().map(|i| (&i.label, &i.action)).eq(expected.sections.iter().flatten().map(|i| (&i.label, &i.action))));
         assert_eq!(popup.items.iter().filter(|i| i.selected.is_some_and(ctk::ChoiceIndicator::active)).count(), 1);
-        assert_eq!(popup.anchor_rect, ctk::overlay::pointer_anchor([center[0], rect.max_y()]), "the menu hangs beneath {anchor:?}");
+        assert_eq!(popup.anchor_rect.x, center[0], "the menu lines up with the click on {anchor:?}");
+        assert!(host.target_rect(TargetQuery::PopupMenu).unwrap().y >= rect.max_y(), "the menu hangs beneath {anchor:?}");
         let current = session.state().settings.finger_drawing;
         let (index, mode) = FingerDrawing::ALL.into_iter().enumerate().find(|(_, mode)| *mode != current).unwrap();
         for action in host.popup_pointer_click(host.menu_row_center(popup.items[index].rect)).into_ui_actions() {
@@ -18386,6 +18387,65 @@ fn keyboard_focus_reaches_dock_tabs_whose_menu_key_opens_the_panel_menu_and_ente
         let _ = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: other_tab, data: None }, time + 3);
         let out = host.key_event(&key(ctk::text_edit::KEYSYM_RETURN), time + 4);
         assert!(out.ui_actions().any(|action| *action == UiAction::SelectPanelTab { group, panel: other }), "Enter selects the focused tab");
+    }
+}
+
+#[test]
+fn a_toolbar_menu_opens_clear_of_the_toolbar_and_stays_clear_while_its_buttons_resize() {
+    use layer_ui::{CustomizationAction, DockTarget, Edge, TileStyle};
+    let viewport = [1440.0_f32, 900.0_f32];
+    let edge = |edge| DockTarget::Edge { edge, outer: true };
+    for (target, opens) in [
+        (edge(Edge::Top), Edge::Bottom),
+        (edge(Edge::Bottom), Edge::Top),
+        (edge(Edge::Left), Edge::Right),
+        (edge(Edge::Right), Edge::Left),
+        (DockTarget::Float { position: [400., 200.] }, Edge::Right),
+        (DockTarget::Float { position: [1100., 200.] }, Edge::Left),
+    ] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::MovePanel { panel: Panel::Commands, target: DockTarget::Float { position: [300., 300.] }, viewport }).unwrap();
+        session.dispatch(UiAction::MovePanel { panel: Panel::Commands, target, viewport }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        let mut t = 0;
+        let mut show = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>| {
+            t += 1_000_000_000;
+            host.update_snapshot(apply_host_measurements(session, viewport, 1.0, t), t);
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+            t
+        };
+        let toolbar = |host: &WorkspaceHost| {
+            let group = host.latest_layout().resolved.as_ref().unwrap().groups.iter().find(|g| g.active == Panel::Commands).unwrap().clone();
+            let tiles = group.tiles.as_ref().unwrap();
+            let body = group.body();
+            let centre = |r: layer_ui::Bounds| [body.x + r.x + r.width * 0.5, body.y + r.y + r.height * 0.5];
+            (group.bounds, [centre(tiles.tiles[tiles.tiles.len() / 2]), centre(tiles.grip.unwrap())])
+        };
+        let check = |host: &WorkspaceHost, case: &str| {
+            let (bar, _) = toolbar(host);
+            let menu = host.target_rect(TargetQuery::PopupMenu).unwrap_or_else(|| panic!("{opens:?} {case}: the menu is open"));
+            let gap = match opens {
+                Edge::Bottom => menu.y - (bar.y + bar.height),
+                Edge::Top => bar.y - menu.max_y(),
+                Edge::Right => menu.x - (bar.x + bar.width),
+                Edge::Left => bar.x - menu.max_x(),
+            };
+            let expected = layer_ui_kit::CapyTheme::dark_default().popup_menu_style(layer_ui_kit::CapyMenu::Context, Some(layer_ui::ContextTarget::Ribbon { panel: Panel::Commands }.presentation())).anchor_gap;
+            assert!((gap - expected).abs() <= 1., "{opens:?} {case}: menu {menu:?} beside toolbar {bar:?}");
+        };
+        for part in 0..2 {
+            let now = show(&mut host, &mut session);
+            let _ = host.secondary_click(toolbar(&host).1[part], now + 1);
+            let _ = host.build_scene(viewport, 1.0, Some(true), now + 2);
+            check(&host, "opened");
+            for style in [TileStyle::Large, TileStyle::Small] {
+                session.dispatch(UiAction::Customize { action: CustomizationAction::SetTileStyle { panel: Panel::Commands, style } }).unwrap();
+                show(&mut host, &mut session);
+                check(&host, "resized");
+            }
+            assert!(host.close_menu_popup());
+        }
     }
 }
 

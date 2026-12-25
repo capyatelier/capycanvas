@@ -2172,13 +2172,7 @@ impl DockLayout {
             width: (viewport[0] - gap * 2.0).max(1.0),
             height: (self.workspace_height(viewport[1]) - crate::HEADER_HEIGHT - gap).max(1.0),
         };
-        let side = edge.is_none() || matches!(edge, Some(Edge::Left | Edge::Right));
-        let preview_width = if side {
-            docked.width
-        } else {
-            docked.width.min(280.0)
-        }
-        .min(available.width * 0.5);
+        let preview_width = docked.width.min(available.width * 0.5);
         let config_width = PANEL_CONFIGURATION_WIDTH.min(available.width - preview_width);
         let tab_height = if group.tabs_visible {
             TAB_BAR_HEIGHT
@@ -2191,23 +2185,16 @@ impl DockLayout {
             .max(content_heights[0])
             .max(content_heights[1] + tab_height)
             .min(available.height);
-        // Side panels open inward. Top/bottom panels retain their nearest
-        // horizontal anchor and grow down/up rather than outside the window.
         let config_left = edge == Some(Edge::Right)
-            || ((edge.is_none() || !side) && docked.x + docked.width * 0.5 > viewport[0] * 0.5);
+            || (edge.is_none() && docked.x + docked.width * 0.5 > viewport[0] * 0.5);
         let x = if config_left {
             docked.x + docked.width - width
         } else {
             docked.x
         };
-        let y = if edge == Some(Edge::Bottom) {
-            docked.y + docked.height - height
-        } else {
-            docked.y
-        };
         let end = Bounds {
             x: x.clamp(available.x, available.x + available.width - width),
-            y: y.clamp(available.y, available.y + available.height - height),
+            y: docked.y.clamp(available.y, available.y + available.height - height),
             width,
             height,
         };
@@ -7742,7 +7729,7 @@ mod tests {
     fn expanded_columns_open_inward_and_only_grow_to_content() {
         let mut layout = DockLayout::default();
         let viewport = [1200.0, 900.0];
-        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        for edge in [Edge::Left, Edge::Right] {
             layout.bands = vec![DockBand {
                 alignment: None,
                 id: 3,
@@ -7782,9 +7769,7 @@ mod tests {
                 end.bounds.width,
                 end.preview.width + end.configuration.width
             );
-            if matches!(edge, Edge::Left | Edge::Right) {
-                assert_eq!(end.preview.width, docked.width);
-            }
+            assert_eq!(end.preview.width, docked.width);
             if edge == Edge::Right {
                 assert_eq!(end.configuration.x, 0.0);
                 assert!(end.concave_join);
@@ -7830,7 +7815,7 @@ mod tests {
             bands: vec![DockBand {
                 alignment: None,
                 id: 3,
-                edge: Edge::Bottom,
+                edge: Edge::Right,
                 extent: 160.0,
                 root: DockNode::Tabs {
                     tab_style: crate::TabStyle::default(),

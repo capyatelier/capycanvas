@@ -29,7 +29,7 @@ pub use menu::MenuPopup;
 pub use popover::{InlineMenu, Popover, PopoverBlock, PopoverMenu};
 pub use shared_element::{ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample};
 pub use stack::{
-    MenuKeyOutcome, MenuTouchAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, ChoiceIndicator, PopupKind, PopupModel,
+    MenuKeyOutcome, MenuTouchAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, ChoiceIndicator, PopupAnchor, PopupKind, PopupModel,
     PopoverSurface, PopupStack, TOOLTIP_DELAY_NS, TooltipPhase,
 };
 pub use toast::{ToastBanner, toast_banner_rect};

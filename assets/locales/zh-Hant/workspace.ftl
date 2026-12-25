@@ -440,7 +440,6 @@ workspace-auto-hide-menu = 自動隱藏
 workspace-apply-columns-menu = 套用至所有欄
 workspace-add-tools-menu = 新增工具…
 workspace-show-tab-bar-menu = 顯示分頁列
-workspace-toolbar-configuration-hint = 在此新增按鈕；拖曳預覽中的按鈕可重新排序。
 workspace-panel-configuration-hint = 選擇面板中顯示的控制項。
 workspace-configure-title = 設定{ $name }
 workspace-picker-header-title = 在標題列新增工具

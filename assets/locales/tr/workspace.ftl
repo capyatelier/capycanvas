@@ -440,7 +440,6 @@ workspace-auto-hide-menu = Otomatik gizle
 workspace-apply-columns-menu = Tüm sütunlara uygula
 workspace-add-tools-menu = Araç ekle…
 workspace-show-tab-bar-menu = Sekme çubuğunu göster
-workspace-toolbar-configuration-hint = Buraya düğme ekleyin; önizlemedeki düğmeleri sürükleyerek yeniden sıralayın.
 workspace-panel-configuration-hint = Panelde gösterilecek denetimleri seçin.
 workspace-configure-title = Yapılandır: { $name }
 workspace-picker-header-title = Başlık çubuğuna araç ekle

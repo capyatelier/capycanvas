@@ -440,7 +440,6 @@ workspace-auto-hide-menu = Auto-hide
 workspace-apply-columns-menu = Apply to all columns
 workspace-add-tools-menu = Add Tools…
 workspace-show-tab-bar-menu = Show tab bar
-workspace-toolbar-configuration-hint = Add buttons here; drag buttons in the preview to reorder them.
 workspace-panel-configuration-hint = Choose the controls shown in the panel.
 workspace-configure-title = Configure { $name }
 workspace-picker-header-title = Add Tools to Title Bar

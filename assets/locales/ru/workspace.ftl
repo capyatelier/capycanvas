@@ -442,7 +442,6 @@ workspace-auto-hide-menu = Автоскрытие
 workspace-apply-columns-menu = Применить ко всем колонкам
 workspace-add-tools-menu = Добавить инструменты…
 workspace-show-tab-bar-menu = Показать панель вкладок
-workspace-toolbar-configuration-hint = Добавьте кнопки здесь; перетаскивайте кнопки в предпросмотре для перестановки.
 workspace-panel-configuration-hint = Выберите элементы управления для панели.
 workspace-configure-title = Настроить «{ $name }»
 workspace-picker-header-title = Добавить инструменты в заголовок

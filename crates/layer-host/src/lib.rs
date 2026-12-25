@@ -1296,32 +1296,7 @@ impl NativeHost {
                 );
                 let from =
                     from.or_else(|| layout.expanded_panel(self.logical, panel, heights, 0.0));
-                let resolved = self.session.layout(self.logical);
-                end.zip(from).map_or(Value::Null, |(end, from)| {
-                    let placement = end.interpolate_from(from, progress);
-                    let mut value = json!(placement);
-                    if panel.kind() == layer_ui::PanelKind::Tiles {
-                        let config = layout.panel(panel).expect("expanded panel exists");
-                        let group = resolved
-                            .groups
-                            .iter()
-                            .find(|g| g.panels.contains(&panel))
-                            .expect("expanded group exists");
-                        value["tiles"] = json!(layer_ui::toolbar_tile_layout(
-                            placement.preview.width,
-                            (placement.preview.height - placement.configuration.y).max(0.0),
-                            group.axis,
-                            config.tiles(),
-                            !group.tabs_visible,
-                            group
-                                .tiles
-                                .as_ref()
-                                .filter(|_| group.active == panel)
-                                .map_or(config.tile_style, |t| t.tile_style),
-                        ));
-                    }
-                    value
-                })
+                end.zip(from).map_or(Value::Null, |(end, from)| json!(end.interpolate_from(from, progress)))
             }
         };
         Ok(result)
@@ -3733,19 +3708,10 @@ mod tests {
         let mut host = NativeHost::new(layer_ui::Platform::Windows).unwrap();
         host.resize(1600, 1000, 1.).unwrap();
         let revision = host.session.engine().document().revision;
-        for panel in [Panel::Sizes, Panel::Toolbar] {
+        for panel in [Panel::Sizes, Panel::Layers] {
             host.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel } }).unwrap();
             let placement = host.query(json!({"type":"expansion","panel":panel,"heights":[0,420],"progress":1})).unwrap();
             assert_eq!(placement["configuration"]["width"], 380.);
-            if panel == Panel::Toolbar {
-                let layout = host.session.layout([1600., 1000.]);
-                let group = layout.groups.iter().find(|g| g.panels.contains(&panel)).unwrap();
-                let config = host.session.state().workspace.layout.panel(panel).unwrap();
-                let expected = layer_ui::toolbar_tile_layout(placement["preview"]["width"].as_f64().unwrap() as f32,
-                    (placement["preview"]["height"].as_f64().unwrap() - placement["configuration"]["y"].as_f64().unwrap()) as f32,
-                    group.axis, config.tiles(), !group.tabs_visible, config.tile_style);
-                assert_eq!(placement["tiles"], json!(expected));
-            }
             host.resize(1000, 700, 1.).unwrap();
             let resized = host.query(json!({"type":"expansion","panel":panel,"heights":[0,420],"from":placement,"progress":0})).unwrap();
             assert_eq!(resized["bounds"], placement["bounds"]);

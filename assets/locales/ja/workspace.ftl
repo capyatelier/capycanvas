@@ -440,7 +440,6 @@ workspace-auto-hide-menu = 自動的に隠す
 workspace-apply-columns-menu = すべての列に適用
 workspace-add-tools-menu = ツールを追加…
 workspace-show-tab-bar-menu = タブバーを表示
-workspace-toolbar-configuration-hint = ここにボタンを追加します。プレビューのボタンをドラッグして並べ替えます。
 workspace-panel-configuration-hint = パネルに表示する操作項目を選びます。
 workspace-configure-title = { $name }を設定
 workspace-picker-header-title = タイトルバーにツールを追加

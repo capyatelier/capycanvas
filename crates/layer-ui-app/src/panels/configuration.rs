@@ -37,19 +37,6 @@ fn paint_content(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansi
             ctx.a11y_parent = parent;
         }
     }
-    let items = view.toolbar_options.iter().map(|section| section.iter().filter_map(|item| item.action.as_ref()));
-    for (s, ((actions, options), rows)) in items.zip(&config.sections).zip(&layout.options).enumerate() {
-        for (i, ((action, option), rect)) in actions.zip(options).zip(rows).enumerate() {
-            let key = hash_key(("configure-option", s, i));
-            let state = ctx.action_state(key, option.enabled);
-            PanelConfiguration::paint_option(&mut ctx.paint, ctx.theme, *rect, option, state);
-            ctx.record(if option.selected.is_some() { ElementKind::Toggle } else { ElementKind::Button }, *rect, Some(option.label));
-            let role = if option.selected.is_some() { accesskit::Role::RadioButton } else { accesskit::Role::Button };
-            bind_panel_button(ctx, *rect, key, action.clone(), option.label, PanelButtonOptions {
-                role, enabled: option.enabled, toggled: option.selected, ..Default::default()
-            });
-        }
-    }
 }
 
 fn paint_field(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelControlView, field: ConfigurationField, label: &str, rect: Rect, cells: &[Rect]) {

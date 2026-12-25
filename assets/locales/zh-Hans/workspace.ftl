@@ -440,7 +440,6 @@ workspace-auto-hide-menu = 自动隐藏
 workspace-apply-columns-menu = 应用到所有列
 workspace-add-tools-menu = 添加工具…
 workspace-show-tab-bar-menu = 显示标签栏
-workspace-toolbar-configuration-hint = 在此添加按钮；拖动预览中的按钮可重新排序。
 workspace-panel-configuration-hint = 选择面板中显示的控件。
 workspace-configure-title = 配置{ $name }
 workspace-picker-header-title = 向标题栏添加工具

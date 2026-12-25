@@ -10,8 +10,6 @@ pub mod configuration {
     pub const MARGIN: f32 = 12.0;
     pub const GAP: f32 = 12.0;
     pub const ROW_SPACING: f32 = 6.0;
-    pub const CHECK_MARGIN: f32 = 9.0;
-    pub const BUTTON_ROW_HEIGHT: f32 = 34.0;
     pub const JOIN: f32 = 8.0;
     pub const COMMAND_GAP: f32 = 2.0;
     pub const COMMAND_COLUMNS: [usize; 2] = [2, 6];

@@ -217,6 +217,16 @@ impl MenuHighlight {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupAnchor {
+    pub rect: Rect,
+    pub side: PlacementSide,
+}
+
+impl From<Rect> for PopupAnchor {
+    fn from(rect: Rect) -> Self { Self { rect, side: PlacementSide::Bottom } }
+}
+
 #[derive(Clone, Debug)]
 pub struct PopupModel<M, A> {
     pub id: u64,
@@ -786,10 +796,11 @@ impl<M, A> PopupStack<M, A> {
         menu: M,
         title: String,
         sections: Vec<Vec<PopupItemSpec<A>>>,
-        anchor_rect: Rect,
+        anchor: impl Into<PopupAnchor>,
         style: &MenuStyle,
         input_ns: u64,
     ) -> &PopupModel<M, A> {
+        let anchor = anchor.into();
         let switched = self.menus.first().map(|root| (PopupMorph::placed(self.morph, 0, root.placement(self.viewport())).rect, self.menu_bounds()));
         self.entrance = PopupFade::enter(style.motion, self.reduced_motion, input_ns).filter(|_| switched.is_none());
         self.exit = None;
@@ -799,7 +810,8 @@ impl<M, A> PopupStack<M, A> {
         self.menu_tooltip = None;
         self.tooltip_from_menu = false;
         self.last_style = Some(*style);
-        let mut model = PopupModel::from_sections(id, menu, title, sections, anchor_rect, style, input_ns);
+        let mut model = PopupModel::from_sections(id, menu, title, sections, anchor.rect, style, input_ns);
+        model.placement_side = anchor.side;
         if switched.is_some() { model.rows_id = self.alloc_id(); }
         model.fit_viewport(self.viewport());
         let initial = model
@@ -822,21 +834,24 @@ impl<M, A> PopupStack<M, A> {
         self.menus.last().unwrap()
     }
 
-    pub fn refresh_menu(&mut self, sections: Option<Vec<Vec<PopupItemSpec<A>>>>, style: &MenuStyle) -> bool
+    pub fn refresh_menu(&mut self, sections: Option<Vec<Vec<PopupItemSpec<A>>>>, anchor: Option<PopupAnchor>, style: &MenuStyle) -> bool
     where M: Clone, A: Clone + PartialEq,
     {
         let Some(root) = self.root_menu() else { return false };
         let PopupKind::Menu { menu, title } = &root.kind else { return false };
+        let current = PopupAnchor { rect: root.anchor_rect, side: root.placement_side };
+        let anchor = anchor.map_or(current, |a| PopupAnchor { rect: normalize_anchor(a.rect), ..a });
         let sections = match sections {
             Some(sections) => sections,
-            None if self.last_style.as_ref() == Some(style) => return false,
+            None if anchor == current && self.last_style.as_ref() == Some(style) => return false,
             None => root.items.chunk_by(|a, b| a.section == b.section)
                 .map(|section| section.iter().map(|item| item.spec.clone()).collect()).collect(),
         };
         let mut fresh = PopupModel::from_sections(self.next_id, menu.clone(), title.clone(), sections,
-            root.anchor_rect, style, root.opened_input_ns);
+            anchor.rect, style, root.opened_input_ns);
+        fresh.placement_side = anchor.side;
         fresh.fit_viewport(self.viewport());
-        if fresh.items == root.items && fresh.separator_ys == root.separator_ys
+        if anchor == current && fresh.items == root.items && fresh.separator_ys == root.separator_ys
             && fresh.logical_size == root.logical_size && self.last_style.as_ref() == Some(style) {
             return false;
         }
@@ -2123,14 +2138,14 @@ mod tests {
         assert!(menu.items[0].icon.is_none());
         style.label_list = false;
         style.row_height += 11.;
-        assert!(stack.refresh_menu(None, &style));
+        assert!(stack.refresh_menu(None, None, &style));
         let menu = stack.root_menu().unwrap();
         assert_eq!((menu.id, menu.rows_id), (id, rows_id));
         assert_eq!(menu.separator_ys, [sep+11.]);
         assert_eq!(menu.items[0].rect.height, style.row_height);
         assert_eq!(menu.items[0].icon, Some(IconId::from_static("first")));
         assert_eq!(menu.items[1].action, Some(2));
-        assert!(!stack.refresh_menu(None, &style));
+        assert!(!stack.refresh_menu(None, None, &style));
     }
 
     #[test]

@@ -440,7 +440,6 @@ workspace-auto-hide-menu = Automatisch ausblenden
 workspace-apply-columns-menu = Auf alle Spalten anwenden
 workspace-add-tools-menu = Werkzeuge hinzufügen…
 workspace-show-tab-bar-menu = Registerkartenleiste anzeigen
-workspace-toolbar-configuration-hint = Hier Schaltflächen hinzufügen; in der Vorschau ziehen, um sie neu anzuordnen.
 workspace-panel-configuration-hint = Die im Bedienfeld angezeigten Steuerelemente wählen.
 workspace-configure-title = { $name } konfigurieren
 workspace-picker-header-title = Werkzeuge zur Titelleiste hinzufügen

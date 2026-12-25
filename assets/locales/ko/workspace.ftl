@@ -440,7 +440,6 @@ workspace-auto-hide-menu = 자동 숨기기
 workspace-apply-columns-menu = 모든 열에 적용
 workspace-add-tools-menu = 도구 추가…
 workspace-show-tab-bar-menu = 탭 표시줄 표시
-workspace-toolbar-configuration-hint = 여기에 버튼을 추가하세요. 미리 보기에서 버튼을 끌어 순서를 변경할 수 있습니다.
 workspace-panel-configuration-hint = 패널에 표시할 조작 항목을 선택하세요.
 workspace-configure-title = { $name } 구성
 workspace-picker-header-title = 제목 표시줄에 도구 추가
