@@ -4904,6 +4904,37 @@ mod tests {
         }
     }
 
+    fn straight_stroke(brush: &BrushSnapshot, pressure: impl Fn(f32) -> f32) -> Vec<Dab> {
+        let mut generator = DabGenerator::default();
+        generator.reset_for_stroke(StrokeId(77), brush);
+        let mut dabs = Vec::new();
+        for i in 0..=120_u32 {
+            let seconds = i as f32 / 240.;
+            generator.append(crate::test_support::point(700. * seconds, 0., pressure(seconds), i * 4_167), brush, &mut dabs);
+        }
+        generator.finish(brush, &mut dabs);
+        dabs
+    }
+
+    #[test]
+    fn sumi_landing_stamps_overlap_however_gently_the_stroke_starts() {
+        const SPLATTER_STAMPS: [usize; 2] = [3, 4];
+        const INKED_SHARE: f32 = 0.7;
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Sumi);
+        brush.stabilization.strength = 0.;
+        let along = |dab: &Dab| (dab.radii[0] * dab.rotation[0]).hypot(dab.radii[1] * dab.rotation[1]) * INKED_SHARE;
+        for ramp in [0., 0.04, 0.12] {
+            for pressure in [0.03, 0.1, 0.15, 0.2, 0.3, 0.6, 0.9] {
+                let dabs = straight_stroke(&brush, |t| if ramp > 0. { 0.01 + (pressure - 0.01) * (t / ramp).min(1.) } else { pressure });
+                let contacts: Vec<_> = dabs.iter().enumerate().skip(1).filter(|(i, _)| !SPLATTER_STAMPS.contains(i)).map(|(_, dab)| dab).take(20).collect();
+                for pair in contacts.windows(2) {
+                    let gap = pair[1].center.x - pair[0].center.x - along(pair[0]) - along(pair[1]);
+                    assert!(gap < 0., "pressure {pressure} over {ramp} s leaves {gap} px of bare paper at {}", pair[0].center.x);
+                }
+            }
+        }
+    }
+
     #[test]
     fn dry_default_strength_matches_prior_gain_and_identical_dabs() {
         use layer_core::{DefaultBrushPreset as P,StrokeTool};
