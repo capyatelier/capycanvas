@@ -161,6 +161,49 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert_eq!(parsed.manifest.brushes[1].settings.get("scatter_across"), Some(&1.0));
 }
 
+fn photoshop_round(name: &str) -> Descriptor {
+    Descriptor::new("brushPreset")
+        .with("Nm  ", txt(name))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
+}
+
+fn read_photoshop(presets: &[Descriptor]) -> ReadBrushArchive {
+    let abr = write_v6_folders(2, &[], &[], presets, &vec![vec![]; presets.len()], true).unwrap();
+    read_abr(&abr, "one.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap()
+}
+
+#[test]
+fn photoshop_controls_reach_the_pen_input_they_name_and_come_back_from_an_export() {
+    let preset = |control| photoshop_round("Controlled")
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("angleDynamics", brvr(control, 0.0, 0.0))
+        .with("roundnessDynamics", brvr(control, 0.0, 0.0))
+        .with("useScatter", Value::Boolean(true))
+        .with("scatterDynamics", brvr(control, 40.0, 0.0));
+    let unsupported = [BrushImportNote::AbrUnsupportedDynamics];
+    for (control, follow, twist, notes) in [
+        (4, 0.0, false, &unsupported[..]),
+        (5, 4.0, false, &unsupported),
+        (6, 1.0, false, &unsupported),
+        (7, 0.0, false, &unsupported),
+        (8, 3.0, true, &[]),
+    ] {
+        let read = read_photoshop(&[preset(control)]);
+        let brush = &read.manifest.brushes[0];
+        assert_eq!(brush.settings["angle_follow"], follow, "control {control}");
+        assert_eq!(brush.settings.contains_key("roundness@twist"), twist, "control {control}");
+        assert_eq!(brush.settings.contains_key("scatter_across@twist"), twist, "control {control}");
+        assert!(!brush.settings.contains_key("angle@twist"), "control {control}");
+        assert_eq!(read.notes, notes, "control {control}");
+        if follow != 0.0 {
+            let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+            let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+            assert_eq!(again.manifest.brushes[0].settings.get("angle_follow"), Some(&follow), "control {control}");
+            assert_eq!(again.manifest.brushes[0].settings.contains_key("roundness@twist"), twist, "control {control}");
+        }
+    }
+}
+
 #[test]
 fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reader() {
     let tip_px = vec![220u8; 16 * 16];
@@ -2825,18 +2868,15 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
         mode: 1, width: 8, height: 8, name: "Paper".into(), id: "pat-paper".into(), palette: None, depth: 8,
         channels: vec![vec![128; 64]], alpha: None,
     };
-    let round = |name: &str| Descriptor::new("brushPreset")
-        .with("Nm  ", txt(name))
-        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))));
-    let photoshop_fade = round("Fade")
+    let photoshop_fade = photoshop_round("Fade")
         .with("useTipDynamics", Value::Boolean(true))
         .with("szVr", Value::Descriptor(Descriptor::new("brVr").with("bVTy", Value::Integer(1)).with("fStp", Value::Integer(40)).with("Mnm ", unit_f(b"#Prc", 0.0))))
         .with("useTexture", Value::Boolean(true))
         .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("pat-paper"))))
         .with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("smoothing", Value::Boolean(false)).with("smoothingValue", unit_f(b"#Prc", 60.0))));
-    let photoshop_smooth = round("Smooth")
+    let photoshop_smooth = photoshop_round("Smooth")
         .with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("smoothing", Value::Boolean(true)).with("smoothingValue", unit_f(b"#Prc", 60.0))));
-    let abr = write_v6_folders(2, &[], &[pat], &[photoshop_fade, photoshop_smooth, round("Bare")], &[vec![], vec![], vec![]], true).unwrap();
+    let abr = write_v6_folders(2, &[], &[pat], &[photoshop_fade, photoshop_smooth, photoshop_round("Bare")], &[vec![], vec![], vec![]], true).unwrap();
     let parsed = read_abr(&abr, "fade.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
     let [faded, smooth, bare] = &parsed.manifest.brushes[..] else { panic!("three brushes expected") };
     assert_eq!(faded.settings.get("fade_steps"), Some(&40.0));

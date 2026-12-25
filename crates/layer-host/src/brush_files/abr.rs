@@ -260,7 +260,7 @@ fn apply_control(settings: &mut BTreeMap<String, f32>, base: &str, ctrl: i32, am
         }
         2 => { settings.insert(format!("{base}@pressure"), amount); }
         3 => { settings.insert(format!("{base}@tilt"), amount); }
-        4 => { settings.insert(format!("{base}@twist"), amount); }
+        8 => { settings.insert(format!("{base}@twist"), amount); }
         _ => push_note(notes, BrushImportNote::AbrUnsupportedDynamics),
     }
 }
@@ -387,10 +387,9 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 let (ac, aj, _, af) = dynamic_spec(desc_obj(preset, "angleDynamics"));
                 match ac {
                     0 => {}
+                    5 => { settings.insert("angle_follow".into(), 4.0); }
                     6 => { settings.insert("angle_follow".into(), 1.0); }
-                    7 => { settings.insert("angle_follow".into(), 4.0); }
-                    4 => { settings.insert("angle_follow".into(), 2.0); }
-                    5 => { settings.insert("angle_follow".into(), 3.0); }
+                    8 => { settings.insert("angle_follow".into(), 3.0); }
                     c => apply_control(&mut settings, "angle", c, 1.0, af, &mut notes),
                 }
                 if aj > 0.0 { settings.insert("rotation_jitter".into(), aj); }
@@ -405,7 +404,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 let (sc, amt, _, sf) = dynamic_spec(desc_obj(preset, "scatterDynamics"));
                 let reach = (amt * 5.0).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS);
                 if reach > 0.0 {
-                    let controlled = matches!(sc, 1..=4);
+                    let controlled = matches!(sc, 1 | 2 | 3 | 8);
                     if sc != 0 && !controlled { push_note(&mut notes, BrushImportNote::AbrUnsupportedDynamics); }
                     let dynamic = if controlled { (reach / SCATTER_DYNAMIC_DIAMETERS).min(1.0) } else { 0.0 };
                     let fixed = reach - dynamic * SCATTER_DYNAMIC_DIAMETERS;
@@ -616,7 +615,7 @@ fn mapping_for(brush: &BrushSnapshot, target: BrushTarget) -> (i32, f32, f32) {
             BrushSensor::Pressure if ctrl == 0 => { ctrl = 2; min = 1.0 - amt; }
             BrushSensor::TiltMagnitude if ctrl == 0 => { ctrl = 3; min = 1.0 - amt; }
             BrushSensor::FadeSteps if ctrl == 0 => { ctrl = 1; min = 1.0 - amt; }
-            BrushSensor::Twist if ctrl == 0 => { ctrl = 4; min = 1.0 - amt; }
+            BrushSensor::Twist if ctrl == 0 => { ctrl = 8; min = 1.0 - amt; }
             BrushSensor::Random => { jitter = jitter.max(amt); }
             _ => {}
         }
@@ -696,9 +695,9 @@ pub fn export_abr(
         let (op_c, op_j, op_min) = mapping_for(&snap, BrushTarget::Opacity);
         let (fl_c, fl_j, fl_min) = mapping_for(&snap, BrushTarget::Flow);
         let (rd_c, rd_j, rd_min) = mapping_for(&snap, BrushTarget::Aspect);
-        let ang_c = if snap.shape.follow_twist > 0.5 { 5 }
-            else if snap.shape.follow_tilt > 0.5 { 4 }
-            else if snap.shape.follow_direction > 0.5 && snap.shape.initial_direction { 7 }
+        let ang_c = if snap.shape.follow_twist > 0.5 { 8 }
+            else if snap.shape.follow_tilt > 0.5 { 3 }
+            else if snap.shape.follow_direction > 0.5 && snap.shape.initial_direction { 5 }
             else if snap.shape.follow_direction > 0.5 { 6 }
             else { 0 };
         let use_tip_dyn = sz_c != 0 || snap.shape.size_jitter > 0.0 || ang_c != 0 || snap.shape.rotation_jitter > 0.0
