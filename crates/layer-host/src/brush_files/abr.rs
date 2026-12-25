@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicBool;
 const FULL_SCATTER_DIAMETERS: f32 = 0.5;
 const MAX_ABR_SCATTER: f32 = 10.0;
 const JITTER_ALONE_REACH: f32 = 0.75;
+const FULL_ANGLE_JITTER_TURN: f32 = 0.5;
 
 fn desc_obj<'a>(d: &'a Descriptor, key: &str) -> Option<&'a Descriptor> {
     match d.get(key)? {
@@ -427,7 +428,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 let min_diam = desc_pct(preset, "minimumDiameter").unwrap_or(0.0).clamp(0.0, 1.0);
                 let (sc, sj, _, sf) = dynamic_spec(desc_obj(preset, "szVr"));
                 apply_control(&mut settings, &mut fades, "size", sc, 1.0 - min_diam, sf, &mut notes);
-                if sj > 0.0 { settings.insert("size_jitter".into(), sj); }
+                if sj > 0.0 { settings.insert("size@random".into(), sj.min(1.0 - min_diam)); }
                 let (ac, aj, _, af) = dynamic_spec(desc_obj(preset, "angleDynamics"));
                 match ac {
                     0 => {}
@@ -436,7 +437,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     8 => { settings.insert("angle_follow".into(), 3.0); }
                     c => apply_control(&mut settings, &mut fades, "angle", c, 1.0, af, &mut notes),
                 }
-                if aj > 0.0 { settings.insert("rotation_jitter".into(), aj); }
+                if aj > 0.0 { settings.insert("rotation_jitter".into(), aj * FULL_ANGLE_JITTER_TURN); }
                 let min_rnd = desc_pct(preset, "minimumRoundness").unwrap_or(0.0).clamp(0.0, 1.0);
                 let (rc, rj, _, rf) = dynamic_spec(desc_obj(preset, "roundnessDynamics"));
                 apply_control(&mut settings, &mut fades, "roundness", rc, 1.0 - min_rnd, rf, &mut notes);
@@ -760,7 +761,9 @@ pub fn export_abr(
                 .with("Spcn", abr_pct(snap.spacing.clamp(0.01, 10.0)))
                 .with("Intr", Value::Boolean(true))
         };
-        let (sz_c, _, sz_min) = mapping_for(&snap, BrushTarget::Diameter);
+        let (sz_c, sz_j, sz_min) = mapping_for(&snap, BrushTarget::Diameter);
+        let size_jitter = sz_j.max(snap.shape.size_jitter);
+        let angle_jitter = (snap.shape.rotation_jitter / FULL_ANGLE_JITTER_TURN).min(1.0);
         let (op_c, op_j, op_min) = mapping_for(&snap, BrushTarget::Opacity);
         let (fl_c, fl_j, fl_min) = mapping_for(&snap, BrushTarget::Flow);
         let (rd_c, rd_j, rd_min) = mapping_for(&snap, BrushTarget::Aspect);
@@ -769,7 +772,7 @@ pub fn export_abr(
             else if snap.shape.follow_direction > 0.5 && snap.shape.initial_direction { 5 }
             else if snap.shape.follow_direction > 0.5 { 6 }
             else { 0 };
-        let use_tip_dyn = sz_c != 0 || snap.shape.size_jitter > 0.0 || ang_c != 0 || snap.shape.rotation_jitter > 0.0
+        let use_tip_dyn = sz_c != 0 || size_jitter > 0.0 || ang_c != 0 || angle_jitter > 0.0
             || rd_c != 0 || rd_j > 0.0 || snap.shape.flip_x_probability > 0.0 || snap.shape.flip_y_probability > 0.0;
         let use_paint_dyn = op_c != 0 || op_j > 0.0 || fl_c != 0 || fl_j > 0.0;
         let reach = |jitter: f32, target| jitter + snap.target_range(target).1.max(0.0);
@@ -786,8 +789,8 @@ pub fn export_abr(
         if use_tip_dyn {
             preset = preset
                 .with("minimumDiameter", abr_pct(sz_min))
-                .with("szVr", brvr(sz_c, snap.shape.size_jitter, sz_min, snap.path.fade_steps))
-                .with("angleDynamics", brvr(ang_c, snap.shape.rotation_jitter, 0.0, snap.path.fade_steps))
+                .with("szVr", brvr(sz_c, size_jitter, sz_min, snap.path.fade_steps))
+                .with("angleDynamics", brvr(ang_c, angle_jitter, 0.0, snap.path.fade_steps))
                 .with("minimumRoundness", abr_pct(rd_min))
                 .with("roundnessDynamics", brvr(rd_c, rd_j, rd_min, snap.path.fade_steps))
                 .with("flipX", Value::Boolean(snap.shape.flip_x_probability > 0.0))

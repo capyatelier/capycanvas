@@ -348,6 +348,27 @@ fn photoshop_scatter_reaches_half_a_tip_width_per_hundred_percent_up_to_its_thou
 }
 
 #[test]
+fn photoshop_jitter_only_shrinks_the_tip_and_turns_it_half_way_round_at_most() {
+    let jittered = |size, angle, least| photoshop_round("Jittered")
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("minimumDiameter", unit_f(b"#Prc", least))
+        .with("szVr", brvr(0, size, least))
+        .with("angleDynamics", brvr(0, angle, 0.0));
+    let read = read_photoshop(&[jittered(40.0, 25.0, 10.0), jittered(90.0, 100.0, 30.0)]);
+    let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    for manifest in [&read.manifest, &again.manifest] {
+        for (brush, (least, turn)) in manifest.brushes.iter().zip([(0.6, 0.125), (0.3, 0.5)]) {
+            let brush = brush.to_snapshot().unwrap();
+            let random = brush.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter && m.sensor == layer_core::BrushSensor::Random).unwrap();
+            let size = [0.0, 1.0].map(|at| random.output_bias + random.output_scale * random.curve.sample(at));
+            assert!((size[0] - least).abs() < 1e-5 && (size[1] - 1.0).abs() < 1e-5, "{size:?}");
+            assert_eq!((brush.shape.size_jitter, brush.shape.rotation_jitter), (0.0, turn));
+        }
+    }
+}
+
+#[test]
 fn photoshop_roundness_flattens_the_tip_inside_its_own_size() {
     let shaped = |control, jitter, least| photoshop_round("Flat")
         .with("useTipDynamics", Value::Boolean(true))
