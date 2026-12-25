@@ -64,7 +64,9 @@ impl Tier {
         let (used, mut refused) = (self.used(), false);
         self.refusals.lock().unwrap().retain_mut(|(ahead, at)| {
             let Some(ahead) = ahead.upgrade() else { return false; };
-            if *at != u64::MAX { ahead.store(at.saturating_sub(used), SeqCst); *at = u64::MAX; refused = true; }
+            refused |= *at != u64::MAX;
+            ahead.store(if *at == u64::MAX { 0 } else { at.saturating_sub(used) }, SeqCst);
+            *at = u64::MAX;
             true
         });
         if refused { self.release_edge(); }
@@ -84,14 +86,16 @@ impl Tier {
         self.lineage().fold(ledgers, |stamp, tier| stamp.wrapping_add(tier.released.load(SeqCst)))
     }
     fn refusal(self: &Arc<Self>, class: Class, bytes: u64, ledger: Option<layer_core::MemoryOwner>, seen: u64) -> Blocked {
-        let (start, used) = (self.frame.load(SeqCst), self.used());
+        let root = self.root();
+        let (start, used) = (root.frame.load(SeqCst), root.used());
         let ahead = Arc::new(AtomicU64::new(if start == u64::MAX { 0 } else { used.saturating_sub(start) }));
-        if start != u64::MAX { self.refusals.lock().unwrap().push((Arc::downgrade(&ahead), used)); }
+        if start != u64::MAX { root.refusals.lock().unwrap().push((Arc::downgrade(&ahead), used)); }
         Blocked { tier: self.clone(), class, bytes, ahead, ledger, with: None, batch: None, external: false, seen }
     }
     pub(crate) fn is_root(&self) -> bool { self.parent.is_none() }
     pub(crate) fn limit(&self) -> u64 { let limit = self.limit.load(SeqCst); self.ledger.as_ref().map_or(limit, |ledger| limit.min(ledger.published_gpu_working_limit())) }
-    fn root_ledger(&self) -> Option<&layer_core::MemoryRoom> { self.parent.as_ref().map_or(self.ledger.as_ref(), |parent| parent.root_ledger()) }
+    fn root(&self) -> &Self { self.parent.as_ref().map_or(self, |parent| parent.root()) }
+    fn root_ledger(&self) -> Option<&layer_core::MemoryRoom> { self.root().ledger.as_ref() }
     pub(crate) fn floor(&self) -> u64 { self.floor.load(SeqCst) }
     pub(crate) fn set_floor(&self, floor: u64) { if self.floor.swap(floor, SeqCst) > floor { self.release_edge(); } }
     pub(crate) fn set_limit(&self, limit: u64, floor: u64) {

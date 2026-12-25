@@ -115,6 +115,57 @@ fn a_refusal_behind_entries_its_own_frame_used_wakes_and_fits_once_the_frame_end
 }
 
 #[test]
+fn a_sub_tiers_ledger_refusal_wakes_and_fits_once_the_frame_that_filled_the_room_ends() {
+    use layer_core::{DeviceMemoryFacts, MemoryBudget, MemoryClass, MemoryFacts, MemoryOwnerKind, MemoryReport};
+    let (edge, owner) = crate::device_poll::windowless();
+    let budget = MemoryBudget::with_facts(MemoryFacts { override_bytes: Some(1 << 30), ..Default::default() });
+    let device = budget.register_device(DeviceMemoryFacts { budget_bytes: Some(10 << 20), ..Default::default() });
+    let ledger = budget.register_owner(MemoryOwnerKind::Scene, MemoryClass::Visible, Some(device));
+    let display = Tier::limited_by(ledger.clone());
+    let objects = Tier::within(&display);
+    let _entry = display.charge(6 << 20);
+    ledger.report(MemoryReport { gpu_bytes: display.used(), ..Default::default() });
+    let lease = display.heap().lease(&Arc::default());
+    lease.offer(6 << 20, 1);
+    display.begin_frame();
+    lease.stamp(Class::Fallback);
+    let blocked = objects.admit_working(&ledger, display.used() + (4 << 20), Class::Fallback, 4 << 20).expect_err("the frame's own entry fills the ledger's room");
+    assert!(!blocked.fits(), "the frame still uses the entry");
+    let (send, woken) = mpsc::channel();
+    edge.on_release(&blocked, &(Arc::new(move || { let _ = send.send(()); }) as crate::residency::Wake));
+    display.heap().begin_frame();
+    display.end_frame();
+    woken.recv_timeout(Duration::from_secs(1)).expect("the frame's end wakes the unit its sub-tier refused");
+    assert_eq!(crate::frame_demand::Turn::parked(&blocked), crate::frame_demand::Turn::Enter(crate::frame_demand::Allowance::Fresh), "the unit may evict an entry no frame uses any longer");
+    drop(owner);
+}
+
+#[test]
+fn a_refusals_claim_of_its_frames_transient_storage_lasts_one_further_frame() {
+    let display = Arc::new(Tier::default());
+    display.set_limit(160, 0);
+    let _entry = display.charge(100);
+    let lease = display.heap().lease(&Arc::default());
+    lease.offer(40, 1);
+    let frame = |work: &dyn Fn()| {
+        display.begin_frame();
+        lease.stamp(Class::Visible);
+        work();
+        display.heap().begin_frame();
+        display.end_frame();
+    };
+    let refused = std::cell::RefCell::new(None);
+    frame(&|| {
+        let _transient = display.charge(50);
+        *refused.borrow_mut() = display.admit(Class::Fallback, 20).err();
+    });
+    let refused = refused.take().expect("the frame's transient storage takes the unit's room");
+    assert_eq!(refused.room(), Some(Room::Evictable), "beside the same transient storage the unit fits only by evicting the entry");
+    frame(&|| assert!(!refused.fits(), "this frame may still need its transient storage and uses the entry"));
+    frame(&|| assert_eq!(refused.room(), Some(Room::Free), "a frame without that storage leaves the unit its room"));
+}
+
+#[test]
 fn a_capacity_refusal_wakes_once_on_release_without_polling() {
     let (edge, owner) = crate::device_poll::windowless();
     let tier = tier(8, 0);
