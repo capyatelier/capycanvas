@@ -1,0 +1,2449 @@
+{
+  "16777216": {
+    "saved": {},
+    "unsaved": {}
+  },
+  "16777217": {
+    "saved": {
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.03878737986087799,
+              0.08911000192165375,
+              0.14495591819286346,
+              0.20472103357315063,
+              0.267580509185791,
+              0.33302128314971924,
+              0.40068966150283813,
+              0.4703254699707031,
+              0.5417282581329346,
+              0.6147386431694031,
+              0.6892260909080505,
+              0.7650820016860962,
+              0.8422141075134277,
+              0.9205431342124939,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.009999999776482582,
+          "output_scale": 0.9900000095367432,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.6000000238418579,
+          "output_scale": 0.4000000059604645,
+          "sensor": "Pressure",
+          "target": "Flow"
+        }
+      ]
+    },
+    "unsaved": {
+      "/diameter": 90.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.03878737986087799,
+              0.08911000192165375,
+              0.14495591819286346,
+              0.20472103357315063,
+              0.267580509185791,
+              0.33302128314971924,
+              0.40068966150283813,
+              0.4703254699707031,
+              0.5417282581329346,
+              0.6147386431694031,
+              0.6892260909080505,
+              0.7650820016860962,
+              0.8422141075134277,
+              0.9205431342124939,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.009999999776482582,
+          "output_scale": 0.9900000095367432,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.6000000238418579,
+          "output_scale": 0.4000000059604645,
+          "sensor": "Pressure",
+          "target": "Flow"
+        }
+      ],
+      "/opacity": 0.5
+    }
+  },
+  "16777218": {
+    "saved": {
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418",
+      "/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    },
+    "unsaved": {
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418",
+      "/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    }
+  },
+  "16777219": {
+    "saved": {
+      "/tip/Masks/assets": [
+        "tip://91e552c6ce86506f312c08c7ddabecdd8fcdadcf339e5c1eb6debe9d2f67c9c4",
+        "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      ]
+    },
+    "unsaved": {
+      "/grain": null,
+      "/tip/Masks/assets": [
+        "tip://91e552c6ce86506f312c08c7ddabecdd8fcdadcf339e5c1eb6debe9d2f67c9c4",
+        "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      ]
+    }
+  },
+  "16777220": {
+    "saved": {
+      "/grain/texture": "paper://burlap",
+      "/tip": {
+        "Mask": "builtin:brush-tip/dry-ink-sweep-v1"
+      }
+    },
+    "unsaved": {
+      "/grain/texture": "paper://burlap",
+      "/tip": {
+        "Mask": "builtin:brush-tip/dry-ink-sweep-v1"
+      }
+    }
+  },
+  "16777221": {
+    "saved": {
+      "/spacing": 0.30000001192092896
+    },
+    "unsaved": {
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418",
+      "/spacing": 0.30000001192092896,
+      "/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    }
+  },
+  "16777222": {
+    "saved": {
+      "/grain/texture": null,
+      "/tip": "AnalyticEllipse"
+    },
+    "unsaved": {
+      "/grain/texture": null,
+      "/tip": "AnalyticEllipse"
+    }
+  },
+  "16777223": {
+    "saved": {
+      "/color_dynamics/secondary_color_rgba_linear/0": 0.9570863246917725,
+      "/color_dynamics/secondary_color_rgba_linear/1": 0.0013808922376483679,
+      "/color_dynamics/secondary_color_rgba_linear/2": -0.007058274000883102,
+      "/color_dynamics/secondary_color_source": "brush"
+    },
+    "unsaved": {
+      "/color_dynamics/secondary_color_rgba_linear/0": 0.9570863246917725,
+      "/color_dynamics/secondary_color_rgba_linear/1": 0.0013808922376483679,
+      "/color_dynamics/secondary_color_rgba_linear/2": -0.007058274000883102,
+      "/color_dynamics/secondary_color_source": "brush"
+    }
+  },
+  "16777224": {
+    "saved": {
+      "/mappings/0/curve/samples/0": 0.10000000149011612,
+      "/mappings/0/curve/samples/1": 0.20861461758613586,
+      "/mappings/0/curve/samples/10": 0.8083363771438599,
+      "/mappings/0/curve/samples/11": 0.8266690969467163,
+      "/mappings/0/curve/samples/12": 0.8438349366188049,
+      "/mappings/0/curve/samples/13": 0.8610008358955383,
+      "/mappings/0/curve/samples/14": 0.8793335556983948,
+      "/mappings/0/curve/samples/15": 0.8999999761581421,
+      "/mappings/0/curve/samples/2": 0.32756680250167847,
+      "/mappings/0/curve/samples/3": 0.4465189576148987,
+      "/mappings/0/curve/samples/4": 0.5551336407661438,
+      "/mappings/0/curve/samples/5": 0.6430731415748596,
+      "/mappings/0/curve/samples/6": 0.699999988079071,
+      "/mappings/0/curve/samples/7": 0.7346686124801636,
+      "/mappings/0/curve/samples/8": 0.7635029554367065,
+      "/mappings/0/curve/samples/9": 0.7876699566841125
+    },
+    "unsaved": {
+      "/mappings/0/curve/samples/0": 0.10000000149011612,
+      "/mappings/0/curve/samples/1": 0.20861461758613586,
+      "/mappings/0/curve/samples/10": 0.8083363771438599,
+      "/mappings/0/curve/samples/11": 0.8266690969467163,
+      "/mappings/0/curve/samples/12": 0.8438349366188049,
+      "/mappings/0/curve/samples/13": 0.8610008358955383,
+      "/mappings/0/curve/samples/14": 0.8793335556983948,
+      "/mappings/0/curve/samples/15": 0.8999999761581421,
+      "/mappings/0/curve/samples/2": 0.32756680250167847,
+      "/mappings/0/curve/samples/3": 0.4465189576148987,
+      "/mappings/0/curve/samples/4": 0.5551336407661438,
+      "/mappings/0/curve/samples/5": 0.6430731415748596,
+      "/mappings/0/curve/samples/6": 0.699999988079071,
+      "/mappings/0/curve/samples/7": 0.7346686124801636,
+      "/mappings/0/curve/samples/8": 0.7635029554367065,
+      "/mappings/0/curve/samples/9": 0.7876699566841125
+    }
+  },
+  "16777225": {
+    "saved": {
+      "/contact": {
+        "depletion": 0.0,
+        "dry": null,
+        "edge_roughness": 0.20000000298023224,
+        "edge_scale": 24.0,
+        "fiber_strength": 0.25,
+        "fibers": 14.0,
+        "hair_drag": 1.0,
+        "linear_edge": false,
+        "paper": 0.0,
+        "pressure_gain": 0.6499999761581421,
+        "ridge": 1.0
+      },
+      "/execution": "Watercolor",
+      "/grain": null,
+      "/rendering/accumulation": "Uniform",
+      "/taper/mode": "Off",
+      "/transport": {
+        "capacity": 1.7999999523162842,
+        "pull_scale": 1.0,
+        "water_load": 0.800000011920929
+      },
+      "/wet_mix/amount_of_paint": 0.3535533845424652,
+      "/wet_mix/attack": 0.8199999928474426,
+      "/wet_mix/pull": 0.2222222238779068
+    },
+    "unsaved": {
+      "/contact": {
+        "depletion": 0.0,
+        "dry": null,
+        "edge_roughness": 0.20000000298023224,
+        "edge_scale": 24.0,
+        "fiber_strength": 0.25,
+        "fibers": 14.0,
+        "hair_drag": 1.0,
+        "linear_edge": false,
+        "paper": 0.0,
+        "pressure_gain": 0.6499999761581421,
+        "ridge": 1.0
+      },
+      "/execution": "Watercolor",
+      "/grain": null,
+      "/rendering/accumulation": "Uniform",
+      "/taper/mode": "Off",
+      "/transport": {
+        "capacity": 1.7999999523162842,
+        "pull_scale": 1.0,
+        "water_load": 0.800000011920929
+      },
+      "/wet_mix/amount_of_paint": 0.3535533845424652,
+      "/wet_mix/attack": 0.8199999928474426,
+      "/wet_mix/pull": 0.2222222238779068
+    }
+  },
+  "16777226": {
+    "saved": {
+      "/contact/dry": null,
+      "/contact/paper": 0.0,
+      "/contact/pressure_gain": 0.6499999761581421,
+      "/grain": null,
+      "/rendering/accumulation": "Uniform",
+      "/spacing": 0.18000000715255737
+    },
+    "unsaved": {
+      "/contact/dry": null,
+      "/contact/paper": 0.0,
+      "/contact/pressure_gain": 0.6499999761581421,
+      "/diameter": 44.0,
+      "/grain": null,
+      "/rendering/accumulation": "Uniform",
+      "/spacing": 0.18000000715255737
+    }
+  },
+  "16777227": {
+    "saved": {
+      "/spacing": 0.20000000298023224
+    },
+    "unsaved": {
+      "/contact": {
+        "depletion": 0.0,
+        "dry": {
+          "corner": 0.0,
+          "loading": 0.6499999761581421,
+          "poses": [
+            {
+              "radii": [
+                0.6499999761581421,
+                0.6499999761581421
+              ],
+              "relief": [
+                0.0,
+                0.550000011920929,
+                0.0
+              ]
+            },
+            {
+              "radii": [
+                1.0,
+                0.6499999761581421
+              ],
+              "relief": [
+                0.0,
+                0.33000001311302185,
+                0.25
+              ]
+            },
+            {
+              "radii": [
+                4.800000190734863,
+                1.2000000476837158
+              ],
+              "relief": [
+                0.029999999329447746,
+                0.1599999964237213,
+                0.4300000071525574
+              ]
+            }
+          ],
+          "relief_offset": 0.0,
+          "softness": 0.14000000059604645
+        },
+        "edge_roughness": 0.0,
+        "edge_scale": 2.0,
+        "fiber_strength": 0.0,
+        "fibers": 24.0,
+        "hair_drag": 1.0,
+        "linear_edge": false,
+        "paper": 0.550000011920929,
+        "pressure_gain": 1.0,
+        "ridge": 1.0
+      },
+      "/hardness": 1.0,
+      "/path/jitter_across": 0.0,
+      "/rendering/accumulation": "Flow",
+      "/rendering/alpha_threshold": 0.0,
+      "/second_tip": null,
+      "/shape/flip_x_probability": 0.0,
+      "/shape/rotation_jitter": 0.0,
+      "/shape/size_jitter": 0.0,
+      "/spacing": 0.11999999731779099,
+      "/tip": "AnalyticEllipse",
+      "/wet_mix/attack": 1.0,
+      "/wet_mix/blur": 0.0,
+      "/wet_mix/charge_depletion": 0.0,
+      "/wet_mix/mix_space": "LinearRgb",
+      "/wet_mix/pull": 0.0
+    }
+  },
+  "16777228": {
+    "saved": {
+      "/wet_mix/attack": 0.5,
+      "/wet_mix/pull": 0.0
+    },
+    "unsaved": {
+      "/wet_mix/attack": 0.5,
+      "/wet_mix/pull": 0.6000000238418579
+    }
+  },
+  "16777229": {
+    "saved": {
+      "/mappings/0/output_bias": 0.5,
+      "/mappings/0/output_scale": 0.5,
+      "/path/falloff_distance": 4.0
+    },
+    "unsaved": {
+      "/mappings/0/output_bias": 0.5,
+      "/mappings/0/output_scale": 0.5,
+      "/path/falloff_distance": 9.0
+    }
+  },
+  "16777230": {
+    "saved": {
+      "/hardness": 0.20000000298023224
+    },
+    "unsaved": {
+      "/hardness": 0.20000000298023224
+    }
+  },
+  "16777231": {
+    "saved": {
+      "/spacing": 0.10000000149011612
+    },
+    "unsaved": {
+      "/spacing": 0.10000000149011612
+    }
+  },
+  "16777232": {
+    "saved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.399999976158142,
+        "spacing": 0.30000001192092896,
+        "strength": 0.699999988079071,
+        "tip": {
+          "Mask": "builtin:brush-tip/dry-ink-sweep-v1"
+        }
+      }
+    },
+    "unsaved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.399999976158142,
+        "spacing": 0.30000001192092896,
+        "strength": 0.699999988079071,
+        "tip": {
+          "Mask": "builtin:brush-tip/dry-ink-sweep-v1"
+        }
+      }
+    }
+  },
+  "16777233": {
+    "saved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "LinearHeight",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.5,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 1.0,
+        "tip": {
+          "Masks": {
+            "assets": [
+              "tip://91e552c6ce86506f312c08c7ddabecdd8fcdadcf339e5c1eb6debe9d2f67c9c4",
+              "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+            ],
+            "order": "random"
+          }
+        }
+      }
+    },
+    "unsaved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "LinearHeight",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.5,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 0.4000000059604645,
+        "tip": {
+          "Masks": {
+            "assets": [
+              "tip://91e552c6ce86506f312c08c7ddabecdd8fcdadcf339e5c1eb6debe9d2f67c9c4",
+              "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+            ],
+            "order": "random"
+          }
+        }
+      }
+    }
+  },
+  "16777234": {
+    "saved": {
+      "/color_dynamics/secondary_color_rgba_linear/0": 0.9570863246917725,
+      "/color_dynamics/secondary_color_rgba_linear/1": 0.0013808922376483679,
+      "/color_dynamics/secondary_color_rgba_linear/2": -0.007058274000883102,
+      "/second_tip/mode": "Color",
+      "/second_tip/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    },
+    "unsaved": {
+      "/color_dynamics/secondary_color_rgba_linear/0": 0.9570863246917725,
+      "/color_dynamics/secondary_color_rgba_linear/1": 0.0013808922376483679,
+      "/color_dynamics/secondary_color_rgba_linear/2": -0.007058274000883102,
+      "/second_tip/mode": "Color",
+      "/second_tip/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    }
+  },
+  "16777235": {
+    "saved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 0.0,
+        "tip": {
+          "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+        }
+      }
+    },
+    "unsaved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 0.0,
+        "tip": {
+          "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+        }
+      }
+    }
+  },
+  "16777236": {
+    "saved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 0.0,
+        "tip": {
+          "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+        }
+      }
+    },
+    "unsaved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 0.800000011920929,
+        "tip": {
+          "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+        }
+      }
+    }
+  },
+  "16777237": {
+    "saved": {},
+    "unsaved": {
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 1.0,
+        "tip": {
+          "Masks": {
+            "assets": [
+              "tip://91e552c6ce86506f312c08c7ddabecdd8fcdadcf339e5c1eb6debe9d2f67c9c4",
+              "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+            ],
+            "order": "random"
+          }
+        }
+      }
+    }
+  },
+  "16777238": {
+    "saved": {
+      "/second_tip/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    },
+    "unsaved": {
+      "/second_tip/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    }
+  },
+  "16777239": {
+    "saved": {
+      "/mappings/0/curve/samples/0": 0.10000000149011612,
+      "/mappings/0/curve/samples/1": 0.20861461758613586,
+      "/mappings/0/curve/samples/10": 0.8083363771438599,
+      "/mappings/0/curve/samples/11": 0.8266690969467163,
+      "/mappings/0/curve/samples/12": 0.8438349366188049,
+      "/mappings/0/curve/samples/13": 0.8610008358955383,
+      "/mappings/0/curve/samples/14": 0.8793335556983948,
+      "/mappings/0/curve/samples/15": 0.8999999761581421,
+      "/mappings/0/curve/samples/2": 0.32756680250167847,
+      "/mappings/0/curve/samples/3": 0.4465189576148987,
+      "/mappings/0/curve/samples/4": 0.5551336407661438,
+      "/mappings/0/curve/samples/5": 0.6430731415748596,
+      "/mappings/0/curve/samples/6": 0.699999988079071,
+      "/mappings/0/curve/samples/7": 0.7346686124801636,
+      "/mappings/0/curve/samples/8": 0.7635029554367065,
+      "/mappings/0/curve/samples/9": 0.7876699566841125,
+      "/mappings/0/output_bias": 0.19999998807907104,
+      "/mappings/0/output_scale": 0.800000011920929
+    },
+    "unsaved": {
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.10000000149011612,
+              0.20861461758613586,
+              0.32756680250167847,
+              0.4465189576148987,
+              0.5551336407661438,
+              0.6430731415748596,
+              0.699999988079071,
+              0.7346686124801636,
+              0.7635029554367065,
+              0.7876699566841125,
+              0.8083363771438599,
+              0.8266690969467163,
+              0.8438349366188049,
+              0.8610008358955383,
+              0.8793335556983948,
+              0.8999999761581421
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.19999998807907104,
+          "output_scale": 0.800000011920929,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.10000000149011612,
+              0.20861461758613586,
+              0.32756680250167847,
+              0.4465189576148987,
+              0.5551336407661438,
+              0.6430731415748596,
+              0.699999988079071,
+              0.7346686124801636,
+              0.7635029554367065,
+              0.7876699566841125,
+              0.8083363771438599,
+              0.8266690969467163,
+              0.8438349366188049,
+              0.8610008358955383,
+              0.8793335556983948,
+              0.8999999761581421
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.5,
+          "output_scale": 0.5,
+          "sensor": "Pressure",
+          "target": "Flow"
+        }
+      ]
+    }
+  },
+  "16777240": {
+    "saved": {
+      "/bounds/maximum_size": 208.81919860839844,
+      "/bounds/minimum_size": 1.0,
+      "/options": {
+        "axis_jitter": [
+          0.20000000298023224,
+          0.30000001192092896
+        ],
+        "bleed": [
+          0.20000000298023224,
+          0.30000001192092896
+        ],
+        "burnt_edge_blend": "Overlay",
+        "motion": [
+          0.25,
+          0.5,
+          0.15000000596046448
+        ],
+        "pen_taper": [
+          0.10000000149011612,
+          0.20000000298023224,
+          0.30000001192092896,
+          0.4000000059604645,
+          0.5
+        ],
+        "run_out": 0.4000000059604645,
+        "screen_size": true,
+        "sharp_grain": true,
+        "spacing_caps_size": true,
+        "taper_clock": "timed"
+      },
+      "/spacing": 0.15000000596046448
+    },
+    "unsaved": {
+      "/bounds/maximum_size": 208.81919860839844,
+      "/bounds/minimum_size": 1.0,
+      "/options": {
+        "axis_jitter": [
+          0.20000000298023224,
+          0.30000001192092896
+        ],
+        "bleed": [
+          0.20000000298023224,
+          0.30000001192092896
+        ],
+        "burnt_edge_blend": "Overlay",
+        "motion": [
+          0.25,
+          0.5,
+          0.15000000596046448
+        ],
+        "pen_taper": [
+          0.10000000149011612,
+          0.20000000298023224,
+          0.30000001192092896,
+          0.4000000059604645,
+          0.5
+        ],
+        "run_out": 0.4000000059604645,
+        "screen_size": true,
+        "sharp_grain": true,
+        "spacing_caps_size": true,
+        "taper_clock": "timed"
+      },
+      "/spacing": 0.15000000596046448
+    }
+  },
+  "16777241": {
+    "saved": {
+      "/grain/paper_tooth": 0.6000000238418579,
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418"
+    },
+    "unsaved": {
+      "/grain/paper_tooth": 0.6000000238418579,
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418"
+    }
+  },
+  "16777242": {
+    "saved": {},
+    "unsaved": {
+      "/diameter": 40.0
+    }
+  },
+  "16777243": {
+    "saved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/hardness": 1.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.03878737986087799,
+              0.08911000192165375,
+              0.14495591819286346,
+              0.20472103357315063,
+              0.267580509185791,
+              0.33302128314971924,
+              0.40068966150283813,
+              0.4703254699707031,
+              0.5417282581329346,
+              0.6147386431694031,
+              0.6892260909080505,
+              0.7650820016860962,
+              0.8422141075134277,
+              0.9205431342124939,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.009999999776482582,
+          "output_scale": 0.9900000095367432,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Opacity"
+        }
+      ],
+      "/opacity": 0.0,
+      "/path/fade_steps": 10000,
+      "/shape/rotation_jitter": 1.0,
+      "/shape/size_jitter": 1.0,
+      "/stabilization/strength": 1.0
+    },
+    "unsaved": {
+      "/angle_radians": -10000.0,
+      "/diameter": 0.5,
+      "/hardness": 0.0,
+      "/stabilization/strength": 0.0
+    }
+  },
+  "16777244": {
+    "saved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 1.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/grain/brightness": 1.0,
+      "/grain/contact_fill": 4.0,
+      "/grain/contrast": 1.0,
+      "/grain/depth": 1.0,
+      "/grain/edge_softness": 1.0,
+      "/grain/interior_streaks": 1.0,
+      "/grain/paper_tooth": 1.0,
+      "/grain/repeat_length": 64.0,
+      "/grain/rotate_with_stroke": 1.0,
+      "/grain/rotation_radians": 3.1415927410125732,
+      "/grain/scale": 16.0,
+      "/grain/scale_with_size": 1.0,
+      "/grain/spread_with_pressure": 2.0,
+      "/grain/texture_width": 16.0,
+      "/hardness": 1.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.15000000596046448,
+          "output_scale": 0.8500000238418579,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.18000000715255737,
+          "output_scale": 0.8199999928474426,
+          "sensor": "Pressure",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "GrainDepth"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Opacity"
+        }
+      ],
+      "/opacity": 1.0,
+      "/path/continuous_rate_hz": 240.0,
+      "/path/fade_steps": 10000,
+      "/path/falloff_distance": 200.0,
+      "/path/jitter_across": 16.0,
+      "/path/jitter_along": 16.0,
+      "/path/particle_bias": 1.0,
+      "/path/spacing_jitter": 1.0,
+      "/rendering/alpha_threshold": 1.0,
+      "/rendering/wet_edge": 1.0,
+      "/shape/count": 100,
+      "/shape/count_jitter": 1.0,
+      "/shape/flip_x_probability": 1.0,
+      "/shape/flip_y_probability": 1.0,
+      "/shape/rotation_jitter": 1.0,
+      "/shape/size_jitter": 1.0,
+      "/shape/tilt_gradation": 1.0,
+      "/spacing": 10.0,
+      "/stabilization/strength": 1.0,
+      "/wet_mix/attack": 0.0,
+      "/wet_mix/average": 1.0,
+      "/wet_mix/blur": 1.0,
+      "/wet_mix/charge": 0.0,
+      "/wet_mix/charge_depletion": 1.0,
+      "/wet_mix/dilution": 1.0,
+      "/wet_mix/pull": 1.0,
+      "/wet_mix/wetness_jitter": 1.0
+    },
+    "unsaved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 1.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/diameter": 10000.0,
+      "/flow": 0.0,
+      "/grain/brightness": 1.0,
+      "/grain/contact_fill": 4.0,
+      "/grain/contrast": 1.0,
+      "/grain/depth": 1.0,
+      "/grain/edge_softness": 1.0,
+      "/grain/interior_streaks": 1.0,
+      "/grain/paper_tooth": 1.0,
+      "/grain/repeat_length": 64.0,
+      "/grain/rotate_with_stroke": 1.0,
+      "/grain/rotation_radians": 3.1415927410125732,
+      "/grain/scale": 16.0,
+      "/grain/scale_with_size": 1.0,
+      "/grain/spread_with_pressure": 2.0,
+      "/grain/texture_width": 16.0,
+      "/hardness": 1.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.15000000596046448,
+          "output_scale": 0.8500000238418579,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.18000000715255737,
+          "output_scale": 0.8199999928474426,
+          "sensor": "Pressure",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "GrainDepth"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Opacity"
+        }
+      ],
+      "/opacity": 1.0,
+      "/path/continuous_rate_hz": 240.0,
+      "/path/fade_steps": 10000,
+      "/path/falloff_distance": 200.0,
+      "/path/jitter_across": 16.0,
+      "/path/jitter_along": 16.0,
+      "/path/particle_bias": 1.0,
+      "/path/spacing_jitter": 1.0,
+      "/rendering/alpha_threshold": 1.0,
+      "/rendering/wet_edge": 1.0,
+      "/shape/count": 100,
+      "/shape/count_jitter": 1.0,
+      "/shape/flip_x_probability": 1.0,
+      "/shape/flip_y_probability": 1.0,
+      "/shape/rotation_jitter": 1.0,
+      "/shape/size_jitter": 1.0,
+      "/shape/tilt_gradation": 1.0,
+      "/spacing": 10.0,
+      "/stabilization/strength": 1.0,
+      "/wet_mix/attack": 0.0,
+      "/wet_mix/average": 1.0,
+      "/wet_mix/blur": 1.0,
+      "/wet_mix/charge": 0.0,
+      "/wet_mix/charge_depletion": 1.0,
+      "/wet_mix/dilution": 1.0,
+      "/wet_mix/pull": 1.0,
+      "/wet_mix/wetness_jitter": 1.0
+    }
+  },
+  "16777245": {
+    "saved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/grain/brightness": 1.0,
+      "/grain/contact_fill": 4.0,
+      "/grain/contrast": 1.0,
+      "/grain/depth": 0.0,
+      "/grain/edge_softness": 1.0,
+      "/grain/interior_streaks": 1.0,
+      "/grain/paper_tooth": 1.0,
+      "/grain/repeat_length": 64.0,
+      "/grain/rotate_with_stroke": 1.0,
+      "/grain/rotation_radians": 3.1415927410125732,
+      "/grain/scale": 16.0,
+      "/grain/scale_with_size": 1.0,
+      "/grain/spread_with_pressure": 2.0,
+      "/grain/texture_width": 16.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.3799999952316284,
+          "output_scale": 0.6200000047683716,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.9200000166893005,
+          "output_scale": 0.07999998331069946,
+          "sensor": "Pressure",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "GrainDepth"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Opacity"
+        }
+      ],
+      "/opacity": 0.0,
+      "/path/continuous_rate_hz": 240.0,
+      "/path/fade_steps": 10000,
+      "/path/falloff_distance": 200.0,
+      "/path/jitter_across": 16.0,
+      "/path/jitter_along": 16.0,
+      "/path/particle_bias": 1.0,
+      "/path/spacing_jitter": 1.0,
+      "/rendering/alpha_threshold": 1.0,
+      "/rendering/wet_edge": 1.0,
+      "/shape/count": 100,
+      "/shape/count_jitter": 1.0,
+      "/shape/flip_x_probability": 1.0,
+      "/shape/flip_y_probability": 1.0,
+      "/shape/rotation_jitter": 1.0,
+      "/shape/size_jitter": 1.0,
+      "/shape/tilt_gradation": 1.0,
+      "/spacing": 10.0,
+      "/stabilization/strength": 1.0,
+      "/wet_mix/attack": 1.0,
+      "/wet_mix/average": 1.0,
+      "/wet_mix/blur": 1.0,
+      "/wet_mix/charge": 0.0,
+      "/wet_mix/charge_depletion": 1.0,
+      "/wet_mix/dilution": 1.0,
+      "/wet_mix/pull": 1.0,
+      "/wet_mix/wetness_jitter": 1.0
+    },
+    "unsaved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/diameter": 10000.0,
+      "/flow": 0.0,
+      "/grain/brightness": 1.0,
+      "/grain/contact_fill": 4.0,
+      "/grain/contrast": 1.0,
+      "/grain/depth": 0.0,
+      "/grain/edge_softness": 1.0,
+      "/grain/interior_streaks": 1.0,
+      "/grain/paper_tooth": 1.0,
+      "/grain/repeat_length": 64.0,
+      "/grain/rotate_with_stroke": 1.0,
+      "/grain/rotation_radians": 3.1415927410125732,
+      "/grain/scale": 16.0,
+      "/grain/scale_with_size": 1.0,
+      "/grain/spread_with_pressure": 2.0,
+      "/grain/texture_width": 16.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.3799999952316284,
+          "output_scale": 0.6200000047683716,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.9200000166893005,
+          "output_scale": 0.07999998331069946,
+          "sensor": "Pressure",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "GrainDepth"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Opacity"
+        }
+      ],
+      "/opacity": 0.0,
+      "/path/continuous_rate_hz": 240.0,
+      "/path/fade_steps": 10000,
+      "/path/falloff_distance": 200.0,
+      "/path/jitter_across": 16.0,
+      "/path/jitter_along": 16.0,
+      "/path/particle_bias": 1.0,
+      "/path/spacing_jitter": 1.0,
+      "/rendering/alpha_threshold": 1.0,
+      "/rendering/wet_edge": 1.0,
+      "/shape/count": 100,
+      "/shape/count_jitter": 1.0,
+      "/shape/flip_x_probability": 1.0,
+      "/shape/flip_y_probability": 1.0,
+      "/shape/rotation_jitter": 1.0,
+      "/shape/size_jitter": 1.0,
+      "/shape/tilt_gradation": 1.0,
+      "/spacing": 10.0,
+      "/stabilization/strength": 1.0,
+      "/wet_mix/attack": 1.0,
+      "/wet_mix/average": 1.0,
+      "/wet_mix/blur": 1.0,
+      "/wet_mix/charge": 0.0,
+      "/wet_mix/charge_depletion": 1.0,
+      "/wet_mix/dilution": 1.0,
+      "/wet_mix/pull": 1.0,
+      "/wet_mix/wetness_jitter": 1.0
+    }
+  },
+  "16777246": {
+    "saved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/contact/dry/loading": 1.0,
+      "/grain/depth": 2.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.550000011920929,
+          "output_scale": 0.44999998807907104,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Opacity"
+        }
+      ],
+      "/opacity": 0.0,
+      "/path/fade_steps": 10000,
+      "/stabilization/strength": 1.0
+    },
+    "unsaved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/contact/dry/loading": 1.0,
+      "/diameter": 10000.0,
+      "/flow": 1.0,
+      "/grain/depth": 2.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.550000011920929,
+          "output_scale": 0.44999998807907104,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Opacity"
+        }
+      ],
+      "/opacity": 0.0,
+      "/path/fade_steps": 10000,
+      "/stabilization/strength": 1.0
+    }
+  },
+  "16777247": {
+    "saved": {
+      "/aspect": 50.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/contact/fiber_strength": 0.5,
+      "/contact/hair_drag": 2.0,
+      "/contact/ridge": 2.0,
+      "/hardness": 0.0,
+      "/path/fade_steps": 10000,
+      "/stabilization/strength": 1.0,
+      "/transport/capacity": 4.0,
+      "/transport/water_load": 1.0,
+      "/wet_mix/pull": 1.0
+    },
+    "unsaved": {
+      "/aspect": 50.0,
+      "/color_dynamics/stamp_hue_jitter": 1.0,
+      "/color_dynamics/stamp_lightness_jitter": 1.0,
+      "/color_dynamics/stamp_saturation_jitter": 1.0,
+      "/color_dynamics/stamp_secondary_jitter": 1.0,
+      "/color_dynamics/stroke_hue_jitter": 1.0,
+      "/color_dynamics/stroke_lightness_jitter": 1.0,
+      "/color_dynamics/stroke_saturation_jitter": 1.0,
+      "/color_dynamics/stroke_secondary_jitter": 1.0,
+      "/contact/fiber_strength": 0.5,
+      "/contact/hair_drag": 2.0,
+      "/contact/ridge": 2.0,
+      "/diameter": 10000.0,
+      "/hardness": 0.0,
+      "/path/fade_steps": 10000,
+      "/stabilization/strength": 1.0,
+      "/transport/capacity": 4.0,
+      "/transport/water_load": 1.0,
+      "/wet_mix/amount_of_paint": 1.0,
+      "/wet_mix/pull": 1.0
+    }
+  },
+  "16777248": {
+    "saved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/blender/character": 1.0,
+      "/blender/reach": 1.0,
+      "/grain/depth": 0.0,
+      "/hardness": 1.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.15000000596046448,
+          "output_scale": 0.8500000238418579,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.06666667014360428,
+              0.13333334028720856,
+              0.20000000298023224,
+              0.2666666805744171,
+              0.3333333432674408,
+              0.4000000059604645,
+              0.46666666865348816,
+              0.5333333611488342,
+              0.6000000238418579,
+              0.6666666865348816,
+              0.7333333492279053,
+              0.800000011920929,
+              0.8666666746139526,
+              0.9333333373069763,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.0,
+          "output_scale": 1.0,
+          "sensor": "Random",
+          "target": "GrainDepth"
+        }
+      ],
+      "/opacity": 0.0,
+      "/path/fade_steps": 10000,
+      "/spacing": 10.0,
+      "/stabilization/strength": 1.0,
+      "/wet_mix/pull": 1.0
+    },
+    "unsaved": {
+      "/angle_radians": -10000.0,
+      "/blender/reach": 0.0,
+      "/diameter": 0.5,
+      "/flow": 0.0,
+      "/hardness": 0.0,
+      "/spacing": 0.004999999888241291,
+      "/stabilization/strength": 0.0,
+      "/wet_mix/pull": 0.0
+    }
+  },
+  "16777249": {
+    "saved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/deform/distortion": 1.0,
+      "/deform/momentum": 1.0,
+      "/hardness": 1.0,
+      "/path/fade_steps": 10000,
+      "/spacing": 10.0,
+      "/stabilization/strength": 1.0
+    },
+    "unsaved": {
+      "/angle_radians": 10000.0,
+      "/aspect": 50.0,
+      "/deform/distortion": 1.0,
+      "/deform/momentum": 1.0,
+      "/deform/strength": 1.0,
+      "/diameter": 10000.0,
+      "/hardness": 1.0,
+      "/path/fade_steps": 10000,
+      "/spacing": 10.0,
+      "/stabilization/strength": 1.0
+    }
+  },
+  "16777251": {
+    "saved": {
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418",
+      "/spacing": 0.30000001192092896,
+      "/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    },
+    "unsaved": {
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418",
+      "/spacing": 0.30000001192092896,
+      "/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    }
+  },
+  "4": {
+    "saved": {},
+    "unsaved": {
+      "/color_dynamics/secondary_color_rgba_linear/0": 0.9570863246917725,
+      "/color_dynamics/secondary_color_rgba_linear/1": 0.0013808922376483679,
+      "/color_dynamics/secondary_color_rgba_linear/2": -0.007058274000883102,
+      "/diameter": 33.0,
+      "/grain/texture": "paper://f09c162d92608101ce7b4115effad4e402141cca846feb3c6e3717bb1379c418",
+      "/mappings/0/curve/samples/0": 0.10000000149011612,
+      "/mappings/0/curve/samples/1": 0.20861461758613586,
+      "/mappings/0/curve/samples/10": 0.8083363771438599,
+      "/mappings/0/curve/samples/11": 0.8266690969467163,
+      "/mappings/0/curve/samples/12": 0.8438349366188049,
+      "/mappings/0/curve/samples/13": 0.8610008358955383,
+      "/mappings/0/curve/samples/14": 0.8793335556983948,
+      "/mappings/0/curve/samples/15": 0.8999999761581421,
+      "/mappings/0/curve/samples/2": 0.32756680250167847,
+      "/mappings/0/curve/samples/3": 0.4465189576148987,
+      "/mappings/0/curve/samples/4": 0.5551336407661438,
+      "/mappings/0/curve/samples/5": 0.6430731415748596,
+      "/mappings/0/curve/samples/6": 0.699999988079071,
+      "/mappings/0/curve/samples/7": 0.7346686124801636,
+      "/mappings/0/curve/samples/8": 0.7635029554367065,
+      "/mappings/0/curve/samples/9": 0.7876699566841125,
+      "/mappings/1/curve/samples/0": 0.10000000149011612,
+      "/mappings/1/curve/samples/1": 0.20861461758613586,
+      "/mappings/1/curve/samples/10": 0.8083363771438599,
+      "/mappings/1/curve/samples/11": 0.8266690969467163,
+      "/mappings/1/curve/samples/12": 0.8438349366188049,
+      "/mappings/1/curve/samples/13": 0.8610008358955383,
+      "/mappings/1/curve/samples/14": 0.8793335556983948,
+      "/mappings/1/curve/samples/15": 0.8999999761581421,
+      "/mappings/1/curve/samples/2": 0.32756680250167847,
+      "/mappings/1/curve/samples/3": 0.4465189576148987,
+      "/mappings/1/curve/samples/4": 0.5551336407661438,
+      "/mappings/1/curve/samples/5": 0.6430731415748596,
+      "/mappings/1/curve/samples/6": 0.699999988079071,
+      "/mappings/1/curve/samples/7": 0.7346686124801636,
+      "/mappings/1/curve/samples/8": 0.7635029554367065,
+      "/mappings/1/curve/samples/9": 0.7876699566841125,
+      "/second_tip": {
+        "angle": 0.0,
+        "count": 1,
+        "follow": 0.0,
+        "mode": "Multiply",
+        "rotation_jitter": 0.0,
+        "roundness": 1.0,
+        "scatter_across": 0.0,
+        "scatter_along": 0.0,
+        "size": 1.0,
+        "spacing": 0.25,
+        "strength": 1.0,
+        "tip": {
+          "Masks": {
+            "assets": [
+              "tip://91e552c6ce86506f312c08c7ddabecdd8fcdadcf339e5c1eb6debe9d2f67c9c4",
+              "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+            ],
+            "order": "random"
+          }
+        }
+      },
+      "/tip": {
+        "Mask": "tip://273edbda3e4994c085968b862075a0eb6ae965177f8041a508f79dae7b8b3cf5"
+      }
+    }
+  },
+  "97": {
+    "saved": {},
+    "unsaved": {
+      "/contact": {
+        "depletion": 0.0,
+        "dry": {
+          "corner": 0.0,
+          "loading": 0.6499999761581421,
+          "poses": [
+            {
+              "radii": [
+                0.6499999761581421,
+                0.6499999761581421
+              ],
+              "relief": [
+                0.0,
+                0.550000011920929,
+                0.0
+              ]
+            },
+            {
+              "radii": [
+                1.0,
+                0.6499999761581421
+              ],
+              "relief": [
+                0.0,
+                0.33000001311302185,
+                0.25
+              ]
+            },
+            {
+              "radii": [
+                4.800000190734863,
+                1.2000000476837158
+              ],
+              "relief": [
+                0.029999999329447746,
+                0.1599999964237213,
+                0.4300000071525574
+              ]
+            }
+          ],
+          "relief_offset": 0.0,
+          "softness": 0.14000000059604645
+        },
+        "edge_roughness": 0.0,
+        "edge_scale": 2.0,
+        "fiber_strength": 0.0,
+        "fibers": 24.0,
+        "hair_drag": 1.0,
+        "linear_edge": false,
+        "paper": 0.550000011920929,
+        "pressure_gain": 1.0,
+        "ridge": 1.0
+      },
+      "/fixed_auto_taper": null,
+      "/hardness": 1.0,
+      "/mappings": [
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.050851013511419296,
+              0.1090015321969986,
+              0.1702679842710495,
+              0.23364990949630737,
+              0.2986528277397156,
+              0.3649774193763733,
+              0.4324216842651367,
+              0.5008395314216614,
+              0.5701201558113098,
+              0.6401763558387756,
+              0.7109377384185791,
+              0.7823461890220642,
+              0.8543528914451599,
+              0.9269161820411682,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.7699999809265137,
+          "output_scale": 0.23000000417232513,
+          "sensor": "Pressure",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.10007426887750626,
+              0.18038396537303925,
+              0.2546100318431854,
+              0.3251422643661499,
+              0.3930492103099823,
+              0.45893481373786926,
+              0.5231855511665344,
+              0.5860692262649536,
+              0.6477815508842468,
+              0.7084715962409973,
+              0.768256425857544,
+              0.8272303938865662,
+              0.8854708671569824,
+              0.943042516708374,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 0.44999998807907104,
+          "output_scale": 0.44999998807907104,
+          "sensor": "Pressure",
+          "target": "Flow"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.04441146180033684,
+              0.09855519980192184,
+              0.15710300207138062,
+              0.21870768070220947,
+              0.2826900780200958,
+              0.34863340854644775,
+              0.4162534177303314,
+              0.48534274101257324,
+              0.5557429194450378,
+              0.6273285746574402,
+              0.6999977231025696,
+              0.7736659646034241,
+              0.8482617735862732,
+              0.9237241148948669,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 1.0,
+          "output_scale": 0.15000000596046448,
+          "sensor": "TiltMagnitude",
+          "target": "Diameter"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.04441146180033684,
+              0.09855519980192184,
+              0.15710300207138062,
+              0.21870768070220947,
+              0.2826900780200958,
+              0.34863340854644775,
+              0.4162534177303314,
+              0.48534274101257324,
+              0.5557429194450378,
+              0.6273285746574402,
+              0.6999977231025696,
+              0.7736659646034241,
+              0.8482617735862732,
+              0.9237241148948669,
+              1.0
+            ]
+          },
+          "input_max": 1.0,
+          "input_min": 0.0,
+          "output_bias": 1.0,
+          "output_scale": 0.10499999672174454,
+          "sensor": "TiltMagnitude",
+          "target": "Aspect"
+        },
+        {
+          "combine": "Multiply",
+          "curve": {
+            "samples": [
+              0.0,
+              0.10007426887750626,
+              0.18038396537303925,
+              0.2546100318431854,
+              0.3251422643661499,
+              0.3930492103099823,
+              0.45893481373786926,
+              0.5231855511665344,
+              0.5860692262649536,
+              0.6477815508842468,
+              0.7084715962409973,
+              0.768256425857544,
+              0.8272303938865662,
+              0.8854708671569824,
+              0.943042516708374,
+              1.0
+            ]
+          },
+          "input_max": 0.3799999952316284,
+          "input_min": 0.0,
+          "output_bias": 1.1799999475479126,
+          "output_scale": -0.18000000715255737,
+          "sensor": "StrokeDiameters",
+          "target": "Flow"
+        }
+      ],
+      "/shape/flip_x_probability": 0.0,
+      "/shape/rotation_jitter": 0.0,
+      "/shape/size_jitter": 0.0,
+      "/shape/tilt_gradation": 0.0,
+      "/spacing": 0.11999999731779099,
+      "/tip": "AnalyticEllipse"
+    }
+  }
+}

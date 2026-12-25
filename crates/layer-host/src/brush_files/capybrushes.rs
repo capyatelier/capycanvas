@@ -103,7 +103,7 @@ mod tests {
     use layer_core::authored::PortableId;
     use layer_core::DefaultBrushPreset;
     use layer_ui::brush_library::{BrushLibraryOp, SetKey};
-    use layer_ui::brush_pack::{BrushArchiveKind, BrushExportTarget, PortableBrushRef};
+    use layer_ui::brush_pack::{BrushArchiveKind, BrushExportTarget, ImportPackFilePlan, PortableBrushRef, RestoreBackupMode};
     use layer_ui::{Localizer, PenInput, SavedBrushTexture, SavedBrushTip, Tool, ToolMemory, ToolSlotMemory, UiLanguage};
     use std::io::Cursor;
 
@@ -204,6 +204,39 @@ mod tests {
 
         assert_eq!(classify_prefix(&pack_bytes, "renamed.zip"), PrefixClass::BrushArchive);
         assert_eq!(classify_prefix(&backup_bytes, "renamed.bin"), PrefixClass::BrushArchive);
+    }
+
+    #[test]
+    fn every_beta_brush_file_brings_its_brushes_back_as_they_were() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.2.0-beta");
+        let library = layer_ui::EditingState::restore(&std::fs::read_to_string(folder.join("library.json")).unwrap(), &loc).tools;
+        let painted = |tools: &ToolMemory| -> BTreeMap<String, layer_core::BrushSnapshot> {
+            let saved = serde_json::to_value(tools).unwrap();
+            let brushes = saved["brushes"].as_object().unwrap().iter();
+            brushes.map(|(id, own)| (own["name"].as_str().unwrap().to_owned(), tools.brush(id.parse().unwrap()).unwrap())).collect()
+        };
+        let before = painted(&library);
+        let mut seen = BTreeSet::new();
+        for (name, version) in [("version-1", 1), ("version-2", 2), ("version-3", 3), ("version-4", 4), ("backup", 4)] {
+            let mut file = std::fs::File::open(folder.join(name).with_extension("capybrushes")).unwrap();
+            let manifest = read_capybrushes(&mut file, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap_or_else(|why| panic!("{name}: {why:?}")).manifest;
+            assert_eq!(manifest.version, version, "{name}");
+            let mut tools = ToolMemory::default();
+            let op = if name == "backup" {
+                BrushLibraryOp::RestoreBackup { manifest: Box::new(manifest), mode: RestoreBackupMode::Replace }
+            } else {
+                BrushLibraryOp::ImportPack { files: vec![ImportPackFilePlan { source_name: name.into(), manifest, notes: Vec::new() }], skipped: Vec::new() }
+            };
+            op.apply(&mut tools, &mut ToolSlotMemory::default(), &loc).unwrap();
+            let after = painted(&tools);
+            assert!(name != "backup" || after.keys().eq(before.keys()));
+            for (brush, after) in after {
+                assert!(after == before[&brush], "{name}: {brush}");
+                if name != "backup" { seen.insert(brush); }
+            }
+        }
+        assert!(seen.iter().eq(before.keys()));
     }
 
     #[test]

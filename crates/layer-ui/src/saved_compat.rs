@@ -88,6 +88,43 @@ fn check_release(release:&str) {
     check_inputs(&root().join(release),|name,value|expect(release,name,value));
 }
 
+fn beta_file(name:&str)->String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../layer-host/tests/compat/1.2.0-beta").join(name)).unwrap()
+}
+
+#[test]
+fn the_beta_library_opens_whole_and_paints_as_it_did() {
+    let file=beta_file("library.json");
+    let editing=EditingState::restore(&file,&Localizer::shared(UiLanguage::English));
+    let [mut now,mut then]=[serde_json::to_string(&editing).unwrap(),file].map(|text|serde_json::from_str::<Value>(&text).unwrap());
+    for library in [&mut now,&mut then] {
+        let sets=library["tools"]["members"].as_object_mut().unwrap();
+        sets.retain(|set,_|set.starts_with("own:"));
+        assert_eq!(sets.len(),4);
+    }
+    assert_eq!(now,then);
+    let brushes:std::collections::BTreeMap<u32,std::collections::BTreeMap<String,serde_json::Map<String,Value>>>=serde_json::from_str(&beta_file("painted.json")).unwrap();
+    assert_eq!(brushes.len(),editing.tools.brushes.len()+2);
+    for (id,looks) in brushes {
+        let base=editing.tools.base(id).unwrap();
+        for (look,changes) in looks {
+            let mut tools=editing.tools.clone();
+            if look=="saved" {tools.clear_brush_overrides(id);}
+            let mut then=serde_json::to_value(ToolMemory::default().brush(base as u32).unwrap()).unwrap();
+            for (place,value) in changes {
+                let (parent,member)=place.rsplit_once('/').unwrap();
+                match then.pointer_mut(parent).unwrap() {
+                    Value::Array(items)=>items[member.parse::<usize>().unwrap()]=value,
+                    Value::Object(members) if value.is_null()=>{members.remove(member);}
+                    parent=>parent[member]=value,
+                }
+            }
+            let then:layer_core::BrushSnapshot=serde_json::from_value(then).unwrap();
+            assert_eq!(tools.brush(id).unwrap(),then,"{id} {base:?} {look}");
+        }
+    }
+}
+
 #[test]
 fn external_compat_inputs_load() {
     let Some(directory)=std::env::var_os("CAPY_COMPAT_IN") else {return;};

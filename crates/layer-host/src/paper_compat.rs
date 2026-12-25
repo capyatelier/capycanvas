@@ -13,7 +13,7 @@ fn write_compat_fixtures() {
 fn release_fixtures_load_without_loss() {
     for entry in std::fs::read_dir(root()).unwrap() {
         let path=entry.unwrap().path();
-        if path.is_dir() && path.file_name().unwrap()!="expected" {check_release(path.file_name().unwrap().to_str().unwrap());}
+        if path.join("papers").is_dir() {check_release(path.file_name().unwrap().to_str().unwrap());}
     }
 }
 

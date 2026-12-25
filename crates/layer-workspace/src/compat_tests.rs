@@ -304,3 +304,31 @@ fn check_inputs(directory: &Path, check: impl Fn(&str, Value)) {
     }
     std::fs::remove_dir_all(temp).unwrap();
 }
+
+#[test]
+fn a_beta_store_opens_and_finishes_its_waiting_brush_changes() {
+    let saved = std::fs::read_to_string(fixture_root().join("../../../layer-host/tests/compat/1.2.0-beta/browser.json")).unwrap();
+    let mut browser = BrowserDatabase::decode(&saved).unwrap();
+    let brushes = |browser: &mut BrowserDatabase| -> Vec<(String, f32)> {
+        let StoreResponse::Editing { state: Some(editing), .. } = browser.execute(StoreRequest::Editing { language: UiLanguage::English }, 2000).unwrap() else { panic!() };
+        let named = serde_json::to_value(&editing.tools).unwrap()["brushes"].take();
+        let ids = named.as_object().unwrap().iter();
+        ids.map(|(id, own)| (own["name"].as_str().unwrap().to_owned(), editing.tools.brush(id.parse().unwrap()).unwrap().spacing)).collect()
+    };
+    let expected = |list: &[(&str, f32)]| list.iter().map(|(name, spacing)| ((*name).to_owned(), *spacing)).collect::<Vec<_>>();
+    assert_eq!(brushes(&mut browser), expected(&[
+        ("Imported pictures", 0.2), ("My blender", 0.1), ("Mask", 0.6), ("Curve for one setting", 0.18), ("Blender Copy", 0.4), ("Mask Copy", 0.2), ("G-Pen Copy", 0.18),
+    ]));
+    let StoreResponse::Pending(changes) = browser.execute(StoreRequest::Pending, 2000).unwrap() else { panic!() };
+    assert_eq!(changes.len(), 5);
+    let StoreResponse::PendingOps(waiting) = browser.execute(StoreRequest::PendingOps, 2000).unwrap() else { panic!() };
+    assert_eq!(waiting.len(), 5);
+    for PendingStructuralOp { operation_id, owner, op, now } in waiting {
+        browser.execute(StoreRequest::ApplyOp { operation_id, owner, op, now }, 2000).unwrap();
+    }
+    assert_eq!(brushes(&mut browser), expected(&[
+        ("Imported pictures", 0.2), ("Blender", 0.1), ("Mask", 0.2), ("Imported options", 0.15), ("Curve for one setting", 0.18), ("Blender Copy", 0.4),
+        ("Mask Copy", 0.2), ("G-Pen Copy", 0.18), ("My blender Copy", 0.1), ("Mask", 0.2), ("Wash", 0.2), ("Two colors", 0.34), ("Sleeping mask", 0.2),
+        ("Woken mask", 0.2), ("Unsaved mask", 0.2), ("Mask on a brush that mixes", 0.34),
+    ]));
+}
