@@ -375,6 +375,68 @@ fn router_is_sole_palm_authority_for_live_canvas_hover_and_pen_pose() {
     assert!(app2.menu_live(), "225 deg down-left from right-tilted pen lift must not be swallowed by UI as Unknown hand");
 }
 
+fn route_two_tap(router: &mut ctk_runtime::router::InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>, vp: [f32; 2], first: [f32; 2], base_t: u64) {
+    use ctk_runtime::router::{InputTimestamp, RouterInput, TouchInput};
+
+    let ms = 1_000_000;
+    let second = [first[0] + 100.0, first[1]];
+    for (slot, phase, pos, t) in [
+        (20, ctk::PointerPhase::Down, first, base_t),
+        (21, ctk::PointerPhase::Down, second, base_t + 5 * ms),
+        (20, ctk::PointerPhase::Up, first, base_t + 40 * ms),
+        (21, ctk::PointerPhase::Up, second, base_t + 45 * ms),
+    ] {
+        let mut actions = Vec::new();
+        router.handle(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t) }],
+        }, |a| actions.push(a));
+        for a in actions {
+            if let ctk_runtime::router::RouterAction::ContentTouch(touches) = a {
+                for tc in touches {
+                    let _ = session.canvas_touch(tc.id, crate::capy_app::to_contact_phase(tc.phase), tc.position_physical, vp, false, tc.gestures_only,
+                        tc.time.event_ns, crate::capy_app::to_touch_cancel_reason(tc.cancel_reason));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_two_finger_tap_in_the_palm_zone_undoes_as_soon_as_the_pen_is_away() {
+    use ctk_runtime::router::{ContactInput, InputRouter, PenPhase, RouterInput};
+    use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiSender};
+
+    let ms = 1_000_000u64;
+    let vp = [1440.0, 900.0];
+    let tip = [700.0, 400.0];
+    let palm = [740.0, 460.0];
+    for hovers in [false, true] {
+        let shared = Arc::new(RuntimeCore::default());
+        shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout { size: ctk_runtime::state::SurfaceSize::Logical([1440, 900]), scale: 1.0, ..Default::default() }));
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(shared, CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)), ShellUiSender::from_channel(ui_tx));
+        let mut norm = content_input::ContactNormalizer::new();
+        let (mut session, _) = make_test_session_and_snap();
+        session.dispatch(layer_ui::UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+        let layers = session.state().layers.len();
+        for (phase, t) in [(PenPhase::Down, 100), (PenPhase::Up, 200)].into_iter().chain(hovers.then_some((PenPhase::Hover, 205))) {
+            let sample = content_input::Sample { position: tip, pressure: 0.5, tilt: [0.35, 0.0], twist: 0.0, distance: 0.0, time_ns: t * ms, phase, estimate: None };
+            let meta = content_input::BatchMeta::new(Arc::new(test_pen_device(7, 0, 0, "Pen", 0, 0)), 7, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, t * ms);
+            for batch in norm.normalize_real(meta, &[sample]) {
+                router.handle(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), |_| {});
+            }
+        }
+        if hovers {
+            route_two_tap(&mut router, &mut session, vp, palm, 210 * ms);
+            assert_eq!(session.state().layers.len(), layers, "a hand under a hovering pen is a palm");
+            router.handle(RouterInput::ContactLeave { contact: 7, time_ns: 300 * ms }, |_| {});
+        }
+        route_two_tap(&mut router, &mut session, vp, palm, 310 * ms);
+        assert_eq!(session.state().layers.len(), layers - 1, "hovers {hovers}: the tap undoes the new layer");
+    }
+}
+
 #[test]
 fn real_router_palm_blockers_cover_straddling_gestures_resolved_actions_preferences_and_mouse_hold() {
     use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, PenPhase, RouterInput, TouchInput};
@@ -625,42 +687,11 @@ fn real_router_palm_blockers_cover_straddling_gestures_resolved_actions_preferen
     session.dispatch(layer_ui::UiAction::CloseSettings).unwrap();
     publish(&mut session, &mut snap, &mut app, &shared, &mut seq, clip_base);
     let was_clipped = session.state().layers.iter().find(|l| l.id == adj_id).unwrap().relationship.is_some();
-    let route_two_tap = |router: &mut InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>, base_t: u64| {
-        for (slot, phase, pos, t) in [
-            (20, ctk::PointerPhase::Down, [520.0, 400.0], base_t),
-            (21, ctk::PointerPhase::Down, [620.0, 400.0], base_t + 5 * ms),
-            (20, ctk::PointerPhase::Up, [520.0, 400.0], base_t + 40 * ms),
-            (21, ctk::PointerPhase::Up, [620.0, 400.0], base_t + 45 * ms),
-        ] {
-            let mut actions = Vec::new();
-            router.handle(RouterInput::Touch {
-                scale: 1.0,
-                contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t) }],
-            }, |a| actions.push(a));
-            for a in actions {
-                if let ctk_runtime::router::RouterAction::ContentTouch(touches) = a {
-                    for tc in touches {
-                        let cphase = match tc.phase {
-                            ctk::PointerPhase::Down => layer_ui::ContactPhase::Down,
-                            ctk::PointerPhase::Move => layer_ui::ContactPhase::Move,
-                            ctk::PointerPhase::Up => layer_ui::ContactPhase::Up,
-                            ctk::PointerPhase::Cancel | ctk::PointerPhase::Leave => layer_ui::ContactPhase::Cancel,
-                        };
-                        let cancel_reason = match tc.cancel_reason {
-                            ctk_runtime::router::TouchCancelReason::Rollback => layer_ui::TouchCancelReason::Rollback,
-                            ctk_runtime::router::TouchCancelReason::KeepView => layer_ui::TouchCancelReason::KeepView,
-                        };
-                        let _ = session.canvas_touch(tc.id, cphase, tc.position_physical, vp, false, tc.gestures_only, tc.time.event_ns, cancel_reason);
-                    }
-                }
-            }
-        }
-    };
     hover_leave(&mut router, &mut norm, [1_200.0, 400.0], clip_base + 50 * ms);
-    route_two_tap(&mut router, &mut session, clip_base + 100 * ms);
+    route_two_tap(&mut router, &mut session, vp, [520.0, 400.0], clip_base + 100 * ms);
     assert_eq!(session.state().layers.iter().find(|l| l.id == adj_id).unwrap().relationship.is_some(), was_clipped,
         "routed two-finger remapped layer.clip on adjustment during grace must stay blocked");
-    route_two_tap(&mut router, &mut session, clip_base + 100 * ms + ctk::PEN_RECENT_NS + 200 * ms);
+    route_two_tap(&mut router, &mut session, vp, [520.0, 400.0], clip_base + 100 * ms + ctk::PEN_RECENT_NS + 200 * ms);
     assert_ne!(session.state().layers.iter().find(|l| l.id == adj_id).unwrap().relationship.is_some(), was_clipped,
         "positive control: same routed two-finger remapped layer.clip after grace must clip/unclip adjustment");
 }

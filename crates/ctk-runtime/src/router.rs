@@ -6221,55 +6221,30 @@ mod tests {
     }
 
     #[test]
-    fn non_hover_pen_protects_palm_zone_for_one_second_after_lift() {
-        let mut f = RouterFixture::new();
-        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
-        hits.push(Rect::new(0.0, 0.0, 1200.0, 900.0), true, None);
-        f.shared.ui.set_hit_regions(hits.build());
+    fn two_fingers_in_the_palm_zone_reach_the_canvas_as_soon_as_the_pen_is_away() {
         let ms = 1_000_000u64;
-        let _ = f.pen(7, PenPhase::Down, [700.0, 450.0], 100 * ms);
-        let _ = f.pen(7, PenPhase::Up, [700.0, 450.0], 200 * ms);
-        let _ = f.ui_rx.try_iter().count();
-
-        let _ = f.send(RouterInput::Touch {
+        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
             scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 1, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
-                press_grant: None, time: InputTimestamp::same(1_100 * ms),
-            }],
-        });
-        let _ = f.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 1, phase: PointerPhase::Up, position_logical: Some([760.0, 510.0]),
-                press_grant: None, time: InputTimestamp::same(1_120 * ms),
-            }],
-        });
-        let blocked: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
-            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
-            _ => None,
-        }).collect();
-        assert!(blocked.is_empty(), "0.9 s after non-hover pen lift, zone tap must be ignored: {blocked:?}");
-
-        let _ = f.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 2, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
-                press_grant: None, time: InputTimestamp::same(1_300 * ms),
-            }],
-        });
-        let _ = f.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 2, phase: PointerPhase::Up, position_logical: Some([760.0, 510.0]),
-                press_grant: None, time: InputTimestamp::same(1_320 * ms),
-            }],
-        });
-        let allowed: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
-            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
-            _ => None,
-        }).collect();
-        assert_eq!(allowed, vec![PointerPhase::Down, PointerPhase::Up], "1.1 s after lift, zone tap must work without resetting grace");
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+        };
+        let fingers = [(1, [760.0, 510.0]), (2, [800.0, 530.0])];
+        for hovers in [false, true] {
+            let mut f = RouterFixture::new();
+            let _ = f.pen(7, PenPhase::Down, [700.0, 450.0], 100 * ms);
+            let _ = f.pen(7, PenPhase::Up, [700.0, 450.0], 200 * ms);
+            if hovers {
+                let _ = f.pen(7, PenPhase::Hover, [700.0, 450.0], 205 * ms);
+                for (slot, pos) in fingers { assert!(content(&f.send(touch(slot, PointerPhase::Down, pos, 210))).is_empty(), "the pen still hovers"); }
+                for (slot, pos) in fingers { assert!(content(&f.send(touch(slot, PointerPhase::Up, pos, 220))).is_empty()); }
+                let _ = f.send(RouterInput::ContactLeave { contact: 7, time_ns: 225 * ms });
+            }
+            for (phase, at) in [(PointerPhase::Down, 230), (PointerPhase::Up, 300)] {
+                for (slot, pos) in fingers {
+                    let delivered = content(&f.send(touch(slot, phase, pos, at)));
+                    assert_eq!(delivered.iter().map(|t| (t.phase, t.gestures_only)).collect::<Vec<_>>(), [(phase, true)], "hovers {hovers}: gestures only while the pen is recent");
+                }
+            }
+        }
     }
 
     #[test]
@@ -6336,7 +6311,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_cancel_all_retires_anchor_with_one_second_grace() {
+    fn touch_cancel_all_ends_the_palm_zone_of_a_resting_palm() {
         let mut f = RouterFixture::new();
         let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         hits.push(Rect::new(0.0, 0.0, 1200.0, 900.0), true, None);
@@ -6373,23 +6348,12 @@ mod tests {
                 press_grant: None, time: InputTimestamp::same(1_770 * ms),
             }],
         });
-        let blocked: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+        let delivered: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
             ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
             _ => None,
         }).collect();
-        assert!(blocked.is_empty(), "100 ms after TouchCancelAll retired a resting anchor, in-zone tap must stay blocked: {blocked:?}");
-        let _ = f.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 3, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
-                press_grant: None, time: InputTimestamp::same(2_750 * ms),
-            }],
-        });
-        let allowed: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
-            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
-            _ => None,
-        }).collect();
-        assert_eq!(allowed.len(), 1, "1.1 s after TouchCancelAll, in-zone tap must be allowed");
+        assert_eq!(delivered, vec![PointerPhase::Down, PointerPhase::Up], "no palm rests after TouchCancelAll");
+        assert!(f.shared.shell.pen_recent_at(2_600 * ms) && !f.shared.shell.pen_recent_at(2_700 * ms), "risky actions stay guarded for a second");
     }
 
     #[test]
@@ -6952,53 +6916,6 @@ mod tests {
     }
 
     #[test]
-    fn resting_palm_during_grace_protects_overlapping_contacts_and_retires_on_replacement_through_router() {
-        let mut f = RouterFixture::new();
-        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
-        hits.push(Rect::new(0.0, 0.0, 1200.0, 900.0), true, None);
-        f.shared.ui.set_hit_regions(hits.build());
-        let ms = 1_000_000u64;
-        let in_zone = [760.0, 510.0];
-        let outside = [200.0, 200.0];
-        let _ = f.pen(7, PenPhase::Down, [700.0, 450.0], 100 * ms);
-        let _ = f.pen(7, PenPhase::Up, [700.0, 450.0], 200 * ms);
-        let _ = f.ui_rx.try_iter().count();
-
-        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
-        };
-        let ui_phases = |rx: &mpsc::Receiver<ShellUiMsg>| -> Vec<PointerPhase> {
-            rx.try_iter().filter_map(|m| match m {
-                ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
-                _ => None,
-            }).collect()
-        };
-
-        let _ = f.send(touch(1, PointerPhase::Down, in_zone, 700));
-        assert!(ui_phases(&f.ui_rx).is_empty());
-        assert!(f.shared.shell.pen_recent_at(10_000 * ms));
-
-        let _ = f.send(touch(2, PointerPhase::Down, in_zone, 1_700));
-        assert!(ui_phases(&f.ui_rx).is_empty(),
-            "in-zone shift to slot 2 at 1.5 s after pen lift must stay blocked while slot 1 rests");
-
-        let _ = f.send(touch(2, PointerPhase::Up, in_zone, 1_750));
-        let _ = f.send(touch(1, PointerPhase::Down, outside, 1_800));
-        assert_eq!(ui_phases(&f.ui_rx), vec![PointerPhase::Down],
-            "reusing slot 1 outside zone must retire old grace-resting ID and allow the fresh outside touch");
-        assert!(!f.shared.shell.pen_recent_at(1_800 * ms),
-            "retiring grace-resting slot 1 on replacement must not renew grace");
-        let _ = f.send(touch(1, PointerPhase::Up, outside, 1_820));
-        let _ = ui_phases(&f.ui_rx);
-
-        let _ = f.send(touch(3, PointerPhase::Down, in_zone, 1_850));
-        let _ = f.send(touch(3, PointerPhase::Up, in_zone, 1_870));
-        assert_eq!(ui_phases(&f.ui_rx), vec![PointerPhase::Down, PointerPhase::Up],
-            "after all grace-resting contacts leave past original grace, in-zone tap must be allowed immediately");
-    }
-
-    #[test]
     fn pen_hover_cancels_in_zone_touches_and_preserves_outside_and_reentry_rechecks() {
         let mut f = RouterFixture::new();
         f.shared.ui.set_palm(crate::state::PresentedPalm {
@@ -7173,7 +7090,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_retires_buffered_anchor_terminal_once_and_preserves_its_grace() {
+    fn lifecycle_retires_buffered_anchor_terminal_once_and_keeps_its_time() {
         let mut f = RouterFixture::new();
         f.shared.ui.set_palm(crate::state::PresentedPalm {
             policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
@@ -7212,12 +7129,10 @@ mod tests {
         assert_eq!((inactive[0].id, inactive[0].phase), (live[0].id, PointerPhase::Cancel));
         let _ = f.send(RouterInput::Lifecycle { state: Lifecycle::Active, scale: 1.0, time: InputTimestamp::same(1_000 * ms) });
 
-        assert!(content(&f.send(touch(2, PointerPhase::Down, [780.0, 500.0], 1_400))).is_empty(),
-            "buffered anchor Up grace at 500 ms must survive lifecycle and block in-zone touch at 1400 ms");
-        let _ = f.send(touch(2, PointerPhase::Up, [780.0, 500.0], 1_420));
-        assert_eq!(content(&f.send(touch(3, PointerPhase::Down, [780.0, 500.0], 1_600))).len(), 1,
-            "buffered anchor Up grace must expire 1 s after 500 ms rather than advancing to 900 ms");
-        let _ = f.send(touch(3, PointerPhase::Up, [780.0, 500.0], 1_620));
+        assert!(f.shared.shell.pen_recent_at(1_400 * ms), "the buffered palm lift at 500 ms must survive lifecycle");
+        assert!(!f.shared.shell.pen_recent_at(1_600 * ms), "lifecycle at 900 ms must not renew it");
+        assert_eq!(content(&f.send(touch(2, PointerPhase::Down, [780.0, 500.0], 1_100))).len(), 1);
+        let _ = f.send(touch(2, PointerPhase::Up, [780.0, 500.0], 1_120));
     }
 
 
@@ -8249,7 +8164,7 @@ mod tests {
     }
 
     #[test]
-    fn r4_item4_focus_loss_retires_only_buffered_terminal_id_for_anchor_and_grace_rester() {
+    fn r4_item4_focus_loss_retires_only_the_buffered_palm_lift() {
         use PointerPhase::{Down, Up};
         let ms = 1_000_000u64;
         let send_pen = |f: &mut RouterFixture, phase: PenPhase, pos: [f32; 2], t_ms: u64| {
@@ -8266,46 +8181,37 @@ mod tests {
             contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
         };
 
-        for grace_rester in [false, true] {
-            let mut f = RouterFixture::new();
-            f.shared.ui.set_palm(crate::state::PresentedPalm {
-                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
-                pen_seen: true,
-            });
-            let _ = send_pen(&mut f, PenPhase::Down, [700.0, 450.0], 10);
-            if grace_rester {
-                let _ = send_pen(&mut f, PenPhase::Up, [700.0, 450.0], 20);
-            }
-            assert!(content(&f.send(touch(1, Down, [780.0, 500.0], 30))).is_empty());
-            assert!(content(&f.send(touch(2, Down, [800.0, 520.0], 32))).is_empty());
-            assert_eq!(f.router.arbiter.pen_recent_until_ns(), u64::MAX, "grace_rester={grace_rester}: both resting touches pin recency");
+        let mut f = RouterFixture::new();
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+            pen_seen: true,
+        });
+        let _ = send_pen(&mut f, PenPhase::Down, [700.0, 450.0], 10);
+        assert!(content(&f.send(touch(1, Down, [780.0, 500.0], 30))).is_empty());
+        assert!(content(&f.send(touch(2, Down, [800.0, 520.0], 32))).is_empty());
+        assert_eq!(f.router.arbiter.pen_recent_until_ns(), u64::MAX, "both resting touches pin recency");
 
-            let _ = f.send(RouterInput::TouchSample {
-                scale: 1.0,
-                contact: TouchInput { slot: 1, phase: Up, position_logical: Some([780.0, 500.0]), press_grant: None, time: InputTimestamp::same(40 * ms) },
-            });
-            let _ = f.send(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(50 * ms) });
-            assert_eq!(
-                f.router.arbiter.pen_recent_until_ns(),
-                u64::MAX,
-                "grace_rester={grace_rester}: focus loss retires only buffered slot 1; resting slot 2 must keep recency pinned",
-            );
-            assert!(f.shared.shell.pen_recent_at(10_000 * ms));
+        let _ = f.send(RouterInput::TouchSample {
+            scale: 1.0,
+            contact: TouchInput { slot: 1, phase: Up, position_logical: Some([780.0, 500.0]), press_grant: None, time: InputTimestamp::same(40 * ms) },
+        });
+        let _ = f.send(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(50 * ms) });
+        assert_eq!(
+            f.router.arbiter.pen_recent_until_ns(),
+            u64::MAX,
+            "focus loss retires only buffered slot 1; resting slot 2 must keep recency pinned",
+        );
+        assert!(f.shared.shell.pen_recent_at(10_000 * ms));
 
-            assert!(content(&f.send(touch(2, Up, [800.0, 520.0], 120))).is_empty());
-            let expected_until = if grace_rester {
-                20 * ms + ctk::dispatch::PEN_RECENT_NS
-            } else {
-                120 * ms + ctk::dispatch::PEN_RECENT_NS
-            };
-            assert_eq!(
-                f.router.arbiter.pen_recent_until_ns(),
-                expected_until,
-                "grace_rester={grace_rester}: lifting slot 2 must leave exact finite grace (proving slot 1 retired per ID at focus loss)",
-            );
-            assert!(f.shared.shell.pen_recent_at(expected_until - 1));
-            assert!(!f.shared.shell.pen_recent_at(expected_until));
-        }
+        assert!(content(&f.send(touch(2, Up, [800.0, 520.0], 120))).is_empty());
+        let expected_until = 120 * ms + ctk::dispatch::PEN_RECENT_NS;
+        assert_eq!(
+            f.router.arbiter.pen_recent_until_ns(),
+            expected_until,
+            "lifting slot 2 must leave one more second (proving slot 1 retired per ID at focus loss)",
+        );
+        assert!(f.shared.shell.pen_recent_at(expected_until - 1));
+        assert!(!f.shared.shell.pen_recent_at(expected_until));
     }
 
     #[test]
