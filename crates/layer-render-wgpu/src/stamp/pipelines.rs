@@ -1523,6 +1523,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wet_deposits_keep_to_the_two_nested_loops_intels_windows_compiler_finishes() {
+        for variant in 0..crate::stamp::WET_DEPOSIT_COUNT {
+            for paper in [false, true] {
+                let module = naga::front::wgsl::parse_str(&wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, variant, paper)).unwrap();
+                let depth = crate::shader_limits::tests::loop_depth(&module, &module.entry_points[0].function.body);
+                assert_eq!(depth, 2, "variant {variant} paper={paper}");
+            }
+        }
+    }
+
+    #[test]
     fn all_stamp_wgsl_variants_validate() {
         let modes = [
             StorageMode::Scalar,

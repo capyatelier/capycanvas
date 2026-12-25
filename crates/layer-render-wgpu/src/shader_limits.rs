@@ -116,6 +116,17 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn loop_depth(module: &naga::Module, block: &naga::Block) -> usize {
+        block.iter().map(|statement| match statement {
+            naga::Statement::Loop { body, continuing, .. } => 1 + loop_depth(module, body).max(loop_depth(module, continuing)),
+            naga::Statement::Block(body) => loop_depth(module, body),
+            naga::Statement::If { accept, reject, .. } => loop_depth(module, accept).max(loop_depth(module, reject)),
+            naga::Statement::Switch { cases, .. } => cases.iter().map(|case| loop_depth(module, &case.body)).max().unwrap_or(0),
+            naga::Statement::Call { function, .. } => loop_depth(module, &module.functions[*function].body),
+            _ => 0,
+        }).max().unwrap_or(0)
+    }
+
     pub(crate) fn dynamic_buffer_vector_accesses(
         module: &naga::Module,
         info: &naga::valid::ModuleInfo,

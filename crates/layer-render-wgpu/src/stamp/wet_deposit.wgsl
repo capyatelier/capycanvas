@@ -137,6 +137,12 @@ fn wet_load_h(aword_idx: u32, lane: u32, h_pair: ptr<function, vec2<f32>>, h_loa
     }
 }
 
+struct Nearest {
+    plot: u32,
+    nearness: f32,
+    laid: vec2<f32>,
+}
+
 fn plot_local(plot: u32, d: vec2<f32>) -> vec2<f32> {
     let ay = wet_dabs.plots[plot].dab.ay_packed.xy;
     return vec2<f32>(dot(d, wet_dabs.plots[plot].dab.c_ax.zw), dot(d, vec2<f32>(bitcast<f32>(ay.x), bitcast<f32>(ay.y))));
@@ -178,29 +184,27 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         var h = select(h_pair.x, h_pair.y, lane != 0u);
         var rem = mask;
 
+        var nearest = Nearest();
         while rem != 0u {
-            let contact = wet_dabs.plots[countTrailingZeros(rem)].dab.ay_packed.w;
-            var plot_idx = 0u;
-            var laid = vec2<f32>(0.0);
-            var nearest = 0.0;
-            loop {
-                let candidate = countTrailingZeros(rem);
-                rem &= rem - 1u;
-                let d = world - wet_dabs.plots[candidate].dab.c_ax.xy;
-                let local = plot_local(candidate, d);
-                let tip_pe = wet_dabs.plots[candidate].extra.params.xy;
-                var m = eval_tip(local, tip_pe.x, tip_pe.y, no_aa);
-                if (flags & FLAG_TILT_FADE) != 0u {
-                    m *= clamp(1.0 - dot(d, wet_dabs.plots[candidate].extra.fade_grain_lod.xy), 0.0, 1.0);
-                }
-                if m > 0.0 {
-                    let grained = wet_grain(m, world, d, candidate, flags, &canvas_g, &paper_q, &paper_loaded);
-                    let strength = clamp(wet_dabs.plots[candidate].extra.params.w * grained.x, 0.0, 1.0);
-                    let nearer = strength * grained.y / (1.0 + 0.01 * length(local));
-                    if nearer > nearest { nearest = nearer; laid = vec2<f32>(strength, grained.y); plot_idx = candidate; }
-                }
-                if rem == 0u || wet_dabs.plots[countTrailingZeros(rem)].dab.ay_packed.w != contact { break; }
+            let candidate = countTrailingZeros(rem);
+            rem &= rem - 1u;
+            let d = world - wet_dabs.plots[candidate].dab.c_ax.xy;
+            let local = plot_local(candidate, d);
+            let tip_pe = wet_dabs.plots[candidate].extra.params.xy;
+            var m = eval_tip(local, tip_pe.x, tip_pe.y, no_aa);
+            if (flags & FLAG_TILT_FADE) != 0u {
+                m *= clamp(1.0 - dot(d, wet_dabs.plots[candidate].extra.fade_grain_lod.xy), 0.0, 1.0);
             }
+            if m > 0.0 {
+                let grained = wet_grain(m, world, d, candidate, flags, &canvas_g, &paper_q, &paper_loaded);
+                let strength = clamp(wet_dabs.plots[candidate].extra.params.w * grained.x, 0.0, 1.0);
+                let nearness = strength * grained.y / (1.0 + 0.01 * length(local));
+                if nearness > nearest.nearness { nearest = Nearest(candidate, nearness, vec2<f32>(strength, grained.y)); }
+            }
+            if rem != 0u && wet_dabs.plots[countTrailingZeros(rem)].dab.ay_packed.w == wet_dabs.plots[candidate].dab.ay_packed.w { continue; }
+            let plot_idx = nearest.plot;
+            let laid = nearest.laid;
+            nearest = Nearest();
             if laid.x <= 0.0 { continue; }
             let loc = plot_local(plot_idx, world - wet_dabs.plots[plot_idx].dab.c_ax.xy);
             wet_load_h(aword_idx, lane, &h_pair, &h_loaded, &h);
