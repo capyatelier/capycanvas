@@ -17,7 +17,7 @@ use layer_ui::brush_pack::{
     PortableBrushRef, PortableSetRef,
 };
 use layer_ui::paper_library::{BrushAssetKind, stored_paper};
-use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip, ToolMemory};
+use layer_ui::{BrushCurveKey, CurveChoice, PenInput, SavedBrushTexture, SavedBrushTip, ToolMemory};
 use psd_format::PsdError;
 use psd_format::abr::{AbrFile, AbrSample, LegacyTip, parse_within, write_v6_folders};
 use psd_format::descriptor::{Descriptor, Id, UnicodeString, Value};
@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicBool;
 const FULL_SCATTER_DIAMETERS: f32 = 0.5;
 const MAX_ABR_SCATTER: f32 = 10.0;
 const JITTER_ALONE_REACH: f32 = 0.75;
+const FULL_LEAN_OF_PEN_LYING_DOWN: f32 = std::f32::consts::FRAC_2_PI;
 const FULL_ANGLE_JITTER_TURN: f32 = 0.5;
 
 fn desc_obj<'a>(d: &'a Descriptor, key: &str) -> Option<&'a Descriptor> {
@@ -616,6 +617,9 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let shared = if longest > 0.0 { &FALLING_CURVE } else { &LINEAR_CURVE };
             let falls: Vec<_> = fades.iter().map(|(key, steps)| (key.as_str(), falling_curve(*steps as f32 / longest))).collect();
             let mut curves = input_curves(PenInput::Fade, Some(shared), falls.iter().map(|(key, points)| (*key, points.as_slice())));
+            if settings.keys().any(|key| key.ends_with("@tilt") && key != "angle@tilt") {
+                curves.insert(BrushCurveKey::Input(PenInput::Tilt), CurveChoice::Points(vec![[0.0, 1.0], [1.0, 1.0 - FULL_LEAN_OF_PEN_LYING_DOWN]]));
+            }
             start_from_flattest_tip(&mut settings, &mut curves);
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
@@ -683,7 +687,10 @@ fn mapping_for(brush: &BrushSnapshot, target: BrushTarget) -> (i32, f32, f32) {
         } else { m.output_scale.abs().clamp(0.0, 1.0) };
         match m.sensor {
             BrushSensor::Pressure if ctrl == 0 => { ctrl = 2; min = 1.0 - amt; }
-            BrushSensor::TiltMagnitude if ctrl == 0 => { ctrl = 3; min = 1.0 - amt; }
+            BrushSensor::TiltMagnitude if ctrl == 0 => {
+                let [upright, leaning] = [0.0, 1.0].map(|at| m.output_bias + m.output_scale * m.curve.sample(at));
+                if upright > leaning { ctrl = 3; min = 1.0 - (1.0 - leaning / upright) / FULL_LEAN_OF_PEN_LYING_DOWN; }
+            }
             BrushSensor::FadeSteps if ctrl == 0 => { ctrl = 1; min = 1.0 - amt; }
             BrushSensor::Twist if ctrl == 0 => { ctrl = 8; min = 1.0 - amt; }
             BrushSensor::Random => { jitter = jitter.max(amt); }

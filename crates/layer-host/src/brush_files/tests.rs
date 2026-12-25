@@ -369,6 +369,30 @@ fn photoshop_jitter_only_shrinks_the_tip_and_turns_it_half_way_round_at_most() {
 }
 
 #[test]
+fn photoshop_tilt_paints_in_full_upright_and_least_when_the_pen_lies_down() {
+    let read = read_photoshop(&[photoshop_round("Leaning")
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("minimumDiameter", unit_f(b"#Prc", 25.0))
+        .with("szVr", brvr(3, 0.0, 25.0))
+        .with("usePaintDynamics", Value::Boolean(true))
+        .with("opVr", brvr(3, 0.0, 0.0))]);
+    let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    for manifest in [&read.manifest, &again.manifest] {
+        let brush = manifest.brushes[0].to_snapshot().unwrap();
+        for (target, least) in [(layer_core::BrushTarget::Diameter, 0.25), (layer_core::BrushTarget::Opacity, 0.0)] {
+            let tilt = brush.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::TiltMagnitude).unwrap();
+            for degrees in [0.0f32, 20.0, 45.0] {
+                let lean = (degrees.to_radians() - tilt.input_min) / (tilt.input_max - tilt.input_min);
+                let painted = tilt.output_bias + tilt.output_scale * tilt.curve.sample(lean);
+                let expected = 1.0 - (1.0 - least) * degrees / 90.0;
+                assert!((painted - expected).abs() < 1e-4, "{target:?} at {degrees} degrees: {painted} for {expected}");
+            }
+        }
+    }
+}
+
+#[test]
 fn photoshop_roundness_flattens_the_tip_inside_its_own_size() {
     let shaped = |control, jitter, least| photoshop_round("Flat")
         .with("useTipDynamics", Value::Boolean(true))
