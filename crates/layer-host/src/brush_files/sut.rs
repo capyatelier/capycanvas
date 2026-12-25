@@ -1,6 +1,6 @@
 use super::sqlite::{self, Table, Value};
 use super::{
-    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
+    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, box_resize_gray, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
     largest_brush_size, manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -40,6 +40,9 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const C2F_MAGIC: [u8; 8] = [0x89, b'C', b'2', b'F', 0x0D, 0x0A, 0x1A, 0x0A];
 const MATERIAL_SCRATCH: u64 = 1 << 20;
 const PALE_INK_RATIO: u64 = 50;
+const RIBBON_BAR: (u32, u32) = (32, 256);
+const RIBBON_SPACING: f32 = 0.02;
+const SHORTEST_STRIP: f64 = 0.25;
 const STRAIGHT_RESPONSE: [(f32, f32); 2] = [(0.0, 0.0), (1.0, 1.0)];
 
 struct Reader<'a> { rest: &'a [u8] }
@@ -250,7 +253,6 @@ impl<'a> Iterator for EmbeddedPngs<'a> {
 
 type InkImage = (u32, u32, Vec<u8>);
 type MaterialInk = (u32, u32, Vec<u8>, Option<(u32, u32)>, bool);
-type TipCacheEntry = (String, u32, u32, bool);
 type TexCacheEntry = (String, f32, bool);
 
 fn material_blobs<'t>(table: &'t Table, key: &str) -> Vec<&'t [u8]> {
@@ -405,6 +407,47 @@ const GRAIN_MODE_CODES: [(i64, GrainBlendMode); 8] = [
     (6, GrainBlendMode::Burn), (7, GrainBlendMode::Dodge), (8, GrainBlendMode::Height), (9, GrainBlendMode::HardMix),
 ];
 
+fn turned_ink((w, h, ink): &InkImage, turn: f32) -> InkImage {
+    let (sin, cos) = turn.sin_cos();
+    let (half_w, half_h) = (*w as f32 / 2.0, *h as f32 / 2.0);
+    let side = |x: f32, y: f32| (2.0 * ((x * half_w).abs() + (y * half_h).abs())).round().max(1.0) as u32;
+    let (along, across) = (side(cos, sin), side(sin, cos));
+    let mut turned = Vec::with_capacity(along as usize * across as usize);
+    for y in 0..across {
+        for x in 0..along {
+            let (x, y) = (x as f32 + 0.5 - along as f32 / 2.0, y as f32 + 0.5 - across as f32 / 2.0);
+            let (u, v) = (cos * x + sin * y + half_w, cos * y - sin * x + half_h);
+            let inside = u >= 0.0 && v >= 0.0 && u < *w as f32 && v < *h as f32;
+            turned.push(if inside { ink[v as usize * *w as usize + u as usize] } else { 0 });
+        }
+    }
+    (along, across, turned)
+}
+
+fn ribbon_strip(tips: &[InkImage], there_and_back: bool) -> Option<InkImage> {
+    let across = tips.iter().map(|tip| tip.1).max()?;
+    let length = |tip: &InkImage| f64::from(tip.0) * f64::from(across) / f64::from(tip.1);
+    let mut order: Vec<usize> = (0..tips.len()).collect();
+    if there_and_back { order.extend((1..tips.len().max(1) - 1).rev()); }
+    let once: f64 = order.iter().map(|&tip| length(&tips[tip])).sum();
+    let order = order.repeat((SHORTEST_STRIP * f64::from(across) / once).ceil().max(1.0) as usize);
+    let total: f64 = order.iter().map(|&tip| length(&tips[tip])).sum();
+    let scale = (f64::from(layer_core::MAX_PAPER_IMAGE_EXTENT) / total.max(f64::from(across))).min(1.0);
+    let side = |length: f64| (length * scale).max(1.0) as u32;
+    let height = side(f64::from(across));
+    let scaled: Vec<InkImage> = tips.iter().map(|tip| {
+        let width = side(length(tip));
+        (width, height, box_resize_gray(tip.0, tip.1, &tip.2, width, height))
+    }).collect();
+    let mut strip = Vec::new();
+    for y in 0..height as usize {
+        for (width, _, ink) in order.iter().map(|&tip| &scaled[tip]) {
+            strip.extend_from_slice(&ink[y * *width as usize..(y + 1) * *width as usize]);
+        }
+    }
+    Some((order.iter().map(|&tip| scaled[tip].0).sum(), height, strip))
+}
+
 fn csp_grain_mode(code: i64) -> GrainBlendMode {
     GRAIN_MODE_CODES.iter().find(|&&(listed, _)| listed == code).map_or(GrainBlendMode::Multiply, |&(_, mode)| mode)
 }
@@ -533,7 +576,7 @@ pub fn read_sut(
     let mut assets = BTreeMap::new();
     let mut notes = Vec::new();
     let mut sets_by_path = HashMap::new();
-    let mut tip_cache: HashMap<String, Option<TipCacheEntry>> = HashMap::new();
+    let mut tip_cache: HashMap<String, Option<(String, bool)>> = HashMap::new();
     let mut tex_cache: HashMap<String, Option<TexCacheEntry>> = HashMap::new();
     let (mut skipped_non_brush, mut missing_materials, mut truncated) = (0usize, 0usize, false);
     let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled) = (false, false, false);
@@ -625,47 +668,60 @@ pub fn read_sut(
             settings.insert("smoothing_strength".into(), (strength / 100.0) as f32);
         }
         let patterned = num("brushusepatternimage").is_none_or(|v| v != 0.0);
-        let mut tip_dims = None;
-        let tip = if patterned && let Some(raw_arr) = blob("brushpatternimagearray") {
-            let keys = pattern_keys(raw_arr);
-            if keys.is_empty() {
-                SavedBrushTip::Round
-            } else {
-                let mut tip_assets = Vec::new();
-                for key in &keys {
-                    let hit = lookup_cached(&mut tip_cache, key, || -> Result<_, BrushImportRefusal> {
-                        let Some(mats) = materials.as_ref() else { return Ok(None); };
-                        let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
-                        check_cancelled(cancelled)?;
-                        let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
-                        let (asset, ds) = store_tip_asset(w, h, &pixels, &mut assets, budget)?;
-                        any_downsampled |= ds;
-                        Ok(Some((asset, w, h, is_thumb)))
-                    })?;
-                    if let Some((asset, w, h, is_thumb)) = hit {
-                        tip_dims = tip_dims.or(Some((*w, *h)));
-                        any_thumb_tip |= *is_thumb;
-                        tip_assets.push(asset.clone());
-                    } else {
-                        missing_materials += 1;
-                    }
-                }
-                match tip_assets.len() {
-                    0 => SavedBrushTip::Round,
-                    1 => SavedBrushTip::Image { asset: tip_assets.remove(0) },
-                    _ => {
-                        let order = match num("brushpatternordertype").map(|v| v as i64) {
-                            Some(1) => BrushTipOrder::Reverse,
-                            Some(2) => BrushTipOrder::Once,
-                            Some(3) => BrushTipOrder::Random,
-                            _ => BrushTipOrder::Repeat,
-                        };
-                        SavedBrushTip::Images { assets: tip_assets, order }
-                    }
+        let keys = if patterned { blob("brushpatternimagearray").map_or_else(Vec::new, pattern_keys) } else { Vec::new() };
+        let order = match num("brushpatternordertype").map(|v| v as i64) {
+            Some(1) => BrushTipOrder::Reverse,
+            Some(2) => BrushTipOrder::Once,
+            Some(3) => BrushTipOrder::Random,
+            _ => BrushTipOrder::Repeat,
+        };
+        let mut ribbon = None;
+        if num("brushribbon").is_some_and(|v| v != 0.0) && num("brushusespray").is_none_or(|v| v == 0.0) && let Some(mats) = materials.as_ref() {
+            let turn = num("brushrotation").map_or(0.0, |v| (v as f32).to_radians()) - FRAC_PI_2;
+            let mut tips: Vec<InkImage> = Vec::new();
+            for key in &keys {
+                let held = budget.used_bytes + tips.iter().map(|tip| tip.2.len() as u64).sum::<u64>();
+                let found = material_ink(mats, key, budget.max_bytes.saturating_sub(held), cancelled);
+                check_cancelled(cancelled)?;
+                if let Some((w, h, ink, _, is_thumb)) = found {
+                    any_thumb_tip |= is_thumb;
+                    tips.push(turned_ink(&(w, h, ink), turn));
+                } else {
+                    missing_materials += 1;
                 }
             }
+            if let Some((along, across, ink)) = ribbon_strip(&tips, order == BrushTipOrder::Reverse) {
+                let strip = store_texture_asset(along, across, &ink, &mut assets, budget)?;
+                let (bar, _) = store_tip_asset(RIBBON_BAR.0, RIBBON_BAR.1, &[255; (RIBBON_BAR.0 * RIBBON_BAR.1) as usize], &mut assets, budget)?;
+                ribbon = Some((bar, strip, along as f32 / across as f32));
+            }
+        }
+        let tip = if let Some((bar, ..)) = &ribbon {
+            SavedBrushTip::Image { asset: bar.clone() }
         } else {
-            SavedBrushTip::Round
+            let mut tip_assets = Vec::new();
+            for key in &keys {
+                let hit = lookup_cached(&mut tip_cache, key, || -> Result<_, BrushImportRefusal> {
+                    let Some(mats) = materials.as_ref() else { return Ok(None); };
+                    let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
+                    check_cancelled(cancelled)?;
+                    let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
+                    let (asset, ds) = store_tip_asset(w, h, &pixels, &mut assets, budget)?;
+                    any_downsampled |= ds;
+                    Ok(Some((asset, is_thumb)))
+                })?;
+                if let Some((asset, is_thumb)) = hit {
+                    any_thumb_tip |= *is_thumb;
+                    tip_assets.push(asset.clone());
+                } else {
+                    missing_materials += 1;
+                }
+            }
+            match tip_assets.len() {
+                0 => SavedBrushTip::Round,
+                1 => SavedBrushTip::Image { asset: tip_assets.remove(0) },
+                _ => SavedBrushTip::Images { assets: tip_assets, order },
+            }
         };
         if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
             settings.insert("hardness".into(), hardness);
@@ -677,9 +733,7 @@ pub fn read_sut(
             settings.insert("squash_direction".into(), if vert { 0.0 } else { 1.0 });
         }
         let turns = num("brushrotationeffector").map_or(0, |v| v as i64);
-        let ribbon = num("brushribbon").is_some_and(|v| v != 0.0);
-        let follows = ribbon || Dynamic::Motion.drives(turns);
-        if follows {
+        if Dynamic::Motion.drives(turns) {
             settings.insert("angle_follow".into(), 1.0);
         } else if Dynamic::Tilt.drives(turns) {
             settings.insert("angle_follow".into(), 2.0);
@@ -697,8 +751,7 @@ pub fn read_sut(
             .or(particle_angle)
             .or_else(|| num("brushrotation"))
             .map_or(0.0, |v| (v as f32).to_radians());
-        let adj_angle = raw_angle - if ribbon { FRAC_PI_2 } else { 0.0 };
-        settings.insert("angle".into(), normalize_angle_radians(adj_angle));
+        settings.insert("angle".into(), normalize_angle_radians(raw_angle));
         if let Some((_, share)) = random_particles {
             settings.insert("rotation_jitter".into(), (share / 200.0) as f32);
         } else if Dynamic::Random.drives(turns) {
@@ -707,23 +760,9 @@ pub fn read_sut(
             settings.insert("rotation_jitter".into(), rand);
         }
         let fixed_interval = num("brushautointervaltype").is_none_or(|v| v == 0.0);
-        let mut stamp_size = brush_size;
-        if ribbon && let Some((w, h)) = tip_dims {
-            let (c, s) = (adj_angle.cos().abs(), adj_angle.sin().abs());
-            let (w, h) = (w as f32, h as f32);
-            let longest = w.max(h).max(1.0);
-            let (along, across) = (c * w + s * h, s * w + c * h);
-            settings.insert("spacing".into(), (along / longest).clamp(0.005, 10.0));
-            if across >= 1.0 {
-                stamp_size = (brush_size * longest / across).clamp(0.5, largest_brush_size());
-                settings.insert("size".into(), stamp_size);
-            }
-        } else if fixed_interval && let Some(iv) = num("brushinterval").filter(|v| *v > 0.0) {
+        if fixed_interval && let Some(iv) = num("brushinterval").filter(|v| *v > 0.0) {
             settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
-            if !ribbon
-                && num("brushusespray").is_none_or(|v| v == 0.0)
-                && let Some(eff) = effector("brushintervaleffector")
-            {
+            if num("brushusespray").is_none_or(|v| v == 0.0) && let Some(eff) = effector("brushintervaleffector") {
                 apply_effector(&mut settings, &mut responses, "spacing", &eff, 6);
             }
         } else {
@@ -763,7 +802,7 @@ pub fn read_sut(
                 apply_effector(&mut settings, &mut responses, target, &eff, priority as u8);
             }
         }
-        let thinnest = (num("brushthickness") == Some(100.0) && num("brushverticalthicknes") == Some(1.0) && !ribbon
+        let thinnest = (num("brushthickness") == Some(100.0) && num("brushverticalthicknes") == Some(1.0) && num("brushribbon").is_none_or(|v| v == 0.0)
             && num("brushusespray").is_some_and(|v| v == 0.0 || v == 1.0))
             .then(|| effector("brushthicknesseffector").and_then(|e| e.random_floor_alone()))
             .flatten()
@@ -790,8 +829,8 @@ pub fn read_sut(
                 settings.insert("taper_end_share".into(), taper_end.unwrap_or(0.0).clamp(0.0, BrushTaper::MAX_PROPORTIONAL_SHARE));
             } else {
                 settings.insert("taper".into(), TaperMode::Fixed as u8 as f32);
-                settings.insert("taper_start_widths".into(), (taper_start.unwrap_or(0.0) / stamp_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
-                settings.insert("taper_end_widths".into(), (taper_end.unwrap_or(0.0) / stamp_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
+                settings.insert("taper_start_widths".into(), (taper_start.unwrap_or(0.0) / brush_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
+                settings.insert("taper_end_widths".into(), (taper_end.unwrap_or(0.0) / brush_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
             }
             settings.insert("taper_pointiness".into(), size_taper.clamp(0.0, 1.0));
         } else if (num("brushusein") == Some(0.0) && num("brushuseout") == Some(0.0))
@@ -871,7 +910,17 @@ pub fn read_sut(
             settings.insert("color_mixing".into(), f32::from(mix_space as u8));
         }
         let mut texture = None;
-        if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
+        if let Some((_, strip, repeat)) = ribbon {
+            let stamped = |key: &str| ["spacing", "roundness", "rotation_jitter"].iter().any(|own| key.starts_with(own));
+            settings.retain(|key, _| !stamped(key));
+            responses.retain(|response| !stamped(response.2));
+            settings.extend([
+                ("spacing", RIBBON_SPACING), ("roundness", 1.0), ("angle", 0.0), ("angle_follow", 1.0), ("overlap", BrushAccumulation::Max as u8 as f32),
+                ("grain_depth", 1.0), ("grain_mode", GrainBlendMode::Multiply as u8 as f32), ("grain_placement", GrainPlacement::FollowsStroke as u8 as f32),
+                ("grain_texture_width", 1.0), ("grain_repeat_length", repeat.clamp(0.25, 64.0)), ("grain_start_at_stroke_start", 1.0),
+            ].map(|(key, value)| (key.to_string(), value)));
+            texture = Some(SavedBrushTexture::Image { asset: strip });
+        } else if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
             let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
                 let Some(mats) = materials.as_ref() else { return Ok(None); };
                 let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);

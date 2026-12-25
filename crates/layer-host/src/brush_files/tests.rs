@@ -1501,52 +1501,75 @@ fn clip_studio_random_size_stays_under_the_chosen_size() {
 mod procreate_color;
 
 #[test]
-fn clip_studio_ribbons_take_their_size_across_the_stroke() {
-    let rows = [("Chain", 40, 200, 0.0), ("Wires", 200, 40, 90.0), ("Zipper", 62, 33, 180.0)];
-    let pattern = |name: &str| [vec![0u8; 6], utf16le(&format!("0:data:{name}")), vec![0, 0]].concat();
-    let strip = |w: u32, h: u32| layer_core::tip_masks::encode_tip_png(w, h, &vec![255; (w * h) as usize]).unwrap();
+fn clip_studio_ribbons_run_along_the_stroke_as_one_strip() {
+    let tiles: BTreeMap<String, (u32, u32)> = [("a", (8, 4)), ("b", (4, 2)), ("c", (8, 4)), ("thin", (1, 8))].map(|(name, size)| (name.to_string(), size)).into_iter()
+        .chain((0..10).map(|i| (format!("long{i}"), (512, 100)))).collect();
+    let ink = |(w, h): (u32, u32)| (0..w * h).map(|i| (i * 29 + w) as u8).collect::<Vec<_>>();
+    let long: Vec<String> = (0..10).map(|i| format!("long{i}")).collect();
+    let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let rows = [
+        ("Flat", named(&["a"]), 90.0, 0, 0, Some(2.0)),
+        ("Down", named(&["a"]), 0.0, 0, 0, Some(0.5)),
+        ("Upside", named(&["a"]), 270.0, 0, 0, Some(2.0)),
+        ("Pair", named(&["a", "b"]), 90.0, 0, 0, Some(4.0)),
+        ("Back", named(&["a", "b", "c"]), 90.0, 1, 0, Some(8.0)),
+        ("Thin", named(&["thin"]), 90.0, 0, 0, Some(0.25)),
+        ("Long", long, 90.0, 0, 0, Some(51.13)),
+        ("Spray", named(&["a"]), 90.0, 0, 1, None),
+        ("Bare", vec![], 90.0, 0, 0, None),
+    ];
+    let pattern = |names: &[String]| names.iter().fold(vec![0u8; 6], |blob, name| [blob, utf16le(&format!("0:data:{name}")), vec![0, 0]].concat());
     let db = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
         (
             "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushRibbon INTEGER, BrushRotation REAL)",
-            rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Int(id), SqlValue::Real(30.0), SqlValue::Int(1), SqlValue::Blob(pattern(row.0)), SqlValue::Int(1), SqlValue::Real(row.3)]).collect(),
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushRibbon INTEGER, BrushRotation REAL, BrushPatternOrderType INTEGER, BrushUseSpray INTEGER, BrushInterval REAL)",
+            rows.iter().zip(1..).map(|(row, id)| vec![
+                SqlValue::Int(id), SqlValue::Real(30.0), SqlValue::Int(1), SqlValue::Blob(pattern(&row.1)), SqlValue::Int(1), SqlValue::Real(row.2), SqlValue::Int(row.3), SqlValue::Int(row.4), SqlValue::Real(40.0),
+            ]).collect(),
         ),
         (
             "MaterialFile",
             "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
-            rows.iter().map(|row| vec![SqlValue::Text(format!("0:data:{}", row.0)), SqlValue::Blob(strip(row.1, row.2))]).collect(),
+            tiles.iter().map(|(name, &(w, h))| {
+                let paper: Vec<u8> = ink((w, h)).iter().map(|ink| 255 - ink).collect();
+                vec![SqlValue::Text(format!("0:data:{name}")), SqlValue::Blob(layer_core::tip_masks::encode_tip_png(w, h, &paper).unwrap())]
+            }).collect(),
         ),
     ]);
     let read = read_sut(&db, "ribbons.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    let ribbon = |name: &str| {
-        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
-        ["size", "spacing"].map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
-    };
-    assert_eq!(ribbon("Chain"), [Some(150.0), Some(1.0)]);
-    assert_eq!(ribbon("Wires"), [Some(150.0), Some(1.0)]);
-    assert_eq!(ribbon("Zipper"), [Some(30.0), Some(0.532)]);
+    let mut strips = BTreeMap::new();
+    for (brush, row) in read.manifest.brushes.iter().zip(&rows) {
+        let snap = brush.to_snapshot().unwrap();
+        let grain = snap.grain.as_ref().filter(|_| snap.stamp_grain_eligibility().follows_stroke());
+        assert_eq!(grain.map(|grain| (grain.repeat_length * 100.0).round() / 100.0), row.5, "{}", row.0);
+        let Some(grain) = grain else {
+            assert_eq!((brush.settings["spacing"], brush.settings["angle_follow"]), (0.4, 0.0), "{}", row.0);
+            continue;
+        };
+        assert_eq!((snap.diameter, snap.aspect, snap.angle_radians, snap.shape.follow_direction, grain.texture_width), (30.0, 1.0, 0.0, 1.0, 1.0), "{}", row.0);
+        assert_eq!(snap.rendering.accumulation, layer_core::BrushAccumulation::Max, "{}", row.0);
+        assert!(snap.spacing < 0.05 && grain.start_at_stroke_start && !grain.repeat_across, "{}", row.0);
+        let Some(SavedBrushTexture::Image { asset }) = &brush.texture else { panic!("{} has no strip", row.0) };
+        let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+        let image = stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap();
+        let (along, across, ink) = layer_ui::paper_library::texture_mask(&image).unwrap();
+        strips.insert(row.0, (along, across, ink.to_vec()));
+    }
+    let (a, b, c) = (ink((8, 4)), ink((4, 2)), ink((8, 4)));
+    assert_eq!(strips["Flat"], (8, 4, a.clone()));
+    let turned = |of: &dyn Fn(usize, usize) -> usize, w: usize, h: usize| (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| a[of(x, y)]).collect::<Vec<_>>();
+    assert_eq!(strips["Down"], (4, 8, turned(&|x, y| x * 8 + 7 - y, 4, 8)));
+    assert_eq!(strips["Upside"], (8, 4, turned(&|x, y| (3 - y) * 8 + 7 - x, 8, 4)));
+    let row_of = |y: usize| [a[y * 8..][..8].to_vec(), (0..8).map(|x| b[y / 2 * 4 + x / 2]).collect(), c[y * 8..][..8].to_vec()];
+    assert_eq!(strips["Pair"], (16, 4, (0..4).flat_map(|y| row_of(y)[..2].concat()).collect()));
+    assert_eq!(strips["Back"], (32, 4, (0..4).flat_map(|y| [&row_of(y)[..], &row_of(y)[1..2]].concat().concat()).collect()));
+    assert_eq!((strips["Thin"].0, strips["Thin"].1), (2, 8));
+    assert_eq!((strips["Long"].0, strips["Long"].1), (4090, 80));
 }
 
 #[test]
-fn clip_studio_small_diagonal_ribbons_stay_at_the_smallest_size() {
-    let pattern = [vec![0u8; 6], utf16le("0:data:square"), vec![0, 0]].concat();
-    let tip = layer_core::tip_masks::encode_tip_png(64, 64, &[255; 64 * 64]).unwrap();
-    let db = test_database(&[
-        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Diagonal".into()), SqlValue::Int(1)]]),
-        (
-            "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushRibbon INTEGER, BrushRotation REAL)",
-            vec![vec![SqlValue::Int(1), SqlValue::Real(0.6), SqlValue::Int(1), SqlValue::Blob(pattern), SqlValue::Int(1), SqlValue::Real(45.0)]],
-        ),
-        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:square".into()), SqlValue::Blob(tip)]]),
-    ]);
-    let read = read_sut(&db, "diagonal-ribbon.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    assert_eq!(read.manifest.brushes[0].settings["size"], 0.5);
-}
-
-#[test]
-fn clip_studio_resized_ribbons_keep_their_fixed_taper_length() {
+fn clip_studio_ribbons_keep_their_fixed_taper_length() {
     let pattern = [vec![0u8; 6], utf16le("0:data:chain"), vec![0, 0]].concat();
     let tip = layer_core::tip_masks::encode_tip_png(40, 200, &[255; 40 * 200]).unwrap();
     let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
@@ -1564,7 +1587,7 @@ fn clip_studio_resized_ribbons_keep_their_fixed_taper_length() {
     let base = brush.base_preset().unwrap() as u32;
     let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
     assert_eq!(snap.taper.mode, TaperMode::Fixed);
-    assert!((snap.diameter - 150.0).abs() < 1e-3);
+    assert_eq!(snap.diameter, 30.0);
     assert!((snap.taper.fixed_widths[0] * snap.diameter - 60.0).abs() < 1e-3, "{}", snap.taper.fixed_widths[0] * snap.diameter);
 }
 
@@ -1682,7 +1705,7 @@ fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
     let quarter = |k: usize| (read.manifest.brushes[k].settings["angle"] - std::f32::consts::FRAC_PI_2).abs() < 1e-6;
     assert_eq!((first.settings.get("angle_follow"), quarter(0), snap.shape.rotation_jitter), (Some(&1.0), true, 0.25));
     assert_eq!((jitter(1), jitter(2), jitter(3), jitter(4)), (Some(0.5), None, Some(0.5), Some(0.5)));
-    assert_eq!((quarter(2), quarter(3), read.manifest.brushes[4].settings["angle"].abs() < 1e-6), (true, true, true));
+    assert_eq!((quarter(2), quarter(3), quarter(4)), (true, true, true));
 }
 
 mod procreate_edges;
