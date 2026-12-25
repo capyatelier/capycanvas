@@ -117,9 +117,11 @@ private struct Frame {
     let new = elements.matching(NSPredicate(format:"label == %@ OR label == %@ OR label == %@", "New drawing", "New", "New…")).firstMatch
     XCTAssertTrue(new.waitForExistence(timeout:60), app.debugDescription)
     new.tap()
-    let create = elements.matching(NSPredicate(format:"label == %@", "Create")).firstMatch
-    XCTAssertTrue(create.waitForExistence(timeout:10), app.debugDescription)
-    create.tap()
+    for label in ["Presets", "Sketch", "Sketchbook A4", "Select", "Create"] {
+        let control = elements.matching(NSPredicate(format:"label == %@", label)).firstMatch
+        XCTAssertTrue(control.waitForExistence(timeout:10), label + "\n" + app.debugDescription)
+        control.tap()
+    }
     XCTAssertTrue(canvas.waitForExistence(timeout:30), app.debugDescription)
 }
 
