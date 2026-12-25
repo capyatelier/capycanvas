@@ -328,6 +328,12 @@ pub fn builtin_tip_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)> {
     Some((TIP_MASK_SIZE, TIP_MASK_SIZE, pixels))
 }
 
+pub fn builtin_picture_png(asset: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+    if let Some((_, png)) = IMAGE_TIPS.iter().chain(STROKE_TEXTURES).find(|(id, _)| *id == asset) { return Some((*png).into()); }
+    let (width, height, pixels) = builtin_tip_pixels(asset)?;
+    encode_tip_png(width, height, &pixels).ok().map(Into::into)
+}
+
 pub fn builtin_tip_preview(asset: &str) -> Option<&'static [u8]> {
     let index = BUILTIN_TIPS.iter().position(|&id| id == asset)?;
     let stride = (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize;

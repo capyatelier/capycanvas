@@ -300,4 +300,4 @@ fn schema() -> Json {
 }
 
 #[test]
-fn the_published_schema_is_that_of_the_table() { keep_up_to_date("brush-recipe.schema.json", &format!("{}\n", schema())); }
+fn the_published_schema_is_that_of_the_table() { keep_up_to_date("docs/reference/brush-recipe.schema.json", &format!("{}\n", schema())); }

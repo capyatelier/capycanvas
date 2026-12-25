@@ -1,3 +1,4 @@
+use super::forgive::Piece;
 use super::needs;
 use super::table::{
     self, CURVE_POINTS, CURVES, IMAGE_RULES, JOIN_STRENGTH, Kind, MainOnly, NAME_LENGTH, PART_RULES, POINT_ENDS, PRESSURE_CURVE_POINTS,
@@ -27,24 +28,28 @@ pub enum Reading {
 }
 
 pub fn read(bytes: &[u8]) -> Reading {
-    let mistake = |place: &str, why: String| Reading::Mistakes(vec![Mistake::new(place, why)]);
-    let json = match parse_json(bytes, PROCREATE_RECIPE_BYTES) {
-        Ok(json) => json,
-        Err(error) => return mistake("$", error.to_string()),
-    };
-    if json["format"] != FORMAT { return mistake("$.format", "is not a Capy brush".into()); }
+    match parse_json(bytes, PROCREATE_RECIPE_BYTES) {
+        Ok(json) => read_json(&json, bytes.len()),
+        Err(error) => refused("$", error.to_string()),
+    }
+}
+
+pub(super) fn refused(place: &str, why: impl Into<String>) -> Reading { Reading::Mistakes(vec![Mistake::new(place, why)]) }
+
+pub(super) fn read_json(json: &Json, length: usize) -> Reading {
+    if json["format"] != FORMAT { return refused("$.format", "is not a Capy brush"); }
     let imported = json["parts"].as_array().into_iter().flatten().any(|part| part["engine"] == Engine::Procreate.id());
-    if bytes.len() > RECIPE_BYTES && !imported { return mistake("$", format!("is larger than {} MiB", RECIPE_BYTES >> 20)); }
+    if length > RECIPE_BYTES && !imported { return refused("$", format!("is larger than {} MiB", RECIPE_BYTES >> 20)); }
     match json["version"].as_f64() {
         Some(version) if version >= 1.0 && version.fract() == 0.0 => {
             if version > KNOWN_VERSION as f64 {
-                return Reading::NeedsNewer { name: json["name"].as_str().map(str::to_owned), images: image_names(&json) };
+                return Reading::NeedsNewer { name: json["name"].as_str().map(str::to_owned), images: image_names(json) };
             }
         }
-        _ => return mistake("$.version", "is not a version".into()),
+        _ => return refused("$.version", "is not a version"),
     }
     let mut reader = Reader::default();
-    match reader.recipe(&json) {
+    match reader.recipe(json) {
         Some(recipe) if reader.mistakes.is_empty() => {
             reader.mistakes = needs::mistakes(&recipe);
             reader.beyond_the_words(&recipe);
@@ -96,10 +101,12 @@ impl Reader {
         None
     }
 
+    fn miss_piece(&mut self, place: &str, why: String, piece: Piece) { self.mistakes.push(Mistake::new(place, why).of(piece)); }
+
     fn object<'a>(&mut self, json: &'a Json, place: &str, known: &[&str], needed: &[&str]) -> Option<Members<'a>> {
         let Some(members) = json.as_object() else { return self.miss(place, "is not an object") };
-        for key in members.keys().filter(|key| !known.contains(&key.as_str())) { self.miss::<()>(place, format!("has unknown `{key}`")); }
-        for key in needed.iter().filter(|key| !members.contains_key(**key)) { self.miss::<()>(place, format!("misses `{key}`")); }
+        for key in members.keys().filter(|key| !known.contains(&key.as_str())) { self.miss_piece(place, format!("has unknown `{key}`"), Piece::Member(key.clone())); }
+        for key in needed.iter().filter(|key| !members.contains_key(**key)) { self.miss_piece(place, format!("misses `{key}`"), Piece::Member((*key).into())); }
         Some(members)
     }
 
@@ -434,7 +441,7 @@ impl Reader {
             self.twice(&format!("{place}.tip.images"), part.tip.images.iter().map(|image| image.id.as_str()));
             self.rules_together(&part.rules, &format!("{place}.rules"), &When::new());
             for image in &part.tip.images {
-                let of_image = format!("{place}.tip.{}", image.id);
+                let of_image = format!("{place}.tip.images.{}", image.id);
                 self.possible(&image.when, &When::new(), &format!("{of_image}.when"));
                 self.rules_together(&image.rules, &format!("{of_image}.rules"), &image.when);
             }
@@ -447,7 +454,7 @@ impl Reader {
     fn twice<'a>(&mut self, place: &str, ids: impl Iterator<Item = &'a str>) {
         let mut seen = BTreeSet::new();
         let twice: BTreeSet<_> = ids.filter(|id| !seen.insert(*id)).collect();
-        for id in twice { self.miss::<()>(place, format!("`{id}` is there twice")); }
+        for id in twice { self.miss_piece(place, format!("`{id}` is there twice"), Piece::Again(id.into())); }
     }
 
     fn possible(&mut self, when: &When, image: &When, place: &str) {
@@ -470,7 +477,7 @@ impl Reader {
             if let Some(scale) = &rule.scale { self.in_32_bits(scale, &format!("{at}.scale")); }
             let replaces = |other: &Rule| rule.how == How::Replace && other.how == How::Replace && other.target == rule.target;
             for other in rules[i + 1..].iter().filter(|other| replaces(other) && never_together(&rule.when, &other.when).is_none()) {
-                self.miss::<()>(place, format!("`{}` and `{}` both replace `{}` at the same time", rule.id, other.id, rule.target));
+                self.miss_piece(place, format!("`{}` and `{}` both replace `{}` at the same time", rule.id, other.id, rule.target), Piece::Again(other.id.clone()));
             }
         }
     }

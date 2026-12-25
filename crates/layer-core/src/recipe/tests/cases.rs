@@ -1,16 +1,16 @@
 use super::*;
 use serde_json::json;
 
-fn recipe_text(name: &str) -> String {
+pub(super) fn recipe_text(name: &str) -> String {
     let case = cases().find(|case| case["title"] == name).unwrap();
     case["recipe"].as_str().unwrap().to_owned()
 }
 
-fn cases() -> impl Iterator<Item = Json> {
+pub(super) fn cases() -> impl Iterator<Item = Json> {
     include_str!("fixtures/cases.jsonl").lines().map(|line| serde_json::from_str(line).unwrap())
 }
 
-fn opened(text: &str) -> Recipe {
+pub(super) fn opened(text: &str) -> Recipe {
     match read(text.as_bytes()) { Reading::Recipe(recipe) => *recipe, other => panic!("{other:?}\n{text}") }
 }
 

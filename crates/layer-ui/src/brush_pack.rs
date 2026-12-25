@@ -8,6 +8,7 @@ use crate::paper_library::{valid_paper_id, BrushAssetCapacity, BrushAssetKind};
 use crate::tools::{self, OwnBrush, Tool, ToolGroup, ToolMemory, OWN_BRUSH_FIRST};
 use layer_core::authored::PortableId;
 use layer_core::color::RgbColor;
+use layer_core::recipe::{Recipe, SavedRecipe};
 use layer_core::DefaultBrushPreset;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -691,6 +692,31 @@ impl ToolMemory {
         }
         Ok(out)
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportedPack {
+    pub name: Option<String>,
+    pub sets: Vec<ImportedSet>,
+    pub brushes: Vec<ImportedBrush>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportedSet {
+    pub name: String,
+    pub tool: Tool,
+    pub origin: Option<ToolGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportedBrush {
+    pub recipe: SavedRecipe,
+    pub set: Option<usize>,
+    pub meta: BrushMeta,
+}
+
+impl From<&Recipe> for ImportedBrush {
+    fn from(recipe: &Recipe) -> Self { Self { recipe: recipe.into(), set: None, meta: BrushMeta::default() } }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

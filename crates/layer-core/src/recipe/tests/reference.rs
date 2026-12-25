@@ -122,4 +122,4 @@ fn page() -> String {
 }
 
 #[test]
-fn the_reference_page_is_that_of_the_table() { keep_up_to_date("brush-recipe.md", &page()); }
+fn the_reference_page_is_that_of_the_table() { keep_up_to_date("docs/reference/brush-recipe.md", &page()); }

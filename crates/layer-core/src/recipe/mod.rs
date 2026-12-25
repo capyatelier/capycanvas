@@ -1,20 +1,29 @@
+mod change;
 mod compile;
 mod convert;
+mod forgive;
 mod laws;
 mod needs;
+mod pictures;
 mod read;
+mod saved;
 pub mod table;
 #[cfg(test)]
 mod tests;
 mod write;
 
+pub use change::RecipeChange;
 pub use compile::{Compiled, CompiledSecond, compile};
 pub use convert::{Converted, from_snapshot};
+pub use forgive::read_saved;
 pub use needs::asleep;
+pub use pictures::{PictureUse, built_in_picture, built_in_picture_name};
 pub use read::{KNOWN_VERSION, Reading, image_names, read};
+pub use saved::SavedRecipe;
 pub use write::write;
 
 use crate::BrushSensor;
+use forgive::Piece;
 use serde_json::{Map, Value as Json};
 use std::{collections::BTreeMap, fmt};
 use table::Value;
@@ -314,10 +323,13 @@ pub struct Original {
 pub struct Mistake {
     pub place: String,
     pub why: String,
+    piece: Piece,
 }
 
 impl Mistake {
-    fn new(place: impl Into<String>, why: impl Into<String>) -> Self { Self { place: place.into(), why: why.into() } }
+    fn new(place: impl Into<String>, why: impl Into<String>) -> Self { Self { place: place.into(), why: why.into(), piece: Piece::Place } }
+
+    fn of(self, piece: Piece) -> Self { Self { piece, ..self } }
 }
 
 impl fmt::Display for Mistake {

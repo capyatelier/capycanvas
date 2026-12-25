@@ -2,6 +2,7 @@ use super::table::{
     self, Engines, Fact, MIXING, Need, ORDER_NEEDS, RETOUCH_NEEDS, RETOUCH_TOOL_NEEDS, RETOUCH_TOOLS, SECOND_COLOR_NEEDS, Setting, TEXTURE_NEEDS,
     TIP_SECOND_COLOR_NEEDS, Value, WEIGHT_NEEDS,
 };
+use super::forgive::Piece;
 use super::{Engine, Mistake, Part, Recipe, TipOrder, Tool};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,7 +143,13 @@ fn unmet(recipe: &Recipe, asleep: bool) -> Vec<Mistake> {
                     Subject::RulesOn(id) => format!("a rule on `{id}` "),
                     _ => String::new(),
                 };
-                Mistake::new(view.place(subject), format!("{name}needs {}", said(&need, view.part.engine.bit())))
+                let piece = match subject {
+                    Subject::Setting(id) if view.part.settings.contains_key(id) => Piece::Place,
+                    Subject::Setting(id) | Subject::RulesOn(id) => Piece::RulesOn(id),
+                    Subject::Weight => Piece::Weights,
+                    _ => Piece::Place,
+                };
+                Mistake::new(view.place(subject), format!("{name}needs {}", said(&need, view.part.engine.bit()))).of(piece)
             })
         })
         .collect()

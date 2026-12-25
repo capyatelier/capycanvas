@@ -16,7 +16,7 @@ use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_iden
 use layer_core::{BrushAccumulation, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
-    BrushArchiveManifest, BrushImportNote, BrushImportRefusal, MAX_BRUSH_JOB_BRUSHES,
+    BrushArchiveManifest, BrushImportNote, BrushImportRefusal, ImportedPack, MAX_BRUSH_JOB_BRUSHES,
     ManifestError, PackAsset, PackSet, PortableSetRef, canonical_asset_path,
 };
 use layer_ui::paper_library::{
@@ -81,6 +81,21 @@ pub(super) fn manifest_refusal(err: ManifestError) -> BrushImportRefusal {
     match err {
         ManifestError::UnsupportedVersion => BrushImportRefusal::UnsupportedVersion,
         _ => BrushImportRefusal::DamagedFile,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReadBrushes {
+    pub pack: ImportedPack,
+    pub pictures: BTreeMap<String, Vec<u8>>,
+    pub notes: Vec<BrushImportNote>,
+}
+
+impl ReadBrushes {
+    pub fn add_picture(&mut self, png: Vec<u8>) -> String {
+        let name = sha256_hex(&png);
+        self.pictures.entry(name.clone()).or_insert(png);
+        name
     }
 }
 
