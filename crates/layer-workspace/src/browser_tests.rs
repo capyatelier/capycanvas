@@ -712,6 +712,38 @@ fn browser_records_that_cannot_be_read_leave_the_rest_of_the_store_readable() {
 }
 
 #[test]
+fn a_stored_change_that_cannot_be_read_leaves_the_store_open() {
+    let mut db = BrowserDatabase::default();
+    let owner = Owner::fresh();
+    let batch = CommitBatch::prepare(owner.clone(), vec![create(workspace("Kept"))]).unwrap();
+    db.execute(StoreRequest::Commit { batch }, 1).unwrap();
+    let pin = |operation_id: &str, id| StoreRequest::ApplyOp {
+        operation_id: operation_id.into(),
+        owner: owner.clone(),
+        op: StructuralOp::Brush {
+            op: Box::new(layer_ui::BrushLibraryOp::SetPin { id, pinned: true }),
+            language: layer_ui::UiLanguage::English,
+        },
+        now: 2,
+    };
+    let applied = normalize(db.execute(pin("first", 1), 2));
+    let reopened = db.encoded().unwrap();
+    assert_eq!(normalize(BrowserDatabase::decode(&reopened).unwrap().execute(pin("first", 1), 3)), applied);
+
+    let newer = serde_json::json!({"kind": "brush", "value": {"receipt": "newer"}});
+    let mut stored: serde_json::Value = serde_json::from_str(&reopened).unwrap();
+    stored["op_results"]["first"]["result"] = newer.clone();
+    let mut db = BrowserDatabase::decode(&stored.to_string()).unwrap();
+    assert!(matches!(db.execute(StoreRequest::List, 3), Ok(StoreResponse::List(items)) if items.len() == 1));
+    assert_eq!(db.execute(pin("first", 1), 3).unwrap_err().kind, ErrorKind::InvalidData);
+    db.execute(pin("second", 2), 3).unwrap();
+    let stored = serde_json::to_value(&db).unwrap();
+    assert_eq!(stored["op_results"]["first"]["result"], newer);
+    let editing: serde_json::Value = serde_json::from_str(stored["editing"].as_str().unwrap()).unwrap();
+    assert_eq!(editing["tools"]["pins"], serde_json::json!([1, 2]));
+}
+
+#[test]
 fn a_reloaded_document_keeps_its_saved_owner_and_other_documents_start_fresh() {
     let saved = Owner::fresh();
     let text = serde_json::to_string(&saved).unwrap();

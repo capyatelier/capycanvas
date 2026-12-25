@@ -14,7 +14,7 @@ fn is_zero(value: &u64) -> bool { *value == 0 }
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredOpResult {
     hash: String,
-    result: StructuralOpResult,
+    result: serde_json::Value,
     recorded_at_ms: u64,
     #[serde(default)]
     seq: u64,
@@ -593,7 +593,7 @@ impl BrowserDatabase {
         let hash = self.validated_op(&operation_id, &owner, &op)?;
         if let Some(existing) = self.op_results.get(&operation_id) {
             self.pending_ops.remove(&operation_id);
-            return Ok(existing.result.clone());
+            return Ok(serde_json::from_value(existing.result.clone())?);
         }
         let result = match &op {
             StructuralOp::Brush { .. } => {
@@ -604,7 +604,7 @@ impl BrowserDatabase {
         };
         self.op_seq = self.op_seq.wrapping_add(1);
         let seq = self.op_seq;
-        self.op_results.insert(operation_id.clone(), StoredOpResult { hash, result: result.clone(), recorded_at_ms: now, seq });
+        self.op_results.insert(operation_id.clone(), StoredOpResult { hash, result: serde_json::to_value(&result)?, recorded_at_ms: now, seq });
         self.pending_ops.remove(&operation_id);
         self.prune_op_results(now);
         Ok(result)
