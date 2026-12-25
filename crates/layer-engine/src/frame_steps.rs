@@ -214,7 +214,7 @@ impl FrameSteps {
                 first_dab: batch.first_dab.saturating_add(first),
                 dab_count: last - first,
                 first_stroke_dab: batch.first_stroke_dab.saturating_add(u64::from(first)),
-                damage: super::damage_for_dabs(&slice[plan.dabs[0]..plan.dabs[1]]),
+                damage: batch.style.damage(&slice[plan.dabs[0]..plan.dabs[1]]),
                 ..batch.clone()
             };
             let mut out = vec![sliced];

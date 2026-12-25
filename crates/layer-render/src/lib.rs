@@ -12,6 +12,7 @@ use layer_core::{
 };
 use std::fmt;
 mod outline;
+mod tip_bounds;
 mod telemetry;
 mod selection;
 mod cursor_icons;
@@ -28,6 +29,7 @@ pub use panel_mesh::{panel_mesh, panel_mesh_with_coverage};
 pub use cursor_icons::{TOOL_CURSOR_ICONS, TOOL_CURSOR_HOTSPOTS, tool_cursor_marker};
 pub use selection::{SelectionGradient, SelectionOverlay, SelectionPaint, SelectionPaintMode, SelectionPaintResult};
 pub use outline::{TipOutline, mask_outline};
+pub use tip_bounds::TipBounds;
 pub use telemetry::{FrameRate, FrameRateSource, GlassLatency, PresentationRate, RendererTelemetry, TimingSamples,
     GpuAdapter, GpuMemory, GpuMemoryKind, MemoryPeak, MemoryPool, MemorySnapshot, MemoryBudgetSummary, ProcessMemory, ProcessMemoryKind};
 
@@ -112,6 +114,7 @@ pub enum SnapshotResult {
 pub struct BrushSource {
     pub image: layer_core::ProjectAsset,
     pub outline: std::sync::Arc<TipOutline>,
+    pub bounds: TipBounds,
 }
 
 #[derive(Clone, Debug)]
@@ -344,6 +347,7 @@ pub struct DabStyle {
     pub alpha_locked: bool,
     pub selection: Option<std::sync::Arc<layer_core::Selection>>,
     pub tip: BrushTip,
+    pub tip_bounds: std::sync::Arc<[TipBounds]>,
     pub watercolor_tip: layer_core::WatercolorTip,
     pub follow_direction: f32,
     pub mode: DabMode,
@@ -442,6 +446,22 @@ impl DabStyle {
         if eff_spacing >= 0.08 { 1 } else { 3 }
     }
 
+    fn tip_reach(&self, dab: &Dab, display_shift: u32) -> Option<[f32; 2]> {
+        let layer = ((dab.previous[3].max(0.0) + 0.5) as usize).min(self.tip_bounds.len().saturating_sub(1));
+        let Some(bounds) = self.tip_bounds.get(layer).filter(|_| !dab.is_second_tip()) else { return Some([1.0; 2]) };
+        let [x0, y0, x1, y1] = bounds.local_rect(stamp_tip_lod(dab, self, bounds.side(), display_shift))?;
+        Some([x1.max(-x0), y1.max(-y0)])
+    }
+
+    pub fn damage(&self, dabs: &[Dab]) -> Rect {
+        dabs.iter().fold(Rect::EMPTY, |all, dab| {
+            if self.tip_bounds.is_empty() || dab.is_second_tip() { return all.union(dab.bounds()); }
+            let Some([x, y]) = self.tip_reach(dab, 0).map(|reach| stamp_half_extent(dab, self, 0, reach)) else { return all };
+            let Point { x: cx, y: cy } = dab.center;
+            all.union(Rect { min: Point { x: cx - x, y: cy - y }, max: Point { x: cx + x, y: cy + y } })
+        })
+    }
+
     pub fn for_brush(brush: &layer_core::BrushSnapshot, tool: layer_core::StrokeTool) -> Self {
         let watercolor_erase = brush.execution_class() == BrushExecution::Watercolor
             && tool == layer_core::StrokeTool::Eraser;
@@ -476,6 +496,7 @@ impl DabStyle {
             alpha_locked: false,
             selection: None,
             tip: brush.tip.clone(),
+            tip_bounds: Default::default(),
             watercolor_tip: brush.shape.watercolor_tip,
             follow_direction: brush.shape.follow_direction,
             mode: match tool {
@@ -824,7 +845,7 @@ pub fn stamp_second_hit(hit: &Dab) -> Dab {
     Dab { color_rgba_linear: [0.0, 0.0, 0.0, 1.0], ..*hit }
 }
 
-type PixelBox = (u32, u32, u32, u32);
+pub type PixelBox = (u32, u32, u32, u32);
 
 fn stamp_group_metrics(bounds: impl Iterator<Item = PixelBox>) -> (u32, u64, u64) {
     const SIZES: [u32; 3] = [16, 32, 64];
@@ -1124,6 +1145,14 @@ impl OrderedDabGeom {
             [((ex * c).abs() + (ey * s).abs()) / n, ((ex * s).abs() + (ey * c).abs()) / n]
         }
     }
+    pub fn tip_lod(self, style: &DabStyle, tip_side: u32) -> f32 {
+        let rim = std::f32::consts::FRAC_1_SQRT_2;
+        let (fill_x, fill_y) = ((self.hx - rim) / self.hx, (self.hy - rim) / self.hy);
+        let w = if fill_y < fill_x { self.hx.min(rim / (1.0 - fill_y).max(1e-6)) } else { self.hx };
+        let side = tip_side.max(1) as f32;
+        let cap = if style.classic_tip_lod { 4.0 } else { 5.0 } + (side / 256.0).log2();
+        (0.5 * side / w).log2().clamp(0.0, cap.max(0.0))
+    }
     pub fn world_bounds(self, center: Point) -> [f32; 4] {
         let [dx, dy] = self.half_extent();
         [center.x - dx, center.y - dy, center.x + dx, center.y + dy]
@@ -1160,6 +1189,15 @@ pub fn ordered_dab_geom(dab: &Dab, style: &DabStyle, display_shift: u32) -> Orde
     }
 }
 
+pub fn stamp_tip_lod(dab: &Dab, style: &DabStyle, tip_side: u32, display_shift: u32) -> f32 {
+    if style.ordered_stamp { return ordered_dab_geom(dab, style, display_shift).tip_lod(style, tip_side); }
+    if !style.is_stamp() { return 0.0; }
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let thinnest = (dab.radii[0] * inv_scale).max(0.005).min((dab.radii[1] * inv_scale).max(0.005));
+    if thinnest <= 1.0 { return -1.0; }
+    (tip_side.max(1) as f32 / (thinnest * 2.0)).log2().max(0.0)
+}
+
 fn clamp_pixel_box(cx: f32, cy: f32, hx: f32, hy: f32, extent: [u32; 2]) -> Option<(u32, u32, u32, u32)> {
     let min_x = (cx - hx).floor().max(0.0) as u32;
     let min_y = (cy - hy).floor().max(0.0) as u32;
@@ -1168,22 +1206,47 @@ fn clamp_pixel_box(cx: f32, cy: f32, hx: f32, hy: f32, extent: [u32; 2]) -> Opti
     (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
 }
 
+fn square_half_extent(dab: &Dab, analytic: bool, display_shift: u32, reach: [f32; 2]) -> [f32; 2] {
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let [rx, ry] = [0, 1].map(|a| (dab.radii[a] * inv_scale).max(1.0) * reach[a]);
+    let [cos, sin] = dab.rotation;
+    if analytic {
+        [(rx * cos).hypot(ry * sin) + 1.0, (rx * sin).hypot(ry * cos) + 1.0]
+    } else {
+        [(rx * cos).abs() + (ry * sin).abs() + 1.0, (rx * sin).abs() + (ry * cos).abs() + 1.0]
+    }
+}
+
+fn stamp_half_extent(dab: &Dab, style: &DabStyle, display_shift: u32, reach: [f32; 2]) -> [f32; 2] {
+    if !style.ordered_stamp {
+        return square_half_extent(dab, matches!(style.tip, BrushTip::AnalyticEllipse), display_shift, reach);
+    }
+    let g = ordered_dab_geom(dab, style, display_shift);
+    OrderedDabGeom { hx: g.hx * reach[0], hy: g.hy * reach[1], ..g }.half_extent().map(|half| half + 1.0)
+}
+
+fn stamp_reach_pixel_bounds(
+    dab: &Dab, style: &DabStyle, extent: [u32; 2], display_shift: u32, reach: [f32; 2],
+) -> Option<PixelBox> {
+    let placed = [dab.center.x, dab.center.y, dab.radii[0], dab.radii[1]].into_iter().all(f32::is_finite);
+    let drawn = !style.ordered_stamp || dab.flow.is_finite() && dab.color_rgba_linear[3].is_finite() && dab.radii.into_iter().all(|r| r > 0.0);
+    if !placed || !drawn { return None; }
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let [hx, hy] = stamp_half_extent(dab, style, display_shift, reach);
+    clamp_pixel_box(dab.center.x * inv_scale, dab.center.y * inv_scale, hx, hy, extent)
+}
+
+pub fn stamp_dab_full_pixel_bounds(dab: &Dab, style: &DabStyle, extent: [u32; 2], display_shift: u32) -> Option<PixelBox> {
+    stamp_reach_pixel_bounds(dab, style, extent, display_shift, [1.0; 2])
+}
+
 pub fn stamp_dab_pixel_bounds_for_style(
     dab: &Dab,
     style: &DabStyle,
     extent: [u32; 2],
     display_shift: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if !style.ordered_stamp {
-        let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-        return stamp_dab_pixel_bounds_shifted(dab, analytic, extent, display_shift);
-    }
-    if ![dab.center.x, dab.center.y, dab.radii[0], dab.radii[1], dab.flow, dab.color_rgba_linear[3]]
-        .into_iter().all(f32::is_finite) || dab.radii[0] <= 0.0 || dab.radii[1] <= 0.0
-    { return None; }
-    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
-    let [dx, dy] = ordered_dab_geom(dab, style, display_shift).half_extent();
-    clamp_pixel_box(dab.center.x * inv_scale, dab.center.y * inv_scale, dx + 1.0, dy + 1.0, extent)
+) -> Option<PixelBox> {
+    stamp_reach_pixel_bounds(dab, style, extent, display_shift, style.tip_reach(dab, display_shift)?)
 }
 
 pub fn stamp_dab_pixel_bounds_shifted(
@@ -1196,14 +1259,7 @@ pub fn stamp_dab_pixel_bounds_shifted(
         return None;
     }
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
-    let rx = (dab.radii[0] * inv_scale).max(1.0);
-    let ry = (dab.radii[1] * inv_scale).max(1.0);
-    let [cos, sin] = dab.rotation;
-    let (hx, hy) = if analytic {
-        ((rx * cos).hypot(ry * sin) + 1.0, (rx * sin).hypot(ry * cos) + 1.0)
-    } else {
-        ((rx * cos).abs() + (ry * sin).abs() + 1.0, (rx * sin).abs() + (ry * cos).abs() + 1.0)
-    };
+    let [hx, hy] = square_half_extent(dab, analytic, display_shift, [1.0; 2]);
     clamp_pixel_box(dab.center.x * inv_scale, dab.center.y * inv_scale, hx, hy, extent)
 }
 
@@ -2374,6 +2430,9 @@ pub trait CanvasRenderer {
 
     /// Cached source-asset geometry for UI cursors; no GPU work or readback.
     fn tip_outline(&self, _asset: &AssetId) -> Option<&TipOutline> {
+        None
+    }
+    fn tip_bounds(&self, _asset: &AssetId) -> Option<TipBounds> {
         None
     }
 

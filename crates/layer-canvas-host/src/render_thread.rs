@@ -2643,6 +2643,9 @@ impl CanvasRenderer for RenderWorker {
     fn tip_outline(&self, asset: &AssetId) -> Option<&TipOutline> {
         self.brush_sources.get(asset).map(|source| source.outline.as_ref())
     }
+    fn tip_bounds(&self, asset: &AssetId) -> Option<layer_render::TipBounds> {
+        self.brush_sources.get(asset).map(|source| source.bounds)
+    }
     fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> {
         Ok(())
     }

@@ -5768,6 +5768,7 @@ fn worker_traces_project_asset_outline_once_and_preserves_pixel_arc() {
     }
 
     assert!(!w.worker.tip_outline(&asset).unwrap().is_empty());
+    assert_eq!(w.worker.tip_bounds(&asset), Some(layer_render::TipBounds { extent: [16; 2], min: [4; 2], max: [12; 2] }));
     assert!(Arc::ptr_eq(&w.worker.brush_sources[&asset].image.bytes, &pixels));
     w.stop();
 }

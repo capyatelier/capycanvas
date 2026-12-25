@@ -1012,7 +1012,7 @@ struct MaskAsset {
     l_tip_euc: f32,
     rim_max: f32,
     coverage: f32,
-    bounds: stamp::qualify::TipBounds,
+    bounds: layer_render::TipBounds,
     outline: std::sync::OnceLock<std::sync::Arc<layer_render::TipOutline>>,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -1035,6 +1035,7 @@ impl MaskAsset {
                 bytes: self.source.clone(),
             },
             outline: std::sync::Arc::clone(self.outline()),
+            bounds: self.bounds,
         }
     }
 }
@@ -1051,7 +1052,6 @@ struct TipArrayAsset {
     key: Vec<(AssetId, u64)>,
     side: u32,
     identity: u64,
-    bounds: Vec<stamp::qualify::TipBounds>,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -2140,7 +2140,7 @@ impl WgpuRasterizer {
             l_tip_euc,
             rim_max,
             coverage: stamp::qualify::mask_coverage(&source.bytes),
-            bounds: stamp::qualify::TipBounds::of_bytes(&source.bytes, width, height),
+            bounds: layer_render::TipBounds::of_bytes(&source.bytes, width, height),
             outline,
             _texture: texture,
             view,
@@ -2170,7 +2170,7 @@ impl WgpuRasterizer {
     fn resolve_tip_array(
         &mut self,
         assets: &[AssetId],
-    ) -> Result<(wgpu::TextureView, u32, u64, Vec<stamp::qualify::TipBounds>), GpuRasterError> {
+    ) -> Result<(wgpu::TextureView, u32, u64), GpuRasterError> {
         let mut key = Vec::with_capacity(assets.len());
         let mut max_side = 1u32;
         for id in assets {
@@ -2180,7 +2180,7 @@ impl WgpuRasterizer {
         }
         if let Some(pos) = self.tip_arrays.iter().position(|entry| entry.key == key) {
             let entry = self.tip_arrays.remove(pos);
-            let out = (entry.view.clone(), entry.side, entry.identity, entry.bounds.clone());
+            let out = (entry.view.clone(), entry.side, entry.identity);
             self.tip_arrays.push(entry);
             return Ok(out);
         }
@@ -2201,11 +2201,9 @@ impl WgpuRasterizer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut bounds = Vec::with_capacity(assets.len());
         for (layer_idx, id) in assets.iter().enumerate() {
             let mask = self.mask(id)?;
             let mut cur = resample_r8_square(&mask.source, mask.extent[0], mask.extent[1], side);
-            bounds.push(stamp::qualify::TipBounds::of_bytes(&cur, side, side));
             let mut cur_side = side;
             for mip in 0..levels {
                 self.queue.write_texture(
@@ -2256,7 +2254,7 @@ impl WgpuRasterizer {
         });
         let identity = self.next_mask_identity;
         self.next_mask_identity = self.next_mask_identity.wrapping_add(1).max(1);
-        let out = (view.clone(), side, identity, bounds.clone());
+        let out = (view.clone(), side, identity);
         if self.tip_arrays.len() >= 8 {
             self.tip_arrays.remove(0);
         }
@@ -2264,7 +2262,6 @@ impl WgpuRasterizer {
             key,
             side,
             identity,
-            bounds,
             _texture: texture,
             view,
         });
@@ -4593,6 +4590,9 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn tip_outline(&self, asset: &AssetId) -> Option<&layer_render::TipOutline> {
         Some(self.mask(asset).ok()?.outline().as_ref())
+    }
+    fn tip_bounds(&self, asset: &AssetId) -> Option<layer_render::TipBounds> {
+        Some(self.mask(asset).ok()?.bounds)
     }
     type Error = GpuRasterError;
 
@@ -7473,6 +7473,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             alpha_locked: false,
             selection: None,
             tip: BrushTip::AnalyticEllipse,
+            tip_bounds: Default::default(),
             watercolor_tip: layer_core::WatercolorTip::Round,
             follow_direction: 0.,
             mode: DabMode::Paint,

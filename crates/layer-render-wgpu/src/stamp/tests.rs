@@ -154,6 +154,7 @@ fn stamp_style(
         execution: layer_core::BrushExecution::Dry,
         blend_space,
         tip: BrushTip::AnalyticEllipse,
+        tip_bounds: Default::default(),
         watercolor_tip: layer_core::WatercolorTip::Round,
         follow_direction: 0.,
         diameter: 48.0,
@@ -813,6 +814,7 @@ fn live_stamp_resolves_over_watercolor_wetness_and_matches_merged() {
     assert_eq!(live_erase, merged_erase);
 }
 
+mod ink_box;
 mod ordered_tip;
 
 #[test]
@@ -14096,7 +14098,7 @@ fn wet_strokes_prepare_only_the_wet_resolve() {
 
 #[test]
 fn tip_bounds_culls_empty_tiles_for_wet_and_dry_image_tips() {
-    use super::qualify::TipBounds;
+    use layer_render::TipBounds;
 
     let mut strip = vec![0u8; 512 * 512];
     for y in 119..410 {

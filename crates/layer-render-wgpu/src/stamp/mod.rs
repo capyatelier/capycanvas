@@ -35,7 +35,7 @@ use layer_core::{
     raster::{ContentName, ContentVersion, RasterData, RasterRevision},
 };
 use layer_render::{
-    BrushStampRequest, Dab, DabBatch, DabBatchKind, DabMode, DabStyle, ReadbackImage, StampDisplay,
+    BrushStampRequest, CanvasRenderer, Dab, DabBatch, DabBatchKind, DabMode, DabStyle, ReadbackImage, StampDisplay, TipBounds,
 };
 use pipelines::StampPipelines;
 use pool::{SLOT_SIDE, SlotPool, StorageMode};
@@ -2952,6 +2952,7 @@ fn resolve_grain_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<GrainSou
 
 fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSource, GpuRasterError> {
     let assets = style.tip.assets();
+    let bounds = TipBounds::of_tip(&style.tip, |id| r.tip_bounds(id));
     match assets {
         [] => Ok(TipSource {
             view: r.empty_tip_array_view.clone(),
@@ -2961,7 +2962,7 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
             l_tip_euc: f32::INFINITY,
             rim_max: 1.0,
             coverage: vec![1.0],
-            bounds: Vec::new(),
+            bounds,
         }),
         [id] => {
             let mask = r.mask(id)?;
@@ -2973,11 +2974,11 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
                 l_tip_euc: mask.l_tip_euc,
                 rim_max: mask.rim_max,
                 coverage: vec![mask.coverage],
-                bounds: vec![mask.bounds],
+                bounds,
             })
         }
         many => {
-            let (view, side, identity, bounds) = r.resolve_tip_array(many)?;
+            let (view, side, identity) = r.resolve_tip_array(many)?;
             let coverage = many.iter().map(|id| r.mask(id).map(|mask| mask.coverage)).collect::<Result<Vec<_>, _>>()?;
             Ok(TipSource {
                 view,
@@ -4905,8 +4906,7 @@ impl WgpuRasterizer {
         let second_view = wet_second_view(self, &style)?;
         let valid: Vec<Dab> = slice.iter().filter_map(|&dab| layer_render::stamp_wet_valid_dab(&style, dab, extent)).collect();
         let is_f32 = storage == StorageMode::ColorF32;
-        let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-        let (tile_clip, live_edit) = (self.live_tile_grid(), self.live_edit_frame.is_some());
+        let tile_clip = self.live_tile_grid();
         let groups: Vec<&[Dab]> = if sub_range.is_some() {
             vec![&valid]
         } else {
@@ -5025,12 +5025,7 @@ impl WgpuRasterizer {
                     initialized = true;
                 }
                 for dab in chunk {
-                    let bounds = if live_edit {
-                        layer_render::stamp_dab_pixel_bounds_for_style(dab, &style, extent, 0)
-                    } else {
-                        dab_pixel_bounds(dab, analytic, extent)
-                    };
-                    if let Some((mut x0, mut y0, mut x1, mut y1)) = bounds {
+                    if let Some((mut x0, mut y0, mut x1, mut y1)) = layer_render::stamp_dab_pixel_bounds_for_style(dab, &style, extent, 0) {
                         if let Some(([cx0, cy0, cx1, cy1], _)) = tile_clip {
                             (x0, y0, x1, y1) = (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1));
                         }

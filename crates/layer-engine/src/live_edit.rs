@@ -729,6 +729,7 @@ pub(crate) fn is_authorized(editor: &Editor, editable: &EditableStroke, target_g
 }
 
 pub(crate) fn resolve_live_brush_and_style(
+    renderer: &impl layer_render::CanvasRenderer,
     doc: &Document,
     editable: &EditableStroke,
     candidate_brush: &BrushSnapshot,
@@ -760,7 +761,7 @@ pub(crate) fn resolve_live_brush_and_style(
     }
 
     brush.prepare_motion_kernels(editable.stroke.brush.motion_kernels.0.as_ref());
-    let mut style = DabStyle::for_brush(&brush, editable.stroke.tool);
+    let mut style = crate::canvas::stroke_style(renderer, &brush, editable.stroke.tool);
     if let Some(ctx) = editable.stroke.ordered_context { style.diameter = ctx.scale_diameter(&brush, style.diameter); }
     if style.second_tip.is_none() {
         brush.second_tip = None;

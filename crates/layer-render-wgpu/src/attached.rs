@@ -311,6 +311,9 @@ impl CanvasRenderer for AttachedRenderer {
     fn tip_outline(&self, id: &AssetId) -> Option<&TipOutline> {
         self.0.as_ref()?.tip_outline(id)
     }
+    fn tip_bounds(&self, id: &AssetId) -> Option<layer_render::TipBounds> {
+        self.0.as_ref()?.tip_bounds(id)
+    }
     fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), Self::Error> {
         if let Some(gpu) = &mut self.0 {
             gpu.resize_surface(width, height)?;

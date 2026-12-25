@@ -1173,7 +1173,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn queue_live_preview_job(&mut self, target_generation: u64, brush: &BrushSnapshot) -> Option<(u64, DabStyle)> {
         let editable = self.live_edit.editable.as_ref()?;
-        let (brush, style) = crate::live_edit::resolve_live_brush_and_style(self.editor.document(), editable, brush)?;
+        let (brush, style) = crate::live_edit::resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, brush)?;
         let (stroke, live_holds, seed_stroke_id) = (Arc::clone(&editable.stroke), Arc::clone(&editable.live_holds), editable.seed_stroke_id);
         let space = self.editor.document().composition().color.space;
         let id = self.live_edit.next_dab_job_id();
@@ -3126,7 +3126,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     continue;
                 };
                 let Some((resolved_brush, style)) =
-                    resolve_live_brush_and_style(self.editor.document(), editable, &candidate_brush)
+                    resolve_live_brush_and_style(&self.backend, self.editor.document(), editable, &candidate_brush)
                 else {
                     self.invalidate_live_edit();
                     return;
@@ -3227,7 +3227,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn push_live_preview_batch(&mut self, frame: layer_render::LiveEditFrame, (style, dabs, bounds): &crate::live_edit::LiveDabs) {
+    fn push_live_preview_batch(&mut self, frame: layer_render::LiveEditFrame, (style, dabs, _): &crate::live_edit::LiveDabs) {
         let first_dab = self.dabs.len().min(u32::MAX as usize) as u32;
         self.dabs.extend_from_slice(dabs);
         self.batches.push(DabBatch {
@@ -3242,7 +3242,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             dab_count: dabs.len().min(u32::MAX as usize) as u32,
             first_stroke_dab: 0,
             style: style.clone(),
-            damage: *bounds,
+            damage: style.damage(dabs),
         });
     }
 
@@ -4557,7 +4557,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let det = (f64::from(pre_guide[0]) * f64::from(pre_guide[3])
                     - f64::from(pre_guide[1]) * f64::from(pre_guide[2])).abs();
                 let zoom = if det > 1e-12 && det.is_finite() { (1.0 / det.sqrt()) as f32 } else { 1.0 };
-                let mut style = DabStyle::for_brush(&brush, tool);
+                let mut style = stroke_style(&self.backend, &brush, tool);
                 if style.second_tip.is_none() { brush.second_tip = None; }
                 let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false);
                 style.diameter = ordered_context.scale_diameter(&brush, style.diameter);
@@ -5224,7 +5224,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if let Some(before) = &self.completed_before {
                 self.restore_rasters.push((stroke.target, before.clone()));
             }
-            let mut style = DabStyle::for_brush(&stroke.brush, stroke.tool);
+            let mut style = stroke_style(&self.backend, &stroke.brush, stroke.tool);
             if let Some(ctx) = stroke.ordered_context { style.diameter = ctx.scale_diameter(&stroke.brush, style.diameter); }
             style.alpha_locked = stroke.alpha_locked;
             if stroke.brush.execution == BrushExecution::Liquify
@@ -5790,6 +5790,14 @@ fn pending_rasters(document: &Document) -> impl Iterator<Item = &layer_core::ras
         .filter(|root| root.try_data().is_none())
 }
 
+pub(crate) fn stroke_style(renderer: &impl CanvasRenderer, brush: &BrushSnapshot, tool: StrokeTool) -> DabStyle {
+    let mut style = DabStyle::for_brush(brush, tool);
+    if style.is_stamp() {
+        style.tip_bounds = layer_render::TipBounds::of_tip(&style.tip, |id| renderer.tip_bounds(id));
+    }
+    style
+}
+
 fn push_slice(
     dabs: &mut Vec<Dab>,
     batches: &mut Vec<DabBatch>,
@@ -5816,7 +5824,7 @@ fn push_slice(
         dab_count: slice.len().min(u32::MAX as usize) as u32,
         first_stroke_dab: 0,
         style: style.clone(),
-        damage: damage_for_dabs(slice),
+        damage: style.damage(slice),
     });
     *started = true;
 }
@@ -5935,7 +5943,10 @@ fn push_persistent_range(
     true
 }
 
-fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBatch) {
+fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], mut batch: DabBatch) {
+    if !batch.style.tip_bounds.is_empty() {
+        batch.damage = batch.style.damage(&dabs[batch.first_dab as usize..][..batch.dab_count as usize]);
+    }
     if batch.style.execution == BrushExecution::Smudge {
         let original_first = batch.first_dab;
         let original_end = original_first.saturating_add(batch.dab_count);
@@ -7098,6 +7109,8 @@ mod tests {
         stamp_display: layer_render::StampDisplay,
         ink: layer_render::InkFrame,
         inks: Vec<layer_render::InkFrame>,
+        tip_bounds: Option<layer_render::TipBounds>,
+        damages: Vec<[Rect; 2]>,
     }
 
     impl CanvasRenderer for RecordingRenderer {
@@ -7134,6 +7147,7 @@ mod tests {
         fn document_color(&self) -> layer_core::color::DocumentColor {
             self.color
         }
+        fn tip_bounds(&self, _: &AssetId) -> Option<layer_render::TipBounds> { self.tip_bounds }
         fn set_shared_dabs(&mut self, dabs: Option<Arc<[Dab]>>) {
             if let Some(d) = dabs {
                 self.shared_dab_ptrs.push(d.as_ptr() as usize);
@@ -7326,6 +7340,7 @@ mod tests {
                 let start = batch.first_dab as usize;
                 let end = start + batch.dab_count as usize;
                 let dabs = &packet.dabs[start..end];
+                if batch.style.is_stamp() && !dabs.is_empty() { self.damages.push([batch.damage, damage_for_dabs(dabs)]); }
                 match batch.kind {
                     DabBatchKind::RasterOperation(_) => {}
                     DabBatchKind::Persistent => {
@@ -15735,6 +15750,51 @@ mod tests {
         assert!(!layer_render::stamp_touched_pages(&analytic_style, &[angled], [512, 256], 0).contains(&[1, 0]));
         let rotated_pages = layer_render::stamp_touched_pages(&rotated_style, &[angled], [512, 256], 0);
         assert!(rotated_pages.contains(&[1, 0]));
+    }
+
+    #[test]
+    fn a_tip_with_empty_margins_damages_only_its_ink_live_edited_and_replayed() {
+        let (mut producer, mut engine) = live_test_engine();
+        engine.backend_mut().tip_bounds = Some(layer_render::TipBounds { extent: [256; 2], min: [96; 2], max: [160; 2] });
+        let mut brush = engine.configured_brush().clone();
+        brush.tip = layer_core::BrushTip::Mask(AssetId::from("tip:margins"));
+        brush.diameter = 100.0;
+        engine.set_brush(brush.clone()).unwrap();
+        let only_ink = |engine: &mut CanvasEngine<RecordingRenderer>, stage: &str| {
+            let damages = std::mem::take(&mut engine.backend_mut().damages);
+            assert!(!damages.is_empty(), "{stage} drew nothing");
+            for [damage, whole] in damages {
+                let height = |rect: Rect| rect.max.y - rect.min.y;
+                assert!(height(damage) < height(whole) * 0.5 && !damage.is_empty(), "{stage}: {damage:?} of {whole:?}");
+            }
+        };
+
+        engine.backend_mut().hold_captures = true;
+        draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 128.0);
+        render_live_frame(&mut engine, 10_000_000);
+        only_ink(&mut engine, "stroke");
+
+        engine.rebuild_completed = true;
+        engine.build_full_scene();
+        let replayed = engine.batches.iter().fold(Rect::EMPTY, |all, batch| all.union(batch.damage));
+        let whole = damage_for_dabs(&engine.dabs);
+        assert!(!replayed.is_empty() && replayed.max.y - replayed.min.y < (whole.max.y - whole.min.y) * 0.5, "replay: {replayed:?} of {whole:?}");
+
+        engine.backend_mut().hold_captures = false;
+        render_live_frame(&mut engine, 20_000_000);
+        engine.poll_stamp_publication().unwrap();
+        engine.backend_mut().damages.clear();
+
+        brush.opacity = 0.5;
+        assert_eq!(engine.preview_last_stroke(1, crate::LiveBrushEdit::replace(brush.clone())), crate::LiveEditSubmitResult::Accepted);
+        render_live_frame(&mut engine, 30_000_000);
+        render_live_frame(&mut engine, 40_000_000);
+        only_ink(&mut engine, "live edit preview");
+
+        assert_eq!(engine.settle_last_stroke(crate::LiveBrushEdit::replace(brush)), crate::LiveEditSubmitResult::Accepted);
+        render_live_frame(&mut engine, 50_000_000);
+        render_live_frame(&mut engine, 60_000_000);
+        only_ink(&mut engine, "live edit settle");
     }
 
     #[test]

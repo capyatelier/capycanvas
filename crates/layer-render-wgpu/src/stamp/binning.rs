@@ -356,7 +356,7 @@ pub(crate) use layer_render::{
 pub(crate) struct TipMetrics<'a> {
     pub side: u32,
     pub coverage: &'a [f32],
-    pub bounds: &'a [super::qualify::TipBounds],
+    pub bounds: &'a [layer_render::TipBounds],
 }
 
 impl TipMetrics<'_> {
@@ -403,18 +403,13 @@ pub(crate) fn encode_dab_geom_shifted(
         if analytic {
             return (ax, ay, -g.r, dab.hardness.clamp(0.0, 1.0), [g.hx * fx, g.hy * fy]);
         }
-        let rim = std::f32::consts::FRAC_1_SQRT_2;
-        let (fill_x, fill_y) = ((g.hx - rim) / g.hx, (g.hy - rim) / g.hy);
-        let w = if fill_y < fill_x { g.hx.min(rim / (1.0 - fill_y).max(1e-6)) } else { g.hx };
-        let side = tip_side.max(1) as f32;
-        let cap = if style.classic_tip_lod { 4.0 } else { 5.0 } + (side / 256.0).log2();
-        let lod = (0.5 * side / w).log2().clamp(0.0, cap.max(0.0));
-        return (ax, ay, lod, dab.previous[3].max(0.0), [g.hx * fx, g.hy * fy]);
+        return (ax, ay, g.tip_lod(style, tip_side), dab.previous[3].max(0.0), [g.hx * fx, g.hy * fy]);
     }
     let disk_clip = !analytic && !style.is_stamp();
     let mut rx = (dab.radii[0] * inv_scale).max(0.005);
     let mut ry = (dab.radii[1] * inv_scale).max(0.005);
-    let cone = analytic || (!disk_clip && rx.min(ry) <= 1.0);
+    let lod = if analytic { -1.0 } else { layer_render::stamp_tip_lod(dab, style, tip_side, display_shift) };
+    let cone = lod < 0.0;
     let ramp = if analytic { 1.0 - dab.hardness.clamp(0.0, 1.0) } else { 0.0 };
     if cone && !analytic && !no_aa {
         rx += 0.5;
@@ -423,13 +418,12 @@ pub(crate) fn encode_dab_geom_shifted(
     let ax = [cos * fx / rx, sin * fx / rx];
     let ay = [-sin * fy / ry, cos * fy / ry];
     let min_r = rx.min(ry);
-    let (lod, edge) = if cone {
-        (-1.0_f32, if no_aa { ramp } else { ramp.max(1.0 / min_r) })
+    let edge = if cone {
+        if no_aa { ramp } else { ramp.max(1.0 / min_r) }
     } else if disk_clip {
-        (0.0, -1.0)
+        -1.0
     } else {
-        let ratio = tip_side.max(1) as f32 / (min_r * 2.0).max(0.5);
-        (if ratio > 1.0 { ratio.log2() } else { 0.0 }, dab.previous[3].max(0.0))
+        dab.previous[3].max(0.0)
     };
     (ax, ay, lod, edge, [rx * fx, ry * fy])
 }
@@ -964,7 +958,7 @@ pub(crate) fn filter_active_dabs<'a>(
     let ok = |d: &Dab| {
         !d.is_second_tip()
             && dab_is_fed(rule, d)
-            && layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, 0).is_some()
+            && layer_render::stamp_dab_full_pixel_bounds(d, style, extent, 0).is_some()
     };
     if dabs.iter().all(ok) {
         std::borrow::Cow::Borrowed(dabs)
@@ -1098,14 +1092,15 @@ pub(crate) fn bin_dabs_shifted(
     let mut active_with_bounds = Vec::with_capacity(dabs.len());
     for (raw_idx, dab) in dabs.iter().enumerate() {
         if !dab_is_fed(rule, dab) { continue; }
-        if let Some(b) = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift).filter(|&b| touches_clip(b)) {
+        if layer_render::stamp_dab_full_pixel_bounds(dab, style, extent, display_shift).is_some_and(touches_clip) {
+            let b = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift);
             let hit_id = first_stroke_dab.saturating_add(raw_idx as u64 + 1).min(u64::from(u32::MAX)) as u32;
             active_with_bounds.push((*dab, b, hit_id));
         }
     }
     let packing_set: Vec<Dab> = match edit_stream {
         Some(stream) => stream.iter().filter(|d| dab_is_fed(rule, d)
-            && layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, display_shift).is_some()).copied().collect(),
+            && layer_render::stamp_dab_full_pixel_bounds(d, style, extent, display_shift).is_some()).copied().collect(),
         None => active_with_bounds.iter().map(|(d, _, _)| *d).collect(),
     };
     let (bg, has_extra) = classify_packing_for(style, &packing_set, storage, relief, reduced_pitch);
@@ -1123,15 +1118,17 @@ pub(crate) fn bin_dabs_shifted(
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
     let grain_scale = stroke_scale.unwrap_or([inv_scale, inv_scale]);
 
-    for (dab, (min_x, min_y, max_x, max_y), hit_id) in &active_with_bounds {
+    for (dab, ink, hit_id) in &active_with_bounds {
+        let (min_x, min_y, max_x, max_y) = ink.unwrap_or_default();
         let min_x = min_x.saturating_sub(pad);
         let min_y = min_y.saturating_sub(pad);
         let max_x = max_x.saturating_add(pad).min(extent[0]);
         let max_y = max_y.saturating_add(pad).min(extent[1]);
         let (ax, ay, lod, edge, signed_radii) = encode_dab_geom_shifted(dab, tip.side, style, display_shift);
         radii.push(signed_radii);
-        let clip = (!tip.bounds.is_empty() && lod >= 0.0 && [ax[0], ax[1], ay[0], ay[1]].into_iter().all(f32::is_finite))
-            .then(|| tip.local_rect(style, lod, edge, has_extra, reduced_pitch.is_some()));
+        let culls = !tip.bounds.is_empty() && lod >= 0.0 && [ax[0], ax[1], ay[0], ay[1]].into_iter().all(f32::is_finite);
+        let clip = if ink.is_none() { Some(None) }
+            else { culls.then(|| tip.local_rect(style, lod, edge, has_extra, reduced_pitch.is_some())) };
         let mut dab = *dab;
         if !analytic && lod < 0.0 {
             dab.color_rgba_linear[3] *= tip.coverage_of(&dab);
