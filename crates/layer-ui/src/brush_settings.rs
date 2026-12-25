@@ -857,7 +857,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 204] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 214] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1062,6 +1062,16 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 204] = [
     (layer_core::tip_masks::SUMI_16_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
     (layer_core::tip_masks::DRY_INK_TUFTS_TIP_ASSET, MessageId::BRUSH_PRESET_FLYING_WHITE),
     (layer_core::tip_masks::DRY_INK_SWEEP_TIP_ASSET, MessageId::BRUSH_PRESET_FLYING_WHITE),
+    (layer_core::tip_masks::WET_SUMI_TIP_ASSET, MessageId::BRUSH_PRESET_WET_SUMI),
+    (layer_core::tip_masks::SPLIT_EDGE_SUMI_TIP_ASSET, MessageId::BRUSH_PRESET_SPLIT_EDGE_SUMI),
+    (layer_core::tip_masks::GRAINY_SUMI_TIP_ASSET, MessageId::BRUSH_PRESET_GRAINY_SUMI),
+    (layer_core::tip_masks::SPLINTER_SUMI_TOUCH_TIP_ASSET, MessageId::BRUSH_PRESET_SPLINTER_SUMI),
+    (layer_core::tip_masks::SPLINTER_SUMI_TIP_ASSET, MessageId::BRUSH_PRESET_SPLINTER_SUMI),
+    (layer_core::tip_masks::SPLAYED_SUMI_TIP_ASSET, MessageId::BRUSH_PRESET_SPLAYED_SUMI),
+    (layer_core::tip_masks::FADING_WASH_TIP_ASSET, MessageId::BRUSH_PRESET_FADING_WASH),
+    (layer_core::tip_masks::SPLIT_LINER_TIP_ASSET, MessageId::BRUSH_PRESET_SPLIT_LINER),
+    (layer_core::tip_masks::BANDED_INK_TOUCH_TIP_ASSET, MessageId::BRUSH_PRESET_BANDED_INK),
+    (layer_core::tip_masks::BANDED_INK_TIP_ASSET, MessageId::BRUSH_PRESET_BANDED_INK),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

@@ -120,6 +120,71 @@ fn bristles(tip: &str, diameter: f32, wet_mix: BrushWetMix) -> BrushSnapshot {
     }
 }
 
+fn within(mapping: BrushMapping, input_min: f32, input_max: f32) -> BrushMapping {
+    BrushMapping { input_min, input_max, ..mapping }
+}
+
+fn along_length(target: BrushTarget, start: f32, end: f32, diameters: f32) -> BrushMapping {
+    BrushMapping { sensor: BrushSensor::StrokeDiameters, ..within(pressure(target, start, end, 1.), 0., diameters) }
+}
+
+fn turned_per_stroke(degrees: f32) -> BrushMapping {
+    added(BrushMapping { sensor: BrushSensor::StrokeRandom, ..pressure(BrushTarget::Rotation, -degrees.to_radians(), degrees.to_radians(), 1.) })
+}
+
+const LANDING_HOLD: f32 = 256.;
+
+fn landing_steps(target: BrushTarget, first: f32, after: [f32; 2]) -> BrushMapping {
+    let (low, high) = (first.min(after[0]), first.max(after[1]));
+    let curve = BrushCurve { samples: std::array::from_fn(|step| {
+        let value = if step == 0 { first } else { after[0] + (after[1] - after[0]) * (step - 1) as f32 / 14. };
+        (value - low) / (high - low)
+    }) };
+    BrushMapping { sensor: BrushSensor::FadeSteps, curve, ..pressure(target, low, high, 1.) }
+}
+
+fn landing_only(target: BrushTarget, kept: f32, rules: &[BrushMapping]) -> Vec<BrushMapping> {
+    [&[landing_steps(target, kept, [LANDING_HOLD; 2])], rules, &[landing_steps(target, 1., [LANDING_HOLD.recip(); 2])]].concat()
+}
+
+fn ink_stroke(texture: &str, contact_fill: f32, repeat_length: f32) -> BrushGrain {
+    BrushGrain {
+        texture: Some(AssetId::from(texture)), placement: GrainPlacement::FollowsStroke, mode: GrainBlendMode::Contact,
+        contrast: 0.025, contact_gain: 4., contact_fill, repeat_length, ..Default::default()
+    }
+}
+
+fn ink_tuft(tip: BrushTip, diameter: f32, degrees: f32, width: [f32; 2], more: &[BrushMapping]) -> BrushSnapshot {
+    let touch = within(flow(0., 1., 1.), 0., 0.02);
+    BrushSnapshot {
+        tip, diameter, flow: 1., spacing: 0.012, angle_radians: degrees.to_radians(),
+        mappings: [size(width[0], width[1]), touch].iter().chain(more).copied().collect(),
+        ..Default::default()
+    }
+}
+
+fn soft_tail() -> BrushMapping {
+    let curve = BrushCurve { samples: [0., 0.096667, 0.193333, 0.29, 0.388, 0.486, 0.584, 0.646667, 0.709333, 0.772, 0.817, 0.862, 0.907, 0.938, 0.969, 1.] };
+    BrushMapping { curve, ..within(pressure(BrushTarget::GrainFillGaps, 2.85, 1., 1.), 0.07, 0.25) }
+}
+
+fn pale_strands() -> BrushRendering {
+    BrushRendering { accumulation: BrushAccumulation::Max, ..Default::default() }
+}
+
+fn landing_tuft(touch: &str, face: &str, diameter: f32, degrees: f32, opening_width: f32, more: &[BrushMapping]) -> BrushSnapshot {
+    let tip = BrushTip::Masks { assets: [touch, face].map(AssetId::from).into(), order: BrushTipOrder::Once };
+    let ink = [
+        added(within(pressure(BrushTarget::GrainFillGaps, 1.4, 0., 1.), 0.22, 0.4)),
+        added(BrushMapping { sensor: BrushSensor::StrokeRandom, ..pressure(BrushTarget::GrainFillGaps, 0.2, 0.85, 1.) }),
+    ];
+    let mappings = [
+        more, &landing_only(BrushTarget::GrainFillGaps, 0., &ink), &landing_only(BrushTarget::Rotation, 1., &[turned_per_stroke(9.)]),
+        &[landing_steps(BrushTarget::Diameter, 1., [opening_width, 1.])],
+    ].concat();
+    BrushSnapshot { path: BrushPath { fade_steps: 15, ..Default::default() }, ..ink_tuft(tip, diameter, degrees, [0.06, 1.04], &mappings) }
+}
+
 pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     use DefaultBrushPreset as P;
     use GrainBlendMode::{Height, LinearHeight, Subtract};
@@ -799,6 +864,89 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ..Default::default()
             }),
             ..Default::default()
+        }),
+        P::WetSumi => in_own_frame(|| BrushSnapshot {
+            shape: BrushShape { size_jitter: 0.009, ..Default::default() },
+            rendering: pale_strands(),
+            grain: Some(BrushGrain {
+                edge_softness: 0.853, texture_width: 1.08, contact_contrast: 0.54, contact_rim_relief: 0.62, contact_rim_fade: 0.39, paper_tooth: 0.032,
+                ..ink_stroke(WET_SUMI_STROKE_TEXTURE, 1.366, 36.)
+            }),
+            ..ink_tuft(image(WET_SUMI_TIP_ASSET), 104., 42., [0.123, 1.055], &[soft_tail(), turned_per_stroke(5.)])
+        }),
+        P::SplitEdgeSumi => in_own_frame(|| BrushSnapshot {
+            shape: BrushShape { size_jitter: 0.013, ..Default::default() },
+            rendering: pale_strands(),
+            grain: Some(BrushGrain {
+                edge_softness: 0.892, texture_width: 1.145, contact_contrast: 0.846, contact_rim_relief: 0.62, contact_rim_fade: 0.39, paper_tooth: 0.13,
+                start_at_stroke_start: true,
+                ..ink_stroke(SPLIT_EDGE_SUMI_STROKE_TEXTURE, 1.314, 36.)
+            }),
+            ..ink_tuft(image(SPLIT_EDGE_SUMI_TIP_ASSET), 105., 22., [0.138, 1.095], &[
+                within(pressure(BrushTarget::Opacity, 0.79, 1., 1.), 0.05, 0.42), soft_tail(), turned_per_stroke(6.),
+            ])
+        }),
+        P::GrainySumi => in_own_frame(|| BrushSnapshot {
+            spacing: 0.018,
+            path: BrushPath { jitter_across: 0.005, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.033, ..Default::default() },
+            rendering: pale_strands(),
+            grain: Some(BrushGrain {
+                edge_softness: 1., texture_width: 1.08, contact_contrast: 0.65, contact_rim_relief: 0.466, contact_rim_fade: 0.39, paper_tooth: 0.169,
+                ..ink_stroke(GRAINY_SUMI_STROKE_TEXTURE, 1.488, 36.)
+            }),
+            ..ink_tuft(image(GRAINY_SUMI_TIP_ASSET), 92., 20., [0.145, 1.13], &[soft_tail(), turned_per_stroke(6.)])
+        }),
+        P::SplinterSumi => in_own_frame(|| BrushSnapshot {
+            grain: Some(BrushGrain { contact_rim_relief: 0.7, contact_rim_fade: 0.1, paper_tooth: 0.1, ..ink_stroke(SUMI_STROKE_TEXTURE, 1.1, 30.) }),
+            ..landing_tuft(SPLINTER_SUMI_TOUCH_TIP_ASSET, SPLINTER_SUMI_TIP_ASSET, 98., 20., 0.86, &[
+                within(pressure(BrushTarget::GrainFillGaps, 2., 1., 1.), 0.2, 0.45),
+            ])
+        }),
+        P::SplayedSumi => in_own_frame(|| BrushSnapshot {
+            spacing: 0.018,
+            grain: Some(BrushGrain {
+                contact_gain: 1., contact_contrast: 0.91, contact_rim_relief: 0.951, contact_rim_fade: 0.1, paper_tooth: 0.37,
+                ..ink_stroke(SPLAYED_SUMI_STROKE_TEXTURE, 1.065, 22.)
+            }),
+            ..ink_tuft(image(SPLAYED_SUMI_TIP_ASSET), 100., 88., [0.123, 1.025], &[
+                turned_per_stroke(4.),
+                BrushMapping { sensor: BrushSensor::StrokeRandom, ..pressure(BrushTarget::GrainTextureWidth, 0.65, 1.35, 1.) },
+            ])
+        }),
+        P::FadingWash => in_own_frame(|| BrushSnapshot {
+            spacing: 0.052,
+            path: BrushPath { jitter_across: 0.008, ..Default::default() },
+            shape: tufts(0., 0.027),
+            rendering: BrushRendering { accumulation: BrushAccumulation::Uniform, ..Default::default() },
+            grain: Some(BrushGrain {
+                placement: GrainPlacement::CanvasFixed, scale: 0.563, offset_jitter: true, interior_streaks: 0.91, edge_softness: 0.715,
+                contact_contrast: 0.56, contact_rim_relief: 0.72, contact_rim_fade: 0.89,
+                ..ink_stroke(FADING_WASH_STROKE_TEXTURE, 1.035, 8.)
+            }),
+            ..ink_tuft(image(FADING_WASH_TIP_ASSET), 126., 90., [0.101, 1.11], &[
+                BrushMapping {
+                    curve: BrushCurve { samples: [0.56, 0., 0.017, 0.2725, 0.528, 0.6125, 0.697, 0.7815, 0.866, 0.89025, 0.9145, 0.93875, 0.963, 0.975333, 0.987667, 1.] },
+                    ..along_length(BrushTarget::Opacity, 1., 0.228, 2.85)
+                },
+                along_length(BrushTarget::GrainInteriorStreaks, 1., 0.51, 2.45),
+            ])
+        }),
+        P::SplitLiner => in_own_frame(|| BrushSnapshot {
+            tip: image(SPLIT_LINER_TIP_ASSET),
+            diameter: 27.,
+            flow: 1.,
+            spacing: 0.025,
+            angle_radians: FRAC_PI_2,
+            mappings: Arc::from([size(0.09, 1.), within(pressure(BrushTarget::GrainFillGaps, 4., 1., 1.), 0.03, 0.25)]),
+            path: BrushPath { jitter_across: 0.003, ..Default::default() },
+            shape: tufts(0., 0.007),
+            grain: Some(BrushGrain { contact_rim_relief: 0.6, contact_rim_fade: 0.105, ..ink_stroke(SUMI_STROKE_TEXTURE, 0.9, 50.) }),
+            ..Default::default()
+        }),
+        P::BandedInk => in_own_frame(|| BrushSnapshot {
+            grain: Some(BrushGrain { contact_rim_relief: 0.7, contact_rim_fade: 0.1, paper_tooth: 0.3, ..ink_stroke(BANDED_INK_STROKE_TEXTURE, 0.7, 20.) }),
+            ..landing_tuft(BANDED_INK_TOUCH_TIP_ASSET, BANDED_INK_TIP_ASSET, 96., 70., 0.94, &[])
         }),
         P::InkSplash => in_own_frame(|| BrushSnapshot {
             tip: images(&[

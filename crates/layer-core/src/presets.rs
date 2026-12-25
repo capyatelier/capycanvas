@@ -176,12 +176,20 @@ pub enum DefaultBrushPreset {
     PaperTowel = 146,
     Sumi = 147,
     WatercolorBlender = 148,
+    WetSumi = 149,
+    SplitEdgeSumi = 150,
+    GrainySumi = 151,
+    SplinterSumi = 152,
+    SplayedSumi = 153,
+    FadingWash = 154,
+    SplitLiner = 155,
+    BandedInk = 156,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 149] = [
+    pub const ALL: [Self; 157] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::BlockEraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -210,7 +218,8 @@ impl DefaultBrushPreset {
         Self::PaintMarkerChisel, Self::SplitPickup, Self::CharcoalDust, Self::CharcoalPalmRub, Self::CharcoalPencil,
         Self::PastelPencil, Self::PastelStipple, Self::FineDaggerAirbrush, Self::BlottyInkFlooded,
         Self::Drafting4H, Self::KneadedEraser, Self::Chamois, Self::Scrape, Self::TornPaper, Self::PaperTowel,
-        Self::Sumi, Self::WatercolorBlender,
+        Self::Sumi, Self::WatercolorBlender, Self::WetSumi, Self::SplitEdgeSumi, Self::GrainySumi, Self::SplinterSumi,
+        Self::SplayedSumi, Self::FadingWash, Self::SplitLiner, Self::BandedInk,
     ];
 }
 
@@ -261,6 +270,9 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::PastelStipple | DefaultBrushPreset::KneadedEraser | DefaultBrushPreset::Scrape
         | DefaultBrushPreset::TornPaper | DefaultBrushPreset::PaperTowel
         | DefaultBrushPreset::Sumi | DefaultBrushPreset::FlyingWhite | DefaultBrushPreset::WatercolorBlender
+        | DefaultBrushPreset::WetSumi | DefaultBrushPreset::SplitEdgeSumi | DefaultBrushPreset::GrainySumi
+        | DefaultBrushPreset::SplinterSumi | DefaultBrushPreset::SplayedSumi | DefaultBrushPreset::FadingWash
+        | DefaultBrushPreset::SplitLiner | DefaultBrushPreset::BandedInk
         | DefaultBrushPreset::BristlePaintbrush => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
@@ -1269,9 +1281,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 149);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 157);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 149);
+        assert_eq!(unique.len(), 157);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [

@@ -230,6 +230,14 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::Sumi, MessageId::BRUSH_PRESET_SUMI, ToolGroup::Ink),
     (DefaultBrushPreset::FlyingWhite, MessageId::BRUSH_PRESET_FLYING_WHITE, ToolGroup::Ink),
     (DefaultBrushPreset::InkWash, MessageId::BRUSH_PRESET_INK_WASH, ToolGroup::Ink),
+    (DefaultBrushPreset::WetSumi, MessageId::BRUSH_PRESET_WET_SUMI, ToolGroup::Ink),
+    (DefaultBrushPreset::SplitEdgeSumi, MessageId::BRUSH_PRESET_SPLIT_EDGE_SUMI, ToolGroup::Ink),
+    (DefaultBrushPreset::GrainySumi, MessageId::BRUSH_PRESET_GRAINY_SUMI, ToolGroup::Ink),
+    (DefaultBrushPreset::SplinterSumi, MessageId::BRUSH_PRESET_SPLINTER_SUMI, ToolGroup::Ink),
+    (DefaultBrushPreset::SplayedSumi, MessageId::BRUSH_PRESET_SPLAYED_SUMI, ToolGroup::Ink),
+    (DefaultBrushPreset::FadingWash, MessageId::BRUSH_PRESET_FADING_WASH, ToolGroup::Ink),
+    (DefaultBrushPreset::SplitLiner, MessageId::BRUSH_PRESET_SPLIT_LINER, ToolGroup::Ink),
+    (DefaultBrushPreset::BandedInk, MessageId::BRUSH_PRESET_BANDED_INK, ToolGroup::Ink),
     (DefaultBrushPreset::WetInk, MessageId::BRUSH_PRESET_WET_INK, ToolGroup::Ink),
     (DefaultBrushPreset::InkSplash, MessageId::BRUSH_PRESET_INK_SPLASH, ToolGroup::Ink),
     (DefaultBrushPreset::BlottyInkFlooded, MessageId::BRUSH_PRESET_BLOTTY_INK_FLOODED, ToolGroup::Ink),
@@ -525,7 +533,11 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Airbrush => p!(&["hardness"], &["timed_emission", "opacity", "roundness", T]),
             SprayCan => p!(&["spacing"], &["grain_depth", "scatter_across", "timed_emission"]),
             Spatter | ToothbrushSpray => &profiles::SCATTER_SPRAY,
-            Sumi | FlyingWhite => p!(&["grain_paper_tooth"], &["opacity"]),
+            Sumi | FlyingWhite | SplinterSumi | SplayedSumi | BandedInk => p!(&["grain_paper_tooth"], &["opacity"]),
+            WetSumi | GrainySumi => p!(&["grain_edge_softness"], &["opacity"]),
+            SplitEdgeSumi => p!(&["grain_texture_width"], &["opacity"]),
+            FadingWash => p!(&["opacity", "grain_interior_streaks"], &[]),
+            SplitLiner => p!(&["smoothing_strength"], &["opacity"]),
             InkSplash => p!(&["size_jitter"], &["scatter_along", "scatter_across", "spacing"]),
             HeavySplash => p!(&["spacing", "size_jitter"], &["scatter_along", "scatter_across"]),
             FlicksFlecks => p!(&["scatter_across", "size_jitter"], &["scatter_along", "spacing"]),
@@ -626,7 +638,7 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 29] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 37] = [
     DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::InkSplash,
     DefaultBrushPreset::BlockEraser,
@@ -642,6 +654,14 @@ const UNTAPERED_PRESETS: [DefaultBrushPreset; 29] = [
     DefaultBrushPreset::PastelStipple,
     DefaultBrushPreset::Sumi,
     DefaultBrushPreset::FlyingWhite,
+    DefaultBrushPreset::WetSumi,
+    DefaultBrushPreset::SplitEdgeSumi,
+    DefaultBrushPreset::GrainySumi,
+    DefaultBrushPreset::SplinterSumi,
+    DefaultBrushPreset::SplayedSumi,
+    DefaultBrushPreset::FadingWash,
+    DefaultBrushPreset::SplitLiner,
+    DefaultBrushPreset::BandedInk,
     DefaultBrushPreset::Marker,
     DefaultBrushPreset::PaintMarker,
     DefaultBrushPreset::PaintMarkerChisel,
@@ -2740,7 +2760,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 149);
+        assert_eq!(PRESETS.len(), 157);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -2867,6 +2887,14 @@ mod tests {
                 DefaultBrushPreset::Sumi,
                 DefaultBrushPreset::FlyingWhite,
                 DefaultBrushPreset::InkWash,
+                DefaultBrushPreset::WetSumi,
+                DefaultBrushPreset::SplitEdgeSumi,
+                DefaultBrushPreset::GrainySumi,
+                DefaultBrushPreset::SplinterSumi,
+                DefaultBrushPreset::SplayedSumi,
+                DefaultBrushPreset::FadingWash,
+                DefaultBrushPreset::SplitLiner,
+                DefaultBrushPreset::BandedInk,
                 DefaultBrushPreset::WetInk,
                 DefaultBrushPreset::InkSplash,
                 DefaultBrushPreset::BlottyInkFlooded,

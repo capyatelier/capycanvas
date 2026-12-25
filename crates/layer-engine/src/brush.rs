@@ -4147,6 +4147,7 @@ mod tests {
         for preset in [
             P::Sumi, P::FlyingWhite, P::HogFlat, P::GouacheFlat, P::AcrylicRound, P::PaperTowel,
             P::AcrylicFan, P::BristleDab, P::ScatteredGouache, P::OilFineRound,
+            P::WetSumi, P::SplitEdgeSumi, P::GrainySumi, P::SplinterSumi, P::SplayedSumi, P::FadingWash, P::SplitLiner, P::BandedInk,
         ] {
             let mut brush = layer_core::default_brush(preset);
             let contrast = brush.grain.as_ref().unwrap().contact_contrast;
@@ -4167,19 +4168,44 @@ mod tests {
 
     #[test]
     fn sumi_landing_stamps_overlap_however_gently_the_stroke_starts() {
-        const SPLATTER_STAMPS: [usize; 2] = [3, 4];
+        use layer_core::DefaultBrushPreset as P;
         const INKED_SHARE: f32 = 0.7;
-        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Sumi);
-        brush.stabilization.strength = 0.;
-        let along = |dab: &Dab| (dab.radii[0] * dab.rotation[0]).hypot(dab.radii[1] * dab.rotation[1]) * INKED_SHARE;
-        for ramp in [0., 0.04, 0.12] {
-            for pressure in [0.03, 0.1, 0.15, 0.2, 0.3, 0.6, 0.9] {
-                let dabs = straight_stroke(&brush, |t| if ramp > 0. { 0.01 + (pressure - 0.01) * (t / ramp).min(1.) } else { pressure });
-                let contacts: Vec<_> = dabs.iter().enumerate().skip(1).filter(|(i, _)| !SPLATTER_STAMPS.contains(i)).map(|(_, dab)| dab).take(20).collect();
-                for pair in contacts.windows(2) {
-                    let gap = pair[1].center.x - pair[0].center.x - along(pair[0]) - along(pair[1]);
-                    assert!(gap < 0., "pressure {pressure} over {ramp} s leaves {gap} px of bare paper at {}", pair[0].center.x);
+        const TOUCH_AND_SPLATTER: [usize; 3] = [0, 3, 4];
+        for (preset, apart) in [
+            (P::Sumi, &TOUCH_AND_SPLATTER[..]), (P::WetSumi, &[]), (P::SplitEdgeSumi, &[]), (P::GrainySumi, &[]), (P::SplinterSumi, &[]),
+            (P::SplayedSumi, &[]), (P::FadingWash, &[]), (P::SplitLiner, &[]), (P::BandedInk, &[]),
+        ] {
+            let mut brush = layer_core::default_brush(preset);
+            brush.stabilization.strength = 0.;
+            let along = |dab: &Dab| (dab.radii[0] * dab.rotation[0]).hypot(dab.radii[1] * dab.rotation[1]) * INKED_SHARE;
+            for ramp in [0., 0.04, 0.12] {
+                for pressure in [0.03, 0.1, 0.15, 0.2, 0.3, 0.6, 0.9] {
+                    let dabs = straight_stroke(&brush, |t| if ramp > 0. { 0.01 + (pressure - 0.01) * (t / ramp).min(1.) } else { pressure });
+                    let contacts: Vec<_> = dabs.iter().enumerate().filter(|(i, _)| !apart.contains(i)).map(|(_, dab)| dab).take(20).collect();
+                    for pair in contacts.windows(2) {
+                        let gap = pair[1].center.x - pair[0].center.x - along(pair[0]) - along(pair[1]);
+                        assert!(gap < 0., "{preset:?}: pressure {pressure} over {ramp} s leaves {gap} px of bare paper at {}", pair[0].center.x);
+                    }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ragged_landings_stay_inside_the_stroke_and_turn_with_each_stroke() {
+        use layer_core::DefaultBrushPreset as P;
+        for preset in [P::SplinterSumi, P::BandedInk] {
+            let mut brush = layer_core::default_brush(preset);
+            for pressure in [0.2, 0.6, 1.] {
+                let strokes = [1, 2].map(|seed| {
+                    brush.seed = seed;
+                    straight_stroke(&brush, |_| pressure)
+                });
+                for dabs in &strokes {
+                    let settled = dabs.last().unwrap().radii[0];
+                    assert!(dabs[0].radii[0] <= settled * 1.1, "{preset:?} at {pressure}: lands {} px wide in a {settled} px stroke", dabs[0].radii[0]);
+                }
+                assert_ne!(strokes[0][0].rotation, strokes[1][0].rotation, "{preset:?} at {pressure}: every landing has the same angle");
             }
         }
     }

@@ -316,7 +316,7 @@ fn auto_taper_starts_on_only_for_tools_that_come_to_a_point() {
         }
     }).collect();
     assert_eq!(blunt, [], "these ends stay full width");
-    for preset in [DefaultBrushPreset::Sumi, DefaultBrushPreset::FlyingWhite, DefaultBrushPreset::CalligraphyPen, DefaultBrushPreset::FountainPen, DefaultBrushPreset::Marker, DefaultBrushPreset::Monoline] {
+    for preset in [DefaultBrushPreset::Sumi, DefaultBrushPreset::FlyingWhite, DefaultBrushPreset::WetSumi, DefaultBrushPreset::SplitEdgeSumi, DefaultBrushPreset::GrainySumi, DefaultBrushPreset::SplinterSumi, DefaultBrushPreset::SplayedSumi, DefaultBrushPreset::FadingWash, DefaultBrushPreset::SplitLiner, DefaultBrushPreset::BandedInk, DefaultBrushPreset::CalligraphyPen, DefaultBrushPreset::FountainPen, DefaultBrushPreset::Marker, DefaultBrushPreset::Monoline] {
         assert!(!auto(preset), "{preset:?}");
     }
     for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Fude, DefaultBrushPreset::Pencil, DefaultBrushPreset::Charcoal, DefaultBrushPreset::Paintbrush] {

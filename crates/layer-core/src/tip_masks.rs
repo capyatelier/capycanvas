@@ -228,6 +228,16 @@ image_tips! {
     SUMI_16_TIP_ASSET = "sumi-16";
     DRY_INK_TUFTS_TIP_ASSET = "dry-ink-tufts";
     DRY_INK_SWEEP_TIP_ASSET = "dry-ink-sweep";
+    WET_SUMI_TIP_ASSET = "wet-sumi";
+    SPLIT_EDGE_SUMI_TIP_ASSET = "split-edge-sumi";
+    GRAINY_SUMI_TIP_ASSET = "grainy-sumi";
+    SPLINTER_SUMI_TOUCH_TIP_ASSET = "splinter-sumi-touch";
+    SPLINTER_SUMI_TIP_ASSET = "splinter-sumi";
+    SPLAYED_SUMI_TIP_ASSET = "splayed-sumi";
+    FADING_WASH_TIP_ASSET = "fading-wash";
+    SPLIT_LINER_TIP_ASSET = "split-liner";
+    BANDED_INK_TOUCH_TIP_ASSET = "banded-ink-touch";
+    BANDED_INK_TIP_ASSET = "banded-ink";
 }
 
 macro_rules! stroke_textures {
@@ -256,6 +266,12 @@ stroke_textures! {
     PAPER_TOWEL_STROKE_TEXTURE = "paper-towel";
     SUMI_STROKE_TEXTURE = "sumi";
     DRY_INK_STROKE_TEXTURE = "dry-ink";
+    WET_SUMI_STROKE_TEXTURE = "wet-sumi";
+    SPLIT_EDGE_SUMI_STROKE_TEXTURE = "split-edge-sumi";
+    GRAINY_SUMI_STROKE_TEXTURE = "grainy-sumi";
+    SPLAYED_SUMI_STROKE_TEXTURE = "splayed-sumi";
+    FADING_WASH_STROKE_TEXTURE = "fading-wash";
+    BANDED_INK_STROKE_TEXTURE = "banded-ink";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {
