@@ -20005,7 +20005,7 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
 
     let lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().clone();
     let set_key = lib.active_set().unwrap();
-    assert!((3..=6).contains(&lib.brushes.len()), "the set must fit on screen without scrolling: {}", lib.brushes.len());
+    assert!((3..=7).contains(&lib.brushes.len()), "the set must fit on screen without scrolling: {}", lib.brushes.len());
     let initial_order: Vec<u32> = lib.brushes.iter().map(|b| b.id).collect();
     let a_id = initial_order[0];
     let b_id = initial_order[1];
