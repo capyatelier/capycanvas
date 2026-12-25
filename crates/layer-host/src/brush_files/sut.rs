@@ -889,7 +889,6 @@ pub fn read_sut(
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
             let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
             let ext = num("brushmixcolorextension").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
-            settings.insert("dilution".into(), (1.0 - amt).clamp(0.0, 1.0));
             settings.insert("charge".into(), amt);
             if ext > 0.0 {
                 settings.insert("pull".into(), ext);

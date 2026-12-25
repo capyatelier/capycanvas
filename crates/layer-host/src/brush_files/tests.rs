@@ -2156,8 +2156,8 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     ]);
     let sut = read_sut(&sut_db, "oil.sut", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
     let sb = &sut.manifest.brushes[0];
-    assert!((sb.settings["dilution"] - 0.60).abs() < 1e-5);
-    assert!((sb.settings["charge"] - 0.40).abs() < 1e-5);
+    let mix = sb.to_snapshot().unwrap().wet_mix;
+    assert_eq!((mix.charge, mix.dilution), (0.4, 0.0), "the amount of paint counts once");
     assert!((sb.settings["pull"] - 0.75).abs() < 1e-5);
     assert!((sb.settings["blur"] - 0.30).abs() < 1e-5);
     assert_eq!(sb.settings.get("color_mixing"), Some(&(ColorMixSpace::Paint as u8 as f32)));
