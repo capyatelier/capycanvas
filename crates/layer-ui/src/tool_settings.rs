@@ -188,6 +188,8 @@ pub struct ToolSettingDetails {
     pub dynamics: Vec<crate::BrushSettingDynamic>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub changed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub default_tooltip: Arc<str>,
 }
@@ -1366,6 +1368,9 @@ fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> bool {
 
 pub(crate) fn row_enabled(id: &str, brush: &BrushSnapshot) -> bool {
     if replaced_by_pen(id, brush) { return false; }
+    if matches!(id, "wet_edge" | "burnt_edge") && brush.mixes_stamp_paint() {
+        return brush.wet_mix.lays_paint();
+    }
     if brush.grain.is_none() { return true; }
     let eg = brush.stamp_grain_eligibility();
     match id {
@@ -1883,11 +1888,11 @@ const DEFINITIONS: &[Definition] = &[
     Definition::custom("opacity@random", MessageId::BRUSH_SETTINGS_OPACITY_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
         |b| variation(b, "opacity@random"), |b, v| set_variation(b, "opacity@random", v)).editor().neutral(0.0),
     Definition::field("wet_edge", MessageId::TOOL_SETTING_WET_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
-        |b| (b.execution == BrushExecution::Watercolor || imported_stamp(b)).then_some(&mut b.rendering.wet_edge)).editor(),
+        |b| (b.execution == BrushExecution::Watercolor || imported_stamp(b)).then_some(&mut b.rendering.wet_edge)).neutral(0.0),
     Definition::field("wet_edge_strength", MessageId::TOOL_SETTING_WET_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
-        |b| own_stamp(b).then_some(&mut b.rendering.wet_edge)).editor(),
+        |b| own_stamp(b).then_some(&mut b.rendering.wet_edge)).neutral(0.0),
     Definition::field("burnt_edge", MessageId::TOOL_SETTING_BURNT_EDGE, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent,
-        |b| imported_stamp(b).then_some(&mut b.rendering.burnt_edge)).editor(),
+        |b| imported_stamp(b).then_some(&mut b.rendering.burnt_edge)).neutral(0.0),
     Definition::field("hardness", MessageId::TOOL_SETTING_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (b.tip == BrushTip::AnalyticEllipse && !b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.hardness)),
     Definition::custom(
         "roundness",
@@ -2257,7 +2262,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             let rank = match d.id {
                 "size" => Some(0),
                 "flow" | "strength" | "watercolor_strength" => Some(1),
-                id => profile.primary_rank(id).map(|i| i + 2),
+                id => profile.primary_rank(row(id)).map(|i| i + 2),
             };
             let section = profile.section(d.id);
             let group = if rank.is_some() { None } else { section.map(|(_, g)| g).or(d.group) };

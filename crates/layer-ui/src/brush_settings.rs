@@ -1503,6 +1503,7 @@ pub(crate) fn setting_details(
         pen_tooltip,
         dynamics,
         changed,
+        disabled: !tool_settings::row_enabled(id, brush),
         default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
     }
 }
@@ -2255,7 +2256,7 @@ pub(crate) fn view(
             .or_else(|| tool_settings::value(defaults, tool_settings::stored(setting.id, brush)))
             .unwrap_or(setting.value);
         let details = setting_details(brush, defaults, setting, localizer);
-        let (changed, default_tooltip) = (details.changed, details.default_tooltip.clone());
+        let (changed, disabled, default_tooltip) = (details.changed, details.disabled, details.default_tooltip.clone());
         let in_tool_panel = (!tool_settings::always_in_panel(setting.id)).then(|| input.panel.contains(&setting.id));
         let panel_label = match in_tool_panel {
             None => MessageId::BRUSH_SETTINGS_ALWAYS_IN_TOOL_PANEL,
@@ -2277,7 +2278,7 @@ pub(crate) fn view(
             changed,
             basic,
             in_use,
-            enabled: enabled && tool_settings::row_enabled(setting.id, brush),
+            enabled: enabled && !disabled,
             in_tool_panel,
             panel_tooltip: localizer.text(panel_label),
             menu,

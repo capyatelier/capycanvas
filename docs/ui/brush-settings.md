@@ -132,7 +132,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
 - **Dimmed rows.** While Texture is None or Second tip is Off, their pages show
   the rows a texture or second tip would use dimmed and inert
   (`BrushSettingRow::enabled`), with the values they keep; choosing a source
-  turns them on.
+  turns them on. A row whose setting does nothing on the current brush dims the
+  same way in the Tool panel and on the settings bar
+  (`ToolSettingDetails::disabled`).
 - **Variations.** Strength variation, Opacity variation and Texture strength
   variation edit the Random pen mapping of their setting (`flow@random`,
   `opacity@random`, `grain_depth@random`) in place, so other mappings, their
@@ -170,9 +172,11 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   brush paints with its first tip alone and only Off is usable. Off dims the
   well and rows and keeps every value. A stored mode the brush can't use shows
   as Off, with the stored value unchanged.
-- **Edges and pressure.** Wet edge (Blending) appears on stamps that lay paint.
-  Its stored key is `wet_edge_strength`; brushes imported from Procreate keep
-  `wet_edge` and `burnt_edge`, which follow Procreate's curves, and show both.
+- **Edges and pressure.** Every stamp brush has Wet edge (Blending); it is a main
+  control of Tea and Coffee Gouache Wash, and it dims while the brush mixes
+  without laying paint. Its stored key is `wet_edge_strength`; brushes imported
+  from Procreate keep `wet_edge` and `burnt_edge`, which follow Procreate's
+  curves, and show both.
   Pressure smoothing appears on brushes using the ordered input filter.
 - **Color mixing.** Mixing offers a four-button icon radio bar — Pigment
   (Kubelka–Munk), Oklab, Linear light and Gamma-encoded RGB — with each button's

@@ -3996,6 +3996,28 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
 }
 
 #[test]
+fn wet_edge_dims_while_a_brush_lays_no_paint_and_keeps_its_value() {
+    let edge = |s: &UiSession<Recorder>| {
+        let row = s.state.brush_settings.as_ref().unwrap().row("wet_edge").unwrap();
+        let in_panel = s.state.tool_settings.iter().find(|setting| setting.id == "wet_edge").unwrap();
+        assert_eq!(row.enabled, !in_panel.details.disabled);
+        (row.enabled, row.setting.value)
+    };
+    let mut tea = open_brush_settings(DefaultBrushPreset::TeaGouacheWash);
+    assert_eq!(edge(&tea), (true, 0.4));
+    for (transparency, enabled) in [(layer_core::WetTransparency::Smear, false), (layer_core::WetTransparency::Fill, true)] {
+        tea.dispatch(UiAction::SetToolSetting { id: "wet_transparency".into(), value: f32::from(transparency as u8) }).unwrap();
+        assert_eq!(edge(&tea), (enabled, 0.4), "{transparency:?}");
+    }
+    for (dilution, enabled) in [(1.0, false), (0.99, true)] {
+        tea.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: dilution }).unwrap();
+        assert_eq!(edge(&tea), (enabled, 0.4), "Dilution {dilution}");
+    }
+    assert_eq!(edge(&open_brush_settings(DefaultBrushPreset::Paintbrush)), (true, 0.0));
+    assert!(!edge(&open_brush_settings(DefaultBrushPreset::TexturedSmear)).0);
+}
+
+#[test]
 fn paper_tooth_ui_group_dimming_fallback_note_and_persistence() {
     use crate::{BrushSettingsAction, BrushSettingsSection};
     let english = Localizer::shared(UiLanguage::English);

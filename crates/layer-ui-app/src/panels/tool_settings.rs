@@ -1406,7 +1406,7 @@ impl NumericPanelControls {
                     _ => setting.tooltip_localized(&ctx.snapshot.settings.localization),
                 };
                 let anchor = self.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(setting.id), label: &setting.label, tooltip: &tooltip,
-                    numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), reset, enabled: true });
+                    numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), reset, enabled: !setting.details.disabled });
                 return anchor.map(|rect| (setting.id, rect));
             }
             ToolField::Count(setting) => self.paint_bar_count(ctx, rect, setting, "tool-options"),
@@ -4179,6 +4179,22 @@ mod tests {
         let f2 = click_all(&mut host, sig_elsewhere, 3_100_000_000);
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, f2);
         assert!((sigma_val(&snap) - default_sigma).abs() < 1e-3, "double click resets filter sigma via EffectAction::Reset");
+    }
+
+    #[test]
+    fn a_brush_setting_that_does_nothing_is_inert_in_the_bar() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::TeaGouacheWash as u32 }]);
+        for (dilution, live) in [(1.0, false), (0.99, true)] {
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SetToolSetting { id: "dilution".into(), value: dilution }]);
+            let layout = host.latest_layout();
+            let slides = |setting: &str| layout.hits.iter().any(|(_, hit)| layout.parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::Slider { id: SliderId::ToolSetting(id), surface: super::super::SliderSurface::Bar, .. } if *id == setting)
+            }).unwrap_or(false));
+            assert_eq!([slides("dilution"), slides("wet_edge")], [true, live], "Dilution {dilution}");
+        }
     }
 
     #[test]
