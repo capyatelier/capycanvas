@@ -871,7 +871,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 202] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 204] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1074,6 +1074,8 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 202] = [
     (layer_core::tip_masks::SUMI_14_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
     (layer_core::tip_masks::SUMI_15_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
     (layer_core::tip_masks::SUMI_16_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::DRY_INK_TUFTS_TIP_ASSET, MessageId::BRUSH_PRESET_FLYING_WHITE),
+    (layer_core::tip_masks::DRY_INK_SWEEP_TIP_ASSET, MessageId::BRUSH_PRESET_FLYING_WHITE),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

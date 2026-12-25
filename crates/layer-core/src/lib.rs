@@ -4690,7 +4690,6 @@ mod tests {
         assert_eq!(malformed.breakup_speed, DEFAULT_BREAKUP_SPEED);
 
         for preset in [
-            DefaultBrushPreset::FlyingWhite,
             DefaultBrushPreset::Fude,
             DefaultBrushPreset::RoughGPen,
             DefaultBrushPreset::GPen,

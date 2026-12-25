@@ -2871,7 +2871,6 @@ mod tests {
         let english = Localizer::shared(UiLanguage::English);
         for preset in [
             DefaultBrushPreset::Fude,
-            DefaultBrushPreset::FlyingWhite,
             DefaultBrushPreset::RoughGPen,
             DefaultBrushPreset::GPen,
         ] {

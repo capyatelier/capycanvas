@@ -3316,6 +3316,18 @@ fn saved_values_for_settings_a_preset_no_longer_has_are_kept_and_skipped() {
     tools.overrides.insert(id, settings.clone());
     tools.drop_unreadable();
     assert_eq!(tools.overrides.get(&id), Some(&settings));
+
+    let dry_ink = DefaultBrushPreset::FlyingWhite as u32;
+    let ink = layer_core::default_brush(DefaultBrushPreset::BrushedInk);
+    let mut settings: std::collections::BTreeMap<String, f32> = tool_settings::controls(DefaultBrushPreset::BrushedInk as u32, &ink, &Localizer::shared(UiLanguage::English))
+        .into_iter().filter_map(|control| Some((control.id.to_string(), tool_settings::value(&ink, control.id)?))).collect();
+    settings.extend([("breakup".to_string(), 0.6), ("breakup_speed".to_string(), 12.0), ("opacity".to_string(), 0.5)]);
+    let brush = crate::tools::ToolMemory::configured_for_export(dry_ink, &settings, &Default::default(), &Default::default(), Default::default(), None).unwrap();
+    assert_eq!((brush.opacity, brush.contact), (0.5, None));
+    assert_eq!(brush.tip, layer_core::default_brush(DefaultBrushPreset::FlyingWhite).tip);
+    tools.overrides.insert(dry_ink, settings.clone());
+    tools.drop_unreadable();
+    assert_eq!(tools.overrides.get(&dry_ink), Some(&settings));
 }
 
 #[test]
@@ -3463,7 +3475,6 @@ fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
 
     for preset in [
         DefaultBrushPreset::Fude,
-        DefaultBrushPreset::FlyingWhite,
         DefaultBrushPreset::WetInk,
         DefaultBrushPreset::BlottyInkFlooded,
         DefaultBrushPreset::PermanentFineMarker,

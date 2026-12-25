@@ -102,7 +102,7 @@ fn ink_breakup_off_is_pixel_identical_and_excluded_from_non_breakup_shaders() {
     for preset in [
         DefaultBrushPreset::RoughGPen,
         DefaultBrushPreset::Fude,
-        DefaultBrushPreset::FlyingWhite,
+        DefaultBrushPreset::BrushedInk,
     ] {
         let mut brush = layer_core::default_brush(preset);
         brush.stabilization.strength = 0.0;
@@ -183,7 +183,7 @@ fn ink_breakup_slow_half_stays_solid_while_fast_half_creates_zero_coverage_runs(
         points.push(StrokePoint { position: Point { x, y: 80.0 }, pressure: 0.85, tilt: [0.0, 0.0], twist: 0.0, elapsed_micros: t });
     }
 
-    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::FlyingWhite] {
+    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::BrushedInk] {
         let mut brush = layer_core::default_brush(preset);
         brush.diameter = 56.0;
         brush.stabilization.strength = 0.0;
@@ -201,8 +201,8 @@ fn ink_breakup_slow_half_stays_solid_while_fast_half_creates_zero_coverage_runs(
             assert_eq!(slow_zero, 0, "Fude slow half must stay completely solid without gaps");
             assert_eq!(slow_solid_cols, 140, "Fude slow half must cover every column");
         } else {
-            assert!(slow_solid > fast_solid, "FlyingWhite slow half has more solid ink than fast half ({slow_solid} vs {fast_solid})");
-            assert!(fast_zero > slow_zero + 200, "FlyingWhite fast half opens more zero-coverage gaps than slow half ({fast_zero} vs {slow_zero})");
+            assert!(slow_solid > fast_solid, "{preset:?} slow half has more solid ink than fast half ({slow_solid} vs {fast_solid})");
+            assert!(fast_zero > slow_zero + 200, "{preset:?} fast half opens more zero-coverage gaps than slow half ({fast_zero} vs {slow_zero})");
         }
         assert!(fast_zero > 200, "{preset:?} fast half must have real zero-coverage pixels, got {fast_zero}");
         assert!(fast_run >= 8, "{preset:?} fast half must have contiguous zero-coverage runs, got {fast_run}");
@@ -222,7 +222,7 @@ fn ink_breakup_slow_half_stays_solid_while_fast_half_creates_zero_coverage_runs(
 #[test]
 fn ink_breakup_split_and_unsplit_spans_join_without_rings_or_gaps() {
     let extent = [256, 128];
-    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::FlyingWhite] {
+    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::BrushedInk] {
         let mut brush = layer_core::default_brush(preset);
         brush.diameter = 48.0;
         brush.stabilization.strength = 0.0;
@@ -485,7 +485,7 @@ fn ink_breakup_handles_tilt_sweep_mouse_no_tilt_and_twist() {
         (new_holes, retained_solid, longest_hole_run, max_rows)
     };
 
-    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::FlyingWhite] {
+    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::BrushedInk] {
         let mut brush = layer_core::default_brush(preset);
         brush.diameter = 48.0;
         brush.stabilization.strength = 0.0;
@@ -587,7 +587,7 @@ fn ink_breakup_speed_step_ramps_over_distance_and_refills_without_cap() {
         full_points.push(StrokePoint { position: Point { x, y: 80.0 }, pressure: 0.85, tilt: [0.0, 0.0], twist: 0.0, elapsed_micros: t });
     }
 
-    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::FlyingWhite] {
+    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::BrushedInk] {
         let mut brush = layer_core::default_brush(preset);
         brush.diameter = 56.0;
         brush.stabilization.strength = 0.0;
@@ -847,7 +847,12 @@ fn ink_breakup_off_and_slow_flow_opaque_passes_fill_to_alpha_one() {
     let extent = [256u32, 256u32];
     let pixel_alpha = |pixels: &[[f64; 4]], x: usize, y: usize| pixels[y * extent[0] as usize + x][3];
 
-    let dry_ink = layer_core::default_brush(DefaultBrushPreset::FlyingWhite);
+    let mut dry_ink = layer_core::default_brush(DefaultBrushPreset::BrushedInk);
+    dry_ink.diameter = 70.0;
+    dry_ink.hardness = 0.88;
+    dry_ink.aspect = 0.8;
+    let model = dry_ink.contact.as_mut().unwrap();
+    (model.fibers, model.fiber_strength, model.depletion, model.edge_roughness) = (36.0, 1.0, 0.03, 0.06);
     let dry_points: Vec<StrokePoint> = [
         (56.5_f32, 64.5_f32),
         (96.5, 64.5),
@@ -871,7 +876,7 @@ fn ink_breakup_off_and_slow_flow_opaque_passes_fill_to_alpha_one() {
         let alpha = pixel_alpha(&pixels, 150, 91);
         assert!(
             alpha >= 0.999,
-            "stock Dry Ink (chunk={chunk}) left translucent pixel at (150.5, 91.5): alpha={alpha}"
+            "dry bristles (chunk={chunk}) left translucent pixel at (150.5, 91.5): alpha={alpha}"
         );
     }
 

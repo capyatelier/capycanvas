@@ -226,6 +226,8 @@ image_tips! {
     SUMI_14_TIP_ASSET = "sumi-14";
     SUMI_15_TIP_ASSET = "sumi-15";
     SUMI_16_TIP_ASSET = "sumi-16";
+    DRY_INK_TUFTS_TIP_ASSET = "dry-ink-tufts";
+    DRY_INK_SWEEP_TIP_ASSET = "dry-ink-sweep";
 }
 
 macro_rules! stroke_textures {
@@ -253,6 +255,7 @@ stroke_textures! {
     TORN_PAPER_STROKE_TEXTURE = "torn-paper";
     PAPER_TOWEL_STROKE_TEXTURE = "paper-towel";
     SUMI_STROKE_TEXTURE = "sumi";
+    DRY_INK_STROKE_TEXTURE = "dry-ink";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {

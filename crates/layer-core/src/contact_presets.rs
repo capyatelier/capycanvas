@@ -3,7 +3,7 @@ use crate::stamp_presets::{flow, pressure, size, speed};
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 43] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 42] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -26,7 +26,6 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 43] = [
     DefaultBrushPreset::AntiquePen,
     DefaultBrushPreset::RealisticPen,
     DefaultBrushPreset::Fude,
-    DefaultBrushPreset::FlyingWhite,
     DefaultBrushPreset::WetInk,
     DefaultBrushPreset::BlottyInk,
     DefaultBrushPreset::BrushedInk,
@@ -363,25 +362,6 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 },
                 output_scale: 0.975,
                 output_bias: 0.025,
-                ..BrushMapping::pressure_size()
-            }]);
-        }
-        FlyingWhite => {
-            brush.diameter = 70.0;
-            brush.hardness = 0.88;
-            brush.aspect = 0.8;
-            brush.shape.follow_direction = 1.0;
-            model.fibers = 36.0;
-            model.fiber_strength = 1.0;
-            model.depletion = 0.03;
-            model.edge_roughness = 0.06;
-            model.edge_scale = 2.0;
-            brush.mappings = Arc::from([BrushMapping {
-                curve: BrushCurve {
-                    samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.6)),
-                },
-                output_scale: 0.94,
-                output_bias: 0.06,
                 ..BrushMapping::pressure_size()
             }]);
         }

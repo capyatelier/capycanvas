@@ -240,7 +240,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::AntiquePen
         | DefaultBrushPreset::RealisticPen
         | DefaultBrushPreset::Fude
-        | DefaultBrushPreset::FlyingWhite
         | DefaultBrushPreset::WetInk
         | DefaultBrushPreset::BlottyInk
         | DefaultBrushPreset::BrushedInk
@@ -265,7 +264,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::MistyGrain | DefaultBrushPreset::PaintMarkerChisel | DefaultBrushPreset::CharcoalDust
         | DefaultBrushPreset::PastelStipple | DefaultBrushPreset::KneadedEraser | DefaultBrushPreset::Scrape
         | DefaultBrushPreset::TornPaper | DefaultBrushPreset::PaperTowel
-        | DefaultBrushPreset::Sumi => crate::stamp_presets::stamp_brush(preset),
+        | DefaultBrushPreset::Sumi | DefaultBrushPreset::FlyingWhite => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
@@ -918,7 +917,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         DefaultBrushPreset::Airbrush
             | DefaultBrushPreset::DeepCharcoal
             | DefaultBrushPreset::LightCharcoal
-            | DefaultBrushPreset::FlyingWhite
             | DefaultBrushPreset::Sketcher
             | DefaultBrushPreset::Smoky
             | DefaultBrushPreset::PowderPastel
@@ -1233,13 +1231,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ten_presets_keep_fixed_auto_ends_through_saved_brushes() {
+    fn nine_presets_keep_fixed_auto_ends_through_saved_brushes() {
         use crate::{BrushOptions, BrushTaper, TaperMode};
         let fixed = [
             DefaultBrushPreset::Airbrush,
             DefaultBrushPreset::DeepCharcoal,
             DefaultBrushPreset::LightCharcoal,
-            DefaultBrushPreset::FlyingWhite,
             DefaultBrushPreset::Sketcher,
             DefaultBrushPreset::Smoky,
             DefaultBrushPreset::PowderPastel,

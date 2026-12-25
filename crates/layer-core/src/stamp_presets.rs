@@ -738,6 +738,48 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }),
             ..Default::default()
         }),
+        P::FlyingWhite => in_own_frame(|| BrushSnapshot {
+            tip: BrushTip::Masks { assets: [DRY_INK_TUFTS_TIP_ASSET, DRY_INK_SWEEP_TIP_ASSET].map(AssetId::from).into(), order: BrushTipOrder::Once },
+            diameter: 168.,
+            flow: 1.,
+            spacing: 0.034,
+            angle_radians: FRAC_PI_2,
+            mappings: Arc::from([
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.941, output_bias: 0.059, curve: BrushCurve { samples: [0., 0.063762, 0.129649, 0.193411, 0.255048, 0.31881, 0.384697, 0.450584, 0.516472, 0.583422, 0.651435, 0.721573, 0.790648, 0.859724, 0.929862, 1.] } },
+                BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 16000., output_scale: 0.15, output_bias: 0.85, curve: BrushCurve { samples: [1., 0.9612126, 0.7876952, 0.6839187, 0.5993103, 0.5252789, 0.4582717, 0.396394, 0.3384883, 0.2837835, 0.2317346, 0.1819384, 0.1340866, 0.0879369, 0.0432945, 0.] } },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.115, output_bias: 1., curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 1.15, output_scale: 0.173, output_bias: 0.88, curve: BrushCurve { samples: [0., 0.219653, 0.427746, 0.635838, 0.809249, 0.924855, 0.982659, 1., 0.982659, 0.924855, 0.861272, 0.809249, 0.751445, 0.722543, 0.705202, 0.693642] } },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Aspect, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.255, output_bias: 0.745, curve: BrushCurve { samples: [1., 0.960784, 0.843137, 0.607843, 0.254902, 0., 0.058824, 0.176471, 0.294118, 0.411765, 0.647059, 0.784314, 0.862745, 0.941176, 0.968627, 1.] } },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.084, output_scale: 1., output_bias: 0., curve: BrushCurve { samples: [0., 0.0688205, 0.137641, 0.2064615, 0.2752821, 0.3441026, 0.4129231, 0.4817436, 0.5505641, 0.61975, 0.69125, 0.76275, 0.83425, 0.90575, 0.97725, 1.] } },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.914, output_bias: 0.626, curve: BrushCurve { samples: [0.824945, 0.824945, 0.715536, 0.387309, 0.199125, 0.124726, 0.055799, 0.015317, 0., 0.006565, 0.027352, 0.082057, 0.178337, 0.370897, 0.612691, 1.] } },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 23., output_scale: 0.6, output_bias: 0.4, curve: BrushCurve { samples: [1., 0.976667, 0.743333, 0.588333, 0.465, 0.366667, 0.296667, 0.193333, 0.086667, 0., 0., 0., 0., 0., 0., 0.] } },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.88, output_scale: 0.78, output_bias: 0.22, curve: BrushCurve { samples: [0., 0.310256, 0.4, 0.501282, 0.615385, 0.724359, 0.801282, 0.867949, 0.923077, 0.967949, 1., 1., 1., 1., 1., 1.] } },
+                BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 4800., output_scale: 0.51, output_bias: 0.49, curve: BrushCurve { samples: [1., 0.947059, 0.884314, 0.780392, 0.656863, 0.533333, 0.4, 0.307843, 0.217647, 0.160784, 0.117647, 0.086275, 0.058824, 0.039216, 0.019608, 0.] } },
+                BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.13, output_bias: 0.935, curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::GrainTextureWidth, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 0.16, output_bias: 0.92, curve: BrushCurve::LINEAR },
+                BrushMapping { sensor: BrushSensor::FadeSteps, target: BrushTarget::GrainFillGaps, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 0.81, output_bias: 0., curve: BrushCurve { samples: [1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.] } },
+                BrushMapping { sensor: BrushSensor::StrokeRandom, target: BrushTarget::Rotation, combine: BrushCombine::Add, input_min: 0., input_max: 1., output_scale: 0.29, output_bias: -0.145, curve: BrushCurve::LINEAR },
+            ]),
+            path: BrushPath { jitter_across: 0.003, fade_steps: 15, ..Default::default() },
+            shape: BrushShape { size_jitter: 0.007, follow_direction: 1., ..Default::default() },
+            grain: Some(BrushGrain {
+                texture: Some(AssetId::from(DRY_INK_STROKE_TEXTURE)),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                brightness: -0.227,
+                contrast: 0.025,
+                interior_streaks: 0.05,
+                edge_softness: 0.176,
+                texture_width: 1.078,
+                repeat_length: 31.25,
+                contact_gain: 4.,
+                contact_rim_relief: 1.12,
+                contact_rim_fade: 0.105,
+                paper_tooth: 0.34,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
         P::InkSplash => in_own_frame(|| BrushSnapshot {
             tip: images(&[
                 INK_SPLASH_NATURAL_01_TIP_ASSET, INK_SPLASH_NATURAL_02_TIP_ASSET, INK_SPLASH_NATURAL_03_TIP_ASSET,

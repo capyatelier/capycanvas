@@ -6139,7 +6139,7 @@ mod tests {
         for preset in [
             layer_core::DefaultBrushPreset::RoughGPen,
             layer_core::DefaultBrushPreset::Fude,
-            layer_core::DefaultBrushPreset::FlyingWhite,
+            layer_core::DefaultBrushPreset::BrushedInk,
             layer_core::DefaultBrushPreset::WetRound,
             layer_core::DefaultBrushPreset::Smudge,
             layer_core::DefaultBrushPreset::Pencil,

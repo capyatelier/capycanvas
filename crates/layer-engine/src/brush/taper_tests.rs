@@ -20,8 +20,9 @@ fn mapped_fixed_zones_and_bounded_preview_chain() {
     assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
 }
 
-const STAMPS: [DefaultBrushPreset; 24] = [
+const STAMPS: [DefaultBrushPreset; 25] = [
     DefaultBrushPreset::Sumi,
+    DefaultBrushPreset::FlyingWhite,
     DefaultBrushPreset::FlicksFlecks,
     DefaultBrushPreset::SoftEraser,
     DefaultBrushPreset::Paintbrush,
@@ -72,7 +73,7 @@ const DRY: [DefaultBrushPreset; 16] = [
     DefaultBrushPreset::PastelPencil,
 ];
 
-const INK: [DefaultBrushPreset; 17] = [
+const INK: [DefaultBrushPreset; 16] = [
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::FineDaggerAirbrush,
@@ -86,7 +87,6 @@ const INK: [DefaultBrushPreset; 17] = [
     DefaultBrushPreset::AntiquePen,
     DefaultBrushPreset::RealisticPen,
     DefaultBrushPreset::Fude,
-    DefaultBrushPreset::FlyingWhite,
     DefaultBrushPreset::WetInk,
     DefaultBrushPreset::BlottyInk,
     DefaultBrushPreset::BrushedInk,
@@ -1307,7 +1307,7 @@ fn ink_breakup_and_pooling_held_previews_match_released_dabs_across_96_cases() {
     let slow_then_fast = |index: u32| if index < 200 { index * 40_000 } else { 200 * 40_000 + (index - 200) * 2_000 };
     for (preset, breakup, elapsed) in [
         (DefaultBrushPreset::Fude, 0.6, &steady as &dyn Fn(u32) -> u32),
-        (DefaultBrushPreset::FlyingWhite, 0.6, &steady),
+        (DefaultBrushPreset::BrushedInk, 0.6, &steady),
         (DefaultBrushPreset::WetInk, 0.0, &slow_then_fast),
         (DefaultBrushPreset::WetInk, 0.6, &slow_then_fast),
     ] {

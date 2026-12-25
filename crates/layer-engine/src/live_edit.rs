@@ -1494,7 +1494,7 @@ mod tests {
         use layer_core::{DefaultBrushPreset, color::RgbSpace, default_brush};
         for (label, preset) in [
             ("fude_breakup", DefaultBrushPreset::Fude),
-            ("flying_white_breakup", DefaultBrushPreset::FlyingWhite),
+            ("brushed_ink_breakup", DefaultBrushPreset::BrushedInk),
         ] {
             let mut off_brush = default_brush(preset);
             off_brush.stabilization.strength = 0.0;

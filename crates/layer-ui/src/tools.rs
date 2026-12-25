@@ -474,7 +474,6 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             CalligraphyPen => p!(&["angle", "smoothing_strength"], &[T, "roundness"]),
             FloodedReedPen => p!(&["angle"], &["roundness"]),
             Fude => p!(&["smoothing_strength"], &["roundness", "opacity", T]),
-            FlyingWhite => p!(&["breakup"], &["breakup_speed", "roundness", "opacity", T]),
             WetInk => p!(&["smoothing_strength"], &["opacity", T, "hardness"]),
             BlottyInkFlooded => p!(&["edge_roughness", "edge_size"], &["size_jitter", "opacity", T]),
             Chisel => p!(&["angle"], &["grain_depth", "opacity", "roundness"]),
@@ -527,7 +526,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Airbrush => p!(&["hardness"], &["timed_emission", "opacity", "roundness", T]),
             SprayCan => p!(&["spacing"], &["grain_depth", "scatter_across", "timed_emission"]),
             Spatter | ToothbrushSpray => &profiles::SCATTER_SPRAY,
-            Sumi => p!(&["grain_fill_gaps"], &["grain_paper_tooth", "opacity"]),
+            Sumi | FlyingWhite => p!(&["grain_fill_gaps"], &["grain_paper_tooth", "opacity"]),
             InkSplash => p!(&["size_jitter"], &["scatter_along", "scatter_across", "spacing"]),
             HeavySplash => p!(&["spacing", "size_jitter"], &["scatter_along", "scatter_across"]),
             FlicksFlecks => p!(&["scatter_across", "size_jitter"], &["scatter_along", "spacing"]),
@@ -631,7 +630,7 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 26] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 27] = [
     DefaultBrushPreset::BlockEraser,
     DefaultBrushPreset::Scrape,
     DefaultBrushPreset::CalligraphyPen,
@@ -644,6 +643,7 @@ const UNTAPERED_PRESETS: [DefaultBrushPreset; 26] = [
     DefaultBrushPreset::CharcoalDust,
     DefaultBrushPreset::PastelStipple,
     DefaultBrushPreset::Sumi,
+    DefaultBrushPreset::FlyingWhite,
     DefaultBrushPreset::Marker,
     DefaultBrushPreset::PaintMarker,
     DefaultBrushPreset::PaintMarkerChisel,
