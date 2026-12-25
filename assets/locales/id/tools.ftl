@@ -974,6 +974,7 @@ brush-preset-hog-flat = Cat Minyak
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Pisau Lukis
 brush-preset-ink-splash = Percikan Tinta
+brush-preset-sumi = Kuas Sumi
 brush-preset-dry-chisel-marker = Spidol Pahat Kering
 brush-preset-tea-gouache-wash = Gouache Encer Teh
 brush-preset-coffee-gouache-wash = Gouache Encer Kopi

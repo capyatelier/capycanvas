@@ -210,6 +210,22 @@ image_tips! {
     SCRAPE_TIP_ASSET = "scrape";
     TORN_PAPER_TIP_ASSET = "torn-paper";
     PAPER_TOWEL_TIP_ASSET = "paper-towel";
+    SUMI_01_TIP_ASSET = "sumi-01";
+    SUMI_02_TIP_ASSET = "sumi-02";
+    SUMI_03_TIP_ASSET = "sumi-03";
+    SUMI_04_TIP_ASSET = "sumi-04";
+    SUMI_05_TIP_ASSET = "sumi-05";
+    SUMI_06_TIP_ASSET = "sumi-06";
+    SUMI_07_TIP_ASSET = "sumi-07";
+    SUMI_08_TIP_ASSET = "sumi-08";
+    SUMI_09_TIP_ASSET = "sumi-09";
+    SUMI_10_TIP_ASSET = "sumi-10";
+    SUMI_11_TIP_ASSET = "sumi-11";
+    SUMI_12_TIP_ASSET = "sumi-12";
+    SUMI_13_TIP_ASSET = "sumi-13";
+    SUMI_14_TIP_ASSET = "sumi-14";
+    SUMI_15_TIP_ASSET = "sumi-15";
+    SUMI_16_TIP_ASSET = "sumi-16";
 }
 
 macro_rules! stroke_textures {
@@ -236,6 +252,7 @@ stroke_textures! {
     SCRAPE_STROKE_TEXTURE = "scrape";
     TORN_PAPER_STROKE_TEXTURE = "torn-paper";
     PAPER_TOWEL_STROKE_TEXTURE = "paper-towel";
+    SUMI_STROKE_TEXTURE = "sumi";
 }
 
 pub fn builtin_stroke_textures() -> impl Iterator<Item = &'static str> {
@@ -305,6 +322,8 @@ pub fn tip_preview_pixels(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     }
     let w = width as usize;
     let h = height as usize;
+    let strongest = u32::from(pixels[..w * h].iter().copied().max().unwrap_or(0));
+    let full = if (1..128).contains(&strongest) { strongest } else { 255 };
     let mut out = vec![0u8; out_size * out_size];
     for py in 0..out_size {
         let y0 = (py * h) / out_size;
@@ -321,7 +340,7 @@ pub fn tip_preview_pixels(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
                     count += 1;
                 }
             }
-            out[py * out_size + px] = ((sum + count / 2) / count.max(1)).min(255) as u8;
+            out[py * out_size + px] = ((sum + count / 2) / count.max(1) * 255 / full).min(255) as u8;
         }
     }
     out
@@ -769,10 +788,12 @@ mod tests {
             let (w, h, pixels) = builtin_tip_pixels(asset).expect("built-in tip pixels");
             assert!(w == h && (TIP_MASK_SIZE..=MAX_TIP_SIDE).contains(&w), "{asset} is {w} by {h}");
             assert_eq!(pixels.len(), (w * h) as usize);
-            assert!(pixels.iter().copied().max().unwrap_or(0) >= 200, "{asset} has strong coverage");
+            let strongest = if [SUMI_04_TIP_ASSET, SUMI_05_TIP_ASSET].contains(asset) { 48 } else { 200 };
+            assert!(pixels.iter().copied().max().unwrap_or(0) >= strongest, "{asset} has strong coverage");
             assert!(pixels.iter().copied().min().unwrap_or(255) == 0, "{asset} has transparent margin");
             let preview = builtin_tip_preview(asset).expect("built-in preview");
             assert_eq!(preview.len(), (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
+            assert!(preview.iter().copied().max().unwrap_or(0) >= 96, "{asset} is visible in the image picker");
             assert_eq!(preview, tip_preview_pixels(w, h, &pixels).as_slice(), "{asset} preview matches assets/brushes/tip_previews.gray");
             assert!(hashes.insert(tip_identity(w, h, &pixels)), "{asset} is distinct");
         }

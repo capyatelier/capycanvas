@@ -871,7 +871,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 186] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 202] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -1058,6 +1058,22 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 186] = [
     (layer_core::tip_masks::SCRAPE_TIP_ASSET, MessageId::BRUSH_PRESET_SCRAPE),
     (layer_core::tip_masks::TORN_PAPER_TIP_ASSET, MessageId::BRUSH_PRESET_TORN_PAPER),
     (layer_core::tip_masks::PAPER_TOWEL_TIP_ASSET, MessageId::BRUSH_PRESET_PAPER_TOWEL),
+    (layer_core::tip_masks::SUMI_01_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_02_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_03_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_04_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_05_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_06_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_07_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_08_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_09_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_10_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_11_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_12_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_13_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_14_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_15_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
+    (layer_core::tip_masks::SUMI_16_TIP_ASSET, MessageId::BRUSH_PRESET_SUMI),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

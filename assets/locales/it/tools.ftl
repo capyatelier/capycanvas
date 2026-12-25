@@ -838,6 +838,7 @@ brush-preset-hog-flat = Colore a olio
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Spatola da pittura
 brush-preset-ink-splash = Schizzo d’inchiostro
+brush-preset-sumi = Pennello sumi
 brush-preset-dry-chisel-marker = Pennarello a scalpello secco
 brush-preset-tea-gouache-wash = Gouache diluita tè
 brush-preset-coffee-gouache-wash = Gouache diluita caffè

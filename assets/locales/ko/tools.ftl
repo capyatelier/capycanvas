@@ -811,6 +811,7 @@ brush-preset-hog-flat = 유화 물감
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = 페인팅 나이프
 brush-preset-ink-splash = 잉크 튐
+brush-preset-sumi = 수묵 붓
 brush-preset-dry-chisel-marker = 드라이 사각 마커
 brush-preset-tea-gouache-wash = 홍차 과슈 워시
 brush-preset-coffee-gouache-wash = 커피 과슈 워시

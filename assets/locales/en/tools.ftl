@@ -839,6 +839,7 @@ brush-preset-hog-flat = Oil Paint
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Painting Knife
 brush-preset-ink-splash = Ink Splash
+brush-preset-sumi = Sumi Brush
 brush-preset-dry-chisel-marker = Dry Chisel Marker
 brush-preset-tea-gouache-wash = Tea Gouache Wash
 brush-preset-coffee-gouache-wash = Coffee Gouache Wash

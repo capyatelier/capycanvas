@@ -810,6 +810,7 @@ brush-preset-hog-flat = สีน้ำมัน
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = เกรียงวาดภาพ
 brush-preset-ink-splash = หมึกกระเซ็น
+brush-preset-sumi = พู่กันซูมิ
 brush-preset-dry-chisel-marker = มาร์กเกอร์หัวตัดแห้ง
 brush-preset-tea-gouache-wash = กวอชบางแบบชา
 brush-preset-coffee-gouache-wash = กวอชบางแบบกาแฟ

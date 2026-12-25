@@ -227,6 +227,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     ),
     (DefaultBrushPreset::Marker, MessageId::BRUSH_PRESET_MARKER, ToolGroup::Pen),
     (DefaultBrushPreset::Fude, MessageId::BRUSH_PRESET_FUDE, ToolGroup::Ink),
+    (DefaultBrushPreset::Sumi, MessageId::BRUSH_PRESET_SUMI, ToolGroup::Ink),
     (DefaultBrushPreset::FlyingWhite, MessageId::BRUSH_PRESET_FLYING_WHITE, ToolGroup::Ink),
     (DefaultBrushPreset::InkWash, MessageId::BRUSH_PRESET_INK_WASH, ToolGroup::Ink),
     (DefaultBrushPreset::WetInk, MessageId::BRUSH_PRESET_WET_INK, ToolGroup::Ink),
@@ -526,6 +527,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Airbrush => p!(&["hardness"], &["timed_emission", "opacity", "roundness", T]),
             SprayCan => p!(&["spacing"], &["grain_depth", "scatter_across", "timed_emission"]),
             Spatter | ToothbrushSpray => &profiles::SCATTER_SPRAY,
+            Sumi => p!(&["grain_fill_gaps"], &["grain_paper_tooth", "opacity"]),
             InkSplash => p!(&["size_jitter"], &["scatter_along", "scatter_across", "spacing"]),
             HeavySplash => p!(&["spacing", "size_jitter"], &["scatter_along", "scatter_across"]),
             FlicksFlecks => p!(&["scatter_across", "size_jitter"], &["scatter_along", "spacing"]),
@@ -629,7 +631,7 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 11] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 12] = [
     DefaultBrushPreset::BlockEraser,
     DefaultBrushPreset::Scrape,
     DefaultBrushPreset::CalligraphyPen,
@@ -641,6 +643,7 @@ const UNTAPERED_PRESETS: [DefaultBrushPreset; 11] = [
     DefaultBrushPreset::SeaSponge,
     DefaultBrushPreset::CharcoalDust,
     DefaultBrushPreset::PastelStipple,
+    DefaultBrushPreset::Sumi,
 ];
 pub(crate) fn defaults(preset: DefaultBrushPreset) -> BrushSnapshot {
     tool_defaults(preset, layer_core::default_brush(preset))
@@ -2714,7 +2717,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 147);
+        assert_eq!(PRESETS.len(), 148);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -2791,6 +2794,7 @@ mod tests {
             group_presets(ToolGroup::Ink).collect::<Vec<_>>(),
             [
                 DefaultBrushPreset::Fude,
+                DefaultBrushPreset::Sumi,
                 DefaultBrushPreset::FlyingWhite,
                 DefaultBrushPreset::InkWash,
                 DefaultBrushPreset::WetInk,

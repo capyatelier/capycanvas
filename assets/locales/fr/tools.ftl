@@ -838,6 +838,7 @@ brush-preset-hog-flat = Peinture à l’huile
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Couteau à peindre
 brush-preset-ink-splash = Éclaboussure d’encre
+brush-preset-sumi = Pinceau sumi
 brush-preset-dry-chisel-marker = Marqueur biseauté sec
 brush-preset-tea-gouache-wash = Lavis de gouache thé
 brush-preset-coffee-gouache-wash = Lavis de gouache café

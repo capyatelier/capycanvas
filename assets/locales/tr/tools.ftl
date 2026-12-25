@@ -838,6 +838,7 @@ brush-preset-hog-flat = Yağlı boya
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Resim bıçağı
 brush-preset-ink-splash = Mürekkep sıçraması
+brush-preset-sumi = Sumi fırçası
 brush-preset-dry-chisel-marker = Kuru kesik uçlu markör
 brush-preset-tea-gouache-wash = Çay guaj lavi
 brush-preset-coffee-gouache-wash = Kahve guaj lavi

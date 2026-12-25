@@ -3376,6 +3376,7 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[FlyingWhite], &["breakup"], &["taper", "breakup_speed", "opacity", "roundness"]),
         (&[InkWash, WatercolorWash, WatercolorDetail, WatercolorGlaze, Charger], &["water_load"], &["pull", "watercolor_capacity", "watercolor_character_scale", "watercolor_edge_softness"]),
         (&[WetInk], &["smoothing_strength"], &["taper", "hardness", "opacity"]),
+        (&[Sumi], &["grain_fill_gaps"], &["grain_paper_tooth", "opacity"]),
         (&[InkSplash], &["size_jitter"], &["scatter_across", "scatter_along", "spacing"]),
         (&[BlottyInkFlooded], &["edge_roughness", "edge_size"], &["taper", "opacity", "size_jitter"]),
         (&[Chisel], &["angle"], &["grain_depth", "opacity", "roundness"]),

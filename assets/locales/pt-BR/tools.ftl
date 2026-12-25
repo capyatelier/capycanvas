@@ -839,6 +839,7 @@ brush-preset-hog-flat = Tinta a óleo
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Espátula de pintura
 brush-preset-ink-splash = Respingo de tinta
+brush-preset-sumi = Pincel sumi
 brush-preset-dry-chisel-marker = Marcador chanfrado seco
 brush-preset-tea-gouache-wash = Aguada de guache chá
 brush-preset-coffee-gouache-wash = Aguada de guache café

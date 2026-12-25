@@ -178,12 +178,13 @@ pub enum DefaultBrushPreset {
     Scrape = 144,
     TornPaper = 145,
     PaperTowel = 146,
+    Sumi = 147,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 147] = [
+    pub const ALL: [Self; 148] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::BlockEraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -212,6 +213,7 @@ impl DefaultBrushPreset {
         Self::PaintMarkerChisel, Self::SplitPickup, Self::CharcoalDust, Self::CharcoalPalmRub, Self::CharcoalPencil,
         Self::PastelPencil, Self::PastelStipple, Self::FineDaggerAirbrush, Self::BlottyInkFlooded,
         Self::Drafting4H, Self::KneadedEraser, Self::Chamois, Self::Scrape, Self::TornPaper, Self::PaperTowel,
+        Self::Sumi,
     ];
 }
 
@@ -262,7 +264,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::FlicksFlecks | DefaultBrushPreset::SeaSponge | DefaultBrushPreset::ToothbrushSpray
         | DefaultBrushPreset::MistyGrain | DefaultBrushPreset::PaintMarkerChisel | DefaultBrushPreset::CharcoalDust
         | DefaultBrushPreset::PastelStipple | DefaultBrushPreset::KneadedEraser | DefaultBrushPreset::Scrape
-        | DefaultBrushPreset::TornPaper | DefaultBrushPreset::PaperTowel => crate::stamp_presets::stamp_brush(preset),
+        | DefaultBrushPreset::TornPaper | DefaultBrushPreset::PaperTowel
+        | DefaultBrushPreset::Sumi => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
@@ -1341,9 +1344,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 147);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 148);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 147);
+        assert_eq!(unique.len(), 148);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [

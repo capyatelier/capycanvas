@@ -838,6 +838,7 @@ brush-preset-hog-flat = Ölfarbe
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Malspachtel
 brush-preset-ink-splash = Tintenspritzer
+brush-preset-sumi = Sumi-Pinsel
 brush-preset-dry-chisel-marker = Trockener Keilspitz-Marker
 brush-preset-tea-gouache-wash = Tee-Gouachelavierung
 brush-preset-coffee-gouache-wash = Kaffee-Gouachelavierung

@@ -348,7 +348,7 @@ fn pens_default_to_auto_taper_that_saves_nothing() {
     let mut s = sized(Platform::Android, Some(DeviceClass::Phone), [412, 891], None);
     for choice in crate::brush_catalog() {
         s.select_brush(choice.id).unwrap();
-        let untapered = [29, 113, 118, 119, 124, 125, 126, 133, 137, 144].contains(&choice.id);
+        let untapered = [29, 113, 118, 119, 124, 125, 126, 133, 137, 144, 147].contains(&choice.id);
         let expected = if layer_engine::can_taper(s.engine.configured_brush()) && !untapered { TaperMode::Auto } else { TaperMode::Off };
         assert_eq!(mode(&s), expected, "{}", choice.label);
     }

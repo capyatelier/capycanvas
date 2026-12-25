@@ -811,6 +811,7 @@ brush-preset-hog-flat = Sơn dầu
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Dao vẽ
 brush-preset-ink-splash = Mực bắn tóe
+brush-preset-sumi = Cọ sumi
 brush-preset-dry-chisel-marker = Bút dạ đầu vát khô
 brush-preset-tea-gouache-wash = Màu bột loãng kiểu trà
 brush-preset-coffee-gouache-wash = Màu bột loãng kiểu cà phê

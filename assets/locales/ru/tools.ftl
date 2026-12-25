@@ -854,6 +854,7 @@ brush-preset-hog-flat = Масляная краска
 brush-preset-mongoose = Mungrisdale
 brush-preset-painting-knife = Художественный мастихин
 brush-preset-ink-splash = Брызги туши
+brush-preset-sumi = Кисть суми
 brush-preset-dry-chisel-marker = Сухой скошенный маркер
 brush-preset-tea-gouache-wash = Жидкая гуашь «чай»
 brush-preset-coffee-gouache-wash = Жидкая гуашь «кофе»

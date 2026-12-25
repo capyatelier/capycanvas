@@ -2558,7 +2558,7 @@ mod tests {
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 51);
+        assert_eq!(tapering, 52);
     }
 
     #[test]
