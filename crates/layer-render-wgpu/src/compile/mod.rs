@@ -225,6 +225,9 @@ impl Scope {
     pub fn pending(&self) -> usize {
         self.with_queue(|q| q.pending(self.0.id))
     }
+    pub fn finished(&self) -> u64 {
+        self.with_queue(|q| q.finished)
+    }
     pub fn outstanding(&self) -> bool {
         self.with_queue(|q| q.outstanding(self.0.id))
     }
@@ -434,6 +437,7 @@ struct Queue<W> {
     entries: HashMap<Key, Entry<W>>,
     owners: HashMap<u64, Owner>,
     sequence: u64,
+    finished: u64,
     #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
     present_count: u64,
     last_activity: Option<Instant>,
@@ -450,6 +454,7 @@ impl<W> Queue<W> {
             entries: HashMap::new(),
             owners: HashMap::new(),
             sequence: 0,
+            finished: 0,
             #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
             present_count: 0,
             last_activity: None,
@@ -647,6 +652,7 @@ impl<W> Queue<W> {
         independent: bool,
         result: Result<(), Failed<W>>,
     ) -> Vec<(u64, std::sync::Arc<dyn Fn() + Send + Sync>)> {
+        self.finished += 1;
         if class.required() {
             self.required -= 1;
             self.ordered -= usize::from(!independent);

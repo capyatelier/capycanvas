@@ -62,6 +62,28 @@ fn cold_fragment_family_defers_before_encoding_and_capture_prepares_only_that_fa
 
 #[cfg(not(target_arch="wasm32"))]
 #[test]
+fn a_capture_tries_again_after_each_shader_that_finishes_before_it_looks_and_gives_up_without_one() {
+    let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = staged_renderer(&reference,Default::default());
+    let mut scene = Scene::new(&r).unwrap();
+    let declaration = sources::Inputs::default().for_unit(sources::InputUnit::tile([0;2])).unwrap();
+    submit_encoded(&mut r,|r,encoder| {
+        let (mut stage,mut accepted) = (0,None);
+        pollster::block_on(scene.complete_capture_plan(r,encoder,None,&declaration,&mut accepted,|scene,r,_,_| {
+            if stage==3 {return Ok(());}
+            assert!(!r.compilation.require([&scene.pipeline[stage]],startup::DOCUMENT));
+            wait_until("the refused shader finishes",||if r.compilation.pending()==0 {Ok(())}else {Err(())});
+            stage += 1;
+            Err(GpuRasterError::NotReady)
+        })).unwrap();
+        assert_eq!(stage,3);
+        let refused = pollster::block_on(scene.complete_capture_plan(r,encoder,None,&declaration,&mut accepted,|_,_,_,_|Err(GpuRasterError::NotReady)));
+        assert!(matches!(refused,Err(GpuRasterError::NotReady)),"{refused:?}");
+    });
+}
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
 fn cold_compute_copy_encodes_without_admitting_fragment_pipelines() {
     let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut r = staged_renderer(&reference,Default::default());

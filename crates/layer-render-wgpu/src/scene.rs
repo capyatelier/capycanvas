@@ -530,6 +530,7 @@ pub(super) struct Scene {
     record_count: usize,
     pipeline: [Deferred<wgpu::RenderPipeline>; FRAGMENTS.len()],
     pending_pipelines: compile::Needs,
+    capture_shaders_finished: u64,
     pub(super) effects: effects::Effects,
     pub effect_passes: u64,
     images: images::ImageStages,
@@ -926,6 +927,7 @@ impl Scene {
             record_count: 0,
             pipeline,
             pending_pipelines: Default::default(),
+            capture_shaders_finished: 0,
             effects,
             effect_passes: 0,
             images: images::ImageStages::charged(&tiers.gpu, &tiers.ram),
@@ -2391,7 +2393,7 @@ impl Scene {
         let (materialization,effects)=(r.transforms.as_ref().unwrap().materialization_needs(),self.effects.needs());
         let capture_pending=|scene:&Self,r:&WgpuRasterizer| scene.exact_object_results.pending()
             || r.held_result_ready() || r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending());
-        let outstanding=released || r.compilation.pending()!=0 || [&materialization,&self.pending_pipelines,&effects].into_iter().any(|needs|!needs.ready())
+        let outstanding=released || r.compilation.pending()!=0 || r.compilation.finished()!=self.capture_shaders_finished || [&materialization,&self.pending_pipelines,&effects].into_iter().any(|needs|!needs.ready())
             || capture_pending(self,r);
         materialization.prepare(&r.compilation).await.map_err(GpuRasterError::Effect)?;
         self.pending_pipelines.prepare(&r.compilation).await.map_err(GpuRasterError::Effect)?;
@@ -2427,6 +2429,7 @@ impl Scene {
         if r.snapshot_cancelled.as_ref().is_some_and(|cancelled|cancelled.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(GpuRasterError::Color("Snapshot capture cancelled".into()));
         }
+        self.capture_shaders_finished=r.compilation.finished();
         Ok(outstanding)
     }
 
