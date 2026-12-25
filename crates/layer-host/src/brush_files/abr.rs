@@ -1,5 +1,5 @@
 use super::{
-    BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, fade_out_curve, finalize_pack,
+    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
     largest_brush_size, manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -16,7 +16,7 @@ use layer_ui::brush_pack::{
     PortableBrushRef, PortableSetRef,
 };
 use layer_ui::paper_library::{BrushAssetKind, stored_paper};
-use layer_ui::{SavedBrushTexture, SavedBrushTip, ToolMemory};
+use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip, ToolMemory};
 use psd_format::PsdError;
 use psd_format::abr::{AbrFile, AbrSample, LegacyTip, parse_within, write_v6_folders};
 use psd_format::descriptor::{Descriptor, Id, UnicodeString, Value};
@@ -247,16 +247,20 @@ pub(super) fn pattern_to_gray(p: &PsdPattern) -> Option<(u32, u32, Vec<u8>)> {
     Some((dw, dh, pixels))
 }
 
-fn apply_control(settings: &mut BTreeMap<String, f32>, base: &str, ctrl: i32, amount: f32, fade: u32, notes: &mut Vec<BrushImportNote>) {
+fn falling_curve(end: f32) -> Vec<[f32; 2]> {
+    if end >= 1.0 { return FALLING_CURVE.to_vec(); }
+    vec![[0.0, 1.0], [end * 0.9, 0.1], [end, 0.0], [1.0, 0.0]]
+}
+
+fn apply_control(settings: &mut BTreeMap<String, f32>, fades: &mut Vec<(String, u32)>, base: &str, ctrl: i32, amount: f32, fade: u32, notes: &mut Vec<BrushImportNote>) {
     if ctrl == 0 || amount <= 0.0 { return; }
     let amount = amount.clamp(0.0, 1.0);
     match ctrl {
+        1 if fade == 0 => {}
         1 => {
-            settings.insert(format!("{base}@fade"), amount);
-            if fade > 0 {
-                let prev = settings.get("fade_steps").copied().unwrap_or(0.0);
-                settings.insert("fade_steps".into(), prev.max(fade as f32).clamp(0.0, 10_000.0));
-            }
+            let key = format!("{base}@fade");
+            settings.insert(key.clone(), amount);
+            fades.push((key, fade));
         }
         2 => { settings.insert(format!("{base}@pressure"), amount); }
         3 => { settings.insert(format!("{base}@tilt"), amount); }
@@ -339,6 +343,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             check_cancelled(cancelled)?;
             let Some(brsh) = desc_obj(preset, "Brsh") else { continue };
             let mut settings = stamp_brush_base();
+            let mut fades = Vec::new();
             let flip_x_static = desc_bool(brsh, "flipX").unwrap_or(false);
             let flip_y_static = desc_bool(brsh, "flipY").unwrap_or(false);
             let tip = if let Some(sid) = desc_text(brsh, "sampledData") {
@@ -382,7 +387,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if desc_bool(preset, "useTipDynamics") == Some(true) {
                 let min_diam = desc_pct(preset, "minimumDiameter").unwrap_or(0.0).clamp(0.0, 1.0);
                 let (sc, sj, _, sf) = dynamic_spec(desc_obj(preset, "szVr"));
-                apply_control(&mut settings, "size", sc, 1.0 - min_diam, sf, &mut notes);
+                apply_control(&mut settings, &mut fades, "size", sc, 1.0 - min_diam, sf, &mut notes);
                 if sj > 0.0 { settings.insert("size_jitter".into(), sj); }
                 let (ac, aj, _, af) = dynamic_spec(desc_obj(preset, "angleDynamics"));
                 match ac {
@@ -390,12 +395,12 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     5 => { settings.insert("angle_follow".into(), 4.0); }
                     6 => { settings.insert("angle_follow".into(), 1.0); }
                     8 => { settings.insert("angle_follow".into(), 3.0); }
-                    c => apply_control(&mut settings, "angle", c, 1.0, af, &mut notes),
+                    c => apply_control(&mut settings, &mut fades, "angle", c, 1.0, af, &mut notes),
                 }
                 if aj > 0.0 { settings.insert("rotation_jitter".into(), aj); }
                 let min_rnd = desc_pct(preset, "minimumRoundness").unwrap_or(0.0).clamp(0.0, 1.0);
                 let (rc, rj, _, rf) = dynamic_spec(desc_obj(preset, "roundnessDynamics"));
-                apply_control(&mut settings, "roundness", rc, 1.0 - min_rnd, rf, &mut notes);
+                apply_control(&mut settings, &mut fades, "roundness", rc, 1.0 - min_rnd, rf, &mut notes);
                 if rj > 0.0 { settings.insert("roundness@random".into(), rj); }
                 if desc_bool(preset, "flipX") == Some(true) { settings.insert("flip_x".into(), 0.5); }
                 if desc_bool(preset, "flipY") == Some(true) { settings.insert("flip_y".into(), 0.5); }
@@ -411,14 +416,14 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     let both = desc_bool(preset, "bothAxes") == Some(true);
                     for axis in std::iter::once("scatter_across").chain(both.then_some("scatter_along")) {
                         if fixed > 0.0 { settings.insert(axis.into(), fixed); }
-                        apply_control(&mut settings, axis, sc, dynamic, sf, &mut notes);
+                        apply_control(&mut settings, &mut fades, axis, sc, dynamic, sf, &mut notes);
                     }
                 }
                 let cnt = desc_num(preset, "Cnt ").map_or(1.0, |v| v.round().clamp(1.0, 16.0) as f32);
                 settings.insert("count".into(), cnt);
                 let (cc, cj, _, cf) = dynamic_spec(desc_obj(preset, "countDynamics"));
                 if cj > 0.0 { settings.insert("count_jitter".into(), cj); }
-                apply_control(&mut settings, "count", cc, 1.0, cf, &mut notes);
+                apply_control(&mut settings, &mut fades, "count", cc, 1.0, cf, &mut notes);
             }
             let mut texture = None;
             if desc_bool(preset, "useTexture") == Some(true) {
@@ -458,7 +463,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         if each_tip != Some(false) {
                             let min_d = desc_pct(preset, "minimumDepth").unwrap_or(0.0).clamp(0.0, 1.0);
                             let (dc, dj, _, df) = dynamic_spec(desc_obj(preset, "textureDepthDynamics"));
-                            apply_control(&mut settings, "grain_depth", dc, 1.0 - min_d, df, &mut notes);
+                            apply_control(&mut settings, &mut fades, "grain_depth", dc, 1.0 - min_d, df, &mut notes);
                             if dj > 0.0 { settings.insert("grain_depth@random".into(), dj); }
                         }
                     }
@@ -468,10 +473,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             }
             if desc_bool(preset, "usePaintDynamics") == Some(true) {
                 let (oc, oj, omin, of) = dynamic_spec(desc_obj(preset, "opVr"));
-                apply_control(&mut settings, "opacity", oc, 1.0 - omin, of, &mut notes);
+                apply_control(&mut settings, &mut fades, "opacity", oc, 1.0 - omin, of, &mut notes);
                 if oj > 0.0 { settings.insert("opacity@random".into(), oj); }
                 let (fc, fj, fmin, ff) = dynamic_spec(desc_obj(preset, "prVr"));
-                apply_control(&mut settings, "flow", fc, 1.0 - fmin, ff, &mut notes);
+                apply_control(&mut settings, &mut fades, "flow", fc, 1.0 - fmin, ff, &mut notes);
                 if fj > 0.0 { settings.insert("flow@random".into(), fj); }
             }
             if desc_bool(preset, "useColorDynamics") == Some(true) {
@@ -484,7 +489,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 }
                 let (cc, cj, _, cf) = dynamic_spec(desc_obj(preset, "clVr"));
                 if cj > 0.0 { settings.insert(format!("{pfx}_secondary_jitter"), cj); }
-                if per_tip { apply_control(&mut settings, "stamp_secondary_jitter", cc, 1.0, cf, &mut notes); }
+                if per_tip { apply_control(&mut settings, &mut fades, "stamp_secondary_jitter", cc, 1.0, cf, &mut notes); }
                 if desc_pct(preset, "purity").is_some_and(|p| p.abs() > 0.01) {
                     push_note(&mut notes, BrushImportNote::AbrColorPurityLeftOff);
                 }
@@ -546,7 +551,11 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let name = if raw_name.trim().is_empty() { format!("Brush {}", idx + 1) } else { raw_name.trim().to_string() };
             let set = abr.folders.get(idx).and_then(|path| ensure_folder_set(path, &mut manifest.sets, &mut sets_by_path));
             budget.charge_brushes(1)?;
-            let curves = if settings.keys().any(|key| key.ends_with("@fade")) { fade_out_curve() } else { layer_ui::CurveOverrides::new() };
+            let longest = fades.iter().map(|fade| fade.1 as f32).fold(0.0, f32::max);
+            if longest > 0.0 { settings.insert("fade_steps".into(), longest); }
+            let shared = if longest > 0.0 { &FALLING_CURVE } else { &LINEAR_CURVE };
+            let falls: Vec<_> = fades.iter().map(|(key, steps)| (key.as_str(), falling_curve(*steps as f32 / longest))).collect();
+            let curves = input_curves(PenInput::Fade, Some(shared), falls.iter().map(|(key, points)| (*key, points.as_slice())));
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set, settings, colors: BTreeMap::new(), curves,

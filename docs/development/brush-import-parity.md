@@ -42,7 +42,7 @@ also limits what an import can reproduce:
 | --- | --- | --- |
 | Pen controls without a Capy sensor | The stylus wheel and initial rotation are left off, and so is a stroke or pen direction on anything but the angle. The sheet gives a general warning for the controls the reader checks | A sensor for each control |
 | Tilt and projection | **Silent.** No true projection or separate tilt scale | Photoshop's tilt projection and scale |
-| Several fade lengths | **Silent.** Active fades share the longest length, up to 10,000 steps, and the same falling curve | A fade length per control |
+| Several fade lengths | **Silent.** Each fade keeps its own length, up to 10,000 steps, but one shorter than a fifteenth of the brush's longest fade comes out that long | A fade length per control |
 | Scatter and count | **Silent.** Scatter reaches five tip widths at 100% and stays there; Both Axes uses equal ranges and a control can vary it by up to two widths. Count stops at 16 | Photoshop's scatter range, and counts up to Capy's limit |
 | Wet and Mix jitter in the mixer brush | **Silent.** The larger jitter controls wetness; separate controls and fades are lost | Separate jitters |
 | Texture Each Tip | **Silent.** On applies the texture to each dab; off applies it once to the stroke. Some modes share a result and unknown modes use Multiply | Each texture mode with its own maths |

@@ -205,6 +205,33 @@ fn photoshop_controls_reach_the_pen_input_they_name_and_come_back_from_an_export
 }
 
 #[test]
+fn photoshop_fades_keep_the_length_of_each_control() {
+    let fade = |steps| Value::Descriptor(Descriptor::new("brVr").with("bVTy", Value::Integer(1)).with("fStp", Value::Integer(steps)));
+    let preset = |size, flow| photoshop_round("Fading")
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("szVr", fade(size))
+        .with("usePaintDynamics", Value::Boolean(true))
+        .with("prVr", fade(flow));
+    let read = read_photoshop(&[preset(20, 100), preset(100, 20), preset(60, 60), preset(0, 60)]);
+    for (brush, (size, flow)) in read.manifest.brushes.iter().zip([(20.0, 100.0), (100.0, 20.0), (60.0, 60.0), (f32::INFINITY, 60.0f32)]) {
+        let longest = brush.settings["fade_steps"];
+        assert_eq!(longest, if size.is_finite() { size.max(flow) } else { flow });
+        for (target, own) in [(layer_core::BrushTarget::Diameter, size), (layer_core::BrushTarget::Flow, flow)] {
+            if own.is_infinite() {
+                assert!(!brush.settings.contains_key("size@fade"));
+                continue;
+            }
+            for stamp in 0..=100 {
+                let left = fade_multiplier(brush, target, (stamp as f32 / longest).min(1.0));
+                let photoshop = (1.0 - stamp as f32 / own).max(0.0);
+                assert!((left - photoshop).abs() < 0.12, "{target:?} over {own} stamps leaves {left} at stamp {stamp}, not {photoshop}");
+            }
+        }
+    }
+    assert_eq!(curve_keys(&read.manifest.brushes[2]), ["fade"]);
+}
+
+#[test]
 fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reader() {
     let tip_px = vec![220u8; 16 * 16];
     let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_px);

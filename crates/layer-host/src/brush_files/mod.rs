@@ -179,7 +179,7 @@ pub(super) fn largest_brush_size() -> f32 {
 pub(super) fn input_curves<'a>(
     input: PenInput,
     shared: Option<&'a [[f32; 2]]>,
-    responses: impl IntoIterator<Item = (&'static str, &'a [[f32; 2]])>,
+    responses: impl IntoIterator<Item = (&'a str, &'a [[f32; 2]])>,
 ) -> CurveOverrides {
     let responses: Vec<_> = responses.into_iter().collect();
     let shared = shared
@@ -326,10 +326,6 @@ pub(super) fn store_texture_asset(
         e.insert(png);
     }
     Ok(paper_asset_id(&id))
-}
-
-pub(super) fn fade_out_curve() -> CurveOverrides {
-    CurveOverrides::from([(BrushCurveKey::Input(PenInput::Fade), CurveChoice::Points(FALLING_CURVE.to_vec()))])
 }
 
 pub(super) fn finalize_pack(manifest: &mut BrushArchiveManifest, assets: &BTreeMap<(BrushAssetKind, String), Vec<u8>>) {
