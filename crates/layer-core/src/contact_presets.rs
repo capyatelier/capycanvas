@@ -264,6 +264,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         RoughGPen => {
             model.edge_roughness = 0.3;
             model.edge_scale = 1.7;
+            model.edge_relative = 0.12;
         }
         FountainPen => {
             brush.diameter = 42.0;
@@ -304,6 +305,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.spacing = 0.1;
             model.edge_roughness = 0.56;
             model.edge_scale = 2.6;
+            model.edge_relative = 0.17;
             model.depletion = 0.0012;
             brush.rendering = BrushRendering {
                 blend_mode: BrushBlendMode::Multiply,
@@ -333,6 +335,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.angle_radians = -0.6;
             model.edge_roughness = 0.23;
             model.edge_scale = 2.8;
+            model.edge_relative = 0.11;
             model.fiber_strength = 0.3;
             model.fibers = 5.0;
             model.depletion = 0.004;
@@ -342,6 +345,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.hardness = 0.88;
             model.edge_roughness = 0.11;
             model.edge_scale = 0.9;
+            model.edge_relative = 0.12;
         }
         Fude => {
             brush.diameter = 72.0;
@@ -365,6 +369,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.shape.follow_direction = 1.0;
             model.edge_roughness = 0.22;
             model.edge_scale = 2.0;
+            model.edge_relative = 0.1;
             brush.mappings = Arc::from([
                 pressure(BrushTarget::Diameter, 0.01, 1.12, 1.2),
                 BrushMapping { sensor: BrushSensor::Speed, input_max: 750.0, ..pressure(BrushTarget::Diameter, 1.28, 0.84, 0.5) },
@@ -445,6 +450,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             model.depletion = 0.012;
             model.edge_roughness = 0.18;
             model.edge_scale = 2.0;
+            model.edge_relative = 0.08;
         }
         _ => unreachable!("only contact presets use the contact model"),
     }

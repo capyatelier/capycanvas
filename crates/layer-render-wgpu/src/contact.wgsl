@@ -114,6 +114,26 @@ fn contact_boundary(roughness: f32, pressure: f32) -> f32 {
     return 1.0;
 }
 
+fn contact_boundaries(roughness: f32, pressures: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(contact_boundary(roughness, pressures.x), contact_boundary(roughness, pressures.y));
+}
+
+var<private> placed_blots: vec3<f32> = vec3<f32>(0.0, 0.0, -1.0);
+
+fn blots_at(world: vec2<f32>) -> f32 {
+    if placed_blots.z < 0.0 || any(placed_blots.xy != world) {
+        placed_blots = vec3<f32>(world, ink_blots(world, -style.contact_b.x));
+    }
+    return placed_blots.z;
+}
+
+fn blots_shape_edge(radii: vec2<f32>, pressures: vec2<f32>, feather: vec2<f32>, aa: vec2<f32>, half_pixel: vec2<f32>) -> bool {
+    if !contact_uniform() || rectangular_contact() || contact_feature(131072u, style.contact_d.w > 0.0) { return true; }
+    let solid = blots_within_reach(contact_boundaries(0.0, pressures), aa) - feather - half_pixel;
+    let bare = contact_boundaries(1.0, pressures) + aa * 0.5;
+    return any((radii > solid) & (radii < bare));
+}
+
 fn tooth_contact(tooth: f32, pressure: f32) -> f32 {
     let penetration = clamp(pressure * style.contact_c.x, 0.0, 1.0);
     var contact = smoothstep(0.5 - penetration * 0.5, 0.85 - penetration * 0.35, tooth)
@@ -174,8 +194,6 @@ fn evolving_contact_prepared(
     let start_pressure = clamp(previous_sensors.x, 0.0, 1.0);
     let aa = contact_edge_aa(local, axes, radius);
 
-    let rough_boundary = contact_boundary(field.x, pressure);
-    var boundaries = vec2<f32>(rough_boundary, select(rough_boundary, contact_boundary(field.x, start_pressure), contact_uniform()));
     let start_orientation = select(rotation, previous.zw / max(length(previous.zw), 0.00001),
         dot(previous.zw, previous.zw) > 0.00001);
     let start_axes = max(previous.xy, vec2<f32>(0.005));
@@ -183,10 +201,18 @@ fn evolving_contact_prepared(
     let start_radius = length(start_local);
     let radii_from = vec2<f32>(radius, start_radius);
     let edge_aa = vec2<f32>(aa, contact_edge_aa(start_local, start_axes, start_radius));
-    if relative_blots() { boundaries = blots_within_reach(boundaries, edge_aa); }
-    let boundary = boundaries.x;
     let softness = vec2<f32>(edge_softness(hardness, axes), edge_softness(hardness, start_axes));
     let feather = max(softness, edge_aa);
+    let pressures = vec2<f32>(pressure, select(pressure, start_pressure, contact_uniform()));
+    var boundaries = contact_boundaries(field.x, pressures);
+    if relative_blots() {
+        let half_pixel = 0.5 / vec2<f32>(min(axes.x, axes.y), min(start_axes.x, start_axes.y));
+        if blots_shape_edge(radii_from, pressures, feather, edge_aa, half_pixel) {
+            boundaries = contact_boundaries(blots_at(world), pressures);
+        }
+        boundaries = blots_within_reach(boundaries, edge_aa);
+    }
+    let boundary = boundaries.x;
     var edge = 1.0 - smoothstep(boundaries - feather, boundaries + edge_aa * 0.5, radii_from);
     if contact_feature(256u, style.contact_c.w > 0.5) {
         edge = clamp((boundaries - radii_from) / feather, vec2<f32>(0.0), vec2<f32>(1.0));

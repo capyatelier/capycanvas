@@ -59,9 +59,7 @@ fn ink_blots(world: vec2<f32>, size: f32) -> f32 {
 fn contact_field_with_paper(world: vec2<f32>, paper: f32) -> vec2<f32> {
     var field = vec2<f32>(0.5, paper);
     if contact_feature(4u, style.contact_a.w > 0.0) {
-        if relative_blots() {
-            field.x = ink_blots(world, -style.contact_b.x);
-        } else {
+        if !relative_blots() {
             let p = world / style.contact_b.x;
             field.x = contact_noise(p) * 0.7 + contact_noise(p * 2.17 + vec2<f32>(17.3)) * 0.3;
         }

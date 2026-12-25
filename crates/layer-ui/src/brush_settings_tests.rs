@@ -432,7 +432,7 @@ fn blotty_pen_blots_and_blot_size_edit_save_and_travel_in_brush_files() {
     let (blots, size) = (row(&s, "edge_roughness").unwrap(), row(&s, "edge_size").unwrap());
     assert_eq!((blots.setting.label.as_ref(), blots.default, blots.basic), ("Blots", 0.8, true));
     assert_eq!((size.setting.label.as_ref(), size.default, size.basic), ("Blot size", 8. / 46., true));
-    for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::RoughGPen, DefaultBrushPreset::WetInk] {
+    for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::FountainPen, DefaultBrushPreset::CalligraphyPen] {
         let other = open_brush_settings(preset);
         assert!(row(&other, "edge_roughness").is_none() && row(&other, "edge_size").is_none(), "{preset:?} keeps its fixed edges");
     }

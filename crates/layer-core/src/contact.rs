@@ -259,12 +259,17 @@ mod tests {
     }
 
     #[test]
-    fn blotty_pen_blots_follow_its_size_and_other_edges_stay_in_pixels() {
+    fn rough_pen_blots_follow_their_size_and_other_edges_stay_in_pixels() {
         let blotty = crate::default_brush(DefaultBrushPreset::BlottyInk).contact.unwrap();
         assert_eq!([46., 92.].map(|size| blotty.resolved_edge_scale(size)), [8., 16.]);
         assert_eq!([0.5, 10., 28.].map(|size| blotty.resolved_edge_scale(size)), [5.; 3], "small pens keep blots a few pixels wide");
-        for preset in DefaultBrushPreset::ALL.into_iter().filter(|preset| !matches!(preset, DefaultBrushPreset::BlottyInk | DefaultBrushPreset::BlottyInkFlooded)) {
+        use DefaultBrushPreset::*;
+        for preset in DefaultBrushPreset::ALL {
             let Some(contact) = crate::default_brush(preset).contact else { continue };
+            if matches!(preset, BlottyInk | BlottyInkFlooded | RoughGPen | FloodedReedPen | AntiquePen | RealisticPen | WetInk | BrushedInk) {
+                assert_eq!([100., 200.].map(|size| contact.resolved_edge_scale(size)), [100., 200.].map(|size| contact.edge_relative * size), "{preset:?}");
+                continue;
+            }
             assert_eq!(contact.edge_relative, 0., "{preset:?}");
             assert_eq!([10., 46., 200.].map(|size| contact.resolved_edge_scale(size).to_bits()), [contact.edge_scale.to_bits(); 3], "{preset:?}");
         }

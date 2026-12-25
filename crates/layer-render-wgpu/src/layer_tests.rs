@@ -1014,6 +1014,20 @@ fn relative_blots_grow_with_the_brush_and_fixed_blots_keep_their_pixel_size() {
     assert!(3. * relative < fixed, "a three times larger brush draws its blots {relative} levels from the smaller one scaled up, against {fixed} for fixed blots");
 }
 
+#[test]
+fn rough_pens_draw_one_unbroken_edge_at_140_px() {
+    use layer_core::DefaultBrushPreset::*;
+    for preset in [BlottyInk, FloodedReedPen, AntiquePen, RoughGPen, WetInk, BrushedInk, RealisticPen] {
+        let mut brush = layer_core::BrushSnapshot { diameter: 140., ..layer_core::default_brush(preset) };
+        let contact = brush.contact.as_mut().unwrap();
+        (contact.fiber_strength, contact.depletion) = (0., 0.);
+        let pixels = ink_stroke(brush, 24, |t| Point { x: -60. + 376. * t, y: 128. }, |_| 1.);
+        let inked = |x: usize, y: usize| alpha(&pixels, x, y) > 127.;
+        let crossings = (0..256usize).flat_map(|x| (1..256usize).map(move |y| (x, y))).filter(|&(x, y)| inked(x, y) != inked(x, y - 1)).count() as f32 / 256.;
+        assert!((2. ..2.3).contains(&crossings), "{preset:?} crosses its edge {crossings} times a column instead of twice");
+    }
+}
+
 fn upper_rim_width(pixels: &[u8], x: usize, center: usize) -> Option<usize> {
     (alpha(pixels, x, 0) < 26. && alpha(pixels, x, center) > 229.)
         .then(|| (0..center).filter(|&y| (25.5..229.5).contains(&alpha(pixels, x, y))).count())
