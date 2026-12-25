@@ -75,7 +75,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   drawer without painting) and the Settings page uses `DrawerDismissal::Explicit`
   (painting on the canvas works while the drawer stays open and clears panel
   undo focus so Undo targets the stroke; Escape still closes the drawer even
-  after painting cleared focus). Set order is stored once in
+  after painting cleared focus, and so does a one-finger canvas tap while one
+  finger doesn't draw). Set order is stored once in
   `ToolMemory::set_order` (seeded on load from legacy `family_layouts` and
   `layouts` without writing), and sets appear automatically wherever their
   brushes belong: mixed sets appear under each matching family and Paint places

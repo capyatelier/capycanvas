@@ -2811,3 +2811,59 @@ fn r3_item2_isolated_blur_and_cancel_orders_keep_cancel_as_single_touch_rollback
         assert_eq!(s.engine.metrics().committed_strokes, 0);
     }
 }
+
+#[test]
+fn a_one_finger_canvas_tap_closes_edit_brush_only_while_one_finger_does_not_draw() {
+    use crate::{BrushLibraryAction, LibraryPage};
+    let edit_brush = |mode: FingerDrawing, pen_seen: bool| {
+        let mut s = session(Platform::Android);
+        s.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Android), ..WorkspaceState::default() }),
+        }).unwrap();
+        s.state.settings.finger_drawing = mode;
+        s.state.settings.pen_seen = pen_seen;
+        let id = s.state.workspace.layout.header.entries()
+            .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+            .unwrap().id;
+        s.dispatch(UiAction::MeasureHeader {
+            height: 48.0,
+            items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }], menu: None,
+        }).unwrap();
+        s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
+        s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: s.state.brush.preset } }).unwrap();
+        assert_eq!(s.brush_settings.as_ref().unwrap().page, LibraryPage::Brush);
+        s
+    };
+    let open = |s: &UiSession<Recorder>| s.state.customization.drawer.is_some();
+
+    for (mode, pen_seen, closes) in [
+        (FingerDrawing::Auto, true, true), (FingerDrawing::Off, false, true), (FingerDrawing::MoveCanvas, false, true),
+        (FingerDrawing::Auto, false, false), (FingerDrawing::On, true, false),
+    ] {
+        let mut s = edit_brush(mode, pen_seen);
+        tap(&mut s, 1, 0, 80);
+        assert_eq!(open(&s), !closes, "{mode:?}, pen seen {pen_seen}");
+    }
+
+    let mut s = edit_brush(FingerDrawing::Auto, true);
+    let view = s.state.camera.view();
+    for id in 0..2 { finger(&mut s, 20 + id, ContactPhase::Down, [300. + 80. * id as f32, 400.], 1_000 + id * 10); }
+    for id in 0..2 { finger(&mut s, 20 + id, ContactPhase::Move, [360. + 80. * id as f32, 430.], 1_100 + id * 10); }
+    for id in 0..2 { finger(&mut s, 20 + id, ContactPhase::Up, [360. + 80. * id as f32, 430.], 1_200 + id * 10); }
+    assert_ne!(s.state.camera.view(), view);
+    assert!(open(&s), "two fingers move the canvas beside the open editor");
+
+    finger(&mut s, 30, ContactPhase::Down, [300., 400.], 2_000);
+    finger(&mut s, 30, ContactPhase::Move, [380., 440.], 2_060);
+    finger(&mut s, 30, ContactPhase::Up, [380., 440.], 2_100);
+    assert!(open(&s), "a one-finger drag is not a tap");
+
+    s.pen(event(&s, 3_000_000_000, PenPhase::Down, 1.));
+    s.pen(event(&s, 3_010_000_000, PenPhase::Up, 1.));
+    s.frame(3_020_000_000, 3_020_000_000).unwrap();
+    assert!(open(&s), "the pen paints beside the open editor");
+
+    tap(&mut s, 1, 5_000, 80);
+    assert!(!open(&s));
+    assert!(s.state.brush_settings.is_none());
+}

@@ -83,6 +83,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn perform_touch_gesture(&mut self, gesture: TouchGesture, time_ns: u64, reply: &mut InputReply) -> Result<(), String> {
+        let palm_guarded = self.touch.down_pen_recent || self.touch.current_pen_recent;
         let action = match gesture {
             TouchGesture::Drag(_) | TouchGesture::Transform => return Ok(()),
             TouchGesture::Scrub => UiAction::Invoke { command: CommandId::ClearLayer },
@@ -97,6 +98,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(command) = self.touch_repeat_command() else { return Ok(()); };
                 UiAction::Invoke { command }
             }
+            TouchGesture::Tap(1) => {
+                if palm_guarded || self.finger_drawing() || !self.brush_settings.as_ref().is_some_and(|s| s.anchored && s.page == LibraryPage::Brush) {
+                    return Ok(());
+                }
+                UiAction::Customize { action: CustomizationAction::CloseExpanded }
+            }
             TouchGesture::Tap(fingers) => {
                 let trigger = match fingers { 2 => "touch.tap.2", 3 => "touch.tap.3", 4 => "touch.tap.4", _ => return Ok(()) };
                 let Some(definition) = self.state.settings.gesture_definition(trigger, self.state.platform) else { return Ok(()); };
@@ -104,7 +111,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 *action
             }
         };
-        let palm_guarded = self.touch.down_pen_recent || self.touch.current_pen_recent;
         if palm_guarded && self.action_is_palm_guarded(&action) {
             return Ok(());
         }
