@@ -3533,3 +3533,225 @@ fn transform_pyramid_allocation_refuses_before_allocating_and_charges_display_im
     assert!(r.scene_tiers.display.used() >= used_before + pyramid);
     r.transforms = Some(transforms);
 }
+
+#[test]
+fn opacity_steps_compose_directly_with_zero_new_root_pages_and_flat_memory() {
+    let extent = [1536u32, 1024];
+    fn frame_at(doc: &Document, extent: [u32; 2], fit: bool, time: f32) -> FramePacket<'_> {
+        let mut frame = packet(doc.scene(), extent);
+        frame.composite_all = false;
+        frame.time_seconds = time;
+        frame.view.width_px = 512;
+        frame.view.height_px = 256;
+        let scale = if fit { 0.25 } else { 1.0 };
+        frame.view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
+        frame
+    }
+    for layers in [8usize, 32] {
+        for middle in [false, true] {
+            for fit in [true, false] {
+                let mut doc = document_at(extent);
+                let mut entries: Vec<_> = (1..layers).map(|i| {
+                    let h = copy_paint(&mut doc, 0);
+                    doc.artwork.occurrences.get_mut(h).unwrap().opacity = 0.85 + (i % 3) as f32 * 0.05;
+                    h
+                }).collect();
+                entries.push(doc.scene().order()[0]);
+                let target = if middle { entries[layers / 2] } else { entries[0] };
+                set_root_entries(&mut doc, entries);
+                let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+                layer_render::CanvasRenderer::set_working_layer(&mut r, Some(target));
+                crate::test_support::submit_settled(&mut r, frame_at(&doc, extent, fit, 0.));
+                let (mut baseline_used, mut baseline_pages) = (0u64, 0usize);
+                for step in 0..60 {
+                    doc.artwork.occurrences.get_mut(target).unwrap().opacity = 0.2 + 0.01 * step as f32;
+                    doc.revision += 1;
+                    reindex(&mut doc);
+                    let time = (step + 1) as f32 * 0.1;
+                    let before = crate::test_support::PassCounts::snapshot();
+                    submit_published(&mut r, frame_at(&doc, extent, fit, time));
+                    let counts = crate::test_support::PassCounts::snapshot().delta(before);
+                    let used = r.scene_tiers.display.used();
+                    let pages = r.scene.as_ref().unwrap().scale_pages.lock().unwrap().retained_pages().len();
+                    if step == 1 {
+                        baseline_used = used;
+                        baseline_pages = pages;
+                    }
+                    if step >= 1 {
+                        assert_eq!(counts.composite_commits, 0, "layers={layers} middle={middle} fit={fit} step={step}: allocated {} Store root pages", counts.composite_commits);
+                        assert_eq!(counts.projected_copies, 0, "layers={layers} middle={middle} fit={fit} step={step}: copied {} Store pages", counts.projected_copies);
+                        assert!(used <= baseline_used, "layers={layers} middle={middle} fit={fit} step={step}: display memory grew {baseline_used} -> {used}");
+                        assert!(pages <= baseline_pages, "layers={layers} middle={middle} fit={fit} step={step}: Store pages grew {baseline_pages} -> {pages}");
+                    }
+                }
+                let final_frame = frame_at(&doc, extent, fit, 10.);
+                crate::test_support::submit_settled(&mut r, final_frame);
+                let mut fresh = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+                crate::test_support::submit_settled(&mut fresh, final_frame);
+                let err = crate::test_support::max_error(&display_pixels(&r), &display_pixels(&fresh));
+                assert!(err < 2e-3, "layers={layers} middle={middle} fit={fit}: view pixels mismatch: {err}");
+                if !fit {
+                    let actual_ov = r.scale_display.as_ref().unwrap().overview.as_deref().expect("100% zoom creates overview");
+                    let fresh_ov = fresh.scale_display.as_ref().unwrap().overview.as_deref().expect("fresh overview");
+                    let ov_err = crate::test_support::max_error(
+                        &window_pixels(&r, actual_ov.pixels.root().unwrap(), actual_ov.plan),
+                        &window_pixels(&fresh, fresh_ov.pixels.root().unwrap(), fresh_ov.plan),
+                    );
+                    assert!(ov_err < 2e-3, "layers={layers} middle={middle}: overview pixels mismatch: {ov_err}");
+                }
+                let actual_nav = r.navigator.cache().expect("navigator cache");
+                let fresh_nav = fresh.navigator.cache().expect("fresh navigator cache");
+                let nav_err = crate::test_support::max_error(
+                    &window_pixels(&r, actual_nav.pixels.root().unwrap(), actual_nav.plan),
+                    &window_pixels(&fresh, fresh_nav.pixels.root().unwrap(), fresh_nav.plan),
+                );
+                assert!(nav_err < 2e-3, "layers={layers} middle={middle} fit={fit}: navigator pixels mismatch: {nav_err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_last_cell_during_direct_transition_keeps_every_old_pixel() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+    let extent = [1024u32, 256];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    composition_mut(&mut doc).color.depth = SampleDepth::F32;
+    let descriptor = doc.composition().color.paint_descriptor();
+    let make_tile = |v: f32| {
+        let mut bytes = Vec::with_capacity((PAGE_SIZE * PAGE_SIZE) as usize * 16);
+        for _ in 0..(PAGE_SIZE * PAGE_SIZE) { for c in [v, 0.25, 0.5, 0.6f32] { bytes.extend_from_slice(&c.to_le_bytes()); } }
+        RasterTile::backed(TileBlob::encode(descriptor, &bytes).unwrap())
+    };
+    let mut data = RasterData::default();
+    for x in 0..3 { data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [x, 0] }, make_tile(0.7 - x as f32 * 0.1)); }
+    paint_mut(&mut doc, 0).raster = RasterRevision::backed(data.clone());
+    let base_layer = doc.scene().order()[0];
+    doc.artwork.occurrences.get_mut(base_layer).unwrap().opacity = 0.8;
+    let paper = *doc.scene().order().last().unwrap();
+    doc.artwork.occurrences.get_mut(paper).unwrap().visible = false;
+    let extras: Vec<_> = (0..20).map(|i| paint_occurrence(&mut doc, &format!("extra_{i}"), None)).collect();
+    let mut order = extras.clone();
+    order.push(base_layer);
+    order.push(paper);
+    set_root_entries(&mut doc, order);
+    fn make_frame(d: &Document, extent: [u32; 2]) -> FramePacket<'_> {
+        let mut frame = packet(d.scene(), extent);
+        frame.composite_all = false;
+        frame.view.width_px = 900;
+        frame.view.height_px = 256;
+        frame.view.document_to_surface = [1., 0., 0., 1., 0., 0.];
+        frame
+    }
+    let mut r = crate::memory::memory_tests::renderer(doc.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(256 << 20), ..Default::default() }).unwrap();
+    r.set_navigator_visible(false);
+    r.set_preparation_wake(Arc::new(|| {}));
+    crate::test_support::submit_settled(&mut r, make_frame(&doc, extent));
+    let before = display_pixels(&r);
+    data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [3, 0] }, make_tile(0.95));
+    paint_mut(&mut doc, extras.len()).raster = RasterRevision::backed(data);
+    for (i, &extra) in extras.iter().enumerate() {
+        let mut extra_data = RasterData::default();
+        extra_data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [3, 0] }, make_tile(0.1 + i as f32 * 0.05));
+        let paint_handle = match doc.artwork.occurrences.get(extra).unwrap().content { OccurrenceContent::Paint(handle) => handle, _ => unreachable!() };
+        doc.artwork.paint.get_mut(paint_handle).unwrap().raster = RasterRevision::backed(extra_data);
+    }
+    doc.artwork.occurrences.get_mut(base_layer).unwrap().opacity = 0.35;
+    doc.revision += 1;
+    reindex(&mut doc);
+    drop(r.scene.as_mut().unwrap().trim_scratch(0));
+    drop(r.scale_display.as_mut().unwrap().trim_scratch(true));
+    r.scene.as_ref().unwrap().scale_pages.lock().unwrap().trim(0, crate::residency::Class::Authored);
+    r.device.retirement_handle().flush().unwrap();
+    let used = r.scene_tiers.display.used();
+    let other = crate::memory::memory_tests::display_frame_with_budget(&mut r, make_frame(&doc, extent), used);
+    let held = r.scene_tiers.display.charge(r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used()).saturating_sub(8 << 20));
+    let counts_before = crate::test_support::PassCounts::snapshot();
+    crate::test_support::submit_ready(&mut r, make_frame(&doc, extent)).unwrap();
+    r.wait_idle().unwrap();
+    let counts = crate::test_support::PassCounts::snapshot().delta(counts_before);
+    assert!(counts.unit_admissions >= 3, "first three cells were admitted before the last cell refused: {}", counts.unit_admissions);
+    assert!(display_pixels(&r) == before, "a refused last cell must keep every old pixel on screen");
+    settle_to_wait(&mut r, make_frame(&doc, extent));
+    assert!(display_pixels(&r) == before, "settling a refused transition keeps every old pixel on screen: {:?}", r.outstanding_terms());
+    let last_cell = pages::bounds([3, 0], 0, extent);
+    assert!(r.scale_display.as_ref().unwrap().refused(&r, last_cell), "the last cell records its refusal");
+    assert_ne!(r.next_frame(), layer_render::FrameDemand::Work, "a refused transition waits instead of spinning");
+    drop((held, other));
+    r.factory.memory_budget().flush_reports();
+    r.memory.invalidate_limits();
+    r.refresh_memory_limits();
+    r.device.retirement_handle().flush().unwrap();
+    submit_published(&mut r, make_frame(&doc, extent));
+    let mut fresh = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    submit_published(&mut fresh, make_frame(&doc, extent));
+    assert!(crate::test_support::max_error(&display_pixels(&r), &display_pixels(&fresh)) < 1e-5,
+        "releasing room completes the transition with exact pixels");
+}
+
+#[test]
+fn direct_live_edits_preserve_filters_blends_clips_masks_groups_untouched_and_undo_redo() {
+    let extent = [1536u32, 1024];
+    let mut doc = document_at(extent);
+    let base = doc.scene().order()[0];
+    let small = paint_occurrence(&mut doc, "small", Some(layer_core::color::source::rgba8_source([256, 256], |x, y| [(x % 256) as u8, (y % 256) as u8, 200, 220])));
+    let clipped = copy_paint(&mut doc, 0);
+    doc.artwork.occurrences.get_mut(clipped).unwrap().blend = layer_core::LayerBlend::Multiply;
+    doc.artwork.occurrences.get_mut(clipped).unwrap().opacity = 0.7;
+    let masked = copy_paint(&mut doc, 0);
+    doc.artwork.occurrences.get_mut(masked).unwrap().blend = layer_core::LayerBlend::Screen;
+    doc.artwork.occurrences.get_mut(masked).unwrap().opacity = 0.6;
+    let mut blur_fx = layer_core::EffectInstance::new(layer_core::bundled_effect_catalog().get("gaussian_blur").unwrap().program());
+    blur_fx.set("sigma", layer_core::EffectValue::Number(4.)).unwrap();
+    let blur = effect_occurrence(&mut doc, blur_fx, "blur");
+    let group = stack_occurrence(&mut doc, "pass_through", vec![blur, masked, clipped, small]);
+    doc.artwork.occurrences.get_mut(group).unwrap().blend = layer_core::LayerBlend::PassThrough;
+    doc.artwork.occurrences.get_mut(group).unwrap().opacity = 0.85;
+    set_root_entries(&mut doc, vec![group, base]);
+    doc.artwork.occurrences.get_mut(clipped).unwrap().attachment = Attachment::Clip;
+    let mask = coverage_mask(&mut doc, masked, [13, -7], None);
+    doc.artwork.coverage.get_mut(mask).unwrap().default_coverage = 0.55;
+    let gmask = coverage_mask(&mut doc, group, [0, 0], None);
+    doc.artwork.coverage.get_mut(gmask).unwrap().default_coverage = 0.75;
+    fn make_frame(d: &Document, extent: [u32; 2], time: f32) -> FramePacket<'_> {
+        let mut frame = packet(d.scene(), extent);
+        frame.composite_all = false;
+        frame.time_seconds = time;
+        frame.view.width_px = 512;
+        frame.view.height_px = 256;
+        frame.view.document_to_surface = [1., 0., 0., 1., 0., 0.];
+        frame
+    }
+    let initial = doc.clone();
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    layer_render::CanvasRenderer::set_working_layer(&mut r, Some(small));
+    crate::test_support::submit_settled(&mut r, make_frame(&doc, extent, 0.));
+    let mut step1 = doc.clone();
+    step1.artwork.occurrences.get_mut(small).unwrap().opacity = 0.4;
+    step1.revision += 1;
+    reindex(&mut step1);
+    let mut step2 = step1.clone();
+    step2.artwork.occurrences.get_mut(group).unwrap().opacity = 0.5;
+    step2.revision += 1;
+    reindex(&mut step2);
+    for (idx, (label, state)) in [("edit_small", &step1), ("edit_group", &step2), ("undo", &step1), ("redo", &step2), ("cancel", &initial)].into_iter().enumerate() {
+        let frame = make_frame(state, extent, (idx + 1) as f32);
+        crate::test_support::submit_settled(&mut r, frame);
+        let mut fresh = WgpuRasterizer::new_native_headless(state.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut fresh, frame);
+        assert!(crate::test_support::max_error(&display_pixels(&r), &display_pixels(&fresh)) < 2e-5, "{label}: view mismatch");
+        let actual_ov = r.scale_display.as_ref().unwrap().overview.as_deref().unwrap();
+        let fresh_ov = fresh.scale_display.as_ref().unwrap().overview.as_deref().unwrap();
+        assert!(crate::test_support::max_error(
+            &window_pixels(&r, actual_ov.pixels.root().unwrap(), actual_ov.plan),
+            &window_pixels(&fresh, fresh_ov.pixels.root().unwrap(), fresh_ov.plan),
+        ) < 2e-5, "{label}: overview mismatch");
+        let actual_nav = r.navigator.cache().unwrap();
+        let fresh_nav = fresh.navigator.cache().unwrap();
+        assert!(crate::test_support::max_error(
+            &window_pixels(&r, actual_nav.pixels.root().unwrap(), actual_nav.plan),
+            &window_pixels(&fresh, fresh_nav.pixels.root().unwrap(), fresh_nav.plan),
+        ) < 2e-5, "{label}: navigator mismatch");
+    }
+}

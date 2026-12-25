@@ -1337,12 +1337,12 @@ impl Cache {
         let transition=selection.transition;
         if !transition {self.staged.clear();}
         let direct=if view {self.stroke_only(packet)}else {stroking};
-        let pages::Selection {mut copies,mut composes,..}=selection;
+        let pages::Selection {mut copies,mut composes,held:selection_held,..}=selection;
         let halves=if view && !live {self.edit_cells(packet,budget)}else {Vec::new()};
         let pivot=if halves.is_empty() {None}else {self.pivot_allowance(r)};
         let own=if view && stroking && !packet.dab_batches.iter().any(|batch|batch.target.is_coverage()) {self.dab_cells(r,packet)}else {Vec::new()};
         let whole=!live && self.draws_whole(r,packet);
-        let target=if whole || transition && !direct {Root::Store}else {Root::Window};
+        let mut target=if whole || transition && !direct {Root::Store}else {Root::Window};
         let mut blocks=Vec::new();let mut refusals=Vec::new();
         let class=|region:PixelRect|if region.intersect(visible).is_empty() {deferred}else if transition || own.contains(&region) {Class::Authored}else {Class::Visible};
         let output_bounds=self.output_plan().bounds;
@@ -1394,143 +1394,67 @@ impl Cache {
             let settles=refinement::exact_at_view_level(packet.scene,self.plan.level);
             let content=self.graph.content.clone().unwrap_or_else(||root.clone());
             let detail=self.detail(r,packet);
-            let mut staged=None;
-            let mut accepted=Vec::new();
-            let (mut producing,mut closed)=(None,None::<crate::residency::Blocked>);
-            let mut paired=Vec::new();
-            let timed_sources = matches!(destination, Destination::View | Destination::Preview) && !composes.is_empty();
-            if timed_sources { r.telemetry.phase_begin(8, &r.device, &r.queue, encoder); }
-            let streamed = (|| -> Result<(), GpuRasterError> {
-                for region in composes {
-                    if !own.is_empty() && if own.contains(&region) {self.pivot_missing(region)}else {self.keyless_unrefused(region)} {continue;}
-                    if region.intersect(visible).is_empty() && !own.contains(&region) && self.awaits_pair(region) {continue;}
-                    if !budget.fits(class(region),!accepted.is_empty(),object_cache::PASS_TAPS) {break;}
+            let captures=cell_plan::Footprint::captures(&root,packet.scene,self.plan.level,detail)
+                || (!Arc::ptr_eq(&content,&root) && cell_plan::Footprint::captures(&content,packet.scene,self.plan.level,detail));
+            let mut direct_try=transition && !direct && !preview && selection_held.is_none()
+                && self.evaluation==Evaluation::Display && r.transform_preview.is_none()
+                && (self.graph.parts.is_some() || !settles) && (self.staged.is_empty() || copies.is_empty())
+                && !composes.is_empty() && self.copies_ready(r,commands,&copies) && !captures;
+            let mut planned=Vec::new();
+            if direct_try {
+                planned.resize_with(composes.len(),||None);
+                for (index,&region) in composes.iter().enumerate() {
+                    if region.intersect(served).is_empty() {continue;}
+                    if self.defers_cell(region,visible,&own) || self.streaming(region)? {direct_try=false;break;}
                     let requests=self.region_sources(scene,r,packet,region,tiled);
-                    let streaming=self.streaming(region)?;
-                    if !streaming && !self.sources_ready(scene,r,&requests) {
-                        if let Some(wait)=&producing {blocks.push((region,Option::clone(wait)));continue;}
-                        if budget.source_pages(class(region))==0 {blocks.push((region,None));continue;}
-                    }
-                    let node=if settles && self.pivot_missing(region) {content.clone()}else {root.clone()};
-                    if !streaming && cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,detail) {
-                        staged=Some(region);
-                        match self.prepare_native(scene,r,packet,encoder,region,input) {
-                            Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
-                            Err(GpuRasterError::SourceWorkingSetExceeded)=>{refusals.push((region,outgrown(r,class(region)),self.cell_allowance(r,region)));continue;},
-                            result=>result?,
-                        }
-                    }
-                    let allowance=self.cell_allowance(r,region);
-                    let handle=match self.accept_parent(scene,r,packet,region,&requests,*retained,tiled,std::slice::from_ref(&node),target,preview,class(region),if budget.required(class(region)) {class(region)} else {Class::Prefetch},allowance,closed.as_ref(),encoder) {
-                        Ok(Ok(handle))=>handle,
-                        Ok(Err(Some(refusal)))=>{closed=Some(refusal.clone());refusals.push((region,refusal,allowance));continue;},
-                        Ok(Err(None))=>{blocks.push((region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady)));continue;},
-                        Err(error@GpuRasterError::NotPublished)=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
-                        Err(error)=>return Err(error),
-                    };
-                    match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class(region),budget,finer.map(|(finer,_)|finer),None)? {
-                        sources::Streamed::Complete=>{},
-                        sources::Streamed::Waiting(wait)=>{
-                            #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
-                            if class(region).demanded() {producing=Some(wait.clone());}else {self.pages.lock().unwrap().finish_inputs(&handle);}
-                            blocks.push((region,wait));continue;
-                        },
-                        sources::Streamed::Paired=>{
-                            if !class(region).demanded() {self.pages.lock().unwrap().finish_inputs(&handle);}
-                            paired.push(region);continue;
-                        },
-                        sources::Streamed::Refused(refusal)=>{closed=Some(refusal.clone());refusals.push((region,refusal,allowance));continue;},
-                    }
-                    r.image_decode_queue(r.device.working_space())?.prioritize(packet.view,region);
-                    budget.spend(object_cache::PASS_TAPS);
-                    let sources=self.pages.lock().unwrap().take_inputs(&handle)?;
-                    if let Some(refusal)=sources.objects_refusal() {
-                        refusals.push((region,refusal.clone(),crate::frame_demand::Allowance::Fresh));
-                        if self.displays(region) {
-                            if class(region).demanded() {self.pages.lock().unwrap().hold_inputs(&handle,sources)?;}else {self.pages.lock().unwrap().finish_inputs(&handle);}
-                            continue;
-                        }
-                    }
-                    let evaluated=if sources.objects_fall_back() {Class::Fallback}else {class(region)};
-                    #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
-                    accepted.push((region,handle,sources,evaluated,node));
+                    if !self.sources_ready(scene,r,&requests) {direct_try=false;break;}
+                    planned[index]=Some(requests);
                 }
-                Ok(())
-            })();
-            if timed_sources { r.telemetry.phase_end(8, encoder); }
-            streamed?;
-            let mut completed = ReadyUnits::default();
-            let mut sleeping=Vec::new();
-            let mut accepted=accepted.into_iter();
-            for (region,handle,mut sources,evaluated,node) in accepted.by_ref() {
-                if cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,detail) && staged.replace(region)!=Some(region)
-                    && let Err(error) = self.prepare_native(scene,r,packet,encoder,region,input) {
-                        if matches!(error,GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished) {
-                            blocks.push((region,waiting_on(scene,r,declarations,&error)));
-                            if class(region).demanded() {self.pages.lock().unwrap().hold_inputs(&handle,sources)?;}else {self.pages.lock().unwrap().finish_inputs(&handle);}
-                            continue;
-                        }
-                        if matches!(error,GpuRasterError::SourceWorkingSetExceeded) {
-                            self.pages.lock().unwrap().finish_inputs(&handle);
-                            refusals.push((region,outgrown(r,class(region)),self.cell_allowance(r,region)));continue;
-                        }
-                        scene.discard_unencoded_jobs();return Err(error);
-                    }
-                let start = scene.jobs.len();
-                let mut unit = Unit::default();
-                let input = unit_plan(input, packet.scene, region, tiled, Some(self.graph.objects()));
-                let result = (|| -> Result<(), GpuRasterError> {
-                    #[cfg(test)]
-                    let _record=crate::scene::sources::record_reads(&sources);
-                    let mut compositor = Evaluator { cache: &mut *self, scene: &mut *scene, packet, r: &mut *r, encoder,
-                        region: region.into(), declared: region.into(), input, tiled, unit: &mut unit, accepted:&mut sources,
-                        previous_motion: completed.units.iter().rev().find_map(|ready| ready.unit.motion.as_ref()),retained:*retained,
-                        approximate: false, preview, class: evaluated };
-                    compositor.evaluate_root(&node, target)?;
-                    if !compositor.unit.ready(compositor.scene, compositor.r, compositor.encoder, start, class(region))? {
-                        return Err(GpuRasterError::NotReady);
+            }
+            if direct_try {target=Root::Window;}
+            let required_total=composes.iter().filter(|region|!region.intersect(served).is_empty()).count();
+            let mut timed_sources = matches!(destination, Destination::View | Destination::Preview) && !composes.is_empty();
+            let (mut completed,mut sleeping,paired)=loop {
+                let atomic=direct_try && target==Root::Window;
+                let ctx=ComposeContext {
+                    target, atomic, visible, deferred, transition, own:&own, tiled, settles, captures, detail, input,
+                    retained:*retained, preview, declarations, root:&root, content:&content, finer:finer.map(|(finer,_)|finer), presented,
+                };
+                let mut attempt=ComposeAttempt::new(budget);
+                let time_now=std::mem::take(&mut timed_sources);
+                if time_now { r.telemetry.phase_begin(8, &r.device, &r.queue, encoder); }
+                let streamed=(|| -> Result<(), GpuRasterError> {
+                    for (index,&region) in composes.iter().enumerate() {
+                        let required=atomic && !region.intersect(served).is_empty();
+                        let outcome=self.accept_cell(scene,r,packet,encoder,budget,region,planned.get_mut(index).and_then(Option::take),&ctx,&mut attempt)?;
+                        if let Some(cell)=attempt.record(region,required,outcome) {attempt.accepted.push(cell);}
+                        if attempt.aborted || attempt.exhausted {break;}
                     }
                     Ok(())
                 })();
-                unit.sources.extend(sources)?;unit.sources.check_unit(handle.input_unit())?;
-                match result {
-                    Ok(()) => {
-                        let work=scene.planned_work(start);
-                        if !budget.fits(class(region),!completed.is_empty(),work) {
-                            self.pages.lock().unwrap().hold_inputs(&handle,std::mem::take(&mut unit.sources))?;
-                            scene.discard_jobs_from(start);
-                            break;
-                        }
-                        budget.spend(work);unit.work=work;
-                        completed.push(ReadyUnit {unit,handle,publish:true});
-                    },
-                    Err(GpuRasterError::Waiting(waiting)) => {
-                        self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
-                        refusals.push((region,waiting.need().clone(),self.cell_allowance(r,region)));
-                    }
-                    Err(error@(GpuRasterError::NotReady|GpuRasterError::NotPublished)) => {
-                        blocks.push((region,waiting_on(scene,r,declarations,&error)));
-                        sleeping.push((region,std::mem::take(&mut unit.waits)));
-                        self.pages.lock().unwrap().hold_inputs(&handle,std::mem::take(&mut unit.sources))?;
-                        scene.discard_jobs_from(start);
-                    }
-                    Err(GpuRasterError::SourceWorkingSetExceeded) => {
-                        self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
-                        refusals.push((region,outgrown(r,class(region)),self.cell_allowance(r,region)));
-                    }
-                    Err(error) => {scene.discard_unencoded_jobs();return Err(error);}
+                if time_now { r.telemetry.phase_end(8, encoder); }
+                streamed?;
+                if attempt.aborted {attempt.abandon(self,scene,budget);target=Root::Store;continue;}
+                attempt.exhausted=false;
+                let mut accepted=std::mem::take(&mut attempt.accepted).into_iter();
+                for cell in accepted.by_ref() {
+                    let region=cell.region;
+                    let outcome=self.evaluate_cell(scene,r,packet,encoder,budget,cell,&ctx,&mut attempt)?;
+                    if let Some(ready)=attempt.record(region,atomic && !region.intersect(served).is_empty(),outcome) {attempt.completed.push(ready);}
+                    if attempt.aborted || attempt.exhausted {break;}
                 }
-            }
-            for (region,handle,sources,_,_) in accepted {
-                if class(region).demanded() {self.pages.lock().unwrap().hold_inputs(&handle,sources)?;}else {self.pages.lock().unwrap().finish_inputs(&handle);}
-            }
+                attempt.accepted=accepted.collect();
+                if atomic && attempt.completed.units.iter().filter(|ready|!ready.handle.region().intersect(served).is_empty()).count()<required_total {attempt.aborted=true;}
+                if attempt.aborted {attempt.abandon(self,scene,budget);target=Root::Store;continue;}
+                for cell in attempt.accepted.drain(..) {
+                    if ctx.class(cell.region).demanded() {self.pages.lock().unwrap().hold_inputs(&cell.handle,cell.sources)?;}else {self.pages.lock().unwrap().finish_inputs(&cell.handle);}
+                }
+                blocks.extend(attempt.blocks);refusals.extend(attempt.refusals);
+                if atomic {self.staged.clear();}
+                break (attempt.completed,attempt.sleeping,attempt.paired);
+            };
             sleeping.extend(completed.units.iter_mut().filter(|ready|ready.publish).map(|ready|(ready.handle.region(),std::mem::take(&mut ready.unit.waits))));
             let lags=self.shown_writes(&completed.units.iter().filter(|ready|ready.publish).map(|ready|ready.handle.region()).collect::<Vec<_>>());
-            let before=completed.len();
-            let built=self.half_units(scene,r,packet,encoder,*retained,budget,prepared,&halves,Class::Prefetch,Some(crate::frame_demand::Allowance::Fresh),&mut completed)?;
-            self.preparing.extend((built.deferred || more && completed.len()>before).then(crate::frame_demand::UnitWait::default));
-            self.preparing.extend(built.blocks.into_iter().map(|(_,wait)|wait.unwrap_or_default()));
-            self.preparing.extend(built.refusals.into_iter().map(|(_,refusal,allowance)|crate::frame_demand::UnitWait::parked(refusal,allowance)));
             if let Some(phase) = compose_phase { r.telemetry.phase_begin(phase, &r.device, &r.queue, encoder); }
             let encoded = (|| -> Result<(bool, Option<_>, PixelRect), GpuRasterError> {
                 self.encode_ready_units(scene, r, encoder, &mut completed)?;
@@ -1565,6 +1489,17 @@ impl Cache {
                 shown=shown.union(texels);
             }
             if !held {self.publish_window(r,encoder,written)?;}
+            if !prepared.is_empty() && !halves.is_empty() {
+                let mut prepared_units=ReadyUnits::default();
+                let built=self.half_units(scene,r,packet,encoder,*retained,budget,prepared,&halves,Class::Prefetch,Some(crate::frame_demand::Allowance::Fresh),&mut prepared_units)?;
+                self.preparing.extend((built.deferred || more && !prepared_units.is_empty()).then(crate::frame_demand::UnitWait::default));
+                self.preparing.extend(built.blocks.into_iter().map(|(_,wait)|wait.unwrap_or_default()));
+                self.preparing.extend(built.refusals.into_iter().map(|(_,refusal,allowance)|crate::frame_demand::UnitWait::parked(refusal,allowance)));
+                if !prepared_units.is_empty() {
+                    self.encode_ready_units(scene,r,encoder,&mut prepared_units)?;
+                    for ReadyUnit {handle,..} in prepared_units.units {self.pages.lock().unwrap().publish_inputs(&handle);}
+                }
+            }
             if presented==pages::Accuracy::Exact {blocks.extend(composed.iter().map(|region|(*region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady))));}
             let wait=blocks.iter().find_map(|(_,wait)|wait.clone());
             for (region,wait) in blocks {self.block(region,wait);}
@@ -1626,6 +1561,144 @@ impl Cache {
     }
     fn draws_whole(&self, r: &WgpuRasterizer, packet: FramePacket<'_>) -> bool {
         self.plan.level == 0 && self.at_rest(r, packet) && stack::support(packet.scene, 0).is_none()
+    }
+    fn defers_cell(&self,region:PixelRect,visible:PixelRect,own:&[PixelRect])->bool {
+        (!own.is_empty() && if own.contains(&region) {self.pivot_missing(region)}else {self.keyless_unrefused(region)})
+            || (region.intersect(visible).is_empty() && !own.contains(&region) && self.awaits_pair(region))
+    }
+    fn prepare_native_cell<T>(&self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,region:PixelRect,ctx:&ComposeContext<'_>)->Result<Option<CellOutcome<T>>,GpuRasterError> {
+        match self.prepare_native(scene,r,packet,encoder,region,ctx.input) {
+            Ok(())=>Ok(None),
+            Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>Ok(Some(CellOutcome::Blocked(waiting_on(scene,r,ctx.declarations,&error)))),
+            Err(GpuRasterError::SourceWorkingSetExceeded)=>Ok(Some(CellOutcome::Refused(outgrown(r,ctx.class(region)),self.cell_allowance(r,region)))),
+            Err(error)=>Err(error),
+        }
+    }
+    #[expect(clippy::too_many_arguments, reason = "Per-cell acceptance shares the pass's scene, encoder, budget, context and attempt state")]
+    fn accept_cell(
+        &mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder,
+        budget: &mut WorkBudget, region: PixelRect, planned: Option<Vec<(SourceTarget, SourceRequest)>>, ctx: &ComposeContext<'_>, attempt: &mut ComposeAttempt,
+    ) -> Result<CellOutcome<AcceptedCell>, GpuRasterError> {
+        let streaming = if planned.is_some() { false } else {
+            if self.defers_cell(region, ctx.visible, ctx.own) { return Ok(CellOutcome::Later(false)); }
+            self.streaming(region)?
+        };
+        let cell_class = ctx.class(region);
+        if !budget.fits(cell_class, !attempt.accepted.is_empty(), object_cache::PASS_TAPS) { return Ok(CellOutcome::Later(true)); }
+        let requests = match planned {
+            Some(requests) => requests,
+            None => {
+                let requests = self.region_sources(scene, r, packet, region, ctx.tiled);
+                if ctx.atomic {
+                    if streaming || !self.sources_ready(scene, r, &requests) { return Ok(CellOutcome::Later(false)); }
+                } else if !streaming && !self.sources_ready(scene, r, &requests) {
+                    if let Some(wait) = &attempt.producing { return Ok(CellOutcome::Blocked(wait.clone())); }
+                    if budget.source_pages(cell_class) == 0 { return Ok(CellOutcome::Blocked(None)); }
+                }
+                requests
+            }
+        };
+        let node = if ctx.settles && self.pivot_missing(region) { ctx.content.clone() } else { ctx.root.clone() };
+        if !ctx.atomic && !streaming && ctx.captures && cell_plan::Footprint::captures(&node, packet.scene, self.plan.level, ctx.detail) {
+            attempt.staged = Some(region);
+            if let Some(outcome) = self.prepare_native_cell(scene, r, packet, encoder, region, ctx)? { return Ok(outcome); }
+        }
+        let allowance = self.cell_allowance(r, region);
+        let handle = match self.accept_parent(scene, r, packet, region, &requests, ctx.retained, ctx.tiled, std::slice::from_ref(&node), ctx.target, ctx.preview, cell_class, if budget.required(cell_class) { cell_class } else { Class::Prefetch }, allowance, attempt.closed.as_ref(), encoder) {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(Some(refusal))) => { if !ctx.atomic { attempt.closed = Some(refusal.clone()); } return Ok(CellOutcome::Refused(refusal, allowance)); }
+            Ok(Err(None)) => return Ok(CellOutcome::Blocked(waiting_on(scene, r, ctx.declarations, &GpuRasterError::NotReady))),
+            Err(error @ GpuRasterError::NotPublished) => return Ok(CellOutcome::Blocked(waiting_on(scene, r, ctx.declarations, &error))),
+            Err(error) => return Err(error),
+        };
+        if ctx.atomic {
+            if self.streaming(region)? { self.pages.lock().unwrap().finish_inputs(&handle); return Ok(CellOutcome::Later(false)); }
+        } else {
+            match self.stream_sources(scene, r, packet, encoder, &handle, &requests, cell_class, budget, ctx.finer, None)? {
+                sources::Streamed::Complete => {}
+                sources::Streamed::Waiting(wait) => {
+                    #[cfg(test)] crate::test_support::PassCounts { destination_units: 1, ..Default::default() }.record();
+                    if cell_class.demanded() { attempt.producing = Some(wait.clone()); } else { self.pages.lock().unwrap().finish_inputs(&handle); }
+                    return Ok(CellOutcome::Blocked(wait));
+                }
+                sources::Streamed::Paired => {
+                    if !cell_class.demanded() { self.pages.lock().unwrap().finish_inputs(&handle); }
+                    return Ok(CellOutcome::Paired);
+                }
+                sources::Streamed::Refused(refusal) => { attempt.closed = Some(refusal.clone()); return Ok(CellOutcome::Refused(refusal, allowance)); }
+            }
+        }
+        r.image_decode_queue(r.device.working_space())?.prioritize(packet.view, region);
+        budget.spend(object_cache::PASS_TAPS);
+        let sources = self.pages.lock().unwrap().take_inputs(&handle)?;
+        if let Some(refusal) = sources.objects_refusal().cloned() {
+            if self.displays(region) {
+                if !ctx.atomic && cell_class.demanded() { self.pages.lock().unwrap().hold_inputs(&handle, sources)?; } else { self.pages.lock().unwrap().finish_inputs(&handle); }
+                return Ok(CellOutcome::Refused(refusal, crate::frame_demand::Allowance::Fresh));
+            }
+            attempt.refusals.push((region, refusal, crate::frame_demand::Allowance::Fresh));
+        }
+        let evaluated = if sources.objects_fall_back() { Class::Fallback } else { cell_class };
+        #[cfg(test)] crate::test_support::PassCounts { destination_units: 1, ..Default::default() }.record();
+        Ok(CellOutcome::Ready(AcceptedCell { region, handle, sources, class: evaluated, node }))
+    }
+    #[expect(clippy::too_many_arguments, reason = "Per-cell evaluation shares the pass's scene, encoder, budget, context and attempt state")]
+    fn evaluate_cell(
+        &mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder,
+        budget: &mut WorkBudget, cell: AcceptedCell, ctx: &ComposeContext<'_>, attempt: &mut ComposeAttempt,
+    ) -> Result<CellOutcome<ReadyUnit>, GpuRasterError> {
+        let AcceptedCell { region, handle, mut sources, class: evaluated, node } = cell;
+        let cell_class = ctx.class(region);
+        if !ctx.atomic && ctx.captures && cell_plan::Footprint::captures(&node, packet.scene, self.plan.level, ctx.detail) && attempt.staged.replace(region) != Some(region) {
+            match self.prepare_native_cell(scene, r, packet, encoder, region, ctx) {
+                Ok(Some(outcome)) => {
+                    if matches!(outcome, CellOutcome::Blocked(_)) && cell_class.demanded() { self.pages.lock().unwrap().hold_inputs(&handle, sources)?; }
+                    else { self.pages.lock().unwrap().finish_inputs(&handle); }
+                    return Ok(outcome);
+                }
+                Ok(None) => {}
+                Err(error) => { scene.discard_unencoded_jobs(); return Err(error); }
+            }
+        }
+        let start = scene.jobs.len();
+        let mut unit = Unit::default();
+        let input = unit_plan(ctx.input, packet.scene, region, ctx.tiled, Some(self.graph.objects()));
+        let result = (|| -> Result<(), GpuRasterError> {
+            #[cfg(test)] let _record = crate::scene::sources::record_reads(&sources);
+            let mut compositor = Evaluator {
+                cache: &mut *self, scene: &mut *scene, packet, r: &mut *r, encoder,
+                region: region.into(), declared: region.into(), input, tiled: ctx.tiled, unit: &mut unit, accepted: &mut sources,
+                previous_motion: attempt.completed.units.iter().rev().find_map(|ready| ready.unit.motion.as_ref()), retained: ctx.retained,
+                approximate: false, preview: ctx.preview, class: evaluated,
+            };
+            compositor.evaluate_root(&node, ctx.target)?;
+            if !compositor.unit.ready(compositor.scene, compositor.r, compositor.encoder, start, cell_class)? { return Err(GpuRasterError::NotReady); }
+            Ok(())
+        })();
+        unit.sources.extend(sources)?;unit.sources.check_unit(handle.input_unit())?;
+        match result {
+            Ok(()) => {
+                if ctx.atomic && ctx.presented == pages::Accuracy::Exact && !unit.window.iter().all(|write| write.accuracy == pages::Accuracy::Exact) {
+                    self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);return Ok(CellOutcome::Later(false));
+                }
+                let work = scene.planned_work(start);
+                if !budget.fits(cell_class, !attempt.completed.is_empty(), work) {
+                    if ctx.atomic { self.pages.lock().unwrap().finish_inputs(&handle); } else { self.pages.lock().unwrap().hold_inputs(&handle, std::mem::take(&mut unit.sources))?; }
+                    scene.discard_jobs_from(start);return Ok(CellOutcome::Later(true));
+                }
+                budget.spend(work);unit.work = work;
+                Ok(CellOutcome::Ready(ReadyUnit { unit, handle, publish: true }))
+            }
+            Err(GpuRasterError::Waiting(waiting)) => { self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);Ok(CellOutcome::Refused(waiting.need().clone(), self.cell_allowance(r, region))) }
+            Err(error @ (GpuRasterError::NotReady | GpuRasterError::NotPublished)) => {
+                scene.discard_jobs_from(start);
+                if ctx.atomic { self.pages.lock().unwrap().finish_inputs(&handle); }
+                else { attempt.sleeping.push((region, std::mem::take(&mut unit.waits)));self.pages.lock().unwrap().hold_inputs(&handle, std::mem::take(&mut unit.sources))?; }
+                Ok(CellOutcome::Blocked(waiting_on(scene, r, ctx.declarations, &error)))
+            }
+            Err(GpuRasterError::SourceWorkingSetExceeded) => { self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);Ok(CellOutcome::Refused(outgrown(r, cell_class), self.cell_allowance(r, region))) }
+            Err(error) => { scene.discard_unencoded_jobs();Err(error) }
+        }
     }
     fn prepare_native(&self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder, region: PixelRect, input: display_mips::Plan)
         -> Result<(), GpuRasterError> {
@@ -1978,12 +2051,60 @@ struct ReadyUnits {
 impl ReadyUnits {
     fn push(&mut self, ready: ReadyUnit) { self.units.push(ready); }
     fn is_empty(&self) -> bool { self.units.is_empty() }
+    #[cfg(test)]
     fn len(&self) -> usize { self.units.len() }
     fn has_uncommitted(&self) -> bool { self.committed < self.units.len() }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Root {Window, Store}
+
+enum CellOutcome<T> { Ready(T), Blocked(Option<crate::frame_demand::UnitWait>), Paired, Refused(crate::residency::Blocked, crate::frame_demand::Allowance), Later(bool) }
+struct AcceptedCell { region: PixelRect, handle: pages::Accepted, sources: crate::scene::sources::AcceptedInputs, class: Class, node: graph::Node }
+struct ComposeContext<'a> {
+    target: Root, atomic: bool, visible: PixelRect, deferred: Class, transition: bool, own: &'a [PixelRect],
+    tiled: bool, settles: bool, captures: bool, detail: cell_plan::Detail, input: display_mips::Plan,
+    retained: u64, preview: bool, declarations: u64, root: &'a graph::Node, content: &'a graph::Node,
+    finer: Option<&'a Cache>, presented: pages::Accuracy,
+}
+impl ComposeContext<'_> {
+    fn class(&self, region: PixelRect) -> Class {
+        if region.intersect(self.visible).is_empty() { self.deferred } else if self.transition || self.own.contains(&region) { Class::Authored } else { Class::Visible }
+    }
+}
+#[derive(Default)]
+struct ComposeAttempt {
+    accepted: Vec<AcceptedCell>, completed: ReadyUnits,
+    blocks: Vec<(PixelRect, Option<crate::frame_demand::UnitWait>)>,
+    refusals: Vec<(PixelRect, crate::residency::Blocked, crate::frame_demand::Allowance)>,
+    sleeping: Vec<(PixelRect, Vec<super::object_cache::ObjectWait>)>,
+    paired: Vec<PixelRect>,
+    producing: Option<Option<crate::frame_demand::UnitWait>>,
+    closed: Option<crate::residency::Blocked>,
+    staged: Option<PixelRect>,
+    budget_mark: (u64, Option<Class>),
+    aborted: bool, exhausted: bool,
+}
+impl ComposeAttempt {
+    fn new(budget: &WorkBudget) -> Self { Self { budget_mark: budget.mark(), ..Default::default() } }
+    fn record<T>(&mut self, region: PixelRect, required: bool, outcome: CellOutcome<T>) -> Option<T> {
+        match outcome {
+            CellOutcome::Ready(value) => Some(value),
+            _ if required => { self.aborted = true; None }
+            CellOutcome::Blocked(wait) => { self.blocks.push((region, wait)); None }
+            CellOutcome::Paired => { self.paired.push(region); None }
+            CellOutcome::Refused(refusal, allowance) => { self.refusals.push((region, refusal, allowance)); None }
+            CellOutcome::Later(stop) => { self.exhausted |= stop; None }
+        }
+    }
+    fn abandon(mut self, cache: &Cache, scene: &mut Scene, budget: &mut WorkBudget) {
+        scene.discard_unencoded_jobs();
+        let mut pages = cache.pages.lock().unwrap();
+        for cell in self.accepted.drain(..) { pages.finish_inputs(&cell.handle); }
+        for ready in self.completed.units.drain(..) { pages.finish_inputs(&ready.handle); }
+        budget.restore(self.budget_mark);
+    }
+}
 
 #[derive(Default)]
 struct Unit {

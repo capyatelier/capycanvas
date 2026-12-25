@@ -99,6 +99,8 @@ impl WorkBudget {
     fn begin_source(&mut self,class:Class) {self.sourced=Some(self.sourced.map_or(class,|sourced|sourced.min(class)));self.spend(PASS_TAPS);}
     pub(crate) fn spend(&mut self,work:u64) {self.used=self.used.saturating_add(work);}
     fn spent(&self)->u64 {self.used}
+    fn mark(&self)->(u64,Option<Class>) {(self.used,self.sourced)}
+    fn restore(&mut self,mark:(u64,Option<Class>)) {(self.used,self.sourced)=mark;}
 }
 #[cfg(test)]
 impl WorkBudget {

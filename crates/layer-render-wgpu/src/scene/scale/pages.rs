@@ -2161,13 +2161,16 @@ impl Cache {
         for cell in &mut cells.cells {cell.shown=None;cell.reduced=false;cell.invalidate();}
         cells.unconfirmed.clear();cells.unconfirmed_reductions.clear();
     }
+    pub(super) fn copies_ready(&self,r:&WgpuRasterizer,commands:&RegionRecords,copies:&[(usize,Projection,bool)])->bool {
+        let conversion=copies.iter().any(|(_,copy,_)|copy.image.texture.format()!=self.precision.format()
+            || copy.key.level!=self.plan.level || copy.key.color!=self.color || copy.key.blend_space!=self.graph.blend_space());
+        !conversion || commands.projection_ready(r,self.precision.format())
+    }
     pub(super) fn copy_cells(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords,
         copies:Vec<(usize,Projection,bool)>,
     )->Result<PixelRect,GpuRasterError> {
         if copies.is_empty() {return Ok(PixelRect::EMPTY);}
-        let conversion=copies.iter().any(|(_,copy,_)|copy.image.texture.format()!=self.precision.format()
-            || copy.key.level!=self.plan.level || copy.key.color!=self.color || copy.key.blend_space!=self.graph.blend_space());
-        if conversion && !commands.projection_ready(r,self.precision.format()) {return Err(GpuRasterError::NotReady);}
+        if !self.copies_ready(r,commands,&copies) {return Err(GpuRasterError::NotReady);}
         let output=self.pixels.root().ok_or(GpuRasterError::NotReady)?.clone();
         let pairs:Vec<_>=copies.iter().map(|(_,copy,_)|(copy,&output)).collect();
         commands.project_batch(r,encoder,&pairs,self.color,self.graph.blend_space(),|| self.pixels.clear_inherited())?;
