@@ -804,6 +804,27 @@ mod tests {
     }
 
     #[test]
+    fn acrylic_round_tips_orient_belly_leading_and_point_trailing() {
+        for asset in [
+            ACRYLIC_ROUND_R3V1_01_TIP_ASSET,
+            ACRYLIC_ROUND_R3V1_02_TIP_ASSET,
+            ACRYLIC_ROUND_R3V1_03_TIP_ASSET,
+            ACRYLIC_ROUND_R3V1_04_TIP_ASSET,
+        ] {
+            let (w, h, pixels) = builtin_tip_pixels(asset).expect("built-in tip pixels");
+            let w = w as usize;
+            let h = h as usize;
+            let mid = h / 2;
+            let leading: u64 = pixels[..mid * w].iter().map(|&p| u64::from(p)).sum();
+            let trailing: u64 = pixels[mid * w..].iter().map(|&p| u64::from(p)).sum();
+            assert!(
+                leading > trailing,
+                "{asset} should keep its rounded belly on the leading -Y half (leading={leading}, trailing={trailing})"
+            );
+        }
+    }
+
+    #[test]
     fn builtin_stroke_textures_decode_as_distinct_gray_masks() {
         let mut hashes = std::collections::BTreeSet::new();
         for asset in builtin_stroke_textures() {
