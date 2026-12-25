@@ -974,7 +974,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             shape: BrushShape { flip_x_probability: 0.14, ..tufts(0.009, 0.031) },
             path: BrushPath { jitter_along: 0.038, jitter_across: 0.006, spacing_jitter: 0.65, ..Default::default() },
             grain: surface("canvas", GrainBlendMode::Compare, 0.27, 0.2, 0.1, 0.81),
-            rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.2, ..Default::default() },
+            rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.204082, ..Default::default() },
             mappings: Arc::from([size(0.43, 1.), flow(0.055, 1., 1.12), added(pressure(BrushTarget::GrainDepth, 0.32, 0.07, 1.))]),
             wet_mix: BrushWetMix { mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
@@ -1033,7 +1033,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             spacing: 0.03,
             shape: tufts(0.005, 0.009),
             grain: surface("rough", GrainBlendMode::Multiply, 0.015, 0.53, 0.18, 0.38),
-            rendering: BrushRendering { accumulation: BrushAccumulation::Uniform, alpha_threshold: 0.17, ..Default::default() },
+            rendering: BrushRendering { accumulation: BrushAccumulation::Uniform, alpha_threshold: 0.202381, ..Default::default() },
             mappings: Arc::from([
                 size(0.45, 1.),
                 flow(0.62, 1., 1.),

@@ -485,7 +485,7 @@ impl DabStyle {
             execution,
             grain: brush.grain.clone(),
             paper: None,
-            rendering: brush.rendering,
+            rendering: layer_core::BrushRendering { alpha_threshold: brush.strength_scaled_cutoff(), ..brush.rendering },
             wet_mix: brush.wet_mix,
             transport: brush.transport.clone(),
             deform: brush.deform,
@@ -2486,6 +2486,24 @@ impl std::error::Error for BackendError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_strength_fades_a_brush_without_cutting_it_off() {
+        for preset in layer_core::DefaultBrushPreset::ALL {
+            let mut brush = layer_core::default_brush(preset);
+            if brush.rendering.alpha_threshold == 0.0
+                || !matches!(brush.rendering.accumulation, layer_core::BrushAccumulation::Max | layer_core::BrushAccumulation::Uniform)
+            {
+                continue;
+            }
+            let share_cut = |brush: &layer_core::BrushSnapshot| {
+                DabStyle::for_brush(brush, layer_core::StrokeTool::Brush).rendering.alpha_threshold / brush.flow
+            };
+            let designed = share_cut(&brush);
+            brush.flow *= 0.1;
+            assert!((share_cut(&brush) - designed).abs() < 1e-5, "{preset:?} loses more of its tip at low Strength");
+        }
+    }
 
     #[test]
     fn a_composed_present_keeps_a_stroke_s_final_under_the_next_stroke_s_mark() {

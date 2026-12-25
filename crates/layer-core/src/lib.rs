@@ -1868,6 +1868,11 @@ impl BrushSnapshot {
         let slider = self.opacity.clamp(0.0, 1.0);
         (self.bounds.minimum_opacity + (self.bounds.maximum_opacity - self.bounds.minimum_opacity) * slider).clamp(0.0, 1.0)
     }
+    pub fn strength_scaled_cutoff(&self) -> f32 {
+        let capped_by_strength = self.shape.amplitude_law != AmplitudeLaw::OneSided
+            && matches!(self.rendering.accumulation, BrushAccumulation::Uniform | BrushAccumulation::Max);
+        self.rendering.alpha_threshold * if capped_by_strength { self.flow.clamp(0.0, 1.0) } else { 1.0 }
+    }
     pub fn dry_style_opacity(&self) -> f32 {
         if self.options.as_deref().is_some_and(|o| o.recursive_mixing) { 1.0 } else { self.resolved_opacity() }
     }

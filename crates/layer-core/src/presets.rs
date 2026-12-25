@@ -589,7 +589,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             grain: Some(paper_grain(1.)),
             rendering: BrushRendering {
                 accumulation: BrushAccumulation::Uniform,
-                alpha_threshold: 0.08,
+                alpha_threshold: 0.0842105,
                 ..BrushRendering::default()
             },
             wet_mix: BrushWetMix::default(),
