@@ -226,7 +226,7 @@ exposure, so one pass averages as widely as the many short passes it replaces.
 Each kind compiles its own page kernel from
 [`material_blend.wgsl`](../../crates/layer-render-wgpu/src/material_blend.wgsl),
 selected by the module constant `BLENDER`: disc averages for Soft, Blur and Hue,
-a paper-guided regression for Grainy, frequency separation for Texture-Keeping,
+frequency separation for Texture-Keeping,
 a clamped Catmull-Rom backtrace for the Knife, eight-sector minimum variance for
 Painterly, Voronoi cells for Crystal, curl-noise advection for Marbling, a
 structure-tensor streamline for Comb.
@@ -235,9 +235,7 @@ every sample inside the page's 3×3 neighbourhood, so these kernels need no
 gather, and a sample inside the page's own texture skips the neighbourhood
 switch. Only the Tissue's and Chamois's lift lowers alpha.
 
-Grainy's paper regression bounds its gain so every sampled pigment retains a
-nonnegative weight. Its weaker Oklab chroma response reassociates chroma with
-the reconstructed alpha. Texture-Keeping divides its frequency bands by their
+Texture-Keeping divides its frequency bands by their
 actual coverage. Hue preserves extended RGB until native publication, and
 Comb uses the document profile's luminance coefficients.
 Painterly compares sectors against its first candidate, without an absolute

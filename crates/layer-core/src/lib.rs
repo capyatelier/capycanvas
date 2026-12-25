@@ -1430,6 +1430,7 @@ impl Default for BrushDeform {
 pub enum BlenderKind {
     /// Mixes each pixel with its neighbourhood while dragging it along.
     #[default]
+    #[serde(alias = "Grainy")]
     Soft,
     /// Mixes each pixel with its neighbourhood in place.
     Blur,
@@ -1437,8 +1438,6 @@ pub enum BlenderKind {
     Sharpen,
     /// Drags paint unevenly across the tip, leaving hair streaks.
     Bristle,
-    /// Blends and puts back the grain that follows the paper.
-    Grainy,
     /// Blends the broad color and keeps each pixel's fine texture.
     TextureKeeping,
     /// Blends hue and saturation and keeps each pixel's lightness.
@@ -1460,14 +1459,14 @@ pub enum BlenderKind {
 }
 
 impl BlenderKind {
-    pub const ALL: [Self; 14] = [Self::Soft, Self::Blur, Self::Sharpen, Self::Bristle, Self::Grainy, Self::TextureKeeping,
+    pub const ALL: [Self; 13] = [Self::Soft, Self::Blur, Self::Sharpen, Self::Bristle, Self::TextureKeeping,
         Self::Hue, Self::Knife, Self::Scatter, Self::Painterly, Self::Crystal, Self::Marbling, Self::Comb,
         Self::Dither];
 
     /// Kinds that imitate a tool touching the sheet, so they blend only the
     /// paper their tip reaches when the brush has Texture strength.
     pub fn touches_paper(self) -> bool {
-        matches!(self, Self::Soft | Self::Bristle | Self::Grainy | Self::Knife)
+        matches!(self, Self::Soft | Self::Bristle | Self::Knife)
     }
 
     /// Kinds whose tip can absorb pigment, as a tissue does, when the brush

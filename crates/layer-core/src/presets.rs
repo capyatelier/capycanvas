@@ -1394,6 +1394,14 @@ mod tests {
     }
 
     #[test]
+    fn a_blender_saved_as_grainy_opens_as_soft() {
+        let brush = default_brush(DefaultBrushPreset::GrainyBlender);
+        let mut saved = serde_json::to_value(&brush).unwrap();
+        saved["blender"]["kind"] = "Grainy".into();
+        assert_eq!(serde_json::from_value::<BrushSnapshot>(saved).unwrap(), brush);
+    }
+
+    #[test]
     fn builtin_color_mixing_defaults_match_pigment_split() {
         use DefaultBrushPreset as P;
         let paint = [

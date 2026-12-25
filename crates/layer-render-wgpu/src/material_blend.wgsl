@@ -2,14 +2,13 @@ const BLEND_SOFT: u32 = 0u;
 const BLEND_BLUR: u32 = 1u;
 const BLEND_SHARPEN: u32 = 2u;
 const BLEND_BRISTLE: u32 = 3u;
-const BLEND_GRAINY: u32 = 4u;
-const BLEND_TEXTURE: u32 = 5u;
-const BLEND_HUE: u32 = 6u;
-const BLEND_KNIFE: u32 = 7u;
-const BLEND_PAINTERLY: u32 = 9u;
-const BLEND_CRYSTAL: u32 = 10u;
-const BLEND_MARBLING: u32 = 11u;
-const BLEND_COMB: u32 = 12u;
+const BLEND_TEXTURE: u32 = 4u;
+const BLEND_HUE: u32 = 5u;
+const BLEND_KNIFE: u32 = 6u;
+const BLEND_PAINTERLY: u32 = 8u;
+const BLEND_CRYSTAL: u32 = 9u;
+const BLEND_MARBLING: u32 = 10u;
+const BLEND_COMB: u32 = 11u;
 const BLEND_REACH_LIMIT: f32 = 112.0;
 const SMUDGE_TRAVEL_LIMIT: f32 = 128.0;
 
@@ -250,40 +249,6 @@ fn chunk_rotation(contact: BlendContact) -> f32 {
 
 fn paper_at(point: vec2<f32>) -> f32 {
     return paper_sample(grain_texture, brush_sampler, point, style.grain, style.grain_axes);
-}
-
-fn grainy_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
-    let radius = blend_radius(contact, BLEND_REACH_LIMIT);
-    if !BLEND_PAPER { return disc(contact.trace, radius, BLEND_TAPS, chunk_rotation(contact)); }
-    var color = vec4<f32>(0.0);
-    var paper = 0.0;
-    var cross = vec4<f32>(0.0);
-    var square = 0.0;
-    var low = 1.0;
-    var high = 0.0;
-    for (var index = 0u; index < BLEND_TAPS; index += 1u) {
-        let point = contact.trace + vogel(index, BLEND_TAPS, chunk_rotation(contact)) * radius;
-        let tap = blend_tap(point);
-        let height = paper_at(point);
-        color += tap;
-        paper += height;
-        cross += tap * height;
-        square += height * height;
-        low = min(low, height);
-        high = max(high, height);
-    }
-    let taps = f32(BLEND_TAPS);
-    color /= taps;
-    paper /= taps;
-    let spread = max(square / taps - paper * paper, 0.0);
-    let delta = paper_at(world) - paper;
-    let extent = select(high - paper, paper - low, delta >= 0.0);
-    let gain = delta / max(max(spread, 0.002), abs(delta) * extent) * (spread / (spread + 0.0005));
-    var result = color + (cross / taps - color * paper) * gain;
-    if u32(style.render_mode.z) == MIX_OKLAB && working_has_color(color.a) {
-        result = vec4<f32>(result.r, mix(color.gb * (result.a / color.a), result.gb, 0.3), result.a);
-    }
-    return result;
 }
 
 fn texture_field(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> vec4<f32> {
@@ -540,9 +505,6 @@ fn blended_by(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> B
             let field = bristle_blend(blend_tap(contact.trace - width * random), blend_tap(contact.trace + width * (1.0 - random)),
                 blend_sample(contact.trace));
             return Blended(field, amount * (1.0 - 0.6 * bristle_lane(world, contact)));
-        }
-        case BLEND_GRAINY: {
-            return Blended(grainy_field(world, contact), amount);
         }
         case BLEND_TEXTURE: {
             return Blended(texture_field(world, original, contact), amount);

@@ -71,7 +71,6 @@ pub(crate) fn for_blender(kind: BlenderKind) -> &'static ControlProfile {
         BlenderKind::Marbling => &const { ControlProfile::with_sections(&["swirl", "swirl_size"], &["pull", "hardness"], PULL_BLENDER) },
         BlenderKind::Crystal => &const { ControlProfile::with_sections(&["cell_size", "stretch"], &["spread", "hardness"], &[("spread", B)]) },
         BlenderKind::Dither => &const { ControlProfile::new(&["dither_cell_size", "spread"], &["hardness"]) },
-        BlenderKind::Grainy => &BLENDER_GRAINY,
     }
 }
 
