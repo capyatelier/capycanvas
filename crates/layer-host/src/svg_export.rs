@@ -90,22 +90,6 @@ fn fill_rule_attr(rule: FillRule) -> &'static str {
     }
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
-    }
-    out
-}
-
 fn geometry_path_d(geometry: &PathGeometry) -> String {
     let mut d = String::new();
     for subpath in geometry.subpaths() {
@@ -315,7 +299,7 @@ fn emit_raster_image(
     let Some(png) = renderer.render_scoped_png(scoped_scene, SceneScope::Members(members.into()), out_extent)? else {
         return Ok(());
     };
-    let encoded = base64_encode(&png);
+    let encoded = crate::base64::encode(&png);
     let _ = write!(out, "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", doc_extent[0], doc_extent[1]);
     if opacity < 0.9999 {
         let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));

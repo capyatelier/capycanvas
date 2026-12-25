@@ -1,16 +1,17 @@
 use super::sqlite::{self, Table, Value};
 use super::{
-    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, box_resize_gray, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
-    largest_brush_size, manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base, start_from_flattest_tip, FLATTEST_TIP,
-    paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
+    Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, box_resize_gray, check_cancelled, ensure_folder_set,
+    finish_import, imported_brush, input_curves, largest_brush_size, normalize_angle_radians, normalize_capy_curve, push_note, source, stamp_brush_base,
+    start_from_flattest_tip, FLATTEST_TIP,
+    paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor, values,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
-use layer_core::authored::PortableId;
 use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
+use layer_core::recipe::Original;
 use layer_core::{
-    BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement,
+    BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, GrainBlendMode, GrainPlacement,
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode,
 };
 use layer_psd::clip::container::parse_exta_blocks;
@@ -19,7 +20,6 @@ use layer_psd::clip::tiles::{OffscreenAttr, Packing, TILE_SIDE, decode_clip_tile
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
-    PortableBrushRef,
 };
 use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -573,12 +573,13 @@ pub fn read_sut(
     let px_per_mm = ppi / 25.4;
 
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
-    let mut assets = BTreeMap::new();
+    let mut assets = Assets::new();
+    let mut imported = ReadBrushes::default();
     let mut notes = Vec::new();
     let mut sets_by_path = HashMap::new();
     let mut tip_cache: HashMap<String, Option<(String, bool)>> = HashMap::new();
     let mut tex_cache: HashMap<String, Option<TexCacheEntry>> = HashMap::new();
-    let (mut skipped_non_brush, mut missing_materials, mut truncated) = (0usize, 0usize, false);
+    let (mut skipped_non_brush, mut missing_materials, mut truncated) = (0usize, false, false);
     let (mut used_default_mm_ppi, mut any_thumb_tip, mut any_downsampled) = (false, false, false);
 
     let col_node_name = nodes.col("NodeName");
@@ -619,6 +620,7 @@ pub fn read_sut(
         }
         let mut settings = stamp_brush_base();
         let mut responses = Responses::new();
+        let mut missing = Vec::new();
         let mut length = |k: &str, unit_k: &str| -> Option<f32> {
             let unit = num(unit_k).unwrap_or(0.0);
             let val = num(k)?;
@@ -691,7 +693,7 @@ pub fn read_sut(
                     any_thumb_tip |= is_thumb;
                     tips.push(turned_ink(&(w, h, ink), turn));
                 } else {
-                    missing_materials += 1;
+                    missing.push(key.clone());
                 }
             }
             if let Some((along, across, ink)) = ribbon_strip(&tips, order == BrushTipOrder::Reverse) {
@@ -719,7 +721,7 @@ pub fn read_sut(
                     any_thumb_tip |= *is_thumb;
                     tip_assets.push(asset.clone());
                 } else {
-                    missing_materials += 1;
+                    missing.push(key.clone());
                 }
             }
             match tip_assets.len() {
@@ -878,6 +880,9 @@ pub fn read_sut(
         if num("brushusewateredge").is_some_and(|v| v != 0.0) {
             push_note(&mut notes, BrushImportNote::SutWatercolorEdgesLeftOff);
         }
+        if num("usedualbrush").is_some_and(|v| v != 0.0) {
+            push_note(&mut notes, BrushImportNote::SutDualBrushLeftOut);
+        }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
             let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
             let ext = num("brushmixcolorextension").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
@@ -943,7 +948,7 @@ pub fn read_sut(
                     apply_effector(&mut settings, &mut responses, "grain_depth", &eff, 5);
                 }
             } else {
-                missing_materials += 1;
+                missing.push(tex_key);
             }
         }
         responses.sort_by_key(|response| response.0);
@@ -956,17 +961,18 @@ pub fn read_sut(
         start_from_flattest_tip(&mut settings, &mut curves);
         let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         budget.charge_brushes(1)?;
-        manifest.brushes.push(PackBrush {
-            uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-            name: name.to_string(), set, settings, colors: BTreeMap::new(), curves,
-            tip: Some(tip), second_tip: None, texture, brush_type: None, options: None, meta: None,
-        });
+        let mut brush = PackBrush { set, curves, texture, ..imported_brush(name.to_string(), settings, tip) };
+        let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+        missing_materials |= !missing.is_empty();
+        recipe.source = source("clip_studio", Original { values: values::of_row(vt, vr), images: Vec::new(), missing }, None);
+        imported.pack.brushes.push((&recipe).into());
+        manifest.brushes.push(brush);
     }
 
     if skipped_non_brush > 0 {
         push_note(&mut notes, BrushImportNote::SutSkippedNonBrushes { count: skipped_non_brush });
     }
-    if missing_materials > 0 {
+    if missing_materials {
         push_note(&mut notes, BrushImportNote::SutMissingMaterials);
     }
     if used_default_mm_ppi {
@@ -984,9 +990,7 @@ pub fn read_sut(
     if manifest.brushes.is_empty() {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
-    finalize_pack(&mut manifest, &assets);
-    manifest.validate().map_err(manifest_refusal)?;
-    Ok(ReadBrushArchive { manifest, assets, notes })
+    finish_import(manifest, assets, notes, imported)
 }
 
 #[cfg(test)]

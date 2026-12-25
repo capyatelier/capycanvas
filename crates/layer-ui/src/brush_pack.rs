@@ -10,6 +10,7 @@ use layer_core::authored::PortableId;
 use layer_core::color::RgbColor;
 use layer_core::recipe::{Recipe, SavedRecipe};
 use layer_core::DefaultBrushPreset;
+use layer_core::recipe::table::MainOnly;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::{fmt, str::FromStr};
@@ -737,11 +738,15 @@ pub struct ImportPackSkipped {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BrushImportNote {
     TipsScaledDown,
+    SecondBrushSettingsLeftOff { settings: Vec<MainOnly> },
+    SecondBrushLinearHeight,
+    SecondBrushOlderNormal,
+    SecondBrushUnknownJoin { brush: String, join: String },
+    SecondBrushMissing { brush: String },
     AbrDamagedSections { file: String },
     AbrUnsupportedDynamics,
     AbrBristleTipsRound,
     AbrColorPurityLeftOff,
-    AbrDualBrushFirstTipOnly,
     AbrWetEdgesApproximate,
     AbrTipNoiseLeftOff,
     AbrUnsupportedBlendMode,
@@ -752,12 +757,12 @@ pub enum BrushImportNote {
     SutPhysicalSizeDefaultPpi,
     SutPreviewTips,
     SutWatercolorEdgesLeftOff,
+    SutDualBrushLeftOut,
     SutBrushLimit { limit: usize },
     ProcreateDamagedBrushes { count: usize },
     ProcreateUnsupportedVersions { count: usize },
     ProcreateStockAssetsReplaced,
     ProcreateDamagedImages,
-    ProcreateDualBrushFirstOnly,
     ProcreateMaterialsLeftOut,
     ProcreateWetMixApproximate,
     ProcreateEdgesApproximate,
@@ -774,6 +779,33 @@ impl BrushImportNote {
         };
         match self {
             Self::TipsScaledDown => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_TIPS_SCALED_DOWN).to_string(),
+            Self::SecondBrushSettingsLeftOff { settings } => {
+                let names = settings.iter().filter_map(|setting| Some(l.text(match setting {
+                    MainOnly::Color => MessageId::BRUSH_SETTINGS_SECTION_COLOR,
+                    MainOnly::Edge => MessageId::TOOL_SETTING_BURNT_EDGE,
+                    MainOnly::Mixing => MessageId::TOOL_SETTING_GROUP_MIXING,
+                    MainOnly::Path => MessageId::TOOL_SETTING_SMOOTHING,
+                    MainOnly::Picture => MessageId::RESOURCES_BLEND_MODE,
+                    MainOnly::Depth => MessageId::TOOL_SETTING_WET_EDGE,
+                    MainOnly::Preview | MainOnly::Size => return None,
+                })));
+                let mut a = fluent_bundle::FluentArgs::new();
+                a.set("settings", names.collect::<Vec<_>>().join(", "));
+                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_SETTINGS, &a)
+            }
+            Self::SecondBrushLinearHeight => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_LINEAR_HEIGHT).to_string(),
+            Self::SecondBrushOlderNormal => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_OLDER_NORMAL).to_string(),
+            Self::SecondBrushUnknownJoin { brush, join } => {
+                let mut a = fluent_bundle::FluentArgs::new();
+                a.set("brush", brush.as_str());
+                a.set("mode", join.as_str());
+                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_UNKNOWN_MODE, &a)
+            }
+            Self::SecondBrushMissing { brush } => {
+                let mut a = fluent_bundle::FluentArgs::new();
+                a.set("brush", brush.as_str());
+                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SECOND_BRUSH_MISSING, &a)
+            }
             Self::AbrDamagedSections { file } => {
                 let mut a = fluent_bundle::FluentArgs::new();
                 a.set("file", file.as_str());
@@ -782,7 +814,6 @@ impl BrushImportNote {
             Self::AbrUnsupportedDynamics => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_UNSUPPORTED_DYNAMICS).to_string(),
             Self::AbrBristleTipsRound => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_BRISTLE_TIPS).to_string(),
             Self::AbrColorPurityLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_COLOR_PURITY).to_string(),
-            Self::AbrDualBrushFirstTipOnly => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_DUAL_BRUSH).to_string(),
             Self::AbrWetEdgesApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_WET_EDGES).to_string(),
             Self::AbrTipNoiseLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_TIP_NOISE).to_string(),
             Self::AbrUnsupportedBlendMode => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_BLEND_MODE).to_string(),
@@ -793,6 +824,7 @@ impl BrushImportNote {
             Self::SutPhysicalSizeDefaultPpi => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_MM_PPI).to_string(),
             Self::SutPreviewTips => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_PREVIEW_TIPS).to_string(),
             Self::SutWatercolorEdgesLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_WATERCOLOR_EDGES).to_string(),
+            Self::SutDualBrushLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_DUAL_BRUSH).to_string(),
             Self::SutBrushLimit { limit } => {
                 let mut a = fluent_bundle::FluentArgs::new();
                 a.set("limit", *limit as i64);
@@ -802,7 +834,6 @@ impl BrushImportNote {
             Self::ProcreateUnsupportedVersions { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_UNSUPPORTED_VERSIONS, &count_arg(*count)),
             Self::ProcreateStockAssetsReplaced => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_STOCK_ASSETS).to_string(),
             Self::ProcreateDamagedImages => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_DAMAGED_IMAGES).to_string(),
-            Self::ProcreateDualBrushFirstOnly => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_DUAL_BRUSH).to_string(),
             Self::ProcreateMaterialsLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MATERIALS).to_string(),
             Self::ProcreateWetMixApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_WET_MIX).to_string(),
             Self::ProcreateEdgesApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_EDGES).to_string(),

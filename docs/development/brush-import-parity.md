@@ -10,30 +10,20 @@ record each known loss once per file (`BrushImportNote`). **Silent** marks
 losses no reader note records; a file can have both. Brush formats from other
 apps, such as Krita's `.kpp` and `.bundle`, don't import.
 
-## Brushes with two tips
+## Dual brushes
 
-Capy imports both parts of some Photoshop dual brushes. From the other apps, only
-the main brush is kept. A brush can still cycle through several images for one tip.
+Each importer returns a [recipe](../reference/brush-recipe.md) for every brush
+(`ReadBrushes`), with the second brush of a dual brush as its second part and the
+file's own values in `source`. The library still stores and paints the main brush
+alone, so the marks of a second brush don't show yet.
 
 | Source | Today | What import needs |
 | --- | --- | --- |
-| Photoshop Dual Brush | Multiply and Linear Height import as Mask and Wash, with the second tip's own image, size, spacing, angle, scatter and count. The other modes, and dual mixer brushes, keep the first tip only and are reported. Flip and a soft edge on a round second tip are lost | The other modes, and a check of each combination against a reference stroke |
-| Procreate dual brushes | First brush only; reported when the brush contains `Sub01/Brush.archive` | Map the second brush's shape, size, spacing, scatter, rotation and combine mode |
-| Clip Studio 2nd brush tip | **Silent.** Only the main brush imports | Read the second tip when `Variant.UseDualBrush` is on and map its settings and blend mode |
+| Photoshop Dual Brush | Both brushes, joined in one of the eight modes. The second has its own image or round tip, size, spacing, angle, scatter and count. Linear Height becomes Wash; reported. **Silent:** Flip mirrors half of the stamps, which is a guess. An unknown mode or a missing second tip keeps the main brush; reported | A check of each mode and of Flip against a reference stroke |
+| Procreate dual brushes | Both brushes, joined in one of the twelve modes, each with its own images, pressure curves and dynamics. Linear Height becomes Wash and the older Normal becomes Normal. The second brush's color, mixing, smoothing, blend mode and burnt edges are left off. An unknown mode or a damaged second brush keeps the main brush. All reported | A check of each mode against a reference stroke |
+| Clip Studio 2nd brush tip | Main brush only; reported. The second tip's values stay in `source` | Files with the second tip on, to map its settings and blend mode |
 
-Mapping needs real exports from each app, with the second tip on and off, a
-known mode and a reference stroke. The [second tip](../internals/brushes.md#second-tip)
-also limits what an import can reproduce:
-
-- **Marks outside the first tip.** Dry second tips can only cut into the first
-  tip's mark, and wet stamps can mix two colours in the fresh paint. Neither can
-  leave a mark outside the first tip, which Normal, Screen, Add and Lighten
-  combinations do.
-- **Wet brushes.** A wet brush whose second tip breaks up its pickup and deposit
-  needs wet Mask.
-- **Second-tip settings.** The second tip has no grain, colour dynamics or
-  pressure dynamics of its own.
-- **Export.** Exporting to `.abr` drops the second tip.
+Exporting to `.abr` drops the second tip.
 
 ## Photoshop brushes
 

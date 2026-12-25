@@ -1,4 +1,4 @@
-use super::{check_cancelled, manifest_refusal, BrushJobBudget};
+use super::{check_cancelled, manifest_refusal, BrushJobBudget, ReadBrushes};
 use layer_core::package::archive::{crc32, write_archive, Directory, InputMember, BRUSHES_MIMETYPE};
 use layer_ui::brush_pack::{
     canonical_asset_path, parse_manifest_strict, BrushArchiveManifest, BrushImportNote,
@@ -14,6 +14,7 @@ pub struct ReadBrushArchive {
     pub manifest: BrushArchiveManifest,
     pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
     pub notes: Vec<BrushImportNote>,
+    pub imported: ReadBrushes,
 }
 
 pub(super) fn read_archive_manifest<R: Read + Seek>(
@@ -93,7 +94,7 @@ pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudg
         if decoded_bytes > budget.max_bytes { return Err(BrushImportRefusal::MemoryBudget); }
         assets.insert((asset.kind, asset.id.clone()), png);
     }
-    Ok(ReadBrushArchive { manifest, assets, notes: Vec::new() })
+    Ok(ReadBrushArchive { manifest, assets, notes: Vec::new(), imported: ReadBrushes::default() })
 }
 
 #[cfg(test)]

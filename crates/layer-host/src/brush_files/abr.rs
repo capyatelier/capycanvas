@@ -1,20 +1,20 @@
+use super::values::{self, Values};
 use super::{
-    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves, start_from_flattest_tip,
-    largest_brush_size, manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base,
+    Assets, BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, ReadBrushes, check_cancelled, ensure_folder_set, finish_import,
+    imported_brush, input_curves, largest_brush_size, normalize_angle_radians, paper_extent, push_note, source, stamp_brush_base, start_from_flattest_tip,
     store_texture_asset, store_tip_asset, texture_scale_factor,
 };
 use layer_core::authored::PortableId;
 use layer_core::paper::paper_id_from_asset;
+use layer_core::recipe::{Join, Original, Recipe, beside};
 use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
-    BrushTip, DefaultBrushPreset, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, MAX_SECOND_TIP_COUNT, SCATTER_DYNAMIC_DIAMETERS,
-    SecondTipMode,
+    BrushTip, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, SCATTER_DYNAMIC_DIAMETERS,
 };
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
-    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
-    PortableBrushRef, PortableSetRef,
+    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush, PortableSetRef,
 };
 use layer_ui::paper_library::{BrushAssetKind, stored_paper};
 use layer_ui::{BrushCurveKey, CurveChoice, PenInput, SavedBrushTexture, SavedBrushTip, ToolMemory};
@@ -22,6 +22,7 @@ use psd_format::PsdError;
 use psd_format::abr::{AbrFile, AbrSample, LegacyTip, parse_within, write_v6_folders};
 use psd_format::descriptor::{Descriptor, Id, UnicodeString, Value};
 use psd_format::patterns::PsdPattern;
+use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
@@ -31,57 +32,33 @@ const JITTER_ALONE_REACH: f32 = 0.75;
 const FULL_LEAN_OF_PEN_LYING_DOWN: f32 = std::f32::consts::FRAC_2_PI;
 const FULL_ANGLE_JITTER_TURN: f32 = 0.5;
 
-fn desc_obj<'a>(d: &'a Descriptor, key: &str) -> Option<&'a Descriptor> {
-    match d.get(key)? {
-        Value::Descriptor(o) | Value::GlobalObject(o) => Some(o),
-        _ => None,
-    }
+fn desc_obj<'a>(d: &'a Json, key: &str) -> Option<&'a Json> { d.get(key).filter(|inner| inner.get("_class").is_some()) }
+
+fn pixel_size_limit(brsh: &Json) -> f32 {
+    if brsh["Dmtr"]["unit"] == "#Pxl" { largest_brush_size() } else { 2048.0 }
 }
 
-fn pixel_size_limit(brsh: &Descriptor) -> f32 {
-    if matches!(brsh.get("Dmtr"), Some(Value::UnitFloat { unit, .. }) if unit == b"#Pxl") { largest_brush_size() } else { 2048.0 }
+fn desc_num(d: &Json, key: &str) -> Option<f64> {
+    let number = d.get(key)?;
+    number.get("value").unwrap_or(number).as_f64()
 }
 
-fn desc_num(d: &Descriptor, key: &str) -> Option<f64> {
-    match d.get(key)? {
-        Value::Double(v) | Value::UnitFloat { value: v, .. } if v.is_finite() => Some(*v),
-        Value::Integer(v) => Some(f64::from(*v)),
-        Value::LargeInteger(v) => Some(*v as f64),
-        _ => None,
-    }
-}
-
-fn desc_pct(d: &Descriptor, key: &str) -> Option<f32> {
+fn desc_pct(d: &Json, key: &str) -> Option<f32> {
     desc_num(d, key).map(|v| (v / 100.0) as f32).filter(|v| v.is_finite())
 }
 
-fn desc_bool(d: &Descriptor, key: &str) -> Option<bool> {
-    match d.get(key)? {
-        Value::Boolean(b) => Some(*b),
-        _ => None,
-    }
-}
+fn desc_bool(d: &Json, key: &str) -> Option<bool> { d.get(key)?.as_bool() }
 
-fn desc_text(d: &Descriptor, key: &str) -> Option<String> {
-    match d.get(key)? {
-        Value::Text(t) => Some(t.to_string_lossy()),
-        _ => None,
-    }
-}
+fn desc_text(d: &Json, key: &str) -> Option<String> { d.get(key)?.as_str().map(str::to_owned) }
 
-fn desc_enum(d: &Descriptor, key: &str) -> Option<String> {
-    match d.get(key)? {
-        Value::Enumerated { value, .. } => Some(String::from_utf8_lossy(value.as_bytes()).into_owned()),
-        _ => None,
-    }
-}
+fn desc_enum(d: &Json, key: &str) -> Option<String> { d.get(key)?.get("value")?.as_str().map(str::to_owned) }
 
-fn scatter_reach(brush: &Descriptor) -> f32 {
+fn scatter_reach(brush: &Json) -> f32 {
     let scatter = desc_obj(brush, "scatterDynamics").and_then(|v| desc_pct(v, "jitter")).unwrap_or(0.0);
     (scatter * FULL_SCATTER_DIAMETERS).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS)
 }
 
-fn dynamic_spec(d: Option<&Descriptor>) -> (i32, f32, f32, u32) {
+fn dynamic_spec(d: Option<&Json>) -> (i32, f32, f32, u32) {
     let Some(v) = d else { return (0, 0.0, 0.0, 0) };
     let ctrl = desc_num(v, "bVTy").map_or(0, |n| n as i32);
     let jitter = desc_pct(v, "jitter").unwrap_or(0.0).clamp(0.0, 1.0);
@@ -262,7 +239,7 @@ pub(super) fn pattern_to_gray(p: &PsdPattern) -> Option<(u32, u32, Vec<u8>)> {
 fn sampled_tip(
     sample: &AbrSample, (flip_x, flip_y): (bool, bool),
     cache: &mut HashMap<(String, bool, bool), (String, bool)>,
-    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    assets: &mut Assets,
     budget: &mut BrushJobBudget,
 ) -> Result<(String, bool), BrushImportRefusal> {
     let key = (sample.id.clone(), flip_x, flip_y);
@@ -272,28 +249,43 @@ fn sampled_tip(
     Ok(stored)
 }
 
-fn second_tip_mode(code: &str) -> Option<SecondTipMode> {
-    match code {
-        "Mltp" | "multiply" => Some(SecondTipMode::Multiply),
-        "linearHeight" => Some(SecondTipMode::LinearHeight),
-        _ => None,
-    }
+fn dual_join(code: &str) -> Option<Join> {
+    Some(match code {
+        "Mltp" | "multiply" => Join::Multiply,
+        "Drkn" | "darken" => Join::Darken,
+        "linearBurn" => Join::LinearBurn,
+        "CBrn" | "colorBurn" => Join::ColorBurn,
+        "CDdg" | "colorDodge" => Join::ColorDodge,
+        "Ovrl" | "overlay" => Join::Overlay,
+        "hardMix" => Join::HardMix,
+        "linearHeight" => Join::Wash,
+        _ => return None,
+    })
 }
 
-fn second_tip_settings(dual: &Descriptor, second: &Descriptor, size: f32) -> Vec<(String, f32)> {
-    let mut settings = vec![
-        ("second_size", desc_num(second, "Dmtr").map_or(1.0, |v| v as f32 / size).clamp(0.05, 4.0)),
-        ("second_spacing", desc_pct(second, "Spcn").unwrap_or(0.25).clamp(0.005, 10.0)),
-        ("second_roundness", desc_pct(second, "Rndn").unwrap_or(1.0).clamp(0.02, 1.0)),
-        ("second_angle", normalize_angle_radians(-(desc_num(second, "Angl").unwrap_or(0.0) as f32).to_radians())),
-        ("second_count", desc_num(dual, "Cnt ").map_or(1.0, |v| v.round().clamp(1.0, f64::from(MAX_SECOND_TIP_COUNT)) as f32)),
-    ];
+fn tip_settings(settings: &mut BTreeMap<String, f32>, brsh: &Json, sample: Option<&AbrSample>) {
+    let diameter = desc_num(brsh, "Dmtr").map_or_else(|| sample.map_or(24.0, |sample| sample.width.max(sample.height) as f32), |v| v as f32);
+    settings.insert("size".into(), diameter.clamp(0.5, pixel_size_limit(brsh)));
+    let hardness = desc_pct(brsh, "Hrdn").filter(|_| sample.is_none()).map(|v| v.clamp(0.0, 1.0));
+    let spacing = desc_pct(brsh, "Spcn").map(|v| v.clamp(0.005, 10.0));
+    let roundness = desc_pct(brsh, "Rndn").map(|v| v.clamp(0.02, 1.0));
+    let angle = desc_num(brsh, "Angl").map(|v| normalize_angle_radians(-(v as f32).to_radians()));
+    let given = [("hardness", hardness), ("spacing", spacing), ("roundness", roundness), ("angle", angle)];
+    settings.extend(given.into_iter().filter_map(|(key, value)| Some((key.into(), value?))));
+}
+
+fn second_settings(dual: &Json, brsh: &Json, sample: Option<&AbrSample>) -> BTreeMap<String, f32> {
+    let mut settings = stamp_brush_base();
+    tip_settings(&mut settings, brsh, sample);
+    settings.extend([("overlap".into(), f32::from(BrushAccumulation::Max as u8)), ("flow".into(), 1.0), ("opacity".into(), 1.0)]);
+    settings.insert("count".into(), desc_num(dual, "Cnt ").map_or(1.0, |v| v.round().clamp(1.0, 16.0) as f32));
+    if desc_bool(dual, "Flip") == Some(true) { settings.insert("flip_x".into(), 0.5); }
     if desc_bool(dual, "useScatter") == Some(true) {
         let reach = scatter_reach(dual);
-        settings.push(("second_scatter_across", reach));
-        if desc_bool(dual, "bothAxes") == Some(true) { settings.push(("second_scatter_along", reach)); }
+        settings.insert("scatter_across".into(), reach);
+        if desc_bool(dual, "bothAxes") == Some(true) { settings.insert("scatter_along".into(), reach); }
     }
-    settings.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
+    settings
 }
 
 fn falling_curve(end: f32) -> Vec<[f32; 2]> {
@@ -338,7 +330,8 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
         push_note(&mut notes, BrushImportNote::AbrDamagedSections { file: source_name.to_owned() });
     }
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
-    let mut assets = BTreeMap::new();
+    let mut assets = Assets::new();
+    let mut imported = ReadBrushes::default();
     let mut sets_by_path = HashMap::new();
     let mut tip_cache: HashMap<(String, bool, bool), (String, bool)> = HashMap::new();
     let mut pat_cache: HashMap<String, (String, f32)> = HashMap::new();
@@ -351,13 +344,15 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let mut settings = stamp_brush_base();
             let spacing = if lb.spacing == 0 { 0.25 } else { (f32::from(lb.spacing) / 100.0).clamp(0.005, 10.0) };
             settings.insert("spacing".into(), spacing);
+            let mut told = json!({ "name": lb.name, "spacing": lb.spacing, "antiAlias": lb.anti_alias });
             let (name, tip) = match &lb.tip {
                 LegacyTip::Computed { diameter, hardness, angle, roundness } => {
                     settings.insert("size".into(), f32::from((*diameter).max(1)).clamp(0.5, largest_brush_size()));
                     settings.insert("hardness".into(), (f32::from(*hardness) / 100.0).clamp(0.0, 1.0));
                     settings.insert("roundness".into(), (f32::from(*roundness).max(2.0) / 100.0).clamp(0.02, 1.0));
                     settings.insert("angle".into(), normalize_angle_radians(-f32::from(*angle).to_radians()));
-                    (format!("{} px Round", (*diameter).max(1)), Some(SavedBrushTip::Round))
+                    told["tip"] = json!({ "diameter": diameter, "hardness": hardness, "angle": angle, "roundness": roundness });
+                    (format!("{} px Round", (*diameter).max(1)), SavedBrushTip::Round)
                 }
                 LegacyTip::Sampled(sample) => {
                     let pixels = sample_to_u8(sample, false, false);
@@ -366,20 +361,21 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     settings.insert("size".into(), (sample.width.max(sample.height) as f32).clamp(0.5, 2048.0));
                     settings.insert("anti_aliasing".into(), if lb.anti_alias { 1.0 } else { 0.0 });
                     let name = if lb.name.trim().is_empty() { format!("Brush {}", idx + 1) } else { lb.name.trim().to_string() };
-                    (name, Some(SavedBrushTip::Image { asset }))
+                    told["tip"] = json!({ "width": sample.width, "height": sample.height });
+                    (name, SavedBrushTip::Image { asset })
                 }
             };
-            manifest.brushes.push(PackBrush {
-                uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-                name, set: None, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
-                tip, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
-            });
+            let mut brush = imported_brush(name, settings, tip);
+            let recipe = imported.convert(&mut brush, &assets, budget)?;
+            imported.pack.brushes.push((&from_photoshop(recipe, told, Vec::new())).into());
+            manifest.brushes.push(brush);
         }
     } else {
         let samples_by_id: HashMap<&str, &AbrSample> = abr.samples.iter().map(|s| (s.id.as_str(), s)).collect();
         let patterns_by_id: HashMap<&str, &PsdPattern> = abr.patterns.iter().map(|p| (p.id.as_str(), p)).collect();
         let mut used_samples: HashSet<&str> = HashSet::new();
-        for preset in &abr.presets {
+        let presets: Vec<Json> = abr.presets.iter().map(values::of_descriptor).collect();
+        for preset in &presets {
             if let Some(id) = desc_obj(preset, "dualBrush").and_then(|d| desc_obj(d, "Brsh")).and_then(|b| desc_text(b, "sampledData"))
                 && let Some((&k, _)) = samples_by_id.get_key_value(id.as_str())
             {
@@ -388,43 +384,32 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
         }
         let mut missing_tips = 0usize;
         let mut missing_patterns = 0usize;
-        for (idx, preset) in abr.presets.iter().enumerate() {
+        for (idx, preset) in presets.iter().enumerate() {
             check_cancelled(cancelled)?;
             let Some(brsh) = desc_obj(preset, "Brsh") else { continue };
             let mut settings = stamp_brush_base();
             let mut fades = Vec::new();
             let flip_x_static = desc_bool(brsh, "flipX").unwrap_or(false);
             let flip_y_static = desc_bool(brsh, "flipY").unwrap_or(false);
+            let mut missing = Vec::new();
             let tip = if let Some(sid) = desc_text(brsh, "sampledData") {
                 if let Some((&k, &sample)) = samples_by_id.get_key_value(sid.as_str()) {
                     used_samples.insert(k);
                     let (asset, ds) = sampled_tip(sample, (flip_x_static, flip_y_static), &mut tip_cache, &mut assets, budget)?;
                     any_downsampled |= ds;
-                    let diam = desc_num(brsh, "Dmtr").map(|v| v as f32).unwrap_or_else(|| sample.width.max(sample.height) as f32);
-                    settings.insert("size".into(), diam.clamp(0.5, pixel_size_limit(brsh)));
+                    tip_settings(&mut settings, brsh, Some(sample));
                     SavedBrushTip::Image { asset }
                 } else {
                     missing_tips += 1;
                     continue;
                 }
             } else {
-                if brsh.class_id.is("dBrush") || brsh.class_id.is("dTips") {
+                if brsh["_class"] == "dBrush" || brsh["_class"] == "dTips" {
                     push_note(&mut notes, BrushImportNote::AbrBristleTipsRound);
                 }
-                let diam = desc_num(brsh, "Dmtr").unwrap_or(24.0) as f32;
-                settings.insert("size".into(), diam.clamp(0.5, pixel_size_limit(brsh)));
-                if let Some(h) = desc_pct(brsh, "Hrdn") { settings.insert("hardness".into(), h.clamp(0.0, 1.0)); }
+                tip_settings(&mut settings, brsh, None);
                 SavedBrushTip::Round
             };
-            if let Some(sp) = desc_pct(brsh, "Spcn") {
-                settings.insert("spacing".into(), sp.clamp(0.005, 10.0));
-            }
-            if let Some(rnd) = desc_pct(brsh, "Rndn") {
-                settings.insert("roundness".into(), rnd.clamp(0.02, 1.0));
-            }
-            if let Some(ang) = desc_num(brsh, "Angl") {
-                settings.insert("angle".into(), normalize_angle_radians(-(ang as f32).to_radians()));
-            }
             if desc_bool(preset, "useTipDynamics") == Some(true) {
                 let min_diam = desc_pct(preset, "minimumDiameter").unwrap_or(0.0).clamp(0.0, 1.0);
                 let (sc, sj, _, sf) = dynamic_spec(desc_obj(preset, "szVr"));
@@ -512,6 +497,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         }
                     }
                 } else {
+                    missing.extend(desc_obj(preset, "Txtr").and_then(|texture| desc_text(texture, "Idnt")));
                     missing_patterns += 1;
                 }
             }
@@ -589,25 +575,6 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     }
                 }
             }
-            let mut second_tip = None;
-            if let Some(dual) = desc_obj(preset, "dualBrush").filter(|dual| desc_bool(dual, "useDualBrush") == Some(true)) {
-                let mode = desc_enum(dual, "BlnM").as_deref().and_then(second_tip_mode).filter(|_| !settings.contains_key("color_mixing"));
-                let second = mode.and_then(|mode| desc_obj(dual, "Brsh").map(|second| (mode, second)));
-                let tip = second.and_then(|(_, second)| {
-                    let Some(id) = desc_text(second, "sampledData") else { return Some(Ok((SavedBrushTip::Round, false))) };
-                    let flips = |key| desc_bool(second, key) == Some(true);
-                    let stored = sampled_tip(samples_by_id.get(id.as_str())?, (flips("flipX"), flips("flipY")), &mut tip_cache, &mut assets, budget);
-                    Some(stored.map(|(asset, ds)| (SavedBrushTip::Image { asset }, ds)))
-                }).transpose()?;
-                if let Some((mode, second)) = second && let Some((tip, ds)) = tip {
-                    any_downsampled |= ds;
-                    settings.insert("second_mode".into(), f32::from(mode as u8));
-                    settings.extend(second_tip_settings(dual, second, settings["size"]));
-                    second_tip = Some(tip);
-                } else {
-                    push_note(&mut notes, BrushImportNote::AbrDualBrushFirstTipOnly);
-                }
-            }
             let raw_name = desc_text(preset, "Nm  ").unwrap_or_default();
             let name = if raw_name.trim().is_empty() { format!("Brush {}", idx + 1) } else { raw_name.trim().to_string() };
             let set = abr.folders.get(idx).and_then(|path| ensure_folder_set(path, &mut manifest.sets, &mut sets_by_path));
@@ -624,11 +591,38 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 curves.insert(BrushCurveKey::Setting("angle@pressure"), CurveChoice::Points(FALLING_CURVE.to_vec()));
             }
             start_from_flattest_tip(&mut settings, &mut curves);
-            manifest.brushes.push(PackBrush {
-                uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-                name, set, settings, colors: BTreeMap::new(), curves,
-                tip: Some(tip), second_tip, texture, brush_type: None, options: None, meta: None,
-            });
+            let mut brush = PackBrush { set, curves, texture, ..imported_brush(name, settings, tip) };
+            let mut recipe = imported.convert(&mut brush, &assets, budget)?;
+            if let Some(dual) = desc_obj(preset, "dualBrush").filter(|dual| desc_bool(dual, "useDualBrush") == Some(true)) {
+                let second = desc_obj(dual, "Brsh");
+                let sample_id = second.and_then(|second| desc_text(second, "sampledData"));
+                let sample = sample_id.as_ref().and_then(|id| samples_by_id.get(id.as_str()).copied());
+                let mode = desc_enum(dual, "BlnM").unwrap_or_else(|| "?".into());
+                if let Some(second) = second && sample_id.is_some() == sample.is_some() {
+                    if let Some(join) = dual_join(&mode) {
+                        let tip = if let Some(sample) = sample {
+                            let flips = |key| desc_bool(second, key) == Some(true);
+                            let (asset, ds) = sampled_tip(sample, (flips("flipX"), flips("flipY")), &mut tip_cache, &mut assets, budget)?;
+                            any_downsampled |= ds;
+                            SavedBrushTip::Image { asset }
+                        } else {
+                            SavedBrushTip::Round
+                        };
+                        let mut whole = PackBrush { texture: Some(SavedBrushTexture::Off), ..imported_brush(brush.name.clone(), second_settings(dual, second, sample), tip) };
+                        let mut whole = imported.convert(&mut whole, &assets, budget)?.main;
+                        whole.settings.remove("taper");
+                        recipe.second = Some(beside(&recipe.main, whole, join).0);
+                        if join == Join::Wash { push_note(&mut notes, BrushImportNote::SecondBrushLinearHeight); }
+                    } else {
+                        push_note(&mut notes, BrushImportNote::SecondBrushUnknownJoin { brush: brush.name.clone(), join: mode });
+                    }
+                } else {
+                    missing.extend(sample_id);
+                    push_note(&mut notes, BrushImportNote::SecondBrushMissing { brush: brush.name.clone() });
+                }
+            }
+            imported.pack.brushes.push((&from_photoshop(recipe, preset.clone(), missing)).into());
+            manifest.brushes.push(brush);
         }
         for (idx, sample) in abr.samples.iter().enumerate() {
             if used_samples.contains(sample.id.as_str()) { continue; }
@@ -639,11 +633,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let mut settings = stamp_brush_base();
             settings.insert("size".into(), (sample.width.max(sample.height) as f32).clamp(0.5, 2048.0));
             budget.charge_brushes(1)?;
-            manifest.brushes.push(PackBrush {
-                uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-                name: format!("Sampled Brush {}", idx + 1), set: None, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
-                tip: Some(SavedBrushTip::Image { asset }), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
-            });
+            let mut brush = imported_brush(format!("Sampled Brush {}", idx + 1), settings, SavedBrushTip::Image { asset });
+            let recipe = imported.convert(&mut brush, &assets, budget)?;
+            imported.pack.brushes.push((&from_photoshop(recipe, json!({ "Brsh": { "sampledData": sample.id } }), Vec::new())).into());
+            manifest.brushes.push(brush);
         }
         if missing_tips > 0 {
             push_note(&mut notes, BrushImportNote::AbrMissingTips { count: missing_tips });
@@ -658,9 +651,12 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
     if manifest.brushes.is_empty() {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
-    finalize_pack(&mut manifest, &assets);
-    manifest.validate().map_err(manifest_refusal)?;
-    Ok(ReadBrushArchive { manifest, assets, notes })
+    finish_import(manifest, assets, notes, imported)
+}
+
+fn from_photoshop(recipe: Recipe, told: Json, missing: Vec<String>) -> Recipe {
+    let values = if let Json::Object(values) = told { values } else { Values::new() };
+    Recipe { source: source("photoshop", Original { values, images: Vec::new(), missing }, None), ..recipe }
 }
 
 fn abr_pct(v: f32) -> Value { Value::UnitFloat { unit: *b"#Prc", value: f64::from(v * 100.0) } }
@@ -772,11 +768,11 @@ pub fn export_abr(
                 .with("Intr", Value::Boolean(true))
         };
         let (sz_c, sz_j, sz_min) = mapping_for(&snap, BrushTarget::Diameter);
-        let size_jitter = sz_j.max(snap.shape.size_jitter);
-        let angle_jitter = (snap.shape.rotation_jitter / FULL_ANGLE_JITTER_TURN).min(1.0);
         let (op_c, op_j, op_min) = mapping_for(&snap, BrushTarget::Opacity);
         let (fl_c, fl_j, fl_min) = mapping_for(&snap, BrushTarget::Flow);
         let (rd_c, rd_j, rd_min) = mapping_for(&snap, BrushTarget::Aspect);
+        let size_jitter = sz_j.max(snap.shape.size_jitter);
+        let angle_jitter = (snap.shape.rotation_jitter / FULL_ANGLE_JITTER_TURN).min(1.0);
         let ang_c = if snap.shape.follow_twist > 0.5 { 8 }
             else if snap.shape.follow_tilt > 0.5 { 3 }
             else if snap.shape.follow_direction > 0.5 && snap.shape.initial_direction { 5 }

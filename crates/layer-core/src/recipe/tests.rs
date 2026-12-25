@@ -2,6 +2,7 @@ mod built_ins;
 mod cases;
 mod change;
 mod forgive;
+mod pairs;
 mod pictures;
 mod reference;
 mod schema;

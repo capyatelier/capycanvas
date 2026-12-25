@@ -1,3 +1,4 @@
+mod pairs;
 #[cfg(not(target_arch = "wasm32"))]
 mod procreate_preview;
 use super::sqlite::{Value as SqlValue, test_database};
@@ -154,7 +155,7 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     let tex_img = stored_paper(layer_core::paper::paper_id_from_asset(tex_asset).unwrap(), &parsed.assets[&(BrushAssetKind::Texture, layer_core::paper::paper_id_from_asset(tex_asset).unwrap().into())]).unwrap();
     assert_eq!(tex_img.extent, [16, 8]);
     assert!(parsed.notes.contains(&BrushImportNote::TipsScaledDown));
-    assert!(parsed.notes.contains(&BrushImportNote::AbrDualBrushFirstTipOnly));
+    assert!(parsed.notes.contains(&BrushImportNote::SecondBrushMissing { brush: "Painter".into() }));
     assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTips { count: 1 }));
     assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTextures { count: 1 }));
     assert!(parsed.notes.contains(&BrushImportNote::AbrUnsupportedDynamics), "a scatter driven by an unsupported control must say so");
@@ -229,51 +230,6 @@ fn photoshop_fades_keep_the_length_of_each_control() {
         }
     }
     assert_eq!(curve_keys(&read.manifest.brushes[2]), ["fade"]);
-}
-
-#[test]
-fn photoshop_dual_brushes_paint_through_their_second_tip() {
-    let dual = |mode: &str, second: Descriptor, both: bool| Value::Descriptor(
-        Descriptor::new("dualBrush")
-            .with("useDualBrush", Value::Boolean(true))
-            .with("BlnM", en("BlnM", mode))
-            .with("Brsh", Value::Descriptor(second.with("Dmtr", unit_f(b"#Pxl", 60.0)).with("Spcn", unit_f(b"#Prc", 40.0)).with("Rndn", unit_f(b"#Prc", 50.0)).with("Angl", unit_f(b"#Ang", 90.0))))
-            .with("useScatter", Value::Boolean(true))
-            .with("bothAxes", Value::Boolean(both))
-            .with("Cnt ", Value::Double(3.0))
-            .with("scatterDynamics", brvr(0, 150.0, 0.0)),
-    );
-    let sampled = |id: &str| Descriptor::new("sampledBrush").with("sampledData", txt(id));
-    let presets = [
-        photoshop_round("Masked").with("dualBrush", dual("Mltp", sampled("speckle"), false)),
-        photoshop_round("Washed").with("dualBrush", dual("linearHeight", Descriptor::new("computedBrush"), true)),
-        photoshop_round("Burnt").with("dualBrush", dual("CBrn", sampled("speckle"), false)),
-        photoshop_round("Lost").with("dualBrush", dual("Mltp", sampled("absent"), false)),
-        photoshop_round("Wet").with("dualBrush", dual("Mltp", sampled("speckle"), false))
-            .with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("wet", unit_f(b"#Prc", 50.0)))),
-    ];
-    let speckle = AbrSample { id: "speckle".into(), width: 16, height: 16, depth: 8, data: vec![90; 256] };
-    let read = |presets: &[Descriptor]| {
-        let abr = write_v6_folders(2, std::slice::from_ref(&speckle), &[], presets, &vec![vec![]; presets.len()], true).unwrap();
-        read_abr(&abr, "dual.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap()
-    };
-    let whole = read(&presets[..2]);
-    assert_eq!((whole.manifest.brushes.len(), &whole.notes[..]), (2, &[][..]));
-    for (brush, (mode, images, along)) in whole.manifest.brushes.iter().zip([(layer_core::SecondTipMode::Multiply, 1, 0.0), (layer_core::SecondTipMode::LinearHeight, 0, 0.75)]) {
-        let snapshot = brush.to_snapshot().unwrap();
-        let style = layer_render::DabStyle::for_brush(&snapshot, layer_core::StrokeTool::Brush);
-        let second = layer_render::stamp_second_field(&style, false).unwrap();
-        assert_eq!((second.mode, second.tip.assets().len(), second.strength), (mode, images, 1.0));
-        assert_eq!((second.size, second.spacing, second.roundness, second.count), (2.0, 0.4, 0.5, 3));
-        assert_eq!((second.scatter_across, second.scatter_along), (0.75, along));
-        assert!((second.angle + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-    }
-    for preset in &presets[2..] {
-        let first_only = read(std::slice::from_ref(preset));
-        assert_eq!(first_only.manifest.brushes[0].second_tip, None);
-        assert!(first_only.manifest.brushes[0].to_snapshot().unwrap().second_tip.is_none());
-        assert_eq!(first_only.notes, [BrushImportNote::AbrDualBrushFirstTipOnly]);
-    }
 }
 
 #[test]
@@ -1157,8 +1113,8 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Repeat".into()), SqlValue::Int(1)]]),
         (
             "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
-            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(1), SqlValue::Blob(slots)]],
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushUseWaterColor INTEGER, BrushMixColor REAL, BrushMixColorExtension REAL)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(1), SqlValue::Blob(slots), SqlValue::Int(1), SqlValue::Real(60.0), SqlValue::Real(40.0)]],
         ),
         (
             "MaterialFile",
@@ -1173,6 +1129,9 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
     let Some(SavedBrushTip::Images { assets, order: BrushTipOrder::Repeat }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
     assert_eq!(assets.len(), 3);
     assert!(assets[0] == assets[1] && assets[1] != assets[2]);
+    let recipe = pairs::recipes(&read).remove(0);
+    assert!(recipe.main.settings.contains_key("pull"));
+    assert_eq!((recipe.main.engine, recipe.main.tip.images.len()), (layer_core::recipe::Engine::Stamp, 3));
     assert_eq!(read.assets.keys().filter(|(kind, _)| *kind == BrushAssetKind::Tip).count(), 2);
 
     let mut written = Vec::new();
@@ -2452,7 +2411,7 @@ fn brush_import_notes_and_refusals_localize() {
     assert!(parsed.notes.contains(&BrushImportNote::AbrDamagedSections {
         file: "damaged.abr".into(),
     }));
-    assert!(parsed.notes.contains(&BrushImportNote::AbrDualBrushFirstTipOnly));
+    assert!(parsed.notes.contains(&BrushImportNote::SecondBrushMissing { brush: "Dual".into() }));
 
     let refused = read_brush_file(
         &mut Cursor::new(b"\x00\x06\x00\x028BIMdesc\x00\x00\x00\x04\x00\x00"),
@@ -2474,11 +2433,15 @@ fn brush_import_notes_and_refusals_localize() {
 
     let all_notes = [
         BrushImportNote::TipsScaledDown,
+        BrushImportNote::SecondBrushSettingsLeftOff { settings: vec![layer_core::recipe::table::MainOnly::Depth] },
+        BrushImportNote::SecondBrushLinearHeight,
+        BrushImportNote::SecondBrushOlderNormal,
+        BrushImportNote::SecondBrushUnknownJoin { brush: "A".into(), join: "3".into() },
+        BrushImportNote::SecondBrushMissing { brush: "A".into() },
         BrushImportNote::AbrDamagedSections { file: "a.abr".into() },
         BrushImportNote::AbrUnsupportedDynamics,
         BrushImportNote::AbrBristleTipsRound,
         BrushImportNote::AbrColorPurityLeftOff,
-        BrushImportNote::AbrDualBrushFirstTipOnly,
         BrushImportNote::AbrWetEdgesApproximate,
         BrushImportNote::AbrTipNoiseLeftOff,
         BrushImportNote::AbrUnsupportedBlendMode,
@@ -2492,6 +2455,7 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::SutPhysicalSizeDefaultPpi,
         BrushImportNote::SutPreviewTips,
         BrushImportNote::SutWatercolorEdgesLeftOff,
+        BrushImportNote::SutDualBrushLeftOut,
         BrushImportNote::SutBrushLimit { limit: 256 },
         BrushImportNote::ProcreateDamagedBrushes { count: 1 },
         BrushImportNote::ProcreateDamagedBrushes { count: 3 },
@@ -2499,7 +2463,6 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::ProcreateUnsupportedVersions { count: 2 },
         BrushImportNote::ProcreateStockAssetsReplaced,
         BrushImportNote::ProcreateDamagedImages,
-        BrushImportNote::ProcreateDualBrushFirstOnly,
         BrushImportNote::ProcreateMaterialsLeftOut,
         BrushImportNote::ProcreateWetMixApproximate,
         BrushImportNote::ProcreateEdgesApproximate,
@@ -2789,7 +2752,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(decoded_tip[255], 215);
 
     assert!(res.notes.contains(&BrushImportNote::ProcreateStockAssetsReplaced));
-    assert!(res.notes.contains(&BrushImportNote::ProcreateDualBrushFirstOnly));
+    assert!(res.notes.contains(&BrushImportNote::SecondBrushUnknownJoin { brush: "Oil Mix".into(), join: "?".into() }));
     assert!(res.notes.contains(&BrushImportNote::ProcreateMaterialsLeftOut));
     assert!(res.notes.contains(&BrushImportNote::ProcreateWetMixApproximate));
     assert!(res.notes.contains(&BrushImportNote::ProcreateEdgesApproximate));

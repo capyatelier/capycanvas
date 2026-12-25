@@ -4,6 +4,7 @@ use crate::{
     BrushSensor as Sensor, BrushSnapshot, BrushTarget as Target, BrushTransport, ColorMixSpace, GrainBlendMode, GrainPlacement, LiquifyMode,
     ResponseChannel as Channel, SecondColorSource, StrokePreviewParams, TaperClock, TaperMode, TiltGateChannel as Gate, WatercolorTip, WetTransparency,
 };
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use Fact::{Above, Is, Mixes, Not, NotTool, Off, On, OnEngine, RuleBy, SecondColor, Texture, Tip, TipSecondColor};
 use Field::{Amount, Count, Degrees, Number, OneMinus, Power15, Reversed, Slot, Switch, TiltStart, Words};
@@ -68,7 +69,8 @@ pub enum Rules {
     PerPrint,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MainOnly {
     Color,
     Depth,

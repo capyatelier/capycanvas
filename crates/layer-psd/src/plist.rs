@@ -395,6 +395,10 @@ impl KeyedArchive {
         matches!(usize::try_from(uid).ok().and_then(|at| self.objects.get(at)), Some(Value::String(s)) if s == "$null")
     }
 
+    pub fn follow<'a>(&'a self, value: &'a Value) -> Option<&'a Value> {
+        if let Value::Uid(uid) = value { self.value(*uid) } else { Some(value) }
+    }
+
     fn value(&self, uid: u64) -> Option<&Value> {
         match self.objects.get(usize::try_from(uid).ok()?)? {
             Value::String(s) if s == "$null" => None,
@@ -405,10 +409,11 @@ impl KeyedArchive {
 
 impl<'a> KeyedObject<'a> {
     pub fn raw(&self, key: &str) -> Option<&'a Value> {
-        match self.fields.get(key)? {
-            Value::Uid(u) => self.archive.value(*u),
-            v => Some(v),
-        }
+        self.archive.follow(self.fields.get(key)?)
+    }
+
+    pub fn fields(&self) -> &'a Value {
+        self.fields
     }
 
     pub fn object(&self, key: &str) -> Option<KeyedObject<'a>> {
@@ -484,12 +489,7 @@ impl<'a> KeyedObject<'a> {
         let Some(list) = self.object(key).and_then(|o| o.fields.get("NS.objects")?.as_array()) else {
             return Vec::new();
         };
-        list.iter()
-            .filter_map(|v| match v {
-                Value::Uid(u) => self.archive.value(*u),
-                v => Some(v),
-            })
-            .collect()
+        list.iter().filter_map(|value| self.archive.follow(value)).collect()
     }
 }
 

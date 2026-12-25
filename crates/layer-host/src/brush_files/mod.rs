@@ -5,24 +5,26 @@ pub use layer_psd::plist;
 pub mod procreate;
 pub use layer_psd::sqlite;
 pub mod sut;
+mod values;
 #[cfg(test)]
 mod tests;
 
 use layer_core::authored::PortableId;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
-use layer_core::paper::{encode_png as encode_paper_png, paper_asset_id};
-use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_identity};
-use layer_core::{BrushAccumulation, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
-use layer_ui::brush_library::SET_NAME_LIMIT;
+use layer_core::paper::{encode_png as encode_paper_png, is_builtin_paper_asset, paper_asset_id, paper_id_from_asset};
+use layer_core::recipe::{self, Original, Recipe, Source, built_in_picture_name};
+use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_id_from_asset, tip_identity};
+use layer_core::{BrushAccumulation, DefaultBrushPreset, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
+use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
-    BrushArchiveManifest, BrushImportNote, BrushImportRefusal, ImportedPack, MAX_BRUSH_JOB_BRUSHES,
-    ManifestError, PackAsset, PackSet, PortableSetRef, canonical_asset_path,
+    BrushArchiveManifest, BrushImportNote, BrushImportRefusal, ImportedPack, ImportedSet, MAX_BRUSH_JOB_BRUSHES,
+    ManifestError, PackAsset, PackBrush, PackSet, PortableBrushRef, PortableSetRef, canonical_asset_path,
 };
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
 };
-use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, PenInput, Tool, same_curve_points};
+use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, PenInput, SavedBrushTip, Tool, same_curve_points};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -363,20 +365,59 @@ pub(super) fn store_texture_asset(
     Ok(paper_asset_id(&id))
 }
 
-pub(super) fn finalize_pack(manifest: &mut BrushArchiveManifest, assets: &BTreeMap<(BrushAssetKind, String), Vec<u8>>) {
-    for brush in manifest.brushes.iter_mut().filter(|brush| brush.texture.is_some()) {
-        for key in ["grain_brightness", "grain_contrast"] {
-            brush.settings.entry(key.into()).or_insert(0.0);
+type Assets = BTreeMap<(BrushAssetKind, String), Vec<u8>>;
+
+const IMPORTER_VERSION: &str = "1";
+
+impl ReadBrushes {
+    fn convert(&mut self, brush: &mut PackBrush, assets: &Assets, budget: &mut BrushJobBudget) -> Result<Recipe, BrushImportRefusal> {
+        if brush.texture.is_some() {
+            for key in ["grain_brightness", "grain_contrast"] { brush.settings.entry(key.into()).or_insert(0.0); }
         }
+        let snapshot = brush.to_snapshot().map_err(|_| BrushImportRefusal::DamagedFile)?;
+        let texture = snapshot.grain.as_ref().and_then(|grain| grain.texture.as_ref());
+        let mut names = HashMap::new();
+        for asset in snapshot.tip.assets().iter().chain(texture.filter(|asset| !is_builtin_paper_asset(&asset.0))) {
+            let name = if let Some(name) = built_in_picture_name(&asset.0) { name.to_owned() } else {
+                let tip = tip_id_from_asset(&asset.0).map(|id| (BrushAssetKind::Tip, id));
+                let (kind, id) = tip.or_else(|| Some((BrushAssetKind::Texture, paper_id_from_asset(&asset.0)?))).ok_or(BrushImportRefusal::MissingAsset)?;
+                let png = assets.get(&(kind, id.into())).ok_or(BrushImportRefusal::MissingAsset)?;
+                budget.charge_bytes(png.len() as u64)?;
+                self.add_picture(png.clone())
+            };
+            names.insert(asset, name);
+        }
+        Ok(recipe::from_snapshot(&snapshot, &brush.uid.to_string(), &brush.name, recipe::Tool::Brush, &|asset| names[asset].clone()).recipe)
     }
+}
+
+fn source(app: &str, original: Original, second: Option<Original>) -> Option<Source> {
+    Some(Source { app: app.into(), importer: IMPORTER_VERSION.into(), original, second })
+}
+
+fn imported_brush(name: String, settings: BTreeMap<String, f32>, tip: SavedBrushTip) -> PackBrush {
+    PackBrush {
+        uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name, set: None, settings,
+        colors: BTreeMap::new(), curves: BTreeMap::new(), tip: Some(tip), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
+    }
+}
+
+fn finish_import(
+    mut manifest: BrushArchiveManifest, mut assets: Assets, notes: Vec<BrushImportNote>, mut imported: ReadBrushes,
+) -> Result<ReadBrushArchive, BrushImportRefusal> {
     manifest.version = manifest.required_version();
-    manifest.assets.clear();
-    for (kind, id) in manifest.required_assets() {
-        if let Some(png) = assets.get(&(kind, id.clone())) {
-            manifest.assets.push(PackAsset {
-                kind, id: id.clone(), path: canonical_asset_path(kind, &id),
-                sha256: sha256_hex(png), bytes: png.len() as u64,
-            });
-        }
+    let required = manifest.required_assets();
+    assets.retain(|asset, _| required.contains(asset));
+    manifest.assets = assets.iter().map(|((kind, id), png)| PackAsset {
+        kind: *kind, id: id.clone(), path: canonical_asset_path(*kind, id), sha256: sha256_hex(png), bytes: png.len() as u64,
+    }).collect();
+    manifest.validate().map_err(manifest_refusal)?;
+    imported.notes.clone_from(&notes);
+    imported.pack.name.clone_from(&manifest.name);
+    imported.pack.sets = manifest.sets.iter().map(|set| ImportedSet { name: set.name.clone(), tool: set.tool, origin: set.origin }).collect();
+    for (told, brush) in imported.pack.brushes.iter_mut().zip(&manifest.brushes) {
+        told.set = manifest.sets.iter().position(|set| brush.set == Some(PortableSetRef::Own(set.uid)));
+        told.meta = BrushMeta { source_file: None, ..brush.meta.clone().unwrap_or_default() };
     }
+    Ok(ReadBrushArchive { manifest, assets, notes, imported })
 }

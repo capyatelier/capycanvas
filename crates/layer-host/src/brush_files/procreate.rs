@@ -1,7 +1,8 @@
-use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
+use super::plist::{ArchiveError, KeyedArchive, Value, read_plist};
+use super::values::{self, Values};
 use super::{
-    BrushJobBudget, ReadBrushArchive, check_cancelled, finalize_pack, manifest_refusal,
-    normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_square_tip_asset,
+    Assets, BrushJobBudget, ReadBrushArchive, ReadBrushes, check_cancelled, finish_import, imported_brush,
+    normalize_angle_radians, paper_extent, push_note, source, stamp_brush_base, store_square_tip_asset,
     store_texture_asset, texture_scale_factor,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
@@ -10,10 +11,12 @@ use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::package::archive::LooseZip;
 use layer_core::paper::{DEFAULT_PAPER, paper_asset_id};
+use layer_core::recipe::table::MainOnly;
+use layer_core::recipe::{Join, Original, Recipe, beside};
 use layer_core::{
     AlphaCutoffMode, AmplitudeLaw, AngleLaw, BRISTLE_LINES_TIP_ASSET, BrushAccumulation,
     BrushBlendMode, BrushOptions, CountLaw, CurveEvaluator, DEFAULT_PREVIEW_SIZE,
-    DEFAULT_TILT_ANGLE_FRACTION, DefaultBrushPreset, GrainBlendMode, GrainPlacement, InputFilter,
+    DEFAULT_TILT_ANGLE_FRACTION, GrainBlendMode, GrainPlacement, InputFilter,
     LEAF_TIP_ASSET, MAX_BRUSH_SCATTER_DIAMETERS, MAX_NATURAL_CURVE_KNOTS, MIN_GRAIN_SCALE,
     NARROW_ELLIPSE_TIP_ASSET, ROUGH_BLOB_TIP_ASSET, ResponseChannel, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET,
     StrokePreviewParams, TaperClock, TaperMode, TiltGate, TiltGateChannel, ToolSliderPair, ToolSlot,
@@ -24,11 +27,12 @@ use layer_core::{
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
-    PackSet, PortableBrushRef, PortableSetRef,
+    PackSet, PortableSetRef,
 };
-use layer_ui::paper_library::BrushAssetKind;
+use layer_ui::paper_library::sha256_hex;
 use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, SavedBrushTexture, SavedBrushTip, Tool};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
@@ -208,25 +212,19 @@ fn valid_folder_name(name: &str) -> bool {
         && name != ".."
 }
 
-fn archive_number(value: &Value) -> Option<f64> {
-    match *value {
-        Value::Real(real) if real.is_finite() => Some(real),
-        Value::Int(whole) => Some(whole as f64),
-        Value::Bool(on) => Some(f64::from(u8::from(on))),
-        _ => None,
+fn number_in(values: &Values, key: &str) -> Option<f64> {
+    match values.get(key)? {
+        Json::Bool(on) => Some(f64::from(u8::from(*on))),
+        value => value.as_f64(),
     }
 }
 
-fn archive_text(record: KeyedObject<'_>, key: &str) -> Option<String> {
-    record.string(key).filter(|text| !matches!(text.as_str(), "" | "$null"))
+fn text_in(values: &Values, key: &str) -> Option<String> {
+    values.get(key)?.as_str().filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
-fn archive_raw_graph(record: KeyedObject<'_>, key: &str) -> Option<Vec<[f32; 2]>> {
-    let stored = record.object(key)?.values("points");
-    let points: Vec<[f32; 2]> = stored
-        .iter()
-        .filter_map(|value| parse_curve_point(value.as_str()?))
-        .collect();
+fn raw_graph(values: &Values, key: &str) -> Option<Vec<[f32; 2]>> {
+    let points: Vec<_> = values.get(key)?.get("points")?.as_array()?.iter().filter_map(|point| parse_curve_point(point.as_str()?)).collect();
     (points.len() >= 2).then_some(points)
 }
 
@@ -257,10 +255,10 @@ const PROCREATE_PRESSURE_GRAPHS: [(&str, ResponseChannel); ResponseChannel::COUN
 };
 
 fn load_responses(
-    record: KeyedObject<'_>, inherit_longitudinal: bool, curves: &mut CurveOverrides,
+    values: &Values, inherit_longitudinal: bool, curves: &mut CurveOverrides,
 ) -> Result<(), BrushEntryError> {
     for (idx, (key, channel)) in PROCREATE_PRESSURE_GRAPHS.into_iter().enumerate() {
-        let Some(raw) = archive_raw_graph(record, key) else { continue; };
+        let Some(raw) = raw_graph(values, key) else { continue; };
         if idx < 3 && is_diagonal_raw(&raw) { continue; }
         let knots = normalize_natural_knots(&raw);
         if knots.len() > MAX_NATURAL_CURVE_KNOTS { return Err(BrushEntryError::Damaged); }
@@ -295,6 +293,25 @@ const PROCREATE_GRAIN_BLENDS: [(i64, GrainBlendMode); 29] = {
         (28, LinearHeight), (34, Darken),
     ]
 };
+
+const fn joins(darken: i64) -> [(i64, Join); 12] {
+    use Join::*;
+    [
+        (0, Normal), (1, Multiply), (darken, Darken), (4, Lighten), (8, LinearBurn), (10, ColorBurn),
+        (9, ColorDodge), (11, Overlay), (20, HardMix), (6, Difference), (26, Divide), (28, Wash),
+    ]
+}
+
+const EXTENDED_JOINS: [(i64, Join); 12] = joins(34);
+const OLDER_JOINS: [(i64, Join); 12] = joins(19);
+
+fn join_in(values: &Values) -> Result<Join, String> {
+    let (known, saved) = match number_in(values, "dualBlendModeExtended") {
+        Some(saved) => (EXTENDED_JOINS, saved),
+        None => (OLDER_JOINS, number_in(values, "dualBlendMode").ok_or("?")?),
+    };
+    procreate_blend(&known, saved).ok_or_else(|| saved.to_string())
+}
 
 const SHAPE_ORIENTATION_TURNS: [f32; 4] = [0.0, PI, FRAC_PI_2, -FRAC_PI_2];
 
@@ -391,17 +408,6 @@ fn best_stand_in<T: Copy>(stock_path: &str, table: &[(T, &[&str])]) -> Option<T>
         }
     }
     best.1
-}
-
-fn blank_grain(
-    level: u8, assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>, budget: &mut BrushJobBudget,
-) -> Result<Option<SavedBrushTexture>, BrushEntryError> {
-    match store_texture_asset(256, 256, &[level; 256 * 256], assets, budget) {
-        Ok(asset) => Ok(Some(SavedBrushTexture::Image { asset })),
-        Err(BrushImportRefusal::MemoryBudget) => Err(BrushEntryError::MemoryBudget),
-        Err(BrushImportRefusal::TooManyAssets) => Err(BrushEntryError::TooManyAssets),
-        Err(_) => Ok(None),
-    }
 }
 
 fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> Option<(u32, u32, u32, Vec<u8>)> {
@@ -512,13 +518,43 @@ impl From<ArchiveError> for BrushEntryError {
     }
 }
 
+impl From<ZipReadError> for BrushEntryError {
+    fn from(err: ZipReadError) -> Self {
+        match err {
+            ZipReadError::MemoryBudget => Self::MemoryBudget,
+            ZipReadError::Damaged => Self::Damaged,
+        }
+    }
+}
+
+impl From<BrushImportRefusal> for BrushEntryError {
+    fn from(refusal: BrushImportRefusal) -> Self {
+        match refusal {
+            BrushImportRefusal::MemoryBudget => Self::MemoryBudget,
+            BrushImportRefusal::TooManyAssets => Self::TooManyAssets,
+            _ => Self::Damaged,
+        }
+    }
+}
+
+impl From<BrushEntryError> for BrushImportRefusal {
+    fn from(err: BrushEntryError) -> Self {
+        match err {
+            BrushEntryError::MemoryBudget => Self::MemoryBudget,
+            BrushEntryError::TooManyAssets => Self::TooManyAssets,
+            BrushEntryError::UnsupportedVersion => Self::UnsupportedVersion,
+            BrushEntryError::Damaged => Self::DamagedFile,
+        }
+    }
+}
+
 fn read_zip_member<R: Read + Seek>(
     zip: &LooseZip,
     input: &mut R,
     name: &str,
     entry_limit: usize,
     budget: &mut BrushJobBudget,
-) -> Result<Option<(usize, Vec<u8>)>, ZipReadError> {
+) -> Result<Option<Vec<u8>>, ZipReadError> {
     let Some(idx) = zip.entry_index(name) else {
         return Ok(None);
     };
@@ -531,15 +567,15 @@ fn read_zip_member<R: Read + Seek>(
     budget
         .charge_bytes(entry.length.max(entry.compressed_length))
         .map_err(|_| ZipReadError::MemoryBudget)?;
-    let bytes = zip.read_entry(input, idx, entry_limit).map_err(|_| ZipReadError::Damaged)?;
-    Ok(Some((idx, bytes)))
+    zip.read_entry(input, idx, entry_limit).map(Some).map_err(|_| ZipReadError::Damaged)
 }
 
 #[derive(Default)]
 struct ProcreateNotes {
     stand_in_tip: bool,
     stand_in_grain: bool,
-    dual_brush: bool,
+    second_left_off: Vec<MainOnly>,
+    pairs: Vec<BrushImportNote>,
     materials: bool,
     wet_approx: bool,
     edges_approx: bool,
@@ -555,7 +591,10 @@ impl ProcreateNotes {
     fn merge(&mut self, other: &Self) {
         self.stand_in_tip |= other.stand_in_tip;
         self.stand_in_grain |= other.stand_in_grain;
-        self.dual_brush |= other.dual_brush;
+        for setting in &other.second_left_off {
+            if !self.second_left_off.contains(setting) { self.second_left_off.push(*setting); }
+        }
+        for note in &other.pairs { push_note(&mut self.pairs, note.clone()); }
         self.materials |= other.materials;
         self.wet_approx |= other.wet_approx;
         self.edges_approx |= other.edges_approx;
@@ -564,40 +603,52 @@ impl ProcreateNotes {
     }
 }
 
-#[derive(Default)]
-struct ImageCaches {
-    tips: HashMap<(usize, bool), (String, bool)>,
-    textures: HashMap<(usize, bool), (String, f32)>,
+struct ReadBrush {
+    brush: PackBrush,
+    original: Original,
+    pictures: Vec<Vec<u8>>,
+}
+
+fn read_values<R: Read + Seek>(zip: &LooseZip, input: &mut R, prefix: &str, budget: &mut BrushJobBudget) -> Result<Values, BrushEntryError> {
+    let bytes = read_zip_member(zip, input, &format!("{prefix}Brush.archive"), MAX_PLIST_BYTES, budget)?.ok_or(BrushEntryError::Damaged)?;
+    values::of_archive(&KeyedArchive::read(&bytes, MAX_PLIST_BYTES)?).ok_or(BrushEntryError::Damaged)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn import_brush_in<R: Read + Seek>(
+fn read_brush<R: Read + Seek>(
+    values: Values,
     zip: &LooseZip,
     input: &mut R,
     prefix: &str,
-    set_ref: Option<PortableSetRef>,
     pack_name: Option<&str>,
     source_name: &str,
-    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
-    caches: &mut ImageCaches,
+    assets: &mut Assets,
     budget: &mut BrushJobBudget,
     cancelled: &AtomicBool,
     flags: &mut ProcreateNotes,
-) -> Result<PackBrush, BrushEntryError> {
-    let archive_path = format!("{prefix}Brush.archive");
-    let Some((_, archive_bytes)) = read_zip_member(zip, input, &archive_path, MAX_PLIST_BYTES, budget)
-        .map_err(|e| match e {
-            ZipReadError::MemoryBudget => BrushEntryError::MemoryBudget,
-            ZipReadError::Damaged => BrushEntryError::Damaged,
-        })?
-    else {
-        return Err(BrushEntryError::Damaged);
-    };
-    let archive = KeyedArchive::read(&archive_bytes, MAX_PLIST_BYTES)?;
-    let root = archive.root().ok_or(BrushEntryError::Damaged)?;
-    let number = |key: &str| root.raw(key).and_then(archive_number);
+) -> Result<ReadBrush, BrushEntryError> {
+    let number = |key: &str| number_in(&values, key);
     let switched_on = |key: &str| matches!(number(key), Some(v) if v >= 0.5);
-    let text = |key: &str| archive_text(root, key);
+    let text = |key: &str| text_in(&values, key);
+    let (mut images, mut pictures, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    let mut embedded = |id: &str, own: &str, bundled: Option<&str>, invert: bool, budget: &mut BrushJobBudget| -> Result<_, BrushEntryError> {
+        let named = bundled.map_or(vec![own], |path| vec![path, path.rsplit('/').next().unwrap_or(path)]);
+        let Some(name) = named.into_iter().find(|name| zip.entry_index(&format!("{prefix}{name}")).is_some()) else {
+            missing.extend(bundled.map(str::to_owned));
+            return Ok(None);
+        };
+        let bytes = match read_zip_member(zip, input, &format!("{prefix}{name}"), MAX_IMAGE_BYTES, budget) {
+            Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
+            read => read.ok().flatten(),
+        };
+        let decoded = bytes.and_then(|bytes| Some((decode_procreate_gray(&bytes, invert, cancelled)?, bytes))).map(|(decoded, bytes)| {
+            images.push([id.to_owned(), sha256_hex(&bytes)]);
+            pictures.push(bytes);
+            decoded
+        });
+        if decoded.is_none() { missing.push(name.to_owned()); }
+        Ok(Some(decoded))
+    };
 
     let raw_name = text("name").unwrap_or_else(|| "Imported Brush".into());
     let name: String = raw_name.trim().chars().take(MAX_BRUSH_NAME_LEN).collect();
@@ -611,45 +662,15 @@ fn import_brush_in<R: Read + Seek>(
     let shape_bundled = text("bundledShapePath");
     let mut analytic_round = false;
     let mut tip = SavedBrushTip::Round;
-    let shape_candidates: Vec<String> = match &shape_bundled {
-        Some(p) => {
-            let file = p.rsplit('/').next().unwrap_or(p);
-            vec![format!("{prefix}{p}"), format!("{prefix}{file}")]
-        }
-        None => vec![format!("{prefix}Shape.png")],
-    };
-    let embedded_shape = shape_candidates
-        .iter()
-        .find_map(|cand| zip.entry_index(cand).map(|idx| (idx, cand.clone())));
-    if let Some((idx, cand)) = embedded_shape {
-        if let Some((asset, ds)) = caches.tips.get(&(idx, shape_inverted)).cloned() {
-            flags.downsampled |= ds;
-            tip = SavedBrushTip::Image { asset };
+    if let Some(image) = embedded("shape", "Shape.png", shape_bundled.as_deref(), shape_inverted, budget)? {
+        let asset = if let Some((w, h, side, pixels)) = image {
+            flags.downsampled |= w.max(h) > side;
+            store_square_tip_asset(side, &pixels, assets, budget)?
         } else {
-            let damaged = |flags: &mut ProcreateNotes, tip: &mut SavedBrushTip| {
-                flags.damaged_image = true;
-                *tip = SavedBrushTip::Image { asset: ROUGH_BLOB_TIP_ASSET.into() };
-            };
-            match read_zip_member(zip, input, &cand, MAX_IMAGE_BYTES, budget) {
-                Ok(Some((_, img_bytes))) => {
-                    if let Some((w, h, side, pixels)) = decode_procreate_gray(&img_bytes, shape_inverted, cancelled) {
-                        match store_square_tip_asset(side, &pixels, assets, budget) {
-                            Ok(asset) => {
-                                let ds = w.max(h) > side;
-                                flags.downsampled |= ds;
-                                caches.tips.insert((idx, shape_inverted), (asset.clone(), ds));
-                                tip = SavedBrushTip::Image { asset };
-                            }
-                            Err(BrushImportRefusal::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
-                            Err(BrushImportRefusal::TooManyAssets) => return Err(BrushEntryError::TooManyAssets),
-                            Err(_) => damaged(flags, &mut tip),
-                        }
-                    } else { damaged(flags, &mut tip); }
-                }
-                Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
-                Ok(None) | Err(ZipReadError::Damaged) => damaged(flags, &mut tip),
-            }
-        }
+            flags.damaged_image = true;
+            ROUGH_BLOB_TIP_ASSET.into()
+        };
+        tip = SavedBrushTip::Image { asset };
     } else if let Some(stock) = &shape_bundled {
         flags.stand_in_tip = true;
         match best_stand_in(stock, TIP_STAND_INS).unwrap_or(TipStandIn::Image(ROUGH_BLOB_TIP_ASSET)) {
@@ -658,11 +679,7 @@ fn import_brush_in<R: Read + Seek>(
                 settings.insert("hardness".into(), hardness);
             }
             TipStandIn::Square => {
-                let asset = store_square_tip_asset(256, &[255; 256 * 256], assets, budget).map_err(|refusal| match refusal {
-                    BrushImportRefusal::TooManyAssets => BrushEntryError::TooManyAssets,
-                    _ => BrushEntryError::MemoryBudget,
-                })?;
-                tip = SavedBrushTip::Image { asset };
+                tip = SavedBrushTip::Image { asset: store_square_tip_asset(256, &[255; 256 * 256], assets, budget)? };
             }
             TipStandIn::Image(asset) => {
                 tip = SavedBrushTip::Image { asset: asset.into() };
@@ -732,7 +749,7 @@ fn import_brush_in<R: Read + Seek>(
         None if inherit_longitudinal => lateral_tilt_angle,
         None => None,
     };
-    load_responses(root, inherit_longitudinal, &mut curves)?;
+    load_responses(&values, inherit_longitudinal, &mut curves)?;
     if lateral_d > 0.0 {
         settings.insert("scatter_across".into(), lateral_d);
     }
@@ -857,45 +874,16 @@ fn import_brush_in<R: Read + Seek>(
     };
     let grain_inverted = grain_orient.honours_inversion && switched_on("textureInverted");
     let grain_bundled = text("bundledGrainPath");
-    let grain_candidates: Vec<String> = match &grain_bundled {
-        Some(p) => {
-            let file = p.rsplit('/').next().unwrap_or(p);
-            vec![format!("{prefix}{p}"), format!("{prefix}{file}")]
-        }
-        None => vec![format!("{prefix}Grain.png")],
-    };
-    let embedded_grain = grain_candidates
-        .iter()
-        .find_map(|cand| zip.entry_index(cand).map(|idx| (idx, cand.clone())));
+    let mut blank_grain = |level: u8, budget: &mut BrushJobBudget| store_texture_asset(256, 256, &[level; 256 * 256], assets, budget).map(|asset| Some(SavedBrushTexture::Image { asset }));
     let (mut texture, mut reduced, mut grain_baked_invert): (Option<SavedBrushTexture>, f32, bool) = (None, 1.0, false);
-    if let Some((idx, cand)) = embedded_grain {
+    if let Some(image) = embedded("grain", "Grain.png", grain_bundled.as_deref(), grain_inverted, budget)? {
         grain_baked_invert = true;
-        if let Some((asset, ratio)) = caches.textures.get(&(idx, grain_inverted)).cloned() {
-            (texture, reduced) = (Some(SavedBrushTexture::Image { asset }), ratio);
+        if let Some((w, h, side, pixels)) = image {
+            texture = Some(SavedBrushTexture::Image { asset: store_texture_asset(side, side, &pixels, assets, budget)? });
+            reduced = texture_scale_factor((w, h), paper_extent(w, h));
         } else {
-            let mut damaged_blank = false;
-            match read_zip_member(zip, input, &cand, MAX_IMAGE_BYTES, budget) {
-                Ok(Some((_, img_bytes))) => {
-                    if let Some((w, h, side, pixels)) = decode_procreate_gray(&img_bytes, grain_inverted, cancelled) {
-                        match store_texture_asset(side, side, &pixels, assets, budget) {
-                            Ok(asset) => {
-                                reduced = texture_scale_factor((w, h), paper_extent(w, h));
-                                caches.textures.insert((idx, grain_inverted), (asset.clone(), reduced));
-                                texture = Some(SavedBrushTexture::Image { asset });
-                            }
-                            Err(BrushImportRefusal::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
-                            Err(BrushImportRefusal::TooManyAssets) => return Err(BrushEntryError::TooManyAssets),
-                            Err(_) => damaged_blank = true,
-                        }
-                    } else { damaged_blank = true; }
-                }
-                Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
-                Ok(None) | Err(ZipReadError::Damaged) => damaged_blank = true,
-            }
-            if damaged_blank {
-                flags.damaged_image = true;
-                texture = blank_grain(if grain_inverted { 0 } else { 255 }, assets, budget)?;
-            }
+            flags.damaged_image = true;
+            texture = blank_grain(if grain_inverted { 0 } else { 255 }, budget)?;
         }
     } else if let Some(stock) = &grain_bundled {
         let tone_of_white = number("textureBrightness").unwrap_or(0.0) + 0.5 * number("textureContrast").unwrap_or(0.0);
@@ -903,7 +891,7 @@ fn import_brush_in<R: Read + Seek>(
             flags.stand_in_grain = true;
             texture = Some(SavedBrushTexture::Image { asset: paper_asset_id(paper_id) });
         } else if tone_of_white < 0.0 && !grain_inverted {
-            texture = blank_grain(255, assets, budget)?;
+            texture = blank_grain(255, budget)?;
         }
     }
 
@@ -996,9 +984,6 @@ fn import_brush_in<R: Read + Seek>(
     };
     let has_taper_opts = touch_taper != [0.0; 5] || pen_taper != [0.0; 5] || taper_pressure > 0.0 || !animate_tip;
 
-    if zip.entry_index(&format!("{prefix}Sub01/Brush.archive")).is_some() {
-        flags.dual_brush = true;
-    }
     if zip.entry_index(&format!("{prefix}Metallic.png")).is_some()
         || zip.entry_index(&format!("{prefix}Roughness.png")).is_some()
         || text("bundledMetallicPath").is_some()
@@ -1087,22 +1072,80 @@ fn import_brush_in<R: Read + Seek>(
     };
 
     let brush = PackBrush {
-        uid: PortableId::random(),
-        base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-        name,
-        set: set_ref,
-        settings,
-        colors: BTreeMap::new(),
         curves,
-        tip: Some(tip),
-        second_tip: None,
         texture,
-        brush_type: None,
         options: (!options.is_default()).then_some(options),
         meta: Some(meta),
+        ..imported_brush(name, settings, tip)
     };
     brush.validate_authored().map_err(|_| BrushEntryError::Damaged)?;
+    Ok(ReadBrush { brush, original: Original { values, images, missing }, pictures })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_brush_in<R: Read + Seek>(
+    zip: &LooseZip,
+    input: &mut R,
+    prefix: &str,
+    pack_name: Option<&str>,
+    source_name: &str,
+    assets: &mut Assets,
+    imported: &mut ReadBrushes,
+    budget: &mut BrushJobBudget,
+    cancelled: &AtomicBool,
+    flags: &mut ProcreateNotes,
+) -> Result<PackBrush, BrushEntryError> {
+    let mut read = |prefix: &str, flags: &mut ProcreateNotes| {
+        let values = read_values(zip, input, prefix, budget)?;
+        read_brush(values, zip, input, prefix, pack_name, source_name, assets, budget, cancelled, flags)
+    };
+    let main = read(prefix, flags)?;
+    let second_prefix = format!("{prefix}Sub01/");
+    let mut second_flags = ProcreateNotes::default();
+    let second = match zip.entry_index(&format!("{second_prefix}Brush.archive")).map(|_| read(&second_prefix, &mut second_flags)) {
+        None => None,
+        Some(Ok(second)) => {
+            (second_flags.wet_approx, second_flags.edges_approx) = (false, false);
+            flags.merge(&second_flags);
+            Some(second)
+        }
+        Some(Err(BrushEntryError::Damaged | BrushEntryError::UnsupportedVersion)) => {
+            flags.pairs.push(BrushImportNote::SecondBrushMissing { brush: main.brush.name.clone() });
+            None
+        }
+        Some(Err(err)) => return Err(err),
+    };
+    let (brush, recipe) = joined(main, second, assets, imported, budget, flags)?;
+    imported.pack.brushes.push((&recipe).into());
     Ok(brush)
+}
+
+fn joined(
+    mut main: ReadBrush, second: Option<ReadBrush>, assets: &Assets, imported: &mut ReadBrushes, budget: &mut BrushJobBudget, flags: &mut ProcreateNotes,
+) -> Result<(PackBrush, Recipe), BrushEntryError> {
+    let mut recipe = imported.convert(&mut main.brush, assets, budget)?;
+    recipe.info.extend(text_in(&main.original.values, "authorName").map(|author| ("author".to_owned(), author.into())));
+    let mut originals = main.pictures;
+    let second = second.map(|mut second| -> Result<_, BrushEntryError> {
+        match join_in(&main.original.values) {
+            Ok(join) => {
+                let whole = imported.convert(&mut second.brush, assets, budget)?.main;
+                let (part, left_off) = beside(&recipe.main, whole, join);
+                recipe.second = Some(part);
+                flags.second_left_off = left_off;
+                if join == Join::Wash { flags.pairs.push(BrushImportNote::SecondBrushLinearHeight); }
+                if join == Join::Normal && number_in(&main.original.values, "legacyNormalDual").is_some_and(|on| on >= 0.5) {
+                    flags.pairs.push(BrushImportNote::SecondBrushOlderNormal);
+                }
+            }
+            Err(join) => flags.pairs.push(BrushImportNote::SecondBrushUnknownJoin { brush: main.brush.name.clone(), join }),
+        }
+        originals.append(&mut second.pictures);
+        Ok(second.original)
+    }).transpose()?;
+    for picture in originals { imported.add_picture(picture); }
+    recipe.source = source("procreate", main.original, second);
+    Ok((main.brush, recipe))
 }
 
 pub fn read_procreate<R: Read + Seek>(
@@ -1127,15 +1170,12 @@ pub fn read_procreate<R: Read + Seek>(
         .unwrap_or("Imported");
 
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
-    let mut assets: BTreeMap<(BrushAssetKind, String), Vec<u8>> = BTreeMap::new();
-    let mut caches = ImageCaches::default();
+    let mut assets = Assets::new();
+    let mut imported = ReadBrushes::default();
     let mut flags = ProcreateNotes::default();
 
-    let set_plist = read_zip_member(&zip, input, "brushset.plist", MAX_SET_PLIST_BYTES, budget).map_err(|e| match e {
-        ZipReadError::MemoryBudget => BrushImportRefusal::MemoryBudget,
-        ZipReadError::Damaged => BrushImportRefusal::DamagedFile,
-    })?;
-    if let Some((_, plist_bytes)) = set_plist {
+    let set_plist = read_zip_member(&zip, input, "brushset.plist", MAX_SET_PLIST_BYTES, budget).map_err(BrushEntryError::from)?;
+    if let Some(plist_bytes) = set_plist {
         let (set_name_opt, raw_folders, plist_capped) =
             parse_brushset_plist(&plist_bytes).ok_or(BrushImportRefusal::DamagedFile)?;
         flags.truncated |= plist_capped;
@@ -1180,11 +1220,10 @@ pub fn read_procreate<R: Read + Seek>(
                 &zip,
                 input,
                 &prefix,
-                set_ref,
                 Some(&set_name),
                 source_name,
                 &mut assets,
-                &mut caches,
+                &mut imported,
                 budget,
                 cancelled,
                 &mut entry_flags,
@@ -1192,7 +1231,7 @@ pub fn read_procreate<R: Read + Seek>(
                 Ok(brush) => {
                     budget.charge_brushes(1)?;
                     flags.merge(&entry_flags);
-                    manifest.brushes.push(brush);
+                    manifest.brushes.push(PackBrush { set: set_ref, ..brush });
                 }
                 Err(BrushEntryError::MemoryBudget) => {
                     if manifest.brushes.is_empty() {
@@ -1214,38 +1253,9 @@ pub fn read_procreate<R: Read + Seek>(
         }
     } else if zip.entry_index("Brush.archive").is_some() {
         manifest.name = Some(stem.chars().take(SET_NAME_LIMIT).collect());
-        let mut entry_flags = ProcreateNotes::default();
-        match import_brush_in(
-            &zip,
-            input,
-            "",
-            None,
-            None,
-            source_name,
-            &mut assets,
-            &mut caches,
-            budget,
-            cancelled,
-            &mut entry_flags,
-        ) {
-            Ok(brush) => {
-                budget.charge_brushes(1)?;
-                flags.merge(&entry_flags);
-                manifest.brushes.push(brush);
-            }
-            Err(BrushEntryError::MemoryBudget) => {
-                return Err(BrushImportRefusal::MemoryBudget);
-            }
-            Err(BrushEntryError::TooManyAssets) => {
-                return Err(BrushImportRefusal::TooManyAssets);
-            }
-            Err(BrushEntryError::UnsupportedVersion) => {
-                return Err(BrushImportRefusal::UnsupportedVersion);
-            }
-            Err(BrushEntryError::Damaged) => {
-                return Err(BrushImportRefusal::DamagedFile);
-            }
-        }
+        let brush = import_brush_in(&zip, input, "", None, source_name, &mut assets, &mut imported, budget, cancelled, &mut flags)?;
+        budget.charge_brushes(1)?;
+        manifest.brushes.push(brush);
     } else {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
@@ -1270,8 +1280,9 @@ pub fn read_procreate<R: Read + Seek>(
     if flags.damaged_image {
         push_note(&mut notes, BrushImportNote::ProcreateDamagedImages);
     }
-    if flags.dual_brush {
-        push_note(&mut notes, BrushImportNote::ProcreateDualBrushFirstOnly);
+    notes.append(&mut flags.pairs);
+    if !flags.second_left_off.is_empty() {
+        push_note(&mut notes, BrushImportNote::SecondBrushSettingsLeftOff { settings: flags.second_left_off });
     }
     if flags.materials {
         push_note(&mut notes, BrushImportNote::ProcreateMaterialsLeftOut);
@@ -1291,9 +1302,5 @@ pub fn read_procreate<R: Read + Seek>(
         push_note(&mut notes, BrushImportNote::ProcreateBrushLimit { limit: MAX_BRUSHES_PER_FILE });
     }
 
-    finalize_pack(&mut manifest, &assets);
-    let required = manifest.required_assets();
-    assets.retain(|k, _| required.contains(k));
-    manifest.validate().map_err(manifest_refusal)?;
-    Ok(ReadBrushArchive { manifest, assets, notes })
+    finish_import(manifest, assets, notes, imported)
 }
