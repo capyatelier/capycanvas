@@ -211,12 +211,12 @@ unsafe extern "system" fn replay_touch(code: i32, w: WPARAM, l: LPARAM) -> LRESU
             let state = unsafe { GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA) } as *const RefCell<ShellState>;
             if let Some(cell) = unsafe { state.as_ref() } && let Ok(mut state) = cell.try_borrow_mut() {
                 let ratio = (unsafe { GetDpiForWindow(msg.hwnd) }) as f32 / 192.;
-                for &(message, wparam, flags, pixel, ticks, _, _) in contact.messages {
+                for (frame, &(message, wparam, flags, pixel, ticks, _, _)) in contact.messages.iter().enumerate() {
                     let [x,y] = pixel.map(|p| (p as f32 * ratio).round() as i32);
                     let mut point = POINT { x, y };
                     if unsafe { ClientToScreen(msg.hwnd, &mut point) }.as_bool() {
                         let id = pointer_id_from_wparam(WPARAM(wparam));
-                        let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id,
+                        let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, frameId: frame as u32,
                             pointerFlags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS(flags),
                             ptPixelLocation: point, PerformanceCount: ticks, ..Default::default() };
                         state.route_touch_frame(message, id, &[info]);
@@ -383,8 +383,9 @@ fn right_clicking_the_empty_header_opens_the_window_menu() {
 
 #[test]
 fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_screen_until_release() {
+    static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     fn touch(cell: &RefCell<ShellState>, hwnd: HWND, message: u32, id: u32, point: POINT, flags: u32) {
-        let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, ptPixelLocation: point,
+        let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, frameId: FRAME.fetch_add(1, Ordering::Relaxed), ptPixelLocation: point,
             pointerFlags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS(flags), ..Default::default() };
         let outcome = {
             let mut state = cell.borrow_mut();
@@ -494,10 +495,12 @@ fn a_pen_leaving_range_leaves_the_mouse_there_without_showing_it_until_it_moves(
 }
 
 #[test]
-fn the_default_window_fits_and_restore_moves_a_stale_normal_rect_onto_the_work_area() {
+fn an_oversized_window_opens_maximized_and_restores_onto_the_work_area() {
     let window = NativeWindow::with_size("ctk.test.restore-stale-normal", [4000, 3000]);
     let hwnd = window.hwnd();
     let (work, _) = monitor_areas(hwnd).unwrap();
+    assert!(unsafe { IsZoomed(hwnd) }.as_bool(), "a window as large as the display opens maximized");
+    window.message(WM_SYSCOMMAND, SC_RESTORE as usize, 0);
     let mut outer = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();
     assert_eq!(fit_to_work_area(rect_edges(outer), work), rect_edges(outer), "the default frame starts inside the work area");
