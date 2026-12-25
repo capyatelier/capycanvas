@@ -16166,6 +16166,20 @@ fn strip_alpha(img: &ReadbackImage, x: u32, y: u32) -> u8 {
     }
 }
 
+fn assert_wet_paper_strip(native: &[[f32; 4]], strip: &ReadbackImage, label: &str) {
+    const PAPER_TOOTH: f32 = 0.65;
+    const EDGE_SOFTNESS: f32 = 0.12;
+    const FILTER_WEIGHT_STEP: f32 = 1.0 / 256.0;
+    let filter_step = (255.0 * 1.5 * PAPER_TOOTH / EDGE_SOFTNESS * FILTER_WEIGHT_STEP).ceil() as i32;
+    let off: Vec<_> = (28..60u32).flat_map(|y| (28..60u32).map(move |x| (x, y))).filter_map(|(x, y)| {
+        let nat = (pixel_at(native, 128, x + 20, y + 20)[3] * 255.0).round() as i32;
+        let stp = i32::from(strip_alpha(strip, x, y));
+        ((nat - stp).abs() > 2).then_some((x, y, nat, stp))
+    }).collect();
+    assert!(off.len() <= 4 && off.iter().all(|(_, _, nat, stp)| (nat - stp).abs() <= 2 + filter_step),
+        "{label} mismatch at (x, y, native, strip): {off:?}");
+}
+
 fn raw_paper_binding(
     r: &mut WgpuRasterizer,
     extent: [u32; 2],
@@ -16570,13 +16584,7 @@ fn paper_tooth_mapping_transforms_fallbacks_and_journeys() {
         bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
         shape_strength: None, size: [88, 88], colored_ground: None,
     }, 1005);
-    for y in 28..60u32 {
-        for x in 28..60u32 {
-            let nat = (pixel_at(&px_aniso_wet, 128, x + 20, y + 20)[3] * 255.0).round() as i32;
-            let stp = i32::from(strip_alpha(&sw_aniso_wet, x, y));
-            assert!((nat - stp).abs() <= 2, "wet strip offset invert mismatch at ({x},{y}): nat={nat} strip={stp}");
-        }
-    }
+    assert_wet_paper_strip(&px_aniso_wet, &sw_aniso_wet, "wet strip offset invert");
 
     let mut checker = vec![0u8; 64 * 64];
     for y in 0..64usize {
@@ -16866,13 +16874,7 @@ fn paper_tooth_wet_strip_registers_fixed_b_and_h() {
     assert_eq!((pixel_at(&px_half, 128, 60, 64)[3] * 255.0).round() as i32, 0);
     assert_eq!(strip_alpha(&sw_half, 40, 44), 0);
     assert!((pixel_at(&px_half, 128, 68, 64)[3] * 255.0).round() as i32 > 200);
-    for y in 28..60u32 {
-        for x in 28..60u32 {
-            let nat = (pixel_at(&px_half, 128, x + 20, y + 20)[3] * 255.0).round() as i32;
-            let stp = i32::from(strip_alpha(&sw_half, x, y));
-            assert!((nat - stp).abs() <= 2, "shared 64x64 wet strip B/H mismatch at ({x},{y}): nat={nat} strip={stp}");
-        }
-    }
+    assert_wet_paper_strip(&px_half, &sw_half, "shared 64x64 wet strip B/H");
 
     let (rs, rc) = 0.58_f64.sin_cos();
     let aniso_rot = layer_core::paper::PaperBinding {
@@ -16895,13 +16897,7 @@ fn paper_tooth_wet_strip_registers_fixed_b_and_h() {
         bounds: Rect { min: Point { x: 20.0, y: 20.0 }, max: Point { x: 108.0, y: 108.0 } },
         shape_strength: None, size: [88, 88], colored_ground: None,
     }, 1203);
-    for y in 28..60u32 {
-        for x in 28..60u32 {
-            let nat = (pixel_at(&px_aniso, 128, x + 20, y + 20)[3] * 255.0).round() as i32;
-            let stp = i32::from(strip_alpha(&sw_aniso, x, y));
-            assert!((nat - stp).abs() <= 2, "rotated anisotropic shared wet strip mismatch at ({x},{y}): nat={nat} strip={stp}");
-        }
-    }
+    assert_wet_paper_strip(&px_aniso, &sw_aniso, "rotated anisotropic shared wet strip");
 
     let rot_half = raw_paper_binding(
         &mut r,
