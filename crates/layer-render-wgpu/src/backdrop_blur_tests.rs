@@ -2787,3 +2787,17 @@ fn a_planned_blur_never_keeps_an_area_whose_canvas_changed() {
         }
     }
 }
+
+#[test]
+fn a_planned_blur_lists_each_glass_area_once_while_the_canvas_keeps_changing() {
+    let extent = [160u32, 160];
+    let panel = PixelRect::new(20, 20, 140, 140);
+    let glass = [panel, PixelRect::new(30, 30, 80, 44), panel];
+    let mut planner = BlurPlanner::new();
+    planner.plan(extent, 6, layer_core::Affine::IDENTITY, false, false, false, false, false, None, &glass);
+    for frame in 0..12 {
+        let plan = planner.plan(extent, 6, layer_core::Affine::IDENTITY, false, false, false, false, false, Some(&[PixelRect::full(extent)]), &glass);
+        assert_eq!((plan.cached.len(), plan.fresh.len()), (glass.len(), 0), "frame {frame}");
+        assert_eq!(planner.valid, [panel], "frame {frame}");
+    }
+}

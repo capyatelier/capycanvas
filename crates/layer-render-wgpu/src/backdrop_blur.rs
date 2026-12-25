@@ -813,15 +813,12 @@ impl BlurPlanner {
         self.moving = moved && damage.is_none();
         let old = if damage.is_some() && !(axes_changed && cached_surround) { std::mem::take(&mut self.valid) } else { Vec::new() };
         let mut changed: Vec<PixelRect> = damage.into_iter().flatten().map(|d| d.expand(reach, extent)).collect();
-        let mut valid = Vec::with_capacity(old.len());
-        for v in &old {
-            if changed.iter().any(|d| !d.intersect(*v).is_empty()) {
-                valid.extend(bounds.iter().filter(|b| contains(*v, **b)).copied());
-            } else {
-                valid.push(*v);
-            }
+        let (cached, fresh): (Vec<PixelRect>, Vec<PixelRect>) = bounds.iter().partition(|b| old.iter().any(|v| contains(*v, **b)));
+        let mut valid = old;
+        valid.retain(|v| !changed.iter().any(|d| !d.intersect(*v).is_empty()));
+        for b in &cached {
+            if !valid.iter().any(|v| contains(*v, *b)) { valid.push(*b); }
         }
-        let (cached, fresh): (Vec<PixelRect>, Vec<PixelRect>) = bounds.iter().partition(|b| valid.iter().any(|v| contains(*v, **b)));
         changed.retain(|d| cached.iter().any(|b| !d.intersect(*b).is_empty()));
         let affected: Vec<PixelRect> = changed
             .iter()
@@ -830,7 +827,6 @@ impl BlurPlanner {
             .collect();
         let whole = Self::work_for(extent, &fresh, reach + slack);
         valid.extend(whole.iter().map(|w| Self::interior(extent, reach, *w)).filter(|v| !v.is_empty()));
-        valid.dedup();
         self.valid = valid;
         let work: Vec<PixelRect> = whole.into_iter().chain(Self::work_for(extent, &affected, reach)).collect();
         BlurPlan {
