@@ -345,6 +345,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
     DabStyle {
         second_tip: None,
         second_color: [0.; 3],
+        random_turn: brush.random_tip_turn(),
         diameter: brush.diameter,
         spacing: brush.spacing,
         opacity: brush.opacity,

@@ -67,7 +67,9 @@ color output   = premultiplied source-over(destination, paint color, source alph
 Transparent premultiplied source pixels do not contain a meaningful straight
 RGB value.
 
-A mixing stamp carries a 64×64 load of picked-up and fresh paint. Color pickup
+A mixing stamp carries a 64×64 load of picked-up and fresh paint. The load turns
+with the tip but not with its random turns or flips, so paint stays on the side
+of the stroke it came from. Color pickup
 is the share of it kept over each 0.4 diameters travelled; blenders that lay no
 color of their own can show the same value as Persistence, the diameters after
 which half is left. Transparency sets the alpha it deposits: Fill only raises

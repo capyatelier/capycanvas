@@ -4,6 +4,7 @@ struct WetPickupDab {
     fg_hold: vec4<f32>,
     tip_fade: vec4<f32>,
     evened: vec4<f32>,
+    load_pose: vec4<f32>,
 }
 
 struct WetPickupUniform {
@@ -64,11 +65,17 @@ struct Donor {
     found: bool,
 }
 
+fn turned(turn: vec2<f32>, v: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(turn.x * v.x - turn.y * v.y, turn.y * v.x + turn.x * v.y);
+}
+
+fn tip_local(dab: WetPickupDab, offset: vec2<f32>) -> vec2<f32> {
+    return turned(vec2<f32>(1.0, -1.0) * dab.rot_fresh_kept.xy, offset) / dab.center_radii.zw;
+}
+
 fn tip_contact(dab: WetPickupDab, offset: vec2<f32>, no_aa: bool) -> f32 {
-    let rot = dab.rot_fresh_kept.xy;
-    let u = vec2<f32>(rot.x * offset.x + rot.y * offset.y, rot.x * offset.y - rot.y * offset.x) / dab.center_radii.zw;
     let tilt = clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0);
-    return eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt;
+    return eval_tip(tip_local(dab, offset), dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt;
 }
 
 fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool) -> Donor {
@@ -110,17 +117,14 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     for (var d = 0u; d < count; d += 1u) {
         let dab = pickup.dabs[d];
-        let local = u * dab.center_radii.zw;
-        let rot = dab.rot_fresh_kept.xy;
-        let offset = vec2<f32>(rot.x * local.x - rot.y * local.y, rot.y * local.x + rot.x * local.y);
+        let offset = turned(dab.load_pose.xy, u * dab.load_pose.zw);
         let world = dab.center_radii.xy + offset;
         let feeding = dab.rot_fresh_kept.z > 0.0;
         var fg = dab.fg_hold.rgb;
         if TWO_COLOR && feeding {
-            fg = two_color_load(fg, u, mix_space);
+            fg = two_color_load(fg, tip_local(dab, offset), mix_space);
         }
-        let tilt = clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0);
-        let contact = eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt * brush_selection_at(world);
+        let contact = tip_contact(dab, offset, no_aa) * brush_selection_at(world);
         var donor = Donor(vec4<f32>(0.0), false);
         if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa); }
         let under = donor.paint;
@@ -205,7 +209,8 @@ fn mean_paint(sum: LoadSum) -> Blurred {
 }
 
 fn blur_axis(id: vec3<u32>, horiz: bool) -> Blurred {
-    let sigma = max(pickup.wet_params.x, 0.25);
+    let shares = pickup.dabs[id.z].evened.zw;
+    let sigma = max(pickup.wet_params.x * select(shares.y, shares.x, horiz), 0.25);
     let rad = min(10, max(1, i32(ceil(sigma * 2.2))));
     let inv2s2 = 0.5 / (sigma * sigma);
     let src_slot = select(id.z + 4u, id.z, horiz);
@@ -230,7 +235,9 @@ fn tap_tip(slot: u32, tap: u32) -> LoadSum {
     let no_aa = (pickup.extent_count_flags.w & 512u) != 0u;
     let turn = f32(tap) * GOLDEN_ANGLE;
     let u = vec2<f32>(cos(turn), sin(turn)) * sqrt((f32(tap) + 0.5) / f32(TIP_TAPS));
-    let texel = vec2<u32>((u * 0.5 + vec2<f32>(0.5)) * 64.0);
+    let offset = turned(dab.rot_fresh_kept.xy, u * dab.center_radii.zw);
+    let load = turned(vec2<f32>(1.0, -1.0) * dab.load_pose.xy, offset) / dab.load_pose.zw;
+    let texel = vec2<u32>((load * 0.5 + vec2<f32>(0.5)) * 64.0);
     let raw = load_raw(slot, texel.x, texel.y);
     var sum = LoadSum();
     add_paint(&sum, unpack_res(raw), select(0.0, eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa), res_held(raw)));

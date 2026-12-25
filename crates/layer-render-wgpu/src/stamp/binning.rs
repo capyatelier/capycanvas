@@ -142,6 +142,7 @@ pub(crate) struct WetPickupDab {
     pub fg_hold: [f32; 4],
     pub tip_fade: [f32; 4],
     pub evened: [f32; 4],
+    pub load_pose: [f32; 4],
 }
 
 #[repr(C)]
@@ -160,11 +161,12 @@ pub(crate) struct WetPlot {
     pub dab: CompactDab,
     pub extra: DabExtra,
     pub fresh: [f32; 4],
+    pub load_axes: [f32; 4],
 }
 
 impl WetPlot {
     pub(crate) const EMPTY: Self = Self {
-        dab: CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }, extra: DabExtra::EMPTY, fresh: [0.0; 4],
+        dab: CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }, extra: DabExtra::EMPTY, fresh: [0.0; 4], load_axes: [0.0; 4],
     };
 }
 

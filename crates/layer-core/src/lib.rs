@@ -1876,6 +1876,13 @@ impl BrushSnapshot {
         self.is_stamp() && self.wet_mix.is_active()
     }
 
+    pub fn random_tip_turn(&self) -> f32 {
+        if self.all_rules().any(|rule| rule.target == BrushTarget::Rotation && rule.sensors().any(|sensor| sensor == BrushSensor::Random)) {
+            return std::f32::consts::PI;
+        }
+        self.shape.rotation_jitter.abs() * std::f32::consts::TAU
+    }
+
     pub fn uses_second_color(&self) -> bool {
         if matches!(self.execution, BrushExecution::Smudge | BrushExecution::Liquify)
             || self.execution.retouches()

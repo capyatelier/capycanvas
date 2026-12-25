@@ -128,7 +128,7 @@ fn make_dab(center: [f32; 2], radius: f32, color: [f32; 4], flow: f32, hardness:
         center: Point { x: center[0], y: center[1] },
         radii: [radius, radius],
         rotation: [1.0, 0.0],
-        dilution: 0.0, motion: [0.0; 2],
+        dilution: 0.0, motion: [1.0, 0.0],
         color_rgba_linear: color,
         flow,
         hardness,
@@ -149,6 +149,7 @@ fn stamp_style(
     DabStyle {
         second_tip: None,
         second_color: [0.; 3],
+        random_turn: 0.,
         grain_seed: None,
         mode: DabMode::Paint,
         execution: layer_core::BrushExecution::Dry,
@@ -10173,6 +10174,55 @@ fn wet_stamp_drags_canvas_color_by_distance_not_dab_spacing() {
 }
 
 #[test]
+fn picked_up_paint_keeps_to_its_side_while_the_tip_turns_and_flips() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushMapping, BrushSensor, BrushTarget, BrushWetMix};
+    use DefaultBrushPreset::{AcrylicRound, AllaPrima, BristleDab, CoffeeGouacheWash, Paintbrush, Scrub, TeaGouacheWash};
+    let extent = [320u32, 160u32];
+    let mut doc = paint_document(extent, "sided-load");
+    let halves = rgba8_source(extent, |_, y| if y < 80 { [0, 255, 255, 255] } else { [255, 255, 0, 255] });
+    paint_mut(&mut doc).base = Some(PaintBase::new(halves.into()));
+    let tid = target(&doc);
+    let mut random_angle = default_brush(Paintbrush);
+    random_angle.aspect = 0.5;
+    random_angle.grain = None;
+    random_angle.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.9, ..Default::default() };
+    random_angle.mappings = Arc::from([BrushMapping {
+        sensor: BrushSensor::Random,
+        target: BrushTarget::Rotation,
+        combine: layer_core::BrushCombine::Add,
+        output_scale: std::f32::consts::TAU,
+        output_bias: 0.0,
+        ..BrushMapping::pressure_size()
+    }]);
+    let stock = [Scrub, AcrylicRound, AllaPrima, TeaGouacheWash, CoffeeGouacheWash, BristleDab].map(|preset| (format!("{preset:?}"), default_brush(preset)));
+    for (name, mut brush) in stock.into_iter().chain([("Random angle".to_owned(), random_angle)]) {
+        brush.diameter = 64.0;
+        brush.color_rgba_linear = [0.0, 1.0, 1.0, 1.0];
+        let dabs = wet_stroke_dabs(&brush, tid, 40.0, 280.0, 80.0);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, DabStyle::for_brush(&brush, StrokeTool::Brush), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let pixels = canonical_pixels(&mut r);
+        let mean = |channel: usize, rows: std::ops::Range<usize>| {
+            let count = (rows.len() * 140) as f32;
+            rows.flat_map(|y| (120..260).map(move |x| y * extent[0] as usize + x)).map(|i| pixels[i][channel]).sum::<f32>() / count
+        };
+        let (clean, yellow, blue) = (mean(2, 54..68), mean(0, 84..94), mean(2, 84..94));
+        assert!(clean > 0.96, "{name} carries yellow to the side that never touched it: {clean} of the blue is left");
+        assert!(yellow < 0.9 && blue < 0.9, "{name} mixes where it does touch: {yellow} yellow, {blue} blue");
+    }
+}
+
+#[test]
 fn an_averaged_wet_load_evens_out_by_distance_not_dab_spacing() {
     use layer_core::authored::PaintBase;
     use layer_core::color::source::rgba8_source;
@@ -11003,7 +11053,7 @@ fn a_two_colour_wet_load_lays_its_second_colour_where_the_tip_image_says_and_tur
         brush.color_dynamics.secondary_color_rgba_linear = [0.0, 0.0, 1.0, 1.0];
         let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
         let mut dab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
-        dab.rotation = rotation;
+        (dab.rotation, dab.motion) = (rotation, rotation);
         dab.contact = [1.0, 0.0, 0.0, 1.0];
         dab.material = [0.0, 1.0, 1.0, 0.0];
         submit_settled(

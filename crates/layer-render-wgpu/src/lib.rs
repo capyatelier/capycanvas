@@ -7204,6 +7204,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
         DabStyle {
             second_tip: None,
             second_color: [0.; 3],
+            random_turn: 0.,
             grain_seed: None,
             diameter: 48.,
             spacing: 0.12,

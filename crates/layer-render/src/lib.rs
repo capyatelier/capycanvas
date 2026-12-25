@@ -181,7 +181,9 @@ pub struct Dab {
     pub radii: [f32; 2],
     /// Precomputed `(cos(angle), sin(angle))` for direct vertex expansion.
     pub rotation: [f32; 2],
-    /// Document-space movement since the preceding primary contact.
+    /// Document-space movement since the preceding primary contact. A stamp that
+    /// mixes paint instead carries `(cos, sin)` of its tip angle without random
+    /// turns, the frame its picked-up paint is held in.
     pub motion: [f32; 2],
     /// Resolved straight linear document RGB; alpha includes contact modulation.
     /// RGB coordinates use `CanvasRenderer::document_color().space`.
@@ -384,6 +386,7 @@ pub struct DabStyle {
     pub tip_bounds: std::sync::Arc<[TipBounds]>,
     pub watercolor_tip: layer_core::WatercolorTip,
     pub follow_direction: f32,
+    pub random_turn: f32,
     pub mode: DabMode,
     pub execution: BrushExecution,
     pub grain: Option<BrushGrain>,
@@ -542,6 +545,7 @@ impl DabStyle {
             tip_bounds: Default::default(),
             watercolor_tip: brush.shape.watercolor_tip,
             follow_direction: brush.shape.follow_direction,
+            random_turn: brush.random_tip_turn(),
             mode: match tool {
                 layer_core::StrokeTool::Brush => DabMode::Paint,
                 layer_core::StrokeTool::Eraser => DabMode::Erase,
@@ -751,9 +755,11 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                 };
                 let mut prev = prev;
                 if dab.reloads_paint() {
-                    prev.rotation = dab.rotation;
+                    (prev.rotation, prev.motion) = (dab.rotation, dab.motion);
                     prev.previous_contact[2] = dab.previous_contact[2];
                 }
+                let heading = |dab: &Dab| dab.motion[1].atan2(dab.motion[0]);
+                let turned = layer_core::wrapped_angle_delta(heading(&prev), heading(&dab));
                 for step in 1..=n {
                     let t = step as f32 / n as f32;
                     let lerp = |a: f32, b: f32| a + (b - a) * t;
@@ -768,6 +774,8 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                     };
                     interp.radii = [lerp(prev.radii[0], dab.radii[0]), lerp(prev.radii[1], dab.radii[1])];
                     interp.rotation = [rx / rl, ry / rl];
+                    let (sin, cos) = turned.mul_add(t, heading(&prev)).sin_cos();
+                    interp.motion = [cos, sin];
                     interp.color_rgba_linear =
                         std::array::from_fn(|i| lerp(prev.color_rgba_linear[i], dab.color_rgba_linear[i]));
                     interp.flow = scale_f(lerp(prev.flow, dab.flow));

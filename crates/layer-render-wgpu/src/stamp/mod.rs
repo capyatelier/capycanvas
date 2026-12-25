@@ -1136,24 +1136,31 @@ fn prepare_wet_microbatch(
                 unevened = wet_unevened(unevened, style.wet_mix.average, travelled);
                 let rounding_phase = if style.wet_mix.average > 0.0 { (cursor.exchanged as f32 * 0.618_034).fract() } else { 0.0 };
                 *cursor = WetCursor { exchanged: cursor.exchanged.wrapping_add(1), distance: dab.contact[2] };
-                let step = (factors, [1.0 - unevened, rounding_phase, 0.0, 0.0]);
+                let step = (factors, [1.0 - unevened, rounding_phase]);
                 exchange = Some((contact, step));
                 step
             }
         };
         let [r, g, b, _] = dab.color_rgba_linear;
+        let [x, y] = radii.map(f32::abs);
+        let sway = style.random_turn.min(std::f32::consts::FRAC_PI_2).sin();
+        let [rx, ry] = [x + y * sway, y + x * sway].map(|reach| reach.min(x.hypot(y)));
+        let side = if style.mirrors(source as usize) { -ry } else { ry };
+        let [cos, sin] = dab.motion;
         let slot = copy as u32 * WET_LOAD_SLOTS + pickups[copy].len() as u32;
         plots.push(WetPlot {
             dab: CompactDab { ay_packed: [encoded.ay_packed[0], encoded.ay_packed[1], slot, contact as u32], ..*encoded },
             extra: *extra,
             fresh: [r, g, b, factors.empty_alpha],
+            load_axes: [cos / rx, sin / rx, -sin / side, cos / side],
         });
         pickups[copy].push(WetPickupDab {
             center_radii: [dab.center.x, dab.center.y, radii[0], radii[1]],
             rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, if reloads { -1.0 - factors.kept } else { factors.kept }],
             fg_hold: [r, g, b, factors.hold],
             tip_fade: [extra.params[0], extra.params[1], extra.fade_grain_lod[0], extra.fade_grain_lod[1]],
-            evened,
+            evened: [evened[0], evened[1], x / rx, y / ry],
+            load_pose: [cos, sin, rx, side],
         });
     }
     if plots.is_empty() { return None; }

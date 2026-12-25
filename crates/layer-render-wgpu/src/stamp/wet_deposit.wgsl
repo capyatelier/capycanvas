@@ -2,6 +2,7 @@ struct WetPlot {
     dab: CompactDab,
     extra: DabExtra,
     fresh: vec4<f32>,
+    load_axes: vec4<f32>,
 }
 
 const WET_PLOTS: u32 = 32u;
@@ -215,7 +216,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let stepped = wet_step(h, laid.strength, wet_dabs.plots[plot_idx].extra.color.w, laid.top, flags);
             let sa = stepped.y;
             if sa <= 0.0 { continue; }
-            let held = sample_reservoir(select(plot_idx, wet_dabs.plots[plot_idx].dab.ay_packed.z, WET_COPIES), laid.loc);
+            let away = world - wet_dabs.plots[plot_idx].dab.c_ax.xy;
+            let load_axes = wet_dabs.plots[plot_idx].load_axes;
+            let held = sample_reservoir(select(plot_idx, wet_dabs.plots[plot_idx].dab.ay_packed.z, WET_COPIES),
+                vec2<f32>(dot(away, load_axes.xy), dot(away, load_axes.zw)));
             var fresh = wet_dabs.plots[plot_idx].fresh;
             if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
             let mix_space = frame.blend_params.w & 0xffu;

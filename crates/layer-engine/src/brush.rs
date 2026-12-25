@@ -86,6 +86,7 @@ struct Registers {
     spacing: f32,
     aspect: f32,
     rotation: f32,
+    steady_rotation: f32,
     scatter_along: f32,
     scatter_across: f32,
     hue: f32,
@@ -734,8 +735,8 @@ impl DabGenerator {
             .map_or(0.0, |g| g.rotate_with_stroke * (wrap_pi(q + fg.eff * dir) - wrap_pi(q + fg.eff * fg.rest)));
         for mut d in fg.dabs.iter().copied() {
             if fg.eff != 0.0 {
-                let [c, s] = d.rotation;
-                d.rotation = [c * dc - s * ds, s * dc + c * ds];
+                let turned = |[c, s]: [f32; 2]| [c * dc - s * ds, s * dc + c * ds];
+                (d.rotation, d.motion) = (turned(d.rotation), turned(d.motion));
                 if d.previous_contact[3] > 0.0 { d.previous_contact[2] += dg; }
             }
             include_dab(damage, d);
@@ -1946,7 +1947,7 @@ impl DabGenerator {
 
     fn rule_inputs(&self, point: DynamicPoint, brush: &BrushSnapshot, variant: u32, dab_index: u32) -> RuleInputs<'_> {
         let lean = point.point.tilt[0].hypot(point.point.tilt[1]);
-        RuleInputs { stroke: self, point, lean, variant, dab_index, diameters: self.diameters(brush) }
+        RuleInputs { stroke: self, point, lean, variant, dab_index, diameters: self.diameters(brush), steady: false }
     }
 
     fn mapped_values(&self, inputs: &RuleInputs<'_>, brush: &BrushSnapshot, transfer: Option<Transfer>) -> Registers {
@@ -1958,6 +1959,7 @@ impl DabGenerator {
             spacing: brush.spacing,
             aspect: brush.aspect,
             rotation: brush.angle_radians,
+            steady_rotation: brush.angle_radians,
             scatter_along: 0.0,
             scatter_across: 0.0,
             hue: 0.0,
@@ -2047,6 +2049,7 @@ impl DabGenerator {
         let (diameter, mut radii) = (geom.diameter, geom.radii);
         let center = Point { x: point.position().x + geom.offset[0], y: point.position().y + geom.offset[1] };
         let mut grain_turn = 0.0;
+        let mut random_turn = 0.0;
         let mut rotation = if brush.shape.angle_law == layer_core::AngleLaw::Simultaneous {
             let pen_rot = brush.shape.follow_tilt > 0.5 && ctx.is_pen;
             let eff_follow = if pen_rot { 0.0 } else { brush.shape.follow_direction };
@@ -2065,6 +2068,7 @@ impl DabGenerator {
                 - if pen_rot { std::f32::consts::PI } else { 0.0 };
             turned + own
         } else {
+            random_turn = finite_or(values.rotation - values.steady_rotation, 0.0);
             finite_or(values.rotation, brush.angle_radians)
                 + direction * brush.shape.follow_direction
                 + tilt_direction * brush.shape.follow_tilt
@@ -2084,16 +2088,20 @@ impl DabGenerator {
         let (rotation_sin, rotation_cos) = rotation.sin_cos();
         let liquify = brush.execution == layer_core::BrushExecution::Liquify;
         if liquify { radii = radii.map(|radius| radius.max(1.)); }
-        let motion = evaluation.last.map_or([0.0; 2], |last| {
+        let travel = evaluation.last.map_or([0.0; 2], |last| {
             [point.position().x - last.position().x, point.position().y - last.position().y]
         });
+        let motion = if brush.mixes_stamp_paint() {
+            let (sin, cos) = (rotation - random_turn).sin_cos();
+            [cos, sin]
+        } else { travel };
         let elapsed_dt = evaluation.last.map_or(0.0, |last| {
             point.point.elapsed_micros.saturating_sub(last.point.elapsed_micros) as f32 * 1e-6
         });
         let prev_pressure = evaluation.last.map_or(point.point.pressure, |last| last.point.pressure);
-        if motion[0].hypot(motion[1]) > 0. {
-            let length = motion[0].hypot(motion[1]);
-            evaluation.edge_normal = [-motion[1] / length, motion[0] / length];
+        if travel[0].hypot(travel[1]) > 0. {
+            let length = travel[0].hypot(travel[1]);
+            evaluation.edge_normal = [-travel[1] / length, travel[0] / length];
         }
         evaluation.last = Some(point);
         let paint_left = (-brush.wet_mix.charge_depletion * point.stroke_distance / scaled_diameter).exp();
@@ -2381,7 +2389,8 @@ impl DabGenerator {
         let (inputs, mut values) = (self.rule_inputs(evaluated.pose, brush, variant, evaluated.index), evaluated.values);
         inputs.apply(brush, rules, &mut values, None);
         let mut printed = self.resolved(&mut Evaluation::default(), RuleInputs { variant: evaluated.variant, ..inputs }, brush, &values, transfer, None);
-        (printed.values.opacity, printed.dab.motion) = (evaluated.values.opacity, evaluated.dab.motion);
+        printed.values.opacity = evaluated.values.opacity;
+        if !brush.mixes_stamp_paint() { printed.dab.motion = evaluated.dab.motion; }
         Some(printed)
     }
 
@@ -2985,6 +2994,7 @@ struct RuleInputs<'a> {
     variant: u32,
     dab_index: u32,
     diameters: (f32, f32),
+    steady: bool,
 }
 
 impl RuleInputs<'_> {
@@ -2995,13 +3005,20 @@ impl RuleInputs<'_> {
             let target = first.target;
             if done & (1 << target as u32) != 0 { continue; }
             done |= 1 << target as u32;
-            let slot = values.at(target);
-            let mut sum = RuleSum::new(target, *slot);
-            for (index, mapping) in rules.iter().enumerate().skip(start).filter(|(_, mapping)| mapping.target == target) {
-                self.take(&mut sum, brush, index, mapping, transfer);
+            if target == BrushTarget::Rotation && brush.mixes_stamp_paint() {
+                RuleInputs { steady: true, ..*self }.total(brush, rules, start, target, &mut values.steady_rotation, transfer);
             }
-            *slot = sum.total();
+            self.total(brush, rules, start, target, values.at(target), transfer);
         }
+    }
+
+    #[inline(always)]
+    fn total(&self, brush: &BrushSnapshot, rules: &[BrushMapping], start: usize, target: BrushTarget, slot: &mut f32, transfer: Option<Transfer>) {
+        let mut sum = RuleSum::new(target, *slot);
+        for (index, mapping) in rules.iter().enumerate().skip(start).filter(|(_, mapping)| mapping.target == target) {
+            self.take(&mut sum, brush, index, mapping, transfer);
+        }
+        *slot = sum.total();
     }
 
     #[inline(always)]
@@ -3047,6 +3064,7 @@ impl RuleInputs<'_> {
             BrushSensor::Twist => (point.point.twist / std::f32::consts::TAU).rem_euclid(1.0),
             BrushSensor::StrokeDistance => point.stroke_distance,
             BrushSensor::StrokeTime => point.point.elapsed_micros as f32 / 1_000_000.0,
+            BrushSensor::Random if self.steady => 0.5,
             BrushSensor::Random => hash_to_unit(self.variant ^ salt),
             BrushSensor::FadeSteps if brush.path.fade_steps == 0 => 0.0,
             BrushSensor::FadeSteps => self.dab_index as f32 / brush.path.fade_steps as f32,
@@ -4632,6 +4650,47 @@ mod tests {
             }
         }
         assert!(turning > 0);
+    }
+
+    #[test]
+    fn a_mixing_stamp_carries_its_angle_without_the_random_turns() {
+        use layer_core::{AngleLaw, BrushMapping, BrushTipImage, DefaultBrushPreset::{AcrylicRound, BristleDab, Scrub}, InputFilter};
+        let stroke = |brush: &BrushSnapshot| {
+            let points: Vec<_> = (0..=60u32).map(|i| {
+                let t = i as f32 / 60.0;
+                crate::test_support::point(100.0 + 200.0 * t, 100.0 + 60.0 * (t * 5.0_f32).sin(), 0.8, i * 4_000)
+            }).collect();
+            let mut stroke = layer_core::Stroke::new(StrokeId(97), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                layer_core::StrokeTool::Brush, brush.clone(), points).unwrap();
+            stroke.pen_up = true;
+            let mut dabs = Vec::new();
+            DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+            dabs
+        };
+        let random = |output_scale: f32, output_bias: f32| BrushMapping {
+            sensor: BrushSensor::Random, target: BrushTarget::Rotation, combine: layer_core::BrushCombine::Add, output_scale, output_bias,
+            ..BrushMapping::pressure_size()
+        };
+        let mut mapped = layer_core::default_brush(Scrub);
+        (mapped.shape.rotation_jitter, mapped.mappings) = (0.0, std::sync::Arc::from([random(4.0, 0.3)]));
+        let mut simultaneous = layer_core::default_brush(BristleDab);
+        (simultaneous.shape.angle_law, simultaneous.shape.follow_direction) = (AngleLaw::Simultaneous, 1.0);
+        simultaneous.stabilization.filter = InputFilter::Ordered;
+        let mut imaged = layer_core::default_brush(AcrylicRound);
+        (imaged.shape.rotation_jitter, imaged.mappings) = (0.0, std::sync::Arc::from([random(4.0, 0.3)]));
+        imaged.tip_images = imaged.tip.assets().iter().map(|_| BrushTipImage { when: Vec::new(), weight: 1.0, rules: imaged.mappings.clone() }).collect();
+        for varied in [layer_core::default_brush(Scrub), layer_core::default_brush(BristleDab), mapped, simultaneous, imaged] {
+            let mut steady = varied.clone();
+            (steady.shape.rotation_jitter, steady.shape.flip_x_probability, steady.shape.flip_y_probability) = (0.0, 0.0, 0.0);
+            if !steady.mappings.is_empty() && varied.shape.rotation_jitter == 0.0 { steady.mappings = std::sync::Arc::from([random(0.0, 2.3)]); }
+            steady.tip_images = steady.tip_images.iter().map(|image| BrushTipImage { rules: std::sync::Arc::from([random(0.0, 2.3)]), ..image.clone() }).collect();
+            let (varied, steady) = (stroke(&varied), stroke(&steady));
+            assert_eq!(varied.len(), steady.len());
+            assert!(varied.iter().any(|dab| dab.rotation[0] * dab.motion[0] + dab.rotation[1] * dab.motion[1] < 0.9), "the tip itself still turns at random");
+            for (dab, steady) in varied.iter().zip(&steady) {
+                assert!((0..2).all(|axis| (dab.motion[axis] - steady.rotation[axis]).abs() < 1e-3), "{:?} against {:?}", dab.motion, steady.rotation);
+            }
+        }
     }
 
     #[test]
