@@ -160,3 +160,31 @@ fn eval_cubic_anchors(anchors: vec4<f32>, r: f32) -> f32 {
     let l3 = u * (u - 1.0) * (u - 2.0) * (1.0 / 6.0);
     return clamp(dot(anchors, vec4<f32>(l0, l1, l2, l3)), 0.0, 1.0);
 }
+
+fn enough_paint(laid: f32) -> f32 { return min(laid / 0.015686275, 1.0); }
+
+fn apply_alpha_threshold(a: f32, thresh: f32, no_aa: bool) -> f32 {
+    let clamped = clamp(a, 0.0, 1.0);
+    if thresh <= 0.0 {
+        return clamped;
+    }
+    if no_aa {
+        return select(0.0, clamped, clamped >= thresh);
+    }
+    let width = min(0.04, max(thresh * 0.5, 1e-4));
+    let low = max(thresh - width, 0.0);
+    let high = min(thresh + width, 1.0);
+    return clamp(clamped * smoothstep(low, high, clamped), 0.0, 1.0);
+}
+
+fn pool_ordered(a: f32, e: f32) -> f32 {
+    if a <= 0.0 || e <= 0.0 { return a; }
+    let x = 4.5 * a;
+    let x2 = x * x;
+    let p = select(
+        (1.0 - abs(sin(x) / x)) / max(a, 1e-6),
+        4.5 * x * (1.0 / 6.0 - x2 / 120.0 + x2 * x2 / 5040.0),
+        x < 0.5,
+    );
+    return clamp(a * mix(1.0, p, e), 0.0, 1.0);
+}

@@ -811,14 +811,14 @@ fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
     select_dry_paintbrush(&mut s);
     s.dispatch(UiAction::SetToolSetting {
         id: "second_mode".into(),
-        value: f32::from(layer_core::SecondTipMode::Multiply as u8),
+        value: f32::from(crate::tool_settings::SecondTipMode::Multiply as u8),
     })
     .unwrap();
     draw_live_stroke(&mut s, 500_000_000);
     assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
     s.dispatch(UiAction::SetToolSetting {
         id: "second_mode".into(),
-        value: f32::from(layer_core::SecondTipMode::LinearHeight as u8),
+        value: f32::from(crate::tool_settings::SecondTipMode::LinearHeight as u8),
     })
     .unwrap();
     live_frame(&mut s, 540_000_000);
@@ -827,9 +827,9 @@ fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
     assert_eq!(
         s.engine
             .live_edit_accepted_brush()
-            .and_then(|b| b.second_tip.as_ref())
-            .map(|st| st.mode),
-        Some(layer_core::SecondTipMode::LinearHeight),
+            .and_then(|b| b.second_brush.as_ref())
+            .map(|st| st.join),
+        Some(layer_core::SecondBrushJoin::Wash),
     );
 
     let layer_id = s.state.layers[0].id;

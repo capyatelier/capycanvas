@@ -12,7 +12,7 @@ use layer_core::recipe::{
     from_snapshot, pressure_curves, rule_shapes, updated,
 };
 use layer_core::tip_masks::{tip_asset_id, tip_id_from_asset};
-use layer_core::{AssetId, BrushSecondTip, BrushSnapshot, DefaultBrushPreset, SecondTipMode};
+use layer_core::{AssetId, BrushSecond, BrushSnapshot, DefaultBrushPreset, SecondBrushJoin, TipSecondColor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -87,26 +87,19 @@ impl BrushFields {
     }
 }
 
-fn second_at_work(base: u32, brush: &BrushSnapshot) -> Option<BrushSecondTip> {
+fn second_at_work(base: u32, brush: &BrushSnapshot) -> (Option<BrushSecond>, Option<TipSecondColor>) {
     let mut settled = brush.clone();
     settle_for(base, &mut settled, StrokeUse { erases: tool(base) == Tool::Eraser, coverage: false });
-    settled.second_tip.filter(|second| second.mode != SecondTipMode::Off)
+    (settled.second_brush.filter(|second| second.join.is_active()), settled.second_color)
 }
 
-fn second_tip(second: &recipe::Second, painted: &BrushSnapshot) -> BrushSecondTip {
-    BrushSecondTip {
-        tip: painted.tip.clone(),
-        mode: if second.combine == Join::Wash { SecondTipMode::LinearHeight } else { SecondTipMode::Multiply },
+fn second_tip(second: &recipe::Second, painted: &BrushSnapshot) -> BrushSecond {
+    BrushSecond {
+        brush: Box::new(painted.clone()),
+        join: if second.combine == Join::Wash { SecondBrushJoin::Wash } else { SecondBrushJoin::Multiply },
         strength: second.strength as f32,
-        size: (second.size_ratio as f32).clamp(0.05, 4.0),
-        spacing: painted.spacing,
-        roundness: painted.aspect.recip().clamp(0.02, 1.0),
-        angle: painted.angle_radians,
-        follow: painted.shape.follow_direction,
-        rotation_jitter: painted.shape.rotation_jitter,
-        scatter_along: painted.path.jitter_along,
-        scatter_across: painted.path.jitter_across,
-        count: painted.shape.count,
+        size_ratio: second.size_ratio as f32,
+        size_offset: second.size_offset_px as f32,
     }
 }
 
@@ -152,7 +145,7 @@ impl Look {
 
     fn of(saved: SavedRecipe, recipe: &Recipe) -> Option<Self> {
         let Compiled { mut brush, second } = recipe::compile(recipe, &picture_asset).ok()?;
-        if let Some((second, painted)) = recipe.second.as_ref().zip(second) { brush.second_tip = Some(second_tip(second, &painted.brush)); }
+        if let Some((second, painted)) = recipe.second.as_ref().zip(second) { brush.second_brush = Some(second_tip(second, &painted.brush)); }
         Some(Self { saved, brush, curves: saved_curves(recipe) })
     }
 }
@@ -251,13 +244,21 @@ impl OwnBrush {
 
     pub fn converted(&self, number: u32, unsaved: &BrushFields) -> Result<OldBrush, String> {
         let (own, [mut brush, mut changed]) = self.as_the_beta_painted(unsaved)?;
-        changed.second_tip = second_at_work(self.base, &changed);
+        (changed.second_brush, changed.second_color) = second_at_work(self.base, &changed);
         let mut second_strength = None;
-        brush.second_tip = match second_at_work(self.base, &brush) {
+        let (saved_brush, saved_color) = second_at_work(self.base, &brush);
+        brush.second_brush = match saved_brush {
             Some(second) if second.strength > 0.0 => Some(second),
-            saved => changed.second_tip.clone().filter(|later| saved.as_ref() != Some(later)).map(|later| {
+            saved => changed.second_brush.clone().filter(|later| saved.as_ref() != Some(later)).map(|later| {
                 second_strength = Some(later.strength).filter(|strength| *strength > 0.0 && !unsaved.settings.contains_key("second_strength"));
-                BrushSecondTip { strength: 0.0, ..saved.unwrap_or(later) }
+                BrushSecond { strength: 0.0, ..saved.unwrap_or(later) }
+            }),
+        };
+        brush.second_color = match saved_color {
+            Some(color) if color.strength > 0.0 => Some(color),
+            saved => changed.second_color.clone().filter(|later| saved.as_ref() != Some(later)).map(|later| {
+                second_strength = Some(later.strength).filter(|strength| *strength > 0.0 && !unsaved.settings.contains_key("second_strength"));
+                TipSecondColor { strength: 0.0, ..saved.unwrap_or(later) }
             }),
         };
         let id = self.portable_id(number).to_string();
@@ -267,7 +268,7 @@ impl OwnBrush {
         let look = Look::of((&recipe).into(), &recipe).ok_or("This brush has no recipe")?;
         let wanted = recipe_of(&changed).recipe;
         let missing = |woken: &BrushFields| self.changed(&look.brush, &woken.added_to(unsaved), None, &look.curves).map_or_else(|why| vec![why], |now| {
-            differences(&recipe_of(&BrushSnapshot { second_tip: changed.second_tip.clone(), ..now }).recipe, &wanted)
+            differences(&recipe_of(&BrushSnapshot { second_brush: changed.second_brush.clone(), second_color: changed.second_color.clone(), ..now }).recipe, &wanted)
         });
         let mut woken = BrushFields::default();
         if !missing(&woken).is_empty() {
@@ -314,7 +315,10 @@ impl ToolMemory {
         let base = self.base(id)? as u32;
         let mut values = self.overrides.get(&id).cloned().unwrap_or_default();
         values.retain(|key, _| keeps(key));
-        let settled = |brush: BrushSnapshot| BrushSnapshot { second_tip: second_at_work(base, &brush), ..brush };
+        let settled = |mut brush: BrushSnapshot| {
+            (brush.second_brush, brush.second_color) = second_at_work(base, &brush);
+            brush
+        };
         let after = settled(self.changed(id, &values, self.textures.get(&id))?);
         let mut recipe = match self.brushes.get(&id) {
             Some(own) => {

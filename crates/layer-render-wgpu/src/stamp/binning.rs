@@ -114,6 +114,33 @@ pub(crate) const RESOLVE_HARD_CUT: u32 = 262144;
 pub(crate) const RESOLVE_RECURSIVE: u32 = 524288;
 pub(crate) const RESOLVE_GAMMA_BLEND: u32 = 1048576;
 
+pub(crate) const FINISH_PER_STROKE_GRAIN: u32 = 1;
+pub(crate) const FINISH_INVERT_GRAIN: u32 = 2;
+pub(crate) const FINISH_SHARP_GRAIN: u32 = 4;
+pub(crate) const FINISH_NO_AA: u32 = 8;
+pub(crate) const FINISH_ORDERED: u32 = 16;
+pub(crate) const FINISH_HARD_CUT: u32 = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FinishSecondParams {
+    pub grain_tile: [f32; 4],
+    pub grain_axes: [f32; 4],
+    pub grain_tone: [f32; 4],
+    pub finish_params: [f32; 4],
+    pub extent_flags: [u32; 4],
+    pub grain_lod: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FinishSecondJob {
+    pub src_slot: u32,
+    pub dst_slot: u32,
+    pub origin_x: u32,
+    pub origin_y: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResolveParams {
@@ -131,7 +158,10 @@ pub(crate) struct ResolveParams {
     pub slots: [[i32; 4]; 9],
     pub amount_slots: [[i32; 4]; 9],
     pub depth_slots: [[i32; 4]; 9],
+    pub second_slots: [[i32; 4]; 9],
     pub preview_slots: [i32; 4],
+    pub second_color: [f32; 4],
+    pub second_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -335,6 +365,8 @@ unsafe impl PodBytes for DabExtra {}
 unsafe impl PodBytes for AccumUniform {}
 unsafe impl PodBytes for PaperToothUniform {}
 unsafe impl PodBytes for ResolveParams {}
+unsafe impl PodBytes for FinishSecondParams {}
+unsafe impl PodBytes for FinishSecondJob {}
 unsafe impl PodBytes for PromoteParams {}
 unsafe impl PodBytes for PromoteReducedParams {}
 unsafe impl PodBytes for PromoteReducedSlot {}
@@ -890,10 +922,21 @@ pub(crate) fn classify_storage_for(
     existing: Option<(StorageMode, [f32; 3])>,
 ) -> StorageMode {
     if needs_f32_storage(style, is_mask) { return StorageMode::ColorF32; }
-    if dabs.is_empty() { return existing.map_or(StorageMode::Scalar, |(m, _)| m); }
+    let empty_storage = || {
+        if !is_mask && style.stamp_wet_mix() {
+            let needed = style_storage(style, is_mask, depth);
+            match existing {
+                Some((current, _)) if current.rank() > needed.rank() => current,
+                _ => needed,
+            }
+        } else {
+            existing.map_or(StorageMode::Scalar, |(m, _)| m)
+        }
+    };
+    if dabs.is_empty() { return empty_storage(); }
     let rule = style.rendering.accumulation;
     let Some(first_fed) = dabs.iter().find(|d| dab_is_fed(rule, d)) else {
-        return existing.map_or(StorageMode::Scalar, |(m, _)| m);
+        return empty_storage();
     };
     if dabs.iter().any(|d| dab_needs_f32_coverage(rule, &hairline(*d, style, 0))) {
         return StorageMode::ColorF32;
@@ -1211,7 +1254,7 @@ pub(crate) fn bin_dabs_shifted(
             ],
         });
         let radius2 = if analytic && style.ordered_stamp && rule == BrushAccumulation::Max
-            && storage == StorageMode::Scalar && !has_grain && reduced_pitch.is_none() && style.second_tip.is_none()
+            && storage == StorageMode::Scalar && !has_grain && reduced_pitch.is_none() && style.second_brush.is_none()
         {
             let g = layer_render::ordered_dab_geom(dab, style, display_shift);
             (g.hx + g.pad_x).max(g.hy + g.pad_y).powi(2) / (g.cos * g.cos + g.sin * g.sin)

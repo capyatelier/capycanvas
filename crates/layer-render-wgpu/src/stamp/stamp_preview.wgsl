@@ -132,9 +132,15 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
                 alpha = step_scalar_contact(rule, alpha, fc.x * m, fc.y, top, has_grain && is_contact);
             }
         }
-        alpha = preview_second(alpha, pixel);
+        let is_normal = u32(params.grain_tone.z) == 7u;
+        if !is_normal {
+            alpha = preview_second(alpha, pixel);
+        }
         if !shape_only && per_stroke_grain && alpha > 0.0 {
             alpha = apply_grain_mode(alpha, grain_canvas, stroke_grain_depth, grain_mode);
+        }
+        if is_normal {
+            alpha = preview_second(alpha, pixel);
         }
         let final_a = select(alpha * stroke_opacity, alpha, shape_only);
         packed |= u32(round(clamp(final_a, 0.0, 1.0) * 255.0)) << (sample * 8u);

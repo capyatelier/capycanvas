@@ -697,7 +697,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         P::BristlePaintbrush => BrushSnapshot {
             diameter: 92.,
             color_dynamics: BrushColorDynamics::default(),
-            second_tip: Some(BrushSecondTip { tip: images(&[LOADED_BRISTLES_TIP_ASSET]), mode: SecondTipMode::Color, strength: 0.8, ..Default::default() }),
+            second_color: Some(TipSecondColor { tip: images(&[LOADED_BRISTLES_TIP_ASSET]), strength: 0.8 }),
             ..stamp_brush(P::DoubleLoadedAcrylicFlat)
         },
         P::Mongoose => in_own_frame(|| BrushSnapshot {
@@ -1104,7 +1104,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             color_dynamics: BrushColorDynamics { secondary_color_rgba_linear: [1., 0.51, 0.025, 1.], ..Default::default() },
             rendering: BrushRendering { alpha_threshold: 0.36, ..Default::default() },
             wet_mix: BrushWetMix { pull: 0.12, mix_space: ColorMixSpace::Paint, ..Default::default() },
-            second_tip: Some(BrushSecondTip { tip: images(&[DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_COLOR_01_TIP_ASSET]), mode: SecondTipMode::Color, ..Default::default() }),
+            second_color: Some(TipSecondColor { tip: images(&[DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_COLOR_01_TIP_ASSET]), ..Default::default() }),
             ..Default::default()
         }),
         P::ScatteredGouache => in_own_frame(|| BrushSnapshot {
@@ -1164,7 +1164,6 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_01_TIP_ASSET, OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_02_TIP_ASSET,
                 OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_03_TIP_ASSET, OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_04_TIP_ASSET,
             ]),
-            second_tip: Some(BrushSecondTip::default()),
             diameter: 82.,
             angle_radians: FRAC_PI_2,
             flow: 1.,
@@ -1182,7 +1181,6 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         P::OilFineRound => in_own_frame(|| BrushSnapshot {
             tip: images(&[OIL_FINE_ROUND_NATURAL_01_TIP_ASSET, OIL_FINE_ROUND_NATURAL_02_TIP_ASSET]),
-            second_tip: Some(BrushSecondTip::default()),
             diameter: 22.,
             aspect: 0.82,
             angle_radians: FRAC_PI_2,
@@ -1220,7 +1218,6 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         P::OilGlaze => in_own_frame(|| BrushSnapshot {
             tip: images(&[OIL_GLAZE_NATURAL_01_TIP_ASSET, OIL_GLAZE_NATURAL_02_TIP_ASSET]),
-            second_tip: Some(BrushSecondTip::default()),
             diameter: 110.,
             angle_radians: FRAC_PI_2,
             flow: 0.84,

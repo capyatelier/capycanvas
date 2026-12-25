@@ -1,7 +1,7 @@
 use super::{InstantFeedbackConfig, PredictionState, TipSource};
 use crate::brush::{
     CurvePreview, DabGenerator, HeldStroke, LiftPreview, PositionField, has_completions, lock_dab_tail,
-    second_path, taper_prediction,
+    taper_prediction,
 };
 use layer_core::{BrushSnapshot, StrokePoint};
 use layer_render::Dab;
@@ -47,9 +47,13 @@ impl PreviewTip {
                 self.curve_preview.land(input.now, ready, model);
                 self.curve_preview.remaining()
             });
-            if second_path(input.brush).is_some() {
-                let reach = path_diameters - hidden / input.brush.diameter.max(0.01);
-                output.extend(landing.iter().filter(|dab| hidden <= 0. || dab.contact[2] <= reach));
+            if let Some(second) = input.brush.active_second_brush() {
+                let main_d = input.brush.diameter.max(0.01);
+                let second_d = second.resolved_diameter(input.brush.resolved_diameter()).max(0.01);
+                let reach = path_diameters * main_d - hidden;
+                output.extend(landing.iter().filter(|dab| {
+                    hidden <= 0. || dab.contact[2] * if dab.is_second_tip() { second_d } else { main_d } <= reach
+                }));
             } else {
                 output.extend_from_slice(&landing[..revealed(landing, hidden)]);
             }
@@ -75,7 +79,7 @@ impl PreviewTip {
                 if let Some(held) = input.held {
                     held.present(tip, input.brush, input.transform[0].hypot(input.transform[1]), self.real.take(), start, output);
                 }
-                tip.drain_second(output);
+                tip.drain_second_preview(output);
                 source
             },
         )

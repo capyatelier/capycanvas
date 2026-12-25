@@ -6,8 +6,8 @@ use crate::color::{RgbColor, RgbSpace};
 use crate::paper::{DOCUMENT_PAPER_ASSET, paper_asset_id};
 use crate::{
     AmplitudeLaw, AngleLaw, AssetId, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRule, BrushRuleScale,
-    BrushSecondTip, BrushSensor, BrushSnapshot, BrushTarget, BrushTip, BrushTipImage, BrushTipOrder, CompiledCurveSet, CountLaw, CurveEvaluator,
-    InputFilter, RuleCurve, SecondTipMode, TaperMode, valid_natural_knots,
+    BrushSensor, BrushSnapshot, BrushTarget, BrushTip, BrushTipImage, BrushTipOrder, CompiledCurveSet, CountLaw, CurveEvaluator,
+    InputFilter, RuleCurve, TaperMode, TipSecondColor, valid_natural_knots,
 };
 use std::sync::Arc;
 
@@ -136,7 +136,7 @@ impl Compiler<'_> {
     fn colors(&mut self, b: &mut BrushSnapshot) {
         if let Some(color) = &self.view.part.tip.second_color {
             let tip = self.picture(PictureUse::Tip, &color.image, "tip.second_color").map_or(BrushTip::AnalyticEllipse, BrushTip::Mask);
-            b.second_tip = Some(BrushSecondTip { tip, mode: SecondTipMode::Color, strength: color.strength as f32, ..Default::default() });
+            b.second_color = Some(TipSecondColor { tip, strength: color.strength as f32 });
         }
         if let Some(color) = self.view.recipe.second_color {
             let rgba = color.rgba.map(|v| v as f32);

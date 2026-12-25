@@ -235,7 +235,12 @@ impl Dab {
             }
         } else {
             if copy.mirrored() { self.texture_sign[1] = -self.texture_sign[1]; }
-            if self.is_second_tip() { return self; }
+            if self.is_second_tip() {
+                if style.second_brush.as_deref().is_some_and(|s| s.style.is_stamp() && !s.style.ordered_stamp) {
+                    turned(&mut self.previous_contact[..2]);
+                }
+                return self;
+            }
             if style.is_stamp() && !style.ordered_stamp { turned(&mut self.previous_contact[..2]); }
             if style.execution == BrushExecution::Liquify { turned(&mut self.previous_contact[2..]); }
         }
@@ -265,7 +270,12 @@ impl Dab {
 
     pub fn is_completion(self) -> bool { self.texture_sign[0] == 2. }
 
-    pub fn is_second_tip(self) -> bool { self.texture_sign[0] == 4. }
+    pub fn is_second_tip(self) -> bool { self.texture_sign[0].abs() == 4. }
+
+    pub fn as_second_tip(mut self) -> Self {
+        self.texture_sign[0] = if self.texture_sign[0] < 0. { -4. } else { 4. };
+        self
+    }
 
     pub fn second_tip(center: Point, radii: [f32; 2], rotation: [f32; 2], layer: u32, distance: f32) -> Self {
         Self {
@@ -273,7 +283,7 @@ impl Dab {
             radii,
             rotation,
             motion: [0.; 2],
-            color_rgba_linear: [0.; 4],
+            color_rgba_linear: [0., 0., 0., 1.],
             flow: 1.,
             hardness: 1.,
             texture_sign: [4., 1.],
@@ -372,6 +382,13 @@ pub struct DabSymmetry {
     pub placed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecondBrushStyle {
+    pub style: DabStyle,
+    pub join: layer_core::SecondBrushJoin,
+    pub strength: f32,
+}
+
 /// State shared by a contiguous dab batch. Per-dab geometry remains a compact
 /// instance record; color and texture identity are submitted only once.
 #[derive(Clone, Debug, PartialEq)]
@@ -405,7 +422,10 @@ pub struct DabStyle {
     /// The space dabs lay over paint in and brush blend modes blend in: the
     /// document's Blending for artwork, Linear for masks and selections.
     pub blend_space: layer_core::BlendSpace,
-    pub second_tip: Option<layer_core::BrushSecondTip>,
+    pub second_brush: Option<Box<SecondBrushStyle>>,
+    pub second_color_tip: Option<layer_core::TipSecondColor>,
+    pub stroke_color: Option<[f32; 3]>,
+    pub recursive_opacity: f32,
     pub second_color: [f32; 3],
     pub grain_seed: Option<u64>,
     pub ordered_stamp: bool,
@@ -441,7 +461,13 @@ impl DabStyle {
     }
 
     pub fn needs_document_paper(&self) -> bool {
-        self.grain.is_some() || self.execution == BrushExecution::Watercolor
+        self.grain.is_some()
+            || self.execution == BrushExecution::Watercolor
+            || self.second_brush.as_deref().is_some_and(|s| s.style.needs_document_paper())
+    }
+
+    pub fn second_brush_paints_outside_main(&self) -> bool {
+        self.second_brush.as_deref().is_some_and(|s| s.join.paints_outside_main() && s.strength > 0.0)
     }
 
     pub fn grain_eligibility(&self) -> layer_core::StampGrainEligibility {
@@ -500,8 +526,19 @@ impl DabStyle {
     }
 
     pub fn damage(&self, dabs: &[Dab]) -> Rect {
+        let normal_second = self.second_brush.as_deref()
+            .filter(|s| s.join.paints_outside_main() && s.strength > 0.0)
+            .map(|s| stamp_second_style(self, s));
         dabs.iter().fold(Rect::EMPTY, |all, dab| {
-            if self.tip_bounds.is_empty() || dab.is_second_tip() { return all.union(dab.bounds()); }
+            if dab.is_second_tip() {
+                let Some(second_style) = normal_second.as_ref() else { return all; };
+                let hit = stamp_second_hit(dab);
+                if second_style.tip_bounds.is_empty() { return all.union(hit.bounds()); }
+                let Some([x, y]) = second_style.tip_reach(&hit, 0).map(|reach| stamp_half_extent(&hit, second_style, 0, reach)) else { return all };
+                let Point { x: cx, y: cy } = hit.center;
+                return all.union(Rect { min: Point { x: cx - x, y: cy - y }, max: Point { x: cx + x, y: cy + y } });
+            }
+            if self.tip_bounds.is_empty() { return all.union(dab.bounds()); }
             let Some([x, y]) = self.tip_reach(dab, 0).map(|reach| stamp_half_extent(dab, self, 0, reach)) else { return all };
             let Point { x: cx, y: cy } = dab.center;
             all.union(Rect { min: Point { x: cx - x, y: cy - y }, max: Point { x: cx + x, y: cy + y } })
@@ -563,7 +600,23 @@ impl DabStyle {
             full_contacts_cover_end_pose: brush.full_contacts_cover_end_pose(),
             retouch: None,
             blend_space: layer_core::BlendSpace::Linear,
-            second_tip: brush.second_tip_for(tool, false).cloned(),
+            second_brush: brush.second_brush_for(tool, false).map(|sec| {
+                let sub = sec.resolved_brush(brush);
+                let mut st = Self::for_brush(&sub, layer_core::StrokeTool::Brush);
+                st.blend_space = layer_core::BlendSpace::Linear;
+                Box::new(SecondBrushStyle { style: st, join: sec.join, strength: sec.strength })
+            }),
+            second_color_tip: brush.second_color_for(tool, false).cloned(),
+            stroke_color: Some([
+                brush.color_rgba_linear[0],
+                brush.color_rgba_linear[1],
+                brush.color_rgba_linear[2],
+            ]),
+            recursive_opacity: if execution == BrushExecution::Dry && brush.is_recursive_mixing() {
+                brush.resolved_opacity()
+            } else {
+                1.0
+            },
             second_color: std::array::from_fn(|i| brush.color_dynamics.secondary_color_rgba_linear[i]),
             grain_seed: None,
             ordered_stamp: brush.stabilization.filter == layer_core::InputFilter::Ordered,
@@ -879,8 +932,20 @@ pub struct StampStepPlan {
     pub cost: StampStepCost,
 }
 
-pub fn stamp_second_style(style: &DabStyle, second: &layer_core::BrushSecondTip) -> DabStyle {
-    stamp_field_style(style, second.tip.clone(), style.rendering.anti_aliasing)
+pub fn stamp_second_style(style: &DabStyle, second: &SecondBrushStyle) -> DabStyle {
+    DabStyle {
+        mode: DabMode::Paint,
+        blend_space: layer_core::BlendSpace::Linear,
+        alpha_locked: false,
+        wet_mix: BrushWetMix::default(),
+        selection: None,
+        second_brush: None,
+        second_color_tip: None,
+        symmetry: style.symmetry,
+        paper: second.style.paper.clone().or_else(|| style.paper.clone()),
+        grain_seed: second.style.grain_seed.or_else(|| style.grain_seed.map(|s| s ^ 0x5345_4332)),
+        ..second.style.clone()
+    }
 }
 
 fn stamp_field_style(style: &DabStyle, tip: BrushTip, anti_aliasing: bool) -> DabStyle {
@@ -898,12 +963,15 @@ fn stamp_field_style(style: &DabStyle, tip: BrushTip, anti_aliasing: bool) -> Da
         },
         wet_mix: BrushWetMix::default(),
         selection: None,
+        second_brush: None,
+        second_color_tip: None,
         ..style.clone()
     }
 }
 
 pub fn stamp_second_hit(hit: &Dab) -> Dab {
-    Dab { color_rgba_linear: [0.0, 0.0, 0.0, 1.0], ..*hit }
+    let fx = if hit.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
+    Dab { texture_sign: [fx, hit.texture_sign[1]], ..*hit }
 }
 
 pub fn stamp_wet_edge(style: &DabStyle, is_mask: bool) -> bool {
@@ -1363,13 +1431,12 @@ pub enum StampReducedKind {
 pub fn stamp_second_field(
     style: &DabStyle,
     is_mask: bool,
-) -> Option<&layer_core::BrushSecondTip> {
-    style.second_tip.as_ref().filter(|second| {
+) -> Option<&SecondBrushStyle> {
+    style.second_brush.as_deref().filter(|second| {
         !is_mask
             && style.is_stamp()
-            && !style.stamp_wet_mix()
+            && second.join.is_active()
             && second.strength > 0.0
-            && second.mode.follows_path()
     })
 }
 
@@ -1456,29 +1523,27 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
     extent: [u32; 2],
     pad: u32,
 ) {
-    let rule = style.rendering.accumulation;
     let sx_max = extent[0].div_ceil(STAMP_SLOT_SIDE);
     let sy_max = extent[1].div_ceil(STAMP_SLOT_SIDE);
     let tile = layer_core::raster::TILE_SIZE;
-    let least = if EXPAND_HAIRLINES {
-        stamp_thinnest_drawn(style, 0)
-    } else {
-        0.0
-    };
-    for &raw_dab in dabs {
+    let normal_second = style.second_brush.as_deref()
+        .filter(|s| s.join.paints_outside_main() && s.strength > 0.0)
+        .map(|s| stamp_second_style(style, s));
+    let mut record = |dab_style: &DabStyle, raw_dab: Dab, dab_pad: u32| {
+        let least = if EXPAND_HAIRLINES { stamp_thinnest_drawn(dab_style, 0) } else { 0.0 };
         let dab = if EXPAND_HAIRLINES && raw_dab.radii[0].min(raw_dab.radii[1]) <= least {
-            stamp_hairline(raw_dab, style, 0)
+            stamp_hairline(raw_dab, dab_style, 0)
         } else {
             raw_dab
         };
-        if !stamp_dab_is_fed(rule, &dab) {
-            continue;
+        if !stamp_dab_is_fed(dab_style.rendering.accumulation, &dab) {
+            return;
         }
-        if let Some((min_x, min_y, max_x, max_y)) = stamp_dab_pixel_bounds_for_style(&dab, style, extent, 0) {
-            let sx0 = min_x.saturating_sub(pad) / STAMP_SLOT_SIDE;
-            let sy0 = min_y.saturating_sub(pad) / STAMP_SLOT_SIDE;
-            let sx1 = max_x.saturating_add(pad).min(extent[0]).div_ceil(STAMP_SLOT_SIDE).min(sx_max);
-            let sy1 = max_y.saturating_add(pad).min(extent[1]).div_ceil(STAMP_SLOT_SIDE).min(sy_max);
+        if let Some((min_x, min_y, max_x, max_y)) = stamp_dab_pixel_bounds_for_style(&dab, dab_style, extent, 0) {
+            let sx0 = min_x.saturating_sub(dab_pad) / STAMP_SLOT_SIDE;
+            let sy0 = min_y.saturating_sub(dab_pad) / STAMP_SLOT_SIDE;
+            let sx1 = max_x.saturating_add(dab_pad).min(extent[0]).div_ceil(STAMP_SLOT_SIDE).min(sx_max);
+            let sy1 = max_y.saturating_add(dab_pad).min(extent[1]).div_ceil(STAMP_SLOT_SIDE).min(sy_max);
             for sy in sy0..sy1 {
                 for sx in sx0..sx1 {
                     let smin_x = sx * STAMP_SLOT_SIDE;
@@ -1488,10 +1553,10 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
                     }
                     let smax_x = (smin_x + STAMP_SLOT_SIDE).min(extent[0]);
                     let smax_y = (smin_y + STAMP_SLOT_SIDE).min(extent[1]);
-                    let ex0 = smin_x.saturating_sub(pad);
-                    let ey0 = smin_y.saturating_sub(pad);
-                    let ex1 = smax_x.saturating_add(pad).min(extent[0]);
-                    let ey1 = smax_y.saturating_add(pad).min(extent[1]);
+                    let ex0 = smin_x.saturating_sub(dab_pad);
+                    let ey0 = smin_y.saturating_sub(dab_pad);
+                    let ex1 = smax_x.saturating_add(dab_pad).min(extent[0]);
+                    let ey1 = smax_y.saturating_add(dab_pad).min(extent[1]);
                     for py in (ey0 / tile)..ey1.div_ceil(tile) {
                         for px in (ex0 / tile)..ex1.div_ceil(tile) {
                             pages.insert([px, py]);
@@ -1499,6 +1564,15 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
                     }
                 }
             }
+        }
+    };
+    for &raw_dab in dabs {
+        if raw_dab.is_second_tip() {
+            if let Some(second_style) = normal_second.as_ref() {
+                record(second_style, stamp_second_hit(&raw_dab), 0);
+            }
+        } else {
+            record(style, raw_dab, pad);
         }
     }
 }

@@ -3720,7 +3720,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn rest_silence_micros(&self, timestamp_ns: Option<u64>, awaiting_boundary: bool) -> u32 {
         if awaiting_boundary || self.pending_up.is_some() { return 0; }
         let (Some(now_ns), Some(active)) = (timestamp_ns, self.active_stroke.as_ref()) else { return 0; };
-        if active.brush.path.continuous_rate_hz <= 0.0 || self.builder.real_points().len() >= MAX_CONTACT_POINTS { return 0; }
+        let timed = active.brush.path.continuous_rate_hz > 0.0
+            || active.brush.active_second_brush().is_some_and(|s| s.brush.path.continuous_rate_hz > 0.0);
+        if !timed || self.builder.real_points().len() >= MAX_CONTACT_POINTS { return 0; }
         active.last_real_frame_ns.map_or(0, |last_ns| (now_ns.saturating_sub(last_ns) / 1_000).min(u64::from(u32::MAX)) as u32)
     }
 
@@ -3783,8 +3785,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             active.rests.push((mark, silence_micros));
         }
         if chunked { self.flush_material_chunks(false); return; }
-        if self.admit_stroke_dabs(start) { damage = damage_for_dabs(&self.dabs[start..]); }
-        let damage = damage.union(self.dab_generator.drain_second(&mut self.dabs));
+        damage = damage.union(self.dab_generator.drain_second(&mut self.dabs));
+        if self.admit_stroke_dabs(start) {
+            let active = self.active_stroke.as_ref().expect("stroke remains active");
+            damage = active.style.damage(&self.dabs[start..]);
+        }
         self.push_persistent_dabs(start, damage);
     }
 
@@ -4390,8 +4395,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .then(|| brush.options.as_ref().map_or(1.0, |o| o.finger_pressure[slot]).clamp(0.0, 1.0));
         let [va, vb] = [self.view.document_to_surface[0], self.view.document_to_surface[1]];
         let view_rotation = if !in_pad && va.hypot(vb) > 1e-6 { vb.atan2(va) } else { 0.0 };
-        let route_eligible = brush.is_stamp() && brush.second_tip.is_none() && !brush.mixes_stamp_paint()
-            && !brush.options.as_deref().is_some_and(|o| o.recursive_mixing);
+        let route_eligible = brush.is_stamp() && brush.second_brush.is_none() && brush.second_color.is_none()
+            && !brush.mixes_stamp_paint() && !brush.options.as_deref().is_some_and(|o| o.recursive_mixing);
         let destep_until = if !in_pad && zoom.is_finite() && zoom > 0.0 && route_eligible
             && crate::brush::ordered_filter::is_exact_integer(event.surface_position)
         { u32::MAX } else { 0 };
@@ -4596,7 +4601,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     - f64::from(pre_guide[1]) * f64::from(pre_guide[2])).abs();
                 let zoom = if det > 1e-12 && det.is_finite() { (1.0 / det.sqrt()) as f32 } else { 1.0 };
                 let mut style = stroke_style(&self.backend, &brush, tool);
-                if style.second_tip.is_none() { brush.second_tip = None; }
+                if style.second_brush.is_none() { brush.second_brush = None; }
                 let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false);
                 style.diameter = ordered_context.scale_diameter(&brush, style.diameter);
                 style.alpha_locked = alpha_locked;
@@ -4744,6 +4749,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let active = self.active_stroke.as_mut().expect("set above");
                 self.dab_generator.reset_for_stroke_with_context(id, &active.brush, active.ordered_context);
                 self.dab_generator.set_barrel_twist(active.barrel_twist);
+                active.style.stroke_color = Some(self.dab_generator.stroke_color(&active.brush));
                 active.taper = self.dab_generator.begin_taper(&active.brush).then(HeldStroke::default);
                 let point = *self
                     .builder
@@ -4858,23 +4864,31 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if terminal {
             damage = damage.union(self.dab_generator.finish(&active.brush, &mut self.dabs));
         }
-        if self.admit_stroke_dabs(start) {
-            damage = damage_for_dabs(&self.dabs[start..]);
-        }
         let point_index = input.map_or(self.builder.real_points().len(), |(_, index)| index);
-        let active = self.active_stroke.as_mut().expect("stroke remains active");
-        if let Some(taper) = active.taper.as_mut() {
+        let has_taper = self.active_stroke.as_ref().expect("stroke remains active").taper.is_some();
+        if has_taper {
+            self.admit_stroke_dabs(start);
+            let active = self.active_stroke.as_mut().expect("stroke remains active");
+            let taper = active.taper.as_mut().expect("checked above");
             let end = (point_index + usize::from(input.is_some())).min(u32::MAX as usize) as u32;
             taper.stage(&mut self.dab_generator, self.dabs.drain(start..), end);
             if input.is_some() && taper.at_cut(end) {
                 taper.seal();
             }
-            let start = self.dabs.len();
-            let damage = self.dab_generator.drain_second(&mut self.dabs);
-            self.push_persistent_dabs(start, damage);
+            let second_start = self.dabs.len();
+            let mut second_damage = self.dab_generator.drain_second(&mut self.dabs);
+            if self.admit_stroke_dabs(second_start) {
+                let active = self.active_stroke.as_ref().expect("stroke remains active");
+                second_damage = active.style.damage(&self.dabs[second_start..]);
+            }
+            self.push_persistent_dabs(second_start, second_damage);
             return;
         }
-        let damage = damage.union(self.dab_generator.drain_second(&mut self.dabs));
+        damage = damage.union(self.dab_generator.drain_second(&mut self.dabs));
+        if self.admit_stroke_dabs(start) {
+            let active = self.active_stroke.as_ref().expect("stroke remains active");
+            damage = active.style.damage(&self.dabs[start..]);
+        }
         self.push_persistent_dabs(start, damage);
     }
 
@@ -4884,7 +4898,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let ready = active.wet.push(&active.style, slice, extent, flush_tail);
         if !ready.is_empty() {
             let start = self.dabs.len();
-            let damage = damage_for_dabs(&ready);
+            let damage = active.style.damage(&ready);
             self.dabs.extend_from_slice(&ready);
             if push_persistent_range(
                 &mut self.batches, &self.dabs, active.id, active.target, &active.style,
@@ -4916,10 +4930,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let generated = self.dabs.len();
         let mut kept = start;
         let total_whole = active.room.whole().saturating_add(active.extra_targets.iter().map(|e| e.room.whole()).sum::<usize>());
+        let second_expands = active.style.second_brush.as_ref().is_some_and(|s| s.join.paints_outside_main());
         for index in start..generated {
             let dab = self.dabs[index];
             let primary_dab = translate_dab(dab, active.primary_delta);
-            let admitted = if active.extra_targets.is_empty() {
+            let admitted = if dab.is_second_tip() && !second_expands {
+                true
+            } else if active.extra_targets.is_empty() {
                 active.room.admits(active.style.placements(primary_dab))
             } else if active.room.free >= total_whole {
                 true
@@ -5223,21 +5240,24 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn rebuild_wet_batches(&mut self, id: StrokeId, target: SourceTarget, style: &DabStyle, limit: Option<usize>, drop_tail: usize) {
+    fn rebuild_wet_batches(&mut self, id: StrokeId, target: SourceTarget, style: &DabStyle, limit: Option<(u32, u32)>, drop_tail: usize) {
         if !style.stamp_wet_mix() || target.is_coverage() {
             return;
         }
         let extent = self.document().target_extent(target);
         let raw = std::mem::take(&mut self.dabs);
         self.batches.clear();
-        let mut expanded = frame_steps::WetPending::default().push(style, &raw, extent, true);
-        if let Some(max) = limit {
-            expanded.truncate(max);
+        let expanded = frame_steps::WetPending::default().push(style, &raw, extent, true);
+        let (mut second, mut primary): (Vec<Dab>, Vec<Dab>) = expanded.into_iter().partition(|d| d.is_second_tip());
+        if let Some((max_primary, max_second)) = limit {
+            primary.truncate(max_primary as usize);
+            second.truncate(max_second as usize);
         } else if drop_tail > 0 {
-            expanded.truncate(expanded.len().saturating_sub(drop_tail));
+            primary.truncate(primary.len().saturating_sub(drop_tail));
         }
+        primary.extend(second);
         let mut started = false;
-        push_slice(&mut self.dabs, &mut self.batches, &expanded, id, target, style, &mut started);
+        push_slice(&mut self.dabs, &mut self.batches, &primary, id, target, style, &mut started);
     }
 
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
@@ -5274,6 +5294,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let raw_limit = if wet_stamp { None } else { self.completed_dab_limit };
             let mut generator = DabGenerator::new(self.document().composition().color.space);
             generator.reset_for_replay(stroke);
+            style.stroke_color = Some(generator.stroke_color(&stroke.brush));
             let mut started = false;
             let liquify = stroke.brush.execution == BrushExecution::Liquify;
             if crate::brush::tapers(&stroke.brush) {
@@ -5307,7 +5328,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                             second.truncate(*hits);
                             *hits -= second.len();
                             self.dabs.append(&mut second);
-                            damage = damage_for_dabs(&self.dabs[start..]);
+                            damage = style.damage(&self.dabs[start..]);
                         }
                         None => {
                             if last {
@@ -5333,7 +5354,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
             }
             let (id, target, is_stamp) = (stroke.id, stroke.target, stroke.brush.is_stamp());
-            self.rebuild_wet_batches(id, target, &style, self.completed_dab_limit.map(|(d, _)| d as usize), 0);
+            self.rebuild_wet_batches(id, target, &style, self.completed_dab_limit, 0);
             if let Some(batch) = self
                 .batches
                 .iter_mut()
@@ -6335,12 +6356,19 @@ mod tests {
         assert!(!engine.editor.memory_report_pending());
     }
 
+    fn second_brush_test(join: layer_core::SecondBrushJoin, strength: f32, size_ratio: f32, spacing: f32, count: u8) -> layer_core::BrushSecond {
+        let mut second = layer_core::BrushSecond { join, strength, size_ratio, ..Default::default() };
+        second.brush.spacing = spacing;
+        second.brush.shape.count = count;
+        second
+    }
+
     #[test]
     fn a_second_tip_stroke_commits_its_hits_after_the_first_tip_and_predicts_them_too() {
         let (mut input, mut engine) = engine("second tip", 256, 128);
         engine.set_brush(BrushSnapshot {
             diameter: 20.,
-            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, size: 0.5, spacing: 0.5, ..Default::default() }),
+            second_brush: Some(second_brush_test(layer_core::SecondBrushJoin::Multiply, 1., 0.5, 0.5, 1)),
             ..Default::default()
         }).unwrap();
         input.push(event(1, PenPhase::Down, 32.)).unwrap();
@@ -6371,7 +6399,7 @@ mod tests {
         let brush = BrushSnapshot {
             diameter: 20.,
             taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [60., 60.], ..Default::default() },
-            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, size: 0.5, spacing: 0.25, ..Default::default() }),
+            second_brush: Some(second_brush_test(layer_core::SecondBrushJoin::Multiply, 1., 0.5, 0.25, 1)),
             ..Default::default()
         };
         engine.set_brush(brush.clone()).unwrap();
@@ -6427,7 +6455,7 @@ mod tests {
             tool: StrokeTool::Brush,
             brush: BrushSnapshot {
                 diameter: 20.,
-                second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, size: 0.5, spacing: 0.25, ..Default::default() }),
+                second_brush: Some(second_brush_test(layer_core::SecondBrushJoin::Multiply, 1., 0.5, 0.25, 1)),
                 ..Default::default()
             },
             points: (0..8).map(|i| crate::test_support::point(32. + 16. * i as f32, 64., 1., i * 8_000)).collect(),
@@ -6450,7 +6478,8 @@ mod tests {
             let count = |second: bool| engine.dabs.iter().filter(|dab| dab.is_second_tip() == second).count() as u32;
             let replayed = (count(false), count(true));
             let damage = engine.batches.iter().fold(Rect::EMPTY, |damage, batch| damage.union(batch.damage));
-            (replayed, damage, damage_for_dabs(&engine.dabs))
+            let style = DabStyle::for_brush(&stroke.brush, stroke.tool);
+            (replayed, damage, style.damage(&engine.dabs))
         };
         let (whole, ..) = replay(None);
         let limit = (whole.0 / 2, whole.1 / 2 + 1);
@@ -7736,7 +7765,7 @@ mod tests {
     fn a_layer_mask_paints_a_two_tip_stamp_without_its_second_tip() {
         let (mut input, mut engine) = engine("two tips on a mask", 64, 64);
         engine.set_brush(BrushSnapshot {
-            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 1., ..Default::default() }),
+            second_brush: Some(second_brush_test(layer_core::SecondBrushJoin::Multiply, 1., 1., 0.25, 1)),
             ..Default::default()
         }).unwrap();
         let paint = |engine: &mut CanvasEngine<RecordingRenderer>, input: &mut InputProducer<PenEvent>, sequence: u64| {
@@ -12720,7 +12749,7 @@ mod tests {
         let dense = BrushSnapshot {
             diameter: 40.,
             stabilization,
-            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 1., count: 2, ..Default::default() }),
+            second_brush: Some(second_brush_test(layer_core::SecondBrushJoin::Multiply, 1., 1., 0.25, 2)),
             ..paintbrush.clone()
         };
         let sparse = BrushSnapshot {
@@ -12728,20 +12757,24 @@ mod tests {
             spacing: 1.,
             stabilization,
             shape: layer_core::BrushShape { count: 2, ..paintbrush.shape },
-            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 0.5, size: 4., spacing: 10., ..Default::default() }),
+            second_brush: Some(second_brush_test(layer_core::SecondBrushJoin::Multiply, 0.5, 4., 10., 1)),
             ..paintbrush
         };
         for (label, brush, turn) in [("dense", &dense, 0.0166), ("dense", &dense, 0.08), ("sparse", &sparse, 0.003)] {
             let (ink, frames) = landing_frames(brush.clone(), 1., turn, 60);
             let landing: Vec<_> = frames.iter().filter(|frame| frame.2).collect();
             assert!(landing.len() > 1, "{label}: the stabilized stroke lands over several frames");
+            let main_d = brush.diameter.max(0.01);
+            let second_d = brush.active_second_brush().unwrap().resolved_diameter(brush.resolved_diameter()).max(0.01);
             for (persistent, preview, _) in landing {
                 let mut unmatched: Vec<&Dab> = ink[..*persistent].iter().chain(preview).collect();
                 let shown: Vec<bool> = ink.iter().map(|dab| {
                     unmatched.iter().position(|candidate| *candidate == dab).map(|index| unmatched.swap_remove(index)).is_some()
                 }).collect();
                 let edge = |visible: bool, pick: fn(f32, f32) -> f32, start: f32| {
-                    ink.iter().zip(&shown).filter(|(_, shown)| **shown == visible).map(|(dab, _)| dab.contact[2]).fold(start, pick)
+                    ink.iter().zip(&shown).filter(|(_, shown)| **shown == visible)
+                        .map(|(dab, _)| dab.contact[2] * if dab.is_second_tip() { second_d } else { main_d })
+                        .fold(start, pick)
                 };
                 let (last_shown, first_hidden) = (edge(true, f32::max, 0.), edge(false, f32::min, f32::INFINITY));
                 assert!(last_shown < first_hidden, "{label} turn {turn}: shown to {last_shown} while hiding from {first_hidden}");
@@ -16729,8 +16762,8 @@ mod tests {
     fn live_edit_dormant_second_tip_qualifies_provisionally_before_first_frame() {
         let (mut producer, mut engine) = live_test_engine();
         let brush = BrushSnapshot {
-            second_tip: Some(layer_core::BrushSecondTip {
-                mode: layer_core::SecondTipMode::Off,
+            second_brush: Some(layer_core::BrushSecond {
+                join: layer_core::SecondBrushJoin::Off,
                 ..Default::default()
             }),
             ..Default::default()

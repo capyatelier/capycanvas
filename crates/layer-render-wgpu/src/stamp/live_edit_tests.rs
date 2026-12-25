@@ -42,7 +42,8 @@ fn dry_brush(diameter: f32, hardness: f32, opacity: f32) -> BrushSnapshot {
         grain: None,
         wet_mix: Default::default(),
         contact: None,
-        second_tip: None,
+        second_brush: None,
+        second_color: None,
         ..default_brush(DefaultBrushPreset::Paintbrush)
     }
 }
@@ -1258,26 +1259,27 @@ fn live_edit_phase2_second_tip_settled_parity_preview_and_cancel() {
     }
     let asset = Some((tip_id.clone(), 32, 32, tip_bytes.clone()));
 
-    for (mode_name, mode) in [
-        ("Multiply", layer_core::SecondTipMode::Multiply),
-        ("LinearHeight", layer_core::SecondTipMode::LinearHeight),
+    for (mode_name, join) in [
+        ("Multiply", layer_core::SecondBrushJoin::Multiply),
+        ("Wash", layer_core::SecondBrushJoin::Wash),
     ] {
         let mut brush_a = dry_brush(36.0, 0.85, 0.9);
-        brush_a.second_tip = Some(layer_core::BrushSecondTip {
-            tip: BrushTip::Mask(tip_id.clone()),
-            mode,
+        let mut sec_a = layer_core::BrushSecond {
+            join,
             strength: 0.75,
-            size: 0.45,
-            spacing: 0.35,
-            count: 2,
+            size_ratio: 0.45,
             ..Default::default()
-        });
+        };
+        sec_a.brush.tip = BrushTip::Mask(tip_id.clone());
+        sec_a.brush.spacing = 0.35;
+        sec_a.brush.shape.count = 2;
+        brush_a.second_brush = Some(sec_a);
         let mut brush_b = brush_a.clone();
         brush_b.diameter = 52.0;
-        brush_b.second_tip.as_mut().unwrap().strength = 1.0;
-        brush_b.second_tip.as_mut().unwrap().size = 0.7;
+        brush_b.second_brush.as_mut().unwrap().strength = 1.0;
+        brush_b.second_brush.as_mut().unwrap().size_ratio = 0.7;
         let mut brush_no_second = brush_b.clone();
-        brush_no_second.second_tip = None;
+        brush_no_second.second_brush = None;
 
         let ref_a = reference_tiles(&base_doc, target, brush_a.clone(), &stroke_points, 120, asset.clone());
         let ref_b = reference_tiles(&base_doc, target, brush_b.clone(), &stroke_points, 120, asset.clone());
@@ -1344,15 +1346,16 @@ fn live_edit_phase2_second_tip_settled_parity_preview_and_cancel() {
 
     let plain = dry_brush(36.0, 0.85, 0.9);
     let mut with_second = plain.clone();
-    with_second.second_tip = Some(layer_core::BrushSecondTip {
-        tip: BrushTip::Mask(tip_id.clone()),
-        mode: layer_core::SecondTipMode::LinearHeight,
+    let mut sec = layer_core::BrushSecond {
+        join: layer_core::SecondBrushJoin::Wash,
         strength: 0.9,
-        size: 0.65,
-        spacing: 0.35,
-        count: 2,
+        size_ratio: 0.65,
         ..Default::default()
-    });
+    };
+    sec.brush.tip = BrushTip::Mask(tip_id.clone());
+    sec.brush.spacing = 0.35;
+    sec.brush.shape.count = 2;
+    with_second.second_brush = Some(sec);
     let ref_second = reference_tiles(&base_doc, target, with_second.clone(), &stroke_points, 140, asset);
     let (mut p_plain, mut eng_plain) = make_engine(base_doc);
     let init_plain = drive_until_settled(&mut eng_plain, 50_000_000);
@@ -2098,18 +2101,16 @@ fn live_edit_wet_512_slider_burst_newest_value_wins_and_mask_plus_two_color_matc
             if x * x + y * y <= 24.0 * 24.0 && x >= -8.0 { 255 } else { 0 }
         })
         .collect();
-    let second_tip = layer_core::BrushSecondTip {
+    let second_color = layer_core::TipSecondColor {
         tip: BrushTip::Mask(second_tip_id.clone()),
-        mode: layer_core::SecondTipMode::Color,
         strength: 0.75,
-        ..Default::default()
     };
     let mut two_a = default_brush(DefaultBrushPreset::AllaPrima);
     two_a.diameter = 68.0;
     two_a.stabilization.strength = 0.0;
     two_a.color_rgba_linear = [0.85, 0.15, 0.1, 1.0];
     two_a.color_dynamics.secondary_color_rgba_linear = [0.05, 0.75, 0.95, 1.0];
-    two_a.second_tip = Some(second_tip);
+    two_a.second_color = Some(second_color);
     let mut two_b = two_a.clone();
     two_b.diameter = 104.0;
     two_b.flow = 0.55;
@@ -2729,7 +2730,8 @@ fn dense_r3_brush(flow: f32) -> BrushSnapshot {
     b.flow = flow;
     b.stabilization.strength = 0.0;
     b.mappings = Arc::from([]);
-    b.second_tip = None;
+    b.second_brush = None;
+    b.second_color = None;
     b
 }
 
@@ -2827,12 +2829,15 @@ fn live_edit_r4_second_tip_streams_share_the_grid_within_both_limits() {
     let target = Document::new(layer_core::authored::PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Paint".into(), paper: "Paper".into() })
         .working.target.unwrap();
     let mut height = dense_r3_brush(0.01);
-    height.second_tip = Some(layer_core::BrushSecondTip {
-        mode: layer_core::SecondTipMode::LinearHeight,
-        tip: BrushTip::Mask(layer_core::AssetId::from("r4-height-64")),
-        size: 0.5, spacing: 0.01, angle: std::f32::consts::FRAC_PI_4,
+    let mut height_sec = layer_core::BrushSecond {
+        join: layer_core::SecondBrushJoin::Wash,
+        size_ratio: 0.5,
         ..Default::default()
-    });
+    };
+    height_sec.brush.tip = BrushTip::Mask(layer_core::AssetId::from("r4-height-64"));
+    height_sec.brush.spacing = 0.01;
+    height_sec.brush.angle_radians = std::f32::consts::FRAC_PI_4;
+    height.second_brush = Some(height_sec);
     let dabs = r4_dabs(&height, target, (0..33).map(|i| Point { x: 29.0 + 6.0 * (i % 2) as f32, y: 32.0 }));
     assert_eq!(dabs.iter().filter(|d| d.is_second_tip()).count(), 769);
     let batch = live_bin_batch(&height, target, dabs.len());
@@ -2842,10 +2847,15 @@ fn live_edit_r4_second_tip_streams_share_the_grid_within_both_limits() {
 
     let mut multiply = dense_r3_brush(0.01);
     multiply.diameter = 28.0;
-    multiply.second_tip = Some(layer_core::BrushSecondTip {
-        mode: layer_core::SecondTipMode::Multiply, tip: BrushTip::AnalyticEllipse, size: 0.05, spacing: 0.1, count: 2,
+    let mut mul_sec = layer_core::BrushSecond {
+        join: layer_core::SecondBrushJoin::Multiply,
+        size_ratio: 0.05,
         ..Default::default()
-    });
+    };
+    mul_sec.brush.tip = BrushTip::AnalyticEllipse;
+    mul_sec.brush.spacing = 0.1;
+    mul_sec.brush.shape.count = 2;
+    multiply.second_brush = Some(mul_sec);
     for (label, samples, grant, cap) in [("multiply preview", 4, 256u64 << 10, layer_render::LIVE_EDIT_PREVIEW_PAIRS), ("multiply settle", 11, 4u64 << 20, layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION)] {
         let dabs = r4_dabs(&multiply, target, (0..samples).map(|i| Point { x: 20.0 + 6.0 * (i % 2) as f32, y: 24.0 }));
         let batch = live_bin_batch(&multiply, target, dabs.len());
@@ -2880,13 +2890,14 @@ fn live_edit_r4_resumed_tiles_recheck_the_grant_and_encode_only_touching_dabs() 
 fn live_edit_split_visits_each_stream_dab_and_pixel_once_in_order_on_one_grid_per_batch() {
     let extent = [256u32, 256];
     let mut brush = dense_r3_brush(0.01);
-    brush.second_tip = Some(layer_core::BrushSecondTip {
-        mode: layer_core::SecondTipMode::Multiply,
-        tip: BrushTip::AnalyticEllipse,
-        size: 0.05,
-        spacing: 0.1,
+    let mut sec = layer_core::BrushSecond {
+        join: layer_core::SecondBrushJoin::Multiply,
+        size_ratio: 0.05,
         ..Default::default()
-    });
+    };
+    sec.brush.tip = BrushTip::AnalyticEllipse;
+    sec.brush.spacing = 0.1;
+    brush.second_brush = Some(sec);
     let events = dense_r3_events(17, 29.0, |_| 1.0);
     let mut doc = Document::new(
         layer_core::authored::PortableId::random(),

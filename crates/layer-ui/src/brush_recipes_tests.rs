@@ -95,7 +95,11 @@ fn saved_settings_make_the_same_brush_as_a_recipe() {
             let value = [0.0, 1.0, 0.3, 2.0, 5.0][(n / SHARE + base as usize) % 5];
             let tools = own_brush(base, json!({"settings": {*id: value}}));
             let Ok(before) = beta(&tools) else { assert!(converted(&tools).is_err(), "{base:?} {id} {value}"); continue };
-            let before = BrushSnapshot { second_tip: before.second_tip.clone().filter(|second| second.strength > 0.0), ..before };
+            let before = BrushSnapshot {
+                second_brush: before.second_brush.clone().filter(|second| second.strength > 0.0),
+                second_color: before.second_color.clone().filter(|color| color.strength > 0.0),
+                ..before
+            };
             match converted(&tools) {
                 Err(why) => wrong.push(format!("{base:?} {id} {value} {why}")),
                 Ok(old) if old.left_out.iter().any(|what| beyond(what)) => {}
@@ -159,7 +163,10 @@ fn a_second_tip_stays_if_the_beta_painted_it() {
         let (second, color) = (old.recipe.second.as_ref(), old.recipe.main.tip.second_color.as_ref());
         let found = second.map(|second| (second.combine.id(), second.strength, second.part.tip.images.len())).or(color.map(|color| ("color", color.strength, 1)));
         assert_eq!(found, *expected, "{title}");
-        let painted = beta(&tools).unwrap().active_second_tip().map(|second| second.strength).filter(|strength| *strength > 0.0);
+        let painted_brush = beta(&tools).unwrap();
+        let painted = painted_brush.active_second_brush().map(|second| second.strength)
+            .or_else(|| painted_brush.active_second_color().map(|color| color.strength))
+            .filter(|strength| *strength > 0.0);
         let unsaved_strength = changed.iter().find(|(id, _)| *id == "second_strength").map(|(_, strength)| *strength).or(old.woken.settings.get("second_strength").copied());
         assert_eq!(unsaved_strength.or(found.map(|(_, strength, _)| strength as f32)).filter(|strength| *strength > 0.0), painted, "{title}");
         assert_eq!(old.left_out, [""; 0], "{title}");
@@ -179,16 +186,16 @@ fn a_second_brush_holds_every_value_a_second_tip_could_have() {
             let settings = &mut tools.brushes.get_mut(&OWN).unwrap().settings;
             settings.extend(controls.iter().map(|control| (control.id.to_owned(), end(control) as f32)));
             settings.insert("second_strength".into(), 0.5);
-            let brush = beta(&tools).unwrap().second_tip.unwrap();
+            let brush = beta(&tools).unwrap().second_brush.unwrap();
             let recipe = converted(&tools).unwrap().recipe;
             assert_eq!(recipe::read(write(&recipe).as_bytes()), Reading::Recipe(Box::new(recipe.clone())));
             let compiled = compile(&recipe, &picture_asset).unwrap();
             let second = compiled.second.unwrap();
-            let shape = (second.brush.spacing, second.brush.aspect.recip(), second.brush.angle_radians, second.brush.shape.follow_direction, second.brush.shape.rotation_jitter);
-            assert_eq!(shape, (brush.spacing, brush.roundness, brush.angle, brush.follow, brush.rotation_jitter));
+            let shape = (second.brush.spacing, second.brush.aspect, second.brush.angle_radians, second.brush.shape.follow_direction, second.brush.shape.rotation_jitter);
+            assert_eq!(shape, (brush.brush.spacing, brush.brush.aspect, brush.brush.angle_radians, brush.brush.shape.follow_direction, brush.brush.shape.rotation_jitter));
             let scatter = (second.brush.path.jitter_along, second.brush.path.jitter_across, second.brush.shape.count, second.brush.diameter);
-            assert_eq!(scatter, (brush.scatter_along, brush.scatter_across, brush.count, brush.size * compiled.brush.diameter));
-            assert_eq!((second.strength, second.brush.tip), (brush.strength, brush.tip));
+            assert_eq!(scatter, (brush.brush.path.jitter_along, brush.brush.path.jitter_across, brush.brush.shape.count, brush.size_ratio * compiled.brush.diameter));
+            assert_eq!((second.strength, second.brush.tip), (brush.strength, brush.brush.tip));
         }
     }
 }

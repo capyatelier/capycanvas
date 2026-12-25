@@ -8,8 +8,9 @@ use super::{
 };
 use crate::paper::paper_id_from_asset;
 use crate::{
-    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSecondTip, BrushSensor, BrushSnapshot,
-    BrushTarget, BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, SecondTipMode, TaperClock, combine, curve_value,
+    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSecond, BrushSensor,
+    BrushSnapshot, BrushTarget, BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondBrushJoin, SecondColorSource, TaperClock, combine,
+    curve_value,
 };
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -45,13 +46,18 @@ pub fn from_snapshot(brush: &BrushSnapshot, id: &str, name: &str, tool: Tool, pi
         part.rules.extend(fall_off(&b, &mut left_out));
     }
     if engine == Engine::Stamp && !b.mixes_stamp_paint() { part.rules.retain(|rule| !MIXING.contains(&rule.target)); }
+    if let Some(color) = b.second_color.as_ref() {
+        match color.tip.assets() {
+            [asset, ..] => part.tip.second_color = Some(TipColor { image: picture(asset), strength: shortest(color.strength) }),
+            _ => left_out.push("second color".into()),
+        }
+    }
     let mut second_brush = None;
-    if let Some(second) = b.second_tip.as_ref().filter(|second| second.mode != SecondTipMode::Off) {
-        let combine = match second.mode { SecondTipMode::Multiply => Some(Join::Multiply), SecondTipMode::LinearHeight => Some(Join::Wash), _ => None };
-        match (second.tip.assets(), combine) {
-            ([asset, ..], None) => part.tip.second_color = Some(TipColor { image: picture(asset), strength: shortest(second.strength) }),
-            (_, Some(combine)) if engine == Engine::Stamp => second_brush = Some(second_part(second, combine, b.rendering.anti_aliasing, &mut left_out, picture)),
-            _ => left_out.push(format!("second tip {:?}", second.mode)),
+    if let Some(second) = b.second_brush.as_ref().filter(|second| second.join.is_active()) {
+        let combine = match second.join { SecondBrushJoin::Multiply => Some(Join::Multiply), SecondBrushJoin::Wash => Some(Join::Wash), _ => None };
+        match combine {
+            Some(combine) if engine == Engine::Stamp => second_brush = Some(second_part(second, combine, b.rendering.anti_aliasing, &mut left_out, picture)),
+            _ => left_out.push(format!("second tip {:?}", second.join)),
         }
     }
     let second_color = (b.color_dynamics.secondary_color_source == SecondColorSource::Brush)
@@ -136,21 +142,21 @@ fn amount(b: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
     })
 }
 
-fn second_part(second: &BrushSecondTip, combine: Join, anti_aliasing: bool, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Second {
-    let round = !second.tip.is_mask();
-    let width = shortest_where(1.0 / f64::from(second.roundness), |d| (1.0 / d) as f32 == second.roundness);
+fn second_part(second: &BrushSecond, combine: Join, anti_aliasing: bool, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Second {
+    let b = &second.brush;
+    let round = !b.tip.is_mask();
     let settings = Settings::from([
-        ("spacing", Value::Number(shortest(second.spacing))), ("aspect", Value::Number(width)), ("angle", Value::Number(degrees(second.angle))),
-        ("follow_direction", Value::Number(shortest(second.follow))), ("rotation_jitter", Value::Number(shortest(second.rotation_jitter))),
-        ("scatter_along", Value::Number(shortest(second.scatter_along))), ("scatter_across", Value::Number(shortest(second.scatter_across))),
-        ("count", Value::Number(f64::from(second.count))), ("overlap", Value::Word("maximum")), ("flow", Value::Number(1.0)),
+        ("spacing", Value::Number(shortest(b.spacing))), ("aspect", Value::Number(shortest(b.aspect))), ("angle", Value::Number(degrees(b.angle_radians))),
+        ("follow_direction", Value::Number(shortest(b.shape.follow_direction))), ("rotation_jitter", Value::Number(shortest(b.shape.rotation_jitter))),
+        ("scatter_along", Value::Number(shortest(b.path.jitter_along))), ("scatter_across", Value::Number(shortest(b.path.jitter_across))),
+        ("count", Value::Number(f64::from(b.shape.count))), ("overlap", Value::Word("maximum")), ("flow", Value::Number(1.0)),
         ("anti_aliasing", Value::Switch(anti_aliasing)),
     ]).into_iter().chain(round.then_some(("hardness", Value::Number(1.0)))).collect();
     let part = Part {
-        id: "second".into(), engine: Engine::Stamp, settings, procreate: Settings::new(), curves: Default::default(), tip: tip(&second.tip, false, Engine::Stamp, left_out, picture),
+        id: "second".into(), engine: Engine::Stamp, settings, procreate: Settings::new(), curves: Default::default(), tip: tip(&b.tip, false, Engine::Stamp, left_out, picture),
         texture: None, rules: Vec::new(),
     };
-    Second { part, combine, strength: shortest(second.strength), size_ratio: shortest(second.size), size_offset_px: 0.0 }
+    Second { part, combine, strength: shortest(second.strength), size_ratio: shortest(second.size_ratio), size_offset_px: shortest(second.size_offset) }
 }
 
 fn tip(tip: &BrushTip, rectangular: bool, engine: Engine, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Tip {

@@ -1236,7 +1236,7 @@ fn run_saved_brush_change_suite<S: RawStoreInspect>(store: S, platform: Platform
     raw["tools"]["overrides"][own.to_string()] = serde_json::json!({"second_mode": 1.0});
     store.set_raw_editing_json(&raw.to_string());
 
-    let strength = |win: &ControllerWindow<S>| win.host.session.engine().configured_brush().second_tip.as_ref().map(|second| second.strength);
+    let strength = |win: &ControllerWindow<S>| win.host.session.engine().configured_brush().second_brush.as_ref().map(|second| second.strength);
     let mut a = ControllerWindow::open(store.clone(), platform, 2_000);
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     assert_eq!(strength(&a), Some(0.7));

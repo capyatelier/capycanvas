@@ -315,11 +315,24 @@ impl Needs {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, false, paper).cloned());
                 self.compute.extend(r.pipelines.stamp.wet_pipelines(crate::stamp::wet_variant(wet_f32, style), crate::stamp::load_spread(style), paper).cloned());
                 self.compute.push(r.pipelines.stamp.copy_slots.clone());
+                if let Some(second) = crate::stamp::second_field(style, false) {
+                    let st = crate::stamp::second_accum_style(style, second);
+                    let route = crate::stamp::style_resolve_route(style, false);
+                    let sec_variants = 1 << crate::stamp::accum_variant(&st, false);
+                    self.compute.extend(r.pipelines.stamp.second_pipelines(
+                        mode, sec_variants, include_half, route, st.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&st),
+                    ).cloned());
+                }
                 return;
             }
             self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, mask, paper).cloned());
-            if crate::stamp::second_field(style, mask).is_some() {
-                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, variants, include_half, crate::stamp::wet_edge(style, mask)).cloned());
+            if let Some(second) = crate::stamp::second_field(style, mask) {
+                let st = crate::stamp::second_accum_style(style, second);
+                let route = crate::stamp::style_resolve_route(style, mask);
+                let sec_variants = 1 << crate::stamp::accum_variant(&st, false);
+                self.compute.extend(r.pipelines.stamp.second_pipelines(
+                    mode, sec_variants, include_half, route, st.grain_eligibility().paper_tooth, crate::stamp::second_may_need_finish(&st),
+                ).cloned());
             }
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, variants, include_half, mask).cloned());
@@ -476,7 +489,11 @@ impl ShaderBrushKey {
             blender: destination_material::transported(&style).then(|| destination_material::blender(&style)),
             reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
             copies: style.symmetry.is_some(),
-            second: (style.second_tip.as_ref().map_or(0, |second| second.mode as u8), crate::stamp::second_tip_assets(&style).to_vec()),
+            second: (
+                style.second_brush.as_deref().map_or(0, |second| second.join as u8)
+                    | if style.second_color_tip.is_some() { 128 } else { 0 },
+                crate::stamp::second_tip_assets(&style),
+            ),
             wet,
             stamp: [paint_stamp, erase_stamp],
             paper_tooth,
@@ -1162,12 +1179,11 @@ mod tests {
         let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
         brush.wet_mix.pull = 0.5;
         let leaf = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:leaf"));
-        brush.second_tip = Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Off, strength: 1.0, tip: leaf.clone(), ..Default::default() });
         let off = ShaderBrushKey::new(&document, &brush);
-        brush.second_tip.as_mut().unwrap().mode = layer_core::SecondTipMode::Color;
+        brush.second_color = Some(layer_core::TipSecondColor { tip: leaf.clone(), strength: 1.0 });
         let two = ShaderBrushKey::new(&document, &brush);
         assert!(off != two, "turning a wet two-colour load on prepares its pipelines and image");
-        brush.second_tip.as_mut().unwrap().tip = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:splatter"));
+        brush.second_color.as_mut().unwrap().tip = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:splatter"));
         let splatter = ShaderBrushKey::new(&document, &brush);
         assert!(two != splatter, "a new second image is prepared");
         brush.wet_mix.blur = 0.5;
@@ -2465,16 +2481,27 @@ mod gpu_tests {
         let document = Document::new(layer_core::authored::PortableId::random(), 128, 128,
             layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         let leaf = layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::LEAF_TIP_ASSET));
+        let mut second = layer_core::BrushSecond { join: layer_core::SecondBrushJoin::Multiply, strength: 1., ..Default::default() };
+        second.brush.tip = leaf;
         let brush = layer_core::BrushSnapshot {
-            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 1., tip: leaf, ..Default::default() }),
+            second_brush: Some(second),
             ..Default::default()
         };
         renderer.prepare_startup(&document, &brush, false).unwrap();
         crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
             |progress| progress.brush_ready, format_args!("brush preparation timed out"));
-        let variants = crate::stamp::accum_variants(&layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush), false);
-        assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, variants, true, false),
-            "the second tip's passes are ready before the first preview");
+        let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let sec = crate::stamp::second_field(&style, false).unwrap();
+        let st = crate::stamp::second_accum_style(&style, sec);
+        let variants = 1 << crate::stamp::accum_variant(&st, false);
+        assert!(renderer.pipelines.stamp.second_ready(
+            crate::stamp::pool::StorageMode::Scalar,
+            variants,
+            true,
+            crate::stamp::style_resolve_route(&style, false),
+            st.grain_eligibility().paper_tooth,
+            crate::stamp::second_may_need_finish(&st),
+        ), "the second tip's passes are ready before the first preview");
     }
 
     #[test]

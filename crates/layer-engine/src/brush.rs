@@ -77,7 +77,7 @@ struct DynamicPoint {
     stroke_distance: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Registers {
     diameter: f32,
     opacity: f32,
@@ -224,6 +224,15 @@ impl HoverHeading {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SecondGenerator {
+    brush: BrushSnapshot,
+    join: layer_core::SecondBrushJoin,
+    generator: Box<DabGenerator>,
+    staged_taper: Vec<Dab>,
+    scratch: Vec<Dab>,
+}
+
 /// Stateful emitter for one stroke. Reset it with the committed stroke ID so
 /// live rendering and transient stroke correction produce the same variation.
 /// Colors are straight linear document RGB; HSL dynamics use its encoded RGB.
@@ -255,8 +264,7 @@ pub struct DabGenerator {
     turned_landing: bool,
     last_image: Option<u32>,
     images_turned: bool,
-    second_until_next: f32,
-    second_index: u32,
+    second: Option<Box<SecondGenerator>>,
     second_hits: Vec<Dab>,
     evaluation: Evaluation,
     last_contact: Option<Dab>,
@@ -358,8 +366,7 @@ impl Default for DabGenerator {
             turned_landing: false,
             last_image: None,
             images_turned: false,
-            second_until_next: 0.,
-            second_index: 0,
+            second: None,
             second_hits: Vec::new(),
             evaluation: Evaluation::default(),
             last_contact: None,
@@ -392,10 +399,13 @@ impl DabGenerator {
         self.dab_budget = limit;
         self.budget_emitted = 0;
         self.budget_exceeded = false;
+        if let Some(second) = &mut self.second {
+            second.generator.set_dab_budget(limit);
+        }
     }
 
     pub(crate) fn budget_exceeded(&self) -> bool {
-        self.budget_exceeded
+        self.budget_exceeded || self.second.as_ref().is_some_and(|s| s.generator.budget_exceeded())
     }
 
     pub(crate) fn cursor_seed(&mut self, id: StrokeId, brush: &BrushSnapshot) {
@@ -493,8 +503,27 @@ impl DabGenerator {
         self.reset_for_stroke_with_context(stroke_id, brush, layer_core::OrderedStrokeContext::for_view(true, brush.stabilization.input_scale, 1.0));
     }
     pub fn reset_for_stroke_with_context(&mut self, stroke_id: StrokeId, brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext) {
+        self.reset_for_stroke_part(stroke_id, brush, ctx, 0);
+        self.second = brush.active_second_brush().map(|second| {
+            let resolved = second.resolved_brush(brush);
+            let mut generator = Box::new(Self::new(self.space));
+            generator.reset_for_stroke_part(stroke_id, &resolved, ctx, SECOND_TIP_SEED);
+            Box::new(SecondGenerator {
+                brush: resolved,
+                join: second.join,
+                generator,
+                staged_taper: Vec::new(),
+                scratch: Vec::new(),
+            })
+        });
+    }
+
+    fn reset_for_stroke_part(
+        &mut self, stroke_id: StrokeId, brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext, seed_salt: u32,
+    ) {
         self.reset();
-        self.cursor_seed(stroke_id, brush);
+        self.rng = mix_seed(brush.seed ^ seed_salt, stroke_id.0);
+        self.stroke_seed = self.rng;
         self.diameter_scale = ctx.diameter_scale(brush);
         self.init_contact_caches(brush);
         if brush.stabilization.filter == layer_core::InputFilter::Ordered {
@@ -508,9 +537,19 @@ impl DabGenerator {
             self.input = InputPipeline::Ordered(Arc::new(ordered_filter::OrderedInputPipeline::from_brush(brush, ctx)));
         }
     }
+
+    pub fn stroke_color(&self, brush: &BrushSnapshot) -> [f32; 3] {
+        stroke_color_from_seed(self.space, self.stroke_seed, brush)
+    }
+
+    pub fn stroke_color_for(space: RgbSpace, stroke_id: StrokeId, brush: &BrushSnapshot) -> [f32; 3] {
+        stroke_color_from_seed(space, mix_seed(brush.seed, stroke_id.0), brush)
+    }
+
     pub(crate) fn set_ordered_destep_until(&mut self, cut: u32) {
         if let Some(ctx) = &mut self.path.ctx { ctx.destep_until = cut; }
         if let InputPipeline::Ordered(o) = &mut self.input { Arc::make_mut(o).set_destep_until(cut); }
+        if let Some(second) = &mut self.second { second.generator.set_ordered_destep_until(cut); }
     }
     pub(crate) fn is_ordered(&self) -> bool { self.path.ctx.is_some() }
     pub(crate) fn staged_from_micros(&self) -> Option<u32> {
@@ -546,7 +585,15 @@ impl DabGenerator {
             self.drain_ordered_taper(brush, show_end, false, false, output);
         }
         if let Some(fg) = self.path.first_group.take() { output.extend_from_slice(&fg.dabs); }
-        self.flush_contact(brush, output);
+        self.flush_contact_self(brush, output);
+        if let Some(second) = self.second.as_mut() {
+            let mut raw = std::mem::take(&mut second.scratch);
+            raw.clear();
+            let mut scratch2 = None;
+            second.generator.preview_ordered(&mut scratch2, pending, predicted, &second.brush, &mut raw);
+            push_second_raw(second, &mut raw, &mut self.second_hits);
+            second.scratch = raw;
+        }
     }
     fn step_ordered(
         &mut self,
@@ -613,7 +660,6 @@ impl DabGenerator {
     ) -> Rect {
         if holds_first_imprint(brush) { self.held_imprint = Some(curr); return Rect::EMPTY; }
         let mut damage = Rect::EMPTY;
-        if taper.is_none() { self.open_second(curr, brush); }
         let eff = if brush.shape.follow_tilt > 0.5 && self.ordered_context().is_pen {
             0.0
         } else {
@@ -642,9 +688,8 @@ impl DabGenerator {
         let Some(c) = self.last else {
             let curr = dyn_pt(pt, lanes, 0.0, 0.0);
             self.last = Some(curr);
-            if self.path.taper.is_some() {
-                self.open_second(curr, brush);
-                self.path.taper.as_mut().unwrap().poses.push_back(ordered_taper::PendingPose {
+            if let Some(taper) = &mut self.path.taper {
+                taper.poses.push_back(ordered_taper::PendingPose {
                     pose: curr, chord: [0.0; 2], heading_rad: None, initial_direction: None, first: true,
                 });
                 return Rect::EMPTY;
@@ -691,8 +736,6 @@ impl DabGenerator {
             return damage;
         };
         let cp = self.walk_checkpoint(taper.pose_end());
-        let clen = (p2.position().x - p1.position().x).hypot(p2.position().y - p1.position().y);
-        if clen > 1e-4 { self.step_second(p1, p2, clen, brush); }
         let end_distance = if taper.raw.start_settled(taper.plan) && taper.start_walked {
             let mut poses = std::mem::take(&mut taper.poses);
             let query = taper.query(p2.stroke_distance, false);
@@ -795,7 +838,6 @@ impl DabGenerator {
                     }
                 }
             }
-            if poses.is_none() { self.step_second(from, to, l, brush); }
             let (mut last, mut done) = (self.ordered_step(from, brush, taper), 0.0_f32);
             while !self.budget_exceeded
                 && self.path.emitted_copies + poses.as_ref().map_or(0, |b| b.len()) < max_poses
@@ -1122,20 +1164,24 @@ impl DabGenerator {
     /// constant from a pen without a rotation sensor.
     pub fn set_barrel_twist(&mut self, measured: bool) {
         self.barrel_twist = measured;
+        if let Some(second) = &mut self.second {
+            second.generator.set_barrel_twist(measured);
+        }
     }
 
     pub fn reset_for_replay(&mut self, stroke: &Stroke) {
         let ctx = stroke.ordered_context.unwrap_or_else(|| layer_core::OrderedStrokeContext::for_view(true, stroke.brush.stabilization.input_scale, 1.0));
         self.reset_for_stroke_with_context(stroke.id, &stroke.brush, ctx);
-        self.barrel_twist = stroke.barrel_twist;
+        self.set_barrel_twist(stroke.barrel_twist);
         self.begin_taper(&stroke.brush);
     }
 
     pub fn append(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
         if self.is_ordered() {
-            return if can_paint(brush) {
-                self.run_ordered(Some(point), false, brush, output).union(self.track_spray_rest(point, brush, output))
-            } else { Rect::EMPTY };
+            if !can_paint(brush) { return Rect::EMPTY; }
+            let main = self.run_ordered(Some(point), false, brush, output).union(self.track_spray_rest(point, brush, output));
+            let sec = self.forward_second(|s, out| s.generator.append(point, &s.brush, out));
+            return main.union(sec);
         }
         self.append_with_field(point, brush, None, output)
     }
@@ -1161,8 +1207,10 @@ impl DabGenerator {
             return Rect::EMPTY;
         }
         if self.is_ordered() {
-            return self.run_ordered(Some(point), true, brush, output)
+            let main = self.run_ordered(Some(point), true, brush, output)
                 .union(self.track_spray_rest(point, brush, output));
+            let sec = self.forward_second(|s, out| s.generator.append_with_field(point, &s.brush, field, out));
+            return main.union(sec);
         }
         let previous = self.stabilized_input;
         let stabilized = self.stabilize(point, brush, field);
@@ -1172,12 +1220,22 @@ impl DabGenerator {
         );
         let damage = curved.union(self.track_spray_rest(point, brush, output));
         if let Some(s) = self.input.causal_mut() { s.retain_from(point.elapsed_micros); }
-        damage
+        let sec = self.forward_second(|s, out| s.generator.append_with_field(point, &s.brush, field, out));
+        damage.union(sec)
     }
 
     pub(crate) fn append_rest(&mut self, silence_micros: u32, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Option<Rect> {
-        if !can_paint(brush) || !supports_timed_emission(brush) || brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return None; }
-        self.spray_for(silence_micros, brush, output)
+        if !can_paint(brush) { return None; }
+        let main = if supports_timed_emission(brush) && brush.path.continuous_rate_hz > 0.0 && self.taper.is_none() {
+            self.spray_for(silence_micros, brush, output)
+        } else {
+            None
+        };
+        let sec = self.forward_second_rest(silence_micros);
+        match (main, sec) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(Rect::EMPTY).union(b.unwrap_or(Rect::EMPTY))),
+        }
     }
 
     fn track_spray_rest(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
@@ -1281,6 +1339,12 @@ impl DabGenerator {
     }
 
     pub(crate) fn append_continuation(&mut self, endpoint: StrokePoint, brush: &BrushSnapshot, field: &dyn PositionField, output: &mut Vec<Dab>) -> Rect {
+        let damage = self.append_continuation_self(endpoint, brush, field, output);
+        let sec = self.forward_second(|s, out| s.generator.append_continuation(endpoint, &s.brush, field, out));
+        damage.union(sec)
+    }
+
+    fn append_continuation_self(&mut self, endpoint: StrokePoint, brush: &BrushSnapshot, field: &dyn PositionField, output: &mut Vec<Dab>) -> Rect {
         let prev = if has_completions(brush) { self.last.map(|l| l.point) } else { self.stabilized_input };
         let Some(previous) = prev else { return Rect::EMPTY; };
         let end = f64::from(endpoint.elapsed_micros) * 1e-6;
@@ -1456,7 +1520,6 @@ impl DabGenerator {
                 self.landing = Some([0.; 2]);
                 return damage;
             }
-            self.open_second(current, brush);
             let gap = self.place_stamp(current, brush, output, &mut damage);
             if !is_swept_contact(brush) { self.distance_until_next = gap; }
             return damage;
@@ -1502,7 +1565,6 @@ impl DabGenerator {
             last.speed = current.speed;
         }
         self.release_imprint(Some(last), brush, output, &mut damage);
-        self.step_second(last, current, distance, brush);
         let mut seg_start = last;
         if brush.stamp_grain_eligibility().follows_stroke()
             && last.stroke_distance > 0.0
@@ -1642,6 +1704,31 @@ impl DabGenerator {
     }
 
     pub(crate) fn finish_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+        let mut damage = self.finish_contact_self(brush, output);
+        if let Some(second) = self.second.as_mut() {
+            let mut raw = std::mem::take(&mut second.scratch);
+            raw.clear();
+            second.generator.finish_contact(&second.brush, &mut raw);
+            push_second_raw(second, &mut raw, &mut self.second_hits);
+            second.scratch = raw;
+            if second.generator.taper.is_some() {
+                let mut staged = std::mem::take(&mut second.staged_taper);
+                second.generator.shape_final(&second.brush, &mut staged, 0);
+                for dab in staged {
+                    let tagged = dab.as_second_tip();
+                    if second.join.paints_outside_main() {
+                        include_dab(&mut damage, tagged);
+                    }
+                    self.second_hits.push(tagged);
+                }
+            } else if second.join.paints_outside_main() {
+                damage = damage.union(damage_for_dabs(&self.second_hits));
+            }
+        }
+        damage
+    }
+
+    fn finish_contact_self(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
         let mut damage = if self.is_ordered() { self.run_ordered(None, true, brush, output) } else { Rect::EMPTY };
         if self.path.taper.is_some() {
             damage = damage.union(self.finish_ordered_taper(brush, output));
@@ -1654,9 +1741,9 @@ impl DabGenerator {
             return damage.union(self.finish_lift(brush, output));
         }
         if let Some(m) = self.input.causal_mut().and_then(smoothing::PositionSmoother::take_completion_model) {
-            damage = damage.union(self.append_continuation(m.endpoint(), brush, &m, output));
+            damage = damage.union(self.append_continuation_self(m.endpoint(), brush, &m, output));
         }
-        damage = damage.union(self.flush_contact(brush, output));
+        damage = damage.union(self.flush_contact_self(brush, output));
         if let Some(path) = &mut self.dry_completion {
             for dab in path.finish() {
                 include_dab(&mut damage, dab);
@@ -1681,61 +1768,52 @@ impl DabGenerator {
         gap
     }
 
-    fn step_second(&mut self, from: DynamicPoint, to: DynamicPoint, distance: f32, brush: &BrushSnapshot) {
-        let Some(second) = second_path(brush) else { return; };
-        let (gap, mut at, mut placed) = (second_gap(second, brush), self.second_until_next, 0);
-        while at <= distance && placed < MAX_DABS_PER_SEGMENT && !self.budget_exceeded {
-            self.emit_second(interpolate(from, to, at / distance), second, brush);
-            at += gap;
-            placed += 1;
-        }
-        self.second_until_next = (at - distance).max(0.0);
-    }
-
     fn release_imprint(&mut self, moving: Option<DynamicPoint>, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
         if let Some(held) = self.held_imprint.take() {
             let pose = moving.map_or(held, |m| DynamicPoint {
                 direction_turns: m.direction_turns, direction_unwrapped: m.direction_unwrapped, speed: m.speed, ..held
             });
-            self.open_second(pose, brush);
             self.distance_until_next = self.place_stamp(pose, brush, output, damage);
         }
     }
 
-    fn open_second(&mut self, pose: DynamicPoint, brush: &BrushSnapshot) {
-        if let Some(second) = second_path(brush) {
-            self.emit_second(pose, second, brush);
-            self.second_until_next = second_gap(second, brush);
+    pub(super) fn begin_second_taper(&mut self) {
+        if let Some(second) = self.second.as_mut() {
+            second.generator.begin_taper(&second.brush);
         }
     }
 
-    fn emit_second(&mut self, pose: DynamicPoint, second: &layer_core::BrushSecondTip, brush: &BrushSnapshot) {
-        let base_diameter = brush.resolved_diameter();
-        let width = second.width(base_diameter);
-        let index = self.second_index;
-        self.second_index = self.second_index.wrapping_add(1);
-        let heading = pose.direction_unwrapped * std::f32::consts::TAU;
-        let (sin, cos) = heading.sin_cos();
-        let position = pose.position();
-        let distance = pose.stroke_distance / base_diameter;
-        for copy in 0..u32::from(second.count) {
-            if !self.consume_dab_budget() {
-                return;
-            }
-            let seed = stamp_dab_seed(self.stroke_seed ^ SECOND_TIP_SEED, index, copy);
-            let signed = |salt: u32| hash_to_unit(seed ^ salt) * 2.0 - 1.0;
-            let along = signed(0x616c_6f6e) * second.scatter_along * width;
-            let across = signed(0x6163_726f) * second.scatter_across * width;
-            let angle = second.angle + heading * second.follow + signed(0x616e_676c) * std::f32::consts::PI * second.rotation_jitter;
-            let ordinal = index.wrapping_mul(u32::from(second.count)).wrapping_add(copy);
-            self.second_hits.push(Dab::second_tip(
-                Point { x: position.x + cos * along - sin * across, y: position.y + sin * along + cos * across },
-                [width * 0.5, width * 0.5 * second.roundness],
-                [angle.cos(), angle.sin()],
-                stamp_tip_index(&second.tip, ordinal, 0, seed ^ 0x696d_6167),
-                distance,
-            ));
+    fn forward_second(&mut self, f: impl FnOnce(&mut SecondGenerator, &mut Vec<Dab>) -> Rect) -> Rect {
+        let Some(second) = self.second.as_mut() else { return Rect::EMPTY; };
+        let mut raw = std::mem::take(&mut second.scratch);
+        raw.clear();
+        f(second, &mut raw);
+        let before = self.second_hits.len();
+        push_second_raw(second, &mut raw, &mut self.second_hits);
+        second.scratch = raw;
+        if second.join.paints_outside_main() {
+            damage_for_dabs(&self.second_hits[before..])
+        } else {
+            Rect::EMPTY
         }
+    }
+
+    fn forward_second_rest(&mut self, silence_micros: u32) -> Option<Rect> {
+        let second = self.second.as_mut()?;
+        let mut raw = std::mem::take(&mut second.scratch);
+        raw.clear();
+        let emitted = second.generator.append_rest(silence_micros, &second.brush, &mut raw);
+        let before = self.second_hits.len();
+        if emitted.is_some() {
+            push_second_raw(second, &mut raw, &mut self.second_hits);
+        }
+        second.scratch = raw;
+        emitted?;
+        Some(if second.join.paints_outside_main() {
+            damage_for_dabs(&self.second_hits[before..])
+        } else {
+            Rect::EMPTY
+        })
     }
 
     pub(crate) fn path_diameters(&self, brush: &BrushSnapshot) -> f32 {
@@ -1743,12 +1821,31 @@ impl DabGenerator {
     }
 
     pub(crate) fn drain_second(&mut self, output: &mut Vec<Dab>) -> Rect {
-        let damage = damage_for_dabs(&self.second_hits);
+        let expands = self.second.as_ref().is_some_and(|s| s.join.paints_outside_main());
+        let damage = if expands { damage_for_dabs(&self.second_hits) } else { Rect::EMPTY };
         output.append(&mut self.second_hits);
         damage
     }
 
+    pub(crate) fn drain_second_preview(&mut self, output: &mut Vec<Dab>) {
+        if let Some(second) = self.second.as_mut()
+            && second.generator.taper.is_some()
+            && !second.staged_taper.is_empty()
+        {
+            let mut staged = std::mem::take(&mut second.staged_taper);
+            second.generator.shape_final(&second.brush, &mut staged, 0);
+            output.extend(staged.into_iter().map(Dab::as_second_tip));
+        }
+        output.append(&mut self.second_hits);
+    }
+
     pub(crate) fn flush_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+        let damage = self.flush_contact_self(brush, output);
+        let sec = self.forward_second(|s, out| s.generator.flush_contact(&s.brush, out));
+        damage.union(sec)
+    }
+
+    fn flush_contact_self(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
         let mut damage = Rect::EMPTY;
         self.release_imprint(None, brush, output, &mut damage);
         if !is_swept_contact(brush) {
@@ -3116,33 +3213,48 @@ fn pack_native_stamp_grain(
     }
 }
 
-pub(super) fn stamp_tip_index(tip: &layer_core::BrushTip, index: u32, particle: u32, variant: u32) -> u32 {
-    let layer_core::BrushTip::Masks { assets, order } = tip else { return 0 };
-    let count = assets.len() as u32;
-    if count <= 1 {
-        return 0;
-    }
-    let step = index.wrapping_add(particle);
-    match order {
-        layer_core::BrushTipOrder::Repeat => step % count,
-        layer_core::BrushTipOrder::Reverse => {
-            let period = 2 * count - 2;
-            let pos = step % period;
-            if pos < count { pos } else { period - pos }
-        }
-        layer_core::BrushTipOrder::Random => hash32(variant ^ 0x5f37_59df) % count,
-        layer_core::BrushTipOrder::Once => step.min(count - 1),
-    }
-}
-
 const SECOND_TIP_SEED: u32 = 0x5345_4332;
 
-pub(crate) fn second_path(brush: &BrushSnapshot) -> Option<&layer_core::BrushSecondTip> {
-    brush.active_second_tip().filter(|second| second.mode.follows_path())
+fn push_second_raw(second: &mut SecondGenerator, raw: &mut Vec<Dab>, hits: &mut Vec<Dab>) {
+    if second.generator.taper.is_some() {
+        second.staged_taper.append(raw);
+    } else {
+        hits.extend(raw.drain(..).map(Dab::as_second_tip));
+    }
 }
 
-fn second_gap(second: &layer_core::BrushSecondTip, brush: &BrushSnapshot) -> f32 {
-    (second.width(brush.resolved_diameter()) * second.spacing).max(0.25)
+fn stroke_color_from_seed(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapshot) -> [f32; 3] {
+    let mut stroke_only = brush.clone();
+    stroke_only.color_dynamics.stamp_hue_jitter = 0.0;
+    stroke_only.color_dynamics.stamp_saturation_jitter = 0.0;
+    stroke_only.color_dynamics.stamp_lightness_jitter = 0.0;
+    stroke_only.color_dynamics.stamp_secondary_jitter = 0.0;
+    stroke_only.mappings = Arc::from([]);
+    if let Some(opts) = stroke_only.options.as_deref().filter(|o| o.darkness_jitter[0] != 0.0) {
+        let mut o = opts.clone();
+        o.darkness_jitter[0] = 0.0;
+        stroke_only.options = Some(Arc::new(o));
+    }
+    let rgba = if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+        let zero = DynamicPoint {
+            point: StrokePoint {
+                position: Point::default(),
+                pressure: 0.0,
+                tilt: [0.0; 2],
+                twist: 0.0,
+                elapsed_micros: 0,
+            },
+            response_lanes: [0.0; 5],
+            speed: 0.0,
+            direction_turns: 0.0,
+            direction_unwrapped: 0.0,
+            stroke_distance: 0.0,
+        };
+        resolve_one_sided_color(space, &stroke_only, zero, false, 1.0, 0, stroke_seed)
+    } else {
+        resolve_color(space, brush.color_rgba_linear, &Registers::default(), 1.0, &stroke_only, 0, stroke_seed)
+    };
+    [rgba[0], rgba[1], rgba[2]]
 }
 
 fn stamp_dab_seed(stroke_seed: u32, dab_index: u32, particle_index: u32) -> u32 {
@@ -3219,7 +3331,6 @@ fn rest_radius(brush: &BrushSnapshot) -> f32 { REST_DISTANCE_PX / brush.stabiliz
 fn holds_first_imprint(brush: &BrushSnapshot) -> bool {
     brush.shape.angle_law != layer_core::AngleLaw::Simultaneous
         && (brush.shape.follow_direction != 0.0
-            || second_path(brush).is_some_and(|second| second.follow != 0.0)
             || brush.stamp_grain_eligibility().follows_stroke()
             || brush.path.shift != [0.0; 2]
             || [BrushTarget::ShiftAlong, BrushTarget::ShiftAcross].into_iter().any(|target| brush.changes(target))
@@ -4749,17 +4860,20 @@ mod tests {
         }
     }
 
-    fn dual_brush(mode: Option<layer_core::SecondTipMode>, follow: f32) -> BrushSnapshot {
+    fn dual_brush(join: Option<layer_core::SecondBrushJoin>, follow: f32) -> BrushSnapshot {
         BrushSnapshot {
             diameter: 20.0,
             mappings: std::sync::Arc::from([]),
-            second_tip: mode.map(|mode| layer_core::BrushSecondTip {
-                mode,
-                size: 0.5,
-                spacing: 0.5,
-                follow,
-                tip: layer_core::BrushTip::Mask(layer_core::AssetId::from("test:second")),
-                ..Default::default()
+            second_brush: join.map(|join| {
+                let mut second = layer_core::BrushSecond {
+                    join,
+                    size_ratio: 0.5,
+                    ..Default::default()
+                };
+                second.brush.spacing = 0.5;
+                second.brush.shape.follow_direction = follow;
+                second.brush.tip = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:second"));
+                second
             }),
             ..Default::default()
         }
@@ -4783,12 +4897,10 @@ mod tests {
     fn a_second_tip_lays_its_own_hits_along_the_path_and_leaves_the_first_tip_unchanged() {
         let (plain, none) = dual_stroke(&dual_brush(None, 0.0), 10.0);
         assert!(none.is_empty());
-        for mode in [layer_core::SecondTipMode::Off, layer_core::SecondTipMode::Color] {
-            let (dabs, hits) = dual_stroke(&dual_brush(Some(mode), 0.0), 10.0);
-            assert_eq!(dabs, plain, "{mode:?}");
-            assert!(hits.is_empty(), "{mode:?} lays no path hits");
-        }
-        let (dabs, hits) = dual_stroke(&dual_brush(Some(layer_core::SecondTipMode::Multiply), 0.0), 10.0);
+        let (off_dabs, off_hits) = dual_stroke(&dual_brush(Some(layer_core::SecondBrushJoin::Off), 0.0), 10.0);
+        assert_eq!(off_dabs, plain);
+        assert!(off_hits.is_empty());
+        let (dabs, hits) = dual_stroke(&dual_brush(Some(layer_core::SecondBrushJoin::Multiply), 0.0), 10.0);
         assert_eq!(dabs, plain, "the second tip never touches the first tip's dabs or random sequence");
         assert!(dabs.iter().all(|dab| !dab.is_second_tip()));
         assert_eq!(hits.len(), 21, "a hit every 5 px over 100 px, starting at pen-down");
@@ -4796,13 +4908,13 @@ mod tests {
             assert!(hit.is_second_tip());
             assert!((hit.center.x - (10.0 + 5.0 * i as f32)).abs() < 1e-3 && hit.center.y == 50.0, "hit {i} at {:?}", hit.center);
             assert_eq!(hit.radii, [5.0, 5.0]);
-            assert!((hit.contact[2] - 5.0 * i as f32 / 20.0).abs() < 1e-4, "hit {i} distance {}", hit.contact[2]);
+            assert!((hit.contact[2] - 5.0 * i as f32 / 10.0).abs() < 1e-4, "hit {i} distance {}", hit.contact[2]);
         }
     }
 
     #[test]
     fn second_tip_hits_do_not_depend_on_how_densely_the_pen_is_sampled() {
-        let brush = dual_brush(Some(layer_core::SecondTipMode::Multiply), 0.0);
+        let brush = dual_brush(Some(layer_core::SecondBrushJoin::Multiply), 0.0);
         let (_, coarse) = dual_stroke(&brush, 10.0);
         let (_, fine) = dual_stroke(&brush, 2.5);
         assert_eq!(coarse.len(), fine.len());
@@ -4813,7 +4925,7 @@ mod tests {
 
     #[test]
     fn a_direction_following_second_tip_waits_for_a_heading_like_the_first_tip() {
-        let brush = dual_brush(Some(layer_core::SecondTipMode::Multiply), 1.0);
+        let brush = dual_brush(Some(layer_core::SecondBrushJoin::Multiply), 1.0);
         let mut generator = DabGenerator::new(RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(8), &brush);
         let (mut dabs, mut hits) = (Vec::new(), Vec::new());
@@ -4821,7 +4933,7 @@ mod tests {
             generator.append(crate::test_support::point(100.0, 100.0, 0.8, held * 50_000), &brush, &mut dabs);
             generator.drain_second(&mut hits);
         }
-        assert!(dabs.is_empty() && hits.is_empty(), "nothing is laid while the pen rests");
+        assert!(hits.is_empty(), "second brush waits for a heading while resting");
         for step in 1..4u32 {
             let along = 10.0 * step as f32;
             generator.append(crate::test_support::point(100.0, 100.0 + along, 0.8, 150_000 + step * 10_000), &brush, &mut dabs);
@@ -5651,5 +5763,178 @@ mod tests {
         let moving_exp = layer_render::stamp_expand_wet_dabs(&moving_style, &[a, b], &mut None);
         assert!(moving_exp.len() > 2);
         assert_eq!(moving_exp[1].previous_contact, b.previous_contact);
+    }
+
+    #[test]
+    fn per_print_image_order_advances_across_prints_on_main_and_second_brush() {
+        let images = vec![
+            layer_core::AssetId::from("test:img-0"),
+            layer_core::AssetId::from("test:img-1"),
+            layer_core::AssetId::from("test:img-2"),
+        ];
+        for (order, expected) in [
+            (layer_core::BrushTipOrder::Repeat, [0u32, 1, 2, 0, 1, 2]),
+            (layer_core::BrushTipOrder::Reverse, [0, 1, 2, 1, 0, 1]),
+            (layer_core::BrushTipOrder::Once, [0, 1, 2, 2, 2, 2]),
+        ] {
+            let mut main = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            main.diameter = 20.0;
+            main.spacing = 1.0;
+            main.tip = layer_core::BrushTip::Masks { assets: images.clone().into(), order };
+            main.shape.count = 2;
+            main.shape.follow_direction = 0.0;
+            main.stabilization.strength = 0.0;
+            main.taper = layer_core::BrushTaper::default();
+            main.mappings = std::sync::Arc::from([]);
+            let mut second_inner = main.clone();
+            second_inner.second_brush = None;
+            second_inner.second_color = None;
+            main.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(second_inner),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+                size_ratio: 1.0,
+                size_offset: 0.0,
+            });
+            let stroke = layer_core::Stroke::new(
+                StrokeId(201),
+                layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                layer_core::StrokeTool::Brush,
+                main,
+                vec![
+                    crate::test_support::point(20.0, 20.0, 0.8, 0),
+                    crate::test_support::point(120.0, 20.0, 0.8, 20_000),
+                ],
+            )
+            .unwrap();
+            let mut dabs = Vec::new();
+            DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+            let main_slices: Vec<u32> = dabs.iter().filter(|d| !d.is_second_tip()).take(6).map(|d| d.previous[3] as u32).collect();
+            let second_slices: Vec<u32> = dabs.iter().filter(|d| d.is_second_tip()).take(6).map(|d| d.previous[3] as u32).collect();
+            assert_eq!(main_slices, expected, "main {order:?}");
+            assert_eq!(second_slices, expected, "second {order:?}");
+        }
+    }
+
+    #[test]
+    fn second_brush_size_map_heading_hold_timed_rest_and_damage() {
+        let mut base = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        base.diameter = 40.0;
+        base.spacing = 0.25;
+        base.shape.follow_direction = 1.0;
+        base.stabilization.strength = 0.0;
+        base.taper = layer_core::BrushTaper::default();
+        base.mappings = std::sync::Arc::from([]);
+        let mut sec_inner = base.clone();
+        sec_inner.shape.follow_direction = 0.0;
+        sec_inner.spacing = 0.5;
+        sec_inner.second_brush = None;
+        sec_inner.second_color = None;
+
+        for (ratio, offset, d40, d80) in [(0.5, 4.0, 24.0, 44.0), (0.0, 16.0, 16.0, 16.0)] {
+            let mut b40 = base.clone();
+            b40.diameter = 40.0;
+            b40.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(sec_inner.clone()),
+                join: layer_core::SecondBrushJoin::Normal,
+                strength: 1.0,
+                size_ratio: ratio,
+                size_offset: offset,
+            });
+            let mut b80 = b40.clone();
+            b80.diameter = 80.0;
+            assert!((b40.second_brush.as_ref().unwrap().resolved_diameter(b40.resolved_diameter()) - d40).abs() < 1e-4);
+            assert!((b80.second_brush.as_ref().unwrap().resolved_diameter(b80.resolved_diameter()) - d80).abs() < 1e-4);
+        }
+
+        for (join, expands) in [
+            (layer_core::SecondBrushJoin::Normal, true),
+            (layer_core::SecondBrushJoin::Multiply, false),
+            (layer_core::SecondBrushJoin::Difference, false),
+        ] {
+            let mut brush = base.clone();
+            let mut timed_sec = sec_inner.clone();
+            timed_sec.path.continuous_rate_hz = 8.0;
+            brush.second_brush = Some(layer_core::BrushSecond {
+                brush: Box::new(timed_sec),
+                join,
+                strength: 1.0,
+                size_ratio: 0.0,
+                size_offset: 16.0,
+            });
+            let mut generator = DabGenerator::new(RgbSpace::Srgb);
+            generator.reset_for_stroke(StrokeId(202), &brush);
+            let mut out = Vec::new();
+            let tap = crate::test_support::point(60.0, 60.0, 0.8, 0);
+            generator.append(tap, &brush, &mut out);
+            let main_on_tap = out.iter().filter(|d| !d.is_second_tip()).count();
+            let sec_on_tap = out.iter().filter(|d| d.is_second_tip()).count();
+            let sec_damage = generator.drain_second(&mut out);
+            assert_eq!(main_on_tap, 0, "main waits for heading on tap");
+            assert!(sec_on_tap > 0 || out.iter().any(|d| d.is_second_tip()), "second emits on tap while main waits");
+            assert_eq!(!sec_damage.is_empty(), expands, "{join:?} damage expansion");
+
+            out.clear();
+            let moved = crate::test_support::point(120.0, 60.0, 0.8, 50_000);
+            generator.append(moved, &brush, &mut out);
+            generator.drain_second(&mut out);
+            out.clear();
+            generator.append_rest(500_000, &brush, &mut out);
+            generator.drain_second(&mut out);
+            assert!(out.iter().all(|d| d.is_second_tip()), "timed hold emits only second brush");
+            assert!(!out.is_empty(), "timed hold emits second hits");
+        }
+    }
+
+    #[test]
+    fn stroke_color_matches_main_dab_for_both_amplitude_laws() {
+        for law in [layer_core::AmplitudeLaw::Symmetric, layer_core::AmplitudeLaw::OneSided] {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            brush.diameter = 24.0;
+            brush.spacing = 0.5;
+            brush.shape.amplitude_law = law;
+            brush.shape.follow_direction = 0.0;
+            brush.stabilization.strength = 0.0;
+            brush.taper = layer_core::BrushTaper::default();
+            brush.mappings = std::sync::Arc::from([]);
+            brush.color_rgba_linear = [0.65, 0.22, 0.12, 1.0];
+            brush.color_dynamics = layer_core::BrushColorDynamics {
+                stroke_hue_jitter: 0.35,
+                stroke_saturation_jitter: 0.4,
+                stroke_lightness_jitter: 0.3,
+                stroke_secondary_jitter: 0.45,
+                secondary_color_rgba_linear: [0.1, 0.55, 0.8, 1.0],
+                ..Default::default()
+            };
+            if law == layer_core::AmplitudeLaw::OneSided {
+                brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions {
+                    darkness_jitter: [0.0, 0.35],
+                    ..Default::default()
+                }));
+            }
+            for id in 1u64..=12 {
+                let stroke = layer_core::Stroke::new(
+                    StrokeId(id),
+                    layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                    layer_core::StrokeTool::Brush,
+                    brush.clone(),
+                    vec![
+                        crate::test_support::point(40.0, 40.0, 0.75, 0),
+                        crate::test_support::point(80.0, 40.0, 0.75, 16_000),
+                    ],
+                )
+                .unwrap();
+                let mut dabs = Vec::new();
+                DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+                let main_dab = dabs.iter().find(|d| !d.is_second_tip()).unwrap();
+                let main_rgb = [
+                    main_dab.color_rgba_linear[0].to_bits(),
+                    main_dab.color_rgba_linear[1].to_bits(),
+                    main_dab.color_rgba_linear[2].to_bits(),
+                ];
+                let second_rgb = DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(id), &brush).map(f32::to_bits);
+                assert_eq!(second_rgb, main_rgb, "{law:?} stroke {id}");
+            }
+        }
     }
 }

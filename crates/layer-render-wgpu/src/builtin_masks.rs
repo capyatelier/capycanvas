@@ -42,8 +42,8 @@ impl Masks {
             .tip
             .assets()
             .iter()
-            .chain(crate::stamp::second_tip_assets(style))
             .cloned()
+            .chain(crate::stamp::second_tip_assets(style))
             .chain([key.primary, key.grain])
         {
             if let Some(mask) = self.0.iter_mut().find(|m| m.id == id) {

@@ -147,7 +147,10 @@ fn stamp_style(
     blend_mode: BrushBlendMode,
 ) -> DabStyle {
     DabStyle {
-        second_tip: None,
+        second_brush: None,
+        second_color_tip: None,
+        stroke_color: None,
+        recursive_opacity: 1.0,
         second_color: [0.; 3],
         random_turn: 0.,
         grain_seed: None,
@@ -1394,6 +1397,7 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
 }
 
 mod ordered_preview;
+mod second_brush;
 mod wet_edge;
 mod wet_merge;
 mod pull;
@@ -11056,8 +11060,8 @@ fn a_wet_load_keeps_the_opacity_it_picks_up_and_tops_up_to_its_least_opacity() {
 
 #[test]
 fn a_two_colour_wet_load_lays_its_second_colour_where_the_tip_image_says_and_turns_with_the_tip() {
-    use layer_core::{BrushSecondTip, BrushWetMix, ColorMixSpace, SecondTipMode};
-    let paint = |mode: SecondTipMode, rotation: [f32; 2]| {
+    use layer_core::{BrushWetMix, ColorMixSpace, TipSecondColor};
+    let paint = |enabled: bool, rotation: [f32; 2]| {
         let extent = [128u32, 64u32];
         let doc = paint_document(extent, "two-colour-load");
         let tid = target(&doc);
@@ -11067,7 +11071,7 @@ fn a_two_colour_wet_load_lays_its_second_colour_where_the_tip_image_says_and_tur
         r.prepare_asset(&id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
         let wet_mix = BrushWetMix { dilution: 0.0, pull: 1.0, attack: 1.0, charge: 1.0, mix_space: ColorMixSpace::LinearRgb, ..Default::default() };
         let mut brush = wet_test_brush(wet_mix, BrushAccumulation::Flow);
-        brush.second_tip = Some(BrushSecondTip { mode, strength: 1.0, tip: BrushTip::Mask(id), ..Default::default() });
+        brush.second_color = enabled.then(|| TipSecondColor { strength: 1.0, tip: BrushTip::Mask(id) });
         brush.color_dynamics.secondary_color_rgba_linear = [0.0, 0.0, 1.0, 1.0];
         let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
         let mut dab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
@@ -11086,17 +11090,17 @@ fn a_two_colour_wet_load_lays_its_second_colour_where_the_tip_image_says_and_tur
         let px = canonical_pixels(&mut r);
         [52, 76].map(|x| { let p = pixel_at(&px, extent[0], x, 32); [p[0] / p[3], p[2] / p[3]] })
     };
-    let [left, right] = paint(SecondTipMode::Color, [1.0, 0.0]);
+    let [left, right] = paint(true, [1.0, 0.0]);
     assert!(left[1] > 0.9 && left[0] < 0.1 && right[0] > 0.9 && right[1] < 0.1, "second colour on the image's side only: {left:?} {right:?}");
-    let [left, right] = paint(SecondTipMode::Color, [-1.0, 0.0]);
+    let [left, right] = paint(true, [-1.0, 0.0]);
     assert!(right[1] > 0.9 && left[0] > 0.9, "the load turns with the tip: {left:?} {right:?}");
-    let [left, right] = paint(SecondTipMode::Off, [1.0, 0.0]);
+    let [left, right] = paint(false, [1.0, 0.0]);
     assert!(left[0] > 0.9 && right[0] > 0.9 && left[1] < 0.1, "without a second tip the load is one colour: {left:?} {right:?}");
 }
 
 #[test]
 fn a_two_colour_load_from_fine_stripes_lays_an_even_mix_at_reservoir_scale() {
-    use layer_core::{BrushSecondTip, BrushWetMix, ColorMixSpace, SecondTipMode};
+    use layer_core::{BrushWetMix, ColorMixSpace, TipSecondColor};
     let extent = [512u32, 320u32];
     let doc = paint_document(extent, "two-colour-stripes");
     let tid = target(&doc);
@@ -11106,7 +11110,7 @@ fn a_two_colour_load_from_fine_stripes_lays_an_even_mix_at_reservoir_scale() {
     r.prepare_asset(&id, HostImage { width: 256, height: 256, stride: 256, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
     let wet_mix = BrushWetMix { dilution: 0.0, pull: 1.0, attack: 1.0, charge: 1.0, mix_space: ColorMixSpace::LinearRgb, ..Default::default() };
     let mut brush = wet_test_brush(wet_mix, BrushAccumulation::Flow);
-    brush.second_tip = Some(BrushSecondTip { mode: SecondTipMode::Color, strength: 1.0, tip: BrushTip::Mask(id), ..Default::default() });
+    brush.second_color = Some(TipSecondColor { strength: 1.0, tip: BrushTip::Mask(id) });
     brush.color_dynamics.secondary_color_rgba_linear = [0.0, 0.0, 1.0, 1.0];
     let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
     let mut dab = make_dab([256.0, 160.0], 128.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
@@ -11135,14 +11139,14 @@ fn used_wet_deposits(reqs: &super::StampPacketRequirements) -> Vec<usize> {
 
 #[test]
 fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_pipelines() {
-    use layer_core::{BrushSecondTip, BrushWetMix, SecondTipMode};
+    use layer_core::{BrushWetMix, TipSecondColor};
     let extent = [128u32, 64u32];
     let doc = paint_document(extent, "two-wet-strokes");
     let tid = target(&doc);
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut brush = wet_test_brush(BrushWetMix { pull: 1.0, ..Default::default() }, BrushAccumulation::Flow);
     let plain = DabStyle::for_brush(&brush, StrokeTool::Brush);
-    brush.second_tip = Some(BrushSecondTip { mode: SecondTipMode::Color, strength: 1.0, tip: BrushTip::Mask(AssetId::from("test:two-colour")), ..Default::default() });
+    brush.second_color = Some(TipSecondColor { strength: 1.0, tip: BrushTip::Mask(AssetId::from("test:two-colour")) });
     let two = DabStyle::for_brush(&brush, StrokeTool::Brush);
     let dabs = [wet_test_dab(40.0, 0.0, 1.0, 1.0), wet_test_dab(80.0, 0.0, 1.0, 1.0)];
     let batches = [
@@ -12484,9 +12488,13 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
     );
 }
 
-fn second_tip_style(mode: layer_core::SecondTipMode, strength: f32, tip: BrushTip) -> DabStyle {
+fn second_tip_style(join: layer_core::SecondBrushJoin, strength: f32, tip: BrushTip) -> DabStyle {
     let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
-    style.second_tip = Some(layer_core::BrushSecondTip { tip, mode, strength, ..Default::default() });
+    if join.is_active() {
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.tip = tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle { style: sec_style, join, strength }));
+    }
     style
 }
 
@@ -12517,16 +12525,16 @@ fn paint_frames(r: &mut WgpuRasterizer, doc: &Document, extent: [u32; 2], style:
     merged
 }
 
-fn second_tip_expected(mode: layer_core::SecondTipMode, p: f32, s: f32, k: f32) -> f32 {
-    match mode {
-        layer_core::SecondTipMode::Multiply => p * (1.0 - k + k * s),
+fn second_tip_expected(join: layer_core::SecondBrushJoin, p: f32, s: f32, k: f32) -> f32 {
+    match join {
+        layer_core::SecondBrushJoin::Multiply => p * (1.0 - k + k * s),
         _ => p + (p.min(s).min((3.0 * p + s - 1.0).clamp(0.0, 1.0)) - p) * k,
     }
 }
 
 #[test]
 fn second_tip_off_and_dropped_hits_leave_pixels_unchanged() {
-    use layer_core::SecondTipMode::*;
+    use layer_core::SecondBrushJoin::*;
     let extent = [256, 128];
     let doc = doc_with_color(extent, DocumentColor::default());
     let primaries: Vec<Dab> = (0..40).map(|i| make_dab([20.0 + 5.0 * i as f32, 64.0], 14.0, [0.2, 0.5, 0.8, 1.0], 0.7, 0.6)).collect();
@@ -12539,22 +12547,22 @@ fn second_tip_off_and_dropped_hits_leave_pixels_unchanged() {
     for style in [plain.clone(), second_tip_style(Off, 1.0, tip.clone()), second_tip_style(Multiply, 0.0, tip.clone())] {
         let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
         second_tip_image(&mut r, "test:second-off", |_| 255);
-        assert_eq!(paint_frames(&mut r, &doc, extent, &style, std::slice::from_ref(&with_hits)), baseline, "{:?}", style.second_tip);
+        assert_eq!(paint_frames(&mut r, &doc, extent, &style, std::slice::from_ref(&with_hits)), baseline, "{:?}", style.second_brush);
         assert!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().is_none_or(|pool| pool.active_slots() == 0));
     }
 }
 
 #[test]
 fn second_tip_multiply_and_linear_height_match_their_equations_on_scalar_and_colour_strokes() {
-    use layer_core::SecondTipMode::*;
+    use layer_core::SecondBrushJoin::*;
     let extent = [128, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    for (mode, p, byte, k) in [(Multiply, 0.8, 64u8, 0.5), (Multiply, 0.6, 200, 1.0), (LinearHeight, 0.25, 102, 1.0), (LinearHeight, 0.7, 128, 0.6)] {
+    for (join, p, byte, k) in [(Multiply, 0.8, 64u8, 0.5), (Multiply, 0.6, 200, 1.0), (Wash, 0.25, 102, 1.0), (Wash, 0.7, 128, 0.6)] {
         for varied in [false, true] {
             let doc = doc_with_color(extent, color);
             let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
             let tip = second_tip_image(&mut r, "test:second-flat", |_| byte);
-            let style = second_tip_style(mode, k, tip);
+            let style = second_tip_style(join, k, tip);
             let mut dabs = vec![make_dab([64.0, 64.0], 40.0, [0.2, 0.4, 0.6, 1.0], p, 1.0)];
             if varied {
                 dabs.push(make_dab([64.0, 64.0], 40.0, [0.6, 0.4, 0.2, 1.0], p, 1.0));
@@ -12564,12 +12572,12 @@ fn second_tip_multiply_and_linear_height_match_their_equations_on_scalar_and_col
             let batch = make_batch(tid, 7, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent);
             submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &[batch], ..packet(doc.scene(), extent) }).unwrap();
             let storage = r.stamp.active.as_ref().unwrap().storage;
-            assert_eq!(storage == StorageMode::Scalar, !varied, "{mode:?} varied={varied}");
+            assert_eq!(storage == StorageMode::Scalar, !varied, "{join:?} varied={varied}");
             let pixels = paint_frames(&mut r, &doc, extent, &style, &[]);
-            let expected = second_tip_expected(mode, p, f32::from(byte) / 255.0, k);
+            let expected = second_tip_expected(join, p, f32::from(byte) / 255.0, k);
             for (x, y) in [(64, 64), (52, 70), (76, 58)] {
                 let a = pixel_at(&pixels, extent[0], x, y)[3];
-                assert!((a - expected).abs() < 2e-3, "{mode:?} {storage:?} P={p} byte={byte} k={k} at ({x},{y}): {a} != {expected}");
+                assert!((a - expected).abs() < 2e-3, "{join:?} {storage:?} P={p} byte={byte} k={k} at ({x},{y}): {a} != {expected}");
             }
             assert_eq!(pixel_at(&pixels, extent[0], 64, 64)[3] > 0.0, expected > 0.0);
         }
@@ -12582,7 +12590,7 @@ fn second_tip_hits_give_the_same_pixels_however_batches_split_them() {
     let doc = doc_with_color(extent, DocumentColor::default());
     let primaries: Vec<Dab> = (0..44).map(|i| make_dab([20.0 + 5.0 * i as f32, 64.0 + (i % 3) as f32], 14.0, [0.8, 0.3, 0.1, 1.0], 0.5, 0.7)).collect();
     let hits: Vec<Dab> = (0..22).map(|i| second_hit(22.0 + 10.0 * i as f32, 62.0 + (i % 4) as f32, 16.0)).collect();
-    for mode in [layer_core::SecondTipMode::Multiply, layer_core::SecondTipMode::LinearHeight] {
+    for join in [layer_core::SecondBrushJoin::Multiply, layer_core::SecondBrushJoin::Wash] {
         let mut runs: Vec<(&str, Vec<[f32; 4]>)> = Vec::new();
         let interleaved: Vec<Dab> = primaries.chunks(2).zip(hits.iter()).flat_map(|(p, h)| p.iter().copied().chain([*h])).collect();
         let (p1, p2) = primaries.split_at(20);
@@ -12596,13 +12604,13 @@ fn second_tip_hits_give_the_same_pixels_however_batches_split_them() {
         for (name, frames) in layouts {
             let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
             let tip = second_tip_image(&mut r, "test:second-dome", |d| ((1.0 - d).clamp(0.0, 1.0) * 255.0) as u8);
-            let style = second_tip_style(mode, 0.8, tip);
+            let style = second_tip_style(join, 0.8, tip);
             runs.push((name, paint_frames(&mut r, &doc, extent, &style, &frames)));
         }
         let plain_alpha: f32 = runs[0].1.iter().map(|p| p[3]).sum();
-        assert!(plain_alpha > 100.0, "{mode:?} must paint");
+        assert!(plain_alpha > 100.0, "{join:?} must paint");
         for (name, pixels) in &runs[1..] {
-            assert!(pixels == &runs[0].1, "{mode:?} {name} differs from one batch");
+            assert!(pixels == &runs[0].1, "{join:?} {name} differs from one batch");
         }
     }
 }
@@ -12614,7 +12622,7 @@ fn second_tip_prediction_withdraws_to_the_committed_field() {
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
     let tip = second_tip_image(&mut r, "test:second-solid", |_| 255);
-    let style = second_tip_style(layer_core::SecondTipMode::Multiply, 1.0, tip);
+    let style = second_tip_style(layer_core::SecondBrushJoin::Multiply, 1.0, tip);
     let mut committed: Vec<Dab> = (0..36).map(|i| make_dab([20.0 + 5.0 * i as f32, 64.0], 14.0, [0.1, 0.6, 0.3, 1.0], 0.9, 0.8)).collect();
     committed.extend((0..6).map(|i| second_hit(24.0 + 10.0 * i as f32, 64.0, 18.0)));
     let b1 = make_batch(tid, 7, DabBatchKind::Persistent, true, false, 0, committed.len() as u32, style.clone(), extent);
@@ -12645,23 +12653,23 @@ fn second_tip_prediction_withdraws_to_the_committed_field() {
 
 #[test]
 fn second_tip_stroke_across_slot_and_page_seams_is_seamless() {
-    use layer_core::SecondTipMode::*;
+    use layer_core::SecondBrushJoin::*;
     let extent = [640, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    for (mode, k) in [(Multiply, 0.75), (LinearHeight, 0.9)] {
+    for (join, k) in [(Multiply, 0.75), (Wash, 0.9)] {
         let doc = doc_with_color(extent, color);
         let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
         let tip = second_tip_image(&mut r, "test:second-half", |_| 128);
-        let style = second_tip_style(mode, k, tip);
+        let style = second_tip_style(join, k, tip);
         let mut dabs: Vec<Dab> = (0..311).map(|i| make_dab([10.0 + 2.0 * i as f32, 64.0], 20.0, [0.3, 0.3, 0.9, 1.0], 0.8, 1.0)).collect();
         dabs.extend((0..156).map(|i| second_hit(10.0 + 4.0 * i as f32, 64.0, 24.0)));
         let frames: Vec<Vec<Dab>> = dabs.chunks(97).map(<[Dab]>::to_vec).collect();
         let pixels = paint_frames(&mut r, &doc, extent, &style, &frames);
-        let expected = second_tip_expected(mode, 0.8, 128.0 / 255.0, k);
+        let expected = second_tip_expected(join, 0.8, 128.0 / 255.0, k);
         for y in [56, 64, 71] {
             for x in 40..600 {
                 let a = pixel_at(&pixels, extent[0], x, y)[3];
-                assert!((a - expected).abs() < 2e-3, "{mode:?} ({x},{y}): {a} != {expected}");
+                assert!((a - expected).abs() < 2e-3, "{join:?} ({x},{y}): {a} != {expected}");
             }
         }
     }
@@ -12691,15 +12699,15 @@ fn second_tip_preview_strip_applies_the_field_like_the_canvas() {
     let hits = vec![second_hit(32.0, 64.0, 28.0)];
     let plain = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     let off = second_tip_strip(&mut r, 1, plain, primaries.clone());
-    for (id, mode, k) in [(2, layer_core::SecondTipMode::Multiply, 1.0f32), (3, layer_core::SecondTipMode::LinearHeight, 0.5)] {
-        let style = second_tip_style(mode, k, tip.clone());
+    for (id, join, k) in [(2, layer_core::SecondBrushJoin::Multiply, 1.0f32), (3, layer_core::SecondBrushJoin::Wash, 0.5)] {
+        let style = second_tip_style(join, k, tip.clone());
         let dual = second_tip_strip(&mut r, id, style, primaries.iter().chain(&hits).copied().collect());
         for x in [28u32, 36, 100] {
             let p = f32::from(off[(64 * 128 + x) as usize]) / 255.0;
             let s = if x < 50 { 128.0 / 255.0 } else { 0.0 };
-            let expected = second_tip_expected(mode, p, s, k) * 255.0;
+            let expected = second_tip_expected(join, p, s, k) * 255.0;
             let got = f32::from(dual[(64 * 128 + x) as usize]);
-            assert!((got - expected).abs() <= 1.5, "{mode:?} x={x}: {got} != {expected}");
+            assert!((got - expected).abs() <= 1.5, "{join:?} x={x}: {got} != {expected}");
         }
     }
 }
@@ -12740,7 +12748,7 @@ fn a_turned_square_second_tip_reaches_its_corners() {
     let doc = doc_with_color(extent, color);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let tip = second_tip_image(&mut r, "test:second-square", |_| 255);
-    let style = second_tip_style(layer_core::SecondTipMode::Multiply, 1.0, tip);
+    let style = second_tip_style(layer_core::SecondBrushJoin::Multiply, 1.0, tip);
     let turn = std::f32::consts::FRAC_1_SQRT_2;
     let dabs = vec![
         make_dab([64.0, 64.0], 56.0, [0.5, 0.5, 0.5, 1.0], 1.0, 1.0),
@@ -12760,7 +12768,7 @@ fn a_cold_renderer_prepares_a_never_used_built_in_second_tip_before_the_first_st
     let extent = [128, 128];
     let doc = doc_with_color(extent, DocumentColor::default());
     let leaf = AssetId::from(layer_core::LEAF_TIP_ASSET);
-    let style = second_tip_style(layer_core::SecondTipMode::Multiply, 1.0, BrushTip::Mask(leaf.clone()));
+    let style = second_tip_style(layer_core::SecondBrushJoin::Multiply, 1.0, BrushTip::Mask(leaf.clone()));
     let dabs = vec![make_dab([64.0, 64.0], 40.0, [0.2, 0.4, 0.6, 1.0], 1.0, 1.0), second_hit(64.0, 64.0, 30.0)];
     let mut eager = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
     let expected = paint_frames(&mut eager, &doc, extent, &style, std::slice::from_ref(&dabs));
@@ -14340,8 +14348,8 @@ fn wet_deposit_scalar_loop_preserves_odd_width_untouched_lanes_and_group_splits(
     use layer_core::color::source::rgba8_source;
     use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
     use layer_core::{
-        BrushBlendMode, BrushGrain, BrushSecondTip, BrushWetMix, ColorMixSpace, GrainBlendMode,
-        GrainPlacement, SecondTipMode, WetTransparency,
+        BrushBlendMode, BrushGrain, BrushWetMix, ColorMixSpace, GrainBlendMode,
+        GrainPlacement, TipSecondColor, WetTransparency,
     };
 
     let extent = [129u32, 65u32];
@@ -14488,11 +14496,9 @@ fn wet_deposit_scalar_loop_preserves_odd_width_untouched_lanes_and_group_splits(
             scale: 1.0,
             ..Default::default()
         });
-        vb.second_tip = two_color.then(|| BrushSecondTip {
+        vb.second_color = two_color.then(|| TipSecondColor {
             tip: BrushTip::Mask(second_id.clone()),
-            mode: SecondTipMode::Color,
             strength: 0.85,
-            ..Default::default()
         });
         vb.color_dynamics.secondary_color_rgba_linear = [0.95, 0.85, 0.1, 1.0];
         let mut vstyle = DabStyle::for_brush(&vb, StrokeTool::Brush);

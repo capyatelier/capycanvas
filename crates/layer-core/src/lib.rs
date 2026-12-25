@@ -541,97 +541,195 @@ impl BrushTip {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
-pub enum SecondTipMode {
+pub enum SecondBrushJoin {
     #[default]
     Off = 0,
     Multiply = 1,
-    LinearHeight = 2,
-    Color = 5,
+    #[serde(alias = "LinearHeight")]
+    Wash = 2,
+    Normal = 7,
+    Darken = 8,
+    Lighten = 9,
+    LinearBurn = 10,
+    ColorBurn = 11,
+    ColorDodge = 12,
+    Overlay = 13,
+    HardMix = 14,
+    Difference = 15,
+    Divide = 16,
 }
 
-impl SecondTipMode {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Multiply, Self::LinearHeight, Self::Color];
+impl SecondBrushJoin {
+    pub const ALL: [Self; 13] = [
+        Self::Off,
+        Self::Multiply,
+        Self::Wash,
+        Self::Normal,
+        Self::Darken,
+        Self::Lighten,
+        Self::LinearBurn,
+        Self::ColorBurn,
+        Self::ColorDodge,
+        Self::Overlay,
+        Self::HardMix,
+        Self::Difference,
+        Self::Divide,
+    ];
 
-    pub fn paints_wet(self) -> bool {
-        self == Self::Color
+    pub const ACTIVE: [Self; 12] = [
+        Self::Multiply,
+        Self::Wash,
+        Self::Normal,
+        Self::Darken,
+        Self::Lighten,
+        Self::LinearBurn,
+        Self::ColorBurn,
+        Self::ColorDodge,
+        Self::Overlay,
+        Self::HardMix,
+        Self::Difference,
+        Self::Divide,
+    ];
+
+    pub fn is_active(self) -> bool {
+        self != Self::Off
     }
 
-    pub fn follows_path(self) -> bool {
-        !matches!(self, Self::Off | Self::Color)
+    pub fn paints_outside_main(self) -> bool {
+        self == Self::Normal
     }
-}
 
-pub const MAX_SECOND_TIP_COUNT: u8 = 16;
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct BrushSecondTip {
-    pub tip: BrushTip,
-    #[serde(deserialize_with = "deserialize_or_default")]
-    pub mode: SecondTipMode,
-    pub strength: f32,
-    pub size: f32,
-    pub spacing: f32,
-    pub roundness: f32,
-    pub angle: f32,
-    pub follow: f32,
-    pub rotation_jitter: f32,
-    pub scatter_along: f32,
-    pub scatter_across: f32,
-    pub count: u8,
-}
-
-impl Default for BrushSecondTip {
-    fn default() -> Self {
-        Self {
-            tip: BrushTip::AnalyticEllipse,
-            mode: SecondTipMode::Off,
-            strength: 1.0,
-            size: 1.0,
-            spacing: 0.25,
-            roundness: 1.0,
-            angle: 0.0,
-            follow: 0.0,
-            rotation_jitter: 0.0,
-            scatter_along: 0.0,
-            scatter_across: 0.0,
-            count: 1,
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Off),
+            1 => Some(Self::Multiply),
+            2 => Some(Self::Wash),
+            7 => Some(Self::Normal),
+            8 => Some(Self::Darken),
+            9 => Some(Self::Lighten),
+            10 => Some(Self::LinearBurn),
+            11 => Some(Self::ColorBurn),
+            12 => Some(Self::ColorDodge),
+            13 => Some(Self::Overlay),
+            14 => Some(Self::HardMix),
+            15 => Some(Self::Difference),
+            16 => Some(Self::Divide),
+            _ => None,
         }
     }
 }
 
-impl BrushSecondTip {
+pub const MAX_SECOND_TIP_COUNT: u8 = 16;
+pub const MAX_SECOND_SIZE_RATIO: f32 = 1000.0;
+pub const MAX_SECOND_SIZE_OFFSET: f32 = 100_000.0;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TipSecondColor {
+    pub tip: BrushTip,
+    pub strength: f32,
+}
+
+impl Default for TipSecondColor {
+    fn default() -> Self {
+        Self {
+            tip: BrushTip::AnalyticEllipse,
+            strength: 1.0,
+        }
+    }
+}
+
+impl TipSecondColor {
     pub fn validate(&self) -> Result<(), BrushError> {
-        let ranges = [
-            (self.strength, 0.0, 1.0),
-            (self.size, 0.05, 4.0),
-            (self.spacing, 0.005, MAX_BRUSH_SPACING),
-            (self.roundness, 0.02, 1.0),
-            (self.angle, -std::f32::consts::PI, std::f32::consts::PI),
-            (self.follow, 0.0, 1.0),
-            (self.rotation_jitter, 0.0, 1.0),
-            (self.scatter_along, 0.0, MAX_BRUSH_SCATTER_DIAMETERS),
-            (self.scatter_across, 0.0, MAX_BRUSH_SCATTER_DIAMETERS),
-        ];
         let images = self.tip.assets().len();
-        if ranges.iter().any(|&(value, min, max)| !(min..=max).contains(&value))
-            || !(1..=MAX_SECOND_TIP_COUNT).contains(&self.count)
+        if !(0.0..=1.0).contains(&self.strength)
+            || images == 0
             || images > MAX_BRUSH_TIP_IMAGES
-            || matches!(self.tip, BrushTip::Masks { .. }) && images == 0
-            || self.mode.paints_wet() && images == 0
         {
             return Err(BrushError::InvalidAdvanced);
         }
         Ok(())
     }
+}
 
-    pub fn width(&self, diameter: f32) -> f32 {
-        (self.size * diameter).clamp(0.01, MAX_BRUSH_DIAMETER)
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct BrushSecond {
+    pub brush: Box<BrushSnapshot>,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub join: SecondBrushJoin,
+    pub strength: f32,
+    pub size_offset: f32,
+    pub size_ratio: f32,
+}
+
+impl Default for BrushSecond {
+    fn default() -> Self {
+        Self {
+            brush: Box::new(BrushSnapshot {
+                spacing: 0.25,
+                flow: 1.0,
+                hardness: 1.0,
+                mappings: Arc::from([]),
+                rendering: BrushRendering {
+                    accumulation: BrushAccumulation::Max,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            join: SecondBrushJoin::Off,
+            strength: 1.0,
+            size_offset: 0.0,
+            size_ratio: 1.0,
+        }
+    }
+}
+
+impl BrushSecond {
+    pub fn validate(&self, ordered: bool) -> Result<(), BrushError> {
+        if !(0.0..=1.0).contains(&self.strength)
+            || !self.size_ratio.is_finite()
+            || !(0.0..=MAX_SECOND_SIZE_RATIO).contains(&self.size_ratio)
+            || !self.size_offset.is_finite()
+            || !(-MAX_SECOND_SIZE_OFFSET..=MAX_SECOND_SIZE_OFFSET).contains(&self.size_offset)
+            || self.brush.second_brush.is_some()
+            || self.brush.second_color.is_some()
+            || (self.join.is_active() && !ordered && self.brush.rendering.wet_edge > 0.0)
+        {
+            return Err(BrushError::InvalidAdvanced);
+        }
+        self.brush.validate()
     }
 
-    pub fn reach(&self, diameter: f32) -> f32 {
-        let width = self.width(diameter);
-        width * (0.5 + self.scatter_along.hypot(self.scatter_across)) + 2.0
+    pub fn resolved_diameter(&self, main_diameter: f32) -> f32 {
+        let raw = f64::from(self.size_offset) + f64::from(self.size_ratio) * f64::from(main_diameter);
+        raw.clamp(0.01, f64::from(MAX_BRUSH_DIAMETER)) as f32
+    }
+
+    pub fn resolved_brush(&self, main: &BrushSnapshot) -> BrushSnapshot {
+        let mut second = (*self.brush).clone();
+        let diameter = self.resolved_diameter(main.resolved_diameter());
+        second.diameter = diameter;
+        if second.options.as_deref().is_none_or(|o| !o.spacing_caps_size) {
+            second.bounds.minimum_size = second.bounds.minimum_size.min(diameter);
+            second.bounds.maximum_size = second.bounds.maximum_size.max(diameter);
+        }
+        second.execution = BrushExecution::Dry;
+        second.contact = None;
+        second.transport = None;
+        second.deform = BrushDeform::default();
+        second.wet_mix = BrushWetMix::default();
+        second.second_brush = None;
+        second.second_color = None;
+        second.stabilization = main.stabilization;
+        second.color_rgba_linear = [0.0, 0.0, 0.0, 1.0];
+        second.color_dynamics = BrushColorDynamics::default();
+        second.rendering.blend_mode = BrushBlendMode::Normal;
+        second.rendering.burnt_edge = 0.0;
+        if main.stabilization.filter != InputFilter::Ordered {
+            second.rendering.wet_edge = 0.0;
+        }
+        second
     }
 }
 
@@ -1644,8 +1742,10 @@ pub struct BrushSnapshot {
     pub bounds: BrushBounds,
     /// Optional coherent GPU contact model.
     pub contact: Option<BrushContact>,
-    #[serde(default)]
-    pub second_tip: Option<BrushSecondTip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_brush: Option<BrushSecond>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_color: Option<TipSecondColor>,
     #[serde(default)]
     pub curve_evaluator: CurveEvaluator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1688,7 +1788,8 @@ impl Default for BrushSnapshot {
             blender: BrushBlender::default(),
             bounds: BrushBounds::default(),
             contact: None,
-            second_tip: None,
+            second_brush: None,
+            second_color: None,
             curve_evaluator: CurveEvaluator::CapyResponse,
             options: None,
             fixed_auto_taper: false,
@@ -1747,8 +1848,11 @@ impl BrushSnapshot {
                 return Err(BrushError::InvalidAdvanced);
             }
         }
-        if let Some(second) = &self.second_tip {
-            second.validate()?;
+        if let Some(second) = &self.second_brush {
+            second.validate(self.stabilization.filter == InputFilter::Ordered)?;
+        }
+        if let Some(second_color) = &self.second_color {
+            second_color.validate()?;
         }
         if let Some(options) = &self.options {
             options.validate()?;
@@ -1781,7 +1885,9 @@ impl BrushSnapshot {
     }
 
     pub fn needs_document_paper(&self) -> bool {
-        self.grain.is_some() || self.execution == BrushExecution::Watercolor
+        self.grain.is_some()
+            || self.execution == BrushExecution::Watercolor
+            || self.active_second_brush().is_some_and(|second| second.brush.grain.is_some())
     }
 
     pub fn supports_native_stamp_grain(&self) -> bool {
@@ -1874,10 +1980,17 @@ impl BrushSnapshot {
         CompiledCurveSet::sample_opt(self.natural_curves.as_deref(), channel, p)
     }
     pub fn prepare_motion_kernels(&mut self, previous: Option<&Arc<MotionKernels>>) {
-        self.motion_kernels.0 = if self.stabilization.filter == InputFilter::Ordered {
+        let ordered = self.stabilization.filter == InputFilter::Ordered;
+        self.motion_kernels.0 = if ordered {
             let reuse = self.motion_kernels.0.as_ref().or(previous);
             self.options.as_ref().and_then(|o| MotionKernels::compile_reusing(reuse, o.motion[0], o.motion[1]))
         } else { None };
+        if let Some(second) = self.second_brush.as_mut() {
+            second.brush.motion_kernels.0 = if ordered {
+                let reuse = second.brush.motion_kernels.0.as_ref();
+                second.brush.options.as_ref().and_then(|o| MotionKernels::compile_reusing(reuse, o.motion[0], o.motion[1]))
+            } else { None };
+        }
     }
 
     pub fn mixes_stamp_paint(&self) -> bool {
@@ -1898,7 +2011,7 @@ impl BrushSnapshot {
         {
             return false;
         }
-        self.active_second_tip().is_some_and(|second| second.mode == SecondTipMode::Color)
+        self.active_second_color().is_some()
             || self.color_dynamics.stamp_secondary_jitter > 0.0
             || self.color_dynamics.stroke_secondary_jitter > 0.0
             || self.all_rules().any(|mapping| {
@@ -1907,16 +2020,25 @@ impl BrushSnapshot {
             })
     }
 
-    pub fn active_second_tip(&self) -> Option<&BrushSecondTip> {
-        self.second_tip
+    pub fn active_second_color(&self) -> Option<&TipSecondColor> {
+        self.second_color
             .as_ref()
-            .filter(|second| second.mode != SecondTipMode::Off && second.strength > 0.0)
-            .filter(|second| self.is_stamp() && if self.wet_mix.is_active() { second.mode.paints_wet() } else { second.mode.follows_path() })
+            .filter(|second| second.strength > 0.0 && !second.tip.assets().is_empty() && self.mixes_stamp_paint())
     }
 
-    pub fn second_tip_for(&self, tool: StrokeTool, coverage: bool) -> Option<&BrushSecondTip> {
-        self.active_second_tip()
-            .filter(|second| !coverage && (tool == StrokeTool::Brush || second.mode.follows_path()))
+    pub fn second_color_for(&self, tool: StrokeTool, coverage: bool) -> Option<&TipSecondColor> {
+        self.active_second_color()
+            .filter(|_| !coverage && tool == StrokeTool::Brush)
+    }
+
+    pub fn active_second_brush(&self) -> Option<&BrushSecond> {
+        self.second_brush
+            .as_ref()
+            .filter(|second| second.join.is_active() && second.strength > 0.0 && self.is_stamp())
+    }
+
+    pub fn second_brush_for(&self, _tool: StrokeTool, coverage: bool) -> Option<&BrushSecond> {
+        self.active_second_brush().filter(|_| !coverage)
     }
 
     pub fn normalized_for_mask(&self) -> Self {
@@ -1935,7 +2057,8 @@ impl BrushSnapshot {
         brush.transport = None;
         brush.wet_mix = Default::default();
         brush.deform = Default::default();
-        brush.second_tip = None;
+        brush.second_brush = None;
+        brush.second_color = None;
         brush
     }
 
@@ -2095,7 +2218,9 @@ impl BrushSnapshot {
         let scatter_radius = (scatter[0] + shift[0]).hypot(scatter[1] + shift[1]) * extent;
         let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5, |m|
             m.poses.iter().flat_map(|p| p.radii).fold(1_f32, f32::max) * 1.5);
-        let second = self.active_second_tip().filter(|second| second.mode.follows_path()).map_or(0.0, |second| second.reach(diameter));
+        let second = self.active_second_brush()
+            .filter(|second| second.join.paints_outside_main())
+            .map_or(0.0, |second| second.resolved_brush(self).conservative_radius());
         (shape_radius * contact_extent + scatter_radius + 2.0).max(second)
     }
 

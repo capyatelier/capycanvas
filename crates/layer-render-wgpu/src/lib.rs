@@ -2424,8 +2424,8 @@ impl WgpuRasterizer {
             .tip
             .assets()
             .iter()
-            .chain(stamp::second_tip_assets(style))
             .cloned()
+            .chain(stamp::second_tip_assets(style))
             .collect();
         let missing_tip = tips.iter().any(|id| self.texture_view(id).is_err());
         let missing_tooth = tooth_paper.as_ref().is_some_and(|id| self.papers.view(id).is_none());
@@ -2532,11 +2532,61 @@ impl WgpuRasterizer {
                 }
             }
         }
-        for mode in stamp::pipelines::SECOND_MODES {
+        if stamp_reqs.second_accum_variants != 0 {
+            let variants = stamp_reqs.second_accum_variants;
+            self.require_brush(
+                self.pipelines.stamp.accum_pipelines(stamp::pool::StorageMode::Scalar, variants),
+                &mut compiling.compute,
+            );
+            if stamp_reqs.second_paper {
+                self.require_brush(
+                    self.pipelines.stamp.accum_paper_pipelines(stamp::pool::StorageMode::Scalar, variants),
+                    &mut compiling.compute,
+                );
+            }
+            if stamp_reqs.second_finish {
+                self.require_brush([&self.pipelines.stamp.finish_second], &mut compiling.compute);
+            }
+        }
+        for (i, mode) in stamp::pipelines::SECOND_MODES.into_iter().enumerate() {
             for edged in [false, true] {
-                if stamp_reqs.second_modes[mode.index()][usize::from(edged)] {
+                if stamp_reqs.second_plain[i][usize::from(edged)] {
+                    let route = if edged { stamp::pipelines::ResolveRoute::PlainEdged } else { stamp::pipelines::ResolveRoute::Plain };
                     self.require_brush(
-                        self.pipelines.stamp.second_pipelines(mode, stamp_reqs.accum_variants, include_half, edged),
+                        [
+                            Some(self.pipelines.stamp.color_resolve_with_second(mode, false, route, true)),
+                            include_half.then(|| self.pipelines.stamp.color_resolve_with_second(mode, true, route, true)),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                        &mut compiling.compute,
+                    );
+                }
+            }
+            if stamp_reqs.second_ordered[i] {
+                let route = stamp::pipelines::ResolveRoute::OrderedSeparate;
+                self.require_brush(
+                    [
+                        Some(self.pipelines.stamp.color_resolve_with_second(mode, false, route, true)),
+                        include_half.then(|| self.pipelines.stamp.color_resolve_with_second(mode, true, route, true)),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                    &mut compiling.compute,
+                );
+            }
+        }
+        for (i, mode) in stamp::pipelines::WET_MODES.into_iter().enumerate() {
+            for edged in [false, true] {
+                if stamp_reqs.second_wet[i][usize::from(edged)] {
+                    let route = if edged { stamp::pipelines::ResolveRoute::WetEdged } else { stamp::pipelines::ResolveRoute::Wet };
+                    self.require_brush(
+                        [
+                            Some(self.pipelines.stamp.color_resolve_with_second(mode, false, route, true)),
+                            include_half.then(|| self.pipelines.stamp.color_resolve_with_second(mode, true, route, true)),
+                        ]
+                        .into_iter()
+                        .flatten(),
                         &mut compiling.compute,
                     );
                 }
@@ -7202,7 +7252,10 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
 
     pub(crate) fn test_style(execution: BrushExecution) -> DabStyle {
         DabStyle {
-            second_tip: None,
+            second_brush: None,
+            second_color_tip: None,
+            stroke_color: None,
+            recursive_opacity: 1.,
             second_color: [0.; 3],
             random_turn: 0.,
             grain_seed: None,

@@ -353,7 +353,10 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
     let native_grain = brush.supports_native_stamp_grain();
     let grain_ceiling_mapped = brush.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainInteriorStreaks);
     DabStyle {
-        second_tip: None,
+        second_brush: None,
+        second_color_tip: None,
+        stroke_color: None,
+        recursive_opacity: 1.0,
         second_color: [0.; 3],
         random_turn: brush.random_tip_turn(),
         diameter: brush.diameter,

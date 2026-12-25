@@ -756,9 +756,14 @@ pub(crate) fn resolve_live_brush_and_style(
     brush.prepare_motion_kernels(editable.stroke.brush.motion_kernels.0.as_ref());
     let mut style = crate::canvas::stroke_style(renderer, &brush, editable.stroke.tool);
     if let Some(ctx) = editable.stroke.ordered_context { style.diameter = ctx.scale_diameter(&brush, style.diameter); }
-    if style.second_tip.is_none() {
-        brush.second_tip = None;
+    if style.second_brush.is_none() {
+        brush.second_brush = None;
     }
+    style.stroke_color = Some(DabGenerator::stroke_color_for(
+        doc.composition().color.space,
+        editable.seed_stroke_id,
+        &brush,
+    ));
     style.alpha_locked = editable.stroke.alpha_locked;
     style.blend_space = editable.stroke.blend_space;
     style.selection = editable.stroke.selection.clone();
@@ -1167,8 +1172,8 @@ mod tests {
     fn live_edit_dab_job_wire_round_trip_is_bit_identical_to_run() {
         use layer_core::{
             AssetId, BrushColorDynamics, BrushCurve, BrushGrain, BrushMapping, BrushPath,
-            BrushSecondTip, BrushSensor, BrushShape, BrushTaper, BrushTarget, BrushTip,
-            BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement, SecondTipMode,
+            BrushSecond, BrushSensor, BrushShape, BrushTaper, BrushTarget, BrushTip,
+            BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement, SecondBrushJoin,
             TaperMode, color::RgbSpace, default_brush,
         };
 
@@ -1309,19 +1314,23 @@ mod tests {
                 ..BrushMapping::pressure_size()
             },
         ]);
-        second_tip_brush.second_tip = Some(BrushSecondTip {
-            tip: BrushTip::Mask(AssetId::from("second-tip-mask")),
-            mode: SecondTipMode::Multiply,
-            strength: 0.68,
-            size: 1.35,
-            spacing: 0.28,
-            roundness: 0.72,
-            angle: 0.44,
-            follow: 0.5,
-            rotation_jitter: 0.31,
-            scatter_along: 0.22,
-            scatter_across: 0.33,
-            count: 2,
+        second_tip_brush.second_brush = Some({
+            let mut second = BrushSecond {
+                join: SecondBrushJoin::Multiply,
+                strength: 0.68,
+                size_ratio: 1.35,
+                ..Default::default()
+            };
+            second.brush.tip = BrushTip::Mask(AssetId::from("second-tip-mask"));
+            second.brush.spacing = 0.28;
+            second.brush.aspect = 1.0 / 0.72;
+            second.brush.angle_radians = 0.44;
+            second.brush.shape.follow_direction = 0.5;
+            second.brush.shape.rotation_jitter = 0.31;
+            second.brush.path.jitter_along = 0.22;
+            second.brush.path.jitter_across = 0.33;
+            second.brush.shape.count = 2;
+            second
         });
 
         let pen_up_stroke = rich_stroke(&second_tip_brush, true, true, &[4, 9]);
@@ -1360,8 +1369,9 @@ mod tests {
 
         let mut dense_second = untapered_second;
         dense_second.spacing = 10.0;
-        dense_second.second_tip.as_mut().unwrap().spacing = 0.05;
-        dense_second.second_tip.as_mut().unwrap().count = 4;
+        let dense_sec = dense_second.second_brush.as_mut().unwrap();
+        dense_sec.brush.spacing = 0.05;
+        dense_sec.brush.shape.count = 4;
         let dense_stroke = rich_stroke(&dense_second, true, false, &[]);
         let budget_hit = LiveEditDabJob {
             id: 8,

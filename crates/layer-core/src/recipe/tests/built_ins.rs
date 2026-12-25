@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AssetId, BrushCombine, BrushExecution, BrushMapping, BrushRule, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondColorSource, SecondTipMode,
+    AssetId, BrushCombine, BrushExecution, BrushMapping, BrushRule, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondColorSource,
     TaperMode, default_brush,
 };
 use needs::View;
@@ -45,9 +45,8 @@ fn without_what_the_engine_ignores(mut b: BrushSnapshot, recipe: &Recipe) -> Bru
     b.seed = still.seed;
     b.color_rgba_linear = still.color_rgba_linear;
     b.fixed_auto_taper &= b.taper.mode == TaperMode::Auto;
-    b.second_tip = b.second_tip.filter(|second| second.mode != SecondTipMode::Off);
     one_picture(&mut b.tip);
-    if let Some(second) = &mut b.second_tip { one_picture(&mut second.tip); }
+    if let Some(second) = &mut b.second_color { one_picture(&mut second.tip); }
     if b.color_dynamics.secondary_color_source == SecondColorSource::ColorPanel {
         b.color_dynamics.secondary_color_rgba_linear = still.color_dynamics.secondary_color_rgba_linear;
     }

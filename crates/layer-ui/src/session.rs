@@ -8414,7 +8414,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let second_tip_fallback = applied
                 .iter()
                 .any(|(id, _)| id == "second_mode")
-                .then(|| self.engine.configured_brush().second_tip.as_ref().map(|s| s.tip.clone()))
+                .then(|| tool_settings::second_tip_image(self.engine.configured_brush()).cloned())
                 .flatten();
             self.on_live_brush_settings_and_curves_edited(
                 applied,
@@ -8634,7 +8634,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn paints_second_tip(&self, tool: StrokeTool) -> bool {
-        self.papers.second_tip_brush.as_ref().is_some_and(|brush| brush.second_tip_for(tool, self.paints_coverage()).is_some())
+        let coverage = self.paints_coverage();
+        self.papers.second_tip_brush.as_ref().is_some_and(|brush| {
+            brush.second_brush_for(tool, coverage).is_some()
+                || brush.second_color_for(tool, coverage).is_some()
+        })
     }
 
     pub(super) fn paints_coverage(&self) -> bool {

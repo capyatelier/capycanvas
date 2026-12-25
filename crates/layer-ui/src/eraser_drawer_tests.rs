@@ -817,7 +817,7 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
         let brush = s.engine.configured_brush().clone();
         assert!(brush.is_stamp() && brush.contact.is_none(), "{id}");
         assert_eq!(brush.tip, tip.to_brush_tip(), "{id}");
-        assert_eq!(brush.second_tip, None, "{id}");
+        assert!(brush.second_brush.is_none() && brush.second_color.is_none(), "{id}");
         assert_eq!(crate::tool_settings::value(&brush, "scatter_across"), Some(0.4), "{id}");
         assert_eq!(brush.diameter, 40.0, "{id}");
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
@@ -843,7 +843,7 @@ fn eraser_edits_saved_on_stamps_still_load(eraser: u32) {
     let packed = |s: &UiSession<Recorder>| {
         let pack = read_again(&s.tools.capture_brush_pack(&BrushExportTarget::Brush { id: own }, &loc).unwrap());
         let brush = pack.brushes[0].painted().unwrap();
-        assert!(brush.is_stamp() && brush.tip == tip.to_brush_tip() && brush.second_tip.is_none());
+        assert!(brush.is_stamp() && brush.tip == tip.to_brush_tip() && brush.second_brush.is_none() && brush.second_color.is_none());
         pack
     };
     let ink_over_stamp = |s: &UiSession<Recorder>| {

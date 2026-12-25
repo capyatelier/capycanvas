@@ -1366,6 +1366,7 @@ impl DabGenerator {
         if self.taper.is_some() {
             self.dry_completion = None;
         }
+        self.begin_second_taper();
         self.taper.is_some()
     }
 

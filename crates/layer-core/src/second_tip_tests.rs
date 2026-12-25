@@ -1,77 +1,112 @@
-use crate::{BrushSecondTip, BrushSnapshot, BrushTip, SecondTipMode, AssetId, CONTACT_BRUSH_PRESETS, default_brush};
+use crate::{
+    AssetId, BrushSecond, BrushSnapshot, BrushTip, CONTACT_BRUSH_PRESETS, InputFilter,
+    SecondBrushJoin, StrokeTool, TipSecondColor, default_brush,
+};
 
-fn enabled(mode: SecondTipMode) -> BrushSecondTip {
-    BrushSecondTip { mode, tip: BrushTip::Mask(AssetId::from("test:second")), ..Default::default() }
+fn enabled(join: SecondBrushJoin) -> BrushSecond {
+    let mut second = BrushSecond { join, ..Default::default() };
+    second.brush.tip = BrushTip::Mask(AssetId::from("test:second"));
+    second
 }
 
-fn stamp_with(second: BrushSecondTip) -> BrushSnapshot {
-    BrushSnapshot { second_tip: Some(second), ..Default::default() }
+fn stamp_with(second: BrushSecond) -> BrushSnapshot {
+    BrushSnapshot { second_brush: Some(second), ..Default::default() }
+}
+
+fn second_color() -> TipSecondColor {
+    TipSecondColor { tip: BrushTip::Mask(AssetId::from("test:color")), strength: 0.8 }
 }
 
 #[test]
-fn a_second_tip_reads_unknown_modes_fields_and_absence_as_defaults() {
-    let read: BrushSecondTip = serde_json::from_str(r#"{"mode":"Sideways","size":2.0,"glow":3}"#).unwrap();
-    assert_eq!(read, BrushSecondTip { size: 2.0, ..Default::default() });
-    for mode in ["Lightness", "Height", "Gloss"] {
-        let mut saved = serde_json::to_value(stamp_with(enabled(SecondTipMode::Multiply))).unwrap();
-        saved["second_tip"]["mode"] = mode.into();
+fn a_second_brush_reads_unknown_joins_aliases_and_absence_as_defaults() {
+    let read: BrushSecond = serde_json::from_str(r#"{"join":"Sideways","size_ratio":2.0,"glow":3}"#).unwrap();
+    assert_eq!(read, BrushSecond { size_ratio: 2.0, ..Default::default() });
+    let alias: BrushSecond = serde_json::from_str(r#"{"join":"LinearHeight"}"#).unwrap();
+    assert_eq!(alias.join, SecondBrushJoin::Wash);
+    for join in ["Lightness", "Height", "Gloss", "Subtract"] {
+        let mut saved = serde_json::to_value(stamp_with(enabled(SecondBrushJoin::Multiply))).unwrap();
+        saved["second_brush"]["join"] = join.into();
         let brush: BrushSnapshot = serde_json::from_value(saved).unwrap();
-        assert_eq!(brush.second_tip, Some(enabled(SecondTipMode::Off)), "{mode}");
-        assert!(brush.validate().is_ok() && brush.active_second_tip().is_none(), "{mode}");
+        assert_eq!(brush.second_brush, Some(enabled(SecondBrushJoin::Off)), "{join}");
+        assert!(brush.validate().is_ok() && brush.active_second_brush().is_none(), "{join}");
     }
     let mut saved = serde_json::to_value(BrushSnapshot::default()).unwrap();
-    saved.as_object_mut().unwrap().remove("second_tip");
-    assert_eq!(serde_json::from_value::<BrushSnapshot>(saved).unwrap().second_tip, None);
-    let round = stamp_with(enabled(SecondTipMode::LinearHeight));
-    assert_eq!(serde_json::from_value::<BrushSnapshot>(serde_json::to_value(&round).unwrap()).unwrap(), round);
+    saved.as_object_mut().unwrap().remove("second_brush");
+    assert_eq!(serde_json::from_value::<BrushSnapshot>(saved).unwrap().second_brush, None);
+    for join in SecondBrushJoin::ALL {
+        let round = stamp_with(enabled(join));
+        assert_eq!(serde_json::from_value::<BrushSnapshot>(serde_json::to_value(&round).unwrap()).unwrap(), round);
+    }
 }
 
 #[test]
-fn a_second_tip_outside_its_ranges_is_refused() {
-    assert!(stamp_with(enabled(SecondTipMode::Multiply)).validate().is_ok());
-    assert!(stamp_with(BrushSecondTip { mode: SecondTipMode::Multiply, ..Default::default() }).validate().is_ok());
-    let broken: [fn(&mut BrushSecondTip); 12] = [
+fn a_second_brush_and_second_color_validate_limits_and_refuse_stamp_wet_edge() {
+    assert!(stamp_with(enabled(SecondBrushJoin::Multiply)).validate().is_ok());
+    assert!(stamp_with(BrushSecond { join: SecondBrushJoin::Multiply, ..Default::default() }).validate().is_ok());
+    let broken: [fn(&mut BrushSecond); 10] = [
         |s| s.strength = 1.5,
-        |s| s.size = 0.01,
-        |s| s.spacing = 0.0,
-        |s| s.roundness = 0.0,
-        |s| s.angle = 4.0,
-        |s| s.follow = -0.1,
-        |s| s.rotation_jitter = 2.0,
-        |s| s.scatter_along = 17.0,
-        |s| s.scatter_across = f32::NAN,
-        |s| s.count = 0,
-        |s| s.count = 17,
-        |s| s.tip = BrushTip::Masks { assets: std::sync::Arc::from([]), order: Default::default() },
+        |s| s.size_ratio = -0.1,
+        |s| s.size_ratio = f32::NAN,
+        |s| s.size_offset = f32::INFINITY,
+        |s| s.brush.spacing = 0.0,
+        |s| s.brush.aspect = 0.0,
+        |s| s.brush.shape.count = 0,
+        |s| s.brush.tip = BrushTip::Masks { assets: std::sync::Arc::from([]), order: Default::default() },
+        |s| s.brush.second_brush = Some(BrushSecond::default()),
+        |s| s.brush.second_color = Some(second_color()),
     ];
     for (index, break_it) in broken.iter().enumerate() {
-        let mut second = enabled(SecondTipMode::Multiply);
+        let mut second = enabled(SecondBrushJoin::Multiply);
         break_it(&mut second);
         assert!(stamp_with(second).validate().is_err(), "case {index} validated");
     }
-    assert!(stamp_with(BrushSecondTip { mode: SecondTipMode::Color, ..Default::default() }).validate().is_err(), "Color needs an image");
+    let mut stamp_wet = enabled(SecondBrushJoin::Multiply);
+    stamp_wet.brush.rendering.wet_edge = 0.5;
+    assert!(stamp_with(stamp_wet.clone()).validate().is_err());
+    let mut ordered = stamp_with(stamp_wet);
+    ordered.stabilization.filter = InputFilter::Ordered;
+    assert!(ordered.validate().is_ok());
+    assert!(BrushSnapshot { second_color: Some(TipSecondColor::default()), ..Default::default() }.validate().is_err());
+    assert!(BrushSnapshot { second_color: Some(second_color()), ..Default::default() }.validate().is_ok());
 }
 
 #[test]
-fn only_an_enabled_stamp_paints_its_second_tip_and_only_wet_paint_loads_two_colours() {
-    assert!(stamp_with(enabled(SecondTipMode::Multiply)).active_second_tip().is_some());
-    assert!(stamp_with(enabled(SecondTipMode::Off)).active_second_tip().is_none());
-    assert!(stamp_with(BrushSecondTip { strength: 0.0, ..enabled(SecondTipMode::Multiply) }).active_second_tip().is_none());
-    for mode in SecondTipMode::ALL.into_iter().filter(|mode| *mode != SecondTipMode::Off) {
-        let mut wet = stamp_with(enabled(mode));
+fn stamp_dry_and_wet_brushes_activate_second_brush_and_can_combine_with_second_color() {
+    assert!(stamp_with(enabled(SecondBrushJoin::Multiply)).active_second_brush().is_some());
+    assert!(stamp_with(enabled(SecondBrushJoin::Off)).active_second_brush().is_none());
+    assert!(stamp_with(BrushSecond { strength: 0.0, ..enabled(SecondBrushJoin::Multiply) }).active_second_brush().is_none());
+    for join in SecondBrushJoin::ACTIVE {
+        let mut wet = stamp_with(enabled(join));
         wet.wet_mix.pull = 0.5;
-        assert_eq!(wet.active_second_tip().is_some(), mode == SecondTipMode::Color, "{mode:?}");
-        assert_eq!(stamp_with(enabled(mode)).active_second_tip().is_some(), mode != SecondTipMode::Color, "dry {mode:?}");
+        wet.second_color = Some(second_color());
+        assert!(wet.active_second_brush().is_some(), "{join:?}");
+        assert!(wet.active_second_color().is_some(), "{join:?}");
+        assert!(wet.second_brush_for(StrokeTool::Eraser, false).is_some());
+        assert!(wet.second_color_for(StrokeTool::Eraser, false).is_none());
+        assert!(wet.second_brush_for(StrokeTool::Brush, true).is_none());
+        assert!(wet.second_color_for(StrokeTool::Brush, true).is_none());
     }
-    let ink = BrushSnapshot { second_tip: Some(enabled(SecondTipMode::Multiply)), ..default_brush(CONTACT_BRUSH_PRESETS[0]) };
-    assert!(ink.active_second_tip().is_none());
+    let ink = BrushSnapshot { second_brush: Some(enabled(SecondBrushJoin::Multiply)), ..default_brush(CONTACT_BRUSH_PRESETS[0]) };
+    assert!(ink.active_second_brush().is_none());
 }
 
 #[test]
-fn a_wide_scattered_second_tip_widens_the_brush_reach() {
+fn only_normal_widens_conservative_radius_and_size_map_uses_binary64() {
     let plain = BrushSnapshot::default().conservative_radius();
-    let wide = BrushSecondTip { size: 3.0, scatter_across: 4.0, ..enabled(SecondTipMode::Multiply) };
+    let mut wide = enabled(SecondBrushJoin::Normal);
+    wide.size_ratio = 3.0;
+    wide.brush.path.jitter_across = 4.0;
     assert!(stamp_with(wide.clone()).conservative_radius() > plain * 4.0);
-    assert_eq!(stamp_with(BrushSecondTip { mode: SecondTipMode::Off, ..wide.clone() }).conservative_radius(), plain);
-    assert_eq!(stamp_with(BrushSecondTip { mode: SecondTipMode::Color, ..wide }).conservative_radius(), plain, "a tip-locked colour image stays inside the first tip");
+    for join in SecondBrushJoin::ALL.into_iter().filter(|&j| j != SecondBrushJoin::Normal) {
+        let mut other = wide.clone();
+        other.join = join;
+        assert_eq!(stamp_with(other).conservative_radius(), plain, "{join:?}");
+    }
+    let affine = BrushSecond { size_ratio: 100.0, size_offset: -32_768.0, ..Default::default() };
+    let expected = (f64::from(-32_768.0_f32) + f64::from(100.0_f32) * f64::from(327.681_f32)) as f32;
+    assert_eq!(affine.resolved_diameter(327.681), expected);
+    assert!((affine.resolved_diameter(327.681) - 0.1).abs() < 5e-5);
+    let fixed = BrushSecond { size_ratio: 0.0, size_offset: 16.0, ..Default::default() };
+    assert_eq!(fixed.resolved_diameter(80.0), 16.0);
+    assert_eq!(fixed.resolved_diameter(200.0), 16.0);
 }

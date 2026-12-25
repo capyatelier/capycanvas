@@ -590,7 +590,8 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
         out.path = source.path;
         if source.is_stamp() {
             out.tip = source.tip.clone();
-            out.second_tip = source.second_tip.clone();
+            out.second_brush = source.second_brush.clone();
+            out.second_color = source.second_color.clone();
         }
         out.rendering.anti_aliasing = source.rendering.anti_aliasing;
     } else {
@@ -2067,7 +2068,7 @@ pub(crate) fn unavailable_view(
     }
 }
 
-pub(crate) fn tip_shapes(target: TipTarget, mode: layer_core::SecondTipMode) -> &'static [BrushTipShape] {
+pub(crate) fn tip_shapes(target: TipTarget, mode: tool_settings::SecondTipMode) -> &'static [BrushTipShape] {
     use BrushTipShape::*;
     match target {
         TipTarget::Second if mode.paints_wet() => &[Image],
@@ -2525,18 +2526,18 @@ pub(crate) fn view(
     let tip_well = input.brush.is_stamp().then(|| {
         let current = input.tip_override.cloned().unwrap_or_else(|| SavedBrushTip::from_tip(&input.brush.tip));
         let default_tip = SavedBrushTip::from_tip(&input.defaults.tip);
-        tip_well_view(TipTarget::Primary, true, &current, &default_tip, tip_shapes(TipTarget::Primary, layer_core::SecondTipMode::Off), &input, localizer, &about, &command)
+        tip_well_view(TipTarget::Primary, true, &current, &default_tip, tip_shapes(TipTarget::Primary, tool_settings::SecondTipMode::Off), &input, localizer, &about, &command)
     });
     let second_mode = tool_settings::shown_second_tip_mode(input.base_preset, input.brush, input.stroke);
-    let second_well_mode = if second_mode == layer_core::SecondTipMode::Off {
+    let second_well_mode = if second_mode == tool_settings::SecondTipMode::Off {
         let mode = tool_settings::shown_second_tip_mode(input.base_preset, dormant.brush, input.stroke);
-        (mode != layer_core::SecondTipMode::Off).then_some((mode, false))
+        (mode != tool_settings::SecondTipMode::Off).then_some((mode, false))
     } else {
         Some((second_mode, true))
     };
     let second_tip_well = second_well_mode.map(|(mode, enabled)| {
         let saved = |brush: &BrushSnapshot| {
-            let tip = brush.second_tip.as_ref().map_or(layer_core::BrushTip::AnalyticEllipse, |second| second.tip.clone());
+            let tip = tool_settings::second_tip_image(brush).cloned().unwrap_or(layer_core::BrushTip::AnalyticEllipse);
             SavedBrushTip::from_tip(&tool_settings::borrowed_second_tip(mode, &tip, &input.brush.tip).unwrap_or(tip))
         };
         let current = input.second_tip_override.cloned().unwrap_or_else(|| saved(input.brush));

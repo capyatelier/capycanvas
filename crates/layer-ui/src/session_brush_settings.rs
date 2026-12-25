@@ -800,19 +800,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         crate::tool_settings::borrow_second_tip_image(brush);
         if active_brush {
             self.papers.clear_active_assets();
-            self.papers.second_tip_brush = brush.active_second_tip().is_some().then(|| brush.clone());
+            self.papers.second_tip_brush =
+                (brush.active_second_brush().is_some() || brush.active_second_color().is_some())
+                    .then(|| brush.clone());
         }
         let backend_ready = self.engine.backend().preparation_key(self.engine.document()).is_some();
         self.prepare_tip_masks(&mut brush.tip, active_brush.then_some(false), backend_ready)?;
         let painted = crate::tool_settings::painted_second_tip_assets(brush).to_vec();
-        if let Some(second) = &mut brush.second_tip {
+        if let Some(color) = &mut brush.second_color {
             if !painted.is_empty() {
-                if painted.len() < second.tip.assets().len() {
-                    second.tip = layer_core::BrushTip::Mask(painted[0].clone());
+                if painted.len() < color.tip.assets().len() {
+                    color.tip = layer_core::BrushTip::Mask(painted[0].clone());
                 }
-                self.prepare_tip_masks(&mut second.tip, active_brush.then_some(true), backend_ready)?;
+                self.prepare_tip_masks(&mut color.tip, active_brush.then_some(true), backend_ready)?;
             }
-            crate::tool_settings::settle_second_tip(second);
+            if color.tip.assets().is_empty() {
+                brush.second_color = None;
+            }
+        } else if let Some(second) = &mut brush.second_brush
+            && !painted.is_empty()
+        {
+            self.prepare_tip_masks(&mut second.brush.tip, active_brush.then_some(true), backend_ready)?;
         }
         self.prepare_brush_texture(brush, active_brush, backend_ready)?;
         if active_brush && !self.papers.active_assets_pending(true) {
@@ -997,7 +1005,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn one_tip_image(&self, preset: u32, target: brush_settings::TipTarget) -> bool {
-        let mode = self.tools.brush(preset).ok().and_then(|brush| brush.second_tip).map_or(layer_core::SecondTipMode::Off, |second| second.mode);
+        let mode = self.tools.brush(preset).ok().map_or(tool_settings::SecondTipMode::Off, |brush| tool_settings::second_tip_mode(&brush));
         brush_settings::tip_shapes(target, mode) == [brush_settings::BrushTipShape::Image]
     }
 
@@ -1574,7 +1582,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, tap_action: None, selected, preview: None, changed: false };
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);
         let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
-            .or_else(|| defaults.second_tip.as_ref().map(|second| f32::from(second.mode as u8))).unwrap_or(0.);
+            .unwrap_or_else(|| f32::from(tool_settings::second_tip_mode(&defaults) as u8));
         let choices_for = |brush: &layer_core::BrushSnapshot, defaults: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)
                 && (!tool_settings::is_color_setting(choice.id)

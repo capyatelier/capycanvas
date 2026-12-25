@@ -1596,7 +1596,7 @@ impl ToolMemory {
         let defaults = self.type_defaults(id)?;
         Ok(match target {
             crate::TipTarget::Primary => crate::SavedBrushTip::from_tip(&defaults.tip),
-            crate::TipTarget::Second => defaults.second_tip.as_ref().map_or(crate::SavedBrushTip::Round, |second| crate::SavedBrushTip::from_tip(&second.tip)),
+            crate::TipTarget::Second => crate::tool_settings::second_tip_image(&defaults).map_or(crate::SavedBrushTip::Round, crate::SavedBrushTip::from_tip),
         })
     }
     pub(crate) fn tip_of(&self, id: u32, target: crate::TipTarget) -> Result<crate::SavedBrushTip, String> {
@@ -1606,7 +1606,7 @@ impl ToolMemory {
         };
         if target == crate::TipTarget::Second
             && tip.assets().is_empty()
-            && let Some(second) = self.brush(id)?.second_tip.filter(|second| second.mode.paints_wet())
+            && let Some(second) = self.brush(id)?.second_color
         {
             return Ok(crate::SavedBrushTip::from_tip(&second.tip));
         }
@@ -2510,7 +2510,7 @@ impl ToolMemory {
             && brush.is_stamp()
             && saved.is_valid()
         {
-            brush.second_tip.get_or_insert_with(Default::default).tip = saved.to_brush_tip();
+            crate::tool_settings::set_second_tip_image(&mut brush, saved.to_brush_tip());
         }
         Self::apply_saved_texture(&mut brush, images.texture);
         let mut brush = ordered_settings(values).try_fold(brush, |brush, (setting, &value)| {

@@ -1,0 +1,1105 @@
+use super::*;
+use crate::layer_tests::placement::{occurrence_id, paint_document};
+use crate::taper_tests::{draw, engine, settle, stroke, tiles};
+use crate::test_support::{canonical_pixels, pen, wait_until};
+use layer_core::authored::PortableId;
+use layer_core::{
+    AlphaCutoffMode, BrushGrain, BrushOptions, BrushSecond, BrushSnapshot, BrushStabilization,
+    BrushTaper, BrushTipOrder, BrushWetMix, GrainBlendMode, GrainPlacement, Ruler, RulerGeometry,
+    SecondBrushJoin, Selection, SelectionPixels, SymmetryMode, TipSecondColor, WetTransparency,
+};
+use layer_engine::{
+    CanvasEngine, LiveBrushEdit, LiveContactMetadata, LiveEditSubmitResult,
+    PenEvent, PenPhase, SampleFlags,
+};
+
+fn solid_mask(r: &mut WgpuRasterizer, name: &'static str, value: u8) -> BrushTip {
+    second_tip_image(r, name, |_| value)
+}
+
+fn plain_dry_brush(diameter: f32) -> BrushSnapshot {
+    let mut b = default_brush(DefaultBrushPreset::Paintbrush);
+    b.diameter = diameter;
+    b.spacing = 0.25;
+    b.hardness = 1.0;
+    b.flow = 1.0;
+    b.opacity = 1.0;
+    b.color_rgba_linear = [0.8, 0.15, 0.1, 1.0];
+    b.rendering = BrushRendering {
+        accumulation: BrushAccumulation::Max,
+        anti_aliasing: true,
+        ..Default::default()
+    };
+    b.shape.follow_direction = 0.0;
+    b.stabilization = BrushStabilization { strength: 0.0, ..b.stabilization };
+    b.taper = BrushTaper::default();
+    b.mappings = Arc::from([]);
+    b.grain = None;
+    b.wet_mix = BrushWetMix::default();
+    b.contact = None;
+    b.second_brush = None;
+    b.second_color = None;
+    b
+}
+
+fn second_sub_brush() -> BrushSnapshot {
+    let mut s = plain_dry_brush(24.0);
+    s.spacing = 0.35;
+    s.path.jitter_across = 0.4;
+    s
+}
+
+fn with_second(
+    mut main: BrushSnapshot,
+    sub: BrushSnapshot,
+    join: SecondBrushJoin,
+    strength: f32,
+    size_ratio: f32,
+    size_offset_px: f32,
+) -> BrushSnapshot {
+    main.second_brush = Some(BrushSecond {
+        brush: Box::new(sub),
+        join,
+        strength,
+        size_ratio,
+        size_offset: size_offset_px,
+    });
+    main
+}
+
+fn doc_with_blend(extent: [u32; 2], depth: SampleDepth, blend: BlendSpace) -> Document {
+    let mut doc = paint_document(extent, "second-brush");
+    let comp = doc.artwork.compositions.get_mut(doc.artwork.root).unwrap();
+    comp.color = DocumentColor { space: RgbSpace::Srgb, depth };
+    comp.blend = blend;
+    let occ = occurrence_id(&doc);
+    let select = doc.select_occurrence_edit(occ).unwrap();
+    doc.apply(select).unwrap();
+    doc
+}
+
+fn prepare_test_textures(r: &mut WgpuRasterizer) -> (BrushTip, BrushTip, AssetId) {
+    let main_tip = second_tip_image(r, "test:sb-main-tip", |d| {
+        (((1.0 - d) * 4.0).clamp(0.0, 1.0) * 255.0) as u8
+    });
+    let sec_tip = second_tip_image(r, "test:sb-sec-tip", |d| {
+        if d <= 0.95 { ((0.45 + 0.55 * (1.0 - d)).clamp(0.0, 1.0) * 255.0) as u8 } else { 0 }
+    });
+    let grain_id = AssetId::from("test:sb-grain");
+    let grain_bytes: Vec<u8> = (0..64 * 64)
+        .map(|i| {
+            let (x, y) = (i % 64, i / 64);
+            ((((x * 7 + y * 13) % 32) as f32 / 31.0) * 255.0) as u8
+        })
+        .collect();
+    r.prepare_asset(
+        &grain_id,
+        HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &grain_bytes },
+    )
+    .unwrap();
+    (main_tip, sec_tip, grain_id)
+}
+
+fn render_ready_at(engine: &mut CanvasEngine<WgpuRasterizer>, timestamp_ns: u64) {
+    wait_until("live frame must render", || {
+        engine.backend_mut().poll_startup().unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        engine.render_frame_at(timestamp_ns).unwrap();
+        let terms = engine.backend().outstanding_terms();
+        let blocking = terms
+            .iter()
+            .any(|(term, _)| matches!(*term, "startup" | "stamp display" | "held frame" | "settling"));
+        let pending = (
+            engine.has_pending_input(),
+            engine.backend().has_pending_submission(),
+            blocking,
+            terms,
+        );
+        if pending.0 || pending.1 || pending.2 { Err(pending) } else { Ok(()) }
+    });
+}
+
+fn max_pixel_diff(a: &[[f32; 4]], b: &[[f32; 4]]) -> f32 {
+    a.iter()
+        .zip(b)
+        .flat_map(|(pa, pb)| (0..4).map(move |c| (pa[c] - pb[c]).abs()))
+        .fold(0.0f32, f32::max)
+}
+
+fn settle_live(engine: &mut CanvasEngine<WgpuRasterizer>) {
+    wait_until("live edit must settle", || {
+        engine.backend_mut().poll_startup().unwrap();
+        while let Some(job) = engine.take_live_edit_dab_job() {
+            let id = job.id;
+            let out = job.run();
+            engine.complete_live_edit_dab_job(id, out);
+        }
+        engine.render_frame().unwrap();
+        let _ = engine.poll_stamp_publication().unwrap();
+        let pending = [
+            engine.has_pending_input(),
+            engine.has_pending_document_edits(),
+            engine.live_edit_settle_pending(),
+            engine.backend().next_frame() == layer_render::FrameDemand::Work,
+        ];
+        if pending.contains(&true) { Err(pending) } else { Ok(()) }
+    });
+}
+
+fn retry_undo(engine: &mut CanvasEngine<WgpuRasterizer>) {
+    wait_until("undo must complete", || match engine.undo() {
+        Err(layer_core::DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit")) => {
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            Err(())
+        }
+        Ok(true) => Ok(()),
+        other => panic!("unexpected undo result: {other:?}"),
+    });
+    settle(engine);
+}
+
+fn retry_redo(engine: &mut CanvasEngine<WgpuRasterizer>) {
+    wait_until("redo must complete", || match engine.redo() {
+        Err(layer_core::DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit")) => {
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            Err(())
+        }
+        Ok(true) => Ok(()),
+        other => panic!("unexpected redo result: {other:?}"),
+    });
+    settle(engine);
+}
+
+fn make_pen_stroke(first: u64, points: &[([f32; 2], f32, u64)]) -> Vec<PenEvent> {
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, &(pos, pressure, ts))| {
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i + 1 == points.len() {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            PenEvent {
+                timestamp_ns: ts,
+                pressure,
+                ..pen(first + i as u64, phase, pos, SampleFlags::PRIMARY)
+            }
+        })
+        .collect()
+}
+
+fn run_grouped(
+    extent: [u32; 2],
+    blend: BlendSpace,
+    brush: &BrushSnapshot,
+    events: &[PenEvent],
+    cadence: usize,
+) -> Vec<[f32; 4]> {
+    let depth = if blend == BlendSpace::Perceptual { SampleDepth::U8 } else { SampleDepth::F32 };
+    let doc = doc_with_blend(extent, depth, blend);
+    let (mut input, mut eng) = engine(doc, brush.clone(), extent, false);
+    prepare_test_textures(eng.backend_mut());
+    eng.set_brush(brush.clone()).unwrap();
+    settle(&mut eng);
+    draw(&mut eng, &mut input, events, cadence);
+    canonical_pixels(eng.backend_mut())
+}
+
+fn join_expected(join: SecondBrushJoin, m: f32, s: f32, k: f32) -> f32 {
+    if k <= 0.0 {
+        return m;
+    }
+    if join == SecondBrushJoin::Normal {
+        return (m + k * s * (1.0 - m)).clamp(0.0, 1.0);
+    }
+    if m <= 0.0 {
+        return 0.0;
+    }
+    let damp = |j: f32| m.min(j) + (m / (4.0 / 255.0)).clamp(0.0, 1.0) * (j - m).max(0.0);
+    let raw = match join {
+        SecondBrushJoin::Multiply => m * s,
+        SecondBrushJoin::Wash => m.min(s).min((3.0 * m + s - 1.0).clamp(0.0, 1.0)),
+        SecondBrushJoin::Darken => m.min(s),
+        SecondBrushJoin::Lighten => damp(m.max(s)),
+        SecondBrushJoin::LinearBurn => (m + s - 1.0).max(0.0),
+        SecondBrushJoin::ColorBurn => {
+            if m >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                (1.0 - (1.0 - m) / s).max(0.0)
+            }
+        }
+        SecondBrushJoin::ColorDodge => {
+            let j = if s >= 1.0 { 1.0 } else { (m / (1.0 - s)).min(1.0) };
+            damp(j)
+        }
+        SecondBrushJoin::Overlay => {
+            if m < 0.5 { 2.0 * m * s } else { 1.0 - 2.0 * (1.0 - m) * (1.0 - s) }
+        }
+        SecondBrushJoin::HardMix => damp(if m + s >= 1.0 { 1.0 } else { 0.0 }),
+        SecondBrushJoin::Difference => damp((m - s).abs()),
+        SecondBrushJoin::Divide => damp((m / s.max(1.0 / 16384.0)).min(1.0)),
+        SecondBrushJoin::Off | SecondBrushJoin::Normal => m,
+    };
+    m + (raw - m) * k
+}
+
+#[test]
+fn second_brush_frame_grouping_matches_across_joins_and_engines() {
+    let extent = [256, 128];
+    let events = stroke(1, 18, |t| ([24.0 + 190.0 * t, 64.0 + 18.0 * (t * 6.0).sin()], 0.4 + 0.5 * t));
+    let main_tip = BrushTip::Mask(AssetId::from("test:sb-main-tip"));
+    let sec_tip = BrushTip::Mask(AssetId::from("test:sb-sec-tip"));
+    for blend in [BlendSpace::Linear, BlendSpace::Perceptual] {
+        for wet in [false, true] {
+            for join in [SecondBrushJoin::Difference, SecondBrushJoin::Multiply, SecondBrushJoin::Normal] {
+                let mut main = plain_dry_brush(28.0);
+                main.tip = main_tip.clone();
+                main.opacity = 0.85;
+                if wet {
+                    main.wet_mix = BrushWetMix {
+                        charge: 0.7,
+                        pull: 0.6,
+                        dilution: 0.3,
+                        ..Default::default()
+                    };
+                    main.color_dynamics.secondary_color_rgba_linear = [0.1, 0.7, 0.2, 1.0];
+                }
+                let mut sub = second_sub_brush();
+                sub.tip = sec_tip.clone();
+                sub.opacity = 0.8;
+                let brush = with_second(main, sub, join, 0.75, 0.6, 4.0);
+                let all = run_grouped(extent, blend, &brush, &events, events.len());
+                let by1 = run_grouped(extent, blend, &brush, &events, 1);
+                let by3 = run_grouped(extent, blend, &brush, &events, 3);
+                assert!(all.iter().any(|p| p[3] > 0.1), "{blend:?} wet={wet} {join:?} must paint");
+                assert_eq!(by1, all, "{blend:?} wet={wet} {join:?}: frames of 1 != all at once");
+                assert_eq!(by3, all, "{blend:?} wet={wet} {join:?}: frames of 3 != all at once");
+            }
+        }
+    }
+}
+
+#[test]
+fn second_brush_live_finished_undo_redo_and_edit_last_stroke_match_with_second_only_last_frame() {
+    let extent = [256, 128];
+    for join in [SecondBrushJoin::Difference, SecondBrushJoin::Normal] {
+        let mut main = plain_dry_brush(36.0);
+        main.opacity = 0.85;
+        let mut sub = second_sub_brush();
+        sub.path.continuous_rate_hz = 10.0;
+        sub.path.jitter_across = 0.8;
+        let brush = with_second(main, sub, join, 0.85, 0.5, 4.0);
+        let doc = doc_with_blend(extent, SampleDepth::F32, BlendSpace::Linear);
+        let (mut input, mut eng) = engine(doc, brush.clone(), extent, false);
+        eng.set_live_contact(Some(LiveContactMetadata {
+            preset_id: 77,
+            contact_generation: 1,
+            primary_color_linear: brush.color_rgba_linear,
+        }));
+
+        let move_events = [
+            PenEvent { timestamp_ns: 10_000_000, pressure: 0.8, ..pen(1, PenPhase::Down, [60.0, 64.0], SampleFlags::PRIMARY) },
+            PenEvent { timestamp_ns: 20_000_000, pressure: 0.8, ..pen(2, PenPhase::Move, [150.0, 64.0], SampleFlags::PRIMARY) },
+        ];
+        for ev in move_events {
+            input.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+        }
+        render_ready_at(&mut eng, 20_000_000);
+        let before_hold = canonical_pixels(eng.backend_mut());
+
+        for step in 1..=6u64 {
+            render_ready_at(&mut eng, 20_000_000 + step * 120_000_000);
+        }
+        let live_after_hold = canonical_pixels(eng.backend_mut());
+        assert_ne!(live_after_hold, before_hold, "{join:?}: timed hold must change pixels");
+
+        let up = PenEvent { timestamp_ns: 740_000_000, pressure: 0.8, ..pen(3, PenPhase::Up, [150.0, 64.0], SampleFlags::PRIMARY) };
+        input.push(up).unwrap();
+        eng.capture_queued_contact(up);
+        render_ready_at(&mut eng, 740_000_000);
+        settle_live(&mut eng);
+        let finished = canonical_pixels(eng.backend_mut());
+        let max_diff = max_pixel_diff(&live_after_hold, &finished);
+        assert!(
+            max_diff <= 1e-6,
+            "{join:?}: live after second-only last frame must match finished: max_diff={max_diff}",
+        );
+
+        let mut edited = brush.clone();
+        edited.second_brush.as_mut().unwrap().strength = 0.35;
+        assert_eq!(eng.settle_last_stroke(LiveBrushEdit::replace(edited.clone())), LiveEditSubmitResult::Accepted);
+        settle_live(&mut eng);
+        let edited_px = canonical_pixels(eng.backend_mut());
+        assert_ne!(edited_px, finished, "{join:?}: Edit Last Stroke must update second-only hold");
+        assert_eq!(eng.settle_last_stroke(LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        settle_live(&mut eng);
+        assert_eq!(canonical_pixels(eng.backend_mut()), finished, "{join:?}: restoring brush via Edit Last Stroke matches finished");
+
+        retry_undo(&mut eng);
+        let undone = canonical_pixels(eng.backend_mut());
+        assert!(undone.iter().all(|p| p[3] == 0.0), "{join:?}: undo must clear canvas");
+        assert!(tiles(&eng).is_empty(), "{join:?}: undo must leave no tiles");
+
+        retry_redo(&mut eng);
+        assert_eq!(canonical_pixels(eng.backend_mut()), finished, "{join:?}: redo must match finished");
+    }
+
+    let mut main = plain_dry_brush(36.0);
+    main.shape.follow_direction = 1.0;
+    let sub = second_sub_brush();
+    let tap_brush = with_second(main, sub, SecondBrushJoin::Normal, 1.0, 0.5, 6.0);
+    let doc = doc_with_blend(extent, SampleDepth::F32, BlendSpace::Linear);
+    let (mut input, mut eng) = engine(doc, tap_brush.clone(), extent, false);
+    eng.set_live_contact(Some(LiveContactMetadata {
+        preset_id: 78,
+        contact_generation: 1,
+        primary_color_linear: tap_brush.color_rgba_linear,
+    }));
+    let down = PenEvent { timestamp_ns: 10_000_000, pressure: 0.8, ..pen(10, PenPhase::Down, [96.0, 64.0], SampleFlags::PRIMARY) };
+    input.push(down).unwrap();
+    eng.capture_queued_contact(down);
+    render_ready_at(&mut eng, 10_000_000);
+    let live_tap = canonical_pixels(eng.backend_mut());
+    assert!(live_tap.iter().any(|p| p[3] > 0.2), "second-only first frame while main waits for heading must paint live");
+    let up = PenEvent { timestamp_ns: 20_000_000, pressure: 0.8, ..pen(11, PenPhase::Up, [96.0, 64.0], SampleFlags::PRIMARY) };
+    input.push(up).unwrap();
+    eng.capture_queued_contact(up);
+    render_ready_at(&mut eng, 20_000_000);
+    settle_live(&mut eng);
+    let finished_tap = canonical_pixels(eng.backend_mut());
+    let live_sum: f32 = live_tap.iter().map(|p| p[3]).sum();
+    let fin_sum: f32 = finished_tap.iter().map(|p| p[3]).sum();
+    assert!(fin_sum > live_sum + 10.0, "PenUp releases main's held heading imprint onto the second-only live frame: live={live_sum} finished={fin_sum}");
+    assert_eq!(eng.settle_last_stroke(LiveBrushEdit::replace(tap_brush)), LiveEditSubmitResult::Accepted);
+    settle_live(&mut eng);
+    assert_eq!(canonical_pixels(eng.backend_mut()), finished_tap, "Edit Last Stroke on second-only tap must match");
+    retry_undo(&mut eng);
+    assert!(canonical_pixels(eng.backend_mut()).iter().all(|p| p[3] == 0.0));
+    retry_redo(&mut eng);
+    assert_eq!(canonical_pixels(eng.backend_mut()), finished_tap);
+}
+
+#[test]
+fn second_brush_strength_zero_equals_solo_bit_for_bit() {
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color);
+    let tid = target(&doc);
+    let dabs: Vec<Dab> = (0..12)
+        .map(|i| {
+            let mut d = make_dab([28.0 + 6.0 * i as f32, 64.0], 18.0, [0.7, 0.2, 0.1, 1.0], 0.65, 0.75);
+            d.contact = [1.0, 0.0, i as f32 * 0.25, 1.0];
+            d
+        })
+        .collect();
+    let mut with_hits = dabs.clone();
+    with_hits.extend((0..12).map(|i| second_hit(28.0 + 6.0 * i as f32, 64.0, 24.0)));
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind { Dry, Wet, Ordered, Recursive }
+
+    for kind in [Kind::Dry, Kind::Wet, Kind::Ordered, Kind::Recursive] {
+        for opacity in [1.0f32, 0.5] {
+            for wet_edge in [0.0f32, 0.8] {
+                if matches!(kind, Kind::Recursive) && wet_edge > 0.0 {
+                    continue;
+                }
+                let make_base = || {
+                    let mut b = plain_dry_brush(36.0);
+                    b.opacity = opacity;
+                    b.rendering.accumulation = BrushAccumulation::Flow;
+                    b.rendering.wet_edge = wet_edge;
+                    match kind {
+                        Kind::Dry => {}
+                        Kind::Wet => {
+                            b.wet_mix = BrushWetMix { charge: 0.7, pull: 0.5, dilution: 0.3, ..Default::default() };
+                        }
+                        Kind::Ordered => {
+                            b.stabilization.filter = layer_core::InputFilter::Ordered;
+                            b.rendering.accumulation = BrushAccumulation::Gradual;
+                        }
+                        Kind::Recursive => {
+                            b.stabilization.filter = layer_core::InputFilter::Ordered;
+                            b.rendering.accumulation = BrushAccumulation::Gradual;
+                            b.options = Some(Arc::new(BrushOptions { recursive_mixing: true, ..Default::default() }));
+                        }
+                    }
+                    b
+                };
+                let solo_style = DabStyle::for_brush(&make_base(), StrokeTool::Brush);
+                let mut r_solo = WgpuRasterizer::new_native_headless(color).unwrap();
+                let solo_px = paint_frames(&mut r_solo, &doc, extent, &solo_style, std::slice::from_ref(&dabs));
+                assert!(solo_px.iter().any(|p| p[3] > 0.05), "{kind:?} op={opacity} we={wet_edge}");
+
+                for join in [SecondBrushJoin::Multiply, SecondBrushJoin::Difference, SecondBrushJoin::Normal] {
+                    let mut b = make_base();
+                    b.second_brush = Some(BrushSecond {
+                        brush: Box::new(second_sub_brush()),
+                        join,
+                        strength: 0.0,
+                        size_ratio: 1.0,
+                        size_offset: 0.0,
+                    });
+                    let mut pair_style = DabStyle::for_brush(&b, StrokeTool::Brush);
+                    let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+                    sec_style.opacity = 0.8;
+                    pair_style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+                        style: sec_style,
+                        join,
+                        strength: 0.0,
+                    }));
+                    let mut r_pair = WgpuRasterizer::new_native_headless(color).unwrap();
+                    let batch = make_batch(tid, 7, DabBatchKind::Persistent, true, true, 0, with_hits.len() as u32, pair_style, extent);
+                    submit_settled(&mut r_pair, FramePacket { dabs: &with_hits, dab_batches: &[batch], ..packet(doc.scene(), extent) });
+                    let pair_px = canonical_pixels(&mut r_pair);
+                    let solo_bits: Vec<[u32; 4]> = solo_px.iter().map(|p| p.map(f32::to_bits)).collect();
+                    let pair_bits: Vec<[u32; 4]> = pair_px.iter().map(|p| p.map(f32::to_bits)).collect();
+                    assert_eq!(pair_bits, solo_bits, "{kind:?} op={opacity} we={wet_edge} {join:?}: strength 0 must equal solo bit-for-bit");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn second_brush_normal_exact_rules_rim_and_cross_page_undo() {
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color);
+
+    for wet in [false, true] {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let half_tip = solid_mask(&mut r, "test:sb-half-127", 127);
+        let full_tip = solid_mask(&mut r, "test:sb-full-255", 255);
+        let mut style = if wet {
+            DabStyle::for_brush(
+                &wet_test_brush(BrushWetMix { charge: 1.0, pull: 0.0, dilution: 0.0, ..Default::default() }, BrushAccumulation::Max),
+                StrokeTool::Brush,
+            )
+        } else {
+            stamp_style(BrushAccumulation::Max, 0.5, BlendSpace::Linear, BrushBlendMode::Normal)
+        };
+        style.opacity = 0.5;
+        style.tip = half_tip;
+        style.rendering.wet_edge = 1.0;
+        style.stroke_color = Some([0.0, 0.0, 1.0]);
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.tip = full_tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join: SecondBrushJoin::Normal,
+            strength: 1.0,
+        }));
+        let mut main_dab = make_dab([32.0, 32.0], 14.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+        main_dab.material[2] = 1.0;
+        let sec_inside_tile = second_hit(32.0, 32.0, 26.0);
+        let sec_outside_tile = second_hit(96.0, 32.0, 14.0);
+        let pixels = paint_frames(&mut r, &doc, extent, &style, &[vec![main_dab, sec_inside_tile, sec_outside_tile]]);
+
+        let center = pixel_at(&pixels, extent[0], 32, 32);
+        assert!((center[3] - 0.9375).abs() < 2e-3, "wet={wet} center alpha={} expected 0.9375", center[3]);
+        let un_r = center[0] / center[3];
+        let un_b = center[2] / center[3];
+        assert!((un_r - un_b).abs() < 0.02 && un_r > 0.1 && un_b > 0.1, "wet={wet} center half of each color: r={un_r} b={un_b}");
+
+        let same_tile_untouched = pixel_at(&pixels, extent[0], 12, 32);
+        assert!((same_tile_untouched[3] - 0.5).abs() < 2e-3, "wet={wet} untouched pixel inside 64px depth tile must get 0 rim: got {}", same_tile_untouched[3]);
+        assert!(same_tile_untouched[0].abs() < 1e-4 && (same_tile_untouched[2] / same_tile_untouched[3] - 1.0).abs() < 2e-3, "wet={wet} same-tile untouched color={same_tile_untouched:?}");
+
+        let other_tile_untouched = pixel_at(&pixels, extent[0], 96, 32);
+        assert!((other_tile_untouched[3] - 0.5).abs() < 2e-3, "wet={wet} untouched pixel outside depth tile must get 0 rim: got {}", other_tile_untouched[3]);
+        assert!(other_tile_untouched[0].abs() < 1e-4 && (other_tile_untouched[2] / other_tile_untouched[3] - 1.0).abs() < 2e-3, "wet={wet} other-tile untouched color={other_tile_untouched:?}");
+    }
+
+    for ordered in [false, true] {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-rec-full", 255);
+        let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.ordered_stamp = ordered;
+        style.recursive_mixing = true;
+        style.recursive_opacity = 0.5;
+        style.opacity = 1.0;
+        style.tip = full_tip.clone();
+        style.stroke_color = Some([0.0, 0.0, 1.0]);
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.tip = full_tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join: SecondBrushJoin::Normal,
+            strength: 1.0,
+        }));
+        let dabs = vec![
+            make_dab([64.0, 64.0], 24.0, [1.0, 0.0, 0.0, 1.0], 0.5, 1.0),
+            second_hit(64.0, 64.0, 24.0),
+        ];
+        let px = paint_frames(&mut r, &doc, extent, &style, &[dabs]);
+        let c = pixel_at(&px, extent[0], 64, 64);
+        assert!((c[3] - 0.75).abs() < 2e-3, "ordered={ordered} recursive alpha={} expected 0.75", c[3]);
+        assert!((c[0] / c[3] - (2.0 / 3.0)).abs() < 2e-3, "ordered={ordered} main share={} expected 2/3", c[0] / c[3]);
+        assert!((c[2] / c[3] - (1.0 / 3.0)).abs() < 2e-3, "ordered={ordered} second share={} expected 1/3", c[2] / c[3]);
+    }
+
+    for wet in [false, true] {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-faint-full", 255);
+        let mut style = if wet {
+            DabStyle::for_brush(
+                &wet_test_brush(BrushWetMix { charge: 1.0, pull: 0.0, dilution: 0.0, ..Default::default() }, BrushAccumulation::Max),
+                StrokeTool::Brush,
+            )
+        } else {
+            stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal)
+        };
+        style.opacity = 1.0;
+        style.stroke_color = Some([0.2, 0.8, 0.4]);
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.tip = full_tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join: SecondBrushJoin::Normal,
+            strength: 1.0,
+        }));
+        let faint = Dab { flow: 1.0 / 65535.0, ..second_hit(64.0, 64.0, 20.0) };
+        let px = paint_frames(&mut r, &doc, extent, &style, &[vec![faint]]);
+        let c = pixel_at(&px, extent[0], 64, 64);
+        let expected_a = 1.0 / 65535.0;
+        assert!((c[3] - expected_a).abs() < 1e-6, "wet={wet} faint alpha={} expected {expected_a}", c[3]);
+        let rgb = [c[0] / c[3], c[1] / c[3], c[2] / c[3]];
+        for ch in 0..3 {
+            assert!((rgb[ch] - [0.2, 0.8, 0.4][ch]).abs() < 1e-3, "wet={wet} faint rgb={rgb:?}");
+        }
+    }
+
+    let mix_colors = |blend_space: BlendSpace| {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-mix-full", 255);
+        let mut style = stamp_style(BrushAccumulation::Max, 1.0, blend_space, BrushBlendMode::Normal);
+        style.tip = full_tip.clone();
+        style.stroke_color = Some([0.0, 1.0, 0.0]);
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, blend_space, BrushBlendMode::Normal);
+        sec_style.tip = full_tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join: SecondBrushJoin::Normal,
+            strength: 1.0,
+        }));
+        let dabs = vec![
+            make_dab([64.0, 64.0], 24.0, [1.0, 0.0, 0.0, 1.0], 0.5, 1.0),
+            second_hit(64.0, 64.0, 24.0),
+        ];
+        pixel_at(&paint_frames(&mut r, &doc, extent, &style, &[dabs]), extent[0], 64, 64)
+    };
+    let lin = mix_colors(BlendSpace::Linear);
+    let perc = mix_colors(BlendSpace::Perceptual);
+    assert!((lin[0] - 0.5).abs() < 2e-3 && (lin[1] - 0.5).abs() < 2e-3, "linear mix={lin:?}");
+    assert!((perc[0] - 0.214).abs() < 0.01 && (perc[1] - 0.214).abs() < 0.01, "perceptual mix={perc:?}");
+
+    for (keep, alpha_locked) in [(true, false), (false, true)] {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-lock-full", 255);
+        let mut style = if keep {
+            DabStyle::for_brush(
+                &wet_test_brush(
+                    BrushWetMix { charge: 0.8, pull: 0.2, dilution: 0.2, transparency: WetTransparency::Keep, ..Default::default() },
+                    BrushAccumulation::Max,
+                ),
+                StrokeTool::Brush,
+            )
+        } else {
+            stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal)
+        };
+        style.alpha_locked = alpha_locked;
+        style.stroke_color = Some([0.0, 0.0, 1.0]);
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.tip = full_tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join: SecondBrushJoin::Normal,
+            strength: 1.0,
+        }));
+        let tid = target(&doc);
+        let ground_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        let ground_dab = make_dab([32.0, 64.0], 20.0, [0.8, 0.2, 0.1, 0.5], 1.0, 1.0);
+        let gb = make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, ground_style, extent);
+        submit_settled(&mut r, FramePacket { reset_layers: true, dabs: &[ground_dab], dab_batches: &[gb], ..packet(doc.scene(), extent) });
+        let hits = vec![second_hit(32.0, 64.0, 20.0), second_hit(96.0, 64.0, 20.0)];
+        let px = paint_frames(&mut r, &doc, extent, &style, &[hits]);
+        assert_eq!(pixel_at(&px, extent[0], 96, 64)[3], 0.0, "keep={keep} locked={alpha_locked}: clear paper must stay empty");
+        let on_paint = pixel_at(&px, extent[0], 32, 64);
+        assert!((on_paint[3] - 0.5).abs() < 2e-3, "keep={keep} locked={alpha_locked}: painted alpha stays 0.5, got {}", on_paint[3]);
+        assert!(on_paint[2] > 0.4, "keep={keep} locked={alpha_locked}: second color still paints on existing alpha: {on_paint:?}");
+    }
+
+    let wide = [512, 256];
+    let mut main = plain_dry_brush(24.0);
+    main.spacing = 0.5;
+    let mut sub = second_sub_brush();
+    sub.spacing = 0.5;
+    sub.path.jitter_across = 0.0;
+    let brush = with_second(main, sub, SecondBrushJoin::Normal, 1.0, 0.0, 220.0);
+    let wide_doc = doc_with_blend(wide, SampleDepth::F32, BlendSpace::Linear);
+    let (mut input, mut eng) = engine(wide_doc, brush, wide, false);
+    let cross_events = make_pen_stroke(1, &[([185.0, 128.0], 0.8, 10_000_000), ([195.0, 128.0], 0.8, 20_000_000)]);
+    for ev in &cross_events {
+        input.push(*ev).unwrap();
+    }
+    eng.render_frame_at(10_000_000).unwrap();
+    eng.render_frame_at(20_000_000).unwrap();
+    settle(&mut eng);
+    let cross_px = canonical_pixels(eng.backend_mut());
+    assert!(pixel_at(&cross_px, wide[0], 280, 128)[3] > 0.5, "Normal second brush must paint page [1, 0]");
+    assert!(tiles(&eng).keys().any(|k| k.coordinate[0] == 1), "page [1, 0] must be stored in document tiles");
+    retry_undo(&mut eng);
+    assert!(canonical_pixels(eng.backend_mut()).iter().all(|p| p[3] == 0.0), "undo must clear cross-page Normal stroke");
+    assert!(tiles(&eng).is_empty(), "undo must remove page [1, 0] tile");
+}
+
+#[test]
+fn second_brush_mirror_symmetry_and_selection_run_once_after_accumulation() {
+    let extent = [512, 256];
+    for join in [SecondBrushJoin::Multiply, SecondBrushJoin::Normal] {
+        let mut main = plain_dry_brush(40.0);
+        main.flow = 0.5;
+        main.spacing = 0.5;
+        let mut sub = second_sub_brush();
+        sub.flow = 0.5;
+        sub.spacing = 0.5;
+        sub.path.jitter_across = 0.0;
+        let brush = with_second(main, sub, join, 1.0, 1.0, 0.0);
+        let doc = doc_with_blend(extent, SampleDepth::F32, BlendSpace::Linear);
+        let (mut input, mut eng) = engine(doc, brush.clone(), extent, false);
+        let ruler = Ruler::new(
+            PortableId::random(),
+            RulerGeometry::Symmetry {
+                center: Point { x: 256.0, y: 128.0 },
+                end: Point { x: 256.0, y: 0.0 },
+                mode: SymmetryMode::Mirror,
+                sections: 2,
+            },
+        );
+        let edit = eng.document().ruler_edit(vec![ruler]).unwrap();
+        eng.apply_edit(edit).unwrap();
+        settle(&mut eng);
+
+        let evs = make_pen_stroke(1, &[([248.0, 128.0], 1.0, 10_000_000), ([248.0, 128.0], 1.0, 20_000_000)]);
+        draw(&mut eng, &mut input, &evs, 1);
+        let px = canonical_pixels(eng.backend_mut());
+        let expected = join_expected(join, 0.5, 0.5, 1.0);
+        let on_axis = pixel_at(&px, extent[0], 256, 128)[3];
+        assert!(
+            (on_axis - expected).abs() < 3e-3,
+            "{join:?}: overlapping mirrored halves under Max must stay 0.5 before one join: got {on_axis}, expected {expected}"
+        );
+        for x in 210..256u32 {
+            let l = pixel_at(&px, extent[0], x, 128)[3];
+            let r = pixel_at(&px, extent[0], 511 - x, 128)[3];
+            assert!((l - r).abs() < 1e-2, "{join:?}: mirror asymmetry at x={x}: {l} vs {r}");
+        }
+    }
+
+    let sel_extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(sel_extent, color);
+    let half_word = u32::from_le_bytes([128, 128, 128, 128]);
+    let sel_pixels = Arc::new(SelectionPixels::bytes(sel_extent, [0, 0, 128, 128], vec![half_word; (128 / 4) * 128]).unwrap());
+    let sel = Arc::new(Selection::pixels(sel_pixels));
+    for ordered in [false, true] {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-sel-full", 255);
+        let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.ordered_stamp = ordered;
+        style.tip = full_tip.clone();
+        style.selection = Some(sel.clone());
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.tip = full_tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join: SecondBrushJoin::Multiply,
+            strength: 1.0,
+        }));
+        let dabs = vec![
+            make_dab([64.0, 64.0], 24.0, [0.5, 0.2, 0.8, 1.0], 0.8, 1.0),
+            Dab { flow: 0.6, ..second_hit(64.0, 64.0, 24.0) },
+        ];
+        let px = paint_frames(&mut r, &doc, sel_extent, &style, &[dabs]);
+        let expected = 0.8 * 0.6 * (128.0 / 255.0);
+        let got = pixel_at(&px, sel_extent[0], 64, 64)[3];
+        assert!((got - expected).abs() < 3e-3, "ordered={ordered} selection once after join: got {got} expected {expected}");
+    }
+}
+
+#[test]
+fn second_brush_all_twelve_joins_finish_second_and_two_colors() {
+    use SecondBrushJoin::*;
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color);
+
+    let eval_gpu = |join: SecondBrushJoin, m: f32, s: f32, k: f32| -> f32 {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-join-full", 255);
+        let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.tip = full_tip.clone();
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.tip = full_tip;
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle { style: sec_style, join, strength: k }));
+        let mut dabs = Vec::new();
+        if m > 0.0 {
+            dabs.push(make_dab([64.0, 64.0], 24.0, [0.3, 0.5, 0.7, 1.0], m, 1.0));
+        }
+        if s > 0.0 {
+            dabs.push(Dab { flow: s, ..second_hit(64.0, 64.0, 24.0) });
+        }
+        pixel_at(&paint_frames(&mut r, &doc, extent, &style, &[dabs]), extent[0], 64, 64)[3]
+    };
+
+    let all_twelve = [
+        Multiply, Wash, Normal, Darken, Lighten, LinearBurn, ColorBurn, ColorDodge, Overlay,
+        HardMix, Difference, Divide,
+    ];
+    for join in all_twelve {
+        for (m, s, k) in [(0.6, 0.4, 1.0), (0.3, 0.75, 0.7)] {
+            let got = eval_gpu(join, m, s, k);
+            let exp = join_expected(join, m, s, k);
+            assert!((got - exp).abs() < 3e-3, "{join:?} m={m} s={s} k={k}: got {got} expected {exp}");
+        }
+    }
+
+    assert_eq!(eval_gpu(ColorBurn, 65534.0 / 65535.0, 0.0, 1.0), 0.0, "ColorBurn at s=0, m<1 must be 0");
+    assert_eq!(eval_gpu(ColorBurn, 1.0, 0.0, 1.0), 1.0, "ColorBurn at s=0, m=1 must jump to 1");
+    assert_eq!(eval_gpu(HardMix, 65534.0 / 65535.0, 0.0, 1.0), 0.0, "HardMix m+s<1 must be 0");
+    assert!((eval_gpu(HardMix, 0.5, 0.5, 1.0) - 1.0).abs() < 1e-4, "HardMix m+s==1 must be 1");
+
+    let faint_m = 2.0 / 255.0;
+    for starred in [Lighten, ColorDodge, HardMix, Difference, Divide] {
+        let got_inc = eval_gpu(starred, faint_m, 1.0, 1.0);
+        let exp_inc = join_expected(starred, faint_m, 1.0, 1.0);
+        assert!((got_inc - exp_inc).abs() < 2e-3, "starred {starred:?} damped increase: got {got_inc} expected {exp_inc}");
+    }
+    let got_dec = eval_gpu(HardMix, faint_m, 0.0, 1.0);
+    assert_eq!(got_dec, 0.0, "starred decrease must not be damped");
+
+    {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-fin-full", 255);
+        let grain_id = AssetId::from("test:sb-fin-grain");
+        r.prepare_asset(
+            &grain_id,
+            HostImage { width: 16, height: 16, stride: 16, format: PixelFormat::R8Unorm, bytes: &vec![128u8; 256] },
+        )
+        .unwrap();
+        let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.tip = full_tip.clone();
+        let mut sec_style = stamp_style(BrushAccumulation::Max, 0.5, BlendSpace::Linear, BrushBlendMode::Normal);
+        sec_style.ordered_stamp = true;
+        sec_style.tip = full_tip;
+        sec_style.rendering.wet_edge = 0.6;
+        sec_style.rendering.alpha_threshold = 0.1;
+        sec_style.rendering.alpha_cutoff_mode = AlphaCutoffMode::Hard;
+        sec_style.grain = Some(BrushGrain {
+            texture: Some(grain_id),
+            depth: 0.5,
+            placement: GrainPlacement::PerStroke,
+            mode: GrainBlendMode::Multiply,
+            ..Default::default()
+        });
+        style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+            style: sec_style,
+            join: Multiply,
+            strength: 1.0,
+        }));
+        let dabs = vec![
+            make_dab([64.0, 64.0], 24.0, [0.4, 0.4, 0.8, 1.0], 1.0, 1.0),
+            Dab { flow: 0.6, ..second_hit(64.0, 64.0, 24.0) },
+        ];
+        let px = paint_frames(&mut r, &doc, extent, &style, &[dabs]);
+        assert!((pixel_at(&px, extent[0], 64, 64)[3] - 0.5).abs() < 3e-3, "finish_second hard-cut + 0.5 opacity must yield s=0.5");
+    }
+
+    {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let full_tip = solid_mask(&mut r, "test:sb-tc-full", 255);
+        let split_tip = second_tip_image(&mut r, "test:sb-tc-split", |d| if d < 0.5 { 255 } else { 0 });
+        let mut b = plain_dry_brush(48.0);
+        b.tip = full_tip.clone();
+        b.color_rgba_linear = [0.9, 0.1, 0.1, 1.0];
+        b.color_dynamics.secondary_color_rgba_linear = [0.1, 0.9, 0.1, 1.0];
+        b.wet_mix = BrushWetMix { charge: 1.0, pull: 0.1, dilution: 0.0, ..Default::default() };
+        b.second_color = Some(TipSecondColor { tip: split_tip, strength: 1.0 });
+        let mut sub = second_sub_brush();
+        sub.tip = full_tip;
+        sub.opacity = 0.5;
+        let b = with_second(b, sub, Multiply, 1.0, 1.0, 0.0);
+        let style = DabStyle::for_brush(&b, StrokeTool::Brush);
+        assert!(style.second_color_tip.is_some() && style.second_brush.is_some());
+        let mut main_dab = make_dab([64.0, 64.0], 24.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0);
+        main_dab.material[2] = 1.0;
+        let px = paint_frames(&mut r, &doc, extent, &style, &[vec![main_dab, second_hit(64.0, 64.0, 24.0)]]);
+        let center = pixel_at(&px, extent[0], 64, 64);
+        assert!((center[3] - 0.5).abs() < 3e-3, "two colors + second brush Multiply opacity: got {}", center[3]);
+        assert!(center[1] > center[0] * 2.0, "two colors must paint green secondary in center alongside second brush: {center:?}");
+    }
+}
+
+#[test]
+fn second_brush_hand_pairs_ink_and_pastel() {
+    let extent = [320, 192];
+    let main_tip = BrushTip::Mask(AssetId::from("test:sb-main-tip"));
+    let sec_tip = BrushTip::Mask(AssetId::from("test:sb-sec-tip"));
+    let grain_id = AssetId::from("test:sb-grain");
+
+    let make_rain_ink = |size: f32| {
+        let mut main = plain_dry_brush(size);
+        main.spacing = 0.125;
+        main.shape.follow_direction = 1.0;
+        main.flow = 0.8;
+        main.tip = main_tip.clone();
+        main.color_rgba_linear = [0.12, 0.14, 0.35, 1.0];
+        main.color_dynamics.secondary_color_rgba_linear = [0.55, 0.25, 0.1, 1.0];
+        main.wet_mix = BrushWetMix { charge: 0.7, pull: 0.6, dilution: 0.35, ..Default::default() };
+        main.rendering.wet_edge = 0.4;
+        main.grain = Some(BrushGrain {
+            texture: Some(grain_id.clone()),
+            depth: 0.8,
+            placement: GrainPlacement::FollowsStroke,
+            mode: GrainBlendMode::Contact,
+            contact_fill: 1.4,
+            paper_tooth: 0.25,
+            start_at_stroke_start: true,
+            ..Default::default()
+        });
+        main.second_color = Some(TipSecondColor { tip: sec_tip.clone(), strength: 0.7 });
+        let mut flick = second_sub_brush();
+        flick.spacing = 0.5;
+        flick.path.jitter_across = 0.6;
+        flick.opacity = 0.8;
+        flick.shape.count = 2;
+        flick.tip = sec_tip.clone();
+        with_second(main, flick, SecondBrushJoin::Normal, 0.75, 0.5, 4.0)
+    };
+
+    let make_pastel_salt = |size: f32| {
+        let mut main = plain_dry_brush(size);
+        main.spacing = 0.125;
+        main.rendering.accumulation = BrushAccumulation::Max;
+        main.flow = 1.0;
+        main.opacity = 0.6;
+        main.rendering.alpha_threshold = 0.3;
+        main.rendering.anti_aliasing = false;
+        main.tip = main_tip.clone();
+        main.grain = Some(BrushGrain {
+            texture: Some(grain_id.clone()),
+            depth: 0.5,
+            placement: GrainPlacement::PerStroke,
+            mode: GrainBlendMode::Multiply,
+            ..Default::default()
+        });
+        let mut salt = second_sub_brush();
+        salt.spacing = 0.5;
+        salt.shape.count = 3;
+        salt.path.continuous_rate_hz = 8.0;
+        salt.path.jitter_across = 1.5;
+        salt.shape.rotation_jitter = 0.5;
+        salt.rendering.accumulation = BrushAccumulation::Max;
+        salt.flow = 1.0;
+        salt.tip = BrushTip::Masks {
+            assets: Arc::from([AssetId::from("test:sb-main-tip"), AssetId::from("test:sb-sec-tip")]),
+            order: BrushTipOrder::Random,
+        };
+        with_second(main, salt, SecondBrushJoin::Difference, 0.8, 0.0, 16.0)
+    };
+
+    let path = stroke(1, 20, |t| ([40.0 + 220.0 * t, 96.0 + 24.0 * (t * 4.5).sin()], 0.45 + 0.45 * t));
+
+    for (name, brush_40, brush_80) in [
+        ("Rain ink", make_rain_ink(40.0), make_rain_ink(80.0)),
+        ("Pastel and salt", make_pastel_salt(40.0), make_pastel_salt(80.0)),
+    ] {
+        let all_40 = run_grouped(extent, BlendSpace::Perceptual, &brush_40, &path, path.len());
+        let by1_40 = run_grouped(extent, BlendSpace::Perceptual, &brush_40, &path, 1);
+        let by3_40 = run_grouped(extent, BlendSpace::Perceptual, &brush_40, &path, 3);
+        let all_80 = run_grouped(extent, BlendSpace::Perceptual, &brush_80, &path, path.len());
+        assert!(all_40.iter().any(|p| p[3] > 0.1), "{name} at 40px must paint");
+        assert_ne!(all_40, all_80, "{name} must change between 40px and 80px");
+        assert_eq!(by1_40, all_40, "{name}: frames of 1 != all at once");
+        assert_eq!(by3_40, all_40, "{name}: frames of 3 != all at once");
+
+        let doc = doc_with_blend(extent, SampleDepth::U8, BlendSpace::Perceptual);
+        let (mut input, mut eng) = engine(doc, brush_40.clone(), extent, false);
+        prepare_test_textures(eng.backend_mut());
+        eng.set_brush(brush_40.clone()).unwrap();
+        eng.set_live_contact(Some(LiveContactMetadata {
+            preset_id: 90,
+            contact_generation: 1,
+            primary_color_linear: brush_40.color_rgba_linear,
+        }));
+        settle(&mut eng);
+        for &ev in &path {
+            input.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+        }
+        render_ready_at(&mut eng, path.last().unwrap().timestamp_ns);
+        settle_live(&mut eng);
+        let finished = canonical_pixels(eng.backend_mut());
+        assert_eq!(finished, all_40, "{name}: captured finished must match reference");
+        assert_eq!(eng.settle_last_stroke(LiveBrushEdit::replace(brush_80.clone())), LiveEditSubmitResult::Accepted);
+        settle_live(&mut eng);
+        assert_eq!(canonical_pixels(eng.backend_mut()), all_80, "{name}: Edit Last Stroke 40->80 must match");
+        retry_undo(&mut eng);
+        assert!(canonical_pixels(eng.backend_mut()).iter().all(|p| p[3] == 0.0), "{name}: undo clears canvas");
+        retry_redo(&mut eng);
+        assert_eq!(canonical_pixels(eng.backend_mut()), all_80, "{name}: redo restores edited stroke");
+    }
+}
+
+#[test]
+fn second_brush_half_canvas_soft_edge_selection_stamp_and_procreate() {
+    let extent = [128, 128];
+    let mut words = vec![0u32; (extent[0] as usize / 8) * extent[1] as usize];
+    for y in 0..extent[1] as usize {
+        for x in 0..extent[0] as usize {
+            let v: u32 = if x < 56 {
+                4
+            } else if x < 60 {
+                3
+            } else if x < 68 {
+                2
+            } else if x < 72 {
+                1
+            } else {
+                0
+            };
+            words[y * (extent[0] as usize / 8) + (x / 8)] |= v << ((x % 8) * 4);
+        }
+    }
+    let sel_pixels = Arc::new(SelectionPixels::new(extent, [0, 0, extent[0], extent[1]], words).unwrap());
+    let selection = Selection::pixels(sel_pixels);
+
+    let events = stroke(1, 14, |t| ([20.0 + 88.0 * t, 64.0], 0.85));
+    let live_count = events.len() - 1;
+
+    let run = |brush: &BrushSnapshot, with_sel: bool| -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let doc = doc_with_blend(extent, SampleDepth::F32, BlendSpace::Linear);
+        let (mut input, mut eng) = engine(doc, brush.clone(), extent, false);
+        let full_tip = solid_mask(eng.backend_mut(), "test:sb-half-sel-tip", 255);
+        let mut b = brush.clone();
+        b.tip = full_tip.clone();
+        b.second_brush.as_mut().unwrap().brush.tip = full_tip;
+        eng.set_brush(b).unwrap();
+        if with_sel {
+            let edit = eng
+                .document()
+                .selection_edit(layer_core::SelectionTarget::Current, selection.clone())
+                .unwrap();
+            eng.apply_edit(edit).unwrap();
+        }
+        settle(&mut eng);
+        for &ev in &events[..live_count] {
+            input.push(ev).unwrap();
+        }
+        render_ready_at(&mut eng, events[live_count - 1].timestamp_ns);
+        let live = canonical_pixels(eng.backend_mut());
+        input.push(events[live_count]).unwrap();
+        render_ready_at(&mut eng, events[live_count].timestamp_ns);
+        settle(&mut eng);
+        let finished = canonical_pixels(eng.backend_mut());
+        (live, finished)
+    };
+
+    let cases = [
+        ("stamp-normal", false, false, false, false, SecondBrushJoin::Normal),
+        ("stamp-multiply", false, false, false, false, SecondBrushJoin::Multiply),
+        ("procreate-normal", true, false, false, false, SecondBrushJoin::Normal),
+        ("procreate-multiply", true, false, false, true, SecondBrushJoin::Multiply),
+        ("procreate-recursive-normal", true, true, false, true, SecondBrushJoin::Normal),
+        ("procreate-wet-normal", true, false, true, false, SecondBrushJoin::Normal),
+    ];
+
+    for (label, ordered, recursive, wet, color_vary, join) in cases {
+        let mut main = plain_dry_brush(28.0);
+        main.spacing = 0.25;
+        main.flow = 0.65;
+        main.opacity = 0.8;
+        main.color_rgba_linear = [0.9, 0.2, 0.1, 1.0];
+        if color_vary {
+            main.color_dynamics.stamp_hue_jitter = 0.35;
+        }
+        if ordered {
+            main.stabilization.filter = layer_core::InputFilter::Ordered;
+            main.rendering.accumulation = BrushAccumulation::Gradual;
+            if recursive {
+                main.options = Some(Arc::new(BrushOptions { recursive_mixing: true, ..Default::default() }));
+            }
+        }
+        if wet {
+            main.wet_mix = BrushWetMix { charge: 1.0, pull: 0.0, dilution: 0.0, ..Default::default() };
+        }
+        let mut sub = plain_dry_brush(28.0);
+        sub.spacing = 0.25;
+        sub.flow = 0.7;
+        sub.opacity = 0.85;
+        sub.path.jitter_across = 0.0;
+        if ordered {
+            sub.stabilization.filter = layer_core::InputFilter::Ordered;
+            sub.rendering.accumulation = BrushAccumulation::Gradual;
+        }
+        let brush = with_second(main, sub, join, 0.85, 1.0, 0.0);
+
+        let (no_sel_live, no_sel_fin) = run(&brush, false);
+        let (sel_live, sel_fin) = run(&brush, true);
+
+        for (stage, base, masked) in [("live", &no_sel_live, &sel_live), ("finished", &no_sel_fin, &sel_fin)] {
+            let mut inside_hits = 0usize;
+            let mut edge50_hits = 0usize;
+            let mut outside_base_hits = 0usize;
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let b = pixel_at(base, extent[0], x, y);
+                    let m = pixel_at(masked, extent[0], x, y);
+                    if x >= 72 {
+                        if b[3] > 0.2 {
+                            outside_base_hits += 1;
+                        }
+                        assert_eq!(m[3], 0.0, "{label} {stage} ({x},{y}): must paint nothing outside selection, got {m:?}");
+                    } else if x < 56 {
+                        if b[3] > 0.2 {
+                            inside_hits += 1;
+                        }
+                        for c in 0..4 {
+                            assert!(
+                                (m[c] - b[c]).abs() < 1e-3,
+                                "{label} {stage} ({x},{y}) inside ch={c}: got {} expected {}",
+                                m[c], b[c],
+                            );
+                        }
+                    } else {
+                        let factor = if x < 60 { 0.75 } else if x < 68 { 0.5 } else { 0.25 };
+                        if x >= 60 && x < 68 && b[3] > 0.2 {
+                            edge50_hits += 1;
+                        }
+                        for c in 0..4 {
+                            let exp = b[c] * factor;
+                            assert!(
+                                (m[c] - exp).abs() < 2e-3,
+                                "{label} {stage} ({x},{y}) factor={factor} ch={c}: got {} expected {} (base={b:?} masked={m:?})",
+                                m[c], exp,
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(inside_hits > 100, "{label} {stage}: expected painted pixels inside selection ({inside_hits})");
+            assert!(edge50_hits > 40, "{label} {stage}: expected painted pixels on 50% edge ({edge50_hits})");
+            assert!(outside_base_hits > 100, "{label} {stage}: expected base stroke to cross outside selection ({outside_base_hits})");
+        }
+    }
+}

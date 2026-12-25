@@ -16,7 +16,13 @@ pub(super) struct WetPending {
 
 impl WetPending {
     pub fn push(&mut self, style: &DabStyle, slice: &[Dab], extent: [u32; 2], flush_tail: bool) -> Vec<Dab> {
+        let mut second_hits = Vec::new();
         if !slice.is_empty() {
+            for &dab in slice {
+                if dab.is_second_tip() {
+                    second_hits.push(dab);
+                }
+            }
             self.pending.extend(
                 layer_render::stamp_expand_wet_dabs(style, slice, &mut self.last_dab)
                     .into_iter()
@@ -30,11 +36,12 @@ impl WetPending {
             layer_render::stamp_wet_dispatch_len(self.pending.len(), style.wet_microbatch_k(), self.exchanged)
         };
         if take == 0 {
-            return Vec::new();
+            return second_hits;
         }
         let mut out = self.pending.split_off(take);
         std::mem::swap(&mut out, &mut self.pending);
         self.exchanged = self.exchanged.saturating_add(take as u32);
+        out.extend(second_hits);
         out
     }
 }

@@ -133,10 +133,9 @@ fn apply_setting_edits(
         next = tool_settings::edit_value(&next, &key, *value).ok()?;
         if key == "second_mode"
             && let Some(tip) = second_tip_fallback
-            && let Some(second) = next.second_tip.as_mut()
-            && second.tip.assets().is_empty()
+            && tool_settings::second_tip_image(&next).is_some_and(|t| t.assets().is_empty())
         {
-            second.tip = tip.clone();
+            tool_settings::set_second_tip_image(&mut next, tip.clone());
         }
     }
     let mut settled = tool_settings::settled(base_preset, next);
@@ -427,14 +426,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let configured = self.engine.configured_brush();
         let primary_tip = configured.tip.clone();
-        let second_tip = configured.second_tip.as_ref().map(|s| s.tip.clone());
+        let second_tip = tool_settings::second_tip_image(configured).cloned();
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
             match target {
                 TipTarget::Primary => next.tip = primary_tip,
                 TipTarget::Second => {
-                    if let (Some(dst), Some(src)) = (next.second_tip.as_mut(), second_tip) {
-                        dst.tip = src;
+                    if let Some(src) = second_tip {
+                        tool_settings::set_second_tip_image(&mut next, src);
                     }
                 }
             }
@@ -534,7 +533,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let second_tip_fallback = edits
             .iter()
             .any(|(id, _)| id == "second_mode")
-            .then(|| configured.second_tip.as_ref().map(|s| s.tip.clone()))
+            .then(|| tool_settings::second_tip_image(configured).cloned())
             .flatten();
         let curve_keys: Vec<crate::BrushCurveKey> = delta
             .overrides
@@ -545,7 +544,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tip_change = delta.overrides.tip.is_some()
             .then(|| configured.tip.clone());
         let second_tip_change = delta.overrides.second_tip.is_some()
-            .then(|| configured.second_tip.clone());
+            .then(|| tool_settings::second_tip_image(configured).cloned());
         let texture_change = delta.overrides.texture.is_some()
             .then(|| configured.grain.clone());
         let secondary_color_change = (!delta.overrides.colors.is_empty()
@@ -563,11 +562,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some(tip) = tip_change {
                 next.tip = tip;
             }
-            if let Some(second_tip) = second_tip_change {
-                match (&mut next.second_tip, second_tip) {
-                    (Some(dst), Some(src)) => dst.tip = src.tip,
-                    (dst, src) => *dst = src,
-                }
+            if let Some(second_tip) = second_tip_change
+                && let Some(src) = second_tip
+            {
+                tool_settings::set_second_tip_image(&mut next, src);
             }
             if let Some(grain) = texture_change {
                 apply_grain_texture(&mut next.grain, grain);

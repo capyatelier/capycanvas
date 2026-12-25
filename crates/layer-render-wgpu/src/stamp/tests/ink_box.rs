@@ -1,5 +1,5 @@
 use super::*;
-use layer_core::{BrushSecondTip, BrushWetMix, ColorMixSpace, SecondTipMode, StrokePoint, authored::PaintBase};
+use layer_core::{BrushSecond, BrushWetMix, ColorMixSpace, SecondBrushJoin, StrokePoint, TipSecondColor, authored::PaintBase};
 use layer_render::TipBounds;
 
 const EXTENT: [u32; 2] = [448, 320];
@@ -190,17 +190,24 @@ fn off_centre_ink_paints_the_same_pixels_wet_erasing_masked_and_with_a_second_ti
         assert!(style.stamp_wet_mix());
         cases.push((format!("wet blur={blur}"), style, paint_target));
     }
-    for mode in SecondTipMode::ALL.into_iter().filter(|mode| *mode != SecondTipMode::Off) {
+    for join in [SecondBrushJoin::Multiply, SecondBrushJoin::Wash, SecondBrushJoin::Normal] {
         let mut dual = brush.clone();
-        dual.second_tip = Some(BrushSecondTip { tip: BrushTip::Mask(dot.clone()), mode, ..Default::default() });
-        if mode.paints_wet() { dual.wet_mix = BrushWetMix { pull: 0.4, charge: 1.0, attack: 1.0, ..Default::default() }; }
-        cases.push((format!("second tip {mode:?}"), DabStyle::for_brush(&dual, StrokeTool::Brush), paint_target));
+        let mut second = BrushSecond { join, ..Default::default() };
+        second.brush.tip = BrushTip::Mask(dot.clone());
+        dual.second_brush = Some(second);
+        cases.push((format!("second brush {join:?}"), DabStyle::for_brush(&dual, StrokeTool::Brush), paint_target));
+    }
+    {
+        let mut dual = brush.clone();
+        dual.second_color = Some(TipSecondColor { tip: BrushTip::Mask(dot.clone()), strength: 1.0 });
+        dual.wet_mix = BrushWetMix { pull: 0.4, charge: 1.0, attack: 1.0, ..Default::default() };
+        cases.push(("second color".into(), DabStyle::for_brush(&dual, StrokeTool::Brush), paint_target));
     }
 
     let full = crate::test_support::view(EXTENT);
     let half = layer_render::ViewState { width_px: EXTENT[0] / 2, height_px: EXTENT[1] / 2, document_to_surface: [0.5, 0.0, 0.0, 0.5, 0.0, 0.0] };
     for (label, style, target) in cases {
-        let dabs: Vec<_> = scattered(36, style.second_tip.is_some()).into_iter().map(|dab| Dab { dilution: style.wet_mix.dilution, ..dab }).collect();
+        let dabs: Vec<_> = scattered(36, style.second_brush.is_some()).into_iter().map(|dab| Dab { dilution: style.wet_mix.dilution, ..dab }).collect();
         let frames: Vec<&[Dab]> = dabs.chunks(9).collect();
         for view in [full, half] {
             let [ink, whole] = canvas.assert_ink_matches_whole_square(target, &style, &frames, view, &label);

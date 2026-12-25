@@ -753,7 +753,7 @@ fn the_preview_strip_moves_or_flattens_its_full_width_stroke_clear_of_the_strip_
 #[test]
 fn a_second_tip_on_dry_paint_keeps_the_coverage_strip() {
     use crate::BrushSettingsAction;
-    use layer_core::SecondTipMode::*;
+    use crate::tool_settings::SecondTipMode::*;
     let preset = DefaultBrushPreset::ALL.into_iter()
         .find(|&preset| {
             let brush = crate::tools::defaults(crate::tools::preset(preset as u32).unwrap());
@@ -1354,7 +1354,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 || (id == "watercolor_strength" && setup.execution == layer_core::BrushExecution::Watercolor)
                 || (id == "grain_depth" && setup.contact.is_some())
                 || (id == "distortion" && setup.deform.mode == layer_core::LiquifyMode::Crystals)
-                || (id == "second_strength" && setup.second_tip.as_ref().is_some_and(|second| second.mode.paints_wet()));
+                || (id == "second_strength" && setup.second_color.is_some());
             if style_row {
                 let style_before = layer_render::DabStyle::for_brush(&setup, stroke_tool);
                 let style_after = layer_render::DabStyle::for_brush(&edited, stroke_tool);
@@ -1440,7 +1440,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 panel.load_paint(&mut edited, layer_core::color::RgbSpace::Srgb).unwrap();
             }
 
-            let paints_without_path = edited.second_tip.as_ref().is_some_and(|second| id == "second_mode" && !second.mode.follows_path());
+            let paints_without_path = id == "second_mode" && !tool_settings::second_tip_mode(&edited).follows_path();
             if style_only_setting(id) || paints_without_path {
                 let style_before = layer_render::DabStyle::for_brush(&setup, stroke_tool);
                 let style_after = layer_render::DabStyle::for_brush(&edited, stroke_tool);
