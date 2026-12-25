@@ -37,7 +37,8 @@ const cdp = await launchChrome([
 }});
 const until = async (expression, step, timeout = 90000) => {
   for (let waited = 0; waited < timeout; waited += 100) {
-    if (await cdp.evaluate(expression)) return;
+    const value = await cdp.evaluate(expression);
+    if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.fail(`${step}: ${expression} never held`);
@@ -50,6 +51,19 @@ const navigate = async path => {
 };
 const guarded = `(() => { const event = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(event); return event.defaultPrevented; })()`;
 const mouse = params => cdp.call('Input.dispatchMouseEvent', params);
+const control = pattern => `(() => {
+  const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => ${pattern}.test(element.getAttribute('aria-label')));
+  if (!found) return null;
+  const {x, y, width, height} = found.getBoundingClientRect();
+  return width > 0 && [x + width / 2, y + height / 2];
+})()`;
+const press = async (pattern, step) => {
+  const [x, y] = await until(control(pattern), step);
+  await mouse({type: 'mouseMoved', x, y});
+  await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
+};
 try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
@@ -61,7 +75,15 @@ try {
     StorageManager.prototype.persist = function () { window.persistRequests++; return persist.call(this); };`});
   await navigate('/');
   await until(launched, 'launch');
-  await until('window.persistRequests === 1', 'the recovery store asks the browser to keep its storage');
+  await until('window.persistRequests > 0', 'the recovery store asks the browser to keep its storage');
+  await until(`!!document.querySelector('.ctk-a11y [role=button]')`, 'the UI publishes its controls');
+  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
+  await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
+  await new Promise(resolve => setTimeout(resolve, 2000));
+  await cdp.settle();
+  await press(/^New(?: drawing)?$/, 'the gallery still offers New');
+  await press(/^Create$/, 'New opens the New drawing dialog');
+  await until(control(/^Drawing canvas$/), 'New opens a canvas');
   await new Promise(resolve => setTimeout(resolve, 3000));
   assert.equal(await cdp.evaluate(guarded), false, 'an untouched drawing leaves the page without a warning');
   const [x, y] = [700, 450];

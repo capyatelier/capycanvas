@@ -5,10 +5,14 @@ use crate::session_stores::{SessionStores, StoreResult};
 use layer_core::{PortableId, ProjectLimits, package::session_store::{CompactionActivity, MetadataStore}};
 use layer_ui::session_recovery::{MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest, SessionRecovery, import::merge_window};
 use layer_web_store as transport;
-use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 const WINDOW_BYTES: u64 = 1024 * 1024;
+
+thread_local! { static STORAGE_KEPT: Cell<Option<bool>> = const { Cell::new(None) } }
+
+pub(crate) fn storage_kept() -> Option<bool> { STORAGE_KEPT.get() }
 
 pub fn coordinator() -> SessionStores {
     SessionStores::with_opener("drawings".into(), Arc::new(transport::BrowserStoreOpener),
@@ -66,6 +70,7 @@ async fn keep_storage() {
         if JsFuture::from(storage.persisted().ok()?).await.ok()?.as_bool()? { return Some(true) }
         JsFuture::from(storage.persist().ok()?).await.ok()?.as_bool()
     }.await;
+    STORAGE_KEPT.set(Some(kept == Some(true)));
     let outcome = match kept { Some(true) => "kept", Some(false) => "not kept", None => "unavailable" };
     web_sys::console::info_1(&format!("Capy Canvas recovery storage: {outcome}").into());
 }
