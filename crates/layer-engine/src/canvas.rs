@@ -4177,6 +4177,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
+    fn sync_clone_source(&mut self, generation: u64, source: CloneSource) {
+        for (_, queued, _) in &mut self.queued_contacts {
+            if queued.clone_generation == generation { queued.clone_source = source; }
+        }
+        if let Some(contact) = &mut self.contact_settings && contact.clone_generation == generation {
+            contact.clone_source = source;
+        }
+        if self.settings.clone_generation == generation {
+            self.settings.clone_source = source;
+        }
+    }
+
     fn process_captured_event(&mut self, event: PenEvent) -> Result<(), EngineError<B::Error>> {
         let mut down_provisional = None;
         if event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION) {
@@ -4204,14 +4216,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         std::mem::swap(&mut settings, &mut self.settings);
         let source = self.settings.clone_source;
         let result = self.process_event(event, down_gen);
-        if source != self.settings.clone_source {
-            for (_, queued, _) in &mut self.queued_contacts {
-                if queued.clone_generation == self.settings.clone_generation { queued.clone_source = self.settings.clone_source; }
-            }
-            if settings.clone_generation == self.settings.clone_generation { settings.clone_source = self.settings.clone_source; }
-        }
+        let updated = (source != self.settings.clone_source).then_some((self.settings.clone_generation, self.settings.clone_source));
         std::mem::swap(&mut settings, &mut self.settings);
         self.contact_settings = Some(settings);
+        if let Some((generation, source)) = updated {
+            self.sync_clone_source(generation, source);
+        }
         if let Some(provisional) = down_provisional {
             if let Some(active) = self.active_stroke.as_mut() {
                 active.live_provisional = Some(provisional);
@@ -5407,6 +5417,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.pending_up = None;
         self.recording.end(true);
         self.active_restore();
+        if let Some(start) = self.active_stroke.as_ref().and_then(|active| active.clone_start) {
+            let generation = self.contact_settings.as_ref().unwrap_or(&self.settings).clone_generation;
+            self.sync_clone_source(generation, start);
+        }
         let keep_unpublished_stamp = self
             .active_stroke
             .as_ref()
@@ -7810,6 +7824,42 @@ mod tests {
         let mapping = flipped.retouch.unwrap();
         assert_eq!(mapping.flip, [true, false]);
         assert_eq!(mapping.offset, [40. + first.x - 8., 30. - first.y], "layer pixels map through the layer's position");
+    }
+
+    #[test]
+    fn cancelling_the_first_aligned_clone_stroke_restores_the_unanchored_source() {
+        let (mut input, mut engine) =
+            engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
+        engine.apply_edit(references(engine.document(), [photo_handle()].into())).unwrap();
+        engine.set_brush(default_brush(DefaultBrushPreset::CloneStamp)).unwrap();
+        engine.set_retouch(Some(RetouchSource::References));
+        let source = CloneSource { point: Some(Point { x: 40., y: 30. }), ..CloneSource::default() };
+        engine.set_clone_source(source);
+        for (i, phase) in [PenPhase::Down, PenPhase::Move, PenPhase::Cancel].into_iter().enumerate() {
+            input.push(event(10 + i as u64, phase, 8. + 6. * i as f32)).unwrap();
+            engine.render_frame().unwrap();
+        }
+        assert_eq!(engine.clone_source(), source);
+        let next = clone_stroke(&mut engine, &mut input, 20, 30.);
+        let start = next.points[0].position;
+        assert_eq!(next.retouch.as_ref().unwrap().offset, [40. - start.x, 30. - start.y]);
+
+        engine.set_clone_source(source);
+        let first_down = event(30, PenPhase::Down, 8.);
+        engine.capture_queued_contact(first_down);
+        input.push(first_down).unwrap();
+        engine.render_frame().unwrap();
+        let queued_down = event(40, PenPhase::Down, 30.);
+        engine.capture_queued_contact(queued_down);
+        input.push(event(31, PenPhase::Cancel, 12.)).unwrap();
+        input.push(queued_down).unwrap();
+        input.push(event(41, PenPhase::Move, 36.)).unwrap();
+        input.push(event(42, PenPhase::Up, 42.)).unwrap();
+        engine.render_frame().unwrap();
+        engine.render_frame().unwrap();
+        let queued = engine.completed_stroke.clone().unwrap();
+        let qstart = queued.points[0].position;
+        assert_eq!(queued.retouch.as_ref().unwrap().offset, [40. - qstart.x, 30. - qstart.y]);
     }
 
     #[test]
