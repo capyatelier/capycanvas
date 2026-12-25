@@ -16,7 +16,7 @@ fn brush(engine: Engine) -> BrushSnapshot {
         "id": "main", "engine": engine.id(), "settings": settings, "tip": {"shape": "images", "images": images}}]});
     if engine == Engine::Procreate { recipe["source"] = json!({"app": "procreate", "importer": "1", "values": {}}); }
     let Reading::Recipe(recipe) = read(recipe.to_string().as_bytes()) else { panic!("{:?}", read(recipe.to_string().as_bytes())) };
-    compile(&recipe, &|name| Some(name.into())).unwrap().brush
+    compile(&recipe, &|_, name| Some(name.into())).unwrap().brush
 }
 
 fn canvas(brush: &BrushSnapshot) -> Canvas {

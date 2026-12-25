@@ -104,7 +104,7 @@ fn the_second_brush_takes_its_size_from_the_main_one() {
         pair.main.settings.insert("size", Value::Number(main));
         let second = pair.second.as_mut().unwrap();
         (second.size_ratio, second.size_offset_px) = (ratio, offset);
-        compile(&pair, &|name| Some(name.into())).unwrap().second.unwrap().brush.diameter
+        compile(&pair, &|_, name| Some(name.into())).unwrap().second.unwrap().brush.diameter
     };
     assert_eq!([size(20.0, 1.0, 0.0), size(20.0, 1.5, -4.0), size(20.0, 0.0, 7.0), size(20.0, 0.0, 0.0)], [20.0, 26.0, 7.0, 0.01]);
     assert_eq!([size(20000.0, 100.0, 0.0), size(327.6801, 100.0, -32768.0)], [32768.0, 0.01]);
@@ -143,7 +143,7 @@ fn a_brush_mixes_paint_only_when_the_recipe_says_so() {
     let mut recipe = opened(&recipe_text("examples/pair"));
     let mut mixes = |id: &'static str, v: f64| {
         recipe.main.settings.insert(id, Value::Number(v));
-        compile(&recipe, &|name| Some(name.into())).unwrap().brush.mixes_stamp_paint()
+        compile(&recipe, &|_, name| Some(name.into())).unwrap().brush.mixes_stamp_paint()
     };
     for id in table::MIXING {
         let still = if id == "charge" { 1.0 } else { 0.0 };
@@ -154,7 +154,7 @@ fn a_brush_mixes_paint_only_when_the_recipe_says_so() {
 #[test]
 fn a_rule_or_a_second_color_makes_a_brush_mix_paint() {
     let mut recipe = opened(&recipe_text("examples/pair"));
-    let mix = |recipe: &Recipe| compile(recipe, &|name| Some(name.into())).unwrap().brush.wet_mix;
+    let mix = |recipe: &Recipe| compile(recipe, &|_, name| Some(name.into())).unwrap().brush.wet_mix;
     assert!(!mix(&recipe).is_active());
     for target in ["charge", "dilution", "pull"] {
         recipe.main.rules = vec![Rule { id: "wet".into(), target, how: How::Add, effect: Effect::Value(0.25), when: When::new(), scale: None }];
@@ -169,10 +169,10 @@ fn a_rule_or_a_second_color_makes_a_brush_mix_paint() {
 fn every_brush_that_can_be_read_can_be_painted() {
     for case in cases().filter(|case| case["state"] == "ok") {
         let recipe = opened(case["recipe"].as_str().unwrap());
-        let painted = compile(&recipe, &|name| Some(name.into())).unwrap_or_else(|refused| panic!("{}: {refused:?}", case["title"]));
+        let painted = compile(&recipe, &|_, name| Some(name.into())).unwrap_or_else(|refused| panic!("{}: {refused:?}", case["title"]));
         for brush in [Some(&painted.brush), painted.second.as_ref().map(|second| &second.brush)].into_iter().flatten() { brush.validate().unwrap(); }
     }
-    let missing = compile(&opened(&recipe_text("examples/pair")), &|_| None).unwrap_err();
+    let missing = compile(&opened(&recipe_text("examples/pair")), &|_, _| None).unwrap_err();
     assert!(missing.iter().all(|mistake| mistake.why.ends_with("is missing")), "{missing:?}");
 }
 
@@ -192,7 +192,7 @@ fn a_second_color_on_the_tip_counts_as_its_picture() {
     let mut brush = json!({"format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "A", "tool": "brush", "parts": [{
         "id": "main", "engine": "stamp", "settings": {"angle": 30, "flip_x": 0.5},
         "tip": {"shape": "round", "second_color": {"image": "a".repeat(64), "strength": 0.5}}}]});
-    let shape = compile(&opened(&brush.to_string()), &|name| Some(name.into())).unwrap().brush;
+    let shape = compile(&opened(&brush.to_string()), &|_, name| Some(name.into())).unwrap().brush;
     assert_eq!((shape.angle_radians, shape.shape.flip_x_probability), (30_f32.to_radians(), 0.5));
     brush["tool"] = json!("eraser");
     assert!(mistakes(&brush).contains(&"$.parts[0].tip.second_color: needs a `tool` other than `eraser`".into()));
@@ -205,7 +205,7 @@ fn a_blend_or_filter_tip_holds_one_image() {
             "id": format!("i{i}"), "image": i.to_string().repeat(64), "when": {"stamp": [2, null]}, "rules": [{"id": "big", "target": "size", "how": "multiply", "value": 2}],
         })).collect::<Vec<_>>()}}]});
     for engine in ["blend", "filter"] {
-        let one = compile(&opened(&brush(engine, 1).to_string()), &|name| Some(name.into())).unwrap().brush;
+        let one = compile(&opened(&brush(engine, 1).to_string()), &|_, name| Some(name.into())).unwrap().brush;
         assert_eq!((one.tip_images[0].when.len(), one.tip_images[0].rules.len()), (1, 1));
         assert_eq!(mistakes(&brush(engine, 2)), ["$.parts[0].tip.images: has 2 items, not 1 to 1"]);
     }
@@ -226,7 +226,7 @@ fn a_brush_has_room_for_all_its_rules_beside_its_sliders() {
 fn a_scatter_brush_says_how_its_colors_mix() {
     let brush = |kind: &str| json!({"format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "A", "tool": "blend", "parts": [{
         "id": "main", "engine": "filter", "settings": {"filter_kind": kind, "color_mixing": "classic"}, "tip": {"shape": "round"}}]});
-    let compiled = compile(&opened(&brush("scatter").to_string()), &|_| None).unwrap();
+    let compiled = compile(&opened(&brush("scatter").to_string()), &|_, _| None).unwrap();
     assert_eq!(compiled.brush.wet_mix.mix_space, crate::ColorMixSpace::Classic);
     assert_eq!(mistakes(&brush("dither")), ["$.parts[0].settings.color_mixing: `color_mixing` needs `filter_kind` other than `dither`"]);
 }

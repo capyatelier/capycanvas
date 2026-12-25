@@ -8,7 +8,7 @@ fn opened(json: &Value) -> Recipe {
     match read(json.to_string().as_bytes()) { Reading::Recipe(recipe) => *recipe, other => panic!("{other:?}\n{json}") }
 }
 
-fn brush_of(json: &Value) -> BrushSnapshot { compile(&opened(json), &|name| Some(name.into())).unwrap().brush }
+fn brush_of(json: &Value) -> BrushSnapshot { compile(&opened(json), &|_, name| Some(name.into())).unwrap().brush }
 
 fn stamp(settings: Value, rules: Value) -> Value {
     json!({"format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "A", "tool": "brush",

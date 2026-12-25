@@ -393,6 +393,12 @@ pub struct BrushFields {
     pub brush_type: Option<BrushType>,
 }
 
+impl BrushFields {
+    pub(crate) fn images(&self) -> SavedBrushImages<'_> {
+        SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SavedBrushImages<'a> {
     pub tip: Option<&'a SavedBrushTip>,
@@ -520,10 +526,14 @@ impl BrushType {
 }
 
 pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -> BrushSnapshot {
+    rebase_brush_onto(source, target, || crate::tools::defaults(target.template_preset()))
+}
+
+pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, template: impl FnOnce() -> BrushSnapshot) -> BrushSnapshot {
     if BrushType::of(source) == Some(target) && !(source.is_stamp() && source.wet_mix.is_active()) {
         return source.clone();
     }
-    let template = crate::tools::defaults(target.template_preset());
+    let template = template();
     let mut out = template.clone();
     let (lo, hi) = out.resolved_size_bounds();
     out.diameter = source.diameter.clamp(lo, hi);

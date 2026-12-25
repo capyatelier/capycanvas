@@ -1,7 +1,7 @@
 use super::laws::LAWS;
 use super::needs::View;
 use super::table::{self, CURVES, Field, Setting, Value, contact, dry, grain, options, transport};
-use super::{ColorSpace, Curve, Effect, Engine, How, Input, Join, Mistake, Picture, Recipe, Response, Rule, Shape, TipOrder, Tool, When};
+use super::{ColorSpace, Curve, Effect, Engine, How, Input, Join, Mistake, Picture, PictureUse, Recipe, Response, Rule, Shape, TipOrder, Tool, When};
 use crate::color::{RgbColor, RgbSpace};
 use crate::paper::{DOCUMENT_PAPER_ASSET, paper_asset_id};
 use crate::{
@@ -24,7 +24,7 @@ pub struct CompiledSecond {
     pub strength: f32,
 }
 
-pub fn compile(recipe: &Recipe, picture: &dyn Fn(&str) -> Option<AssetId>) -> Result<Compiled, Vec<Mistake>> {
+pub fn compile(recipe: &Recipe, picture: &dyn Fn(PictureUse, &str) -> Option<AssetId>) -> Result<Compiled, Vec<Mistake>> {
     let mut refused = Vec::new();
     let brush = Compiler { view: View { recipe, part: &recipe.main }, place: "$.parts[0]", picture, refused: &mut refused }.brush();
     let second = recipe.second.as_ref().map(|second| {
@@ -42,7 +42,7 @@ pub fn compile(recipe: &Recipe, picture: &dyn Fn(&str) -> Option<AssetId>) -> Re
 struct Compiler<'a> {
     view: View<'a>,
     place: &'static str,
-    picture: &'a dyn Fn(&str) -> Option<AssetId>,
+    picture: &'a dyn Fn(PictureUse, &str) -> Option<AssetId>,
     refused: &'a mut Vec<Mistake>,
 }
 
@@ -97,22 +97,22 @@ impl Compiler<'_> {
         }
         if let Some(texture) = &part.texture {
             grain(&mut b).texture = match &texture.picture {
-                Picture::Image(name) => self.picture(name, "texture"),
+                Picture::Image(name) => self.picture(PictureUse::Texture, name, "texture"),
                 Picture::Paper(id) => Some(paper_asset_id(id)).filter(|id| id != DOCUMENT_PAPER_ASSET).map(|id| AssetId::from(id.as_str())),
             };
         }
         b
     }
 
-    fn picture(&mut self, name: &str, place: &str) -> Option<AssetId> {
-        let found = (self.picture)(name);
+    fn picture(&mut self, kind: PictureUse, name: &str, place: &str) -> Option<AssetId> {
+        let found = (self.picture)(kind, name);
         if found.is_none() { self.refuse(place, format!("the image `{name}` is missing")); }
         found
     }
 
     fn tip(&mut self) -> (BrushTip, Arc<[BrushTipImage]>) {
         let tip = &self.view.part.tip;
-        let assets: Vec<_> = tip.images.iter().filter_map(|image| self.picture(&image.image, &format!("tip.{}", image.id))).collect();
+        let assets: Vec<_> = tip.images.iter().filter_map(|image| self.picture(PictureUse::Tip, &image.image, &format!("tip.{}", image.id))).collect();
         let order = match tip.order.unwrap_or(TipOrder::Repeat) {
             TipOrder::Repeat => BrushTipOrder::Repeat,
             TipOrder::BackAndForth => BrushTipOrder::Reverse,
@@ -135,7 +135,7 @@ impl Compiler<'_> {
 
     fn colors(&mut self, b: &mut BrushSnapshot) {
         if let Some(color) = &self.view.part.tip.second_color {
-            let tip = self.picture(&color.image, "tip.second_color").map_or(BrushTip::AnalyticEllipse, BrushTip::Mask);
+            let tip = self.picture(PictureUse::Tip, &color.image, "tip.second_color").map_or(BrushTip::AnalyticEllipse, BrushTip::Mask);
             b.second_tip = Some(BrushSecondTip { tip, mode: SecondTipMode::Color, strength: color.strength as f32, ..Default::default() });
         }
         if let Some(color) = self.view.recipe.second_color {

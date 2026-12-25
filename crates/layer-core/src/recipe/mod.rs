@@ -10,6 +10,7 @@ mod saved;
 pub mod table;
 #[cfg(test)]
 mod tests;
+mod update;
 mod write;
 
 pub use change::RecipeChange;
@@ -20,6 +21,7 @@ pub use needs::asleep;
 pub use pictures::{PictureUse, built_in_picture, built_in_picture_name};
 pub use read::{KNOWN_VERSION, Reading, image_names, read};
 pub use saved::SavedRecipe;
+pub use update::{differences, updated};
 pub use write::write;
 
 use crate::BrushSensor;

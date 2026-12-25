@@ -5,6 +5,7 @@ mod forgive;
 mod pictures;
 mod reference;
 mod schema;
+mod update;
 
 use super::*;
 use std::path::Path;

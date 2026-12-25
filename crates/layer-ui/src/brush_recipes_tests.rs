@@ -1,0 +1,266 @@
+use super::*;
+use crate::tool_settings::settled;
+use crate::tools::{OWN_BRUSH_FIRST, defaults, stamp_defaults};
+use layer_core::recipe::{Reading, compile, write};
+use crate::{Localizer, UiLanguage};
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[test]
+fn the_frozen_brushes_are_todays_built_in_ones() {
+    let bases = DefaultBrushPreset::ALL.into_iter().flat_map(|base| [(base, false, Some(defaults(base))), (base, true, stamp_defaults(base))]);
+    let bases: Vec<_> = bases.filter_map(|(base, stamp, brush)| Some((base, stamp, brush?))).collect();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brushes/beta-built-ins.jsonl");
+    if std::env::var_os("CAPY_BLESS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let lines = bases.iter().cloned().map(|(base, stamp, brush)| Frozen { base: base as u32, stamp, brush });
+        std::fs::write(&path, lines.map(|line| serde_json::to_string(&line).unwrap() + "\n").collect::<String>()).unwrap();
+    }
+    assert_eq!(FROZEN.lines().count(), bases.len());
+    for (base, stamp, brush) in bases { assert!(frozen(base, stamp) == Some(brush), "{base:?} differs from its frozen form; CAPY_BLESS=1 writes it again"); }
+}
+
+const OWN: u32 = OWN_BRUSH_FIRST;
+const ID: &str = "0123456789abcdef0123456789abcdef";
+const SHARE: usize = 8;
+
+fn own_brush(base: DefaultBrushPreset, saved: Value) -> ToolMemory {
+    let mut own = json!({"base": base as u32, "name": "Own", "settings": {}});
+    own.as_object_mut().unwrap().extend(saved.as_object().unwrap().clone());
+    let mut tools = ToolMemory::default();
+    tools.brushes.insert(OWN, serde_json::from_value(own).unwrap());
+    tools
+}
+
+fn difference(place: &str, a: &Value, b: &Value) -> Option<String> {
+    let none = &Value::Null;
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) if { let [a, b] = [a, b].map(|n| n.as_f64().unwrap()); (a - b).abs() <= 1e-6 * a.abs().max(1.0) } => None,
+        (Value::Array(a), Value::Array(b)) => (0..a.len().max(b.len())).find_map(|i| difference(&format!("{place}/{i}"), a.get(i).unwrap_or(none), b.get(i).unwrap_or(none))),
+        (Value::Object(a), Value::Object(b)) => a.keys().chain(b.keys()).find_map(|key| difference(&format!("{place}/{key}"), a.get(key).unwrap_or(none), b.get(key).unwrap_or(none))),
+        _ => (a != b).then(|| format!("{place}: {a} {b}")),
+    }
+}
+
+fn painted(base: DefaultBrushPreset, brush: &BrushSnapshot) -> Value {
+    let recipe = |brush: &BrushSnapshot| from_snapshot(brush, ID, "Own", recipe_tool(tool(base as u32)), &picture_name).recipe;
+    let compiled = compile(&recipe(brush), &picture_asset).unwrap().brush;
+    by_setting(serde_json::from_str(&write(&recipe(&compiled))).unwrap())
+}
+
+fn by_setting(mut recipe: Value) -> Value {
+    if let Some(rules) = recipe["parts"][0].get_mut("rules").and_then(Value::as_array_mut) {
+        for rule in rules.iter_mut() {
+            rule["id"] = Value::Null;
+            if rule["out"][0] == rule["out"][1] && !rule["out"].is_null() { *rule = json!({"target": rule["target"], "how": rule["how"], "value": rule["out"][0]}); }
+        }
+        rules.sort_by_key(|rule| ["target", "how", "by", "out"].map(|member| rule[member].to_string()));
+    }
+    recipe
+}
+
+fn beyond(what: &str) -> bool { what.ends_with("comes after an addition") || what == "fall off by the size of each stamp" }
+
+fn on_every_base<T: Send>(check: impl Fn(DefaultBrushPreset) -> Vec<T> + Sync) -> Vec<T> {
+    let bases = DefaultBrushPreset::ALL;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+    std::thread::scope(|scope| {
+        let started: Vec<_> = (0..threads).map(|n| {
+            let (bases, check) = (&bases, &check);
+            scope.spawn(move || bases.iter().skip(n).step_by(threads).flat_map(|base| check(*base)).collect::<Vec<_>>())
+        }).collect();
+        started.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+    })
+}
+
+#[test]
+fn saved_settings_make_the_same_brush_as_a_recipe() {
+    let ids = crate::tool_settings::every_saved_id();
+    let wrong = on_every_base(|base| {
+        let mut wrong = Vec::new();
+        for (n, id) in ids.iter().enumerate().skip(base as usize % SHARE).step_by(SHARE) {
+            let value = [0.0, 1.0, 0.3, 2.0, 5.0][(n / SHARE + base as usize) % 5];
+            let tools = own_brush(base, json!({"settings": {*id: value}}));
+            let Ok(before) = tools.brush(OWN) else { assert!(tools.old_brush(OWN, ID).is_err(), "{base:?} {id} {value}"); continue };
+            let before = BrushSnapshot { second_tip: before.second_tip.clone().filter(|second| second.strength > 0.0), ..before };
+            match tools.old_brush(OWN, ID) {
+                Err(why) => wrong.push(format!("{base:?} {id} {value} {why}")),
+                Ok(old) if old.left_out.iter().any(|what| beyond(what)) => {}
+                Ok(old) => {
+                    let now = compile(&old.recipe, &picture_asset).unwrap().brush;
+                    wrong.extend(difference("", &painted(base, &now), &painted(base, &before)).map(|what| format!("{base:?} {id} {value} {what}")));
+                }
+            }
+        }
+        wrong
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+fn image_tip(names: &[&str]) -> Value {
+    let assets: Vec<_> = names.iter().map(|name| format!("builtin:brush-tip/dry-ink-{name}-v1")).collect();
+    assert!(assets.iter().all(|asset| built_in_picture_name(asset).is_some()), "{assets:?}");
+    let tip = match &assets[..] {
+        [asset] => crate::SavedBrushTip::Image { asset: asset.clone() },
+        _ => crate::SavedBrushTip::Images { assets, order: layer_core::BrushTipOrder::Random },
+    };
+    serde_json::to_value(tip).unwrap()
+}
+
+fn unsaved(mut tools: ToolMemory, settings: &[(&str, f32)]) -> ToolMemory {
+    if !settings.is_empty() { tools.overrides.insert(OWN, settings.iter().map(|(id, value)| ((*id).into(), *value)).collect()); }
+    tools
+}
+
+#[test]
+fn a_second_tip_stays_if_the_beta_painted_it() {
+    use DefaultBrushPreset::{BristleDab, Paintbrush, SoftEraser};
+    const MASK: f32 = 1.0;
+    const WASH: f32 = 2.0;
+    const COLORS: f32 = 5.0;
+    type Settings = &'static [(&'static str, f32)];
+    type Case = (&'static str, DefaultBrushPreset, &'static [&'static str], Settings, Settings, Option<(&'static str, f64, usize)>);
+    let cases: &[Case] = &[
+        ("a Mask", Paintbrush, &["sweep"], &[("second_mode", MASK), ("second_strength", 0.7)], &[], Some(("multiply", 0.7, 1))),
+        ("a Wash with two pictures", Paintbrush, &["sweep", "tufts"], &[("second_mode", WASH)], &[], Some(("wash", 1.0, 2))),
+        ("a round Mask", Paintbrush, &[], &[("second_mode", MASK)], &[], Some(("multiply", 1.0, 0))),
+        ("Two colors on a dry brush", Paintbrush, &["sweep"], &[("second_mode", COLORS)], &[], None),
+        ("Two colors on a brush that mixes", BristleDab, &["sweep", "tufts"], &[("second_mode", COLORS), ("second_strength", 0.7)], &[], Some(("color", 0.7, 1))),
+        ("Two colors that borrow the main picture", BristleDab, &[], &[("second_mode", COLORS)], &[], Some(("color", 1.0, 1))),
+        ("Two colors on an eraser", SoftEraser, &["sweep"], &[("second_mode", COLORS), ("pull", 0.5)], &[], None),
+        ("a Mask on a brush that mixes", BristleDab, &["sweep"], &[("second_mode", MASK)], &[], None),
+        ("a Mask on a brush that mixes, with a larger size", BristleDab, &["sweep"], &[("second_mode", MASK)], &[("size", 90.0)], None),
+        ("a Mask at strength 0", Paintbrush, &["sweep"], &[("second_mode", MASK), ("second_strength", 0.0)], &[], None),
+        ("a Mask at strength 0, with a larger size", Paintbrush, &["sweep"], &[("second_mode", MASK), ("second_strength", 0.0)], &[("size", 90.0)], None),
+        ("a Mask at strength 0, now at 70%", Paintbrush, &["sweep"], &[("second_mode", MASK), ("second_strength", 0.0)], &[("second_strength", 0.7)], Some(("multiply", 0.0, 1))),
+        ("a Mask at strength 0, now twice as large", Paintbrush, &["sweep"], &[("second_mode", MASK), ("second_strength", 0.0)], &[("second_size", 2.0)], Some(("multiply", 0.0, 1))),
+        ("a tip that is off, now a Wash", Paintbrush, &["sweep"], &[("second_strength", 0.7)], &[("second_mode", WASH)], Some(("wash", 0.0, 1))),
+        ("a Mask on a brush that mixes, now dry", Paintbrush, &["sweep"], &[("second_mode", MASK), ("pull", 0.5)], &[("pull", 0.0)], Some(("multiply", 0.0, 1))),
+        ("a Gloss tip", Paintbrush, &["sweep"], &[("second_mode", 6.0)], &[], None),
+    ];
+    for (title, base, pictures, saved, changed, expected) in cases {
+        let settings: serde_json::Map<_, _> = saved.iter().map(|(id, value)| ((*id).into(), json!(value))).collect();
+        let tip = if pictures.is_empty() { json!(crate::SavedBrushTip::Round) } else { image_tip(pictures) };
+        let tools = unsaved(own_brush(*base, json!({"settings": settings, "second_tip": tip})), changed);
+        let old = tools.old_brush(OWN, ID).unwrap();
+        let (second, color) = (old.recipe.second.as_ref(), old.recipe.main.tip.second_color.as_ref());
+        let found = second.map(|second| (second.combine.id(), second.strength, second.part.tip.images.len())).or(color.map(|color| ("color", color.strength, 1)));
+        assert_eq!(found, *expected, "{title}");
+        let painted = tools.brush(OWN).unwrap().active_second_tip().map(|second| second.strength).filter(|strength| *strength > 0.0);
+        let unsaved_strength = changed.iter().find(|(id, _)| *id == "second_strength").map(|(_, strength)| *strength).or(old.woken.settings.get("second_strength").copied());
+        assert_eq!(unsaved_strength.or(found.map(|(_, strength, _)| strength as f32)).filter(|strength| *strength > 0.0), painted, "{title}");
+        assert_eq!(old.left_out, [""; 0], "{title}");
+        assert_eq!(recipe::read(write(&old.recipe).as_bytes()), Reading::Recipe(Box::new(old.recipe.clone())), "{title}");
+    }
+}
+
+#[test]
+fn a_second_brush_holds_every_value_a_second_tip_could_have() {
+    for (mode, tip) in [1.0, 2.0].into_iter().flat_map(|mode| [(mode, image_tip(&["sweep", "tufts"])), (mode, json!(crate::SavedBrushTip::Round))]) {
+        let mut tools = own_brush(DefaultBrushPreset::Paintbrush, json!({"settings": {"second_mode": mode}, "second_tip": tip}));
+        let brush = tools.brush(OWN).unwrap();
+        let controls = crate::tool_settings::controls(DefaultBrushPreset::Paintbrush as u32, &brush, &Localizer::shared(UiLanguage::English));
+        let controls: Vec<_> = controls.into_iter().filter(|control| control.id.starts_with("second_") && control.id != "second_mode").collect();
+        assert!(controls.len() > 8);
+        for end in [|control: &crate::ToolSetting| control.numeric.min, |control: &crate::ToolSetting| control.numeric.max] {
+            let settings = &mut tools.brushes.get_mut(&OWN).unwrap().settings;
+            settings.extend(controls.iter().map(|control| (control.id.to_owned(), end(control) as f32)));
+            settings.insert("second_strength".into(), 0.5);
+            let brush = tools.brush(OWN).unwrap().second_tip.unwrap();
+            let recipe = tools.old_brush(OWN, ID).unwrap().recipe;
+            assert_eq!(recipe::read(write(&recipe).as_bytes()), Reading::Recipe(Box::new(recipe.clone())));
+            let compiled = compile(&recipe, &picture_asset).unwrap();
+            let second = compiled.second.unwrap();
+            let shape = (second.brush.spacing, second.brush.aspect.recip(), second.brush.angle_radians, second.brush.shape.follow_direction, second.brush.shape.rotation_jitter);
+            assert_eq!(shape, (brush.spacing, brush.roundness, brush.angle, brush.follow, brush.rotation_jitter));
+            let scatter = (second.brush.path.jitter_along, second.brush.path.jitter_across, second.brush.shape.count, second.brush.diameter);
+            assert_eq!(scatter, (brush.scatter_along, brush.scatter_across, brush.count, brush.size * compiled.brush.diameter));
+            assert_eq!((second.strength, second.brush.tip), (brush.strength, brush.tip));
+        }
+    }
+}
+
+#[test]
+fn an_unsaved_change_never_makes_two_brushes_one() {
+    let mask = |picture: &str| own_brush(DefaultBrushPreset::Paintbrush, json!({"settings": {"second_mode": 1.0, "second_strength": 0.0}, "second_tip": image_tip(&[picture])}));
+    let converted = |picture: &str, changed: &[(&str, f32)]| unsaved(mask(picture), changed).old_brush(OWN, ID).unwrap().recipe;
+    assert_eq!(converted("sweep", &[]), converted("tufts", &[]));
+    let [sweep, tufts] = ["sweep", "tufts"].map(|picture| converted(picture, &[("second_strength", 0.7)]));
+    let image = |recipe: &Recipe| recipe.second.as_ref().unwrap().part.tip.images[0].image.clone();
+    assert_eq!([&sweep, &tufts].map(image), ["sweep", "tufts"].map(|name| built_in_picture_name(&format!("builtin:brush-tip/dry-ink-{name}-v1")).unwrap()));
+}
+
+#[test]
+fn unsaved_changes_paint_the_same_on_the_recipe() {
+    let ids: Vec<_> = crate::tool_settings::every_saved_id().into_iter().filter(|id| !id.starts_with("second_")).collect();
+    let mixing = [
+        "pull", "pull@pressure", "pull@speed", "dilution", "paint", "charge", "charge_depletion", "blur", "wetness_jitter", "attack", "persistence", "color_mixing",
+    ];
+    let wrong = on_every_base(|base| {
+        let mut random = base as u64;
+        let mut pick = |count: usize| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (random >> 33) as usize % count
+        };
+        let mut wrong = Vec::new();
+        for round in 0..80 {
+            let ids = if round % 2 == 0 { &ids[..] } else { &mixing };
+            let mut settings = || -> Vec<_> { (0..3).map(|_| (ids[pick(ids.len())], [0.0, 1.0, 0.3, 2.0, 5.0][pick(5)])).collect() };
+            let (saved, changed) = (settings(), settings());
+            let own: serde_json::Map<_, _> = saved.iter().map(|(id, value)| ((*id).into(), json!(value))).collect();
+            let tools = unsaved(own_brush(base, json!({"settings": own})), &changed);
+            let Ok(before) = tools.brush(OWN) else { continue };
+            let title = format!("{base:?} {saved:?} then {changed:?}");
+            let old = tools.old_brush(OWN, ID).unwrap_or_else(|why| panic!("{title}: {why}"));
+            if old.left_out.iter().any(|what| beyond(what)) { continue; }
+            let compiled = compile(&old.recipe, &picture_asset).unwrap().brush;
+            let changes = old.woken.under(&tools.values(OWN).overrides);
+            let now = ToolMemory::configured(base as u32, compiled, &changes.settings, None, &changes.colors, &changes.curves, None, changes.images(), None, None, RgbSpace::Srgb);
+            let what = difference("", &painted(base, &settled(base as u32, now.unwrap())), &painted(base, &before));
+            wrong.extend(what.map(|what| format!("{title} with {:?}: {what}", old.woken)));
+        }
+        wrong
+    });
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+
+#[test]
+fn every_other_saved_field_makes_the_same_brush_as_a_recipe() {
+    use DefaultBrushPreset::{BristleDab, Charcoal, Eraser, GPen, Paintbrush, Scumble, Smudge, WatercolorWash};
+    let [a, b, c] = ["a", "b", "c"].map(|digit| digit.repeat(64));
+    let own_pictures = json!({
+        "tip": {"kind": "images", "assets": [tip_asset_id(&a), tip_asset_id(&b)], "order": "random"},
+        "texture": {"kind": "image", "asset": paper_asset_id(&c)},
+    });
+    let options = layer_core::BrushOptions {
+        run_out: 0.4, screen_size: true, bleed: [0.2, 0.3], spacing_caps_size: true, taper_clock: Some(layer_core::TaperClock::Timed), ..Default::default()
+    };
+    let curve = json!([[0.0, 0.1], [0.5, 0.3], [1.0, 0.9]]);
+    let channels: BTreeMap<_, _> = ["pressure", "size@pressure", "flow@pressure", "bleed@pressure", "grain_depth@pressure"].map(|key| (key, &curve)).into();
+    let mut cases = vec![
+        (Paintbrush, own_pictures),
+        (Eraser, json!({"texture": {"kind": "image", "asset": paper_asset_id("burlap")}})),
+        (Scumble, json!({"texture": {"kind": "off"}})),
+        (Charcoal, json!({"texture": {"kind": "document_paper"}})),
+        (Paintbrush, json!({
+            "settings": {"secondary_color_source": 1.0, "stamp_secondary_jitter": 0.4},
+            "colors": {"secondary_color": {"space": "DisplayP3", "rgba": [0.9, 0.2, 0.1, 1.0]}},
+        })),
+        (GPen, json!({"curves": {"pressure": [[0.0, 0.0], [0.4, 0.75], [1.0, 1.0]]}})),
+        (GPen, json!({"curves": {"size@pressure": [[0.0, 0.2], [1.0, 1.0]]}, "settings": {"size@pressure": 0.8, "flow@tilt": 0.5}})),
+        (Paintbrush, json!({"settings": {"curve_evaluator": 1.0, "size": 60.0, "flow@pressure": 0.6}, "options": options, "curves": channels})),
+    ];
+    for base in [Paintbrush, BristleDab, GPen, Charcoal, WatercolorWash, Smudge, Scumble] {
+        cases.extend(crate::BrushType::ALL.map(|kind| (base, json!({"brush_type": kind, "settings": {"size": 44.0, "spacing": 0.2}}))));
+    }
+    for (base, saved) in cases {
+        let title = format!("{base:?} {saved}");
+        let tools = own_brush(base, saved);
+        let before = tools.brush(OWN).unwrap();
+        let old = tools.old_brush(OWN, ID).unwrap_or_else(|why| panic!("{title}: {why}"));
+        assert_eq!(difference("", &painted(base, &compile(&old.recipe, &picture_asset).unwrap().brush), &painted(base, &before)), None, "{title}");
+        assert_eq!(tools.brushes[&OWN].tip.is_some(), old.recipe.main.tip.images.iter().any(|image| [&a, &b].contains(&&image.image)), "{title}");
+        assert_eq!(old.recipe.main.texture.is_some(), before.grain.is_some(), "{title}");
+        let compiled = compile(&old.recipe, &picture_asset).unwrap().brush;
+        assert_eq!((&compiled.tip, compiled.grain.as_ref().map(|grain| &grain.texture)), (&before.tip, before.grain.as_ref().map(|grain| &grain.texture)), "{title}");
+    }
+}

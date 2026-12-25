@@ -129,6 +129,7 @@ mod tool_settings;
 pub mod brush_library;
 pub use session::import_capacity_error;
 pub mod brush_pack;
+pub mod brush_recipes;
 pub use brush_library::{
     AboutBrushField, BrushHistoryPatch, BrushLibraryAction, BrushLibraryOp, BrushLibraryReceipt,
     BrushLibrarySheetView, BrushLibraryView, BrushMeta, BrushSetFamily, BrushSwipeAction,

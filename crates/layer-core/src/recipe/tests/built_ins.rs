@@ -28,7 +28,7 @@ fn through_text(brush: &BrushSnapshot, tool: Tool) -> (Converted, BrushSnapshot)
     let Reading::Recipe(read) = read(text.as_bytes()) else { panic!("{:?}\n{text}", read(text.as_bytes())) };
     assert_eq!(*read, made.recipe);
     assert_eq!(write(&read), text);
-    let compiled = compile(&read, &|name| pictures.borrow().get(name).cloned()).unwrap_or_else(|refused| panic!("{refused:?}\n{text}"));
+    let compiled = compile(&read, &|_, name| pictures.borrow().get(name).cloned()).unwrap_or_else(|refused| panic!("{refused:?}\n{text}"));
     (made, compiled.brush)
 }
 

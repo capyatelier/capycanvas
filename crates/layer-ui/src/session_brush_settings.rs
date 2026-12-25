@@ -404,12 +404,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.expanded_inputs.insert(input);
                 }
                 let mut edits: Vec<(&str, f32)> = Vec::new();
-                if input == crate::PenInput::Fade && self.engine.configured_brush().path.fade_steps == 0 {
-                    edits.push(("fade_steps", 40.0));
-                }
                 let current = tool_settings::value(self.engine.configured_brush(), id).unwrap_or(0.0);
                 if current <= 0.0 {
                     edits.push((id, 0.5));
+                }
+                if input == crate::PenInput::Fade && tool_settings::fade_steps(self.engine.configured_brush()) == 0.0 {
+                    edits.push(("fade_steps", 40.0));
                 }
                 if !edits.is_empty() {
                     self.edit_brush(edits)?;

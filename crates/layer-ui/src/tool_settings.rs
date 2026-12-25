@@ -456,11 +456,20 @@ pub(crate) fn dynamic_numeric(brush: &BrushSnapshot, sensor: BrushSensor) -> Num
     }
 }
 
+pub(crate) fn falls_off(rule: &BrushMapping) -> bool {
+    (rule.target, rule.sensor, rule.combine) == (BrushTarget::Opacity, BrushSensor::StrokeDiameters, BrushCombine::Multiply)
+        && (rule.input_min, rule.output_bias, rule.output_scale) == (0.0, 1.0, -1.0) && rule.curve == BrushCurve::LINEAR && rule.rule.is_none()
+}
+
+fn is_dynamic(rule: &BrushMapping, target: BrushTarget, sensor: BrushSensor) -> bool {
+    (rule.target, rule.sensor) == (target, sensor) && !(falls_off(rule) && rule.input_max != sensor.natural_range().1)
+}
+
 fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
     let signed = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
         || sensor == BrushSensor::StrokeDiameters;
     let lo = if signed { -1. } else { 0. };
-    brush.mappings.iter().find(|m| m.target == target && m.sensor == sensor).map_or(0., |m| {
+    brush.mappings.iter().find(|m| is_dynamic(m, target, sensor)).map_or(0., |m| {
         if let Some(scale) = additive_scale(target) && m.combine == BrushCombine::Add {
             let v = if signed { m.output_scale / scale } else { m.output_scale.abs() / scale };
             return v.clamp(lo, 1.);
@@ -476,11 +485,12 @@ fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSenso
 
 fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSensor, amount: f32) {
     let mut mappings = brush.mappings.to_vec();
-    let index = mappings.iter().position(|m| m.target == target && m.sensor == sensor);
+    let index = mappings.iter().position(|m| is_dynamic(m, target, sensor));
     let existing = index.map(|index| &mappings[index]);
     let curve = existing.map_or(BrushCurve::LINEAR, |m| m.curve);
-    let (input_min, input_max) = existing.map_or(sensor.natural_range(), |m| (m.input_min, m.input_max));
     let rule = existing.and_then(|m| m.rule.clone());
+    let natural = if sensor == BrushSensor::FadeSteps && counts_stamps(brush) { (0.0, fade_steps(brush).max(1.0)) } else { sensor.natural_range() };
+    let (input_min, input_max) = existing.map_or(natural, |m| (m.input_min, m.input_max));
     let peak = existing
         .filter(|m| m.combine == BrushCombine::Multiply)
         .map_or(1., |m| if m.output_scale >= 0. { m.output_bias + m.output_scale } else { m.output_bias })
@@ -987,15 +997,43 @@ fn set_count(brush: &mut BrushSnapshot, value: f32) -> bool {
     true
 }
 
-fn get_fade_steps(brush: &BrushSnapshot) -> Option<f32> {
-    Some(brush.path.fade_steps as f32)
+fn counts_stamps(brush: &BrushSnapshot) -> bool { brush.path.fade_steps == 1 && brush.senses(BrushSensor::FadeSteps) }
+
+pub(crate) fn fade_steps(brush: &BrushSnapshot) -> f32 {
+    if !counts_stamps(brush) { return brush.path.fade_steps as f32; }
+    brush.mappings.iter().filter(|rule| rule.sensor == BrushSensor::FadeSteps).map(|rule| rule.input_max).fold(0.0, f32::max)
 }
 
 fn set_fade_steps(brush: &mut BrushSnapshot, value: f32) -> bool {
     if value.fract() != 0.0 || !(0.0..=100_000.0).contains(&value) {
         return false;
     }
-    brush.path.fade_steps = value as u32;
+    if !counts_stamps(brush) {
+        brush.path.fade_steps = value as u32;
+        return true;
+    }
+    let steps = fade_steps(brush);
+    let mut mappings = brush.mappings.to_vec();
+    for rule in mappings.iter_mut().filter(|rule| rule.sensor == BrushSensor::FadeSteps) {
+        [rule.input_min, rule.input_max] = if steps > 0.0 { [rule.input_min, rule.input_max].map(|end| end * value / steps) } else { [0.0, value] };
+    }
+    brush.mappings = mappings.into();
+    true
+}
+
+fn get_fall_off(brush: &BrushSnapshot) -> Option<f32> {
+    let falls = brush.is_stamp() && brush.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided;
+    falls.then(|| brush.mappings.iter().rfind(|rule| falls_off(rule)).map_or(brush.path.falloff_distance, |rule| rule.input_max))
+}
+
+fn set_fall_off(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let mut mappings = brush.mappings.to_vec();
+    match mappings.iter().rposition(falls_off) {
+        Some(at) if value > 0.0 => mappings[at].input_max = value,
+        Some(at) => { mappings.remove(at); }
+        None => { brush.path.falloff_distance = value; return true; }
+    }
+    brush.mappings = mappings.into();
     true
 }
 
@@ -1586,6 +1624,13 @@ pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
                 || matches!(base, "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_texture_width")
         })
 }
+pub(crate) fn every_id() -> impl Iterator<Item = &'static str> {
+    DEFINITIONS.iter().map(|d| d.id).chain(DYNAMICS.iter().map(|d| d.0)).chain(CHOICES.iter().map(|c| c.id)).chain([TAPER, COLOR_MIXING])
+}
+#[cfg(test)]
+pub(crate) fn every_saved_id() -> std::collections::BTreeSet<&'static str> {
+    every_id().chain(V4_COMMON.iter().chain(V4_STAMP).copied()).chain(["pressure_smoothing", "spacing_offset_px", "burnt_edge", "wet_edge"]).collect()
+}
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
     V4_COMMON.contains(&id) || id == "pressure_smoothing"
         || (brush.is_stamp()
@@ -2001,12 +2046,13 @@ const DEFINITIONS: &[Definition] = &[
         |b| variation(b, "flow@random"),
         |b, v| set_variation(b, "flow@random", v),
     ).editor().neutral(0.0),
-    Definition::field(
+    Definition::custom(
         "falloff_distance",
         MessageId::BRUSH_SETTINGS_FALL_OFF,
         Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
         || NumericControl { soft_max: 20.0, ..NumericControl::number(0.0, 200.0, 0.1, 1).unit("×") },
-        |b| (b.is_stamp() && b.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided).then_some(&mut b.path.falloff_distance),
+        get_fall_off,
+        set_fall_off,
     ).editor().neutral(0.0),
     Definition::field(
         "angle",
@@ -2142,7 +2188,7 @@ const DEFINITIONS: &[Definition] = &[
             slider_snap: crate::NumericSliderSnap::Resolution,
             ..NumericControl::number(0.0, 10_000.0, 1.0, 0)
         },
-        get_fade_steps,
+        |b| Some(fade_steps(b)),
         set_fade_steps,
     ).editor().neutral(0.0),
     Definition::field(

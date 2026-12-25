@@ -687,12 +687,21 @@ fn tool_defaults(preset: DefaultBrushPreset, mut brush: BrushSnapshot) -> BrushS
     }
     brush
 }
+pub(crate) fn stamp_defaults(preset: DefaultBrushPreset) -> Option<BrushSnapshot> {
+    layer_core::stamp_baseline(preset).map(|brush| tool_defaults(preset, brush))
+}
 pub(crate) fn baseline<'a>(
     preset: DefaultBrushPreset,
     layers: impl IntoIterator<Item = (&'a BTreeMap<String, f32>, crate::SavedBrushImages<'a>, Option<crate::BrushType>)>,
 ) -> BrushSnapshot {
-    let swept = defaults(preset);
-    let Some(stamp) = layer_core::stamp_baseline(preset).map(|brush| tool_defaults(preset, brush)) else { return swept };
+    baseline_of(defaults(preset), stamp_defaults(preset), layers)
+}
+pub(crate) fn baseline_of<'a>(
+    swept: BrushSnapshot,
+    stamp: Option<BrushSnapshot>,
+    layers: impl IntoIterator<Item = (&'a BTreeMap<String, f32>, crate::SavedBrushImages<'a>, Option<crate::BrushType>)>,
+) -> BrushSnapshot {
+    let Some(stamp) = stamp else { return swept };
     let edits = |brush: &BrushSnapshot, key: &str| crate::tool_settings::supports(brush, key) || crate::tool_settings::supports_stored(brush, key);
     let mut stamp_edit = false;
     for (settings, images, brush_type) in layers {
@@ -1234,7 +1243,7 @@ pub(crate) fn preview_curve_edit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_brush(
+pub(crate) fn finalize_brush(
     base_id: u32, brush: &mut BrushSnapshot, values: Option<&BTreeMap<String, f32>>,
     saved_settings: Option<&BTreeMap<String, f32>>, rebased: bool,
     curves: Option<&crate::CurveOverrides>, saved: Option<&crate::CurveOverrides>,
@@ -1261,7 +1270,7 @@ fn resolve_curves(
     });
     if curves.is_none_or(BTreeMap::is_empty) && saved.is_none_or(BTreeMap::is_empty) { return; }
     let (mut native, mut mappings) = (None, brush.mappings.to_vec());
-    for mapping in &mut mappings {
+    for mapping in mappings.iter_mut().filter(|mapping| !crate::tool_settings::falls_off(mapping)) {
         let (shared, own) = (
             crate::BrushCurveKey::Input(crate::PenInput::of(mapping.sensor)),
             crate::BrushCurveKey::of_mapping(mapping),
@@ -1284,6 +1293,7 @@ fn resolve_curves(
         if let Some((source_key, chosen_pts)) = chosen {
             let table = brush.natural_curves.as_deref().and_then(|s| s.table(source_key.response_channel()?));
             mapping.curve = eval_brush_curve(brush.curve_evaluator, table, chosen_pts);
+            if let Some(rule) = &mut mapping.rule { Arc::make_mut(rule).curve = None; }
         }
     }
     brush.mappings = mappings.into();
@@ -1291,10 +1301,12 @@ fn resolve_curves(
 
 fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
     const FIRST: [&str; 4] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint"];
+    const LAST: &str = "fade_steps";
     FIRST
         .into_iter()
         .filter_map(|key| values.get_key_value(key))
-        .chain(values.iter().filter(|(key, _)| !FIRST.contains(&key.as_str())))
+        .chain(values.iter().filter(|(key, _)| !FIRST.contains(&key.as_str()) && *key != LAST))
+        .chain(values.get_key_value(LAST))
 }
 
 impl ToolMemory {
@@ -2595,11 +2607,24 @@ impl ToolMemory {
         options: Option<&layer_core::BrushOptions>,
         space: layer_core::color::RgbSpace,
     ) -> Result<BrushSnapshot, String> {
-        let rebased = brush_type.is_some();
-        let mut brush = match brush_type {
+        let brush = match brush_type {
             Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target),
             None => brush,
         };
+        Self::apply_values(base_id, brush, values, colors, images, brush_type, options, space)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_values(
+        base_id: u32,
+        mut brush: BrushSnapshot,
+        values: &BTreeMap<String, f32>,
+        colors: &BTreeMap<String, layer_core::color::RgbColor>,
+        images: crate::SavedBrushImages,
+        brush_type: Option<crate::BrushType>,
+        options: Option<&layer_core::BrushOptions>,
+        space: layer_core::color::RgbSpace,
+    ) -> Result<BrushSnapshot, String> {
+        let rebased = brush_type.is_some();
         if let Some(options) = options {
             options.validate().map_err(|_| "Invalid brush options".to_string())?;
             brush.options = (!options.is_default()).then(|| Arc::new(options.clone()));
