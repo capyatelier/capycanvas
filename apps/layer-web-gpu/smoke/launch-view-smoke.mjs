@@ -38,10 +38,10 @@ const until = async (expression, step, timeout = 90000) => {
   }
   assert.fail(`${step}: ${expression} never held`);
 };
-const control = pattern => `(() => {
+const control = (pattern, barOnly = true) => `(() => {
   const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => {
     const box = element.getBoundingClientRect();
-    return ${pattern}.test(element.getAttribute('aria-label')) && element.getAttribute('role') === 'button' && box.width > 0 && box.y < 65;
+    return ${pattern}.test(element.getAttribute('aria-label')) && element.getAttribute('role') === 'button' && box.width > 0 && (${!barOnly} || box.y < 65);
   });
   if (!found) return null;
   const box = found.getBoundingClientRect();
@@ -53,6 +53,15 @@ const press = async ([x, y]) => {
   await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
   await new Promise(resolve => setTimeout(resolve, 60));
   await mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
+};
+const paint = async ([x, y]) => {
+  await mouse({type: 'mouseMoved', x, y});
+  await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
+  for (let step = 1; step <= 20; step++) {
+    await mouse({type: 'mouseMoved', x: x + step * 10, y: y + step * 4, button: 'left', buttons: 1});
+    await new Promise(resolve => setTimeout(resolve, 16));
+  }
+  await mouse({type: 'mouseReleased', x: x + 200, y: y + 80, button: 'left', buttons: 0, clickCount: 1});
 };
 const labels = `[...document.querySelectorAll('.ctk-a11y [aria-label]')].map(element => element.getAttribute('aria-label'))`;
 const canvasShown = `${labels}.includes('Drawing canvas')`;
@@ -69,7 +78,7 @@ const sampler = `(() => {
       reading = true;
     }
     const name = sessionStorage.getItem('launch-view-drawing');
-    frames.push({canvas: ${canvasShown}, gallery: !!${control(/^New(?:…|$)/)}, splash: document.documentElement.dataset.launchView ?? 'canvas',
+    frames.push({canvas: ${canvasShown}, gallery: !!${control(/^New(?: drawing)?$/)}, splash: document.documentElement.dataset.launchView ?? 'canvas',
       named: !!name && ${labels}.some(label => label.replace(/^[*•] ?/, '').split(/ [—–-] |, /)[0] === name)});
     requestAnimationFrame(tick);
   };
@@ -85,16 +94,27 @@ try {
   const loaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
-  const newDrawing = await until(control(/^New(?:…|$)/), 'the gallery offers New');
+  const newDrawing = await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
   await new Promise(resolve => setTimeout(resolve, 2000));
   await cdp.settle();
   await press(newDrawing);
+  await press(await until(control(/^Create$/, false), 'New opens the New drawing dialog'));
   await until(canvasShown, 'New opens a canvas');
   await until(`${lastView} === 'canvas'`, 'the canvas is saved as the last view');
   const name = await until(drawingName, 'the new drawing has a name');
   await until(`${labels}.some(label => label.includes(${JSON.stringify(name)}))`, `the canvas names ${name}`);
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  await paint([700, 300]);
+  await until(`/^[*•]/.test(document.title)`, 'the stroke marks the drawing as changed');
   await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas offers Gallery'));
   await until(`${lastView} === 'gallery'`, 'leaving for the gallery saves it as the last view');
+  const tile = `(() => {
+    const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => element.getAttribute('aria-label').includes(${JSON.stringify(name)}) && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().y > 65);
+    if (!found) return null;
+    const box = found.getBoundingClientRect();
+    return [box.x + box.width / 2, box.y + box.height / 2];
+  })()`;
+  await until(tile, `the gallery keeps ${name}`);
 
   const reloaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.reload', {ignoreCache: false});
@@ -107,23 +127,10 @@ try {
   assert.ok(recorded.every(frame => frame.splash === 'gallery'), 'the splash takes the gallery colours from its first frame');
 
   await cdp.evaluate(`sessionStorage.setItem('launch-view-drawing', ${JSON.stringify(name)})`);
-  const tile = `(() => {
-    const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => element.getAttribute('aria-label').includes(${JSON.stringify(name)}) && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().y > 65);
-    if (!found) return null;
-    const box = found.getBoundingClientRect();
-    return [box.x + box.width / 2, box.y + box.height / 2];
-  })()`;
   await press(await until(tile, `the gallery shows ${name}`));
   await until(`${canvasShown} && ${lastView} === 'canvas'`, `${name} opens on the canvas`);
   await new Promise(resolve => setTimeout(resolve, 1000));
-  const [x, y] = [700, 450];
-  await mouse({type: 'mouseMoved', x, y});
-  await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
-  for (let step = 1; step <= 20; step++) {
-    await mouse({type: 'mouseMoved', x: x + step * 10, y: y + step * 4, button: 'left', buttons: 1});
-    await new Promise(resolve => setTimeout(resolve, 16));
-  }
-  await mouse({type: 'mouseReleased', x: x + 200, y: y + 80, button: 'left', buttons: 0, clickCount: 1});
+  await paint([700, 450]);
   await new Promise(resolve => setTimeout(resolve, 6000));
 
   const restored = cdp.once('Page.loadEventFired', 60000);
