@@ -4706,6 +4706,9 @@ impl Worker {
         self.renderer
             .resize_surface(frame.view.width_px, frame.view.height_px)
             .map_err(error)?;
+        if self.child.attached() {
+            self.presenter.charge_surface(self.target_extent(frame.view), self.config.format);
+        }
         let ink_draw = frame_requests_ink(&frame.dabs, self.overlays.as_deref(), &frame.overlays);
         self.apply_overlays(&frame.overlays, #[cfg(any(test, feature = "test-support"))] timing)?;
         let _presentation = self.renderer.prioritize_raster_presentation();
@@ -5154,32 +5157,20 @@ impl Worker {
         Ok(true)
     }
 
+    fn target_extent(&self, view: ViewState) -> [u32; 2] {
+        if !self.child.has_viewport() { return [view.width_px, view.height_px]; }
+        let bucket = |px: u32| px.max(1).div_ceil(128) * 128;
+        let needed = [bucket(view.width_px), bucket(view.height_px)];
+        if !self.surface_configured { return needed; }
+        let kept = |current: u32, needed: u32| if current > needed + 256 { needed } else { current.max(needed) };
+        [kept(self.config.width, needed[0]), kept(self.config.height, needed[1])]
+    }
+
     fn acquire_target(&mut self, view: ViewState, present_mode: wgpu::PresentMode) -> Result<Option<AcquiredCanvasTarget>, String> {
         if !self.child.attached() {
             return Ok(None);
         }
-        let target_extent = if self.child.has_viewport() {
-            let bucket = |px: u32| px.max(1).div_ceil(128) * 128;
-            let needed = [bucket(view.width_px), bucket(view.height_px)];
-            if self.surface_configured {
-                [
-                    if self.config.width > needed[0] + 256 {
-                        needed[0]
-                    } else {
-                        self.config.width.max(needed[0])
-                    },
-                    if self.config.height > needed[1] + 256 {
-                        needed[1]
-                    } else {
-                        self.config.height.max(needed[1])
-                    },
-                ]
-            } else {
-                needed
-            }
-        } else {
-            [view.width_px, view.height_px]
-        };
+        let target_extent = self.target_extent(view);
         if !self.surface_configured || [self.config.width, self.config.height] != target_extent || self.config.present_mode != present_mode
             || self.child.buffer_quarter_turns() != self.presenter.quarter_turns() {
             self.config.present_mode = present_mode;

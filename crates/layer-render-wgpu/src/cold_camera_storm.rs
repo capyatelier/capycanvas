@@ -255,6 +255,7 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
             live.set_view(view,transform);requested_view=view;
             if output.0.width()!=view.width_px || output.0.height()!=view.height_px {
                 output=create_target(&live.backend().device,[view.width_px,view.height_px],wgpu::TextureFormat::Rgba8UnormSrgb,"resized cold storm presentation");
+                presenter.charge_surface([view.width_px,view.height_px],wgpu::TextureFormat::Rgba8UnormSrgb);
                 presenter.set_overviews(live.backend(),&[crate::OverviewPlacement {bounds:[view.width_px as f32-336.,24.,312.,192.],clip:None,
                     work_area:[[0.;2];4],outline_linear:[1.;3],scale:1.,opacity:1.}]);
             }
@@ -467,6 +468,7 @@ fn recreated_tablet_renderer_under_real_pressure_keeps_frames_resumable() {
         live.set_view(view,transform);
         if output.0.width()!=view.width_px || output.0.height()!=view.height_px {
             output=create_target(&live.backend().device,[view.width_px,view.height_px],wgpu::TextureFormat::Rgba8UnormSrgb,"resized cold recreation presentation");
+            presenter.charge_surface([view.width_px,view.height_px],wgpu::TextureFormat::Rgba8UnormSrgb);
             presenter.set_overviews(live.backend(),&[crate::OverviewPlacement {bounds:[view.width_px as f32-336.,24.,312.,192.],clip:None,
                 work_area:[[0.;2];4],outline_linear:[1.;3],scale:1.,opacity:1.}]);
         }

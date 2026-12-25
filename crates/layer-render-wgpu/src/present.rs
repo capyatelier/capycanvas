@@ -3273,17 +3273,22 @@ impl ViewportPresenter {
         let result=self.encode_content_frame(renderer,encoder,target,view,surround_linear,overview_only,override_page);
         self.uploads.finish_raw(encoder);
         if result.is_err() {self.history.invalidate();}
-        if let Some((memory, charged)) = &mut self.surface_memory {
-            let images = target.texture();
-            let bytes = u64::from(images.width()) * u64::from(images.height())
-                * u64::from(images.format().block_copy_size(None).unwrap_or(8)) * SURFACE_IMAGES
-                + self.retained_image.as_ref().map_or(0, |image| crate::texture_bytes(&image.texture));
-            if bytes != *charged {
-                memory.report(layer_core::MemoryReport { gpu_bytes: bytes, pinned_gpu_bytes: bytes, ..Default::default() });
-                *charged = bytes;
-            }
-        }
+        let images = target.texture();
+        self.charge_surface([images.width(), images.height()], images.format());
         result
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn charged_surface_bytes(&self) -> u64 { self.surface_memory.as_ref().map_or(0, |(_, bytes)| *bytes) }
+
+    pub fn charge_surface(&mut self, [width, height]: [u32; 2], format: wgpu::TextureFormat) {
+        let Some((memory, charged)) = &mut self.surface_memory else { return };
+        let bytes = u64::from(width) * u64::from(height) * u64::from(format.block_copy_size(None).unwrap_or(8)) * SURFACE_IMAGES
+            + self.retained_image.as_ref().map_or(0, |image| crate::texture_bytes(&image.texture));
+        if bytes != *charged {
+            memory.report(layer_core::MemoryReport { gpu_bytes: bytes, pinned_gpu_bytes: bytes, ..Default::default() });
+            *charged = bytes;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

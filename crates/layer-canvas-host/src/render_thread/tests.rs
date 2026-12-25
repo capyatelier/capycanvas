@@ -3018,6 +3018,31 @@ fn astra8_a_head_held_on_its_compile_is_not_retried_by_unrelated_wakes_and_enter
 }
 
 #[test]
+fn a_resized_window_counts_its_new_buffers_before_the_frame_is_shown() {
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let color = document.composition().color;
+    let (mut worker, _preparation) = bound_worker(color);
+    let (mut owner, commands, _chrome, _reply) = channels(color);
+    let report = FrameReport::default();
+    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Some(Arc::default()), CanvasPlatform::test());
+    let mut images = |[width, height]: [u32; 2]| {
+        overlay_packet(&mut owner, &document).unwrap();
+        let mut frame = queued_frame(&commands);
+        (frame.view.width_px, frame.view.height_px, frame.present) = (width, height, false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !worker.draw_ready_frame(&mut frame, &layer_render_wgpu::StartupProgress::COMPLETE, &report, &mut timing).unwrap() {
+            assert!(std::time::Instant::now() < deadline, "the frame draws");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!worker.surface_configured, "nothing is presented");
+        worker.presenter.charged_surface_bytes() / u64::from(width * height * 4)
+    };
+    let buffers = images([256, 128]);
+    assert!(buffers > 0, "the window counts its buffers");
+    assert_eq!(images([1024, 512]), buffers, "a resized window counts its new buffers");
+}
+
+#[test]
 fn only_a_detail_present_times_its_render_cpu_and_its_drawn_gpu_work() {
     use crate::frame_record::{BenchFlags, FrameRecorder, ShownSource};
     let mut harness = QuietWorker::start([64, 64], false);
