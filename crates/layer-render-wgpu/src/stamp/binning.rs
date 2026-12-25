@@ -103,7 +103,6 @@ pub(crate) const RESOLVE_ALPHA_LOCKED: u32 = 4;
 pub(crate) const RESOLVE_PERCEPTUAL: u32 = 8;
 pub(crate) const RESOLVE_PER_STROKE_GRAIN: u32 = 16;
 pub(crate) const RESOLVE_INVERT_GRAIN: u32 = 32;
-pub(crate) const RESOLVE_WET_EDGE: u32 = 64;
 pub(crate) const RESOLVE_NO_AA: u32 = 128;
 pub(crate) const RESOLVE_HAS_BASE: u32 = 256;
 pub(crate) const RESOLVE_MASK: u32 = 512;

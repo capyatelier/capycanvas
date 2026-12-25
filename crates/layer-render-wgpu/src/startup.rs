@@ -319,7 +319,7 @@ impl Needs {
             }
             self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, mask, paper).cloned());
             if crate::stamp::second_field(style, mask).is_some() {
-                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, variants, include_half).cloned());
+                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, variants, include_half, crate::stamp::wet_edge(style, mask)).cloned());
             }
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, variants, include_half, mask).cloned());
@@ -2473,7 +2473,7 @@ mod gpu_tests {
         crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
             |progress| progress.brush_ready, format_args!("brush preparation timed out"));
         let variants = crate::stamp::accum_variants(&layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush), false);
-        assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, variants, true),
+        assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, variants, true, false),
             "the second tip's passes are ready before the first preview");
     }
 

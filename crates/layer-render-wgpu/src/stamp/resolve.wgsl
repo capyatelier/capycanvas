@@ -1,5 +1,6 @@
 override RESOLVE_ROUTE: u32 = 0u;
 override RESOLVE_FAST: bool = false;
+override RESOLVE_WET_EDGE: bool = false;
 
 struct ResolveParams {
     page_origin_extent: vec4<u32>,
@@ -37,7 +38,6 @@ const RESOLVE_ALPHA_LOCKED: u32 = 4u;
 const RESOLVE_PERCEPTUAL: u32 = 8u;
 const RESOLVE_PER_STROKE_GRAIN: u32 = 16u;
 const RESOLVE_INVERT_GRAIN: u32 = 32u;
-const RESOLVE_WET_EDGE: u32 = 64u;
 const RESOLVE_NO_AA: u32 = 128u;
 const RESOLVE_HAS_BASE: u32 = 256u;
 const RESOLVE_MASK: u32 = 512u;
@@ -383,22 +383,38 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         if h_raw <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
-        let ordered = (mode_flags & RESOLVE_ORDERED) != 0u;
-        let edged = (mode_flags & RESOLVE_WET_EDGE) != 0u;
-        let load = select(1.0, params.alpha_threshold_grain_lod.z, ordered || edged);
-        let pooled = select(h_raw, pool_ordered(h_raw * load, params.grain_edge.y) / load, ordered);
-        let extra = max(pooled, 1.0);
-        var a = pooled / extra;
-        if ordered {
-            a = apply_per_stroke_grain(a, h_raw, world, mode_flags);
-        } else if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
+        var load = 1.0;
+        var pooled = h_raw;
+        var extra = 1.0;
+        var a = h_raw;
+        var ordered = false;
+        var edged = false;
+        if RESOLVE_WET_EDGE {
+            ordered = (mode_flags & RESOLVE_ORDERED) != 0u;
+            edged = !ordered;
+            load = params.alpha_threshold_grain_lod.z;
+            pooled = select(h_raw, pool_ordered(h_raw * load, params.grain_edge.y) / load, ordered);
+            extra = max(pooled, 1.0);
+            a = pooled / extra;
+        }
+        var grained = false;
+        if RESOLVE_WET_EDGE {
+            if ordered {
+                a = apply_per_stroke_grain(a, h_raw, world, mode_flags);
+                grained = true;
+            }
+        }
+        if !grained && (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
             let g = resolve_grain(world, mode_flags);
             a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
         }
         let selected = brush_selection_at(world);
-        let burn_w = select(
-            0.0, ordered_burn(pooled * load, a * extra * load, mode_flags) * enough_paint(h_raw * load) * selected, ordered,
-        );
+        var burn_w = 0.0;
+        if RESOLVE_WET_EDGE {
+            if ordered {
+                burn_w = ordered_burn(pooled * load, a * extra * load, mode_flags) * enough_paint(h_raw * load) * selected;
+            }
+        }
         a = apply_alpha_threshold(a, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u);
         if a <= 0.0 && burn_w <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
@@ -407,12 +423,12 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         var shown = a * extra;
         var opacity = params.constant_color.a;
         var ring = 0.0;
-        if edged {
-            ring = edge_ring(local_u);
-            shown = ring_coverage(shown * opacity, ring);
-            opacity = 1.0;
-        }
-        if ordered || edged {
+        if RESOLVE_WET_EDGE {
+            if edged {
+                ring = edge_ring(local_u);
+                shown = ring_coverage(shown * opacity, ring);
+                opacity = 1.0;
+            }
             work = add_coat(work, h_raw * load, shown * load, mode_flags);
         }
         let coverage_scale = clamp(shown / max(h_raw, 1e-5), 0.0, 1.0);
@@ -427,15 +443,17 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         }
         *touched = true;
         var out_lin = mix(base, work, blend_t);
-        if edged && out_lin.a > 1e-6 {
-            out_lin = vec4<f32>(ring_color(out_lin.rgb / out_lin.a, ring * shown * selected) * out_lin.a, out_lin.a);
-        }
-        if burn_w > 0.0 {
-            let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
-            let burnt = apply_burnt_edge(
-                select(out_lin, working_encode(out_lin), perceptual), select(base, working_encode(base), perceptual), edge_code, burn_w,
-            );
-            out_lin = select(burnt, working_decode(burnt), perceptual);
+        if RESOLVE_WET_EDGE {
+            if edged && out_lin.a > 1e-6 {
+                out_lin = vec4<f32>(ring_color(out_lin.rgb / out_lin.a, ring * shown * selected) * out_lin.a, out_lin.a);
+            }
+            if ordered && burn_w > 0.0 {
+                let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
+                let burnt = apply_burnt_edge(
+                    select(out_lin, working_encode(out_lin), perceptual), select(base, working_encode(base), perceptual), edge_code, burn_w,
+                );
+                out_lin = select(burnt, working_decode(burnt), perceptual);
+            }
         }
         if alpha_locked {
             let rgb = select(base.rgb / max(base.a, 1e-6), out_lin.rgb / out_lin.a, out_lin.a > 1e-6);
@@ -455,7 +473,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
 
     var pigment = resolve_pigment(raw);
     a *= params.constant_color.a;
-    if (mode_flags & RESOLVE_WET_EDGE) != 0u {
+    if RESOLVE_WET_EDGE {
         let ring = edge_ring(local_u);
         a = ring_coverage(a, ring);
         pigment = ring_color(pigment, ring);

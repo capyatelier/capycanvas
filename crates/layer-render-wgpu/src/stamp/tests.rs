@@ -13839,7 +13839,13 @@ fn ordered_styles_never_require_general_resolve() {
     });
     let general_ids: HashSet<usize> = pipelines::SECOND_MODES
         .into_iter()
-        .flat_map(|m| [p.resolve[m.index()].identity(), p.resolve_half[m.index()].identity()])
+        .enumerate()
+        .flat_map(|(i, m)| [
+            p.resolve[m.index()].identity(),
+            p.resolve_half[m.index()].identity(),
+            p.resolve_plain_edged[0][i].identity(),
+            p.resolve_plain_edged[1][i].identity(),
+        ])
         .collect();
     let mut checked = 0usize;
     for acc in [BrushAccumulation::Flow, BrushAccumulation::Max, BrushAccumulation::Capped, BrushAccumulation::Gradual] {
@@ -13935,16 +13941,36 @@ fn wet_strokes_prepare_only_the_wet_resolve() {
     for (depth, mode) in [(SampleDepth::U8, StorageMode::ColorHdr16), (SampleDepth::F32, StorageMode::ColorF32)] {
         let r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth }).unwrap();
         let p = &r.pipelines.stamp;
-        for ordered in [false, true] {
+        for (ordered, wet_edge) in [(false, 0.0), (true, 0.0), (false, 0.5), (true, 0.5)] {
             style.ordered_stamp = ordered;
+            style.rendering.wet_edge = wet_edge;
             assert!(style.stamp_wet_mix() && binning::style_storage(&style, false, depth) == mode);
             let mut needs = crate::compile::Needs::default();
             needs.stroke(&r, &style, crate::dry_material::Reach::NONE, false, true);
             let has = |route, half| needs.compute.iter().any(|k| k.identity() == p.color_resolve(mode, half, route).identity());
+            let want_edged = wet_edge > 0.0;
             for half in [false, true] {
-                assert_eq!(has(pipelines::ResolveRoute::Wet, half), !half || depth == SampleDepth::U8);
-                assert!(!has(pipelines::ResolveRoute::Plain, half) && !has(pipelines::ResolveRoute::OrderedSeparate, half));
+                let want_half = !half || depth == SampleDepth::U8;
+                assert_eq!(has(pipelines::ResolveRoute::Wet, half), want_half && !want_edged);
+                assert_eq!(has(pipelines::ResolveRoute::WetEdged, half), want_half && want_edged);
+                assert!(!has(pipelines::ResolveRoute::Plain, half) && !has(pipelines::ResolveRoute::PlainEdged, half) && !has(pipelines::ResolveRoute::OrderedSeparate, half));
             }
+        }
+    }
+    let r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let p = &r.pipelines.stamp;
+    let mut plain = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    for (wet_edge, want_route, avoid_route) in [
+        (0.0, pipelines::ResolveRoute::Plain, pipelines::ResolveRoute::PlainEdged),
+        (0.5, pipelines::ResolveRoute::PlainEdged, pipelines::ResolveRoute::Plain),
+    ] {
+        plain.rendering.wet_edge = wet_edge;
+        let mut needs = crate::compile::Needs::default();
+        needs.stroke(&r, &plain, crate::dry_material::Reach::NONE, false, true);
+        let has = |route, half| needs.compute.iter().any(|k| k.identity() == p.color_resolve(StorageMode::Scalar, half, route).identity());
+        for half in [false, true] {
+            assert!(has(want_route, half));
+            assert!(!has(avoid_route, half));
         }
     }
 }

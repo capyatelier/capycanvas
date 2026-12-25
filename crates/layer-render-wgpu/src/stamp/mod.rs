@@ -18,7 +18,7 @@ use binning::{
     FLAG_DIRECT_FEEDBACK, FLAG_DIRECT_SEPARATE, FLAG_FRACTIONAL_CEILING, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN,
     FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN, FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE,
     PaperToothUniform, PodBytes, PreviewDab, PreviewParams,
-    PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_WET_EDGE,
+    PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED,
     RESOLVE_BEHIND, RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
@@ -120,13 +120,19 @@ pub(crate) fn accum_variant(style: &DabStyle, is_mask: bool) -> usize {
     .sum()
 }
 
+pub(crate) fn wet_resolve_edged(style: &DabStyle) -> bool {
+    wet_edge(style, false) || (style.ordered_stamp && pools_wet_paint(style))
+}
+
 pub(crate) fn style_resolve_route(style: &DabStyle, is_mask: bool) -> pipelines::ResolveRoute {
     if style.stamp_direct_feedback(is_mask) {
         if style.stamp_direct_separate() { pipelines::ResolveRoute::OrderedDirect } else { pipelines::ResolveRoute::OrderedPacked }
     } else if style.ordered_stamp && (is_mask || !style.stamp_wet_mix()) {
         pipelines::ResolveRoute::OrderedSeparate
     } else if style.stamp_wet_mix() && !is_mask {
-        pipelines::ResolveRoute::Wet
+        if wet_resolve_edged(style) { pipelines::ResolveRoute::WetEdged } else { pipelines::ResolveRoute::Wet }
+    } else if wet_edge(style, is_mask) {
+        pipelines::ResolveRoute::PlainEdged
     } else {
         pipelines::ResolveRoute::Plain
     }
@@ -164,6 +170,8 @@ pub(crate) fn accum_variants(style: &DabStyle, is_mask: bool) -> u32 {
                 }
         }
         pipelines::ResolveRoute::Wet => pipelines::RESOLVE_WET,
+        pipelines::ResolveRoute::WetEdged => pipelines::RESOLVE_WET_EDGED,
+        pipelines::ResolveRoute::PlainEdged => pipelines::RESOLVE_PLAIN_EDGED,
         pipelines::ResolveRoute::Plain | pipelines::ResolveRoute::Fast => {
             pipelines::RESOLVE_PLAIN | pipelines::RESOLVE_FAST_BIT
         }
@@ -330,7 +338,6 @@ fn resolve_mode_flags(
         (per_stroke_grain, RESOLVE_PER_STROKE_GRAIN),
         (style.grain.as_ref().is_some_and(|g| g.invert), RESOLVE_INVERT_GRAIN),
         (style.grain_eligibility().sharp, RESOLVE_SHARP_GRAIN),
-        (wet_edge(style, is_mask), RESOLVE_WET_EDGE),
         (!style.rendering.anti_aliasing, RESOLVE_NO_AA),
         (has_base, RESOLVE_HAS_BASE),
         (is_mask, RESOLVE_MASK),
@@ -652,6 +659,7 @@ pub(crate) struct StampResolveJob {
     pub storage: StorageMode,
     pub route: pipelines::ResolveRoute,
     pub second: bool,
+    pub edged: bool,
     pub mask_out: bool,
     pub half_out: bool,
     pub base: wgpu::TextureView,
@@ -680,9 +688,9 @@ impl StampResolveJob {
 
     pub fn pipeline<'a>(&self, pipelines: &'a StampPipelines) -> &'a crate::Deferred<wgpu::ComputePipeline> {
         if self.mask_out {
-            pipelines.resolve_mask_pipeline(self.storage)
+            pipelines.resolve_mask_pipeline(self.storage, self.edged)
         } else if self.second {
-            pipelines.resolve_second_pipeline(self.storage, self.half_out)
+            pipelines.resolve_second_pipeline(self.storage, self.half_out, self.edged)
         } else {
             pipelines.color_resolve(self.storage, self.half_out, self.route)
         }
@@ -1493,8 +1501,8 @@ fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
 pub(crate) struct StampPacketRequirements {
     pub modes: [bool; StorageMode::COUNT],
     pub paper_modes: [bool; StorageMode::COUNT],
-    pub resolve_mask_modes: [bool; StorageMode::COUNT],
-    pub second_modes: [bool; StorageMode::COUNT],
+    pub resolve_mask_modes: [[bool; 2]; StorageMode::COUNT],
+    pub second_modes: [[bool; 2]; StorageMode::COUNT],
     pub edge_depth: bool,
     pub accum_variants: u32,
     pub promote: bool,
@@ -1502,6 +1510,7 @@ pub(crate) struct StampPacketRequirements {
     pub copy_slots: bool,
     pub wet: [bool; WET_DEPOSIT_COUNT],
     pub wet_paper: [bool; WET_DEPOSIT_PLAIN_PAINT],
+    pub wet_resolve: [[bool; 2]; 2],
     pub wet_spread: u8,
 }
 
@@ -2154,14 +2163,14 @@ impl StampEngine {
         variants_of: impl Fn(&DabStyle, bool) -> u32,
     ) -> StampPacketRequirements {
         let mut reqs = StampPacketRequirements::default();
-        let mark_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, is_mask: bool, paper: bool| {
+        let mark_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, is_mask: bool, edged: bool, paper: bool| {
             if paper {
                 reqs.paper_modes[mode.index()] = true;
             } else {
                 reqs.modes[mode.index()] = true;
             }
             if is_mask {
-                reqs.resolve_mask_modes[mode.index()] = true;
+                reqs.resolve_mask_modes[mode.index()][usize::from(edged)] = true;
             }
         };
         let mark_wet_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, style: &DabStyle| {
@@ -2174,15 +2183,18 @@ impl StampEngine {
             reqs.wet_spread |= spread;
         };
         let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
-            reqs.edge_depth |= wet_edge(&stroke.style, stroke.is_mask);
+            let edged = wet_edge(&stroke.style, stroke.is_mask);
+            reqs.edge_depth |= edged;
             if !stroke.is_mask && stroke.style.stamp_wet_mix() {
                 mark_wet_mode(reqs, stroke.storage, &stroke.style);
+                let wet_i = usize::from(stroke.storage == StorageMode::ColorF32);
+                reqs.wet_resolve[wet_i][usize::from(wet_resolve_edged(&stroke.style))] = true;
                 return;
             }
             reqs.accum_variants |= variants_of(&stroke.style, stroke.is_mask);
-            mark_mode(reqs, stroke.storage, stroke.is_mask, stroke.style.grain_eligibility().paper_tooth);
+            mark_mode(reqs, stroke.storage, stroke.is_mask, edged, stroke.style.grain_eligibility().paper_tooth);
             if !stroke.storage.is_reduced() && second_field(&stroke.style, stroke.is_mask).is_some() {
-                reqs.second_modes[stroke.storage.index()] = true;
+                reqs.second_modes[stroke.storage.index()][usize::from(edged)] = true;
             }
             if stroke.storage.is_reduced() {
                 reqs.promote_reduced = true;
@@ -2221,7 +2233,8 @@ impl StampEngine {
 
         let mut step = |batch: &DabBatch, is_mask: bool| {
             let wet_mix = !is_mask && batch.style.stamp_wet_mix();
-            reqs.edge_depth |= wet_edge(&batch.style, is_mask);
+            let edged = wet_edge(&batch.style, is_mask);
+            reqs.edge_depth |= edged;
             if !wet_mix {
                 reqs.accum_variants |= variants_of(&batch.style, is_mask);
             }
@@ -2253,9 +2266,9 @@ impl StampEngine {
                 existing,
             );
             if second_field(&batch.style, is_mask).is_some() {
-                reqs.second_modes[decision.storage.index()] = true;
+                reqs.second_modes[decision.storage.index()][usize::from(edged)] = true;
                 if let Some(s) = sim.as_ref().filter(|_| matches) {
-                    reqs.second_modes[s.storage.index()] = true;
+                    reqs.second_modes[s.storage.index()][usize::from(edged)] = true;
                 }
             }
             let Some(first_rgb) = decision.first_rgb else {
@@ -2267,9 +2280,11 @@ impl StampEngine {
             let paper = batch.style.grain_eligibility().paper_tooth;
             if wet_mix {
                 mark_wet_mode(&mut reqs, decision.storage, &batch.style);
+                let wet_i = usize::from(decision.storage == StorageMode::ColorF32);
+                reqs.wet_resolve[wet_i][usize::from(wet_resolve_edged(&batch.style))] = true;
             } else {
                 if let Some(rmode) = qualify::static_reduced_mode_for_style(&batch.style, is_mask) {
-                    mark_mode(&mut reqs, rmode, is_mask, false);
+                    mark_mode(&mut reqs, rmode, is_mask, edged, false);
                     reqs.promote_reduced = true;
                 }
                 reqs.copy_slots = true;
@@ -2277,7 +2292,7 @@ impl StampEngine {
             if !matches {
                 let mode = decision.storage;
                 if !wet_mix {
-                    mark_mode(&mut reqs, mode, is_mask, paper);
+                    mark_mode(&mut reqs, mode, is_mask, edged, paper);
                 }
                 sim = Some(SimStroke {
                     target: batch.target,
@@ -2292,7 +2307,7 @@ impl StampEngine {
                 let target_mode = decision.storage;
                 let promote = !empty_stroke && target_mode.rank() > current.rank();
                 if !wet_mix {
-                    mark_mode(&mut reqs, target_mode, is_mask, paper);
+                    mark_mode(&mut reqs, target_mode, is_mask, edged, paper);
                 }
                 if promote {
                     if current.is_reduced() {
@@ -2866,6 +2881,7 @@ impl StampEngine {
             storage,
             route,
             second: second.is_some(),
+            edged,
             mask_out,
             half_out,
             output: output.clone(),
@@ -3786,11 +3802,13 @@ impl WgpuRasterizer {
         let wet_mix = batch.style.stamp_wet_mix() && !is_mask;
         let paper = batch.style.grain_eligibility().paper_tooth;
         let variants = self.dispatched_accum_variants(&batch.style, is_mask);
+        let edged = wet_edge(&batch.style, is_mask);
         if wet_mix {
             let (variant, spread) = wet_requirements(planned_storage, &batch.style);
-            if !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper) {
+            let wet_edged = wet_resolve_edged(&batch.style);
+            if !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper, wet_edged) {
                 self.compilation.require(
-                    self.pipelines.stamp.wet_stroke_pipelines(variant, spread, !is_float, paper),
+                    self.pipelines.stamp.wet_stroke_pipelines(variant, spread, !is_float, paper, wet_edged),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -3806,7 +3824,6 @@ impl WgpuRasterizer {
             );
             return StampPreviewPreflight::Deferred;
         }
-        let edged = wet_edge(&batch.style, is_mask);
         if edged && !self.pipelines.stamp.edge_depth_pipelines().all(crate::Deferred::ready) {
             self.compilation.require(self.pipelines.stamp.edge_depth_pipelines(), crate::startup::BRUSH);
             return StampPreviewPreflight::Deferred;
@@ -3817,9 +3834,9 @@ impl WgpuRasterizer {
             return StampPreviewPreflight::Refused;
         }
         let second_needed = if let Some(second) = second {
-            if !self.pipelines.stamp.second_ready(planned_storage, variants, !is_float) {
+            if !self.pipelines.stamp.second_ready(planned_storage, variants, !is_float, edged) {
                 self.compilation.require(
-                    self.pipelines.stamp.second_pipelines(planned_storage, variants, !is_float),
+                    self.pipelines.stamp.second_pipelines(planned_storage, variants, !is_float, edged),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -4149,7 +4166,7 @@ impl WgpuRasterizer {
                     && planned_storage != self.stamp.active.as_ref().unwrap().storage)
                 || if wet_mix {
                     let (variant, spread) = wet_requirements(planned_storage, &style);
-                    !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper)
+                    !self.pipelines.stamp.wet_stroke_ready(variant, spread, !is_float, paper, wet_resolve_edged(&style))
                 } else {
                     !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask, paper)
                 }
@@ -4157,7 +4174,7 @@ impl WgpuRasterizer {
                     && (wet_edge(&style, is_mask) || second_field(&style, is_mask).is_some()))
                 || (wet_edge(&style, is_mask) && !self.pipelines.stamp.edge_depth_pipelines().all(crate::Deferred::ready))
                 || (second_field(&style, is_mask).is_some()
-                    && !self.pipelines.stamp.second_ready(planned_storage, accum_variants(&style, is_mask), !is_float)))
+                    && !self.pipelines.stamp.second_ready(planned_storage, accum_variants(&style, is_mask), !is_float, wet_edge(&style, is_mask))))
             {
                 return Ok(PixelRect::EMPTY);
             }
@@ -4516,7 +4533,7 @@ impl WgpuRasterizer {
         if preview
             && (active.storage != StorageMode::Scalar
                 || !self.pipelines.stamp.second_ready(
-                    active.storage, self.dispatched_accum_variants(&batch.style, false), !self.document_color.depth.is_float(),
+                    active.storage, self.dispatched_accum_variants(&batch.style, false), !self.document_color.depth.is_float(), wet_edge(&batch.style, false),
                 ))
         {
             return Ok(PixelRect::EMPTY);

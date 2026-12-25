@@ -2520,22 +2520,26 @@ impl WgpuRasterizer {
         );
         let include_half = !self.document_color.depth.is_float();
         for mode in stamp::pool::StorageMode::ALL {
-            let (i, mask) = (mode.index(), stamp_reqs.resolve_mask_modes[mode.index()]);
+            let i = mode.index();
             for (used, paper) in [(stamp_reqs.modes[i], false), (stamp_reqs.paper_modes[i], true)] {
                 if used {
-                    self.require_brush(self.pipelines.stamp.mode_pipelines_for(mode, stamp_reqs.accum_variants, include_half, mask, paper), &mut compiling.compute);
+                    self.require_brush(self.pipelines.stamp.mode_pipelines_for(mode, stamp_reqs.accum_variants, include_half, false, paper), &mut compiling.compute);
                 }
             }
-            if !stamp_reqs.modes[i] && !stamp_reqs.paper_modes[i] && mask {
-                self.require_brush([self.pipelines.stamp.resolve_mask_pipeline(mode)], &mut compiling.compute);
+            for edged in [false, true] {
+                if stamp_reqs.resolve_mask_modes[i][usize::from(edged)] {
+                    self.require_brush([self.pipelines.stamp.resolve_mask_pipeline(mode, edged)], &mut compiling.compute);
+                }
             }
         }
         for mode in stamp::pipelines::SECOND_MODES {
-            if stamp_reqs.second_modes[mode.index()] {
-                self.require_brush(
-                    self.pipelines.stamp.second_pipelines(mode, stamp_reqs.accum_variants, include_half),
-                    &mut compiling.compute,
-                );
+            for edged in [false, true] {
+                if stamp_reqs.second_modes[mode.index()][usize::from(edged)] {
+                    self.require_brush(
+                        self.pipelines.stamp.second_pipelines(mode, stamp_reqs.accum_variants, include_half, edged),
+                        &mut compiling.compute,
+                    );
+                }
             }
         }
         if stamp_reqs.edge_depth {
@@ -2553,9 +2557,23 @@ impl WgpuRasterizer {
         for (paper, wet) in [(false, stamp_reqs.wet.as_slice()), (true, stamp_reqs.wet_paper.as_slice())] {
             for (variant, _) in wet.iter().enumerate().filter(|(_, used)| **used) {
                 self.require_brush(
-                    self.pipelines.stamp.wet_stroke_pipelines(variant, stamp_reqs.wet_spread, include_half, paper),
+                    self.pipelines.stamp.wet_pipelines(variant, stamp_reqs.wet_spread, paper),
                     &mut compiling.compute,
                 );
+                self.require_brush([&self.pipelines.stamp.copy_slots], &mut compiling.compute);
+            }
+        }
+        for (m_idx, mode) in stamp::pipelines::WET_MODES.into_iter().enumerate() {
+            for edged in [false, true] {
+                if stamp_reqs.wet_resolve[m_idx][usize::from(edged)] {
+                    let route = if edged { stamp::pipelines::ResolveRoute::WetEdged } else { stamp::pipelines::ResolveRoute::Wet };
+                    self.require_brush(
+                        [Some(self.pipelines.stamp.color_resolve(mode, false, route)), include_half.then(|| self.pipelines.stamp.color_resolve(mode, true, route))]
+                            .into_iter()
+                            .flatten(),
+                        &mut compiling.compute,
+                    );
+                }
             }
         }
         if !compiling.render.is_empty() || !compiling.compute.is_empty() {
