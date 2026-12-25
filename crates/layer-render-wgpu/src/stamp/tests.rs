@@ -17,6 +17,35 @@ use layer_render::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+fn step_strokes(engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, ts: &mut u64) {
+    engine.backend_mut().poll_startup().unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+    engine.render_frame_at(*ts).unwrap();
+    let _ = engine.poll_stamp_publication().unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+    *ts += 16_000_000;
+}
+
+fn step_until(engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, ts: &mut u64, done: impl Fn(&layer_engine::CanvasEngine<WgpuRasterizer>) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        step_strokes(engine, ts);
+        if done(engine) { return; }
+        assert!(Instant::now() < deadline, "the canvas is still working after two minutes");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn settle_strokes(engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, ts: &mut u64) {
+    step_until(engine, ts, |engine| engine.backend().artwork_frame.is_some()
+        && !engine.has_active_stroke()
+        && !engine.has_pending_input()
+        && !engine.has_pending_document_edits()
+        && !engine.raster_backing_pending()
+        && !engine.backend().has_pending_submission()
+        && !engine.backend().stamp.merge_pending());
+}
+
 fn stamp_brush(preset: DefaultBrushPreset) -> layer_core::BrushSnapshot {
     layer_core::stamp_baseline(preset).unwrap_or_else(|| default_brush(preset))
 }
@@ -13369,22 +13398,8 @@ fn wet_stroke_pixels_match_across_frame_cuts_and_remainders() {
         .unwrap();
         engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
         engine.set_brush(brush.clone()).unwrap();
-        let step_engine = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
-            engine.backend_mut().poll_startup().unwrap();
-            engine.backend_mut().wait_idle().unwrap();
-            engine.render_frame_at(*ts).unwrap();
-            let _ = engine.poll_stamp_publication().unwrap();
-            *ts += 16_000_000;
-        };
         let mut ts = 1_000_000u64;
-        for _ in 0..200 {
-            step_engine(&mut engine, &mut ts);
-            if engine.backend().artwork_frame.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(engine.backend().artwork_frame.is_some(), "initial frame must render");
+        step_until(&mut engine, &mut ts, |engine| engine.backend().artwork_frame.is_some());
 
         match mode {
             0 => {
@@ -13395,7 +13410,7 @@ fn wet_stroke_pixels_match_across_frame_cuts_and_remainders() {
             1 => {
                 for &ev in events {
                     producer.push(ev).unwrap();
-                    step_engine(&mut engine, &mut ts);
+                    step_strokes(&mut engine, &mut ts);
                 }
             }
             2 => {
@@ -13406,7 +13421,7 @@ fn wet_stroke_pixels_match_across_frame_cuts_and_remainders() {
                         engine.render_frame_at(ts).unwrap();
                         ts += 16_000_000;
                     } else if i % 2 == 1 {
-                        step_engine(&mut engine, &mut ts);
+                        step_strokes(&mut engine, &mut ts);
                     }
                 }
             }
@@ -13414,29 +13429,15 @@ fn wet_stroke_pixels_match_across_frame_cuts_and_remainders() {
                 for (i, &ev) in events.iter().enumerate() {
                     producer.push(ev).unwrap();
                     if i == 5 {
-                        step_engine(&mut engine, &mut ts);
+                        step_strokes(&mut engine, &mut ts);
                         engine.recover_failed_rasters().unwrap();
                     } else if i % 3 == 2 {
-                        step_engine(&mut engine, &mut ts);
+                        step_strokes(&mut engine, &mut ts);
                     }
                 }
             }
         }
-        for _ in 0..200 {
-            if engine.backend().artwork_frame.is_some()
-                && !engine.has_active_stroke()
-                && !engine.has_pending_input()
-                && !engine.has_pending_document_edits()
-                && !engine.raster_backing_pending()
-                && !engine.backend().has_pending_submission()
-                && !engine.backend().stamp.merge_pending()
-            {
-                break;
-            }
-            step_engine(&mut engine, &mut ts);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        engine.backend_mut().wait_idle().unwrap();
+        settle_strokes(&mut engine, &mut ts);
         assert!(!engine.backend().stamp.has_active() && !engine.backend().stamp.merge_pending());
         canonical_pixels(engine.backend_mut())
     };
@@ -13491,27 +13492,6 @@ fn wet_stroke_undo_cancel_and_immediate_new_stroke_leave_nothing_in_renderer() {
 
     let mut ts = 1_000_000u64;
     let mut seq = 1u64;
-    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
-        for _ in 0..200 {
-            engine.backend_mut().poll_startup().unwrap();
-            engine.backend_mut().wait_idle().unwrap();
-            engine.render_frame_at(*ts).unwrap();
-            let _ = engine.poll_stamp_publication().unwrap();
-            *ts += 16_000_000;
-            if engine.backend().artwork_frame.is_some()
-                && !engine.has_active_stroke()
-                && !engine.has_pending_input()
-                && !engine.has_pending_document_edits()
-                && !engine.raster_backing_pending()
-                && !engine.backend().has_pending_submission()
-                && !engine.backend().stamp.merge_pending()
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        engine.backend_mut().wait_idle().unwrap();
-    };
     let max_diff = |a: &[[f32; 4]], b: &[[f32; 4]]| {
         a.iter()
             .zip(b)
@@ -13539,27 +13519,17 @@ fn wet_stroke_undo_cancel_and_immediate_new_stroke_leave_nothing_in_renderer() {
         *ts += 8_000_000;
     };
 
-    settle(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     let base_pixels = canonical_pixels(engine.backend_mut());
 
     push_ev(&mut producer, PenPhase::Down, 40.0, 64.0, &mut ts);
     for i in 1..=6 {
         push_ev(&mut producer, PenPhase::Move, 40.0 + i as f32 * 25.0, 64.0, &mut ts);
     }
-    for _ in 0..64 {
-        engine.backend_mut().poll_startup().unwrap();
-        engine.render_frame_at(ts).unwrap();
-        engine.backend_mut().wait_idle().unwrap();
-        ts += 16_000_000;
-        if engine.backend().stamp.has_active() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(engine.backend().stamp.has_active(), "active wet stroke must exist before cancel");
+    step_until(&mut engine, &mut ts, |engine| engine.backend().stamp.has_active());
 
     push_ev(&mut producer, PenPhase::Cancel, 190.0, 64.0, &mut ts);
-    settle(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     assert!(!engine.has_active_stroke() && !engine.backend().stamp.has_active() && !engine.backend().stamp.merge_pending());
     let after_cancel = canonical_pixels(engine.backend_mut());
     assert!(max_diff(&base_pixels, &after_cancel) <= 1e-4, "cancel must restore base pixels");
@@ -13575,7 +13545,7 @@ fn wet_stroke_undo_cancel_and_immediate_new_stroke_leave_nothing_in_renderer() {
         push_ev(&mut producer, PenPhase::Move, 40.0 + i as f32 * 26.0, 180.0, &mut ts);
     }
     push_ev(&mut producer, PenPhase::Up, 196.0, 180.0, &mut ts);
-    settle(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     assert_eq!(engine.metrics().committed_strokes, 2);
     assert!(!engine.has_active_stroke() && !engine.backend().stamp.has_active() && !engine.backend().stamp.merge_pending());
     let after_two = canonical_pixels(engine.backend_mut());
@@ -13591,14 +13561,14 @@ fn wet_stroke_undo_cancel_and_immediate_new_stroke_leave_nothing_in_renderer() {
     assert!(row_diff(&base_pixels, &after_two, 180) > 0.2, "immediate second stroke must paint row 180");
 
     assert!(engine.undo().unwrap());
-    settle(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     assert!(!engine.backend().stamp.has_active() && !engine.backend().stamp.merge_pending());
     let after_undo1 = canonical_pixels(engine.backend_mut());
     assert!(row_diff(&base_pixels, &after_undo1, 80) > 0.2, "first stroke must survive undo of second");
     assert!(row_diff(&base_pixels, &after_undo1, 180) <= 1e-4, "second stroke must be undone cleanly");
 
     assert!(engine.undo().unwrap());
-    settle(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     assert!(!engine.backend().stamp.has_active() && !engine.backend().stamp.merge_pending());
     let after_undo2 = canonical_pixels(engine.backend_mut());
     assert!(max_diff(&base_pixels, &after_undo2) <= 1e-4, "second undo must restore original base");
@@ -14373,28 +14343,7 @@ fn tip_bounds_gpu_handles_zero_tip_off_canvas_reload_rim_flip_mip_and_split_fram
     undo_brush.wet_mix = BrushWetMix { pull: 0.4, charge: 1.0, attack: 1.0, dilution: 0.5, blur: 0.15, mix_space: ColorMixSpace::Paint, ..Default::default() };
     engine.set_brush(undo_brush).unwrap();
     let mut ts = 1_000_000u64;
-    let settle_engine = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
-        for _ in 0..200 {
-            engine.backend_mut().poll_startup().unwrap();
-            engine.backend_mut().wait_idle().unwrap();
-            engine.render_frame_at(*ts).unwrap();
-            let _ = engine.poll_stamp_publication().unwrap();
-            *ts += 16_000_000;
-            if engine.backend().artwork_frame.is_some()
-                && !engine.has_active_stroke()
-                && !engine.has_pending_input()
-                && !engine.has_pending_document_edits()
-                && !engine.raster_backing_pending()
-                && !engine.backend().has_pending_submission()
-                && !engine.backend().stamp.merge_pending()
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        engine.backend_mut().wait_idle().unwrap();
-    };
-    settle_engine(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     let before_undo = canonical_pixels(engine.backend_mut());
     for (seq, (phase, x, y)) in [(1u64, (PenPhase::Down, 40.0, 128.0)), (2, (PenPhase::Move, 140.0, 128.0)), (3, (PenPhase::Up, 200.0, 128.0))] {
         producer.push(PenEvent {
@@ -14404,14 +14353,14 @@ fn tip_bounds_gpu_handles_zero_tip_off_canvas_reload_rim_flip_mip_and_split_fram
         }).unwrap();
         ts += 8_000_000;
     }
-    settle_engine(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     let after_stroke = canonical_pixels(engine.backend_mut());
     assert_ne!(after_stroke, before_undo);
     assert!(engine.undo().unwrap());
-    settle_engine(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     assert_eq!(canonical_pixels(engine.backend_mut()), before_undo, "undo must restore exact pre-stroke bytes");
     assert!(engine.redo().unwrap());
-    settle_engine(&mut engine, &mut ts);
+    settle_strokes(&mut engine, &mut ts);
     assert_eq!(canonical_pixels(engine.backend_mut()), after_stroke, "redo must restore exact post-stroke bytes");
 }
 
