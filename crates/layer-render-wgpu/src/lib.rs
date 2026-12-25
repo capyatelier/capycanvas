@@ -6426,7 +6426,6 @@ impl StyleGpu {
             .style
             .contact
             .is_some_and(|contact| contact.dry.is_some())
-            && batch.style.rendering.accumulation == BrushAccumulation::Flow
         {
             style.operation[1] = batch
                 .preview_end

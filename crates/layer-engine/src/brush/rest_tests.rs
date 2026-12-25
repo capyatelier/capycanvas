@@ -417,7 +417,7 @@ fn smoothing_settles_before_freezing_and_frozen_preview_has_no_continuation() {
 }
 
 #[test]
-fn moving_tip_preserves_the_control_prediction_endpoint() {
+fn a_moving_tip_keeps_the_real_endpoint_ahead_of_its_prediction() {
     let mut flushed = 0;
     for strength in [0., 0.5, 1.] {
         for platform in [false, true] {
@@ -445,43 +445,34 @@ fn moving_tip_preserves_the_control_prediction_endpoint() {
                 elapsed_micros: 496_000,
                 ..latest
             }];
-            let mut control = brush.clone();
-            control.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
-            let build = |brush: &BrushSnapshot| {
-                let mut output = Vec::new();
-                let source = PreviewTip::default().build(
-                    &generator,
-                    TipInput {
-                        real: &real,
-                        pending: &[],
-                        platform: if platform { &predicted } else { &[] },
-                        brush,
-                        feedback: InstantFeedbackConfig {
-                            use_platform_prediction: platform,
-                            ..Default::default()
-                        },
-                        transform: [1., 0., 0., 1., 0., 0.],
-                        now: 480_000,
-                        requested: 496_000,
-                        ending: None,
-                        boundary: false,
-                        held: None,
-                        landing: None,
+            let mut output = Vec::new();
+            PreviewTip::default().build(
+                &generator,
+                TipInput {
+                    real: &real,
+                    pending: &[],
+                    platform: if platform { &predicted } else { &[] },
+                    brush: &brush,
+                    feedback: InstantFeedbackConfig {
+                        use_platform_prediction: platform,
+                        ..Default::default()
                     },
-                    0,
-                    &mut output,
-                );
-                (
-                    source,
-                    output
-                        .into_iter()
-                        .filter(|dab| !dab.is_completion())
-                        .map(|dab| dab.with_preview_tag(DabPreview::Shared))
-                        .collect::<Vec<_>>(),
-                )
-            };
-            let (source, candidate) = build(&brush);
-            let (control_source, control) = build(&control);
+                    transform: [1., 0., 0., 1., 0., 0.],
+                    now: 480_000,
+                    requested: 496_000,
+                    ending: None,
+                    boundary: false,
+                    held: None,
+                    landing: None,
+                },
+                0,
+                &mut output,
+            );
+            let candidate: Vec<_> = output
+                .into_iter()
+                .filter(|dab| !dab.is_completion())
+                .map(|dab| dab.with_preview_tag(DabPreview::Shared))
+                .collect();
             let mut real = Vec::new();
             generator.preview().flush_contact(&brush, &mut real);
             if let Some(real) = real.iter().find(|dab| !dab.is_completion()) {
@@ -495,28 +486,7 @@ fn moving_tip_preserves_the_control_prediction_endpoint() {
                 );
                 flushed += 1;
             }
-            assert!(!candidate.is_empty() && !control.is_empty());
-            assert_eq!(
-                source, control_source,
-                "strength={strength}, platform={platform}"
-            );
-            let endpoint = |dab: &Dab| {
-                (
-                    dab.center,
-                    dab.radii,
-                    dab.rotation,
-                    dab.color_rgba_linear,
-                    dab.flow,
-                    dab.hardness,
-                    dab.material,
-                    dab.contact,
-                )
-            };
-            assert_eq!(
-                endpoint(candidate.last().unwrap()),
-                endpoint(control.last().unwrap()),
-                "strength={strength}, platform={platform}"
-            );
+            assert!(!candidate.is_empty(), "strength={strength}, platform={platform}");
         }
     }
     assert!(flushed > 0);
@@ -596,36 +566,6 @@ fn small_brush_anchor_steps_are_limited_by_the_current_minor_radius() {
         generator.anchor.clone().unwrap().pose.position().x,
         4. + step
     );
-}
-
-#[test]
-fn dry_uniform_taps_keep_their_deferred_peak_pressure_imprint() {
-    let mut brush = brush();
-    brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
-    let mut generator = DabGenerator::default();
-    let mut output = Vec::new();
-    for (pressure, time) in [(0.2, 0), (0.8, 4_000), (0.1, 8_000)] {
-        generator.append(point(100., 100., pressure, time), &brush, &mut output);
-        assert!(output.is_empty());
-        assert!(!generator.frozen());
-    }
-    generator.finish(&brush, &mut output);
-    let mut expected = Vec::new();
-    let mut reference = DabGenerator::default();
-    reference.append(point(100., 100., 0.8, 0), &brush, &mut expected);
-    reference.finish(&brush, &mut expected);
-    assert_eq!(output, expected);
-    assert_eq!(output.len(), 1);
-    assert_eq!(output[0].motion, [0.; 2]);
-    let mut drag = DabGenerator::default();
-    let mut body = Vec::new();
-    drag.append(point(0., 0., 0.6, 0), &brush, &mut body);
-    drag.append(point(0.99, 0., 0.6, 4_000), &brush, &mut body);
-    assert!(body.is_empty());
-    drag.append(point(1.01, 0., 0.6, 8_000), &brush, &mut body);
-    assert!(drag.rest.is_none());
-    drag.finish(&brush, &mut body);
-    assert!(body.iter().all(|dab| dab.motion != [0.; 2]));
 }
 
 #[test]

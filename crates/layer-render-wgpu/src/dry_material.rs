@@ -421,9 +421,9 @@ fn variant_flags() -> std::collections::BTreeSet<u32> {
         }
     }
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 4096 == 0).map(|f| f | 32768));
-    flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
-    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | AGGREGATE));
-    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | COMPLETION));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 64 == 0).map(|f| f | 128));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0).map(|f| f | AGGREGATE));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0).map(|f| f | COMPLETION));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && (f & 4096 == 0 || f & COMPLETION != 0)).map(|f| f | FINE_TIP));
     flags
 }
@@ -651,7 +651,7 @@ pub(super) fn single_pigment_marked(style: &layer_render::DabStyle) -> bool {
 }
 
 pub(super) fn dry_flow(style: &layer_render::DabStyle) -> bool {
-    style.contact.is_some_and(|c| c.dry.is_some()) && style.rendering.accumulation == BrushAccumulation::Flow
+    style.contact.is_some_and(|c| c.dry.is_some())
 }
 
 fn batch_contact_flags(style: &layer_render::DabStyle, dabs: &[DabGpu], owns: bool) -> u32 {
@@ -760,8 +760,7 @@ pub(super) fn full_color_reduced_preview_eligible(style: &layer_render::DabStyle
 fn dry_relief_preview_eligible(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Dry && style.rendering.blend_mode == BrushBlendMode::Normal
         && style.contact.is_some_and(|c| c.dry.is_some()) && contact_flags(style.contact) & !(67|2048|4096|32768) == 0
-        && style.rendering.accumulation == BrushAccumulation::Flow && !style.rendering.edge_after_stroke
-        && !style.alpha_locked && style.selection.is_none()
+        && !style.rendering.edge_after_stroke && !style.alpha_locked && style.selection.is_none()
 }
 
 pub(super) fn native_dry_preview_eligible(style: &layer_render::DabStyle) -> bool {
@@ -783,7 +782,7 @@ mod tests {
     #[test]
     fn dry_superset_kernels_match_exact_body_and_preview_bytes() {
         use crate::{layer_tests::{dab, page_bytes, preset_style}, test_support::{dab_batch, packet}};
-        use layer_core::{BrushAccumulation::{Flow, Uniform}, DefaultBrushPreset::{Pencil, PointyPencil, Charcoal, PastelBlock},
+        use layer_core::{DefaultBrushPreset::{Pencil, PointyPencil, Charcoal, PastelBlock},
             Document, DocumentNames, Point, PortableId, Rect};
         use layer_render::DabPreview;
 
@@ -791,7 +790,6 @@ mod tests {
         struct Case {
             name: &'static str,
             preset: layer_core::DefaultBrushPreset,
-            accumulation: BrushAccumulation,
             radius: f32,
             moving: bool,
             mixed: bool,
@@ -800,7 +798,7 @@ mod tests {
             preview: bool,
             ownership: bool,
         }
-        let base = Case { name: "round-flow-small-moving", preset: Pencil, accumulation: Flow,
+        let base = Case { name: "round-flow-small-moving", preset: Pencil,
             radius: 3., moving: true, mixed: false, coverage: false, opacity: 1., preview: false, ownership: false };
         let cases = [
             base,
@@ -822,16 +820,11 @@ mod tests {
             Case { name: "rounded-flow-moving", preset: PastelBlock, ..base },
             Case { name: "rounded-flow-tap", preset: PastelBlock, moving: false, radius: 12., ..base },
             Case { name: "rounded-flow-mixed", preset: PastelBlock, mixed: true, radius: 6., ..base },
-            Case { name: "round-uniform-small", accumulation: Uniform, ..base },
-            Case { name: "round-uniform-blend-tap", accumulation: Uniform, radius: 6., moving: false, ..base },
-            Case { name: "round-uniform-coarse", accumulation: Uniform, radius: 12., ..base },
-            Case { name: "round-uniform-grouped", accumulation: Uniform, opacity: 0.55, ..base },
             Case { name: "round-flow-preview-body", preview: true, radius: 6., ..base },
             Case { name: "round-flow-preview-owner-small", preview: true, ownership: true, ..base },
             Case { name: "round-flow-preview-owner-coarse", preview: true, ownership: true, radius: 12., ..base },
             Case { name: "round-flow-preview-owner-mixed", preview: true, ownership: true, mixed: true, radius: 6., ..base },
             Case { name: "rounded-flow-preview-owner", preset: PastelBlock, preview: true, ownership: true, radius: 6., ..base },
-            Case { name: "round-uniform-preview", accumulation: Uniform, preview: true, radius: 6., ..base },
             Case { name: "round-flow-preview-coverage", preview: true, coverage: true, radius: 12., ..base },
         ];
         let extent = [768, 256];
@@ -841,7 +834,6 @@ mod tests {
         for case in cases {
             let mut style = preset_style(case.preset);
             style.opacity = case.opacity;
-            style.rendering.accumulation = case.accumulation;
             style.rendering.edge_after_stroke = case.coverage;
             style.rendering.wet_edge = if case.coverage { 0.1 } else { 0. };
             let dry = style.contact.unwrap().dry.unwrap();
@@ -913,8 +905,8 @@ mod tests {
                     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
                     if write_only { crate::test_support::write_only_dry_material(&mut r); }
                     let plan = BrushPassPlan::for_style(&style);
-                    assert_eq!(plan.coverage, case.coverage || case.accumulation == Uniform && case.opacity == 1., "{case:?}");
-                    let base_flags = contact_flags(style.contact) | if case.accumulation == Uniform { 128 } else { 0 };
+                    assert_eq!(plan.coverage, case.coverage, "{case:?}");
+                    let base_flags = contact_flags(style.contact);
                     let mut identities = Vec::new();
                     for &extra in &extras {
                         for coverage in [false, true].into_iter().filter(|&coverage| !coverage || plan.coverage) {
@@ -1271,9 +1263,10 @@ mod tests {
         let mut families = std::collections::BTreeSet::from([u32::MAX]);
         for preset in layer_core::CONTACT_BRUSH_PRESETS {
             let flags = contact_flags(layer_core::default_brush(preset).contact);
-            families.extend([flags, flags | 128, flags | 8192, flags | 16384, flags | 8192 | 16384]);
-            if flags & 64 != 0 {
+            families.insert(flags);
+            if flags & 64 == 0 { families.insert(flags | 128); } else {
                 families.extend([
+                    flags | AGGREGATE,
                     flags | COMPLETION,
                     flags | COMPLETION | AGGREGATE,
                     flags | COMPLETION | FINE_TIP,
@@ -1522,11 +1515,7 @@ mod tests {
             ("62deg +45az", 180.0, [d62, d62]),
             ("62deg -45az", 290.0, [d62, -d62]),
         ];
-        for (preset, acc) in [
-            (DefaultBrushPreset::PastelBlock, BrushAccumulation::Flow),
-            (DefaultBrushPreset::PastelBlock, BrushAccumulation::Uniform),
-            (DefaultBrushPreset::Chalk, BrushAccumulation::Flow),
-        ] {
+        for preset in [DefaultBrushPreset::PastelBlock, DefaultBrushPreset::Chalk] {
             let mut doc = Document::new(PortableId::random(), extent[0], extent[1],
                 DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
             let mut paper = doc.paper(None).texture;
@@ -1539,7 +1528,6 @@ mod tests {
             let (mut input, consumer) = input_queue(8192);
             let mut engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
             let mut brush = layer_core::default_brush(preset);
-            brush.rendering.accumulation = acc;
             brush.color_rgba_linear = [color[0], color[1], color[2], 1.];
             engine.set_brush(brush).unwrap();
             engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
@@ -1585,7 +1573,7 @@ mod tests {
                 let gap_cols = (150..1050usize).filter(|&x| {
                     !(cy - 40..cy + 40).any(|y| rgba[(y * extent[0] as usize + x) * 4 + 1] < 245)
                 }).count();
-                assert_eq!(gap_cols, 0, "{preset:?} {acc:?} {label} dropped {gap_cols}/900 columns");
+                assert_eq!(gap_cols, 0, "{preset:?} {label} dropped {gap_cols}/900 columns");
             }
         }
     }
@@ -1811,7 +1799,7 @@ mod tests {
             vec![0x1, 0x5, 0xf, 0x25, 0x2b, 0x2d, 0x2f, 0x101, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
         );
         let blended = |kind| variant_keys().filter(|&(_, blend)| blend == kind).count();
-        assert_eq!((variant_flags().len(), blended(Blend::Multiply), blended(Blend::Other)), (126, 82, 82));
+        assert_eq!((variant_flags().len(), blended(Blend::Multiply), blended(Blend::Other)), (106, 62, 62));
     }
 
     #[test]
@@ -1842,10 +1830,6 @@ mod tests {
             let mut selected = style.clone();
             selected.selection = Some(Arc::new(layer_core::Selection::full()));
             assert!(!reduced_preview_eligible(&selected));
-
-            let mut uniform = style.clone();
-            uniform.rendering.accumulation = BrushAccumulation::Uniform;
-            assert!(!reduced_preview_eligible(&uniform));
 
             let mut edged = style;
             edged.rendering.edge_after_stroke = true;

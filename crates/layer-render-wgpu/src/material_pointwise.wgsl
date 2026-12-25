@@ -18,7 +18,7 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
     var background = vec4<f32>(0.0);
     let over_start = lies_over_stroke_start();
     if over_start { background = deposit_paint(dry_stroke_start(state_coordinate)); }
-    let grip=contact_feature(64u,style.contact_a.z>0.5) && !contact_uniform() && style.operation.w==0u;
+    let grip=contact_feature(64u,style.contact_a.z>0.5) && style.operation.w==0u;
     if grip {
         if style.canvas_opacity.z<=0.0 {
             return MaterialOutput(result,vec4<f32>(stroke_coverage,0.0,0.0,1.0),vec4<f32>(0.0));

@@ -153,10 +153,6 @@ fn only_uniform_contact_and_dry_flow_brushes_taper() {
             "{preset:?}"
         );
     }
-    let mut uniform_dry = layer_core::default_brush(DefaultBrushPreset::Pencil);
-    uniform_dry.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
-    uniform_dry.taper = taper(TaperMode::Fixed, [2., 2.]);
-    assert!(!tapers(&uniform_dry), "Uniform dry brushes stay excluded");
     for preset in [
         DefaultBrushPreset::OpaqueGouache,
         DefaultBrushPreset::HogFlat,

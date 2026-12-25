@@ -1369,17 +1369,13 @@ mod tests {
         let mut renderer = crate::test_support::staged_renderer(&reference, color);
         renderer.shader_idle(false, false);
         let mut blended = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
-        (blended.rendering.blend_mode, blended.rendering.accumulation) = (layer_core::BrushBlendMode::Multiply, BrushAccumulation::Max);
+        blended.rendering.blend_mode = layer_core::BrushBlendMode::Multiply;
         renderer.prepare_startup(&document, &blended, false).unwrap();
-        crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready, format_args!("Pencil Multiply Max"));
-        blended.rendering.accumulation = BrushAccumulation::Flow;
-        assert!(renderer.startup_needs_update(&document, &blended, false), "Flow needs the completion kernels Max never prepares");
-        renderer.prepare_startup(&document, &blended, false).unwrap();
-        crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready, format_args!("Pencil Multiply Flow"));
+        crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready, format_args!("Pencil Multiply"));
         let fine = layer_render::Dab { center: layer_core::Point { x: 6., y: 6. }, radii: [3.; 2], previous: [3., 3., 1., 0.], ..crate::layer_tests::dab([0.2, 0.3, 0.4, 1.]) };
         let batches = [crate::test_support::dab_batch(document.drawing_target().unwrap(), brush_style(&document, &blended, StrokeTool::Brush), damage)];
         let packet = layer_render::FramePacket { dabs: &[fine], dab_batches: &batches, ..crate::test_support::packet(document.scene(), [128; 2]) };
-        assert!(renderer.raster_dependencies_ready(packet, None), "the first fine Flow stroke is ready after preparation");
+        assert!(renderer.raster_dependencies_ready(packet, None), "the first fine stroke is ready after preparation");
     }
     #[test]
     fn a_failed_paper_preparation_keeps_the_staged_startup() {
@@ -2126,32 +2122,26 @@ mod gpu_tests {
         use layer_core::DefaultBrushPreset::{Pencil,PointyPencil,Charcoal,Chalk,PastelBlock};
         let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         for preset in [Pencil,PointyPencil,Charcoal,Chalk,PastelBlock] {
-            for accumulation in [BrushAccumulation::Flow,BrushAccumulation::Uniform] {
-                for diameter in [9.,36.,300.] {
-                    let mut brush=layer_core::default_brush(preset);
-                    brush.diameter=diameter;
-                    brush.rendering.accumulation=accumulation;
-                    let style=layer_render::DabStyle::for_brush(&brush,StrokeTool::Brush);
-                    let corner=brush.contact.unwrap().dry.unwrap().corner;
-                    let tip=if corner==0. {FINE_TIP} else {0};
-                    let coarse=corner>0. || brush.conservative_minor_radius()>=dry_material::FINE_TIP_RADIUS;
-                    let flow=accumulation==BrushAccumulation::Flow;
-                    let base=if flow {AGGREGATE|COMPLETION} else {0};
-                    let classes=[(tip!=0).then_some(base|FINE_TIP),(tip==0 || coarse).then_some(base)].into_iter().flatten().collect::<Vec<_>>();
-                    let reach=Reach::of(&brush);
-                    assert_eq!(reach.required_variants(&style).collect::<Vec<_>>(),classes,"{preset:?} {accumulation:?} {diameter}");
-                    let mut required=Needs::default();
-                    required.style(&r,&style,reach,false,true);
-                    let plan=BrushPassPlan::for_style(&style);
-                    let copies=if r.pipelines.dry_material.in_place() {1+usize::from(plan.coverage)} else {usize::from(flow && plan.material==MaterialOperation::Deposit)};
-                    let auxiliary=usize::from(dry_material::reduced_preview_eligible(&style))+copies;
-                    assert_eq!(required.compute.len(),auxiliary+classes.len()*(1+usize::from(plan.coverage)),"{preset:?} {accumulation:?} {diameter}: one kernel per tip class and entry");
-                    if flow {
-                        let dabs=[crate::layer_tests::dab([0.1,0.2,0.3,1.]),crate::layer_tests::dab([0.4,0.5,0.6,1.])];
-                        let coarse_dabs=[AGGREGATE,0].into_iter().flat_map(|pigment|[(tip!=0).then_some(pigment|FINE_TIP|COMPLETION),Some(pigment|COMPLETION)]).flatten().collect::<Vec<_>>();
-                        assert_eq!(Reach::of_dabs(&dabs).required_variants(&style).collect::<Vec<_>>(),coarse_dabs,"{preset:?}: one kernel per pigment and tip class");
-                    }
-                }
+            for diameter in [9.,36.,300.] {
+                let mut brush=layer_core::default_brush(preset);
+                brush.diameter=diameter;
+                let style=layer_render::DabStyle::for_brush(&brush,StrokeTool::Brush);
+                let corner=brush.contact.unwrap().dry.unwrap().corner;
+                let tip=if corner==0. {FINE_TIP} else {0};
+                let coarse=corner>0. || brush.conservative_minor_radius()>=dry_material::FINE_TIP_RADIUS;
+                let base=AGGREGATE|COMPLETION;
+                let classes=[(tip!=0).then_some(base|FINE_TIP),(tip==0 || coarse).then_some(base)].into_iter().flatten().collect::<Vec<_>>();
+                let reach=Reach::of(&brush);
+                assert_eq!(reach.required_variants(&style).collect::<Vec<_>>(),classes,"{preset:?} {diameter}");
+                let mut required=Needs::default();
+                required.style(&r,&style,reach,false,true);
+                let plan=BrushPassPlan::for_style(&style);
+                let copies=if r.pipelines.dry_material.in_place() {1+usize::from(plan.coverage)} else {usize::from(plan.material==MaterialOperation::Deposit)};
+                let auxiliary=usize::from(dry_material::reduced_preview_eligible(&style))+copies;
+                assert_eq!(required.compute.len(),auxiliary+classes.len()*(1+usize::from(plan.coverage)),"{preset:?} {diameter}: one kernel per tip class and entry");
+                let dabs=[crate::layer_tests::dab([0.1,0.2,0.3,1.]),crate::layer_tests::dab([0.4,0.5,0.6,1.])];
+                let coarse_dabs=[AGGREGATE,0].into_iter().flat_map(|pigment|[(tip!=0).then_some(pigment|FINE_TIP|COMPLETION),Some(pigment|COMPLETION)]).flatten().collect::<Vec<_>>();
+                assert_eq!(Reach::of_dabs(&dabs).required_variants(&style).collect::<Vec<_>>(),coarse_dabs,"{preset:?}: one kernel per pigment and tip class");
             }
         }
     }

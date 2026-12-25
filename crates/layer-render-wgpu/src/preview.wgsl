@@ -5,7 +5,7 @@ fn preview_end_index()->u32 {
 }
 
 fn preview_enabled()->bool {
-    return contact_feature(65536u,style.contact_a.z>0.5 && !contact_uniform() && preview_end_index()!=PREVIEW_END_NONE);
+    return contact_feature(65536u,style.contact_a.z>0.5 && preview_end_index()!=PREVIEW_END_NONE);
 }
 
 fn preview_contact_q(center:vec2<f32>,metric:vec4<f32>,rim:vec2<f32>,world:vec2<f32>)->f32 {

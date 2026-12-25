@@ -3,8 +3,7 @@ override FOOTPRINT_GRAIN: bool = true;
 
 fn footprint_and_start(dab: Dab, world: vec2<f32>, field: vec2<f32>, held:f32, required:bool) -> vec2<f32> {
     if contact_feature(64u,style.contact_a.z>0.5) {
-        let exposure=relief_contact(dab,world,field.y,held,required);
-        return vec2<f32>(exposure.x,select(exposure.y,0.0,contact_uniform()));
+        return relief_contact(dab,world,field.y,held,required);
     }
     if contact_feature(1u, style.contact_a.x > 0.5) {
         return evolving_contact(dab, world, field);

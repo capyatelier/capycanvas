@@ -167,6 +167,6 @@ fn material_alpha_locked(result:MaterialOutput, original:vec4<f32>)->MaterialOut
 
 fn pointwise_aggregate()->bool {
     return (MATERIAL_OPERATION==OP_DEPOSIT || MATERIAL_OPERATION==OP_COVERAGE)
-        && contact_feature(64u,style.contact_a.z>0.5) && !contact_uniform()
+        && contact_feature(64u,style.contact_a.z>0.5)
         && contact_feature(8192u,style.material_a.w>0.5);
 }

@@ -3864,8 +3864,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn holds_back_dabs(&self) -> bool {
-        self.dab_generator.holds_contacts()
-            || !self.pending_chunk_dabs.is_empty()
+        !self.pending_chunk_dabs.is_empty()
             || self.active_stroke.as_ref().is_some_and(|active| active.taper.is_some())
     }
 
@@ -5157,14 +5156,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn push_active_preview(&mut self, start: usize) {
-        if self.active_stroke.as_ref().is_some_and(|active| {
-            active.brush.contact.is_some_and(|c| c.dry.is_some())
-                && active.brush.rendering.accumulation != layer_core::BrushAccumulation::Flow
-        }) {
-            self.dabs
-                .extract_if(start.., |dab| dab.motion == [0.; 2] && !dab.is_completion())
-                .for_each(drop);
-        }
         let active = self.active_stroke.as_ref().expect("stroke is active");
         if self.dabs.len() == start && !(active.persistent_started && active.style.execution == BrushExecution::Liquify) {
             return;
@@ -5177,7 +5168,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             active, &mut self.dabs, &mut self.batches, start,
             DabBatchKind::Preview, !active.persistent_started, preview_end,
         );
-        if self.ink_observed && self.dabs.len() > start && !self.dab_generator.holds_contacts() {
+        if self.ink_observed && self.dabs.len() > start {
             let estimated = self.estimates.by_index.first().map(|&(index, _)| index);
             self.preview_ink = InkMark::advanced(self.preview_ink, self.ink_mark_through(estimated.unwrap_or(self.builder.real_points().len())));
         }
@@ -6286,40 +6277,6 @@ mod tests {
         rename(&mut engine, "Parking rename");
         engine.release_idle_buffers();
         assert!(!engine.editor.memory_report_pending());
-    }
-
-    #[test]
-    fn non_flow_previews_keep_contact_headings() {
-        let (mut input, mut engine) = engine("preview contact headings", 512, 256);
-        let mut brush = default_brush(DefaultBrushPreset::Pencil);
-        brush.stabilization.strength = 0.;
-        brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
-        engine.set_brush(brush).unwrap();
-        for i in 0..32 {
-            let mut pen = event(
-                i + 1,
-                if i == 0 {
-                    PenPhase::Down
-                } else {
-                    PenPhase::Move
-                },
-                100. + i as f32 * 3.,
-            );
-            pen.timestamp_ns = 1_000_000_000 + i * 4_000_000;
-            pen.tilt_radians = [0.7, 0.5];
-            input.push(pen).unwrap();
-            engine
-                .render_frame_for(pen.timestamp_ns, pen.timestamp_ns + 8_000_000)
-                .unwrap();
-            assert!(
-                engine
-                    .backend
-                    .preview
-                    .iter()
-                    .all(|dab| !dab.is_completion()),
-                "sample {i}"
-            );
-        }
     }
 
     #[test]

@@ -1996,7 +1996,8 @@ impl BrushSnapshot {
             || self.shape.count == 0
             || self.shape.count > MAX_BRUSH_STAMP_COUNT
             || transport_invalid
-            || self.contact.is_some_and(|c| c.dry.is_some()) && self.execution != BrushExecution::Dry
+            || self.contact.is_some_and(|c| c.dry.is_some())
+                && (self.execution != BrushExecution::Dry || self.rendering.accumulation != BrushAccumulation::Flow)
             || self.bounds.minimum_size < 0.0
             || self.bounds.minimum_size > MAX_BRUSH_DIAMETER
             || self.bounds.maximum_size < 0.01
@@ -4598,6 +4599,9 @@ mod tests {
             ..BrushSnapshot::default()
         };
         assert_eq!(bad_mask_contact.validate(), Err(BrushError::InvalidAdvanced));
+        let mut even_pencil = default_brush(DefaultBrushPreset::Pencil);
+        even_pencil.rendering.accumulation = BrushAccumulation::Uniform;
+        assert_eq!(even_pencil.validate(), Err(BrushError::InvalidAdvanced));
         let ok_mask_stamp = BrushSnapshot {
             tip: BrushTip::Mask(AssetId::from("test:mask-tip")),
             ..BrushSnapshot::default()

@@ -158,7 +158,6 @@ fn relief_evaluate(dab: Dab, world: vec2<f32>, paper: f32, paired: bool, require
     var v = vec2<f32>(-dab.invariants.x,0.0);
     var ray = vec4<f32>(o.x*dab.invariants.y,o.y*o.y,dab.invariants.z,dab.invariants.w);
     if rounded { v=dab.invariants.xy; ray=relief_ray(o,v); }
-    else if contact_uniform() { ray=relief_ray(o,v); }
     else if ray.z<0.00000001 { ray=vec4<f32>(0.0,dot(o,o),0.0,0.0); }
     let progress = clamp(-dot(o,v)/max(dot(v,v),0.000001),0.0,1.0);
     let input = mix(dab.previous_contact,dab.contact,progress);
@@ -217,11 +216,7 @@ fn relief_evaluate(dab: Dab, world: vec2<f32>, paper: f32, paired: bool, require
         if engaged {let measure=relief_piece(origin,v,field_ray,support,gap,k,profile,false,reference);sum.x=measure.x;full_integral=measure.y;}
         if full_engaged {full_integral = relief_piece(origin,v,field_ray,support,gap,k,profile,true,false).x;}
     } else {
-        var rim = dab.invariants.zw;
-        if contact_uniform() {
-            let axes = max((dab.radii+dab.previous.xy)*0.5,vec2<f32>(0.005));
-            rim = vec2<f32>(corner*min(axes.x,axes.y))/axes;
-        }
+        let rim = dab.invariants.zw;
         let support = relief_beveled_range(o,v,rim,dab.material);
         if support.y <= support.x { return vec2<f32>(0.0); }
         let bounds = vec2<f32>(max(support.x,0.0),min(support.y,1.0));
@@ -318,7 +313,6 @@ fn relief_still(dab: Dab, world: vec2<f32>, paper: f32) -> f32 {
 }
 
 fn relief_exposure(dab:Dab,world:vec2<f32>,paper:f32,held:f32,required:bool)->vec2<f32> {
-    if contact_uniform() {return vec2<f32>(relief_evaluate(dab,world,paper,false,false,0.0).x,0.0);}
     if all(dab.motion==vec2<f32>(0.0)) {return vec2<f32>(relief_still(dab,world,paper));}
     let exposure=relief_evaluate(dab,world,paper,false,required,held);
     if exposure.x<=0.0 {return vec2<f32>(0.0);}

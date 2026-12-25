@@ -89,7 +89,7 @@ Straight steady runs advance at half the reference diameter, at least 4 px. Pen-
 flushes the endpoint. Segmentation follows input, and prediction clones the same
 state; rendering cadence does not decide where contacts are retained.
 
-Flow dry media start frozen at their first modeled sample. Pen-down pressure
+Dry media start frozen at their first modeled sample. Pen-down pressure
 raises greater than 0.05 update the tap pose without changing its tilt or twist.
 The preview shows that imprint. Movement of three captured screen pixels
 unfreezes the stroke, replaces the opening contact and first completion vertex
@@ -111,15 +111,12 @@ Samples held during mid-stroke
 rest are discarded. Wet stamps and time-based spraying retain
 their own contact behavior.
 
-Uniform dry media hold the opening contact and prefix within one captured
-screen pixel. Release resolves that tap at the strongest held pose.
-
 Selection-mask painting flushes swept endpoints after each real sample and
 resolves taps only on pen-up, using the brush's captured screen tolerance. Its
 completed replay makes the same distinction. Endpoint flushing does not end a
 stroke or turn pending contact into an imprint.
 
-Flow dry media complete the missing passage at drag endpoints and selected turns.
+Dry media complete the missing passage at drag endpoints and selected turns.
 For incident lines with full-chord exposures F and outgoing half-line exposures e,
 completion adds `g*C*max(0,max(F)-sum(e))`. C is the real vertex contact and g is
 one at endpoints. Turns measure angle and chord-to-travel ratio over one minor
@@ -234,8 +231,8 @@ across the stroke normal, clipped to its support and weighted by the pixel's
 projected density, normalized to its exact trapezoid mass. Taps use four Gauss
 samples in the intersection of the contact's bounding box and the pixel, weighted
 by its area.
-Exposure and optical alpha are averaged before recovering the equivalent dose;
-Uniform contacts average exposure directly. Paper remains anchored to the output
+Exposure and optical alpha are averaged before recovering the equivalent dose.
+Paper remains anchored to the output
 pixel. Contacts up to four pixels in minor radius use this filtering fully,
 then blend to the point evaluator at eight pixels. These fixed pixel thresholds
 control antialiasing cost independently of material softness `W`. Coarse variants

@@ -147,7 +147,7 @@ tip, so round ends are not drawn as cones. Dry media also add contacts where the
 contact pressure changes by more than 2 %, and at each end's boundary, and their
 start, corner and end caps come from the shaped contacts. Any brush that can taper
 shows the controls: every Uniform contact brush without dry media, and
-every Flow dry-media brush, whose size follows one Pressure mapping that rises, or
+every dry-media brush, whose size follows one Pressure mapping that rises, or
 stays flat and multiplies or replaces, and whose other size mappings multiply
 (`layer_engine::can_taper`); other brushes ignore it. Taper shapes only the
 Pressure mapping's part of the size, and the other mappings scale it.

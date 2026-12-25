@@ -12,7 +12,7 @@ use layer_core::{
 use layer_render::{Dab, DabPreview};
 use std::{
     collections::VecDeque,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 mod smoothing;
@@ -40,13 +40,11 @@ const MIN_DAB_DISTANCE: f32 = 0.25;
 const REST_DISTANCE_PX: f32 = 3.;
 const LANDING_TIP_FRACTION: f32 = 0.125;
 const LANDING_TURN_COS: f32 = 0.94;
-const TAP_DISTANCE_PX: f32 = 1.;
 const REST_WINDOW_MICROS: u32 = 100_000;
 const REST_PRESSURE_STEP: f32 = 0.05;
 const MAX_DABS_PER_SEGMENT: usize = 65_536;
 /// Power applied to the smooth endpoint-correction envelope.
 const CORRECTION_EASING: f32 = 1.5;
-static EMPTY_CONTACTS: LazyLock<Arc<Vec<Dab>>> = LazyLock::new(Default::default);
 
 #[derive(Clone, Copy, Debug)]
 struct Rest {
@@ -236,9 +234,6 @@ pub struct DabGenerator {
     diameter_scale: f32,
     barrel_twist: bool,
     hover_heading: HoverHeading,
-    touchdown: Point,
-    tap_peak: Option<DynamicPoint>,
-    pending_contacts: Arc<Vec<Dab>>,
     dry_completion: Option<completion::Path>,
     rest: Option<Rest>,
     anchor: Option<Anchor>,
@@ -285,7 +280,6 @@ impl LiftPreview {
 
 pub(crate) fn has_completions(brush: &BrushSnapshot) -> bool {
     brush.contact.is_some_and(|c| c.dry.is_some())
-        && brush.rendering.accumulation == layer_core::BrushAccumulation::Flow
 }
 
 fn freezes_end(previous: Option<u32>, now: u32, brush: &BrushSnapshot) -> bool {
@@ -341,9 +335,6 @@ impl Default for DabGenerator {
             diameter_scale: 1.0,
             barrel_twist: false,
             hover_heading: HoverHeading::default(),
-            touchdown: Point { x: 0., y: 0. },
-            tap_peak: None,
-            pending_contacts: EMPTY_CONTACTS.clone(),
             dry_completion: Some(Default::default()),
             rest: None,
             anchor: None,
@@ -495,9 +486,7 @@ impl DabGenerator {
         self.reset_for_stroke_with_context(stroke_id, brush, layer_core::OrderedStrokeContext::for_view(true, brush.stabilization.input_scale, 1.0));
     }
     pub fn reset_for_stroke_with_context(&mut self, stroke_id: StrokeId, brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext) {
-        let pending_contacts = std::mem::replace(&mut self.pending_contacts, EMPTY_CONTACTS.clone());
-        *self = Self { pending_contacts, ..Self::new(self.space) };
-        if !self.pending_contacts.is_empty() { Arc::make_mut(&mut self.pending_contacts).clear(); }
+        self.reset();
         self.cursor_seed(stroke_id, brush);
         self.diameter_scale = ctx.diameter_scale(brush);
         self.init_contact_caches(brush);
@@ -517,9 +506,6 @@ impl DabGenerator {
         if let InputPipeline::Ordered(o) = &mut self.input { Arc::make_mut(o).set_destep_until(cut); }
     }
     pub(crate) fn is_ordered(&self) -> bool { self.path.ctx.is_some() }
-    pub(crate) fn holds_contacts(&self) -> bool {
-        !self.pending_contacts.is_empty()
-    }
     pub(crate) fn staged_from_micros(&self) -> Option<u32> {
         self.path.taper.as_ref()?.poses.front().map(|pending| pending.pose.point.elapsed_micros)
     }
@@ -942,10 +928,6 @@ impl DabGenerator {
         let mut preview = self.clone();
         preview.second_hits.clear();
         preview.dry_completion = None;
-        if preview.tap_peak.take().is_some() {
-            preview.last_contact = self.pending_contacts.first().copied();
-            preview.pending_contacts = EMPTY_CONTACTS.clone();
-        }
         preview
     }
 
@@ -1461,10 +1443,6 @@ impl DabGenerator {
             if !self.caches_ready {
                 self.init_contact_caches(brush);
             }
-            if brush.contact.is_some_and(|c| c.dry.is_some()) && !has_completions(brush) {
-                self.touchdown = current.position();
-                self.tap_peak = Some(current);
-            }
             self.last = Some(current);
             if brush.is_stamp() && holds_first_imprint(brush) {
                 self.held_imprint = Some(current);
@@ -1476,17 +1454,6 @@ impl DabGenerator {
             if !is_swept_contact(brush) { self.distance_until_next = gap; }
             return damage;
         };
-
-        if let Some(peak) = &mut self.tap_peak {
-            let travel = (current.position().x-self.touchdown.x).hypot(current.position().y-self.touchdown.y);
-            if current.point.pressure > peak.point.pressure { *peak = current; }
-            if travel * brush.stabilization.input_scale > TAP_DISTANCE_PX {
-                self.tap_peak = None;
-                let start = output.len();
-                output.extend(Arc::make_mut(&mut self.pending_contacts).drain(..).skip(1));
-                damage = damage_for_dabs(&output[start..]);
-            }
-        }
 
         let dx = current.point.position.x - last.point.position.x;
         let dy = current.point.position.y - last.point.position.y;
@@ -1682,24 +1649,14 @@ impl DabGenerator {
         if let Some(m) = self.input.causal_mut().and_then(smoothing::PositionSmoother::take_completion_model) {
             damage = damage.union(self.append_continuation(m.endpoint(), brush, &m, output));
         }
-        if has_completions(brush) {
-            damage = damage.union(self.flush_contact(brush, output));
-            if let Some(path) = &mut self.dry_completion {
-                for dab in path.finish() {
-                    include_dab(&mut damage, dab);
-                    output.push(dab);
-                }
+        damage = damage.union(self.flush_contact(brush, output));
+        if let Some(path) = &mut self.dry_completion {
+            for dab in path.finish() {
+                include_dab(&mut damage, dab);
+                output.push(dab);
             }
-            return damage;
         }
-        if let Some(peak) = self.tap_peak.take() {
-            Arc::make_mut(&mut self.pending_contacts).clear();
-            self.dry_completion = Some(Default::default());
-            self.last_contact = None;
-            self.place_stamp(peak, brush, output, &mut damage);
-            return damage;
-        }
-        damage.union(self.flush_contact(brush, output))
+        damage
     }
 
     fn place_stamp(
@@ -2313,8 +2270,8 @@ impl DabGenerator {
         if liquify_skipped(evaluated.dab, brush) {
             return;
         }
-        if brush.contact.is_some_and(|c| c.dry.is_some()) {
-            self.emit_dry(evaluated, has_completions(brush), output, damage);
+        if has_completions(brush) {
+            self.emit_dry(evaluated, output, damage);
             return;
         }
         let (copy_seed, count) = self.emit_copies(&evaluated, brush, true, output, damage);
@@ -2573,7 +2530,6 @@ impl DabGenerator {
     fn emit_dry(
         &mut self,
         evaluated: EvaluatedDab,
-        completions: bool,
         output: &mut Vec<Dab>,
         damage: &mut Rect,
     ) {
@@ -2582,25 +2538,17 @@ impl DabGenerator {
         connect_contact(self.last_contact, &mut dab, false);
         self.last_contact = Some(dab);
         if dab.motion != [0.; 2] || opening {
-            let ending = if completions {
-                self.dry_completion
-                    .as_mut()
-                    .map(|path| path.append(dab))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if !opening || !completions {
-                if self.tap_peak.is_some() {
-                    Arc::make_mut(&mut self.pending_contacts).push(dab);
-                } else {
-                    if !self.consume_dab_budget() {
-                        return;
-                    }
-                    include_dab(damage, dab);
-                    output.push(dab);
-                    self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1);
+            let ending = self.dry_completion
+                .as_mut()
+                .map(|path| path.append(dab))
+                .unwrap_or_default();
+            if !opening {
+                if !self.consume_dab_budget() {
+                    return;
                 }
+                include_dab(damage, dab);
+                output.push(dab);
+                self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1);
             }
             for dab in ending {
                 if !self.consume_dab_budget() {
@@ -2681,7 +2629,7 @@ impl DabGenerator {
         }
         let end = self.anchor_contact(&anchor, brush);
         let end_dab = end.dab;
-        self.emit_dry(end, true, output, &mut damage);
+        self.emit_dry(end, output, &mut damage);
         if self.taper.is_some() {
             self.last = Some(anchor.pose);
         }
@@ -3611,29 +3559,20 @@ mod tests {
     fn dry_completion_keeps_segments_and_bounds_work_on_squiggles() {
         let mut brush=layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
         brush.diameter=1024.;brush.stabilization.strength=0.;
-        let mut strokes=Vec::new();
-        for accumulation in [layer_core::BrushAccumulation::Uniform,layer_core::BrushAccumulation::Flow] {
-            brush.rendering.accumulation=accumulation;
-            let mut generator=DabGenerator::default();
-            let mut dabs=Vec::new();
-            for i in 0..=2000 {
-                let angle=i as f32*0.01;
-                let mut sample=crate::test_support::point(175.*angle.cos(),30.*angle.sin(),1.,i*4_000);
-                sample.tilt=[std::f32::consts::FRAC_PI_4,0.];
-                generator.append(sample,&brush,&mut dabs);
-            }
-            generator.finish(&brush,&mut dabs);
-            strokes.push(dabs);
-        }
-        let completions=strokes[1].iter().filter(|d|d.is_completion()).count();
-        assert!(completions>2 && completions<=24,
-            "{completions} corrections for {} ordinary segments",strokes[0].len());
-        let ordinary:Vec<_>=strokes[1].iter().copied().filter(|d|!d.is_completion()).collect();
-        assert!(ordinary.len() <= strokes[0].len());
-        assert_eq!(
-            ordinary.last().unwrap().center,
-            strokes[0].last().unwrap().center
-        );
+        let samples=(0..=2000).map(|i| {
+            let angle=i as f32*0.01;
+            let sample=crate::test_support::point(175.*angle.cos(),30.*angle.sin(),1.,i*4_000);
+            StrokePoint {tilt:[std::f32::consts::FRAC_PI_4,0.],..sample}
+        }).collect::<Vec<_>>();
+        let mut generator=DabGenerator::default();
+        let mut dabs=Vec::new();
+        for &sample in &samples {generator.append(sample,&brush,&mut dabs);}
+        generator.finish(&brush,&mut dabs);
+        let (completions,ordinary):(Vec<Dab>,Vec<Dab>)=dabs.iter().partition(|d|d.is_completion());
+        assert!(completions.len()>2 && completions.len()<=24,
+            "{} corrections for {} ordinary segments",completions.len(),ordinary.len());
+        assert!(ordinary.len()<=samples.len());
+        assert_eq!(ordinary.last().unwrap().center,samples.last().unwrap().position);
     }
 
     #[test]
@@ -3711,10 +3650,6 @@ mod tests {
             );
             assert_eq!(generator.rng, control.rng, "{preset:?}");
             assert_eq!(generator.last_contact, control.last_contact, "{preset:?}");
-            assert_eq!(
-                generator.pending_contacts, control.pending_contacts,
-                "{preset:?}"
-            );
         }
     }
 

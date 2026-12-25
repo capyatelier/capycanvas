@@ -92,11 +92,10 @@ fn relief_supersampled(dab:Dab,world:vec2<f32>,paper:f32,dose:f32)->vec2<f32> {
             offset=normal*positions[i];
             weight=weights[i];
         }
-        let contact=relief_evaluate(dab,world+offset,paper,!contact_uniform() && !still,false,0.0);
+        let contact=relief_evaluate(dab,world+offset,paper,!still,false,0.0);
         exposure+=weight*contact;
         alpha+=weight*(1.0-exp(-dose*select(contact.y,contact.x,still)));
     }
-    if contact_uniform() {return vec2<f32>(exposure.x,0.0);}
     let full=-log(max(1.0-alpha,0.000001))/dose;
     if still {return vec2<f32>(full);}
     if exposure.y<=0.0 {return vec2<f32>(0.0);}

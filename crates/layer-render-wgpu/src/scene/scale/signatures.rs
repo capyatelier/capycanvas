@@ -1631,8 +1631,7 @@ pub(super) mod tests {
 
     #[test]
     fn authored_preview_names_use_declared_history_and_never_gather_progress() {
-        let (document,target)=document();let mut style=dry_preview_style();
-        style.rendering.accumulation=layer_core::BrushAccumulation::Uniform;
+        let (document,target)=document();let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
         let mut batch=dab_batch(target,style,layer_core::Rect::from_extent([64;2]));batch.kind=DabBatchKind::Preview;
         let program=declaration(&document,&[batch],&[preview_dab(32.)],None);
         assert!(matches!(program.authored_version(),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
