@@ -3,13 +3,13 @@ use super::laws::{LAWS, shortest, shortest_where};
 use super::needs::{Subject, View};
 use super::table::{self, CURVES, Field, MIXING, Setting, Value, options};
 use super::{
-    Color, ColorSpace, Curve, Effect, Engine, How, Input, Join, Original, Part, Picture, Recipe, Response, Rule, Second, Settings, Shape, Source, Texture, Tip,
-    TipColor, TipImage, TipOrder, Tool, When,
+    Color, ColorSpace, Curve, Effect, Engine, How, Input, Join, Original, Part, Picture, Recipe, Response, Rule, Second, Settings, Shape, Source,
+    Texture, Tip, TipColor, TipImage, TipOrder, Tool, When,
 };
 use crate::paper::paper_id_from_asset;
 use crate::{
-    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSecond, BrushSensor,
-    BrushSnapshot, BrushTarget, BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondBrushJoin, SecondColorSource, TaperClock, combine,
+    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRuleScale, BrushSensor,
+    BrushSnapshot, BrushTarget, BrushTip, BrushTipOrder, CurveEvaluator, ResponseChannel, RuleCurve, SecondColorSource, TaperClock, combine,
     curve_value,
 };
 use std::f32::consts::TAU;
@@ -22,56 +22,82 @@ pub struct Converted {
 }
 
 pub fn from_snapshot(brush: &BrushSnapshot, id: &str, name: &str, tool: Tool, picture: &dyn Fn(&AssetId) -> String) -> Converted {
-    let mut b = brush.clone();
-    let engine = engine_of(&b);
-    if engine == Engine::Procreate { settle_imported(&mut b); }
+    let engine = engine_of(brush);
     let mut left_out = Vec::new();
     let mut beyond = Vec::new();
+    let main = part_of(brush, "main", engine, true, picture, &mut left_out, &mut beyond);
+    let mut second_beyond = Vec::new();
+    let second = brush.second_brush.as_ref().filter(|second| second.join.is_active()).and_then(|second| {
+        if !engine.has_second_brush() {
+            left_out.push("second brush".into());
+            return None;
+        }
+        let combine = Join::from_brush_join(second.join)?;
+        let clamp = |v: f64, id: &str, min: f64, max: f64, fallback: f64, left_out: &mut Vec<String>| {
+            if (min..=max).contains(&v) { v + 0.0 } else {
+                left_out.push(format!("{id} {v}"));
+                if v.is_finite() { v.clamp(min, max) + 0.0 } else { fallback }
+            }
+        };
+        let strength = clamp(shortest(second.strength), "strength", 0.0, 1.0, 1.0, &mut left_out);
+        let size_ratio = clamp(second.size_ratio, table::SIZE_RATIO.id, table::SIZE_RATIO.min, table::SIZE_RATIO.max, 1.0, &mut left_out);
+        let size_offset_px = clamp(second.size_offset, table::SIZE_OFFSET.id, table::SIZE_OFFSET.min, table::SIZE_OFFSET.max, 0.0, &mut left_out);
+        let part = part_of(&second.brush, "second", engine, false, picture, &mut left_out, &mut second_beyond);
+        Some(Second { part, combine, strength, size_ratio, size_offset_px })
+    });
+    let second_color = (brush.color_dynamics.secondary_color_source == SecondColorSource::Brush)
+        .then(|| Color { space: ColorSpace::SrgbLinear, rgba: brush.color_dynamics.secondary_color_rgba_linear.map(shortest) });
+    let source = (engine == Engine::Procreate).then(|| Source {
+        app: "procreate".into(), importer: "capy".into(), original: Original { values: Default::default(), images: Vec::new(), missing: Vec::new() }, second: None,
+    });
+    let mut recipe = Recipe {
+        id: id.into(), name: name.into(), tool, main, second, second_color, controls: Vec::new(), info: Default::default(),
+        extra: Default::default(), source,
+    };
+    drop_idle(&mut recipe);
+    let mut keep = |part: &Part, beyond: Vec<(&'static str, String)>| {
+        left_out.extend(beyond.into_iter().filter(|(id, _)| [&part.settings, &part.procreate].iter().any(|kept| kept.contains_key(id))).map(|(_, why)| why));
+    };
+    keep(&recipe.main, beyond);
+    if let Some(second) = &recipe.second { keep(&second.part, second_beyond); }
+    Converted { recipe: recipe.canonical(), left_out }
+}
+
+fn part_of(
+    brush: &BrushSnapshot, id: &str, engine: Engine, on_main: bool, picture: &dyn Fn(&AssetId) -> String,
+    left_out: &mut Vec<String>, beyond: &mut Vec<(&'static str, String)>,
+) -> Part {
+    let mut b = brush.clone();
+    if engine == Engine::Procreate { settle_imported(&mut b); }
     let mut settings = Settings::new();
     let textured = b.grain.is_some();
-    for setting in table::settings().filter_map(|s| s.on(engine)).filter(|s| textured || !s.needs.contains(&table::TEXTURED)) {
-        settings.extend(value_of(&mut b, &setting, &mut beyond).map(|value| (setting.id, value)));
+    for setting in table::settings().filter_map(|s| s.on(engine)).filter(|s| (on_main || s.main_only.is_none()) && (textured || !s.needs.contains(&table::TEXTURED))) {
+        settings.extend(value_of(&mut b, &setting, beyond).map(|value| (setting.id, value)));
     }
     let mut part = Part {
-        id: "main".into(), engine, settings, procreate: Settings::new(), curves: Default::default(),
-        tip: tip(&b.tip, b.contact.is_some_and(|contact| contact.rectangular), engine, &mut left_out, picture), texture: texture(&b, picture),
-        rules: rules(&b, engine, &mut left_out),
+        id: id.into(), engine, settings, procreate: Settings::new(), curves: Default::default(),
+        tip: tip(&b.tip, b.contact.is_some_and(|contact| contact.rectangular), engine, left_out, picture), texture: texture(&b, picture),
+        rules: rules(&b, engine, on_main, left_out),
     };
     if engine == Engine::Procreate {
-        for setting in table::procreate_settings() { part.procreate.extend(value_of(&mut b, setting, &mut beyond).map(|value| (setting.id, value))); }
-        let curves = CURVES.iter().filter_map(|curve| Some((curve.id, b.natural_curves.as_ref()?.table(curve.channel)?.knots())));
+        for setting in table::procreate_settings().filter(|s| on_main || s.main_only.is_none()) {
+            part.procreate.extend(value_of(&mut b, setting, beyond).map(|value| (setting.id, value)));
+        }
+        let curves = CURVES.iter().filter(|curve| on_main || curve.main_only.is_none())
+            .filter_map(|curve| Some((curve.id, b.natural_curves.as_ref()?.table(curve.channel)?.knots())));
         part.curves = curves.map(|(id, knots)| (id, knots.into_iter().map(|point| point.map(shortest)).collect())).collect();
     } else {
-        part.rules.extend(said_by_laws(&mut b, engine, &mut left_out));
-        part.rules.extend(fall_off(&b, &mut left_out));
+        part.rules.extend(said_by_laws(&mut b, engine, on_main, left_out));
+        part.rules.extend(fall_off(&b, left_out));
     }
-    if engine == Engine::Stamp && !b.mixes_stamp_paint() { part.rules.retain(|rule| !MIXING.contains(&rule.target)); }
-    if let Some(color) = b.second_color.as_ref() {
+    if engine == Engine::Stamp && (!on_main || !b.mixes_stamp_paint()) { part.rules.retain(|rule| !MIXING.contains(&rule.target)); }
+    if on_main && let Some(color) = b.second_color.as_ref() {
         match color.tip.assets() {
             [asset, ..] => part.tip.second_color = Some(TipColor { image: picture(asset), strength: shortest(color.strength) }),
             _ => left_out.push("second color".into()),
         }
     }
-    let mut second_brush = None;
-    if let Some(second) = b.second_brush.as_ref().filter(|second| second.join.is_active()) {
-        let combine = match second.join { SecondBrushJoin::Multiply => Some(Join::Multiply), SecondBrushJoin::Wash => Some(Join::Wash), _ => None };
-        match combine {
-            Some(combine) if engine == Engine::Stamp => second_brush = Some(second_part(second, combine, b.rendering.anti_aliasing, &mut left_out, picture)),
-            _ => left_out.push(format!("second tip {:?}", second.join)),
-        }
-    }
-    let second_color = (b.color_dynamics.secondary_color_source == SecondColorSource::Brush)
-        .then(|| Color { space: ColorSpace::SrgbLinear, rgba: b.color_dynamics.secondary_color_rgba_linear.map(shortest) });
-    let source = (engine == Engine::Procreate).then(|| Source {
-        app: "procreate".into(), importer: "capy".into(), original: Original { values: Default::default(), images: Vec::new(), missing: Vec::new() }, second: None,
-    });
-    let mut recipe = Recipe {
-        id: id.into(), name: name.into(), tool, main: part, second: second_brush, second_color, controls: Vec::new(), info: Default::default(),
-        extra: Default::default(), source,
-    };
-    drop_idle(&mut recipe);
-    left_out.extend(beyond.into_iter().filter(|(id, _)| [&recipe.main.settings, &recipe.main.procreate].iter().any(|kept| kept.contains_key(id))).map(|(_, why)| why));
-    Converted { recipe: recipe.canonical(), left_out }
+    part
 }
 
 fn engine_of(b: &BrushSnapshot) -> Engine {
@@ -142,23 +168,6 @@ fn amount(b: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
     })
 }
 
-fn second_part(second: &BrushSecond, combine: Join, anti_aliasing: bool, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Second {
-    let b = &second.brush;
-    let round = !b.tip.is_mask();
-    let settings = Settings::from([
-        ("spacing", Value::Number(shortest(b.spacing))), ("aspect", Value::Number(shortest(b.aspect))), ("angle", Value::Number(degrees(b.angle_radians))),
-        ("follow_direction", Value::Number(shortest(b.shape.follow_direction))), ("rotation_jitter", Value::Number(shortest(b.shape.rotation_jitter))),
-        ("scatter_along", Value::Number(shortest(b.path.jitter_along))), ("scatter_across", Value::Number(shortest(b.path.jitter_across))),
-        ("count", Value::Number(f64::from(b.shape.count))), ("overlap", Value::Word("maximum")), ("flow", Value::Number(1.0)),
-        ("anti_aliasing", Value::Switch(anti_aliasing)),
-    ]).into_iter().chain(round.then_some(("hardness", Value::Number(1.0)))).collect();
-    let part = Part {
-        id: "second".into(), engine: Engine::Stamp, settings, procreate: Settings::new(), curves: Default::default(), tip: tip(&b.tip, false, Engine::Stamp, left_out, picture),
-        texture: None, rules: Vec::new(),
-    };
-    Second { part, combine, strength: shortest(second.strength), size_ratio: shortest(second.size_ratio), size_offset_px: shortest(second.size_offset) }
-}
-
 fn tip(tip: &BrushTip, rectangular: bool, engine: Engine, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Tip {
     let (assets, more) = tip.assets().split_at(tip.assets().len().min(engine.tip_images()));
     if !more.is_empty() { left_out.push(format!("{} tip images", more.len())); }
@@ -187,15 +196,16 @@ fn texture(b: &BrushSnapshot, picture: &dyn Fn(&AssetId) -> String) -> Option<Te
     Some(Texture { id: id.into(), picture })
 }
 
-fn rules(b: &BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<Rule> {
+fn rules(b: &BrushSnapshot, engine: Engine, on_main: bool, left_out: &mut Vec<String>) -> Vec<Rule> {
     let mut rules = Vec::new();
     let mut added = Vec::new();
     for (i, mapping) in b.mappings.iter().enumerate() {
         let still = if b.path.fade_steps == 0 { on_a_still_count(mapping) } else { Some(mapping.clone()) };
         let Some(mapping) = still.as_ref().filter(|mapping| mapping.when().iter().all(|when| ever_holds(when, b.path.fade_steps))) else { continue };
         let name = format!("{:?} by {:?}", mapping.target, mapping.sensor);
-        let setting = table::settings().filter_map(|s| s.on(engine)).find(|s| s.target == Some(mapping.target));
-        let is_amount = |s: &&Setting| matches!(s.field, Field::Amount(target, sensor) if (target, sensor) == (mapping.target, mapping.sensor));
+        let setting = table::settings().filter_map(|s| s.on(engine))
+            .find(|s| s.target == Some(mapping.target) && (on_main || s.id == "size" || s.main_only.is_none()));
+        let is_amount = |s: &&Setting| (on_main || s.main_only.is_none()) && matches!(s.field, Field::Amount(target, sensor) if (target, sensor) == (mapping.target, mapping.sensor));
         if engine == Engine::Procreate && setting.is_none() && mapping.curve == BrushCurve::LINEAR && table::procreate_settings().any(|s| is_amount(&s)) { continue; }
         let rule = setting.and_then(|setting| rule(mapping, setting.id, i, b.path.fade_steps));
         if rule.as_ref().is_some_and(|rule| matches!((rule.how, &rule.effect), (How::Add, Effect::Value(0.0)) | (How::Multiply, Effect::Value(1.0)))) { continue; }
@@ -338,11 +348,12 @@ pub fn pressure_curves(recipe: &Recipe) -> impl Iterator<Item = (ResponseChannel
     })
 }
 
-fn said_by_laws(b: &mut BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<Rule> {
+fn said_by_laws(b: &mut BrushSnapshot, engine: Engine, on_main: bool, left_out: &mut Vec<String>) -> Vec<Rule> {
     let mut said = Vec::new();
     for law in LAWS {
         let rule = (law.rule)(1.0);
-        let Some(setting) = table::setting_on(engine, rule.target).filter(|s| b.grain.is_some() || !s.needs.contains(&table::TEXTURED)) else { continue };
+        let stands = |s: &Setting| (on_main || s.id == "size" || s.main_only.is_none()) && (b.grain.is_some() || !s.needs.contains(&table::TEXTURED));
+        let Some(setting) = table::setting_on(engine, rule.target).filter(stands) else { continue };
         let amount = *(law.place)(b);
         if amount == law.neutral { continue; }
         let adds = b.mappings.iter().any(|mapping| Some(mapping.target) == setting.target && mapping.combine == BrushCombine::Add);
@@ -365,20 +376,34 @@ fn fall_off(b: &BrushSnapshot, left_out: &mut Vec<String>) -> Option<Rule> {
 
 fn drop_idle(recipe: &mut Recipe) {
     loop {
+        let left = |r: &Recipe| (
+            r.main.settings.len(), r.main.rules.len(), r.main.tip.second_color.is_some(), r.second_color.is_some(),
+            r.second.as_ref().map(|s| (s.part.settings.len(), s.part.rules.len())),
+        );
+        let before = left(recipe);
         let unmet = View { recipe, part: &recipe.main }.unmet();
         let idle: Vec<_> = unmet.into_iter().filter(|(_, need)| !need.asleep()).map(|(subject, _)| subject).collect();
-        let part = &mut recipe.main;
-        let left = |part: &Part, second: &Option<Color>| (part.settings.len(), part.rules.len(), part.tip.second_color.is_some(), second.is_some());
-        let before = left(part, &recipe.second_color);
         for subject in idle {
             match subject {
-                Subject::Setting(id) => { part.settings.remove(id); part.rules.retain(|rule| rule.target != id); }
-                Subject::RulesOn(id) => part.rules.retain(|rule| rule.target != id),
-                Subject::TipSecondColor => part.tip.second_color = None,
+                Subject::Setting(id) => { recipe.main.settings.remove(id); recipe.main.rules.retain(|rule| rule.target != id); }
+                Subject::RulesOn(id) => recipe.main.rules.retain(|rule| rule.target != id),
+                Subject::TipSecondColor => recipe.main.tip.second_color = None,
                 Subject::SecondColor => recipe.second_color = None,
                 _ => {}
             }
         }
-        if left(part, &recipe.second_color) == before { return; }
+        if let Some(second) = &recipe.second {
+            let unmet = View { recipe, part: &second.part }.unmet();
+            let idle: Vec<_> = unmet.into_iter().filter(|(_, need)| !need.asleep()).map(|(subject, _)| subject).collect();
+            let part = &mut recipe.second.as_mut().unwrap().part;
+            for subject in idle {
+                match subject {
+                    Subject::Setting(id) => { part.settings.remove(id); part.rules.retain(|rule| rule.target != id); }
+                    Subject::RulesOn(id) => part.rules.retain(|rule| rule.target != id),
+                    _ => {}
+                }
+            }
+        }
+        if left(recipe) == before { return; }
     }
 }

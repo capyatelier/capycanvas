@@ -46,8 +46,8 @@ fn a_second_brush_and_second_color_validate_limits_and_refuse_stamp_wet_edge() {
     let broken: [fn(&mut BrushSecond); 10] = [
         |s| s.strength = 1.5,
         |s| s.size_ratio = -0.1,
-        |s| s.size_ratio = f32::NAN,
-        |s| s.size_offset = f32::INFINITY,
+        |s| s.size_ratio = f64::NAN,
+        |s| s.size_offset = f64::INFINITY,
         |s| s.brush.spacing = 0.0,
         |s| s.brush.aspect = 0.0,
         |s| s.brush.shape.count = 0,
@@ -103,9 +103,12 @@ fn only_normal_widens_conservative_radius_and_size_map_uses_binary64() {
         assert_eq!(stamp_with(other).conservative_radius(), plain, "{join:?}");
     }
     let affine = BrushSecond { size_ratio: 100.0, size_offset: -32_768.0, ..Default::default() };
-    let expected = (f64::from(-32_768.0_f32) + f64::from(100.0_f32) * f64::from(327.681_f32)) as f32;
+    let expected = (-32_768.0 + 100.0 * f64::from(327.681_f32)) as f32;
     assert_eq!(affine.resolved_diameter(327.681), expected);
     assert!((affine.resolved_diameter(327.681) - 0.1).abs() < 5e-5);
+    let saved = BrushSecond { size_ratio: 100.0, size_offset: -32_768.0, main_size: Some(327.6801), ..Default::default() };
+    assert_eq!(saved.resolved_diameter(327.6801_f64 as f32), 0.01);
+    assert_eq!(saved.resolved_diameter(328.0), 32.0);
     let fixed = BrushSecond { size_ratio: 0.0, size_offset: 16.0, ..Default::default() };
     assert_eq!(fixed.resolved_diameter(80.0), 16.0);
     assert_eq!(fixed.resolved_diameter(200.0), 16.0);

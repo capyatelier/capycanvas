@@ -1,0 +1,30 @@
+{
+  "format":"capy.brush", "version":1, "id":"a5700000000000000000000000000502",
+  "name":"Pastel and salt", "tool":"pencil", "controls":["size","grain_depth","alpha_threshold"],
+  "parts":[
+    {
+      "id":"chalk","engine":"stamp",
+      "settings":{"size":80,"spacing":0.125,"overlap":"maximum","flow":1,"opacity":0.6,
+        "grain_placement":"whole_stroke","grain_depth":0.5,"alpha_threshold":0.3,"anti_aliasing":false,"follow_tilt":1},
+      "tip":{"shape":"images","images":[{"id":"flat","image":"e936a6680d5d47dc6996d52d174ad8ad5d8df7cd36453b1f0802e1aefc191615"}]},
+      "texture":{"images":[{"id":"paper","paper":"pastel_paper"}]},
+      "rules":[{"id":"press","target":"size","how":"multiply","by":"pressure","out":[0.5,1]},
+        {"id":"side","target":"aspect","how":"replace","by":"tilt","in":[15,65],"out":[1,3]}]
+    },
+    {
+      "id":"salt","engine":"stamp","combine":"difference","strength":0.8,
+      "settings":{"size_ratio":0,"size_offset_px":16,"spacing":0.5,"count":3,"timed_emission":8,
+        "scatter_across":1.5,"rotation_jitter":0.5,"overlap":"maximum","flow":1},
+      "tip":{"shape":"images","order":"random","images":[
+        {"id":"coarse","image":"2ecaa4c06330dfd506ce08498c253b8e4ef733ac3b2dd6ecdee59fc660cc4cb0","weight":3,
+          "when":{"stamp":[2,null]},"rules":[{"id":"bloom","target":"size","how":"multiply","by":"random","out":[1,2]}]},
+        {"id":"fine","image":"80eff7d26f0e577e5faf74eae00358885df69935d9e7eb75d8e79bba78001132","when":{"stamp":[2,null],"pressure":[0.4,null]}}
+      ]},
+      "rules":[
+        {"id":"press","target":"size","how":"multiply","by":"pressure","out":[0.5,1]},
+        {"id":"open","target":"spacing","how":"multiply","value":0.5,"when":{"stamp":[1,2]}},
+        {"id":"spread","target":"scatter_across","how":"add","by":"speed_px","in":[0,500],"out":[0,1],"scale":{"by":"distance","in":[0,5]}}
+      ]
+    }
+  ]
+}

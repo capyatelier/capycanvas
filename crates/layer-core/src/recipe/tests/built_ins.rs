@@ -123,4 +123,60 @@ fn what_the_format_has_no_place_for_is_named() {
     let tips = BrushTip::Masks { assets: ["a", "b", "c"].map(AssetId::from).into(), order: crate::BrushTipOrder::Repeat };
     assert_eq!(left_out(DefaultBrushPreset::Smudge, &|b| b.tip = tips.clone()), ["2 tip images"]);
     assert_eq!(left_out(DefaultBrushPreset::Paintbrush, &|b| b.tip = tips.clone()), [""; 0]);
+    assert_eq!(left_out(DefaultBrushPreset::GPen, &|b| {
+        let mut second = crate::BrushSecond { join: crate::SecondBrushJoin::Multiply, ..Default::default() };
+        second.brush.tip = BrushTip::Mask(AssetId::from("a"));
+        b.second_brush = Some(second);
+    }), ["second brush"]);
+}
+
+#[test]
+fn a_second_brush_with_any_join_survives_conversion_and_compilation() {
+    for join in crate::SecondBrushJoin::ACTIVE {
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 48.0;
+        brush.wet_mix.pull = 0.4;
+        brush.second_color = Some(crate::TipSecondColor { tip: BrushTip::Mask(AssetId::from("test:bristles")), strength: 0.7 });
+        let mut sub = default_brush(DefaultBrushPreset::Paintbrush);
+        sub.spacing = 0.4;
+        sub.opacity = 0.75;
+        sub.shape.count = 3;
+        sub.path.jitter_across = 0.6;
+        sub.tip = BrushTip::Masks {
+            assets: ["test:speck-1", "test:speck-2"].map(AssetId::from).into(),
+            order: crate::BrushTipOrder::Random,
+        };
+        sub.grain = Some(crate::BrushGrain {
+            texture: Some(AssetId::from("test:grain")),
+            depth: 0.5,
+            scale: 1.5,
+            ..Default::default()
+        });
+        sub.mappings = [BrushMapping::pressure_size()].into();
+        brush.second_brush = Some(crate::BrushSecond {
+            brush: Box::new(sub),
+            join,
+            strength: 0.8,
+            size_ratio: 1.25,
+            size_offset: -6.0,
+            main_size: None,
+        });
+        let (made, told) = through_text(&brush, Tool::Brush);
+        assert!(made.left_out.is_empty(), "{join:?}: {:?}", made.left_out);
+        let second = told.second_brush.as_ref().expect("compiled second brush");
+        assert_eq!(second.join, join);
+        assert_eq!((second.strength, second.size_ratio, second.size_offset), (0.8, 1.25, -6.0));
+        assert_eq!(second.brush.diameter, 54.0);
+        assert_eq!(second.brush.spacing, 0.4);
+        assert_eq!(second.brush.opacity, 0.75);
+        assert_eq!(second.brush.shape.count, 3);
+        assert_eq!(second.brush.path.jitter_across, 0.6);
+        assert_eq!(second.brush.tip.assets().len(), 2);
+        assert_eq!(second.brush.tip.order(), crate::BrushTipOrder::Random);
+        assert_eq!(second.brush.grain.as_ref().map(|g| (g.depth, g.scale)), Some((0.5, 1.5)));
+        assert_eq!(second.brush.mappings.len(), 1);
+        assert_eq!(told.second_color.as_ref().map(|c| c.strength), Some(0.7));
+        assert!(told.wet_mix.is_active());
+        assert_eq!(second.resolved_diameter(96.0), 114.0);
+    }
 }

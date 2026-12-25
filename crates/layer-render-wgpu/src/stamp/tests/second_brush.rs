@@ -54,8 +54,8 @@ fn with_second(
     sub: BrushSnapshot,
     join: SecondBrushJoin,
     strength: f32,
-    size_ratio: f32,
-    size_offset_px: f32,
+    size_ratio: f64,
+    size_offset_px: f64,
 ) -> BrushSnapshot {
     main.second_brush = Some(BrushSecond {
         brush: Box::new(sub),
@@ -63,6 +63,7 @@ fn with_second(
         strength,
         size_ratio,
         size_offset: size_offset_px,
+        main_size: None,
     });
     main
 }
@@ -448,6 +449,7 @@ fn second_brush_strength_zero_equals_solo_bit_for_bit() {
                         strength: 0.0,
                         size_ratio: 1.0,
                         size_offset: 0.0,
+                        main_size: None,
                     });
                     let mut pair_style = DabStyle::for_brush(&b, StrokeTool::Brush);
                     let mut sec_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
@@ -850,97 +852,580 @@ fn second_brush_all_twelve_joins_finish_second_and_two_colors() {
     }
 }
 
-#[test]
-fn second_brush_hand_pairs_ink_and_pastel() {
-    let extent = [320, 192];
-    let main_tip = BrushTip::Mask(AssetId::from("test:sb-main-tip"));
-    let sec_tip = BrushTip::Mask(AssetId::from("test:sb-sec-tip"));
-    let grain_id = AssetId::from("test:sb-grain");
+fn recipe_asset(checksum: &str) -> Option<AssetId> {
+    let id = match checksum {
+        "3fb8582495e1a34fa9dfd4ec1f06b4d93025a8ffe058de75b10920f9b2eaaf60" => "builtin:brush-tip/dry-ink-sweep-v1",
+        "fdb9fb27879d121c154e6f2047e80fe3fe87e699144f2bd0d04550ddb830b9df" => "builtin:brush-tip/ink-hairs-v1",
+        "82c12834701f20311aedcf78bb4ec4cf30180eeabc763fd83c21b20961e56a3d" => "builtin:brush-tip/loaded-bristles-v1",
+        "96865678ac884eb01b3eb2bd522e2f9a64316c521589d285d37ec2083c59a7fb" => "builtin:stroke-texture/dry-ink-v1",
+        "ff2ce5ec0c160053a7f04bd979eea89e713a70cd15fde06bce24b746f3717411" => "builtin:brush-tip/ink-splash-natural-01-v1",
+        "cbd8c34f3125b5ffdf61d88a29542450969f9c6c81113376c17893438cbfffc4" => "builtin:brush-tip/flicks-flecks-natural-01-v1",
+        "304db51eef9cde3199ea831d74336fb5ad735048a3360962fed7d9f019d5a0df" => "builtin:brush-tip/flicks-flecks-natural-02-v1",
+        "b605fcb289bc4ad26fc3840172a389f08f0b3f5053f01e51ecbb2288056719c7" => "builtin:brush-tip/dry-ink-tufts-v1",
+        "ffc8b5005873a5580bd022711c479637992f3e32505197e32bebe646e1c9b7c3" => "builtin:stroke-texture/gouache-v1",
+        "e936a6680d5d47dc6996d52d174ad8ad5d8df7cd36453b1f0802e1aefc191615" => "builtin:brush-tip/wax-stick-natural-v1",
+        "2ecaa4c06330dfd506ce08498c253b8e4ef733ac3b2dd6ecdee59fc660cc4cb0" => "builtin:brush-tip/toothbrush-natural-01-v1",
+        "80eff7d26f0e577e5faf74eae00358885df69935d9e7eb75d8e79bba78001132" => "builtin:brush-tip/toothbrush-natural-02-v1",
+        _ => return None,
+    };
+    Some(AssetId::from(id))
+}
 
-    let make_rain_ink = |size: f32| {
-        let mut main = plain_dry_brush(size);
-        main.spacing = 0.125;
-        main.shape.follow_direction = 1.0;
-        main.flow = 0.8;
-        main.tip = main_tip.clone();
-        main.color_rgba_linear = [0.12, 0.14, 0.35, 1.0];
-        main.color_dynamics.secondary_color_rgba_linear = [0.55, 0.25, 0.1, 1.0];
-        main.wet_mix = BrushWetMix { charge: 0.7, pull: 0.6, dilution: 0.35, ..Default::default() };
-        main.rendering.wet_edge = 0.4;
-        main.grain = Some(BrushGrain {
-            texture: Some(grain_id.clone()),
-            depth: 0.8,
+fn compile_hand_recipe(text: &str) -> BrushSnapshot {
+    let recipe = match layer_core::recipe::read(text.as_bytes()) {
+        layer_core::recipe::Reading::Recipe(recipe) => *recipe,
+        other => panic!("strict reader refused hand recipe: {other:?}"),
+    };
+    layer_core::recipe::compile(&recipe, &|_, id| recipe_asset(id)).expect("hand recipe compiles").brush
+}
+
+fn fnv_key(ids: &[&str]) -> u32 {
+    ids.iter()
+        .flat_map(|id| id.bytes().chain([0]))
+        .fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+}
+
+fn hand_built_rain_ink() -> BrushSnapshot {
+    use layer_core::{
+        BrushCombine, BrushCondition, BrushCurve, BrushMapping, BrushRule, BrushSensor,
+        BrushTarget, BrushTipImage, ColorMixSpace,
+    };
+    let mut main = BrushSnapshot {
+        diameter: 40.0,
+        spacing: 0.125,
+        flow: 0.8,
+        tip: BrushTip::Masks {
+            assets: Arc::from([
+                AssetId::from("builtin:brush-tip/dry-ink-sweep-v1"),
+                AssetId::from("builtin:brush-tip/ink-hairs-v1"),
+            ]),
+            order: BrushTipOrder::Once,
+        },
+        tip_images: Arc::from([
+            BrushTipImage {
+                when: vec![BrushCondition { sensor: BrushSensor::FadeSteps, range: [Some(1.0), Some(2.0)] }],
+                weight: 1.0,
+                rules: Arc::from([]),
+            },
+            BrushTipImage {
+                when: vec![BrushCondition { sensor: BrushSensor::FadeSteps, range: [Some(3.0), None] }],
+                weight: 1.0,
+                rules: Arc::from([]),
+            },
+        ]),
+        mappings: Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: BrushCurve::LINEAR,
+                rule: None,
+            },
+            BrushMapping {
+                sensor: BrushSensor::StrokeRandom,
+                target: BrushTarget::Rotation,
+                combine: BrushCombine::Add,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: (6.0_f64.to_radians() - (-6.0_f64).to_radians()) as f32,
+                output_bias: (-6.0_f64).to_radians() as f32,
+                curve: BrushCurve::LINEAR,
+                rule: Some(Arc::new(BrushRule {
+                    key: fnv_key(&["reed", "turn"]),
+                    curve: None,
+                    when: Vec::new(),
+                    scale: None,
+                })),
+            },
+            BrushMapping {
+                sensor: BrushSensor::StrokeDiameters,
+                target: BrushTarget::Dilution,
+                combine: BrushCombine::Replace,
+                input_min: 0.0,
+                input_max: 5.0,
+                output_scale: 0.75,
+                output_bias: 0.25,
+                curve: BrushCurve::LINEAR,
+                rule: None,
+            },
+        ]),
+        grain: Some(BrushGrain {
+            texture: Some(AssetId::from("builtin:stroke-texture/dry-ink-v1")),
             placement: GrainPlacement::FollowsStroke,
             mode: GrainBlendMode::Contact,
             contact_fill: 1.4,
             paper_tooth: 0.25,
             start_at_stroke_start: true,
             ..Default::default()
-        });
-        main.second_color = Some(TipSecondColor { tip: sec_tip.clone(), strength: 0.7 });
-        let mut flick = second_sub_brush();
-        flick.spacing = 0.5;
-        flick.path.jitter_across = 0.6;
-        flick.opacity = 0.8;
-        flick.shape.count = 2;
-        flick.tip = sec_tip.clone();
-        with_second(main, flick, SecondBrushJoin::Normal, 0.75, 0.5, 4.0)
+        }),
+        wet_mix: BrushWetMix {
+            charge: 0.7,
+            pull: 0.6,
+            mix_space: ColorMixSpace::Paint,
+            driven: true,
+            ..Default::default()
+        },
+        second_color: Some(TipSecondColor {
+            tip: BrushTip::Mask(AssetId::from("builtin:brush-tip/loaded-bristles-v1")),
+            strength: 0.7,
+        }),
+        ..Default::default()
     };
+    main.shape.follow_direction = 1.0;
+    main.rendering.wet_edge = 0.4;
+    main.path.fade_steps = 1;
+    main.stabilization.strength = 0.1;
 
-    let make_pastel_salt = |size: f32| {
-        let mut main = plain_dry_brush(size);
-        main.spacing = 0.125;
-        main.rendering.accumulation = BrushAccumulation::Max;
-        main.flow = 1.0;
-        main.opacity = 0.6;
-        main.rendering.alpha_threshold = 0.3;
-        main.rendering.anti_aliasing = false;
-        main.tip = main_tip.clone();
-        main.grain = Some(BrushGrain {
-            texture: Some(grain_id.clone()),
+    let mut flick = BrushSnapshot {
+        diameter: 24.0,
+        spacing: 0.5,
+        opacity: 0.8,
+        seed: fnv_key(&["flick"]),
+        tip: BrushTip::Masks {
+            assets: Arc::from([
+                AssetId::from("builtin:brush-tip/ink-splash-natural-01-v1"),
+                AssetId::from("builtin:brush-tip/flicks-flecks-natural-01-v1"),
+            ]),
+            order: BrushTipOrder::Repeat,
+        },
+        tip_images: Arc::from([
+            BrushTipImage {
+                when: vec![BrushCondition { sensor: BrushSensor::FadeSteps, range: [Some(0.0), Some(0.0)] }],
+                weight: 1.0,
+                rules: Arc::from([]),
+            },
+            BrushTipImage {
+                when: vec![
+                    BrushCondition { sensor: BrushSensor::Pressure, range: [Some(0.5), None] },
+                    BrushCondition { sensor: BrushSensor::FadeSteps, range: [Some(1.0), None] },
+                ],
+                weight: 1.0,
+                rules: Arc::from([BrushMapping {
+                    sensor: BrushSensor::Random,
+                    target: BrushTarget::ShiftAcross,
+                    combine: BrushCombine::Add,
+                    input_min: 0.0,
+                    input_max: 1.0,
+                    output_scale: 1.0,
+                    output_bias: -0.5,
+                    curve: BrushCurve::LINEAR,
+                    rule: Some(Arc::new(BrushRule {
+                        key: fnv_key(&["flick", "drops", "drift"]),
+                        curve: None,
+                        when: Vec::new(),
+                        scale: None,
+                    })),
+                }]),
+            },
+        ]),
+        mappings: Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.5,
+                output_bias: 0.5,
+                curve: BrushCurve::LINEAR,
+                rule: None,
+            },
+            BrushMapping {
+                sensor: BrushSensor::StrokeDiameters,
+                target: BrushTarget::Flow,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 12.0,
+                output_scale: -1.0,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+                rule: None,
+            },
+            BrushMapping {
+                sensor: BrushSensor::StrokeRandom,
+                target: BrushTarget::Rotation,
+                combine: BrushCombine::Add,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: (80.0_f64.to_radians() - (-80.0_f64).to_radians()) as f32,
+                output_bias: (-80.0_f64).to_radians() as f32,
+                curve: BrushCurve::LINEAR,
+                rule: Some(Arc::new(BrushRule {
+                    key: fnv_key(&["flick", "turn"]),
+                    curve: None,
+                    when: Vec::new(),
+                    scale: None,
+                })),
+            },
+        ]),
+        ..Default::default()
+    };
+    flick.path.jitter_across = 0.6;
+    flick.path.fade_steps = 1;
+    flick.shape.count = 2;
+    flick.stabilization.strength = 0.1;
+    flick.wet_mix.mix_space = ColorMixSpace::Paint;
+    with_second(main, flick, SecondBrushJoin::Normal, 0.75, 0.5, 4.0)
+}
+
+fn hand_built_pastel_salt() -> BrushSnapshot {
+    use layer_core::{
+        BrushCombine, BrushCondition, BrushCurve, BrushMapping, BrushRule, BrushRuleScale,
+        BrushSensor, BrushTarget, BrushTipImage, ColorMixSpace,
+    };
+    let mut main = BrushSnapshot {
+        diameter: 80.0,
+        spacing: 0.125,
+        flow: 1.0,
+        opacity: 0.6,
+        tip: BrushTip::Mask(AssetId::from("builtin:brush-tip/wax-stick-natural-v1")),
+        mappings: Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.5,
+                output_bias: 0.5,
+                curve: BrushCurve::LINEAR,
+                rule: None,
+            },
+            BrushMapping {
+                sensor: BrushSensor::TiltMagnitude,
+                target: BrushTarget::Aspect,
+                combine: BrushCombine::Replace,
+                input_min: 15.0_f64.to_radians() as f32,
+                input_max: 65.0_f64.to_radians() as f32,
+                output_scale: 2.0,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+                rule: None,
+            },
+        ]),
+        grain: Some(BrushGrain {
+            texture: Some(AssetId::from(layer_core::paper::paper_asset_id("pastel_paper").as_str())),
             depth: 0.5,
             placement: GrainPlacement::PerStroke,
             mode: GrainBlendMode::Multiply,
             ..Default::default()
-        });
-        let mut salt = second_sub_brush();
-        salt.spacing = 0.5;
-        salt.shape.count = 3;
-        salt.path.continuous_rate_hz = 8.0;
-        salt.path.jitter_across = 1.5;
-        salt.shape.rotation_jitter = 0.5;
-        salt.rendering.accumulation = BrushAccumulation::Max;
-        salt.flow = 1.0;
-        salt.tip = BrushTip::Masks {
-            assets: Arc::from([AssetId::from("test:sb-main-tip"), AssetId::from("test:sb-sec-tip")]),
-            order: BrushTipOrder::Random,
-        };
-        with_second(main, salt, SecondBrushJoin::Difference, 0.8, 0.0, 16.0)
+        }),
+        ..Default::default()
     };
+    main.rendering.accumulation = BrushAccumulation::Max;
+    main.rendering.alpha_threshold = 0.3;
+    main.rendering.anti_aliasing = false;
+    main.shape.follow_tilt = 1.0;
+    main.stabilization.strength = 0.1;
+    main.wet_mix.mix_space = ColorMixSpace::Paint;
 
-    let path = stroke(1, 20, |t| ([40.0 + 220.0 * t, 96.0 + 24.0 * (t * 4.5).sin()], 0.45 + 0.45 * t));
+    let mut salt = BrushSnapshot {
+        diameter: 16.0,
+        spacing: 0.5,
+        flow: 1.0,
+        seed: fnv_key(&["salt"]),
+        tip: BrushTip::Masks {
+            assets: Arc::from([
+                AssetId::from("builtin:brush-tip/toothbrush-natural-01-v1"),
+                AssetId::from("builtin:brush-tip/toothbrush-natural-02-v1"),
+            ]),
+            order: BrushTipOrder::Random,
+        },
+        tip_images: Arc::from([
+            BrushTipImage {
+                when: vec![BrushCondition { sensor: BrushSensor::FadeSteps, range: [Some(1.0), None] }],
+                weight: 3.0,
+                rules: Arc::from([BrushMapping {
+                    sensor: BrushSensor::Random,
+                    target: BrushTarget::Diameter,
+                    combine: BrushCombine::Multiply,
+                    input_min: 0.0,
+                    input_max: 1.0,
+                    output_scale: 1.0,
+                    output_bias: 1.0,
+                    curve: BrushCurve::LINEAR,
+                    rule: Some(Arc::new(BrushRule {
+                        key: fnv_key(&["salt", "coarse", "bloom"]),
+                        curve: None,
+                        when: Vec::new(),
+                        scale: None,
+                    })),
+                }]),
+            },
+            BrushTipImage {
+                when: vec![
+                    BrushCondition { sensor: BrushSensor::Pressure, range: [Some(0.4), None] },
+                    BrushCondition { sensor: BrushSensor::FadeSteps, range: [Some(1.0), None] },
+                ],
+                weight: 1.0,
+                rules: Arc::from([]),
+            },
+        ]),
+        mappings: Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.5,
+                output_bias: 0.5,
+                curve: BrushCurve::LINEAR,
+                rule: None,
+            },
+            BrushMapping {
+                sensor: BrushSensor::StrokeDistance,
+                target: BrushTarget::Spacing,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.0,
+                output_bias: 0.5,
+                curve: BrushCurve::LINEAR,
+                rule: Some(Arc::new(BrushRule {
+                    key: fnv_key(&["salt", "open"]),
+                    curve: None,
+                    when: vec![BrushCondition { sensor: BrushSensor::FadeSteps, range: [Some(0.0), Some(1.0)] }],
+                    scale: None,
+                })),
+            },
+            BrushMapping {
+                sensor: BrushSensor::Speed,
+                target: BrushTarget::ScatterAcross,
+                combine: BrushCombine::Add,
+                input_min: 0.0,
+                input_max: 500.0,
+                output_scale: 1.0,
+                output_bias: 0.0,
+                curve: BrushCurve::LINEAR,
+                rule: Some(Arc::new(BrushRule {
+                    key: fnv_key(&["salt", "spread"]),
+                    curve: None,
+                    when: Vec::new(),
+                    scale: Some(BrushRuleScale {
+                        sensor: BrushSensor::StrokeDiameters,
+                        input_min: 0.0,
+                        input_max: 5.0,
+                        curve: None,
+                    }),
+                })),
+            },
+        ]),
+        ..Default::default()
+    };
+    salt.shape.count = 3;
+    salt.shape.rotation_jitter = 0.5;
+    salt.path.continuous_rate_hz = 8.0;
+    salt.path.jitter_across = 1.5;
+    salt.path.fade_steps = 1;
+    salt.rendering.accumulation = BrushAccumulation::Max;
+    salt.stabilization.strength = 0.1;
+    salt.wet_mix.mix_space = ColorMixSpace::Paint;
+    with_second(main, salt, SecondBrushJoin::Difference, 0.8, 0.0, 16.0)
+}
 
-    for (name, brush_40, brush_80) in [
-        ("Rain ink", make_rain_ink(40.0), make_rain_ink(80.0)),
-        ("Pastel and salt", make_pastel_salt(40.0), make_pastel_salt(80.0)),
+fn crossing_events(low_first: bool) -> Vec<PenEvent> {
+    (0..=28)
+        .map(|i| {
+            let t = i as f32 / 28.0;
+            let pressure = if low_first {
+                if t < 0.3 { 0.25 } else if t < 0.68 { 0.85 } else { 0.25 }
+            } else {
+                if t < 0.3 { 0.85 } else if t < 0.68 { 0.25 } else { 0.85 }
+            };
+            let phase = if i == 0 { PenPhase::Down } else if i == 28 { PenPhase::Up } else { PenPhase::Move };
+            let lean = 0.2 + 0.9 * t;
+            PenEvent {
+                timestamp_ns: 10_000_000 + i as u64 * 12_000_000,
+                pressure,
+                tilt_radians: [lean * 0.7, lean * 0.7],
+                ..pen(1 + i as u64, phase, [36.0 + 240.0 * t, 96.0 + 24.0 * (t * 5.0).sin()], SampleFlags::PRIMARY)
+            }
+        })
+        .collect()
+}
+
+fn paint_recipe_grouped(
+    extent: [u32; 2],
+    blend: BlendSpace,
+    brush: &BrushSnapshot,
+    events: &[PenEvent],
+    cadence: usize,
+) -> Vec<[f32; 4]> {
+    let depth = if blend == BlendSpace::Perceptual { SampleDepth::U8 } else { SampleDepth::F32 };
+    let doc = doc_with_blend(extent, depth, blend);
+    let (mut input, mut eng) = engine(doc, brush.clone(), extent, false);
+    settle(&mut eng);
+    draw(&mut eng, &mut input, events, cadence);
+    canonical_pixels(eng.backend_mut())
+}
+
+#[test]
+fn second_brush_hand_pairs_from_files_equal_hand_built_bit_for_bit() {
+    let extent = [320, 192];
+    let path = crossing_events(true);
+    let pairs = [
+        (
+            "Rain ink",
+            compile_hand_recipe(include_str!("../../../../layer-engine/tests/fixtures/ink.json")),
+            hand_built_rain_ink(),
+        ),
+        (
+            "Pastel and salt",
+            compile_hand_recipe(include_str!("../../../../layer-engine/tests/fixtures/pastel.json")),
+            hand_built_pastel_salt(),
+        ),
+    ];
+    for (name, mut compiled, mut built) in pairs {
+        assert_eq!(compiled, built, "{name}: compiled recipe snapshot must equal hand-built snapshot");
+        compiled.color_rgba_linear = [0.12, 0.14, 0.35, 1.0];
+        compiled.color_dynamics.secondary_color_rgba_linear = [0.55, 0.25, 0.1, 1.0];
+        built.color_rgba_linear = compiled.color_rgba_linear;
+        built.color_dynamics.secondary_color_rgba_linear = compiled.color_dynamics.secondary_color_rgba_linear;
+
+        for scale in [1.0_f32, 2.0_f32] {
+            let mut c = compiled.clone();
+            let mut b = built.clone();
+            c.diameter *= scale;
+            b.diameter *= scale;
+            let px_compiled = paint_recipe_grouped(extent, BlendSpace::Perceptual, &c, &path, path.len());
+            let px_built = paint_recipe_grouped(extent, BlendSpace::Perceptual, &b, &path, path.len());
+            assert!(px_compiled.iter().any(|p| p[3] > 0.1), "{name} x{scale} must paint");
+            let c_bits: Vec<[u32; 4]> = px_compiled.iter().map(|p| p.map(f32::to_bits)).collect();
+            let b_bits: Vec<[u32; 4]> = px_built.iter().map(|p| p.map(f32::to_bits)).collect();
+            assert_eq!(c_bits, b_bits, "{name} x{scale}: compiled file pixels must equal hand-built to the last bit");
+            if scale == 1.0 {
+                let by1 = paint_recipe_grouped(extent, BlendSpace::Perceptual, &c, &path, 1);
+                let by3 = paint_recipe_grouped(extent, BlendSpace::Perceptual, &c, &path, 3);
+                assert_eq!(by1, px_compiled, "{name}: frames of 1 != all at once");
+                assert_eq!(by3, px_compiled, "{name}: frames of 3 != all at once");
+            }
+        }
+    }
+}
+
+#[test]
+fn second_brush_dual_complete_and_two_colors_painted_grouped_and_mirrored() {
+    let extent = [320, 192];
+    let recipes = [
+        ("dual-complete", include_str!("../../../../layer-engine/tests/fixtures/dual-complete.json")),
+        ("two-colors-and-second", include_str!("../../../../layer-engine/tests/fixtures/two-colors-and-second.json")),
+    ];
+    for (name, text) in recipes {
+        let mut base = compile_hand_recipe(text);
+        base.color_rgba_linear = [0.75, 0.18, 0.12, 1.0];
+        base.color_dynamics.secondary_color_rgba_linear = [0.12, 0.55, 0.72, 1.0];
+        for low_first in [true, false] {
+            let path = crossing_events(low_first);
+            let px_1x = paint_recipe_grouped(extent, BlendSpace::Linear, &base, &path, path.len());
+            let by1 = paint_recipe_grouped(extent, BlendSpace::Linear, &base, &path, 1);
+            let by3 = paint_recipe_grouped(extent, BlendSpace::Linear, &base, &path, 3);
+            assert!(px_1x.iter().any(|p| p[3] > 0.1), "{name} low_first={low_first} must paint");
+            let d1 = max_pixel_diff(&by1, &px_1x);
+            let d3 = max_pixel_diff(&by3, &px_1x);
+            assert!(d1 < 1e-4, "{name} low_first={low_first} F32: frames of 1 diff {d1}");
+            assert!(d3 < 1e-4, "{name} low_first={low_first} F32: frames of 3 diff {d3}");
+
+            let mut big = base.clone();
+            big.diameter *= 2.0;
+            let px_2x = paint_recipe_grouped(extent, BlendSpace::Linear, &big, &path, path.len());
+            assert_ne!(px_1x, px_2x, "{name} low_first={low_first}: 2x size must change pixels");
+        }
+
+        let mirror_extent = [512, 256];
+        let mut sym_brush = base.clone();
+        sym_brush.grain = None;
+        sym_brush.second_brush.as_mut().unwrap().brush.grain = None;
+        let doc = doc_with_blend(mirror_extent, SampleDepth::F32, BlendSpace::Linear);
+        let (mut input, mut eng) = engine(doc, sym_brush.clone(), mirror_extent, false);
+        let ruler = Ruler::new(
+            PortableId::random(),
+            RulerGeometry::Symmetry {
+                center: Point { x: 256.0, y: 128.0 },
+                end: Point { x: 256.0, y: 0.0 },
+                mode: SymmetryMode::Mirror,
+                sections: 2,
+            },
+        );
+        let edit = eng.document().ruler_edit(vec![ruler]).unwrap();
+        eng.apply_edit(edit).unwrap();
+        settle(&mut eng);
+        let evs: Vec<PenEvent> = (0..=16)
+            .map(|i| {
+                let t = i as f32 / 16.0;
+                let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+                PenEvent {
+                    timestamp_ns: 10_000_000 + i as u64 * 12_000_000,
+                    pressure: if t < 0.4 { 0.3 } else { 0.85 },
+                    ..pen(1 + i as u64, phase, [90.0 + 110.0 * t, 128.0 + 20.0 * (t * 4.0).sin()], SampleFlags::PRIMARY)
+                }
+            })
+            .collect();
+        draw(&mut eng, &mut input, &evs, 1);
+        let px = canonical_pixels(eng.backend_mut());
+        let mut painted = 0usize;
+        for y in 0..mirror_extent[1] {
+            for x in 0..(mirror_extent[0] / 2) {
+                let l = pixel_at(&px, mirror_extent[0], x, y);
+                let r = pixel_at(&px, mirror_extent[0], mirror_extent[0] - 1 - x, y);
+                if l[3] > 0.1 { painted += 1; }
+                for c in 0..4 {
+                    assert!(
+                        (l[c] - r[c]).abs() < 2e-2,
+                        "{name} mirror asymmetry at ({x},{y}) ch={c}: left={l:?} right={r:?}"
+                    );
+                }
+            }
+        }
+        assert!(painted > 200, "{name}: mirrored stroke must paint both halves ({painted})");
+    }
+}
+
+#[test]
+fn second_brush_edit_last_stroke_doubles_size_for_zero_ratio_and_negative_offset() {
+    let extent = [320, 192];
+    let path = crossing_events(true);
+
+    let mut pastel = compile_hand_recipe(include_str!("../../../../layer-engine/tests/fixtures/pastel.json"));
+    pastel.color_rgba_linear = [0.22, 0.28, 0.48, 1.0];
+    let mut pastel_2x = pastel.clone();
+    pastel_2x.diameter *= 2.0;
+    assert_eq!(pastel_2x.second_brush.as_ref().unwrap().resolved_diameter(pastel_2x.resolved_diameter()), 16.0);
+
+    let mut neg = compile_hand_recipe(include_str!("../../../../layer-engine/tests/fixtures/dual-complete.json"));
+    neg.color_rgba_linear = [0.65, 0.2, 0.15, 1.0];
+    neg.diameter = 40.0;
+    neg.second_brush.as_mut().unwrap().size_offset = -20.0;
+    assert_eq!(neg.second_brush.as_ref().unwrap().resolved_diameter(neg.resolved_diameter()), 36.0);
+    let mut neg_2x = neg.clone();
+    neg_2x.diameter = 80.0;
+    assert_eq!(neg_2x.second_brush.as_ref().unwrap().resolved_diameter(neg_2x.resolved_diameter()), 92.0);
+    let mut neg_naive_double = neg_2x.clone();
+    neg_naive_double.second_brush.as_mut().unwrap().size_ratio = 0.0;
+    neg_naive_double.second_brush.as_mut().unwrap().size_offset = 72.0;
+
+    for (label, before, after, naive) in [
+        ("ratio 0 (pastel)", pastel, pastel_2x, None),
+        ("negative offset (-20)", neg, neg_2x, Some(neg_naive_double)),
     ] {
-        let all_40 = run_grouped(extent, BlendSpace::Perceptual, &brush_40, &path, path.len());
-        let by1_40 = run_grouped(extent, BlendSpace::Perceptual, &brush_40, &path, 1);
-        let by3_40 = run_grouped(extent, BlendSpace::Perceptual, &brush_40, &path, 3);
-        let all_80 = run_grouped(extent, BlendSpace::Perceptual, &brush_80, &path, path.len());
-        assert!(all_40.iter().any(|p| p[3] > 0.1), "{name} at 40px must paint");
-        assert_ne!(all_40, all_80, "{name} must change between 40px and 80px");
-        assert_eq!(by1_40, all_40, "{name}: frames of 1 != all at once");
-        assert_eq!(by3_40, all_40, "{name}: frames of 3 != all at once");
+        let ref_before = paint_recipe_grouped(extent, BlendSpace::Perceptual, &before, &path, path.len());
+        let ref_after = paint_recipe_grouped(extent, BlendSpace::Perceptual, &after, &path, path.len());
+        assert_ne!(ref_before, ref_after, "{label}: doubling size must change pixels");
+        if let Some(naive_brush) = naive {
+            let ref_naive = paint_recipe_grouped(extent, BlendSpace::Perceptual, &naive_brush, &path, path.len());
+            assert_ne!(ref_after, ref_naive, "{label}: formula size (92 px) must differ from naive 2x (72 px)");
+        }
 
         let doc = doc_with_blend(extent, SampleDepth::U8, BlendSpace::Perceptual);
-        let (mut input, mut eng) = engine(doc, brush_40.clone(), extent, false);
-        prepare_test_textures(eng.backend_mut());
-        eng.set_brush(brush_40.clone()).unwrap();
+        let (mut input, mut eng) = engine(doc, before.clone(), extent, false);
         eng.set_live_contact(Some(LiveContactMetadata {
-            preset_id: 90,
+            preset_id: 95,
             contact_generation: 1,
-            primary_color_linear: brush_40.color_rgba_linear,
+            primary_color_linear: before.color_rgba_linear,
         }));
         settle(&mut eng);
         for &ev in &path {
@@ -949,15 +1434,14 @@ fn second_brush_hand_pairs_ink_and_pastel() {
         }
         render_ready_at(&mut eng, path.last().unwrap().timestamp_ns);
         settle_live(&mut eng);
-        let finished = canonical_pixels(eng.backend_mut());
-        assert_eq!(finished, all_40, "{name}: captured finished must match reference");
-        assert_eq!(eng.settle_last_stroke(LiveBrushEdit::replace(brush_80.clone())), LiveEditSubmitResult::Accepted);
+        assert_eq!(canonical_pixels(eng.backend_mut()), ref_before, "{label}: initial captured stroke matches");
+        assert_eq!(eng.settle_last_stroke(LiveBrushEdit::replace(after.clone())), LiveEditSubmitResult::Accepted);
         settle_live(&mut eng);
-        assert_eq!(canonical_pixels(eng.backend_mut()), all_80, "{name}: Edit Last Stroke 40->80 must match");
+        assert_eq!(canonical_pixels(eng.backend_mut()), ref_after, "{label}: Edit Last Stroke to 2x matches fresh 2x stroke");
         retry_undo(&mut eng);
-        assert!(canonical_pixels(eng.backend_mut()).iter().all(|p| p[3] == 0.0), "{name}: undo clears canvas");
+        assert!(canonical_pixels(eng.backend_mut()).iter().all(|p| p[3] == 0.0), "{label}: undo clears canvas");
         retry_redo(&mut eng);
-        assert_eq!(canonical_pixels(eng.backend_mut()), all_80, "{name}: redo restores edited stroke");
+        assert_eq!(canonical_pixels(eng.backend_mut()), ref_after, "{label}: redo restores 2x stroke");
     }
 }
 
@@ -1083,7 +1567,7 @@ fn second_brush_half_canvas_soft_edge_selection_stamp_and_procreate() {
                         }
                     } else {
                         let factor = if x < 60 { 0.75 } else if x < 68 { 0.5 } else { 0.25 };
-                        if x >= 60 && x < 68 && b[3] > 0.2 {
+                        if (60..68).contains(&x) && b[3] > 0.2 {
                             edge50_hits += 1;
                         }
                         for c in 0..4 {

@@ -6356,7 +6356,7 @@ mod tests {
         assert!(!engine.editor.memory_report_pending());
     }
 
-    fn second_brush_test(join: layer_core::SecondBrushJoin, strength: f32, size_ratio: f32, spacing: f32, count: u8) -> layer_core::BrushSecond {
+    fn second_brush_test(join: layer_core::SecondBrushJoin, strength: f32, size_ratio: f64, spacing: f32, count: u8) -> layer_core::BrushSecond {
         let mut second = layer_core::BrushSecond { join, strength, size_ratio, ..Default::default() };
         second.brush.spacing = spacing;
         second.brush.shape.count = count;

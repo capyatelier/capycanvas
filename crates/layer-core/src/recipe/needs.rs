@@ -47,7 +47,7 @@ impl<'a> View<'a> {
         std::iter::once(&recipe.main).chain(recipe.second.as_ref().map(|second| &second.part)).map(move |part| Self { recipe, part })
     }
 
-    fn is_main(&self) -> bool { std::ptr::eq(self.part, &self.recipe.main) }
+    pub(super) fn is_main(&self) -> bool { std::ptr::eq(self.part, &self.recipe.main) }
 
     fn ruled(&self, id: &str) -> bool { self.part.all_rules().any(|rule| rule.target == id) }
 

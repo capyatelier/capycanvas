@@ -8,11 +8,11 @@ use layer_core::authored::PortableId;
 use layer_core::color::{RgbColor, RgbSpace};
 use layer_core::paper::{paper_asset_id, paper_id_from_asset};
 use layer_core::recipe::{
-    self, Compiled, Converted, Engine, Join, PictureUse, Recipe, RuleShape, SavedRecipe, built_in_picture, built_in_picture_name, differences, draw_curves,
+    self, Compiled, Converted, Engine, PictureUse, Recipe, RuleShape, SavedRecipe, built_in_picture, built_in_picture_name, differences, draw_curves,
     from_snapshot, pressure_curves, rule_shapes, updated,
 };
 use layer_core::tip_masks::{tip_asset_id, tip_id_from_asset};
-use layer_core::{AssetId, BrushSecond, BrushSnapshot, DefaultBrushPreset, SecondBrushJoin, TipSecondColor};
+use layer_core::{AssetId, BrushSecond, BrushSnapshot, DefaultBrushPreset, TipSecondColor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -93,16 +93,6 @@ fn second_at_work(base: u32, brush: &BrushSnapshot) -> (Option<BrushSecond>, Opt
     (settled.second_brush.filter(|second| second.join.is_active()), settled.second_color)
 }
 
-fn second_tip(second: &recipe::Second, painted: &BrushSnapshot) -> BrushSecond {
-    BrushSecond {
-        brush: Box::new(painted.clone()),
-        join: if second.combine == Join::Wash { SecondBrushJoin::Wash } else { SecondBrushJoin::Multiply },
-        strength: second.strength as f32,
-        size_ratio: second.size_ratio as f32,
-        size_offset: second.size_offset_px as f32,
-    }
-}
-
 pub(crate) fn brush_type(engine: Engine) -> Option<BrushType> {
     Some(match engine {
         Engine::Stamp | Engine::Procreate => BrushType::Stamp,
@@ -114,7 +104,6 @@ pub(crate) fn brush_type(engine: Engine) -> Option<BrushType> {
         Engine::Retouch => return None,
     })
 }
-
 pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
     let mut curves: CurveOverrides = pressure_curves(recipe).map(|(channel, points)| (BrushCurveKey::from_response_channel(channel), CurveChoice::Points(points))).collect();
     let rules: Vec<_> = rule_shapes(recipe).collect();
@@ -144,8 +133,7 @@ impl Look {
     }
 
     fn of(saved: SavedRecipe, recipe: &Recipe) -> Option<Self> {
-        let Compiled { mut brush, second } = recipe::compile(recipe, &picture_asset).ok()?;
-        if let Some((second, painted)) = recipe.second.as_ref().zip(second) { brush.second_brush = Some(second_tip(second, &painted.brush)); }
+        let Compiled { brush } = recipe::compile(recipe, &picture_asset).ok()?;
         Some(Self { saved, brush, curves: saved_curves(recipe) })
     }
 }

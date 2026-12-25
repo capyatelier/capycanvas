@@ -11071,7 +11071,7 @@ fn a_two_colour_wet_load_lays_its_second_colour_where_the_tip_image_says_and_tur
         r.prepare_asset(&id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
         let wet_mix = BrushWetMix { dilution: 0.0, pull: 1.0, attack: 1.0, charge: 1.0, mix_space: ColorMixSpace::LinearRgb, ..Default::default() };
         let mut brush = wet_test_brush(wet_mix, BrushAccumulation::Flow);
-        brush.second_color = enabled.then(|| TipSecondColor { strength: 1.0, tip: BrushTip::Mask(id) });
+        brush.second_color = enabled.then_some(TipSecondColor { strength: 1.0, tip: BrushTip::Mask(id) });
         brush.color_dynamics.secondary_color_rgba_linear = [0.0, 0.0, 1.0, 1.0];
         let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
         let mut dab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);

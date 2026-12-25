@@ -1,12 +1,12 @@
 use super::laws::{LAWS, Law};
 use super::needs::View;
 use super::table::{self, CURVES, Field, Setting, Value, contact, dry, grain, options, transport};
-use super::{ColorSpace, Curve, Effect, Engine, How, Input, Join, Mistake, Picture, PictureUse, Recipe, Response, Rule, Shape, TipOrder, Tool, When};
+use super::{ColorSpace, Curve, Effect, Engine, How, Input, Mistake, Picture, PictureUse, Recipe, Response, Rule, Shape, TipOrder, Tool, When};
 use crate::color::{RgbColor, RgbSpace};
 use crate::paper::{DOCUMENT_PAPER_ASSET, paper_asset_id};
 use crate::{
     AmplitudeLaw, AngleLaw, AssetId, BrushCombine, BrushCondition, BrushCurve, BrushExecution, BrushMapping, BrushRule, BrushRuleScale,
-    BrushSensor, BrushSnapshot, BrushTarget, BrushTip, BrushTipImage, BrushTipOrder, CompiledCurveSet, CountLaw, CurveEvaluator,
+    BrushSecond, BrushSensor, BrushSnapshot, BrushTarget, BrushTip, BrushTipImage, BrushTipOrder, CompiledCurveSet, CountLaw, CurveEvaluator,
     InputFilter, RuleCurve, TaperMode, TipSecondColor, valid_natural_knots,
 };
 use std::sync::Arc;
@@ -14,29 +14,31 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct Compiled {
     pub brush: BrushSnapshot,
-    pub second: Option<CompiledSecond>,
-}
-
-#[derive(Clone, Debug)]
-pub struct CompiledSecond {
-    pub brush: BrushSnapshot,
-    pub combine: Join,
-    pub strength: f32,
 }
 
 pub fn compile(recipe: &Recipe, picture: &dyn Fn(PictureUse, &str) -> Option<AssetId>) -> Result<Compiled, Vec<Mistake>> {
     let mut refused = Vec::new();
-    let brush = Compiler { view: View { recipe, part: &recipe.main }, place: "$.parts[0]", picture, refused: &mut refused }.brush();
-    let second = recipe.second.as_ref().map(|second| {
+    let mut brush = Compiler { view: View { recipe, part: &recipe.main }, place: "$.parts[0]", picture, refused: &mut refused }.brush();
+    if let Some(second) = &recipe.second {
+        let main_size = recipe.main.number("size");
         let mut part = second.part.clone();
-        let size = table::setting_on(part.engine, "size").expect("every brush type has a size");
-        let wanted = second.size_offset_px + second.size_ratio * recipe.main.number("size");
-        part.settings.insert(size.id, Value::Number(wanted.clamp(size.min, size.max)));
-        let mut brush = Compiler { view: View { recipe, part: &part }, place: "$.parts[1]", picture, refused: &mut refused }.brush();
-        brush.seed = key(&[&part.id]);
-        CompiledSecond { brush, combine: second.combine, strength: second.strength as f32 }
-    });
-    if refused.is_empty() { Ok(Compiled { brush, second }) } else { Err(refused) }
+        let diameter = BrushSecond::diameter_for(main_size, second.size_ratio, second.size_offset_px);
+        part.settings.insert("size", Value::Number(f64::from(diameter)));
+        let mut sub = Compiler { view: View { recipe, part: &part }, place: "$.parts[1]", picture, refused: &mut refused }.brush();
+        sub.seed = key(&[&part.id]);
+        brush.second_brush = Some(BrushSecond {
+            brush: Box::new(sub),
+            join: second.combine.as_brush_join(),
+            strength: second.strength as f32,
+            size_ratio: second.size_ratio,
+            size_offset: second.size_offset_px,
+            main_size: (f64::from(main_size as f32) != main_size).then_some(main_size),
+        });
+        if refused.is_empty() && let Err(error) = brush.validate() {
+            refused.push(Mistake::new("$.parts[1].settings", error.to_string()));
+        }
+    }
+    if refused.is_empty() { Ok(Compiled { brush }) } else { Err(refused) }
 }
 
 struct Compiler<'a> {
@@ -54,7 +56,12 @@ impl Compiler<'_> {
         let mut b = self.frame();
         (b.tip, b.tip_images) = self.tip();
         for setting in table::settings().filter_map(|s| s.on(part.engine)).filter(|s| self.view.applies(s)) {
-            put(&mut b, &setting, part.settings.get(setting.id).copied().unwrap_or(setting.default));
+            let value = if self.view.is_main() || setting.main_only.is_none() || setting.id == "size" {
+                part.settings.get(setting.id).copied().unwrap_or(setting.default)
+            } else {
+                setting.default
+            };
+            put(&mut b, &setting, value);
         }
         if part.engine == Engine::Watercolor && b.wet_mix.amount_of_paint == 0.0 { b.wet_mix.dilution = 1.0; }
         if part.engine == Engine::Procreate { self.procreate(&mut b); }
@@ -138,7 +145,7 @@ impl Compiler<'_> {
             let tip = self.picture(PictureUse::Tip, &color.image, "tip.second_color").map_or(BrushTip::AnalyticEllipse, BrushTip::Mask);
             b.second_color = Some(TipSecondColor { tip, strength: color.strength as f32 });
         }
-        if let Some(color) = self.view.recipe.second_color {
+        if self.view.is_main() && let Some(color) = self.view.recipe.second_color {
             let rgba = color.rgba.map(|v| v as f32);
             let linear = match color.space {
                 ColorSpace::SrgbLinear => RgbColor::from_linear(RgbSpace::Srgb, rgba).map(|_| rgba),
@@ -155,7 +162,7 @@ impl Compiler<'_> {
     fn procreate(&mut self, b: &mut BrushSnapshot) {
         let part = self.view.part;
         let mut mappings = Vec::new();
-        for setting in table::procreate_settings() {
+        for setting in table::procreate_settings().filter(|s| self.view.is_main() || s.main_only.is_none()) {
             let value = part.procreate.get(setting.id).copied().unwrap_or(setting.default);
             match (setting.field, value) {
                 (Field::Amount(target, sensor), Value::Number(v)) if v != 0.0 => mappings.push(amount_mapping(target, sensor, v as f32)),
@@ -163,7 +170,8 @@ impl Compiler<'_> {
             }
         }
         b.mappings = mappings.into();
-        let curves: Vec<_> = CURVES.iter().filter_map(|curve| Some((curve, part.curves.get(curve.id)?))).map(|(curve, points)| {
+        let is_main = self.view.is_main();
+        let curves: Vec<_> = CURVES.iter().filter(|curve| is_main || curve.main_only.is_none()).filter_map(|curve| Some((curve, part.curves.get(curve.id)?))).map(|(curve, points)| {
             let knots = in_32_bits(points);
             if !valid_natural_knots(&knots) { self.refuse(&format!("procreate.curves.{}", curve.id), "x must rise by at least 0.000001 in 32 bits"); }
             (curve.channel, knots)

@@ -164,8 +164,12 @@ fn the_second_brush_refuses_what_belongs_to_the_main_one() {
     pair["parts"][1]["combine"] = json!("linear_height");
     assert_eq!(mistakes(&pair), ["$.parts[1].combine: \"linear_height\" is not one of the words here"]);
     pair["parts"][1]["combine"] = json!("wash");
-    let second = opened(&pair.to_string()).second.unwrap();
+    let mut recipe = opened(&pair.to_string());
+    let second = recipe.second.as_ref().unwrap();
     assert_eq!((second.combine, second.strength), (Join::Wash, pair["parts"][1]["strength"].as_f64().unwrap_or(1.0)));
+    recipe.second.as_mut().unwrap().part.settings.insert("over_paint", table::Value::Number(0.5));
+    let compiled = compile(&recipe, &|_, name| Some(name.into())).unwrap().brush;
+    assert_eq!(compiled.second_brush.unwrap().brush.wet_mix.over_paint, 0.0);
 }
 
 #[test]
@@ -175,11 +179,18 @@ fn the_second_brush_takes_its_size_from_the_main_one() {
         pair.main.settings.insert("size", Value::Number(main));
         let second = pair.second.as_mut().unwrap();
         (second.size_ratio, second.size_offset_px) = (ratio, offset);
-        compile(&pair, &|_, name| Some(name.into())).unwrap().second.unwrap().brush.diameter
+        compile(&pair, &|_, name| Some(name.into())).unwrap().brush.second_brush.unwrap().brush.diameter
     };
     assert_eq!([size(20.0, 1.0, 0.0), size(20.0, 1.5, -4.0), size(20.0, 0.0, 7.0), size(20.0, 0.0, 0.0)], [20.0, 26.0, 7.0, 0.01]);
     assert_eq!([size(20000.0, 100.0, 0.0), size(327.6801, 100.0, -32768.0)], [32768.0, 0.01]);
     assert_eq!(size(327.7824, 100.0, -32768.0), 10.24);
+    pair.main.settings.insert("size", Value::Number(327.6801));
+    let second = pair.second.as_mut().unwrap();
+    (second.size_ratio, second.size_offset_px) = (100.0, -32768.0);
+    let mut compiled = compile(&pair, &|_, name| Some(name.into())).unwrap().brush;
+    assert_eq!(compiled.second_brush.as_ref().unwrap().resolved_brush(&compiled).diameter, 0.01);
+    compiled.diameter = 328.0;
+    assert_eq!(compiled.second_brush.as_ref().unwrap().resolved_brush(&compiled).diameter, 32.0);
 }
 
 #[test]
@@ -241,7 +252,7 @@ fn every_brush_that_can_be_read_can_be_painted() {
     for case in cases().filter(|case| case["state"] == "ok") {
         let recipe = opened(case["recipe"].as_str().unwrap());
         let painted = compile(&recipe, &|_, name| Some(name.into())).unwrap_or_else(|refused| panic!("{}: {refused:?}", case["title"]));
-        for brush in [Some(&painted.brush), painted.second.as_ref().map(|second| &second.brush)].into_iter().flatten() { brush.validate().unwrap(); }
+        painted.brush.validate().unwrap();
     }
     let missing = compile(&opened(&recipe_text("examples/pair")), &|_, _| None).unwrap_err();
     assert!(missing.iter().all(|mistake| mistake.why.ends_with("is missing")), "{missing:?}");
@@ -300,4 +311,23 @@ fn a_scatter_brush_says_how_its_colors_mix() {
     let compiled = compile(&opened(&brush("scatter").to_string()), &|_, _| None).unwrap();
     assert_eq!(compiled.brush.wet_mix.mix_space, crate::ColorMixSpace::Classic);
     assert_eq!(mistakes(&brush("dither")), ["$.parts[0].settings.color_mixing: `color_mixing` needs `filter_kind` other than `dither`"]);
+}
+
+#[test]
+fn the_four_hand_pair_fixtures_read_write_and_compile_cleanly() {
+    for (name, text) in [
+        ("ink", include_str!("../../../../layer-engine/tests/fixtures/ink.json")),
+        ("pastel", include_str!("../../../../layer-engine/tests/fixtures/pastel.json")),
+        ("dual-complete", include_str!("../../../../layer-engine/tests/fixtures/dual-complete.json")),
+        ("two-colors-and-second", include_str!("../../../../layer-engine/tests/fixtures/two-colors-and-second.json")),
+    ] {
+        let recipe = opened(text);
+        let written = write(&recipe);
+        assert_eq!(opened(&written), recipe, "{name}");
+        let compiled = compile(&recipe, &|_, image| Some(image.into())).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        compiled.brush.validate().unwrap();
+        let second = compiled.brush.second_brush.as_ref().expect(name);
+        assert!(second.join.is_active(), "{name}");
+        assert_ne!(second.brush.seed, compiled.brush.seed, "{name}");
+    }
 }

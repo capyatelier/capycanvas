@@ -225,3 +225,335 @@ fn the_sumi_recipe_lays_the_stamps_of_its_preset() {
         }
     }
 }
+
+const SECOND_REFERENCE: &str = include_str!("../../tests/fixtures/second-brush-values.jsonl");
+
+fn fixture_text(name: &str) -> &'static str {
+    match name {
+        "ink.json" => include_str!("../../tests/fixtures/ink.json"),
+        "pastel.json" => include_str!("../../tests/fixtures/pastel.json"),
+        "dual-complete.json" => include_str!("../../tests/fixtures/dual-complete.json"),
+        "two-colors-and-second.json" => include_str!("../../tests/fixtures/two-colors-and-second.json"),
+        other => panic!("unknown fixture {other}"),
+    }
+}
+
+fn compiled_fixture(name: &str) -> BrushSnapshot {
+    let recipe = match read(fixture_text(name).as_bytes()) {
+        Reading::Recipe(recipe) => *recipe,
+        other => panic!("{name}: {other:?}"),
+    };
+    compile(&recipe, &|_, id| Some(id.into())).unwrap_or_else(|e| panic!("{name}: {e:?}")).brush
+}
+
+fn angle_diff(a: f32, b: f32) -> f32 {
+    let mut d = (a - b).rem_euclid(std::f32::consts::TAU);
+    if d > std::f32::consts::PI { d -= std::f32::consts::TAU; }
+    d.abs()
+}
+
+fn grouped_dabs(brush: &BrushSnapshot, stroke_id: StrokeId, points: &[StrokePoint], group: usize) -> Vec<Dab> {
+    let mut generator = DabGenerator::new(RgbSpace::Srgb);
+    generator.reset_for_stroke(stroke_id, brush);
+    let mut dabs = Vec::new();
+    for chunk in points.chunks(group) {
+        for &pt in chunk {
+            generator.append(pt, brush, &mut dabs);
+        }
+        generator.drain_second(&mut dabs);
+    }
+    generator.finish(brush, &mut dabs);
+    generator.drain_second(&mut dabs);
+    dabs
+}
+
+fn crossing_stroke(low_first: bool) -> Vec<StrokePoint> {
+    (0..=48)
+        .map(|i| {
+            let t = i as f32 / 48.0;
+            let wave = if low_first {
+                if t < 0.3 { 0.25 + 0.1 * (t / 0.3) } else if t < 0.65 { 0.85 - 0.1 * ((t - 0.3) / 0.35) } else { 0.25 }
+            } else {
+                if t < 0.3 { 0.85 - 0.1 * (t / 0.3) } else if t < 0.65 { 0.25 + 0.1 * ((t - 0.3) / 0.35) } else { 0.85 }
+            };
+            let x = 24.0 + 720.0 * t;
+            let y = 160.0 + 48.0 * (t * std::f32::consts::PI * 2.0).sin();
+            let lean = 0.15 + 1.05 * t;
+            StrokePoint {
+                tilt: [lean * (t * 2.0).cos(), lean * (t * 2.0).sin()],
+                ..crate::test_support::point(x, y, wave, i * 8_000)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn second_brush_pairs_match_reference_evaluator_at_two_sizes() {
+    for (line, case) in SECOND_REFERENCE.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).enumerate() {
+        let name = case["fixture"].as_str().unwrap();
+        let scale = case["scale"].as_f64().unwrap() as f32;
+        let which = case["which"].as_str().unwrap();
+        let stroke_id = StrokeId(case["stroke_id"].as_u64().unwrap());
+        let mut main = compiled_fixture(name);
+        main.diameter *= scale;
+        let brush = if which == "main" { main } else { main.second_brush.as_ref().unwrap().resolved_brush(&main) };
+        assert!((brush.resolved_diameter() - number(&case["base_size"])).abs() <= 1e-4, "case {line} ({name} x{scale} {which}) base size");
+        let stroke_seed = mix_seed(brush.seed, stroke_id.0);
+        let mut stroke = DabGenerator { stroke_seed, ..Default::default() };
+        for (place, pen) in case["pens"].as_array().unwrap().iter().enumerate() {
+            let [pressure, tilt, twist, direction, speed, distance] = std::array::from_fn(|i| number(&pen["pen"][i]));
+            let point = StrokePoint { tilt: [tilt, 0.0], twist, ..crate::test_support::point(0.0, 0.0, pressure, 0) };
+            let point = DynamicPoint { speed, direction_turns: direction, stroke_distance: distance, ..stroke.characterize(point) };
+            let dab_index = pen["stamp"].as_u64().unwrap() as u32 - 1;
+            let base_variant = pen["variant"].as_u64().unwrap() as u32;
+            let copy_variant = pen["copy_variant"].as_u64().unwrap() as u32;
+            assert_eq!(base_variant, stamp_dab_seed(stroke_seed, dab_index, 0));
+            assert_eq!(copy_variant, stamp_dab_seed(stroke_seed, dab_index, 1));
+            let base_inputs = stroke.rule_inputs(point, &brush, base_variant, dab_index);
+            let fit_got: Vec<bool> = (0..brush.tip.assets().len())
+                .map(|i| brush.tip_images.get(i).is_none_or(|img| base_inputs.hold(&brush, &img.when)))
+                .collect();
+            let fit_want: Vec<bool> = pen["fitting"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
+            assert_eq!(fit_got, fit_want, "case {line} ({name} x{scale} {which}) pen {place} fitting");
+
+            let mut values = stroke.mapped_values(&base_inputs, &brush, None);
+            let laid_base = stroke.resolved(&mut Evaluation::default(), base_inputs, &brush, &values, None, None);
+            let gap_got = (tip_diameter(&brush, values.diameter) * laid_base.spacing + brush.path.spacing_offset_px).max(MIN_DAB_DISTANCE);
+            let gap_want = number(&pen["gap"]);
+            assert!((gap_got - gap_want).abs() <= 1e-3 * gap_want.abs().max(1.0), "case {line} ({name} x{scale} {which}) pen {place} gap: {gap_got} vs {gap_want}");
+
+            let copy_inputs = stroke.rule_inputs(point, &brush, copy_variant, dab_index);
+            if let Some(image) = pen["image"].as_u64().and_then(|image| brush.tip_images.get(image as usize)) {
+                copy_inputs.apply(&brush, &image.rules, &mut values, None);
+            }
+            let laid = stroke.resolved(&mut Evaluation::default(), RuleInputs { variant: base_variant, ..copy_inputs }, &brush, &values, None, None);
+            for (id, wanted) in case["ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).zip(pen["final"].as_array().unwrap()) {
+                let wanted = number(wanted);
+                let got = match id {
+                    "size" => tip_diameter(&brush, values.diameter),
+                    "aspect" => laid.roundness.recip(),
+                    "flow" => laid.dab.flow,
+                    "spacing" => laid.spacing,
+                    "dilution" => laid.dab.dilution,
+                    "angle" => values.rotation.to_degrees(),
+                    "count" => values.count.round().clamp(1.0, f32::from(layer_core::MAX_BRUSH_STAMP_COUNT)),
+                    "scatter_across" => (brush.path.jitter_across + values.scatter_across).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS),
+                    "shift_across" => values.shift[1].clamp(-layer_core::MAX_BRUSH_SHIFT_DIAMETERS, layer_core::MAX_BRUSH_SHIFT_DIAMETERS),
+                    other => panic!("unexpected target {other}"),
+                };
+                assert!((got - wanted).abs() <= 1e-4 * wanted.abs().max(1.0), "case {line} ({name} x{scale} {which}) pen {place} {id}: {got} vs {wanted}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dual_complete_and_two_colors_cross_every_condition_both_ways_at_two_sizes() {
+    let stroke_id = StrokeId(77);
+    for (name, second_offset) in [("dual-complete.json", 6.0_f64), ("two-colors-and-second.json", 0.0_f64)] {
+        for scale in [1.0_f32, 2.0_f32] {
+            let mut brush = compiled_fixture(name);
+            brush.diameter *= scale;
+            let main_base = brush.resolved_diameter();
+            let second_resolved = brush.second_brush.as_ref().unwrap().resolved_brush(&brush);
+            let second_base = second_resolved.resolved_diameter();
+            assert_eq!(second_base, (second_offset + 1.4 * f64::from(main_base)) as f32);
+            let main_seed = mix_seed(brush.seed, stroke_id.0);
+            let sec_seed = mix_seed(second_resolved.seed, stroke_id.0);
+            assert_ne!(main_seed, sec_seed);
+
+            for low_first in [true, false] {
+                let points = crossing_stroke(low_first);
+                let dabs = grouped_dabs(&brush, stroke_id, &points, points.len());
+                let main_dabs: Vec<_> = dabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+                let sec_dabs: Vec<_> = dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+                assert!(main_dabs.len() > 20 && sec_dabs.len() > 20, "{name} x{scale} low_first={low_first}");
+
+                for (idx, dab) in main_dabs.iter().enumerate() {
+                    let p = dab.contact[0];
+                    assert_eq!(dab.previous[3], 0.0, "{name} main stamp {idx} image");
+                    let want_size = main_base * (0.3 + 0.7 * p);
+                    assert!((dab.radii[0] * 2.0 - want_size).abs() <= 1e-3, "{name} main stamp {idx} size");
+                    let want_flow = 0.95 * (0.2 + 0.8 * p);
+                    assert!((dab.flow - want_flow).abs() <= 1e-4, "{name} main stamp {idx} flow");
+                    let variant = stamp_dab_seed(main_seed, idx as u32, 1);
+                    let want_angle = dab.previous_contact[2] + signed_unit(hash32(variant ^ 0x967a_889b)) * 0.02 * std::f32::consts::TAU;
+                    let got_angle = dab.rotation[1].atan2(dab.rotation[0]);
+                    assert!(angle_diff(got_angle, want_angle) <= 1e-4, "{name} main stamp {idx} angle: {got_angle} vs {want_angle}");
+                }
+
+                let mut cursor = 0usize;
+                let mut stamp_idx = 0u32;
+                let mut saw_low_only_0 = 0usize;
+                let mut saw_high_0 = 0usize;
+                let mut saw_high_1 = 0usize;
+                let mut saw_count_6 = 0usize;
+                let mut saw_count_3 = 0usize;
+                while cursor < sec_dabs.len() {
+                    let expected_copies = if stamp_idx < 3 { 6usize } else { 3usize };
+                    assert!(cursor + expected_copies <= sec_dabs.len(), "{name} second stamp {stamp_idx} short copies");
+                    if expected_copies == 6 { saw_count_6 += 1; } else { saw_count_3 += 1; }
+                    let p = sec_dabs[cursor].contact[0];
+                    let dist = sec_dabs[cursor].contact[2];
+                    for copy in 0..expected_copies {
+                        let dab = sec_dabs[cursor + copy];
+                        assert_eq!(dab.contact[0], p, "{name} second stamp {stamp_idx} copy {copy} pressure");
+                        assert_eq!(dab.contact[2], dist, "{name} second stamp {stamp_idx} copy {copy} distance");
+                        let want_size = second_base * (1.3 - 0.5 * p);
+                        assert!((dab.radii[0] * 2.0 - want_size).abs() <= 1e-3, "{name} second stamp {stamp_idx} size: {} vs {want_size}", dab.radii[0] * 2.0);
+                        let want_flow = 0.8 * p;
+                        assert!((dab.flow - want_flow).abs() <= 1e-4, "{name} second stamp {stamp_idx} flow");
+                        let variant = stamp_dab_seed(sec_seed, stamp_idx, copy as u32 + 1);
+                        let want_angle = signed_unit(hash32(variant ^ 0x967a_889b)) * std::f32::consts::TAU;
+                        let got_angle = dab.rotation[1].atan2(dab.rotation[0]);
+                        assert!(angle_diff(got_angle, want_angle) <= 1e-4, "{name} second stamp {stamp_idx} copy {copy} angle");
+                        let img = dab.previous[3] as u32;
+                        if p < 0.5 {
+                            assert_eq!(img, 0, "{name} second stamp {stamp_idx} p={p} must only pick speck-1");
+                            saw_low_only_0 += 1;
+                        } else {
+                            let want_img = hash32(variant ^ 0x5f37_59df) % 2;
+                            assert_eq!(img, want_img, "{name} second stamp {stamp_idx} p={p} random image");
+                            if img == 0 { saw_high_0 += 1; } else { saw_high_1 += 1; }
+                        }
+                    }
+                    cursor += expected_copies;
+                    stamp_idx += 1;
+                }
+                assert_eq!(saw_count_6, 3, "{name} x{scale} low_first={low_first} stamps 1..=3 count=6");
+                assert!(saw_count_3 >= 3, "{name} x{scale} low_first={low_first} stamps 4+ count=3");
+                assert!(saw_low_only_0 > 0 && saw_high_0 > 0 && saw_high_1 > 0, "{name} x{scale} low_first={low_first} must cross pressure 0.5 both ways");
+            }
+        }
+    }
+}
+
+#[test]
+fn ink_and_pastel_cross_every_condition_and_use_own_size_and_seed() {
+    let stroke_id = StrokeId(91);
+    for low_first in [true, false] {
+        let points = crossing_stroke(low_first);
+        for scale in [1.0_f32, 2.0_f32] {
+            let mut ink = compiled_fixture("ink.json");
+            ink.diameter *= scale;
+            let dabs = grouped_dabs(&ink, stroke_id, &points, points.len());
+            let main: Vec<_> = dabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+            let flick: Vec<_> = dabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+            assert_eq!(main[0].previous[3], 0.0, "ink reed stamp 2 prints split");
+            assert_eq!(main[1].previous[3], 0.0, "ink reed stamp 3 prints split");
+            assert!(main[2..].iter().all(|d| d.previous[3] == 1.0), "ink reed stamps 4+ print hairs");
+            assert_eq!([flick[0].previous[3], flick[1].previous[3]], [0.0, 0.0], "ink flick stamp 1 prints two landing copies");
+            assert!(flick[2..].iter().all(|d| d.previous[3] == 1.0 && d.contact[0] >= 0.5), "ink flick stamps 2+ only print drops at pressure >= 0.5");
+            assert!(flick.len() > 2, "ink flick must print drops on high-pressure half");
+
+            let mut pastel = compiled_fixture("pastel.json");
+            pastel.diameter *= scale;
+            let pdabs = grouped_dabs(&pastel, stroke_id, &points, points.len());
+            let chalk: Vec<_> = pdabs.iter().copied().filter(|d| !d.is_second_tip()).collect();
+            let salt: Vec<_> = pdabs.iter().copied().filter(|d| d.is_second_tip()).collect();
+            assert!(!chalk.is_empty() && !salt.is_empty());
+            for dab in &salt {
+                let p = dab.contact[0];
+                let base_w = 16.0 * (0.5 + 0.5 * p);
+                if dab.previous[3] == 1.0 {
+                    assert!(p >= 0.4, "pastel salt fine only prints at pressure >= 0.4");
+                    assert!((dab.radii[0] * 2.0 - base_w).abs() <= 1e-3, "pastel salt stays 16 px at main scale {scale}");
+                } else {
+                    assert!(dab.radii[0] * 2.0 >= base_w - 1e-3 && dab.radii[0] * 2.0 <= base_w * 2.0 + 1e-3, "pastel salt coarse bloom in [1, 2]x of 16 px");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn second_brush_64bit_size_formula_and_rule_multiplication() {
+    let recipe_json = json!({
+        "format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "Precise", "tool": "brush",
+        "parts": [
+            {"id": "main", "engine": "stamp", "settings": {"size": 327.6801, "spacing": 0.5}, "tip": {"shape": "round"}},
+            {"id": "sub", "engine": "stamp", "combine": "normal",
+                "settings": {"size_ratio": 100, "size_offset_px": -32768, "spacing": 0.5},
+                "tip": {"shape": "round"},
+                "rules": [{"id": "grow", "target": "size", "how": "multiply", "value": 1024}]}
+        ]
+    });
+    let brush = brush_of(&recipe_json);
+    let points = [
+        crate::test_support::point(20.0, 20.0, 1.0, 0),
+        crate::test_support::point(60.0, 20.0, 1.0, 20_000),
+    ];
+    let dabs = grouped_dabs(&brush, StrokeId(12), &points, 2);
+    let sec = dabs.iter().find(|d| d.is_second_tip()).expect("second dab");
+    assert!((sec.radii[0] * 2.0 - 10.24).abs() < 1e-4, "got {}", sec.radii[0] * 2.0);
+}
+
+#[test]
+fn second_brush_recipes_are_grouping_invariant_and_share_randoms_when_mirrored() {
+    let points = crossing_stroke(true);
+    let guide = layer_core::Ruler::new(
+        layer_core::authored::PortableId::random(),
+        layer_core::RulerGeometry::Symmetry {
+            center: Point { x: 400.0, y: 160.0 },
+            end: Point { x: 400.0, y: 0.0 },
+            mode: layer_core::SymmetryMode::Mirror,
+            sections: 2,
+        },
+    )
+    .geometry
+    .symmetry()
+    .unwrap();
+    for name in ["ink.json", "pastel.json", "dual-complete.json", "two-colors-and-second.json"] {
+        let brush = compiled_fixture(name);
+        let all = grouped_dabs(&brush, StrokeId(33), &points, points.len());
+        let by1 = grouped_dabs(&brush, StrokeId(33), &points, 1);
+        let by3 = grouped_dabs(&brush, StrokeId(33), &points, 3);
+        let split = |dabs: &[Dab]| -> (Vec<Dab>, Vec<Dab>) {
+            (dabs.iter().copied().filter(|d| !d.is_second_tip()).collect(),
+             dabs.iter().copied().filter(|d| d.is_second_tip()).collect())
+        };
+        let (all_m, all_s) = split(&all);
+        let (by1_m, by1_s) = split(&by1);
+        let (by3_m, by3_s) = split(&by3);
+        assert!(!all_m.is_empty() && !all_s.is_empty(), "{name}");
+        assert_eq!((&by1_m, &by1_s), (&all_m, &all_s), "{name}: 1-by-1 != all-at-once");
+        assert_eq!((&by3_m, &by3_s), (&all_m, &all_s), "{name}: 3-by-3 != all-at-once");
+
+        let mut style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        style.symmetry = Some(layer_render::DabSymmetry { guide, placed: false });
+        let mut placed = Vec::new();
+        crate::symmetry::place(&mut style, &all, &mut placed);
+        assert_eq!(placed.len(), all.len() * 2, "{name}");
+        for &[a, b] in placed.as_chunks::<2>().0 {
+            assert_eq!(a.is_second_tip(), b.is_second_tip(), "{name}");
+            assert_eq!(a.radii, b.radii, "{name} mirrored radii");
+            assert_eq!(a.flow, b.flow, "{name} mirrored flow");
+            assert_eq!(a.previous[3], b.previous[3], "{name} mirrored image");
+            assert!((a.center.x + b.center.x - 800.0).abs() < 1e-3 && (a.center.y - b.center.y).abs() < 1e-3, "{name} mirrored center");
+            assert!((a.rotation[0] + b.rotation[0]).abs() < 1e-4 && (a.rotation[1] - b.rotation[1]).abs() < 1e-4, "{name} mirrored angle");
+            assert_eq!(a.texture_sign[1], -b.texture_sign[1], "{name} mirrored flip");
+        }
+    }
+}
+
+#[test]
+fn stroke_color_for_includes_asymmetric_stroke_random_color_rules() {
+    let recipe_json = json!({
+        "format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "Hue", "tool": "brush",
+        "parts": [{"id": "main", "engine": "stamp", "settings": {"size": 24, "spacing": 0.5},
+            "tip": {"shape": "round"},
+            "rules": [{"id": "shift", "target": "hue_shift", "how": "add", "by": "stroke_random", "out": [0.1, 0.4]}]}]
+    });
+    let mut brush = brush_of(&recipe_json);
+    brush.color_rgba_linear = [0.7, 0.25, 0.15, 1.0];
+    let points = [
+        crate::test_support::point(20.0, 20.0, 0.8, 0),
+        crate::test_support::point(80.0, 20.0, 0.8, 16_000),
+    ];
+    for id in 1u64..=8 {
+        let dabs = grouped_dabs(&brush, StrokeId(id), &points, 2);
+        let main = dabs[0].color_rgba_linear;
+        let stroke_rgb = DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(id), &brush);
+        assert_eq!(stroke_rgb.map(f32::to_bits), [main[0], main[1], main[2]].map(f32::to_bits), "stroke {id}");
+    }
+}

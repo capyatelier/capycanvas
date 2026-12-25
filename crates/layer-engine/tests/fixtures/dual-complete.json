@@ -1,0 +1,142 @@
+{
+ "format": "capy.brush",
+ "version": 1,
+ "id": "a1000000000000000000000000000009",
+ "name": "Dual Dry Ink, complete",
+ "tool": "brush",
+ "parts": [
+  {
+   "id": "main",
+   "engine": "stamp",
+   "settings": {
+    "size": 70,
+    "flow": 0.95,
+    "spacing": 0.05,
+    "follow_direction": 1,
+    "rotation_jitter": 0.02,
+    "overlap": "glaze",
+    "grain_placement": "moving",
+    "grain_scale": 0.8,
+    "grain_depth": 0.7
+   },
+   "tip": {
+    "shape": "images",
+    "images": [
+     {
+      "id": "body",
+      "image": "b605fcb289bc4ad26fc3840172a389f08f0b3f5053f01e51ecbb2288056719c7"
+     }
+    ]
+   },
+   "texture": {
+    "images": [
+     {
+      "id": "texture",
+      "image": "96865678ac884eb01b3eb2bd522e2f9a64316c521589d285d37ec2083c59a7fb"
+     }
+    ]
+   },
+   "rules": [
+    {
+     "id": "press-size",
+     "target": "size",
+     "how": "multiply",
+     "by": "pressure",
+     "out": [
+      0.3,
+      1
+     ]
+    },
+    {
+     "id": "press-flow",
+     "target": "flow",
+     "how": "multiply",
+     "by": "pressure",
+     "out": [
+      0.2,
+      1
+     ]
+    }
+   ]
+  },
+  {
+   "id": "specks",
+   "engine": "stamp",
+   "combine": "multiply",
+   "settings": {
+    "size_ratio": 1.4,
+    "size_offset_px": 6,
+    "spacing": 0.35,
+    "count": 3,
+    "scatter_across": 0.8,
+    "rotation_jitter": 1,
+    "flow": 0.8,
+    "grain_scale": 2,
+    "grain_depth": 0.5
+   },
+   "tip": {
+    "shape": "images",
+    "order": "random",
+    "images": [
+     {
+      "id": "speck-1",
+      "image": "cbd8c34f3125b5ffdf61d88a29542450969f9c6c81113376c17893438cbfffc4"
+     },
+     {
+      "id": "speck-2",
+      "image": "304db51eef9cde3199ea831d74336fb5ad735048a3360962fed7d9f019d5a0df",
+      "when": {
+       "pressure": [
+        0.5,
+        null
+       ]
+      }
+     }
+    ]
+   },
+   "texture": {
+    "images": [
+     {
+      "id": "texture",
+      "image": "ffc8b5005873a5580bd022711c479637992f3e32505197e32bebe646e1c9b7c3"
+     }
+    ]
+   },
+   "rules": [
+    {
+     "id": "press-specks",
+     "target": "size",
+     "how": "multiply",
+     "by": "pressure",
+     "out": [
+      1.3,
+      0.8
+     ]
+    },
+    {
+     "id": "press-speck-flow",
+     "target": "flow",
+     "how": "multiply",
+     "by": "pressure",
+     "out": [
+      0,
+      1
+     ]
+    },
+    {
+     "id": "late",
+     "target": "count",
+     "how": "replace",
+     "value": 6,
+     "when": {
+      "stamp": [
+       1,
+       3
+      ]
+     }
+    }
+   ],
+   "strength": 0.8
+  }
+ ]
+}

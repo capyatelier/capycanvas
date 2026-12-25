@@ -190,11 +190,11 @@ fn a_second_brush_holds_every_value_a_second_tip_could_have() {
             let recipe = converted(&tools).unwrap().recipe;
             assert_eq!(recipe::read(write(&recipe).as_bytes()), Reading::Recipe(Box::new(recipe.clone())));
             let compiled = compile(&recipe, &picture_asset).unwrap();
-            let second = compiled.second.unwrap();
+            let second = compiled.brush.second_brush.unwrap();
             let shape = (second.brush.spacing, second.brush.aspect, second.brush.angle_radians, second.brush.shape.follow_direction, second.brush.shape.rotation_jitter);
             assert_eq!(shape, (brush.brush.spacing, brush.brush.aspect, brush.brush.angle_radians, brush.brush.shape.follow_direction, brush.brush.shape.rotation_jitter));
             let scatter = (second.brush.path.jitter_along, second.brush.path.jitter_across, second.brush.shape.count, second.brush.diameter);
-            assert_eq!(scatter, (brush.brush.path.jitter_along, brush.brush.path.jitter_across, brush.brush.shape.count, brush.size_ratio * compiled.brush.diameter));
+            assert_eq!(scatter, (brush.brush.path.jitter_along, brush.brush.path.jitter_across, brush.brush.shape.count, (brush.size_ratio * f64::from(compiled.brush.diameter)) as f32));
             assert_eq!((second.strength, second.brush.tip), (brush.strength, brush.brush.tip));
         }
     }

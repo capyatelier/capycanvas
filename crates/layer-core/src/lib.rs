@@ -620,8 +620,8 @@ impl SecondBrushJoin {
 }
 
 pub const MAX_SECOND_TIP_COUNT: u8 = 16;
-pub const MAX_SECOND_SIZE_RATIO: f32 = 1000.0;
-pub const MAX_SECOND_SIZE_OFFSET: f32 = 100_000.0;
+pub const MAX_SECOND_SIZE_RATIO: f64 = 100.0;
+pub const MAX_SECOND_SIZE_OFFSET: f64 = 32_768.0;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -659,8 +659,10 @@ pub struct BrushSecond {
     #[serde(deserialize_with = "deserialize_or_default")]
     pub join: SecondBrushJoin,
     pub strength: f32,
-    pub size_offset: f32,
-    pub size_ratio: f32,
+    pub size_offset: f64,
+    pub size_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_size: Option<f64>,
 }
 
 impl Default for BrushSecond {
@@ -681,6 +683,7 @@ impl Default for BrushSecond {
             strength: 1.0,
             size_offset: 0.0,
             size_ratio: 1.0,
+            main_size: None,
         }
     }
 }
@@ -692,6 +695,7 @@ impl BrushSecond {
             || !(0.0..=MAX_SECOND_SIZE_RATIO).contains(&self.size_ratio)
             || !self.size_offset.is_finite()
             || !(-MAX_SECOND_SIZE_OFFSET..=MAX_SECOND_SIZE_OFFSET).contains(&self.size_offset)
+            || self.main_size.is_some_and(|s| !s.is_finite() || !(0.01..=f64::from(MAX_BRUSH_DIAMETER)).contains(&s))
             || self.brush.second_brush.is_some()
             || self.brush.second_color.is_some()
             || (self.join.is_active() && !ordered && self.brush.rendering.wet_edge > 0.0)
@@ -701,9 +705,13 @@ impl BrushSecond {
         self.brush.validate()
     }
 
+    pub fn diameter_for(main_size: f64, ratio: f64, offset: f64) -> f32 {
+        (offset + ratio * main_size).clamp(0.01, f64::from(MAX_BRUSH_DIAMETER)) as f32
+    }
+
     pub fn resolved_diameter(&self, main_diameter: f32) -> f32 {
-        let raw = f64::from(self.size_offset) + f64::from(self.size_ratio) * f64::from(main_diameter);
-        raw.clamp(0.01, f64::from(MAX_BRUSH_DIAMETER)) as f32
+        let main = self.main_size.filter(|&saved| saved as f32 == main_diameter).unwrap_or(f64::from(main_diameter));
+        Self::diameter_for(main, self.size_ratio, self.size_offset)
     }
 
     pub fn resolved_brush(&self, main: &BrushSnapshot) -> BrushSnapshot {
@@ -722,6 +730,12 @@ impl BrushSecond {
         second.second_brush = None;
         second.second_color = None;
         second.stabilization = main.stabilization;
+        if let Some(main_opt) = main.options.as_deref() {
+            let opt = Arc::make_mut(second.options.get_or_insert_with(Default::default));
+            opt.motion = main_opt.motion;
+            opt.finger_pressure = main_opt.finger_pressure;
+        }
+        second.motion_kernels = main.motion_kernels.clone();
         second.color_rgba_linear = [0.0, 0.0, 0.0, 1.0];
         second.color_dynamics = BrushColorDynamics::default();
         second.rendering.blend_mode = BrushBlendMode::Normal;

@@ -1,0 +1,36 @@
+{
+  "format":"capy.brush", "version":1, "id":"a5700000000000000000000000000501",
+  "name":"Rain ink", "tool":"brush", "controls":["size","pull","dilution"],
+  "parts":[
+    {
+      "id":"reed", "engine":"stamp",
+      "settings":{"size":40,"spacing":0.125,"follow_direction":1,"flow":0.8,"pull":0.6,"charge":0.7,
+        "wet_edge":0.4,"grain_mode":"contact","grain_placement":"follows_stroke","grain_fill_gaps":1.4,
+        "grain_paper_tooth":0.25,"grain_start_at_stroke_start":true},
+      "tip":{"shape":"images","order":"once","images":[
+        {"id":"split","image":"3fb8582495e1a34fa9dfd4ec1f06b4d93025a8ffe058de75b10920f9b2eaaf60","when":{"stamp":[2,3]}},
+        {"id":"hairs","image":"fdb9fb27879d121c154e6f2047e80fe3fe87e699144f2bd0d04550ddb830b9df","when":{"stamp":[4,null]}}
+      ],"second_color":{"image":"82c12834701f20311aedcf78bb4ec4cf30180eeabc763fd83c21b20961e56a3d","strength":0.7}},
+      "texture":{"images":[{"id":"strands","image":"96865678ac884eb01b3eb2bd522e2f9a64316c521589d285d37ec2083c59a7fb"}]},
+      "rules":[
+        {"id":"press","target":"size","how":"multiply","by":"pressure","out":[0.2,1]},
+        {"id":"thin","target":"dilution","how":"replace","by":"distance","in":[0,5],"out":[0.25,1]},
+        {"id":"turn","target":"angle","how":"add","by":"stroke_random","out":[-6,6]}
+      ]
+    },
+    {
+      "id":"flick", "engine":"stamp", "combine":"normal", "strength":0.75,
+      "settings":{"size_ratio":0.5,"size_offset_px":4,"spacing":0.5,"scatter_across":0.6,"opacity":0.8,"count":2},
+      "tip":{"shape":"images","images":[
+        {"id":"landing","image":"ff2ce5ec0c160053a7f04bd979eea89e713a70cd15fde06bce24b746f3717411","when":{"stamp":[1,1]}},
+        {"id":"drops","image":"cbd8c34f3125b5ffdf61d88a29542450969f9c6c81113376c17893438cbfffc4","when":{"stamp":[2,null],"pressure":[0.5,null]},
+          "rules":[{"id":"drift","target":"shift_across","how":"add","by":"random","out":[-0.5,0.5]}]}
+      ]},
+      "rules":[
+        {"id":"press","target":"size","how":"multiply","by":"pressure","out":[0.5,1]},
+        {"id":"turn","target":"angle","how":"add","by":"stroke_random","out":[-80,80]},
+        {"id":"trail","target":"flow","how":"multiply","by":"distance","in":[0,12],"out":[1,0]}
+      ]
+    }
+  ]
+}

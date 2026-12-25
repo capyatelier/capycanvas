@@ -832,15 +832,28 @@ fn get_second_strength(brush: &BrushSnapshot) -> Option<f32> {
 }
 
 fn set_second_strength(brush: &mut BrushSnapshot, value: f32) -> bool {
-    if !(0.0..=1.0).contains(&value) {
+    if !(0.0..=1.0).contains(&value) || !brush.is_stamp() {
         return false;
     }
-    let Some(second) = second_brush(brush) else { return false };
-    second.strength = value;
     if let Some(color) = brush.second_color.as_mut() {
         color.strength = value;
+        if let Some(second) = brush.second_brush.as_mut() {
+            second.strength = value;
+        }
+        return true;
     }
-    true
+    second_brush(brush).map(|second| second.strength = value).is_some()
+}
+
+fn get_second_size(brush: &BrushSnapshot) -> Option<f32> {
+    brush.is_stamp().then(|| brush.second_brush.as_ref().map_or(1.0, |second| second.size_ratio as f32))
+}
+
+fn set_second_size(brush: &mut BrushSnapshot, value: f32) -> bool {
+    if !(0.05..=4.0).contains(&value) {
+        return false;
+    }
+    second_brush(brush).map(|second| second.size_ratio = f64::from(value)).is_some()
 }
 
 fn get_second_count(brush: &BrushSnapshot) -> Option<f32> {
@@ -2317,12 +2330,13 @@ const DEFINITIONS: &[Definition] = &[
         get_second_strength,
         set_second_strength,
     ).editor(),
-    Definition::field(
+    Definition::custom(
         "second_size",
         MessageId::BRUSH_SETTINGS_SECOND_TIP_SIZE,
         Some(MessageId::TOOL_SETTING_GROUP_TIP),
         || NumericControl { min: 0.05, soft_min: 0.05, max: 4.0, soft_max: 2.0, ..NumericControl::percent() },
-        |b| second_brush(b).map(|second| &mut second.size_ratio),
+        get_second_size,
+        set_second_size,
     ).editor(),
     Definition::field(
         "second_spacing",

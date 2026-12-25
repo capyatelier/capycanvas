@@ -15,7 +15,7 @@ mod update;
 mod write;
 
 pub use change::RecipeChange;
-pub use compile::{Compiled, CompiledSecond, compile};
+pub use compile::{Compiled, compile};
 pub use convert::{Converted, RuleShape, draw_curves, from_snapshot, pressure_curves, rule_shapes};
 pub use forgive::read_saved;
 pub use needs::asleep;
@@ -196,6 +196,41 @@ impl Join {
             Self::Difference => "Where both paint, they cancel each other.",
             Self::Divide => "Where the second brush is faint, the main one gets denser.",
             Self::Wash => "The second brush shows in faint paint and fades as the main one gets dense.",
+        }
+    }
+
+    pub(super) const fn as_brush_join(self) -> crate::SecondBrushJoin {
+        match self {
+            Self::Normal => crate::SecondBrushJoin::Normal,
+            Self::Multiply => crate::SecondBrushJoin::Multiply,
+            Self::Darken => crate::SecondBrushJoin::Darken,
+            Self::Lighten => crate::SecondBrushJoin::Lighten,
+            Self::LinearBurn => crate::SecondBrushJoin::LinearBurn,
+            Self::ColorBurn => crate::SecondBrushJoin::ColorBurn,
+            Self::ColorDodge => crate::SecondBrushJoin::ColorDodge,
+            Self::Overlay => crate::SecondBrushJoin::Overlay,
+            Self::HardMix => crate::SecondBrushJoin::HardMix,
+            Self::Difference => crate::SecondBrushJoin::Difference,
+            Self::Divide => crate::SecondBrushJoin::Divide,
+            Self::Wash => crate::SecondBrushJoin::Wash,
+        }
+    }
+
+    pub(super) const fn from_brush_join(join: crate::SecondBrushJoin) -> Option<Self> {
+        match join {
+            crate::SecondBrushJoin::Off => None,
+            crate::SecondBrushJoin::Normal => Some(Self::Normal),
+            crate::SecondBrushJoin::Multiply => Some(Self::Multiply),
+            crate::SecondBrushJoin::Darken => Some(Self::Darken),
+            crate::SecondBrushJoin::Lighten => Some(Self::Lighten),
+            crate::SecondBrushJoin::LinearBurn => Some(Self::LinearBurn),
+            crate::SecondBrushJoin::ColorBurn => Some(Self::ColorBurn),
+            crate::SecondBrushJoin::ColorDodge => Some(Self::ColorDodge),
+            crate::SecondBrushJoin::Overlay => Some(Self::Overlay),
+            crate::SecondBrushJoin::HardMix => Some(Self::HardMix),
+            crate::SecondBrushJoin::Difference => Some(Self::Difference),
+            crate::SecondBrushJoin::Divide => Some(Self::Divide),
+            crate::SecondBrushJoin::Wash => Some(Self::Wash),
         }
     }
 }

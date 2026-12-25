@@ -507,7 +507,8 @@ impl DabGenerator {
         self.second = brush.active_second_brush().map(|second| {
             let resolved = second.resolved_brush(brush);
             let mut generator = Box::new(Self::new(self.space));
-            generator.reset_for_stroke_part(stroke_id, &resolved, ctx, SECOND_TIP_SEED);
+            let salt = if resolved.seed == brush.seed { SECOND_TIP_SEED } else { 0 };
+            generator.reset_for_stroke_part(stroke_id, &resolved, ctx, salt);
             Box::new(SecondGenerator {
                 brush: resolved,
                 join: second.join,
@@ -3229,30 +3230,42 @@ fn stroke_color_from_seed(space: RgbSpace, stroke_seed: u32, brush: &BrushSnapsh
     stroke_only.color_dynamics.stamp_saturation_jitter = 0.0;
     stroke_only.color_dynamics.stamp_lightness_jitter = 0.0;
     stroke_only.color_dynamics.stamp_secondary_jitter = 0.0;
+    let color_rules: Vec<_> = brush.mappings.iter().filter(|m| {
+        matches!(m.target, BrushTarget::Hue | BrushTarget::Saturation | BrushTarget::Lightness | BrushTarget::SecondaryColor)
+            && m.when().is_empty()
+            && m.scale().is_none()
+            && (m.output_scale == 0.0 || m.sensor == BrushSensor::StrokeRandom)
+    }).cloned().collect();
     stroke_only.mappings = Arc::from([]);
     if let Some(opts) = stroke_only.options.as_deref().filter(|o| o.darkness_jitter[0] != 0.0) {
         let mut o = opts.clone();
         o.darkness_jitter[0] = 0.0;
         stroke_only.options = Some(Arc::new(o));
     }
+    let zero = DynamicPoint {
+        point: StrokePoint {
+            position: Point::default(),
+            pressure: 0.0,
+            tilt: [0.0; 2],
+            twist: 0.0,
+            elapsed_micros: 0,
+        },
+        response_lanes: [0.0; 5],
+        speed: 0.0,
+        direction_turns: 0.0,
+        direction_unwrapped: 0.0,
+        stroke_distance: 0.0,
+    };
     let rgba = if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
-        let zero = DynamicPoint {
-            point: StrokePoint {
-                position: Point::default(),
-                pressure: 0.0,
-                tilt: [0.0; 2],
-                twist: 0.0,
-                elapsed_micros: 0,
-            },
-            response_lanes: [0.0; 5],
-            speed: 0.0,
-            direction_turns: 0.0,
-            direction_unwrapped: 0.0,
-            stroke_distance: 0.0,
-        };
         resolve_one_sided_color(space, &stroke_only, zero, false, 1.0, 0, stroke_seed)
     } else {
-        resolve_color(space, brush.color_rgba_linear, &Registers::default(), 1.0, &stroke_only, 0, stroke_seed)
+        let mut values = Registers::default();
+        if !color_rules.is_empty() {
+            let stroke = DabGenerator { stroke_seed, ..DabGenerator::new(space) };
+            let inputs = stroke.rule_inputs(zero, brush, 0, 0);
+            inputs.apply(brush, &color_rules, &mut values, None);
+        }
+        resolve_color(space, brush.color_rgba_linear, &values, 1.0, &stroke_only, 0, stroke_seed)
     };
     [rgba[0], rgba[1], rgba[2]]
 }
@@ -5795,6 +5808,7 @@ mod tests {
                 strength: 1.0,
                 size_ratio: 1.0,
                 size_offset: 0.0,
+                main_size: None,
             });
             let stroke = layer_core::Stroke::new(
                 StrokeId(201),
@@ -5831,7 +5845,7 @@ mod tests {
         sec_inner.second_brush = None;
         sec_inner.second_color = None;
 
-        for (ratio, offset, d40, d80) in [(0.5, 4.0, 24.0, 44.0), (0.0, 16.0, 16.0, 16.0)] {
+        for (ratio, offset, d40, d80) in [(0.5_f64, 4.0_f64, 24.0_f32, 44.0_f32), (0.0, 16.0, 16.0, 16.0)] {
             let mut b40 = base.clone();
             b40.diameter = 40.0;
             b40.second_brush = Some(layer_core::BrushSecond {
@@ -5840,6 +5854,7 @@ mod tests {
                 strength: 1.0,
                 size_ratio: ratio,
                 size_offset: offset,
+                main_size: None,
             });
             let mut b80 = b40.clone();
             b80.diameter = 80.0;
@@ -5861,6 +5876,7 @@ mod tests {
                 strength: 1.0,
                 size_ratio: 0.0,
                 size_offset: 16.0,
+                main_size: None,
             });
             let mut generator = DabGenerator::new(RgbSpace::Srgb);
             generator.reset_for_stroke(StrokeId(202), &brush);
