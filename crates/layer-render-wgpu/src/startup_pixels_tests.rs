@@ -17,7 +17,7 @@ fn staged_startup_matches_eager_pixels_and_waits_for_catalog() {
         center: layer_core::Point { x: 32., y: 32. },
         radii: [16.; 2],
         rotation: [1., 0.],
-        motion: [0.; 2],
+        dilution: 0.0, motion: [0.; 2],
         color_rgba_linear: [0.8, 0.1, 0.3, 1.],
         flow: 1.,
         hardness: 1.,

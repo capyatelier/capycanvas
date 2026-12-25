@@ -200,7 +200,7 @@ fn off_centre_ink_paints_the_same_pixels_wet_erasing_masked_and_with_a_second_ti
     let full = crate::test_support::view(EXTENT);
     let half = layer_render::ViewState { width_px: EXTENT[0] / 2, height_px: EXTENT[1] / 2, document_to_surface: [0.5, 0.0, 0.0, 0.5, 0.0, 0.0] };
     for (label, style, target) in cases {
-        let dabs = scattered(36, style.second_tip.is_some());
+        let dabs: Vec<_> = scattered(36, style.second_tip.is_some()).into_iter().map(|dab| Dab { dilution: style.wet_mix.dilution, ..dab }).collect();
         let frames: Vec<&[Dab]> = dabs.chunks(9).collect();
         for view in [full, half] {
             let [ink, whole] = canvas.assert_ink_matches_whole_square(target, &style, &frames, view, &label);

@@ -56,7 +56,7 @@ fn add_tilt_mappings(mut brush: BrushSnapshot) -> BrushSnapshot {
         input_max: 1.0,
         output_scale: -0.45,
         output_bias: 1.0,
-        curve: BrushCurve::LINEAR,
+        curve: BrushCurve::LINEAR, rule: None,
     });
     mappings.push(BrushMapping {
         sensor: BrushSensor::TiltMagnitude,
@@ -66,7 +66,7 @@ fn add_tilt_mappings(mut brush: BrushSnapshot) -> BrushSnapshot {
         input_max: 1.0,
         output_scale: 0.45,
         output_bias: 0.0,
-        curve: BrushCurve::LINEAR,
+        curve: BrushCurve::LINEAR, rule: None,
     });
     brush.mappings = mappings.into();
     brush
@@ -177,7 +177,7 @@ fn speed_shaped_ends_render_taper_with_and_without_tilt() {
         let wet_long = render_stroke(extent, &wet, &generate_dabs(&wet, dwell_dot_stroke(280.0, 80.0, tilt, 1_800_000)));
         assert_eq!(wet_brief, wet_long, "tilt={tilt:?}: a WetInk dot is the same size however long the pen rests");
 
-        wet.mappings = wet.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
+        wet.mappings = wet.mappings.iter().filter(|m| m.sensor != layer_core::BrushSensor::Speed).cloned().collect();
         let wet_flick = render_stroke(extent, &wet, &generate_dabs(&wet, flick_stroke(80.0, tilt)));
         let wet_stop = render_stroke(extent, &wet, &generate_dabs(&wet, stop_then_lift_stroke(80.0, tilt)));
         assert_eq!(wet_flick, wet_stop, "tilt={tilt:?}: WetInk without a Speed mapping renders identically on flick vs stop-then-lift");
@@ -195,13 +195,13 @@ fn a_press_at_a_pending_endpoint_keeps_the_approach_at_its_own_flow() {
         input_max: 1.0,
         output_scale: 1.0,
         output_bias: 0.0,
-        curve: BrushCurve::LINEAR,
+        curve: BrushCurve::LINEAR, rule: None,
     };
     let mut flow_only = layer_core::default_brush(DefaultBrushPreset::Fude);
     flow_only.diameter = 64.0;
     flow_only.stabilization.strength = 0.0;
     flow_only.taper.mode = TaperMode::Off;
-    flow_only.mappings = vec![flow].into();
+    flow_only.mappings = vec![flow.clone()].into();
     let mut sized = flow_only.clone();
     sized.mappings = vec![BrushMapping::pressure_size(), flow].into();
 
@@ -252,7 +252,7 @@ fn a_stationary_move_before_a_press_keeps_the_approach_at_its_own_flow() {
         input_max: 1.0,
         output_scale: 0.75,
         output_bias: 0.25,
-        curve: BrushCurve::LINEAR,
+        curve: BrushCurve::LINEAR, rule: None,
     }]
     .into();
 

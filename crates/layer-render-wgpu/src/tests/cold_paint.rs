@@ -501,6 +501,7 @@ fn cold_native_neighborhood_brushes_keep_prediction_and_terminal_backing() {
         dab.radii = [14., 10.];
         dab.motion = [13.25, -24.5];
         dab.material = [0., 0.8, 0.9, 0.7];
+        dab.dilution = style.wet_mix.dilution;
         let mut batch = DabBatch {
             stroke_end: false,
             ..crate::test_support::dab_batch(

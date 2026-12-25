@@ -120,7 +120,7 @@ fn pen_dynamics_amounts_edit_the_brush_mappings_and_reset_with_their_setting() {
     s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.5 }).unwrap();
     let size = row(&s, "size");
     assert!(size.changed && size.setting.details.dynamics[0].changed && (size.setting.details.dynamics[0].setting.value - 0.5).abs() < 1e-6);
-    let mapping = s.engine.configured_brush().mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter).copied().unwrap();
+    let mapping = s.engine.configured_brush().mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter).cloned().unwrap();
     assert!((mapping.output_bias - 0.5).abs() < 1e-6 && (mapping.output_scale - 0.5).abs() < 1e-6);
 
     s.dispatch(UiAction::SetToolSetting { id: "spacing@tilt".into(), value: 0.4 }).unwrap();
@@ -926,21 +926,21 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
     assert!(s.engine.configured_brush().path.fade_steps > 0, "adding Fade initializes fade_steps");
     let hue_mapping = s.engine.configured_brush().mappings.iter()
         .find(|m| m.target == layer_core::BrushTarget::Hue && m.sensor == layer_core::BrushSensor::FadeSteps)
-        .copied().expect("additive hue mapping");
+        .cloned().expect("additive hue mapping");
     assert_eq!(hue_mapping.combine, layer_core::BrushCombine::Add);
     assert!((hue_mapping.output_scale - 0.5).abs() < 1e-5);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenAmount { setting: "stamp_hue_jitter".into(), input: PenInput::Fade, amount: 0.8 } }).unwrap();
     let hue_mapping = s.engine.configured_brush().mappings.iter()
         .find(|m| m.target == layer_core::BrushTarget::Hue && m.sensor == layer_core::BrushSensor::FadeSteps)
-        .copied().unwrap();
+        .cloned().unwrap();
     assert!((hue_mapping.output_scale - 0.8).abs() < 1e-5);
 
     let custom_curve = vec![[0.0, 0.0], [0.5, 0.9], [1.0, 1.0]];
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenCurve { key: PenInput::Pressure.into(), points: custom_curve.clone() } }).unwrap();
     let pressure_mapping = s.engine.configured_brush().mappings.iter()
         .find(|m| m.sensor == layer_core::BrushSensor::Pressure)
-        .copied().unwrap();
+        .cloned().unwrap();
     assert!(pressure_mapping.curve.sample(0.5) > 0.8, "compiled curve shapes BrushMapping: {}", pressure_mapping.curve.sample(0.5));
     let pen_pressure = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
     assert!(pen_pressure.curve_changed && pen_pressure.curve.modified && pen_pressure.curve.points == custom_curve);
@@ -964,7 +964,7 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
     restored.restore_editing(saved).unwrap();
     restored.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
     let restored_mapping = restored.engine.configured_brush().mappings.iter()
-        .find(|m| m.sensor == layer_core::BrushSensor::Pressure).copied().unwrap();
+        .find(|m| m.sensor == layer_core::BrushSensor::Pressure).cloned().unwrap();
     assert!(restored_mapping.curve.sample(0.5) > 0.7);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::RemovePenBinding { setting: "stamp_hue_jitter".into(), input: PenInput::Fade } }).unwrap();

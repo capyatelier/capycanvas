@@ -6200,8 +6200,39 @@ impl WgpuRasterizer {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct DabLanes {
+    center: layer_core::Point,
+    radii: [f32; 2],
+    rotation: [f32; 2],
+    motion: [f32; 2],
+    color_rgba_linear: [f32; 4],
+    flow: f32,
+    hardness: f32,
+    texture_sign: [f32; 2],
+    material: [f32; 4],
+    previous: [f32; 4],
+    contact: [f32; 4],
+    previous_contact: [f32; 4],
+}
+
+impl From<Dab> for DabLanes {
+    fn from(dab: Dab) -> Self {
+        let Dab { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact, dilution: _ } = dab;
+        Self { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact }
+    }
+}
+
+impl DabLanes {
+    fn dab(self) -> Dab {
+        let Self { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact } = self;
+        Dab { center, radii, rotation, motion, color_rgba_linear, flow, hardness, texture_sign, material, previous, contact, previous_contact, dilution: 0. }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct DabGpu {
-    dab: Dab,
+    dab: DabLanes,
     // Rows of the midpoint nib metric. These depend on the contact, not pixels.
     metric: [f32; 4],
     // Family-specific contact geometry and pigment-film bounds.
@@ -6219,7 +6250,7 @@ fn midpoint_contact(mut dab:Dab)->Dab {
 
 impl DabGpu {
     const ZERO: Self = Self {
-        dab: Dab {
+        dab: DabLanes {
             center: layer_core::Point { x: 0., y: 0. },
             radii: [0.; 2],
             rotation: [0.; 2],
@@ -6244,7 +6275,7 @@ impl From<Dab> for DabGpu {
         let axes=shape.radii;
         let rotation=shape.rotation;
         let travel = dab.motion[0].hypot(dab.motion[1]);
-        Self { dab, metric: [rotation[0] / axes[0], rotation[1] / axes[0],
+        Self { dab: dab.into(), metric: [rotation[0] / axes[0], rotation[1] / axes[0],
             -rotation[1] / axes[1], rotation[0] / axes[1]],
             invariants: [travel, dab.hardness.powi(12), 1., 0.] }
     }
@@ -7122,6 +7153,7 @@ mod tests {
     mod blenders;
     mod brush_blending;
     mod speed_ends;
+    mod tip_images;
     pub(crate) mod image_windows;
     mod pass_through;
     mod live_windows;
@@ -7155,7 +7187,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             },
             radii: [20.0, 20.0],
             rotation: [1.0, 0.0],
-            motion: [0.0, 0.0],
+            dilution: 0.0, motion: [0.0, 0.0],
             color_rgba_linear: color,
             flow,
             hardness: 1.0,

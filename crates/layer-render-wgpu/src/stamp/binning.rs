@@ -188,7 +188,7 @@ pub(crate) struct WetDabFactors {
 
 pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32, steps: f32) -> WetDabFactors {
     let wm = style.wet_mix;
-    let dil = wm.dilution.clamp(0.0, 1.0);
+    let dil = dab.dilution.clamp(0.0, 1.0);
     let atk = wm.attack.clamp(0.0, 1.0);
     let load = dab.material[2].clamp(0.0, 1.0);
     let pull = dab.material[1].clamp(0.0, 1.0);

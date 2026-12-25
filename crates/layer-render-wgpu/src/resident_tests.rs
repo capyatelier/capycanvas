@@ -343,7 +343,7 @@ fn preview_expected_and_producer_share_write_once_captured_contact_inputs() {
     let mut artwork=layer_core::Artwork::new([256;2]).unwrap();let (_,target)=crate::test_support::add_paint(&mut artwork,"Paint",[256;2]);let document=layer_core::Document::from_artwork(artwork).unwrap();
     let style=DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),layer_core::StrokeTool::Brush);
     let mut batch=crate::test_support::dab_batch(target,style,layer_core::Rect::from_extent([64;2]));batch.kind=DabBatchKind::Preview;
-    let dab=Dab {center:layer_core::Point {x:32.,y:32.},radii:[8.;2],rotation:[1.,0.],motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
+    let dab=Dab {center:layer_core::Point {x:32.,y:32.},radii:[8.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
     let packet=layer_render::FramePacket {dab_batches:&[batch],dabs:&[dab],..crate::test_support::packet(document.scene(),[256;2])};
     let declaration=Arc::new(PreviewDeclaration::from_scene(packet,Default::default(),Default::default(),PreviewQuality::default(),None,None).unwrap().unwrap());
     assert!(matches!(declaration.version(target,RasterPlane::Color,[0;2],PreviewStage::Final),Err(crate::GpuRasterError::NotReady|crate::GpuRasterError::Waiting(_))));

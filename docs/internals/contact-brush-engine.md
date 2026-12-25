@@ -341,7 +341,7 @@ starting paint and stores its result separately. Full-opacity Flow strokes need
 no starting-paint copy or coverage state.
 
 The compact contact payload carries pressure and three relief coefficients in the
-existing contact lanes. Shared dabs remain 128 bytes; renderer records remain
+existing contact lanes. Shared dabs are 132 bytes; renderer records remain
 160 bytes and style records 288 bytes. Relief evaluation adds no texture or
 per-pixel state; the readonly pass boundary does not wait on the CPU.
 Pointy's relief offset uses reserved style and contact lanes. Its integral clips

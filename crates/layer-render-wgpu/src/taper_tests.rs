@@ -431,7 +431,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 1.,
             output_scale: 0.,
             output_bias: 1.,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
         BrushMapping {
             sensor: BrushSensor::Speed,
@@ -441,7 +441,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 85.,
             output_scale: -0.16,
             output_bias: 1.16,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
     ]);
     let mut marker_130_grouped = marker_130.clone();
@@ -465,7 +465,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 1.,
             output_scale: 0.965,
             output_bias: 0.035,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
         BrushMapping {
             sensor: BrushSensor::Speed,
@@ -475,7 +475,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 600.,
             output_scale: -0.42,
             output_bias: 1.,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
     ]);
 
@@ -502,7 +502,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 1.,
             output_scale: 0.94,
             output_bias: 0.06,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
         BrushMapping {
             sensor: BrushSensor::Speed,
@@ -512,7 +512,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 680.,
             output_scale: -0.35,
             output_bias: 1.,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
         BrushMapping {
             sensor: BrushSensor::TiltMagnitude,
@@ -522,7 +522,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 1.,
             output_scale: 0.52,
             output_bias: 1.,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
         BrushMapping {
             sensor: BrushSensor::StrokeDistance,
@@ -532,7 +532,7 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
             input_max: 720.,
             output_scale: -0.33,
             output_bias: 1.,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         },
     ]);
 

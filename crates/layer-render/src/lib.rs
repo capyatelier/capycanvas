@@ -205,6 +205,7 @@ pub struct Dab {
     /// The preceding contact's sensor values, or dry completion's two directions.
     /// Ink with strands carries its incoming travel direction in place of tilt and seed.
     pub previous_contact: [f32; 4],
+    pub dilution: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +279,7 @@ impl Dab {
             previous: [0., 0., 0., layer as f32],
             contact: [0., 0., distance, 0.],
             previous_contact: [0.; 4],
+            dilution: 0.,
         }
     }
 
@@ -548,7 +550,11 @@ impl DabStyle {
             grain: brush.grain.clone(),
             paper: None,
             rendering: layer_core::BrushRendering { alpha_threshold: brush.strength_scaled_cutoff(), ..brush.rendering },
-            wet_mix: brush.wet_mix,
+            wet_mix: layer_core::BrushWetMix {
+                charge: brush.target_range(layer_core::BrushTarget::Deposit).1.clamp(0.0, 1.0),
+                dilution: brush.target_range(layer_core::BrushTarget::Dilution).0.clamp(0.0, 1.0),
+                ..brush.wet_mix
+            },
             transport: brush.transport.clone(),
             deform: brush.deform,
             blender: brush.blender,
@@ -571,7 +577,7 @@ impl DabStyle {
                 .unwrap_or(layer_core::BrushBlendMode::Multiply),
             gamma_blend: brush.options.as_deref().is_some_and(|o| o.gamma_blend),
             native_grain: brush.supports_native_stamp_grain(),
-            grain_ceiling_mapped: brush.mappings.iter().any(|m| m.target == layer_core::BrushTarget::GrainInteriorStreaks),
+            grain_ceiling_mapped: brush.changes(layer_core::BrushTarget::GrainInteriorStreaks),
             symmetry: None,
         }
     }
@@ -766,6 +772,7 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
                         std::array::from_fn(|i| lerp(prev.color_rgba_linear[i], dab.color_rgba_linear[i]));
                     interp.flow = scale_f(lerp(prev.flow, dab.flow));
                     interp.hardness = lerp(prev.hardness, dab.hardness);
+                    interp.dilution = lerp(prev.dilution, dab.dilution);
                     interp.material = std::array::from_fn(|i| lerp(prev.material[i], dab.material[i]));
                     interp.contact = std::array::from_fn(|i| lerp(prev.contact[i], dab.contact[i]));
                     if interp_grain_frame {
@@ -908,7 +915,7 @@ pub fn stamp_depth_style(style: &DabStyle) -> DabStyle {
 
 pub fn stamp_depth_dab(style: &DabStyle, dab: &Dab, is_mask: bool) -> Option<Dab> {
     let dab = stamp_hairline(*dab, style, 0);
-    let paint_left = if is_mask || !style.stamp_wet_mix() { 1.0 } else { (dab.material[2] / style.wet_mix.charge).clamp(1e-6, 1.0) };
+    let paint_left = if is_mask || !style.stamp_wet_mix() { 1.0 } else { (dab.material[2] / style.wet_mix.charge.max(f32::MIN_POSITIVE)).clamp(1e-6, 1.0) };
     (!dab.is_second_tip() && stamp_dab_is_fed(style.rendering.accumulation, &dab)).then(|| Dab {
         color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
         flow: paint_left.powf(2.0 / 3.0),
@@ -2798,7 +2805,7 @@ mod tests {
 
     #[test]
     fn brush_contact_layout_includes_swept_pose_and_sensor_values() {
-        assert_eq!(std::mem::size_of::<Dab>(), 128);
+        assert_eq!(std::mem::size_of::<Dab>(), 132);
         assert_eq!(std::mem::align_of::<Dab>(), 4);
         assert_eq!(std::mem::offset_of!(Dab, previous), 80);
         assert_eq!(std::mem::offset_of!(Dab, contact), 96);

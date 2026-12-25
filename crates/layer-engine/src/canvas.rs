@@ -9081,7 +9081,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.5,
                 output_bias: 0.0,
-                curve: layer_core::BrushCurve::LINEAR,
+                curve: layer_core::BrushCurve::LINEAR, rule: None,
             }]);
             let mut options = layer_core::BrushOptions::default();
             options.tilt_gates.insert(
@@ -9480,7 +9480,7 @@ mod tests {
                                 input_max: 1.,
                                 output_scale: 0.2,
                                 output_bias: 0.1,
-                                curve: BrushCurve::LINEAR,
+                                curve: BrushCurve::LINEAR, rule: None,
                             }]
                             .into(),
                             ..Default::default()
@@ -14078,7 +14078,7 @@ mod tests {
                 },
                 radii: [1.0, 1.0],
                 rotation: [1.0, 0.0],
-                motion: [1.0, 0.0],
+                dilution: 0.0, motion: [1.0, 0.0],
                 color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
                 flow: 1.0,
                 hardness: 1.0,
@@ -15594,7 +15594,7 @@ mod tests {
             center: Point { x: 210.0, y: 100.0 },
             radii: [3.0, 3.0],
             rotation: [1.0, 0.0],
-            motion: [0.0; 2],
+            dilution: 0.0, motion: [0.0; 2],
             color_rgba_linear: [1.0, 0.0, 0.0, 1.0],
             flow: 1.0,
             hardness: 1.0,
@@ -15862,7 +15862,7 @@ mod tests {
             center: Point { x: 64.0, y: 64.0 },
             radii: [8.0, 8.0],
             rotation: [1.0, 0.0],
-            motion: [0.0; 2],
+            dilution: 0.0, motion: [0.0; 2],
             color_rgba_linear: [1.0, 0.0, 0.0, 1.0],
             flow: 1.0,
             hardness: 1.0,
@@ -16129,7 +16129,7 @@ mod tests {
         plain.stabilization.strength = 0.5;
         plain.stabilization.pressure_smoothing = 0.5;
         let mut speed_sized = plain.clone();
-        speed_sized.mappings = plain.mappings.iter().copied().chain([layer_core::BrushMapping {
+        speed_sized.mappings = plain.mappings.iter().cloned().chain([layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::Speed,
             target: layer_core::BrushTarget::Diameter,
             combine: layer_core::BrushCombine::Multiply,
@@ -16137,7 +16137,7 @@ mod tests {
             input_max: 500.,
             output_scale: -0.4,
             output_bias: 1.,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         }]).collect();
         let draw = |brush: &BrushSnapshot, flags: SampleFlags| {
             let (mut producer, mut engine) = engine("Exact line", 512, 256);
@@ -16841,7 +16841,7 @@ mod tests {
             center: Point { x: 270.0, y: 64.0 },
             radii: [4.0, 4.0],
             rotation: [1.0, 0.0],
-            motion: [40.0, 0.0],
+            dilution: 0.0, motion: [40.0, 0.0],
             color_rgba_linear: [1.0, 0.0, 0.0, 1.0],
             flow: 1.0,
             hardness: 1.0,
@@ -17709,7 +17709,7 @@ mod tests {
             input_max: 0.8,
             output_scale: 0.96,
             output_bias: 0.04,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         }]);
         eng.set_brush(brush.clone()).unwrap();
         eng.set_live_contact(Some(crate::LiveContactMetadata {

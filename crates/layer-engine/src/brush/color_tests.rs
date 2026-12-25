@@ -24,7 +24,7 @@ fn adjusted_brush(space: RgbSpace, rgb: [f64; 3], delta: [f32; 3]) -> BrushSnaps
             input_max: 1.,
             output_scale: 0.,
             output_bias,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         })
         .collect(),
         ..Default::default()
@@ -143,7 +143,7 @@ fn color_dynamics_identity_preserves_all_integer16_codes_and_secondary_endpoints
                 -v,
                 [0., 1. / 65535., 0.37, 1.][code as usize % 4],
             ];
-            let actual = resolve_color(space, color, values, &brush, 321, 123);
+            let actual = resolve_color(space, color, &values, values.opacity, &brush, 321, 123);
             assert_eq!(actual.map(f32::to_bits), color.map(f32::to_bits));
         }
         let mut brush = brush.clone();
@@ -152,11 +152,11 @@ fn color_dynamics_identity_preserves_all_integer16_codes_and_secondary_endpoints
         brush.validate().unwrap();
         values.secondary_color = 1.;
         assert_eq!(
-            resolve_color(space, brush.color_rgba_linear, values, &brush, 321, 123),
+            resolve_color(space, brush.color_rgba_linear, &values, values.opacity, &brush, 321, 123),
             brush.color_dynamics.secondary_color_rgba_linear
         );
         values.secondary_color = 0.5;
-        let actual = resolve_color(space, brush.color_rgba_linear, values, &brush, 321, 123);
+        let actual = resolve_color(space, brush.color_rgba_linear, &values, values.opacity, &brush, 321, 123);
         for c in 0..4 {
             let expected = ((f64::from(brush.color_rgba_linear[c])
                 + f64::from(brush.color_dynamics.secondary_color_rgba_linear[c]))

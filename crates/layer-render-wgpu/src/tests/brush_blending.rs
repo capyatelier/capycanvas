@@ -1147,7 +1147,7 @@ fn saturated_dry_retraces_preserve_exact_rgba_with_varying_pressure() {
         if !erase {canvas.fill(canvas.base,brush.color_rgba_linear);}
         let before=canvas.composite();brush.opacity=opacity;
         let mut style=DabStyle::for_brush(&brush,if erase {StrokeTool::Eraser} else {StrokeTool::Brush});
-        assert_eq!(style.execution,BrushExecution::Dry);style.wet_mix.dilution=1.;
+        assert_eq!(style.execution,BrushExecution::Dry);style.wet_mix.dilution=1.;for dab in &mut dabs {dab.dilution=1.;}
         canvas.styled_stroke(7,style,&dabs,chunk);let after=canvas.composite();
         assert_eq!(after,before,"{preset:?}/{space:?}: saturated same-pigment/transparent erase Opacity={opacity} erase={erase} chunk={chunk}");
     }}}}

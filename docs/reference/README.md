@@ -10,6 +10,7 @@ Read the linked concept guide first if the subsystem is unfamiliar.
 | [Project format](project-format.md) | [Documents and edits](../internals/documents.md). |
 | [PSD and Clip Studio interchange](psd-and-clip.md) | [Open, import and drop](../ui/open-and-import.md). |
 | [Brush raster and dab layout](../brush-renderer.md) | [Brushes](../internals/brushes.md). |
+| [Brush recipe](brush-recipe.md) | [Brushes](../internals/brushes.md). |
 | [GPU brush stages](gpu-brush-engine.md) | [Brushes](../internals/brushes.md). |
 | [Painterly paint state](painterly-paint-state.md) | [Brushes](../internals/brushes.md). |
 | [Stroke feedback](instant-stroke-feedback.md) | [Input and stroke feedback](../internals/input.md). |

@@ -25,6 +25,7 @@ fn stroke(paint: Paint) -> Vec<Dab> {
         let color = if paint == Paint::ColorPerStamp && i % 2 == 1 { [0.2, 0.7, 0.4, 1.0] } else { [0.3, 0.5, 0.8, 1.0] };
         let mut dab = make_dab([30.0 + 8.0 * i as f32, 60.0 + (i % 3) as f32 * 4.0], 22.0, color, 0.5, 0.8);
         dab.contact = [1.0, 0.0, i as f32 * 0.4, 1.0];
+        dab.dilution = if paint == Paint::Mixing { 0.4 } else { 0.0 };
         dab
     }).collect()
 }
@@ -32,8 +33,10 @@ fn stroke(paint: Paint) -> Vec<Dab> {
 struct Canvas { r: WgpuRasterizer, doc: Document, blot: BrushTip }
 
 impl Canvas {
-    fn new() -> Self {
-        let doc = doc_with_color(EXTENT, DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 });
+    fn new() -> Self { Self::of(SampleDepth::F32) }
+
+    fn of(depth: SampleDepth) -> Self {
+        let doc = doc_with_color(EXTENT, DocumentColor { space: RgbSpace::Srgb, depth });
         let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let blot = second_tip_image(&mut r, "test:wet-edge-blot", |d| (((1.05 - d) * 6.0).clamp(0.0, 1.0) * 255.0) as u8);
         Self { r, doc, blot }
@@ -57,6 +60,7 @@ impl Canvas {
         let mut dab = make_dab(CENTER, 48.0, [0.3, 0.5, 0.8, 1.0], 0.5, 1.0);
         dab.contact = [1.0, 0.0, 0.0, 1.0];
         dab.material[2] = paint_left;
+        dab.dilution = style.wet_mix.dilution;
         paint_frames(&mut self.r, &self.doc, EXTENT, style, &[vec![dab]])
     }
 
@@ -150,6 +154,29 @@ fn a_wet_edge_erases_more_at_the_rim() {
     let [plain, edged] = [0.0, 1.0].map(|wet_edge| canvas.dabbed(ground, Paint::OneColor, wet_edge, |style| style.mode = DabMode::Erase));
     assert!(near(plain[MIDDLE], edged[MIDDLE]));
     assert!(edged[RIM][3] < plain[RIM][3] - 0.1, "{:?} against {:?}", edged[RIM], plain[RIM]);
+}
+
+#[test]
+fn a_more_diluted_stamp_lays_less_with_and_without_an_edge() {
+    for depth in [SampleDepth::U8, SampleDepth::F32] {
+        let mut canvas = Canvas::of(depth);
+        for (ordered, wet_edge) in [(false, 0.0), (true, 0.0), (false, 0.5), (true, 0.5)] {
+            let mut style = washed(Paint::Mixing, BrushTip::AnalyticEllipse, wet_edge);
+            (style.ordered_stamp, style.wet_mix.dilution) = (ordered, 0.0);
+            let mut laid = |dilutions: [f32; 2]| {
+                let dabs = [(64.0, dilutions[0]), (192.0, dilutions[1])].map(|(x, dilution)| Dab {
+                    contact: [1.0, 0.0, x / 60.0, 1.0], dilution, ..make_dab([x, 64.0], 30.0, [0.3, 0.5, 0.8, 1.0], 0.9, 1.0)
+                });
+                canvas.ground([0.0; 4]);
+                let pixels = paint_frames(&mut canvas.r, &canvas.doc, EXTENT, &style, &[dabs.to_vec()]);
+                [64, 192].map(|x| pixels[64 * 256 + x][3])
+            };
+            let ([full, thin], [thin_first, full_last]) = (laid([0.0, 0.8]), laid([0.8, 0.0]));
+            let place = format!("{depth:?}, ordered {ordered}, edge {wet_edge}: {full}, {thin}");
+            assert!(full > 0.3 && thin > 0.02 && thin < 0.6 * full, "{place}");
+            assert!((full - full_last).abs() < 0.01 && (thin - thin_first).abs() < 0.01, "{place}: {full_last}, {thin_first}");
+        }
+    }
 }
 
 #[test]

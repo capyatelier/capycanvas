@@ -810,7 +810,7 @@ impl Recipe {
         self.floats([style.diameter,style.opacity]);self.add(&style.alpha_locked);self.tag(&style.tip);for mask in style.tip.assets() {self.add(mask);}self.add(&style.tip.order());self.add(&style.watercolor_tip);
         self.tag(&style.mode);self.tag(&style.execution);self.tag(&style.blend_space);self.add(&style.grain.as_ref().map(|grain|grain.depth.to_bits()));
         let r=style.rendering;self.tag(&r.blend_mode);self.tag(&r.accumulation);self.floats([r.alpha_threshold,r.wet_edge,r.burnt_edge,r.edge_width]);self.add(&r.anti_aliasing);
-        let w=style.wet_mix;self.tag(&w.mix_space);self.floats([w.amount_of_paint,w.density,w.charge,w.charge_depletion,w.dilution,w.attack,w.pull,w.blur,w.wetness_jitter,w.average]);
+        let w=style.wet_mix;self.tag(&w.mix_space);self.floats([w.amount_of_paint,w.density,w.charge,w.charge_depletion,w.dilution,w.attack,w.pull,w.blur,w.wetness_jitter,w.average]);self.add(&w.driven);
         self.add(&style.transport.is_some());if let Some(t)=&style.transport {self.floats([t.water_load,t.capacity,t.pull_scale]);}
         let d=style.deform;self.tag(&d.mode);self.floats([d.strength,d.pressure,d.momentum,d.distortion]);
         let b=style.blender;self.tag(&b.kind);self.floats([b.reach,b.rate,b.character,b.scale,b.cell_size,b.pressure_gain,b.engagement,b.recess,b.lift]);
@@ -1590,7 +1590,7 @@ pub(super) mod tests {
         assert!(matches!(effect_version(layer_core::EffectView::new(&program,&instance.values)),Err(GpuRasterError::Effect(_))));
     }
 
-    fn preview_dab(x:f32)->Dab {Dab {center:layer_core::Point {x,y:32.},radii:[8.;2],rotation:[1.,0.],motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]}}
+    fn preview_dab(x:f32)->Dab {Dab {center:layer_core::Point {x,y:32.},radii:[8.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]}}
     fn declaration(document:&Document,batches:&[DabBatch],dabs:&[Dab],fill:Option<layer_render::FillPreview>)->PreviewDeclaration {contact_declaration(document,batches,dabs,fill,None)}
     fn contact_declaration(document:&Document,batches:&[DabBatch],dabs:&[Dab],fill:Option<layer_render::FillPreview>,stamps:Option<Arc<PreviewStamps>>)->PreviewDeclaration {
         PreviewDeclaration::from_scene(FramePacket {dab_batches:batches,dabs,..packet(document.scene(),document.composition().size)},IdMap::default(),IdMap::default(),PreviewQuality::default(),fill,stamps).unwrap().unwrap()
@@ -1679,7 +1679,7 @@ pub(super) mod tests {
         let (document,target)=document();
         let mut batch=dab_batch(target,dry_preview_style(),layer_core::Rect::from_extent([256;2]));
         batch.kind=DabBatchKind::Preview;
-        let dab=Dab {center:Default::default(),radii:[1.;2],rotation:[1.,0.],motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,
+        let dab=Dab {center:Default::default(),radii:[1.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,
             texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
         let dabs=[dab;28];
         let frame=packet(document.scene(),document.composition().size);

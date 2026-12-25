@@ -5,7 +5,7 @@ use super::{
 };
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushCombine, BrushDryMedia, BrushExecution, BrushMapping, BrushSensor,
-    BrushSnapshot, BrushTarget, Point, TaperMode, MAX_BRUSH_MAPPINGS,
+    BrushSnapshot, BrushTarget, Point, TaperMode, MAX_BRUSH_MAPPINGS, combine,
 };
 use layer_render::Dab;
 use std::collections::{HashMap, VecDeque};
@@ -64,12 +64,13 @@ impl StampThin {
         let grain = brush.grain.as_ref();
         let elig = brush.stamp_grain_eligibility();
         let dab_grain = elig.per_dab();
-        let has = |t| brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|m| m.target == t);
-        let base_dose = (brush.flow * brush.color_rgba_linear[3]).clamp(0., 1.);
+        let has = |t| brush.changes(t);
+        let alpha = (brush.color_rgba_linear[3] * brush.stamp_opacity).clamp(0., 1.);
+        let base_dose = (brush.flow * alpha).clamp(0., 1.);
         let var_dose = has(BrushTarget::Flow) || has(BrushTarget::Opacity)
             || brush.path.falloff_distance > 0. || brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
         let (min_d, max_d) = if var_dose { (0., 1.) } else { (base_dose, base_dose) };
-        let soft_cap = if has(BrushTarget::Opacity) { SOFT_FLOW_MAX_DOSE } else { brush.color_rgba_linear[3].clamp(0., 1.).min(SOFT_FLOW_MAX_DOSE) };
+        let soft_cap = if has(BrushTarget::Opacity) { SOFT_FLOW_MAX_DOSE } else { alpha.min(SOFT_FLOW_MAX_DOSE) };
         let can_soft = analytic && (brush.hardness <= SOFT_FLOW_MAX_HARDNESS || has(BrushTarget::Hardness)) && (min_d == 0. || span_dose(min_d, 2) <= soft_cap + 1e-6);
         let can_hard = analytic && (brush.hardness >= HARD_OPAQUE_MIN_HARDNESS || has(BrushTarget::Hardness)) && max_d >= 1. - 1e-4;
         let always_multi = brush.shape.count != 1 && brush.shape.count_jitter == 0. && !has(BrushTarget::Count);
@@ -170,32 +171,33 @@ pub(super) fn shaped(value: f32, reference: f32, floor: f32, progress: f32, expo
     profile + (value.max(floor) - profile) * entry * entry * (3. - 2. * entry)
 }
 
-pub(super) fn mapping_output(brush: &BrushSnapshot, mapping: &BrushMapping, input: f32, transfer: Option<Transfer>) -> f32 {
-    let width = mapping.input_max - mapping.input_min;
-    let normalize = |input: f32| if width.abs() > f32::EPSILON { (input - mapping.input_min) / width } else { 0.0 };
-    let natural = (brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable && mapping.sensor == BrushSensor::Pressure)
-        .then(|| {
-            let set = brush.natural_curves.as_ref()?;
-            layer_core::ResponseChannel::for_pressure_target(mapping.target)
-                .and_then(|ch| set.table(ch))
-                .or_else(|| set.table(layer_core::ResponseChannel::PressureOverall))
-        })
-        .flatten();
-    let sample = |x: f32| natural.map_or_else(|| mapping.curve.sample(x), |table| table.sample(x));
-    let output = sample(normalize(input));
-    match transfer {
-        None => output.mul_add(mapping.output_scale, mapping.output_bias),
-        Some(transfer) if mapping.output_scale == 0. => transfer.apply(1., |_| 1.) * mapping.output_bias,
-        Some(transfer) => transfer.apply(output, |pressure| sample(normalize(pressure))).mul_add(mapping.output_scale, mapping.output_bias),
-    }
+#[inline(never)]
+fn natural_height(brush: &BrushSnapshot, mapping: &BrushMapping, x: f32) -> Option<f32> {
+    let set = brush.natural_curves.as_ref()?;
+    let table = layer_core::ResponseChannel::for_pressure_target(mapping.target)
+        .and_then(|ch| set.table(ch))
+        .or_else(|| set.table(layer_core::ResponseChannel::PressureOverall))?;
+    Some(table.sample(x))
 }
 
-pub(super) fn combine(target: f32, contribution: f32, combine: BrushCombine) -> f32 {
-    match combine {
-        BrushCombine::Replace => contribution,
-        BrushCombine::Add => target + contribution,
-        BrushCombine::Multiply => target * contribution,
-    }
+#[inline(always)]
+fn curve_height(brush: &BrushSnapshot, mapping: &BrushMapping, input: f32) -> f32 {
+    let x = mapping.progress(input);
+    let natural = brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable && mapping.sensor == BrushSensor::Pressure;
+    natural.then(|| natural_height(brush, mapping, x)).flatten().unwrap_or_else(|| mapping.sample(x))
+}
+
+#[inline]
+pub(super) fn mapping_output(brush: &BrushSnapshot, mapping: &BrushMapping, input: f32, transfer: Option<Transfer>) -> f32 {
+    if let Some(transfer) = transfer { return thinned_output(brush, mapping, input, transfer); }
+    curve_height(brush, mapping, input).mul_add(mapping.output_scale, mapping.output_bias)
+}
+
+#[inline(never)]
+fn thinned_output(brush: &BrushSnapshot, mapping: &BrushMapping, input: f32, transfer: Transfer) -> f32 {
+    if mapping.output_scale == 0. { return transfer.apply(1., |_| 1.) * mapping.output_bias; }
+    let height = |input| curve_height(brush, mapping, input);
+    transfer.apply(height(input), height).mul_add(mapping.output_scale, mapping.output_bias)
 }
 
 fn mapped_width(brush: &BrushSnapshot, mapping: &BrushMapping, pressure: f32, transfer: Option<Transfer>) -> f32 {
@@ -245,34 +247,29 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
         }
     }
     let (mut pressure_size, mut extra_sizes) = (None, false);
-    for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate() {
-        if mapping.target != BrushTarget::Diameter {
-            continue;
-        }
-        if mapping.sensor == BrushSensor::Pressure {
-            if pressure_size.is_some() {
-                return None;
-            }
+    for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate().filter(|(_, mapping)| mapping.target == BrushTarget::Diameter) {
+        if pressure_size.is_none() && thins_with_pressure(mapping) {
             pressure_size = Some((index, mapping));
-        } else if mapping.combine == BrushCombine::Multiply {
-            extra_sizes = true;
         } else {
-            return None;
+            extra_sizes = true;
         }
     }
     let (index, size) = pressure_size?;
+    Some(SizeMapping { index, pressure: size, extra_sizes })
+}
+
+fn thins_with_pressure(size: &BrushMapping) -> bool {
     let rising = size.output_scale.partial_cmp(&0.) == Some(std::cmp::Ordering::Greater);
     let flat = size.output_scale == 0.
         && size.output_bias.is_finite()
         && size.output_bias > 0.
         && size.combine != BrushCombine::Add;
-    if size.input_max.partial_cmp(&size.input_min) != Some(std::cmp::Ordering::Greater)
-        || !(rising || flat)
-        || size.curve.samples.windows(2).any(|pair| pair[1].partial_cmp(&pair[0]).is_none_or(std::cmp::Ordering::is_lt))
-    {
-        return None;
-    }
-    Some(SizeMapping { index, pressure: size, extra_sizes })
+    size.sensor == BrushSensor::Pressure
+        && size.when().is_empty()
+        && size.scale().is_none()
+        && size.input_max.partial_cmp(&size.input_min) == Some(std::cmp::Ordering::Greater)
+        && (rising || flat)
+        && size.heights().windows(2).all(|pair| pair[1].partial_cmp(&pair[0]).is_some_and(std::cmp::Ordering::is_ge))
 }
 
 impl TaperPlan {
@@ -315,7 +312,7 @@ impl TaperPlan {
             center: Point { x: 0., y: 0. },
             radii: [radius; 2],
             rotation: [1., 0.],
-            motion: [0.; 2],
+            dilution: 0.0, motion: [0.; 2],
             color_rgba_linear: [0.; 4],
             flow: 0.,
             hardness: 0.,
@@ -1122,7 +1119,7 @@ impl HeldStroke {
                     let transfer = profile.transfer(current.pose.stroke_distance, current.peak, current.reach);
                     let shaped = transfer.map_or(original, |transfer| if plan.stamp.is_some() {
                         let evaluated = tip.evaluate_variant(&mut Evaluation::default(), current.pose, brush, current.variant, current.index, Some(transfer));
-                        let mut dab = tip.finish_stamp_copy(brush, Some(&evaluated), &current, original, 0);
+                        let mut dab = tip.finish_stamp_copy(brush, Some((&evaluated, transfer)), &current, original, 0);
                         if index >= held { dab.center = original.center; }
                         dab
                     } else {
@@ -1202,15 +1199,12 @@ fn samples() -> impl Iterator<Item = f32> {
 
 fn varies(brush: &BrushSnapshot) -> bool {
     (supports_tip_variation(brush) && brush.shape.size_jitter != 0.)
-        || brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|mapping| {
-            mapping.target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Random
-        })
+        || brush.all_rules().any(|mapping| mapping.target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Random)
+        || !brush.tip_images.is_empty()
         || (brush.is_stamp()
             && (brush.path.jitter_along != 0.
                 || brush.path.jitter_across != 0.
-                || brush.mappings.iter().any(|mapping| {
-                    matches!(mapping.target, BrushTarget::ScatterAlong | BrushTarget::ScatterAcross)
-                })))
+                || [BrushTarget::ScatterAlong, BrushTarget::ScatterAcross, BrushTarget::ShiftAlong, BrushTarget::ShiftAcross].into_iter().any(|target| brush.changes(target))))
 }
 
 fn redundant_at(from: &Dab, to: &Dab, dab: &Dab, scale: f32, share: f32) -> Option<f32> {
@@ -1330,24 +1324,12 @@ impl DabGenerator {
         if !plan.extra_sizes {
             return mapped_width(brush, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
         }
-        let (mut diameter, scaled_diameter) = self.diameters(brush);
-        for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate() {
-            if mapping.target != BrushTarget::Diameter {
-                continue;
-            }
-            let input = super::sensor_value(
-                pose,
-                mapping.sensor,
-                record.variant,
-                index as u32,
-                record.index,
-                self.stroke_seed,
-                brush.path.fade_steps,
-                scaled_diameter,
-            );
-            diameter = combine(diameter, mapping_output(brush, mapping, input, transfer.filter(|t| t.mapping == index)), mapping.combine);
+        let inputs = self.rule_inputs(pose, brush, record.variant, record.index);
+        let mut sum = layer_core::RuleSum::new(BrushTarget::Diameter, inputs.diameters.0);
+        for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate().filter(|(_, mapping)| mapping.target == BrushTarget::Diameter) {
+            inputs.take(&mut sum, brush, index, mapping, transfer);
         }
-        tip_diameter(brush, diameter)
+        tip_diameter(brush, sum.total())
     }
 
     fn estimated(
@@ -1420,11 +1402,14 @@ impl DabGenerator {
         true
     }
 
-    fn finish_stamp_copy(&self, brush: &BrushSnapshot, evaluated: Option<&EvaluatedDab>, record: &ContactRecord, original: Dab, copy: u32) -> Dab {
+    fn finish_stamp_copy(&self, brush: &BrushSnapshot, thinned: Option<(&EvaluatedDab, Transfer)>, record: &ContactRecord, original: Dab, copy: u32) -> Dab {
         let copy_seed = super::stamp_dab_seed(self.stroke_seed, record.index, copy + 1);
-        if let Some(evaluated) = evaluated {
+        if let Some((evaluated, transfer)) = thinned {
+            let image = original.previous[3] as u32;
+            let own = self.printed(evaluated, brush, image, copy_seed, Some(transfer));
+            let evaluated = own.as_ref().unwrap_or(evaluated);
             let mut dab = self.copy_contact(evaluated, brush, copy_seed).0;
-            super::pack_native_stamp_grain(brush, evaluated, copy, copy_seed, brush.resolved_diameter(), &mut dab);
+            super::pack_native_stamp_grain(evaluated, image, brush.resolved_diameter(), &mut dab);
             dab
         } else {
             let mut dab = original;
@@ -1435,7 +1420,6 @@ impl DabGenerator {
                     brush.resolved_diameter(),
                 );
             }
-            dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy, copy_seed) as f32;
             dab
         }
     }
@@ -1473,13 +1457,14 @@ impl DabGenerator {
         };
         let mut input = input.iter();
         for record in records {
-            let evaluated = profile.transfer(record.pose.stroke_distance, record.peak, record.reach).map(|transfer| {
+            let transfer = profile.transfer(record.pose.stroke_distance, record.peak, record.reach);
+            let evaluated = transfer.map(|transfer| {
                 self.evaluate_variant(&mut Evaluation::default(), record.pose, brush, record.variant, record.index, Some(transfer))
             });
             let mut seed = record.copy_seed;
             for (copy, original) in input.by_ref().take(record.copies.into()).enumerate() {
                 let mut dab = if stamp {
-                    self.finish_stamp_copy(brush, evaluated.as_ref(), record, *original, copy as u32)
+                    self.finish_stamp_copy(brush, evaluated.as_ref().zip(transfer), record, *original, copy as u32)
                 } else {
                     seed = random_variant(seed);
                     evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, seed))

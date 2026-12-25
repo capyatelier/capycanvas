@@ -277,7 +277,7 @@ pub(super) fn prepare_geometry(style: &layer_render::DabStyle, dabs: &mut [DabGp
     let Some(dry)=style.contact.and_then(|c|c.dry) else {return};
     for d in dabs {
         let m=d.metric;
-        if d.dab.is_completion() {
+        if d.dab.dab().is_completion() {
             let directions=d.dab.previous_contact;
             for i in 0..2 {
                 let v=[-(directions[2*i]*m[0]+directions[2*i+1]*m[1]),-(directions[2*i]*m[2]+directions[2*i+1]*m[3])];
@@ -628,7 +628,7 @@ impl WgpuRasterizer {
             && aggregate_kernel(&batch.style);
         let owners: Vec<_> = batch.preview_end.filter(|_| batch.kind == DabBatchKind::Preview && dry_flow(&batch.style)).into_iter()
             .flat_map(|end| (0..batch.style.copies()).map(move |copy| (batch.first_dab + end) as usize + copy))
-            .filter_map(|end| Some(self.dab_upload.get(end)?.dab.bounds())).collect();
+            .filter_map(|end| Some(self.dab_upload.get(end)?.dab.dab().bounds())).collect();
         for job in jobs {
             if job.dabs.is_empty() {
                 continue;
@@ -669,7 +669,7 @@ fn batch_contact_flags(style: &layer_render::DabStyle, dabs: &[DabGpu], owns: bo
     let completion = dry_flow(style)
         && dabs
             .iter()
-            .any(|d| d.dab.is_completion() || (owns && matches!(d.dab.texture_sign[0], -2. | -3.)));
+            .any(|d| d.dab.dab().is_completion() || (owns && matches!(d.dab.texture_sign[0], -2. | -3.)));
     let fine = (fine_tip_capable(style) || completion)
         && dabs
             .iter()
@@ -965,7 +965,7 @@ mod tests {
             center: layer_core::Point::default(),
             radii: [4.; 2],
             rotation: [1., 0.],
-            motion: [1., 0.],
+            dilution: 0.0, motion: [1., 0.],
             color_rgba_linear: [1.; 4],
             flow: 1.,
             hardness: 1.,

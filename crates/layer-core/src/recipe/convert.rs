@@ -1,0 +1,254 @@
+use super::compile::full_amount;
+use super::laws::{LAWS, shortest, shortest_where};
+use super::needs::{Subject, View};
+use super::table::{self, CURVES, Field, Setting, Value, options};
+use super::{
+    Color, ColorSpace, Curve, Effect, Engine, How, Input, Original, Part, Picture, Recipe, Response, Rule, Settings, Shape, Source, Texture, Tip,
+    TipColor, TipImage, TipOrder, Tool, When,
+};
+use crate::paper::paper_id_from_asset;
+use crate::{
+    AssetId, BlenderKind, BrushBlendMode, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget,
+    BrushTipOrder, CurveEvaluator, RuleCurve, SecondColorSource, SecondTipMode, TaperClock, combine,
+};
+use std::f32::consts::TAU;
+
+#[derive(Clone, Debug)]
+pub struct Converted {
+    pub recipe: Recipe,
+    pub left_out: Vec<String>,
+}
+
+pub fn from_snapshot(brush: &BrushSnapshot, id: &str, name: &str, tool: Tool, picture: &dyn Fn(&AssetId) -> String) -> Converted {
+    let mut b = brush.clone();
+    let engine = engine_of(&b);
+    if engine == Engine::Procreate { settle_imported(&mut b); }
+    let mut left_out = Vec::new();
+    let mut beyond = Vec::new();
+    let mut settings = Settings::new();
+    let textured = b.grain.is_some();
+    for setting in table::settings().filter_map(|s| s.on(engine)).filter(|s| textured || !s.needs.contains(&table::TEXTURED)) {
+        settings.extend(value_of(&mut b, &setting, &mut beyond).map(|value| (setting.id, value)));
+    }
+    let mut part = Part {
+        id: "main".into(), engine, settings, procreate: Settings::new(), curves: Default::default(), tip: tip(&b, engine, &mut left_out, picture), texture: texture(&b, picture),
+        rules: rules(&b, engine, &mut left_out),
+    };
+    if engine == Engine::Procreate {
+        for setting in table::procreate_settings() { part.procreate.extend(value_of(&mut b, setting, &mut beyond).map(|value| (setting.id, value))); }
+        let curves = CURVES.iter().filter_map(|curve| Some((curve.id, b.natural_curves.as_ref()?.table(curve.channel)?.knots())));
+        part.curves = curves.map(|(id, knots)| (id, knots.into_iter().map(|point| point.map(shortest)).collect())).collect();
+    } else {
+        part.rules.extend(said_by_laws(&mut b, engine));
+        part.rules.extend(fall_off(&b));
+    }
+    if let Some(second) = b.second_tip.as_ref().filter(|second| second.mode != SecondTipMode::Off) {
+        match (second.tip.assets(), second.mode) {
+            ([asset], SecondTipMode::Color) => {
+                part.tip.second_color = Some(TipColor { image: picture(asset), strength: shortest(second.strength) });
+            }
+            _ => left_out.push(format!("second tip {:?}", second.mode)),
+        }
+    }
+    let second_color = (b.color_dynamics.secondary_color_source == SecondColorSource::Brush)
+        .then(|| Color { space: ColorSpace::SrgbLinear, rgba: b.color_dynamics.secondary_color_rgba_linear.map(shortest) });
+    let source = (engine == Engine::Procreate).then(|| Source {
+        app: "procreate".into(), importer: "capy".into(), original: Original { values: Default::default(), images: Vec::new(), missing: Vec::new() }, second: None,
+    });
+    let mut recipe = Recipe {
+        id: id.into(), name: name.into(), tool, main: part, second: None, second_color, controls: Vec::new(), info: Default::default(),
+        extra: Default::default(), source,
+    };
+    drop_idle(&mut recipe);
+    left_out.extend(beyond.into_iter().filter(|(id, _)| [&recipe.main.settings, &recipe.main.procreate].iter().any(|kept| kept.contains_key(id))).map(|(_, why)| why));
+    Converted { recipe: recipe.canonical(), left_out }
+}
+
+fn engine_of(b: &BrushSnapshot) -> Engine {
+    match b.execution {
+        BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal => Engine::Retouch,
+        BrushExecution::Watercolor => Engine::Watercolor,
+        BrushExecution::Liquify => Engine::Liquify,
+        BrushExecution::Smudge if matches!(b.blender.kind, BlenderKind::Soft | BlenderKind::Bristle | BlenderKind::Knife) => Engine::Blend,
+        BrushExecution::Smudge => Engine::Filter,
+        BrushExecution::Dry => match b.contact {
+            Some(contact) if contact.dry.is_some() => Engine::DryMedia,
+            Some(_) => Engine::Ink,
+            None if b.curve_evaluator == CurveEvaluator::NaturalTable => Engine::Procreate,
+            None => Engine::Stamp,
+        },
+    }
+}
+
+fn settle_imported(b: &mut BrushSnapshot) {
+    let (sizes, diameter) = (b.resolved_size_bounds(), b.resolved_diameter());
+    let settled = options(b);
+    settled.burnt_edge_blend.get_or_insert(BrushBlendMode::Multiply);
+    settled.taper_clock.get_or_insert(TaperClock::Timed);
+    settled.pen_taper.get_or_insert_default();
+    settled.touch_taper.get_or_insert_default();
+    settled.preview.get_or_insert_default();
+    if std::mem::take(&mut settled.spacing_caps_size) { (b.bounds.minimum_size, b.bounds.maximum_size, b.diameter) = (sizes.0, sizes.1, diameter); }
+    if b.angle_radians.abs() > TAU { b.angle_radians %= TAU; }
+    b.grain = b.grain.take().filter(|grain| grain.texture.is_some() || grain.depth != 0.0);
+}
+
+fn value_of(b: &mut BrushSnapshot, setting: &Setting, beyond: &mut Vec<(&'static str, String)>) -> Option<Value> {
+    let read = match setting.field {
+        Field::Slot => return None,
+        Field::Number(place) => Value::Number(shortest(*place(b))),
+        Field::Degrees(place) => Value::Number(degrees(*place(b))),
+        Field::OneMinus(place) => { let v = *place(b); Value::Number(shortest_where(1.0 - f64::from(v), |d| (1.0 - d) as f32 == v)) }
+        Field::Power15(place) => { let v = *place(b); Value::Number(shortest_where(f64::from(v).powf(1.0 / 1.5), |d| d.powf(1.5) as f32 == v)) }
+        Field::Count(place) => Value::Number(f64::from(*place(b))),
+        Field::Switch(place) => Value::Switch(*place(b)),
+        Field::Reversed(place) => Value::Switch(!*place(b)),
+        Field::Point(pose) => {
+            let ([width, height], [middle, slope, bend]) = { let pose = table::dry(b).poses[pose]; (pose.radii, pose.relief) };
+            Value::Point([width, height, middle, slope, bend].map(shortest))
+        }
+        Field::TiltStart(channel) => Value::Number(shortest(options(b).tilt_gates.get(&channel)?.angle?)),
+        Field::Amount(target, sensor) => Value::Number(shortest(amount(b, target, sensor))),
+        Field::Words(words) => {
+            let same = |put: fn(&mut BrushSnapshot)| { let mut changed = b.clone(); put(&mut changed); changed == *b };
+            let Some(i) = words.iter().position(|word| same(word.put)) else { beyond.push((setting.id, format!("{} has no word", setting.id))); return Some(setting.default) };
+            if matches!(setting.default, Value::Switch(_)) { Value::Switch(i == 1) } else { Value::Word(words[i].id) }
+        }
+    };
+    if let Value::Number(v) = read && !(setting.min..=setting.max).contains(&v) {
+        beyond.push((setting.id, format!("{} {v}", setting.id)));
+        return Some(Value::Number(v.clamp(setting.min, setting.max)));
+    }
+    Some(read)
+}
+
+fn degrees(radians: f32) -> f64 { shortest_where(f64::from(radians).to_degrees(), |d| d.to_radians() as f32 == radians) }
+
+fn amount(b: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
+    b.mappings.iter().find(|m| m.target == target && m.sensor == sensor).map_or(0.0, |m| {
+        let peak = m.output_bias + m.output_scale.max(0.0);
+        let full = if m.combine == BrushCombine::Multiply && peak > 0.0 { peak } else { full_amount(target).unwrap_or(1.0) };
+        (m.output_scale / full).clamp(-1.0, 1.0)
+    })
+}
+
+fn tip(b: &BrushSnapshot, engine: Engine, left_out: &mut Vec<String>, picture: &dyn Fn(&AssetId) -> String) -> Tip {
+    let (assets, more) = b.tip.assets().split_at(b.tip.assets().len().min(engine.tip_images()));
+    if !more.is_empty() { left_out.push(format!("{} tip images", more.len())); }
+    let several = assets.len() > 1;
+    let image = |(i, asset): (usize, &AssetId)| TipImage {
+        id: if several { format!("tip-{}", i + 1) } else { "tip".into() }, image: picture(asset), when: When::new(), weight: None, rules: Vec::new(),
+    };
+    let order = match b.tip.order() {
+        BrushTipOrder::Repeat => TipOrder::Repeat,
+        BrushTipOrder::Reverse => TipOrder::BackAndForth,
+        BrushTipOrder::Random => TipOrder::Random,
+        BrushTipOrder::Once => TipOrder::Once,
+    };
+    let shape = if b.tip.is_mask() { Shape::Images } else if b.contact.is_some_and(|contact| contact.rectangular) { Shape::Rectangle } else { Shape::Round };
+    Tip { shape, order: several.then_some(order), images: assets.iter().enumerate().map(image).collect(), second_color: None }
+}
+
+fn texture(b: &BrushSnapshot, picture: &dyn Fn(&AssetId) -> String) -> Option<Texture> {
+    let (id, picture) = match &b.grain.as_ref()?.texture {
+        None => ("paper", Picture::Paper("document".into())),
+        Some(asset) => match paper_id_from_asset(&asset.0) {
+            Some(paper) => ("paper", Picture::Paper(paper.into())),
+            None => ("texture", Picture::Image(picture(asset))),
+        },
+    };
+    Some(Texture { id: id.into(), picture })
+}
+
+fn rules(b: &BrushSnapshot, engine: Engine, left_out: &mut Vec<String>) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    let mut added = Vec::new();
+    for (i, mapping) in b.mappings.iter().enumerate() {
+        let name = format!("{:?} by {:?}", mapping.target, mapping.sensor);
+        let setting = table::settings().filter_map(|s| s.on(engine)).find(|s| s.target == Some(mapping.target));
+        let is_amount = |s: &&Setting| matches!(s.field, Field::Amount(target, sensor) if (target, sensor) == (mapping.target, mapping.sensor));
+        if engine == Engine::Procreate && setting.is_none() && mapping.curve == BrushCurve::LINEAR && table::procreate_settings().any(|s| is_amount(&s)) { continue; }
+        let rule = setting.and_then(|setting| rule(mapping, setting.id, i, b.path.fade_steps));
+        if rule.is_none() { left_out.push(name); } else if mapping.combine != BrushCombine::Add && added.contains(&mapping.target) {
+            left_out.push(format!("{name} comes after an addition"));
+        }
+        if mapping.combine == BrushCombine::Add { added.push(mapping.target); }
+        rules.extend(rule);
+    }
+    rules
+}
+
+fn rule(m: &BrushMapping, target: &'static str, i: usize, fade_steps: u32) -> Option<Rule> {
+    let by = *Input::ALL.iter().find(|input| input.sensor() == m.sensor)?;
+    let steps = f64::from(fade_steps);
+    let sensed = |v: f32| match by {
+        Input::Tilt => degrees(v),
+        Input::Twist | Input::Direction => shortest_where(f64::from(v) * 360.0, |d| (d / 360.0) as f32 == v),
+        Input::Stamp => shortest_where(f64::from(v) * steps + 1.0, |d| ((d - 1.0) / steps) as f32 == v),
+        _ => shortest(v),
+    };
+    if by == Input::Stamp && fade_steps == 0 || by.turns() && ![m.input_min, m.input_max].iter().all(|v| (0.0..=1.0).contains(v)) { return None; }
+    let turned = m.target == BrushTarget::Rotation && m.combine != BrushCombine::Multiply;
+    let decode = |d: f64| if turned { d.to_radians() } else { d };
+    let encode = |v: f64| if turned { v.to_degrees() } else { v };
+    let low = shortest_where(encode(f64::from(m.output_bias)), |d| decode(d) as f32 == m.output_bias);
+    let high = shortest_where(encode(decode(low) + f64::from(m.output_scale)), |d| (decode(d) - decode(low)) as f32 == m.output_scale);
+    let how = match m.combine { BrushCombine::Replace => How::Replace, BrushCombine::Multiply => How::Multiply, BrushCombine::Add => How::Add };
+    let response = Response { by, range: [sensed(m.input_min), sensed(m.input_max)], curve: curve(&m.curve)? };
+    let id = format!("{i:02}-{}-{target}", by.id());
+    Some(Rule { id, target, how, effect: Effect::Driven(response, [low, high]), when: When::new(), scale: None })
+}
+
+fn curve(curve: &BrushCurve) -> Option<Option<Curve>> {
+    if *curve == BrushCurve::LINEAR { return Some(None); }
+    if !curve.samples.iter().all(|v| (0.0..=1.0).contains(v)) { return None; }
+    let last = curve.samples.len() - 1;
+    let point = |i: usize| [BrushCurve::LINEAR.samples[i], curve.samples[i]];
+    let straight = |a: usize, b: usize| { let line = RuleCurve::new(&[point(a), point(b)], true); (a..=b).all(|i| line.sample(point(i)[0]) == point(i)[1]) };
+    let mut points = vec![0];
+    while let Some(&a) = points.last().filter(|a| **a < last) { points.extend((a + 1..=last).rev().find(|b| straight(a, *b))); }
+    Some(Some(Curve { points: points.into_iter().map(|i| point(i).map(shortest)).collect(), straight: true }))
+}
+
+fn said_by_laws(b: &mut BrushSnapshot, engine: Engine) -> Vec<Rule> {
+    let mut said = Vec::new();
+    for law in LAWS {
+        let rule = (law.rule)(1.0);
+        let is_there = table::setting_on(engine, rule.target).is_some_and(|s| b.grain.is_some() || !s.needs.contains(&table::TEXTURED));
+        if !is_there { continue; }
+        let amount = *(law.place)(b);
+        if amount != law.neutral { said.push((law.rule)(shortest(amount))); }
+    }
+    said
+}
+
+fn fall_off(b: &BrushSnapshot) -> Option<Rule> {
+    let widths = Some(b.path.falloff_distance).filter(|widths| *widths > 0.0)?;
+    let pressed = b.mappings.iter().filter(|m| m.target == BrushTarget::Diameter).fold(b.diameter, |size, m| {
+        let input = if m.sensor == BrushSensor::Pressure { 1.0 } else { 0.0 };
+        combine(size, m.curve.sample((input - m.input_min) / (m.input_max - m.input_min)).mul_add(m.output_scale, m.output_bias), m.combine)
+    });
+    let response = Response { by: Input::Distance, range: [0.0, shortest(widths * pressed / b.diameter)], curve: None };
+    let effect = Effect::Driven(response, [1.0, 0.0]);
+    Some(Rule { id: "fall-off".into(), target: "stamp_opacity", how: How::Multiply, effect, when: When::new(), scale: None })
+}
+
+fn drop_idle(recipe: &mut Recipe) {
+    loop {
+        let unmet = View { recipe, part: &recipe.main }.unmet();
+        let idle: Vec<_> = unmet.into_iter().filter(|(_, need)| !need.asleep()).map(|(subject, _)| subject).collect();
+        let part = &mut recipe.main;
+        let left = |part: &Part, second: &Option<Color>| (part.settings.len(), part.rules.len(), part.tip.second_color.is_some(), second.is_some());
+        let before = left(part, &recipe.second_color);
+        for subject in idle {
+            match subject {
+                Subject::Setting(id) => { part.settings.remove(id); part.rules.retain(|rule| rule.target != id); }
+                Subject::RulesOn(id) => part.rules.retain(|rule| rule.target != id),
+                Subject::TipSecondColor => part.tip.second_color = None,
+                Subject::SecondColor => recipe.second_color = None,
+                _ => {}
+            }
+        }
+        if left(part, &recipe.second_color) == before { return; }
+    }
+}

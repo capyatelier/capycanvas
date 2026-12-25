@@ -17,7 +17,8 @@ fn layers(mut style: DabStyle, backdrop: Dab, paint: &[Dab]) -> [f32; 4] {
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     style.blend_space = BlendSpace::Linear;
     let base = stamp_style(BrushAccumulation::Flow, 1., BlendSpace::Linear, BrushBlendMode::Normal);
-    for (n, dabs, s) in [(1, &[backdrop][..], base), (2, paint, style)] {
+    let paint: Vec<_> = paint.iter().map(|dab| Dab { dilution: style.wet_mix.dilution, ..*dab }).collect();
+    for (n, dabs, s) in [(1, &[backdrop][..], base), (2, &paint, style)] {
         let batch = make_batch(target(&doc), n, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, s, extent);
         submit_settled(&mut r, FramePacket {
             dabs, dab_batches: &[batch], ..packet(doc.scene(), extent)

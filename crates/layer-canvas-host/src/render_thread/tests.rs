@@ -1548,7 +1548,7 @@ fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
         assert!(std::time::Instant::now()<deadline,"initial worker picture must settle");
     }
     let before=renderer.readback_srgb_rgba8().unwrap();
-    let dab=Dab {center:layer_core::Point {x:200.,y:300.},radii:[60.;2],rotation:[1.,0.],motion:[0.;2],
+    let dab=Dab {center:layer_core::Point {x:200.,y:300.},radii:[60.;2],rotation:[1.,0.],dilution: 0.0, motion:[0.;2],
         color_rgba_linear:[0.9,0.02,0.1,0.8],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.,0.,1.,0.],
         previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
     let style=layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),layer_core::StrokeTool::Brush);
@@ -1734,7 +1734,7 @@ fn render_worker_forwards_stamp_publication_and_display_and_tracks_settling() {
                 },
                 radii: [24.; 2],
                 rotation: [1., 0.],
-                motion: [0.; 2],
+                dilution: 0.0, motion: [0.; 2],
                 color_rgba_linear: [0.8, 0.2, 0.1, 1.0],
                 flow: 1.0,
                 hardness: 0.8,
@@ -3821,7 +3821,7 @@ fn frame_requests_ink_tracks_dabs_and_new_vector_previews() {
         center: layer_core::Point { x: 10., y: 20. },
         radii: [4.; 2],
         rotation: [1., 0.],
-        motion: [0.; 2],
+        dilution: 0.0, motion: [0.; 2],
         color_rgba_linear: [0., 0., 0., 1.],
         flow: 1.,
         hardness: 1.,
@@ -4849,7 +4849,7 @@ impl BrowserScene {
     fn dab(&self, w: &mut BrowserWorker, stroke_id: u64, center: [f32; 2], rgba: [f32; 4]) {
         let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
         let dab = Dab {
-            center: layer_core::Point { x: center[0], y: center[1] }, radii: [24.; 2], rotation: [1., 0.], motion: [0.; 2],
+            center: layer_core::Point { x: center[0], y: center[1] }, radii: [24.; 2], rotation: [1., 0.], dilution: 0.0, motion: [0.; 2],
             color_rgba_linear: rgba, flow: 1., hardness: 1., texture_sign: [1.; 2], material: [0., 0., 1., 0.],
             previous: [0.; 4], contact: [0.; 4], previous_contact: [0.; 4],
         };
@@ -5294,7 +5294,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
         center: layer_core::Point { x: 64.0, y: 64.0 },
         radii: [24.0, 24.0],
         rotation: [1.0, 0.0],
-        motion: [0.0; 2],
+        dilution: 0.0, motion: [0.0; 2],
         color_rgba_linear: [0.0, 1.0, 0.0, 1.0],
         flow: 1.0,
         hardness: 1.0,

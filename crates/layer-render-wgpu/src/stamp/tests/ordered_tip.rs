@@ -195,8 +195,7 @@ fn wet_reversal_substep_draws_its_whole_scaled_extent() {
     let mut style = ordered(BrushAccumulation::Flow);
     style.spacing = 0.1;
     style.wet_mix = layer_core::BrushWetMix { dilution: 0.5, ..Default::default() };
-    let first = make_dab([56.5, 128.5], 96., [1.; 4], 0.5, 0.75);
-    let mut last = make_dab([72.5, 128.5], 96., [1.; 4], 0.5, 0.75);
+    let [first, mut last] = [56.5, 72.5].map(|x| Dab { dilution: 0.5, ..make_dab([x, 128.5], 96., [1.; 4], 0.5, 0.75) });
     last.rotation = [-1., 0.000001];
     let mid = layer_render::stamp_expand_wet_dabs(&style, &[first, last], &mut None)[1];
     assert_eq!(mid.rotation, [0., 0.5]);

@@ -529,7 +529,7 @@ impl Shape {
 
     fn natural(&self, output: f32) -> f32 {
         let mapping = &self.brush.mappings[0];
-        tip_diameter(&self.brush, super::taper::combine(self.brush.diameter, output.mul_add(mapping.output_scale, mapping.output_bias), mapping.combine))
+        tip_diameter(&self.brush, layer_core::combine(self.brush.diameter, output.mul_add(mapping.output_scale, mapping.output_bias), mapping.combine))
     }
 
     fn span(&self, peak: f32) -> [f32; 2] {
@@ -1073,7 +1073,7 @@ fn held_stamp_flow_respects_alpha_clamp_and_preserves_changing_copies_and_materi
             input_max: 1.,
             output_scale: 0.019 - base_flow,
             output_bias: base_flow,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         });
         tilt_flow.mappings = maps.into();
         let bump_pts: Vec<_> = (0..=600u32)
@@ -1103,7 +1103,7 @@ fn held_stamp_flow_respects_alpha_clamp_and_preserves_changing_copies_and_materi
         input_max: 0.9,
         output_scale: 7.,
         output_bias: 1.,
-        curve: layer_core::BrushCurve::LINEAR,
+        curve: layer_core::BrushCurve::LINEAR, rule: None,
     });
     multi.mappings = mappings.into();
     let pulse_pts = line(800., |t| if (0.48..=0.52).contains(&t) { 0.95 } else { 0.35 });
@@ -1123,7 +1123,7 @@ fn held_stamp_flow_respects_alpha_clamp_and_preserves_changing_copies_and_materi
         input_max: 1.,
         output_scale: 0.5,
         output_bias: 0.,
-        curve: layer_core::BrushCurve::LINEAR,
+        curve: layer_core::BrushCurve::LINEAR, rule: None,
     });
     hue_brush.mappings = hue_maps.into();
     let hue_pts = line(800., |t| if (0.49..=0.51).contains(&t) { 1.0 } else { 0.4 });
@@ -1318,7 +1318,7 @@ fn auto_taper_end_length_scales_with_lift_speed() {
             input_max: 1.0,
             output_scale: -0.45,
             output_bias: 1.0,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         });
         brush.mappings = mappings.into();
         brush
@@ -1522,7 +1522,7 @@ fn permanent_fine_marker_130() -> BrushSnapshot {
             input_max: 1.0,
             output_scale: 0.0,
             output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::Pressure,
@@ -1532,7 +1532,7 @@ fn permanent_fine_marker_130() -> BrushSnapshot {
             input_max: 1.0,
             output_scale: 0.1,
             output_bias: 0.95,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::Speed,
@@ -1542,7 +1542,7 @@ fn permanent_fine_marker_130() -> BrushSnapshot {
             input_max: 85.0,
             output_scale: -0.16,
             output_bias: 1.16,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
     ]);
     brush
@@ -1570,7 +1570,7 @@ fn fine_dagger_airbrush_138() -> BrushSnapshot {
             input_max: 1.0,
             output_scale: 0.965,
             output_bias: 0.035,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::Pressure,
@@ -1580,7 +1580,7 @@ fn fine_dagger_airbrush_138() -> BrushSnapshot {
             input_max: 1.0,
             output_scale: 0.6,
             output_bias: 0.4,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::Speed,
@@ -1590,7 +1590,7 @@ fn fine_dagger_airbrush_138() -> BrushSnapshot {
             input_max: 600.0,
             output_scale: -0.32,
             output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::Speed,
@@ -1600,7 +1600,7 @@ fn fine_dagger_airbrush_138() -> BrushSnapshot {
             input_max: 600.0,
             output_scale: -0.42,
             output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
     ]);
     brush
@@ -1633,7 +1633,7 @@ fn blotty_ink_139() -> BrushSnapshot {
             input_max: 1.0,
             output_scale: 0.94,
             output_bias: 0.06,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::Speed,
@@ -1643,7 +1643,7 @@ fn blotty_ink_139() -> BrushSnapshot {
             input_max: 680.0,
             output_scale: -0.35,
             output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::TiltMagnitude,
@@ -1653,7 +1653,7 @@ fn blotty_ink_139() -> BrushSnapshot {
             input_max: 1.0,
             output_scale: 0.52,
             output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::TiltMagnitude,
@@ -1663,7 +1663,7 @@ fn blotty_ink_139() -> BrushSnapshot {
             input_max: 1.0,
             output_scale: 0.42,
             output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
         layer_core::BrushMapping {
             sensor: layer_core::BrushSensor::StrokeDistance,
@@ -1673,7 +1673,7 @@ fn blotty_ink_139() -> BrushSnapshot {
             input_max: 720.0,
             output_scale: -0.33,
             output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         },
     ]);
     brush
@@ -1702,7 +1702,7 @@ fn extra_diameter_mapping_matches_single_mapping_end_shape_at_equal_speed() {
         input_max: 600.0,
         output_scale: -0.42,
         output_bias: 1.0,
-        curve: layer_core::BrushCurve::LINEAR,
+        curve: layer_core::BrushCurve::LINEAR, rule: None,
     });
     speed_base.mappings = mappings.into();
     assert!(can_taper(&speed_base));
@@ -1717,7 +1717,7 @@ fn extra_diameter_mapping_matches_single_mapping_end_shape_at_equal_speed() {
         input_max: 1.0,
         output_scale: -0.35,
         output_bias: 1.0,
-        curve: layer_core::BrushCurve::LINEAR,
+        curve: layer_core::BrushCurve::LINEAR, rule: None,
     });
     tilt_base.mappings = tilt_mappings.into();
     assert!(can_taper(&tilt_base));
@@ -1769,31 +1769,27 @@ fn extra_diameter_mapping_matches_single_mapping_end_shape_at_equal_speed() {
 }
 
 #[test]
-fn incompatible_extra_diameter_and_blend_modes_still_refuse_taper() {
+fn any_further_size_rule_leaves_thin_ends() {
     let base = pen(taper(TaperMode::Fixed, [3., 3.]));
-
-    let mut two_pressure = base.clone();
-    let mut mappings = two_pressure.mappings.to_vec();
-    mappings.push(mappings[0]);
-    two_pressure.mappings = mappings.into();
-    assert!(!can_taper(&two_pressure) && !tapers(&two_pressure));
-
-    for bad_combine in [layer_core::BrushCombine::Replace, layer_core::BrushCombine::Add] {
-        let mut bad = base.clone();
-        let mut mappings = bad.mappings.to_vec();
-        mappings.push(layer_core::BrushMapping {
-            sensor: layer_core::BrushSensor::Speed,
-            target: layer_core::BrushTarget::Diameter,
-            combine: bad_combine,
-            input_min: 0.0,
-            input_max: 500.0,
-            output_scale: 0.5,
-            output_bias: 1.0,
-            curve: layer_core::BrushCurve::LINEAR,
-        });
-        bad.mappings = mappings.into();
-        assert!(!can_taper(&bad) && !tapers(&bad), "{bad_combine:?}");
+    let line = || (0..=300).map(|i| crate::test_support::point(i as f32 * 2.0, 0.0, 1.0, i * 4_000)).collect::<Vec<_>>();
+    for sensor in [layer_core::BrushSensor::Pressure, layer_core::BrushSensor::Speed] {
+        for (combine, change, middle) in [(layer_core::BrushCombine::Multiply, 0.5, 0.5), (layer_core::BrushCombine::Add, -4.0, 1.0 - 4.0 / base.diameter)] {
+            let mut brush = base.clone();
+            brush.mappings = brush.mappings.iter().cloned().chain([layer_core::BrushMapping {
+                sensor, combine, output_scale: 0.0, output_bias: change, ..layer_core::BrushMapping::pressure_size()
+            }]).collect();
+            assert!(tapers(&brush), "{sensor:?} {combine:?}");
+            let [plain, dabs] = [&base, &brush].map(|brush| draw(brush, line()));
+            let full = width_at_x(&dabs, 300.0);
+            assert!((full / width_at_x(&plain, 300.0) - middle).abs() < 0.01, "{sensor:?} {combine:?}: {full}");
+            for end in [&dabs[0], dabs.last().unwrap()] { assert!(width(end) < 0.15 * full, "{sensor:?} {combine:?}: {} of {full}", width(end)); }
+        }
     }
+}
+
+#[test]
+fn size_that_never_rises_with_pressure_and_blend_modes_refuse_taper() {
+    let base = pen(taper(TaperMode::Fixed, [3., 3.]));
 
     for (combine, bias) in [
         (layer_core::BrushCombine::Multiply, 0.0),
@@ -1928,7 +1924,7 @@ fn thinned_preview_preserves_extra_diameter_scaling_and_random_diameter_skips_th
         input_max: 1.0,
         output_scale: 0.5,
         output_bias: 0.75,
-        curve: layer_core::BrushCurve::LINEAR,
+        curve: layer_core::BrushCurve::LINEAR, rule: None,
     });
     random_size.mappings = mappings.into();
     assert!(can_taper(&random_size) && tapers(&random_size));

@@ -1,0 +1,232 @@
+use super::*;
+use serde_json::json;
+
+fn recipe_text(name: &str) -> String {
+    let case = cases().find(|case| case["title"] == name).unwrap();
+    case["recipe"].as_str().unwrap().to_owned()
+}
+
+fn cases() -> impl Iterator<Item = Json> {
+    include_str!("fixtures/cases.jsonl").lines().map(|line| serde_json::from_str(line).unwrap())
+}
+
+fn opened(text: &str) -> Recipe {
+    match read(text.as_bytes()) { Reading::Recipe(recipe) => *recipe, other => panic!("{other:?}\n{text}") }
+}
+
+fn mistakes(json: &Json) -> Vec<String> {
+    match read(json.to_string().as_bytes()) {
+        Reading::Mistakes(mistakes) => mistakes.iter().map(Mistake::to_string).collect(),
+        other => panic!("{other:?}\n{json}"),
+    }
+}
+
+#[test]
+fn the_reader_answers_as_the_reference_reader_did() {
+    for case in cases() {
+        let text = case["recipe"].as_str().unwrap();
+        let answer = match read(text.as_bytes()) {
+            Reading::Recipe(recipe) => {
+                let written = write(&recipe);
+                assert_eq!(opened(&written), *recipe, "{}", case["title"]);
+                assert_eq!(write(&opened(&written)), written, "{}", case["title"]);
+                "ok"
+            }
+            Reading::NeedsNewer { .. } => "needs newer",
+            Reading::Mistakes(_) => "mistake",
+        };
+        assert_eq!(answer, case["state"], "{}: {:?}", case["title"], read(text.as_bytes()));
+    }
+}
+
+#[test]
+fn a_mistake_is_named_with_its_place() {
+    let good: Json = serde_json::from_str(&recipe_text("examples/sumi")).unwrap();
+    let wrong = |pointer: &str, value: Json| {
+        let mut recipe = good.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        match recipe.pointer_mut(parent).unwrap() {
+            Json::Object(members) => { members.insert(key.into(), value); }
+            Json::Array(items) => items[key.parse::<usize>().unwrap()] = value,
+            _ => unreachable!(),
+        }
+        mistakes(&recipe)
+    };
+    for (pointer, value, mistake) in [
+        ("/parts/0/settings/flow", json!(1.2), "$.parts[0].settings.flow: 1.2 is not from 0 to 1"),
+        ("/parts/0/settings/flow", json!("1"), "$.parts[0].settings.flow: is not a number"),
+        ("/parts/0/settings/count", json!(2.5), "$.parts[0].settings.count: 2.5 is not a whole number"),
+        ("/parts/0/settings/attack", json!(1), "$.parts[0].settings: has unknown `attack`"),
+        ("/parts/0/settings/grain_mode", json!("height"), "$.parts[0].settings.grain_fill_gaps: `grain_fill_gaps` needs `grain_mode` `contact`"),
+        ("/parts/0/settings/overlap", json!("wet"), "$.parts[0].settings.overlap: \"wet\" is not one of the words here"),
+        ("/parts/0/engine", json!("bristle"), "$.parts[0].engine: \"bristle\" is not one of the words here"),
+        ("/parts/0/tip/shape", json!("rectangle"), "$.parts[0].tip.shape: \"rectangle\" is not one of the words here"),
+        ("/parts/0/rules/0/target", json!("opacity"), "$.parts[0].rules[0].target: \"opacity\" is not one of the words here"),
+        ("/parts/0/rules/0/by", json!("time"), "$.parts[0].rules[0].by: \"time\" is not one of the words here"),
+        ("/parts/0/rules/0/in", json!([0.5, 0.5]), "is less than 0.000001 wide"),
+        ("/parts/0/rules/0/out", json!([0, 32769]), "rules[0].out[1]: 32769 is not from -32768 to 32768"),
+        ("/parts/0/rules/0/curve", json!([[0, 0], [0.5, 1], [0.5, 0], [1, 1]]), "x must rise from 0 to 1"),
+        ("/parts/0/tip/images/0/when", json!({"stamp": [1.25, 1.75]}), "when.stamp: never holds"),
+        ("/tool", json!("clone"), "$.tool: needs `engine` `retouch`"),
+        ("/name", json!(""), "$.name: `` has the wrong form"),
+        ("/id", json!("sumi"), "$.id: `sumi` has the wrong form"),
+        ("/note", json!(1), "$: has unknown `note`"),
+    ] {
+        let found = wrong(pointer, value);
+        assert!(found.iter().any(|found| found.contains(mistake)), "{mistake}\n{found:?}");
+    }
+    for refused in ["{\"format\":\"capy.brush\",\"format\":\"capy.brush\"}", "[]", "{}", "{\"format\":\"capy.brush\",\"version\":0}"] {
+        assert!(matches!(read(refused.as_bytes()), Reading::Mistakes(_)), "{refused}");
+    }
+}
+
+#[test]
+fn the_second_brush_refuses_what_belongs_to_the_main_one() {
+    let mut pair: Json = serde_json::from_str(&recipe_text("examples/pair")).unwrap();
+    for setting in table::settings().filter_map(|s| s.on(Engine::Stamp)) {
+        let Some(reason) = setting.main_only else { continue };
+        pair["parts"][1]["settings"][setting.id] = json!(1);
+        let expected = format!("$.parts[1].settings.{}: is set on the main brush only: {}", setting.id, reason.why());
+        assert!(mistakes(&pair).contains(&expected), "{expected}");
+        pair["parts"][1]["settings"].as_object_mut().unwrap().remove(setting.id);
+    }
+    pair["parts"][1]["combine"] = json!("linear_height");
+    assert_eq!(mistakes(&pair), ["$.parts[1].combine: \"linear_height\" is not one of the words here"]);
+    pair["parts"][1]["combine"] = json!("wash");
+    let second = opened(&pair.to_string()).second.unwrap();
+    assert_eq!((second.combine, second.strength), (Join::Wash, pair["parts"][1]["strength"].as_f64().unwrap_or(1.0)));
+}
+
+#[test]
+fn the_second_brush_takes_its_size_from_the_main_one() {
+    let mut pair = opened(&recipe_text("examples/pair"));
+    let mut size = |main: f64, ratio: f64, offset: f64| {
+        pair.main.settings.insert("size", Value::Number(main));
+        let second = pair.second.as_mut().unwrap();
+        (second.size_ratio, second.size_offset_px) = (ratio, offset);
+        compile(&pair, &|name| Some(name.into())).unwrap().second.unwrap().brush.diameter
+    };
+    assert_eq!([size(20.0, 1.0, 0.0), size(20.0, 1.5, -4.0), size(20.0, 0.0, 7.0), size(20.0, 0.0, 0.0)], [20.0, 26.0, 7.0, 0.01]);
+    assert_eq!([size(20000.0, 100.0, 0.0), size(327.6801, 100.0, -32768.0)], [32768.0, 0.01]);
+    assert_eq!(size(327.7824, 100.0, -32768.0), 10.24);
+}
+
+#[test]
+fn a_newer_brush_is_kept_with_its_name_and_images() {
+    let mut newer: Json = serde_json::from_str(&recipe_text("examples/pair")).unwrap();
+    newer["version"] = json!(2);
+    newer["name"] = json!("Later");
+    newer["parts"] = json!([{"later": [{"image": "a"}]}, {"image": "b"}]);
+    newer["info"] = json!({"image": "c"});
+    newer["source"] = json!({"values": {"image": "d"}, "images": [{"image": "e"}]});
+    let images = ["a", "b", "e"].map(String::from).into();
+    assert_eq!(read(newer.to_string().as_bytes()), Reading::NeedsNewer { name: Some("Later".into()), images });
+}
+
+#[test]
+fn the_same_recipe_is_the_same_text_however_it_was_written() {
+    let written = r#"{"version":1.0,"format":"capy.brush","tool":"brush","name":"A","id":"00000000000000000000000000000000","parts":[
+        {"tip":{"shape":"round"},"settings":{"flow":0.50,"count":1,"size":2e1},"engine":"stamp","id":"main","rules":[
+        {"id":"b","target":"flow","how":"multiply","by":"pressure","out":[0,1],"in":[0,1],"curve":[[0,0],[1,1]]},
+        {"id":"a","target":"size","how":"multiply","value":0.5}]}]}"#;
+    let text = concat!(
+        r#"{"format":"capy.brush","version":1,"id":"00000000000000000000000000000000","name":"A","tool":"brush","parts":["#,
+        r#"{"id":"main","engine":"stamp","settings":{"flow":0.5,"size":20},"tip":{"shape":"round"},"rules":["#,
+        r#"{"id":"a","target":"size","how":"multiply","value":0.5},{"id":"b","target":"flow","how":"multiply","by":"pressure","out":[0,1]}]}]}"#,
+    );
+    assert_eq!(write(&opened(written)), text);
+    assert_eq!(write(&opened(text)), text);
+}
+
+#[test]
+fn a_brush_mixes_paint_only_when_the_recipe_says_so() {
+    let mut recipe = opened(&recipe_text("examples/pair"));
+    let mut mixes = |id: &'static str, v: f64| {
+        recipe.main.settings.insert(id, Value::Number(v));
+        compile(&recipe, &|name| Some(name.into())).unwrap().brush.mixes_stamp_paint()
+    };
+    for id in table::MIXING {
+        let still = if id == "charge" { 1.0 } else { 0.0 };
+        assert_eq!([mixes(id, still), mixes(id, 0.4), mixes(id, still)], [false, true, false], "{id}");
+    }
+}
+
+#[test]
+fn a_rule_or_a_second_color_makes_a_brush_mix_paint() {
+    let mut recipe = opened(&recipe_text("examples/pair"));
+    let mix = |recipe: &Recipe| compile(recipe, &|name| Some(name.into())).unwrap().brush.wet_mix;
+    assert!(!mix(&recipe).is_active());
+    for target in ["charge", "dilution", "pull"] {
+        recipe.main.rules = vec![Rule { id: "wet".into(), target, how: How::Add, effect: Effect::Value(0.25), when: When::new(), scale: None }];
+        assert!(mix(&recipe).driven, "{target}");
+    }
+    recipe.main.rules.clear();
+    recipe.main.tip.second_color = Some(TipColor { image: "a".repeat(64), strength: 0.5 });
+    assert!(mix(&recipe).driven);
+}
+
+#[test]
+fn every_brush_that_can_be_read_can_be_painted() {
+    for case in cases().filter(|case| case["state"] == "ok") {
+        let recipe = opened(case["recipe"].as_str().unwrap());
+        let painted = compile(&recipe, &|name| Some(name.into())).unwrap_or_else(|refused| panic!("{}: {refused:?}", case["title"]));
+        for brush in [Some(&painted.brush), painted.second.as_ref().map(|second| &second.brush)].into_iter().flatten() { brush.validate().unwrap(); }
+    }
+    let missing = compile(&opened(&recipe_text("examples/pair")), &|_| None).unwrap_err();
+    assert!(missing.iter().all(|mistake| mistake.why.ends_with("is missing")), "{missing:?}");
+}
+
+#[test]
+fn sizes_and_curve_steps_stay_in_the_file_as_they_were_written() {
+    for v in [0.1, 1.0 / 3.0, 5e-324, 1.7976931348623157e308, 9007199254740991.0, 123456789012345680.0, -0.0] {
+        let mut recipe = opened(&recipe_text("examples/pair"));
+        recipe.main.rules = vec![Rule { id: "r".into(), target: "size", how: How::Multiply, effect: Effect::Driven(Response { by: Input::SpeedPx, range: [v, 1e6], curve: None }, [1.0, 2.0]), when: When::new(), scale: None }];
+        let text = write(&recipe);
+        let json: Json = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["parts"][0]["rules"][0]["in"][0].as_f64().unwrap(), v, "{text}");
+    }
+}
+
+#[test]
+fn a_second_color_on_the_tip_counts_as_its_picture() {
+    let mut brush = json!({"format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "A", "tool": "brush", "parts": [{
+        "id": "main", "engine": "stamp", "settings": {"angle": 30, "flip_x": 0.5},
+        "tip": {"shape": "round", "second_color": {"image": "a".repeat(64), "strength": 0.5}}}]});
+    let shape = compile(&opened(&brush.to_string()), &|name| Some(name.into())).unwrap().brush;
+    assert_eq!((shape.angle_radians, shape.shape.flip_x_probability), (30_f32.to_radians(), 0.5));
+    brush["tool"] = json!("eraser");
+    assert!(mistakes(&brush).contains(&"$.parts[0].tip.second_color: needs a `tool` other than `eraser`".into()));
+}
+
+#[test]
+fn a_blend_or_filter_tip_holds_one_image() {
+    let brush = |engine: &str, images: usize| json!({"format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "A", "tool": "blend", "parts": [{
+        "id": "main", "engine": engine, "settings": {}, "tip": {"shape": "images", "images": (0..images).map(|i| json!({
+            "id": format!("i{i}"), "image": i.to_string().repeat(64), "when": {"stamp": [2, null]}, "rules": [{"id": "big", "target": "size", "how": "multiply", "value": 2}],
+        })).collect::<Vec<_>>()}}]});
+    for engine in ["blend", "filter"] {
+        let one = compile(&opened(&brush(engine, 1).to_string()), &|name| Some(name.into())).unwrap().brush;
+        assert_eq!((one.tip_images[0].when.len(), one.tip_images[0].rules.len()), (1, 1));
+        assert_eq!(mistakes(&brush(engine, 2)), ["$.parts[0].tip.images: has 2 items, not 1 to 1"]);
+    }
+}
+
+#[test]
+fn a_brush_has_room_for_all_its_rules_beside_its_sliders() {
+    use table::{Field, PART_RULES};
+    let amounts = table::procreate_settings().filter(|s| matches!(s.field, Field::Amount(..))).count();
+    for engine in Engine::ALL {
+        let sliders = table::settings().filter_map(|s| s.on(*engine)).filter(|s| s.target.is_some() && (matches!(s.field, Field::Slot) || s.id.starts_with("scatter_"))).count();
+        let imported = if *engine == Engine::Procreate { amounts } else { 0 };
+        assert!(PART_RULES + sliders + imported <= crate::MAX_BRUSH_MAPPINGS, "{engine:?}: {sliders} sliders, {imported} amounts");
+    }
+}
+
+#[test]
+fn a_scatter_brush_says_how_its_colors_mix() {
+    let brush = |kind: &str| json!({"format": "capy.brush", "version": 1, "id": "0".repeat(32), "name": "A", "tool": "blend", "parts": [{
+        "id": "main", "engine": "filter", "settings": {"filter_kind": kind, "color_mixing": "classic"}, "tip": {"shape": "round"}}]});
+    let compiled = compile(&opened(&brush("scatter").to_string()), &|_| None).unwrap();
+    assert_eq!(compiled.brush.wet_mix.mix_space, crate::ColorMixSpace::Classic);
+    assert_eq!(mistakes(&brush("dither")), ["$.parts[0].settings.color_mixing: `color_mixing` needs `filter_kind` other than `dither`"]);
+}

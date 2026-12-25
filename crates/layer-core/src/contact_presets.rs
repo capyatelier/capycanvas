@@ -217,7 +217,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                     input_max: 780.0,
                     output_scale: -0.10,
                     output_bias: 1.0,
-                    curve: BrushCurve::LINEAR,
+                    curve: BrushCurve::LINEAR, rule: None,
                 },
             ]);
         }
@@ -345,7 +345,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                     input_max: 960.0,
                     output_scale: -0.14,
                     output_bias: 1.0,
-                    curve: BrushCurve::LINEAR,
+                    curve: BrushCurve::LINEAR, rule: None,
                 },
             ]);
         }
@@ -497,7 +497,7 @@ pub(crate) fn flat_contact(preset: DefaultBrushPreset) -> BrushSnapshot {
         input_max: input[1],
         output_bias: start,
         output_scale: end - start,
-        curve: BrushCurve::LINEAR,
+        curve: BrushCurve::LINEAR, rule: None,
     };
     let pressure = |target, light| response(BrushSensor::Pressure, target, [0.0, 1.0], light, 1.0);
     let lean = |aspect| response(BrushSensor::TiltMagnitude, BrushTarget::Aspect, [0.0, 1.0], 1.0, aspect);

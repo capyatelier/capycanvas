@@ -55,7 +55,7 @@ pub(super) fn dab(color: [f32; 4]) -> Dab {
         center: Point { x: 64., y: 64. },
         radii: [60., 60.],
         rotation: [1., 0.],
-        motion: [0.; 2],
+        dilution: 0.0, motion: [0.; 2],
         color_rgba_linear: color,
         flow: 1.,
         hardness: 1.,

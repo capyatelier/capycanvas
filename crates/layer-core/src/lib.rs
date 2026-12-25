@@ -25,6 +25,8 @@ mod image_metadata;
 pub use image_metadata::{ImageResolution, PhotoMetadata, ResolutionUnit};
 mod brush_options;
 pub use brush_options::*;
+mod brush_rules;
+pub use brush_rules::{BrushCondition, BrushRule, BrushRuleScale, BrushTipImage, RuleCurve, RuleSum, MAX_RULE_VALUE, combine};
 mod contact;
 pub use contact::{BrushContact, BrushDryMedia, BrushDryPose};
 mod contact_presets;
@@ -45,6 +47,7 @@ pub mod raster_storage;
 pub mod tile_io;
 pub use effect_catalog::*;
 mod layers;
+pub mod recipe;
 mod retouch;
 pub use retouch::{CloneSource, Retouch, RetouchSource};
 mod selection;
@@ -322,8 +325,10 @@ pub enum StrokeTool {
 
 pub const BRUSH_CURVE_SAMPLES: usize = 16;
 pub const MAX_BRUSH_DIAMETER: f32 = 32_768.0;
-pub const MAX_BRUSH_MAPPINGS: usize = 32;
+pub const MAX_BRUSH_MAPPINGS: usize = 88;
+pub const MAX_BRUSH_SPACING: f32 = 10.0;
 pub const MAX_BRUSH_SCATTER_DIAMETERS: f32 = 16.0;
+pub const MAX_BRUSH_SHIFT_DIAMETERS: f32 = 16.0;
 pub const SCATTER_DYNAMIC_DIAMETERS: f32 = 2.0;
 pub const MAX_BRUSH_STAMP_COUNT: u8 = 100;
 pub const MAX_BRUSH_TIP_IMAGES: usize = 16;
@@ -346,6 +351,8 @@ pub enum BrushSensor {
 }
 
 impl BrushSensor {
+    pub const fn turns(self) -> bool { matches!(self, Self::Direction | Self::TiltDirection | Self::Twist) }
+
     pub const fn natural_range(self) -> (f32, f32) {
         match self {
             Self::Speed => (0.0, 2000.0),
@@ -380,6 +387,9 @@ pub enum BrushTarget {
     GrainInteriorStreaks,
     GrainEdgeSoftness,
     GrainTextureWidth,
+    Dilution,
+    ShiftAlong,
+    ShiftAcross,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -423,7 +433,8 @@ impl BrushCurve {
         ],
     };
 
-    pub fn sample(self, input: f32) -> f32 {
+    #[inline]
+    pub fn sample(&self, input: f32) -> f32 {
         sample_uniform_table(&self.samples, input)
     }
 }
@@ -433,7 +444,7 @@ impl BrushCurve {
 /// Sensor values are normalized from `input_min..input_max`; the curve is then
 /// sampled and transformed by `output = curve * scale + bias` before combining
 /// it with the selected target register. Mappings are evaluated in order.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushMapping {
     pub sensor: BrushSensor,
     pub target: BrushTarget,
@@ -443,6 +454,8 @@ pub struct BrushMapping {
     pub output_scale: f32,
     pub output_bias: f32,
     pub curve: BrushCurve,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Arc<BrushRule>>,
 }
 
 impl BrushMapping {
@@ -456,6 +469,7 @@ impl BrushMapping {
             output_scale: 0.85,
             output_bias: 0.15,
             curve: BrushCurve::LINEAR,
+            rule: None,
         }
     }
 }
@@ -579,7 +593,7 @@ impl BrushSecondTip {
         let ranges = [
             (self.strength, 0.0, 1.0),
             (self.size, 0.05, 4.0),
-            (self.spacing, 0.005, 10.0),
+            (self.spacing, 0.005, MAX_BRUSH_SPACING),
             (self.roundness, 0.02, 1.0),
             (self.angle, -std::f32::consts::PI, std::f32::consts::PI),
             (self.follow, 0.0, 1.0),
@@ -953,6 +967,8 @@ pub struct BrushPath {
     pub fade_steps: u32,
     #[serde(default)]
     pub spacing_offset_px: f32,
+    #[serde(default)]
+    pub shift: [f32; 2],
 }
 
 impl Default for BrushPath {
@@ -967,6 +983,7 @@ impl Default for BrushPath {
             particle_bias: 0.0,
             fade_steps: 0,
             spacing_offset_px: 0.0,
+            shift: [0.0; 2],
         }
     }
 }
@@ -1370,6 +1387,8 @@ pub struct BrushWetMix {
     pub average: f32,
     #[serde(default, deserialize_with = "deserialize_transparency_lenient")]
     pub transparency: WetTransparency,
+    #[serde(default)]
+    pub driven: bool,
 }
 
 impl BrushWetMix {
@@ -1385,12 +1404,12 @@ impl BrushWetMix {
             || self.wetness_jitter > 0.0
             || self.charge < 1.0
             || self.attack < 1.0
+            || self.driven
     }
 
     pub fn lays_paint(&self) -> bool {
         self.transparency == WetTransparency::Fill
-            && self.charge > 0.0
-            && (self.dilution < 1.0 || self.wetness_jitter > 0.0)
+            && (self.driven || self.charge > 0.0 && (self.dilution < 1.0 || self.wetness_jitter > 0.0))
     }
 }
 
@@ -1409,6 +1428,7 @@ impl Default for BrushWetMix {
             mix_space: ColorMixSpace::LinearRgb,
             average: 0.0,
             transparency: WetTransparency::Fill,
+            driven: false,
         }
     }
 }
@@ -1568,11 +1588,15 @@ impl Default for BrushBounds {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushSnapshot {
     pub tip: BrushTip,
+    #[serde(default)]
+    pub tip_images: Arc<[BrushTipImage]>,
     /// Straight linear document RGB; coverage alpha is bounded independently.
     pub color_rgba_linear: [f32; 4],
     pub diameter: f32,
     /// Maximum contribution of one stroke over the existing paint.
     pub opacity: f32,
+    #[serde(default = "default_one")]
+    pub stamp_opacity: f32,
     /// Analytic-tip edge hardness, applied independently to each emitted dab.
     /// Mask tips define their own coverage and ignore this value.
     pub hardness: f32,
@@ -1618,9 +1642,11 @@ impl Default for BrushSnapshot {
     fn default() -> Self {
         Self {
             tip: BrushTip::AnalyticEllipse,
+            tip_images: Default::default(),
             color_rgba_linear: [0.02, 0.02, 0.018, 1.0],
             diameter: 12.0,
             opacity: 1.0,
+            stamp_opacity: 1.0,
             hardness: 0.82,
             flow: 0.9,
             spacing: 0.12,
@@ -1669,6 +1695,7 @@ impl BrushSnapshot {
             self.color_rgba_linear[3],
             self.diameter,
             self.opacity,
+            self.stamp_opacity,
             self.hardness,
             self.flow,
             self.spacing,
@@ -1681,7 +1708,7 @@ impl BrushSnapshot {
             || !(0.0..=1.0).contains(&self.opacity)
             || !(0.0..=1.0).contains(&self.hardness)
             || !(0.0..=1.0).contains(&self.flow)
-            || !(0.005..=10.0).contains(&self.spacing)
+            || !(0.005..=MAX_BRUSH_SPACING).contains(&self.spacing)
             || !(0.02..=50.0).contains(&self.aspect)
         {
             return Err(BrushError::InvalidBase);
@@ -1709,21 +1736,21 @@ impl BrushSnapshot {
         if self.mappings.len() > MAX_BRUSH_MAPPINGS {
             return Err(BrushError::TooManyMappings);
         }
-        for (index, mapping) in self.mappings.iter().enumerate() {
-            let scalars = [
-                mapping.input_min,
-                mapping.input_max,
-                mapping.output_scale,
-                mapping.output_bias,
-            ];
-            if scalars.iter().any(|value| !value.is_finite())
-                || (mapping.input_max - mapping.input_min).abs() <= f32::EPSILON
-                || mapping.curve.samples.iter().any(|value| !value.is_finite())
-            {
-                return Err(BrushError::InvalidMapping(index));
-            }
+        if let Some(index) = self.all_rules().position(|mapping| !mapping.valid()) {
+            return Err(BrushError::InvalidMapping(index));
         }
         Ok(())
+    }
+
+    pub fn all_rules(&self) -> impl Iterator<Item = &BrushMapping> {
+        self.mappings.iter().chain(self.tip_images.iter().flat_map(|image| image.rules.iter()))
+    }
+
+    pub fn changes(&self, target: BrushTarget) -> bool { self.all_rules().any(|mapping| mapping.target == target) }
+
+    pub fn senses(&self, sensor: BrushSensor) -> bool {
+        self.all_rules().flat_map(BrushMapping::sensors).chain(self.tip_images.iter().flat_map(|image| &image.when).map(|when| when.sensor))
+            .any(|sensed| sensed == sensor)
     }
 
     pub fn plain_dry_ink_contact(&self) -> bool {
@@ -1751,7 +1778,7 @@ impl BrushSnapshot {
             false,
             self.rendering.accumulation,
             self.grain.as_ref().is_some_and(BrushGrain::is_contact)
-                && self.mappings.iter().any(|m| m.target == BrushTarget::GrainInteriorStreaks),
+                && self.changes(BrushTarget::GrainInteriorStreaks),
         )
     }
 
@@ -1776,7 +1803,7 @@ impl BrushSnapshot {
         match self.execution {
             BrushExecution::Smudge | BrushExecution::Liquify => true,
             BrushExecution::Dry if self.mixes_stamp_paint() => {
-                self.wet_mix.dilution >= 1.0 && self.wet_mix.charge == 0.0 && self.wet_mix.attack == 0.0
+                self.wet_mix.dilution >= 1.0 && self.wet_mix.charge == 0.0 && self.wet_mix.attack == 0.0 && !self.wet_mix.driven
             }
             _ => false,
         }
@@ -1847,7 +1874,7 @@ impl BrushSnapshot {
         self.active_second_tip().is_some_and(|second| second.mode == SecondTipMode::Color)
             || self.color_dynamics.stamp_secondary_jitter > 0.0
             || self.color_dynamics.stroke_secondary_jitter > 0.0
-            || self.mappings.iter().any(|mapping| {
+            || self.all_rules().any(|mapping| {
                 mapping.target == BrushTarget::SecondaryColor
                     && (mapping.output_scale != 0.0 || mapping.output_bias != 0.0)
             })
@@ -1919,6 +1946,7 @@ impl BrushSnapshot {
             self.wet_mix.blur,
             self.wet_mix.wetness_jitter,
             self.wet_mix.average,
+            self.stamp_opacity,
             self.blender.reach,
             self.blender.scale,
             self.blender.recess,
@@ -1974,6 +2002,9 @@ impl BrushSnapshot {
             || !(-1.0..=1.0).contains(&self.path.particle_bias)
             || self.path.fade_steps > 100_000
             || self.path.spacing_offset_px > 16.0
+            || !self.path.shift.iter().all(|shift| shift.abs() <= MAX_BRUSH_SHIFT_DIAMETERS)
+            || !self.tip_images.is_empty() && self.tip_images.len() != self.tip.assets().len()
+            || !self.tip_images.iter().all(BrushTipImage::valid)
             || self.path.jitter_along > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.jitter_across > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.continuous_rate_hz > 1_000.0
@@ -2028,11 +2059,12 @@ impl BrushSnapshot {
             (BrushTarget::ScatterAlong, self.path.jitter_along),
             (BrushTarget::ScatterAcross, self.path.jitter_across),
         ]
-        .map(|(target, jitter)| (jitter + self.target_range(target).1).max(0.0));
-        let scatter_radius = scatter[0]
-            .min(MAX_BRUSH_SCATTER_DIAMETERS)
-            .hypot(scatter[1].min(MAX_BRUSH_SCATTER_DIAMETERS))
-            * extent;
+        .map(|(target, jitter)| (jitter + self.target_range(target).1).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
+        let shift = [BrushTarget::ShiftAlong, BrushTarget::ShiftAcross].map(|target| {
+            let (back, ahead) = self.target_range(target);
+            back.abs().max(ahead.abs()).min(MAX_BRUSH_SHIFT_DIAMETERS)
+        });
+        let scatter_radius = (scatter[0] + shift[0]).hypot(scatter[1] + shift[1]) * extent;
         let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5, |m|
             m.poses.iter().flat_map(|p| p.radii).fold(1_f32, f32::max) * 1.5);
         let second = self.active_second_tip().filter(|second| second.mode.follows_path()).map_or(0.0, |second| second.reach(diameter));
@@ -2055,15 +2087,13 @@ impl BrushSnapshot {
             dynamics.stamp_lightness_jitter, dynamics.stamp_secondary_jitter]
             .into_iter().any(|jitter| jitter != 0.0)
             || self.options.as_deref().is_some_and(|o| o.darkness_jitter[0] != 0.0)
-            || self.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|mapping| matches!(mapping.target,
-                BrushTarget::Hue | BrushTarget::Saturation | BrushTarget::Lightness | BrushTarget::SecondaryColor))
+            || [BrushTarget::Hue, BrushTarget::Saturation, BrushTarget::Lightness, BrushTarget::SecondaryColor].into_iter().any(|target| self.changes(target))
     }
 
     pub fn full_contacts_cover_end_pose(&self) -> bool {
         self.contact.is_some_and(|contact| self.aspect == 1. || contact.rectangular)
             && self.shape.amplitude_law != AmplitudeLaw::OneSided
-            && !self.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|mapping| matches!(mapping.target,
-                BrushTarget::Flow | BrushTarget::Opacity | BrushTarget::Hardness | BrushTarget::Aspect))
+            && ![BrushTarget::Flow, BrushTarget::Opacity, BrushTarget::Hardness, BrushTarget::Aspect].into_iter().any(|target| self.changes(target))
     }
 
     pub fn target_range(&self, target: BrushTarget) -> (f32, f32) {
@@ -2091,44 +2121,41 @@ impl BrushSnapshot {
             | BrushTarget::SecondaryColor => 0.0,
             BrushTarget::GrainDepth => self.grain.as_ref().map_or(0.0, |grain| grain.depth),
             BrushTarget::Pull => self.wet_mix.pull,
-            BrushTarget::Deposit => self.wet_mix.attack,
+            BrushTarget::Deposit => self.wet_mix.charge,
             BrushTarget::DeformStrength => self.deform.strength,
             BrushTarget::Count => f32::from(self.shape.count),
             BrushTarget::GrainFillGaps => self.grain.as_ref().map_or(1.0, |grain| grain.contact_fill),
             BrushTarget::GrainInteriorStreaks => self.grain.as_ref().map_or(0.0, |grain| grain.interior_streaks),
             BrushTarget::GrainEdgeSoftness => self.grain.as_ref().map_or(DEFAULT_EDGE_SOFTNESS, |grain| grain.edge_softness),
             BrushTarget::GrainTextureWidth => self.grain.as_ref().map_or(1.0, |grain| grain.texture_width),
+            BrushTarget::Dilution => self.wet_mix.dilution,
+            BrushTarget::ShiftAlong => self.path.shift[0],
+            BrushTarget::ShiftAcross => self.path.shift[1],
         };
-        let mut range = (base, base);
         let natural_set = (natural && self.curve_evaluator == CurveEvaluator::NaturalTable)
             .then_some(self.natural_curves.as_deref())
             .flatten();
-        for mapping in self
-            .mappings
-            .iter()
-            .take(MAX_BRUSH_MAPPINGS)
-            .filter(|item| item.target == target)
-        {
-            let samples: &[f32] = if mapping.sensor == BrushSensor::Pressure
+        let widened = |range: (f32, f32), mapping: &BrushMapping| {
+            let samples = if mapping.sensor == BrushSensor::Pressure
                 && let Some(set) = natural_set
                 && let Some(table) = ResponseChannel::for_pressure_target(target)
                     .and_then(|ch| set.table(ch))
                     .or_else(|| set.table(ResponseChannel::PressureOverall))
             {
-                table.samples()
+                table.samples().to_vec()
             } else {
-                &mapping.curve.samples
+                mapping.heights()
             };
             let mut curve_min = f32::INFINITY;
             let mut curve_max = f32::NEG_INFINITY;
-            for &value in samples {
+            for value in samples {
                 if value.is_finite() {
                     curve_min = curve_min.min(value);
                     curve_max = curve_max.max(value);
                 }
             }
             if !curve_min.is_finite() {
-                continue;
+                return range;
             }
             let flat_taper = tapered_diameter
                 && target == BrushTarget::Diameter
@@ -2150,7 +2177,7 @@ impl BrushSnapshot {
                 ];
                 (outputs[0].min(outputs[1]), outputs[0].max(outputs[1]))
             };
-            range = match mapping.combine {
+            let changed = match mapping.combine {
                 BrushCombine::Replace => contribution,
                 BrushCombine::Add => (range.0 + contribution.0, range.1 + contribution.1),
                 BrushCombine::Multiply => {
@@ -2167,8 +2194,11 @@ impl BrushSnapshot {
                         })
                 }
             };
-        }
-        range
+            if mapping.when().is_empty() && mapping.scale().is_none() { changed } else { (changed.0.min(range.0), changed.1.max(range.1)) }
+        };
+        let over = |range, rules: &[BrushMapping]| rules.iter().filter(|rule| rule.target == target).fold(range, widened);
+        let every_image = over((base, base), &self.mappings);
+        self.tip_images.iter().map(|image| over(every_image, &image.rules)).fold(every_image, |all, own| (all.0.min(own.0), all.1.max(own.1)))
     }
 }
 
@@ -4680,7 +4710,7 @@ mod tests {
             input_max: 1.0,
             output_scale: 0.5,
             output_bias: 0.0,
-            curve: BrushCurve::LINEAR,
+            curve: BrushCurve::LINEAR, rule: None,
         }]);
         assert!(mapped.uses_second_color());
 
@@ -4827,7 +4857,7 @@ mod tests {
                 input_max: 10.0,
                 output_scale: -0.5,
                 output_bias: 1.0,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::StrokeDiameters,
@@ -4837,7 +4867,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.12,
                 output_bias: 0.0,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::Pressure,
@@ -4847,7 +4877,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.5,
                 output_bias: 0.5,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::Pressure,
@@ -4857,7 +4887,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.5,
                 output_bias: 0.8,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
         ]);
         assert!(brush.validate().is_ok());

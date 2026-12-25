@@ -128,7 +128,7 @@ fn make_dab(center: [f32; 2], radius: f32, color: [f32; 4], flow: f32, hardness:
         center: Point { x: center[0], y: center[1] },
         radii: [radius, radius],
         rotation: [1.0, 0.0],
-        motion: [0.0; 2],
+        dilution: 0.0, motion: [0.0; 2],
         color_rgba_linear: color,
         flow,
         hardness,
@@ -10457,6 +10457,7 @@ fn wet_tap_over_a_dark_pixel(at: [f32; 2]) -> [f32; 4] {
     brush.rendering.anti_aliasing = false;
     let mut tap = make_dab(at, 0.5, [1.0; 4], 1.0, 1.0);
     tap.contact = [1.0, 0.0, 0.0, 1.0];
+    tap.dilution = brush.wet_mix.dilution;
     tap.material = [0.0, 0.0, 1.0, 0.0];
     submit_settled(
         &mut r,
@@ -10599,6 +10600,7 @@ fn a_nearly_fully_diluted_wet_stamp_still_lays_its_least_opacity_over_clear_canv
     brush.wet_mix = BrushWetMix { dilution: 0.99998, pull: 0.5, attack: 1.0, charge: 1.0, blur: 0.0, wetness_jitter: 0.0, ..Default::default() };
     let mut dab = make_dab([32.0, 32.0], 16.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
     dab.contact = [1.0, 0.0, 0.0, 1.0];
+    dab.dilution = brush.wet_mix.dilution;
     dab.material = [0.0, 0.5, 1.0, 0.0];
     submit_settled(
         &mut r,
@@ -11191,7 +11193,7 @@ fn a_wet_dab_that_moves_no_paint_leaves_its_coverage_for_the_next() {
     for (dilution, pull, first) in [(0.8, 0.0, 0.00002), (0.0, 0.1, 0.000009)] {
         let wet_mix = BrushWetMix { dilution, pull, attack: 1.0, charge: 1.0, ..Default::default() };
         let brush = wet_test_brush(wet_mix, BrushAccumulation::Max);
-        let dabs = [wet_test_dab(52.0, 0.0, pull, first), wet_test_dab(61.6, 0.4, pull, 1.0)];
+        let dabs = [wet_test_dab(52.0, 0.0, pull, first), wet_test_dab(61.6, 0.4, pull, 1.0)].map(|dab| Dab { dilution, ..dab });
         let p = wet_stamp_over(0.0, &brush, &dabs)[32 * 128 + 56];
         assert!(p[3] > 0.15, "dilution {dilution}: a loaded dab must paint where a nearly empty one passed first, got {p:?}");
     }
@@ -11207,6 +11209,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     let at = |distance: f32, flow: f32| {
         let mut dab = make_dab([16.0 + distance * 16.0, 32.0], 8.0, [0.0, 0.0, 1.0, 1.0], flow, 1.0);
         dab.contact[2] = distance;
+        dab.dilution = style.wet_mix.dilution;
         dab.material = [0.0, 0.5, 1.0, 0.0];
         dab
     };
@@ -11245,7 +11248,7 @@ fn a_wet_stamp_breaks_up_where_stroke_distance_deepens_its_paper() {
         input_max: 120.0,
         output_scale: 1.0,
         output_bias: 0.0,
-        curve: layer_core::BrushCurve::LINEAR,
+        curve: layer_core::BrushCurve::LINEAR, rule: None,
     }]);
     brush.rendering.accumulation = BrushAccumulation::Flow;
     brush.color_rgba_linear = [0.8, 0.1, 0.1, 1.0];
@@ -11337,6 +11340,7 @@ fn wet_stamp_golden_models_and_strip_matches_canvas() {
         brush.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.0, mix_space: mix, ..Default::default() };
         let mut dab = make_dab([64.0, 32.0], 32.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
         dab.contact = [1.0, 0.0, 0.0, 1.0];
+        dab.dilution = brush.wet_mix.dilution;
         let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
         submit_settled(
             &mut r,
@@ -11467,6 +11471,7 @@ fn wet_stamp_defers_nonresident_base_tile_without_erasing() {
     let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
     let mut dab = make_dab([64.0, 64.0], 32.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
     dab.contact = [1.0, 0.0, 0.0, 1.0];
+    dab.dilution = brush.wet_mix.dilution;
     submit_ready(
         &mut r,
         FramePacket {
@@ -11524,9 +11529,11 @@ fn wet_stamp_interpolated_dabs_request_evicted_intermediate_page() {
     let mut d0 = make_dab([234.0, 318.0], 20.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
     d0.radii = [20.0, 60.0];
     d0.contact = [1.0, 0.0, 0.0, 1.0];
+    d0.dilution = brush.wet_mix.dilution;
     let mut d1 = make_dab([278.0, 194.0], 20.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
     d1.radii = [20.0, 60.0];
     d1.contact = [1.0, 0.0, 1.1, 1.0];
+    d1.dilution = brush.wet_mix.dilution;
     let b0 = dab_pixel_bounds(&d0, true, extent).unwrap();
     let b1 = dab_pixel_bounds(&d1, true, extent).unwrap();
     assert!(b0.2 <= 256 && b0.1 >= 256, "d0 must stay strictly inside page [0, 1]: {b0:?}");
@@ -11649,6 +11656,7 @@ fn wet_stamp_prepares_f32_pipeline_for_faint_8bit_dab() {
     let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
     let mut dab = make_dab([64.0, 64.0], 16.0, [1.0, 0.5, 0.0, 1.0], 0.00001, 1.0);
     dab.contact = [1.0, 0.0, 0.0, 1.0];
+    dab.dilution = brush.wet_mix.dilution;
     submit_settled(
         &mut r,
         FramePacket {
@@ -11700,6 +11708,7 @@ fn wet_stamp_16bit_preserves_untouched_pixels_and_uses_f32_storage() {
     let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
     let mut dab = make_dab([16.0, 16.0], 8.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
     dab.contact = [1.0, 0.0, 0.0, 1.0];
+    dab.dilution = brush.wet_mix.dilution;
 
     submit_ready(
         &mut r,
@@ -11833,6 +11842,7 @@ fn wet_stamp_honours_behind_blend_per_stroke_grain_threshold_and_edges() {
     behind_brush.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.5, ..Default::default() };
     let mut dab = make_dab([64.0, 32.0], 24.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
     dab.contact = [1.0, 0.0, 0.0, 1.0];
+    dab.dilution = behind_brush.wet_mix.dilution;
     dab.material[1] = behind_brush.wet_mix.pull;
     submit_settled(
         &mut r,
@@ -11933,6 +11943,7 @@ fn wet_stamp_honours_behind_blend_per_stroke_grain_threshold_and_edges() {
     });
     let mut gdab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
     gdab.contact = [1.0, 0.0, 0.0, 1.0];
+    gdab.dilution = grain_brush.wet_mix.dilution;
     submit_settled(
         &mut r,
         FramePacket {
@@ -11960,6 +11971,7 @@ fn wet_stamp_honours_behind_blend_per_stroke_grain_threshold_and_edges() {
     thresh_brush.wet_mix = BrushWetMix { dilution: 0.2, pull: 0.0, ..Default::default() };
     let mut tdab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 0.0);
     tdab.contact = [1.0, 0.0, 0.0, 1.0];
+    tdab.dilution = thresh_brush.wet_mix.dilution;
     submit_settled(
         &mut r,
         FramePacket {
@@ -11987,6 +11999,7 @@ fn wet_stamp_honours_behind_blend_per_stroke_grain_threshold_and_edges() {
     edge_brush.rendering.wet_edge = 0.9;
     let mut edab = make_dab([64.0, 32.0], 24.0, [0.9, 0.7, 0.5, 1.0], 0.8, 0.8);
     edab.contact = [1.0, 0.0, 0.0, 1.0];
+    edab.dilution = plain_brush.wet_mix.dilution;
     submit_settled(
         &mut r,
         FramePacket {
@@ -12077,6 +12090,7 @@ fn wet_stamp_flipped_tip_matches_deposit_axes() {
     let mut dab = make_dab([64.0, 32.0], 24.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
     dab.texture_sign = [-1.0, 1.0];
     dab.contact = [1.0, 0.0, 0.0, 1.0];
+    dab.dilution = brush.wet_mix.dilution;
     submit_settled(
         &mut r,
         FramePacket {
@@ -12127,6 +12141,7 @@ fn wet_stamp_frame_split_matches_single_batch() {
     let make_pt = |i: usize| {
         let mut d = make_dab([48.0 + i as f32 * 2.4, 32.0], 24.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
         d.contact = [1.0, 0.0, i as f32 * 0.05, 1.0];
+        d.dilution = style.wet_mix.dilution;
         d
     };
     let dabs2 = [make_pt(0), make_pt(1)];
@@ -12366,6 +12381,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
     let mut mdab = make_dab([32.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
     mdab.material[0] = 1.0;
     mdab.contact = [1.0, 0.0, 0.0, 1.0];
+    mdab.dilution = mip_brush.wet_mix.dilution;
     let mstyle = DabStyle::for_brush(&mip_brush, StrokeTool::Brush);
     submit_settled(
         &mut r,
@@ -12943,6 +12959,7 @@ fn wet_stamp_tight_spacing_bounds_wet_work_per_submission_in_strokes_previews_an
             let y = 128.0 + 48.0 * (t * std::f32::consts::TAU).sin();
             let mut dab = make_dab([x, y], 32.0, [0.85, 0.25, 0.15, 1.0], 0.8, 1.0);
             dab.contact = [1.0, 0.0, i as f32 * 1.3, 0.5];
+            dab.dilution = brush.wet_mix.dilution;
             dab.material = [0.0, brush.wet_mix.pull, brush.wet_mix.charge, 0.0];
             dab
         })
@@ -14106,7 +14123,7 @@ fn tip_bounds_gpu_handles_zero_tip_off_canvas_reload_rim_flip_mip_and_split_fram
     let mut zero_brush = default_brush(DefaultBrushPreset::Paintbrush);
     zero_brush.tip = BrushTip::Mask(zero_id);
     zero_brush.wet_mix = BrushWetMix { pull: 0.5, charge: 1.0, attack: 1.0, dilution: 0.5, ..Default::default() };
-    let zero_dab = Dab { contact: [1.0, 0.0, 0.0, 1.0], ..make_dab([128.0, 128.0], 48.0, [0.0, 1.0, 0.0, 1.0], 1.0, 1.0) };
+    let zero_dab = Dab { dilution: zero_brush.wet_mix.dilution, contact: [1.0, 0.0, 0.0, 1.0], ..make_dab([128.0, 128.0], 48.0, [0.0, 1.0, 0.0, 1.0], 1.0, 1.0) };
     submit_settled(&mut r_zero, FramePacket {
         reset_layers: true,
         dabs: &[zero_dab],
@@ -14138,18 +14155,21 @@ fn tip_bounds_gpu_handles_zero_tip_off_canvas_reload_rim_flip_mip_and_split_fram
         let d0 = Dab {
             texture_sign: [-1.0, 1.0],
             contact: [1.0, 0.0, 0.0, 1.0],
+            dilution: brush.wet_mix.dilution,
             ..make_dab([20.0, 128.0], 80.0, [0.95, 0.9, 0.1, 1.0], 1.0, 1.0)
         };
         let d1 = Dab {
             texture_sign: [-1.0, 1.0],
             rotation: [0.6, 0.8],
             contact: [1.0, 0.0, 0.5, 1.0],
+            dilution: brush.wet_mix.dilution,
             ..make_dab([150.25, 128.75], 60.0, [0.95, 0.9, 0.1, 1.0], 1.0, 1.0)
         };
         let d2 = Dab {
             texture_sign: [1.0, -1.0],
             rotation: [-0.8, 0.6],
             contact: [1.0, 0.0, 1.0, 1.0],
+            dilution: brush.wet_mix.dilution,
             ..make_dab([140.5, 110.5], 12.0, [0.1, 0.9, 0.2, 1.0], 1.0, 1.0)
         };
         if split {
@@ -14290,6 +14310,7 @@ fn wet_deposit_scalar_loop_preserves_odd_width_untouched_lanes_and_group_splits(
     let col_dab = |x: f32, opacity: f32, dist: f32| Dab {
         radii: [0.45, 24.0],
         contact: [1.0, 0.0, dist, 1.0],
+        dilution: brush.wet_mix.dilution,
         ..make_dab([x, 32.5], 1.0, [0.1, 0.85, 0.2, 1.0], opacity, 1.0)
     };
     let batch1 = [col_dab(64.5, 0.4, 0.0), col_dab(67.5, 0.4, 0.1), col_dab(128.5, 0.4, 0.2)];
@@ -16178,6 +16199,7 @@ fn paper_tooth_math_gaps_and_zero_cost_when_off() {
     wet_off.wet_mix = layer_core::BrushWetMix { dilution: 0.5, charge: 1.0, attack: 1.0, pull: 0.1, ..Default::default() };
     let mut dab_off_w = dab_off;
     dab_off_w.material[2] = 1.0;
+    dab_off_w.dilution = wet_off.wet_mix.dilution;
     submit_settled(&mut r_off, FramePacket {
         dabs: &[dab_off_w],
         dab_batches: &[make_batch(toff, 701, DabBatchKind::Persistent, true, true, 0, 1, wet_off.clone(), extent)],

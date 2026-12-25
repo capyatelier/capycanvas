@@ -477,7 +477,7 @@ fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSenso
 fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSensor, amount: f32) {
     let mut mappings = brush.mappings.to_vec();
     let index = mappings.iter().position(|m| m.target == target && m.sensor == sensor);
-    let existing = index.map(|index| mappings[index]);
+    let existing = index.map(|index| &mappings[index]);
     let curve = existing.map_or(BrushCurve::LINEAR, |m| m.curve);
     let (input_min, input_max) = existing.map_or(sensor.natural_range(), |m| (m.input_min, m.input_max));
     let peak = existing
@@ -487,14 +487,14 @@ fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSens
     let mapping = (amount != 0.).then(|| if let Some(scale) = additive_scale(target) {
         BrushMapping {
             sensor, target, combine: BrushCombine::Add, input_min, input_max,
-            output_scale: scale * amount, output_bias: 0., curve,
+            output_scale: scale * amount, output_bias: 0., curve, rule: None,
         }
     } else {
         BrushMapping {
             sensor, target, combine: BrushCombine::Multiply, input_min, input_max,
             output_scale: peak * amount,
             output_bias: if amount > 0. { peak * (1. - amount) } else { peak },
-            curve,
+            curve, rule: None,
         }
     });
     match (index, mapping) {
@@ -2365,7 +2365,7 @@ mod tests {
     #[test]
     fn a_speed_dynamic_spans_drawing_speeds_and_keeps_an_authored_range() {
         let brush = default_brush(DefaultBrushPreset::Paintbrush);
-        let speed = |brush: &BrushSnapshot| *brush.mappings.iter().find(|m| m.sensor == BrushSensor::Speed).unwrap();
+        let speed = |brush: &BrushSnapshot| brush.mappings.iter().find(|m| m.sensor == BrushSensor::Speed).unwrap().clone();
         let mapped = edit_value(&brush, "size@speed", 0.5).unwrap();
         assert_eq!((speed(&mapped).input_min, speed(&mapped).input_max), (0.0, 2000.0), "a new speed dynamic spans slow to fast strokes in canvas pixels per second");
         let mut authored = mapped.clone();
@@ -2400,7 +2400,7 @@ mod tests {
         }
         assert_eq!(value(&edited, "flow@random"), Some(0.6));
         let cleared = edit_value(&edited, "flow@random", 0.0).unwrap();
-        let rest: Vec<_> = before.iter().filter(|m| !(m.target == BrushTarget::Flow && m.sensor == BrushSensor::Random)).copied().collect();
+        let rest: Vec<_> = before.iter().filter(|m| !(m.target == BrushTarget::Flow && m.sensor == BrushSensor::Random)).cloned().collect();
         assert_eq!(cleared.mappings.to_vec(), rest, "clearing removes only that variation");
     }
 

@@ -484,11 +484,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             flow: 1.0,
             shape: BrushShape { follow_direction: 1.0, ..BrushShape::default() },
             mappings: Arc::from([
-                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1., output_bias: 0., curve: BrushCurve { samples: [0., 0.126333, 0.252667, 0.379, 0.449333, 0.519667, 0.59, 0.660333, 0.730667, 0.801, 0.804, 0.807, 0.81, 0.873333, 0.936667, 1.] } },
-                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 9., input_max: 14., output_scale: -1., output_bias: 1., curve: BrushCurve::LINEAR },
-                BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 150., input_max: 2500., output_scale: -0.6, output_bias: 1., curve: BrushCurve::LINEAR },
-                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.67, output_scale: 0.393, output_bias: 1., curve: BrushCurve::LINEAR },
-                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Rotation, combine: BrushCombine::Add, input_min: 0., input_max: 9.375, output_scale: 0.34906584, output_bias: -0.17453292, curve: BrushCurve { samples: [0.51, 0.91, 0.33, 0.005, 0.035, 0.82, 0.41, 0.065, 0.943, 0.975, 0.22, 0.055, 0.62, 0.52, 0.06, 0.92] } },
+                BrushMapping { sensor: BrushSensor::Pressure, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1., output_bias: 0., curve: BrushCurve { samples: [0., 0.126333, 0.252667, 0.379, 0.449333, 0.519667, 0.59, 0.660333, 0.730667, 0.801, 0.804, 0.807, 0.81, 0.873333, 0.936667, 1.] }, rule: None },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 9., input_max: 14., output_scale: -1., output_bias: 1., curve: BrushCurve::LINEAR, rule: None },
+                BrushMapping { sensor: BrushSensor::Speed, target: BrushTarget::Flow, combine: BrushCombine::Multiply, input_min: 150., input_max: 2500., output_scale: -0.6, output_bias: 1., curve: BrushCurve::LINEAR, rule: None },
+                BrushMapping { sensor: BrushSensor::TiltMagnitude, target: BrushTarget::Diameter, combine: BrushCombine::Multiply, input_min: 0., input_max: 0.67, output_scale: 0.393, output_bias: 1., curve: BrushCurve::LINEAR, rule: None },
+                BrushMapping { sensor: BrushSensor::StrokeDiameters, target: BrushTarget::Rotation, combine: BrushCombine::Add, input_min: 0., input_max: 9.375, output_scale: 0.34906584, output_bias: -0.17453292, curve: BrushCurve { samples: [0.51, 0.91, 0.33, 0.005, 0.035, 0.82, 0.41, 0.065, 0.943, 0.975, 0.22, 0.055, 0.62, 0.52, 0.06, 0.92] }, rule: None },
             ]),
             ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.056, rate: 84.0, pull: 1.0, character: 0.3, scale: 0.32, hardness: 0.1, paper: Some(1.0),
                 tip: Tip { pressure_gain: 0.447, engagement: 0.132, recess: 0.0 }, lift: 1.8, mix_space: ColorMixSpace::Paint })
@@ -842,7 +842,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                     input_max: 580.0,
                     output_scale: -0.68,
                     output_bias: 1.0,
-                    curve: BrushCurve::LINEAR,
+                    curve: BrushCurve::LINEAR, rule: None,
                 },
             ]);
             brush
@@ -988,7 +988,7 @@ fn liquify(diameter: f32, hardness: f32, spacing: f32, deform: BrushDeform) -> B
     BrushSnapshot { diameter, hardness, spacing, deform, flow: 1.,
         path: BrushPath { continuous_rate_hz: if matches!(deform.mode, LiquifyMode::Push | LiquifyMode::Crystals) { 0. } else { 20. }, ..Default::default() },
         mappings: if twirl { Arc::from([BrushMapping { sensor: BrushSensor::Twist, target: BrushTarget::DeformStrength,
-            combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1., output_bias: 0., curve: BrushCurve::LINEAR }]) } else { Arc::default() },
+            combine: BrushCombine::Multiply, input_min: 0., input_max: 1., output_scale: 1., output_bias: 0., curve: BrushCurve::LINEAR, rule: None }]) } else { Arc::default() },
         execution: BrushExecution::Liquify, ..Default::default() }
 }
 
@@ -1150,7 +1150,7 @@ const fn pressure_flow(bias: f32, scale: f32) -> BrushMapping {
         input_max: 1.0,
         output_scale: scale,
         output_bias: bias,
-        curve: BrushCurve::LINEAR,
+        curve: BrushCurve::LINEAR, rule: None,
     }
 }
 
@@ -1163,7 +1163,7 @@ const fn stroke_turn() -> BrushMapping {
         input_max: 1.0,
         output_scale: std::f32::consts::TAU,
         output_bias: 0.0,
-        curve: BrushCurve::LINEAR,
+        curve: BrushCurve::LINEAR, rule: None,
     }
 }
 

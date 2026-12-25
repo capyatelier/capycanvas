@@ -767,7 +767,7 @@ fn live_edit_delayed_pan_during_oversized_preview_preserves_displayed_stroke() {
         center: Point { x: 2048.0, y: 2048.0 },
         radii: [1024.0, 1024.0],
         rotation: [1.0, 0.0],
-        motion: [0.0, 0.0],
+        dilution: 0.0, motion: [0.0, 0.0],
         color_rgba_linear: giant.color_rgba_linear,
         flow: 0.9,
         hardness: 0.9,
@@ -2232,7 +2232,7 @@ fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
         input_max: 0.6,
         output_scale: 0.99999,
         output_bias: 0.00001,
-        curve: layer_core::BrushCurve::LINEAR,
+        curve: layer_core::BrushCurve::LINEAR, rule: None,
     }]);
     let mut tiny_b = tiny_a.clone();
     tiny_b.diameter = 256.0;
@@ -3085,7 +3085,7 @@ fn live_edit_split_keeps_one_storage_per_edit_and_may_round_only_at_added_store_
             input_max: 0.8,
             output_scale: 0.9,
             output_bias: 0.1,
-            curve: layer_core::BrushCurve::LINEAR,
+            curve: layer_core::BrushCurve::LINEAR, rule: None,
         }]);
         let events = dense_r3_events(86, 32.0, |i| if i <= 16 { 1.0 } else { 0.1 });
         let ref_tiles = {
@@ -3122,7 +3122,7 @@ fn live_edit_split_keeps_one_storage_per_edit_and_may_round_only_at_added_store_
             center: Point { x: 32.0, y: 32.0 },
             radii: [24.0, 24.0],
             rotation: [1.0, 0.0],
-            motion: [0.0; 2],
+            dilution: 0.0, motion: [0.0; 2],
             color_rgba_linear: [1.0, 0.0, 0.0, 1.0],
             flow: 0.3 / 65535.0,
             hardness: 1.0,
@@ -3599,7 +3599,7 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
                 input_max: 1.0,
                 output_scale: 0.6,
                 output_bias: 0.5,
-                curve: layer_core::BrushCurve::LINEAR,
+                curve: layer_core::BrushCurve::LINEAR, rule: None,
             },
             layer_core::BrushMapping {
                 sensor: layer_core::BrushSensor::StrokeDiameters,
@@ -3609,7 +3609,7 @@ fn astra_decision_check_follows_stroke_contact_replay_and_live_edit() {
                 input_max: 10.0,
                 output_scale: -0.5,
                 output_bias: 1.0,
-                curve: layer_core::BrushCurve::LINEAR,
+                curve: layer_core::BrushCurve::LINEAR, rule: None,
             },
         ]);
 

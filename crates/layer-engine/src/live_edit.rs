@@ -891,13 +891,15 @@ struct LiveEditDabRequest {
     max_dabs: usize,
 }
 
+type PackedDab = ([f32; 32], f32);
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LiveEditDabReply {
-    result: Result<(Vec<[f32; 32]>, Rect), LiveEditNotice>,
+    result: Result<(Vec<PackedDab>, Rect), LiveEditNotice>,
 }
 
-fn pack_dab(d: Dab) -> [f32; 32] {
-    [
+fn pack_dab(d: Dab) -> PackedDab {
+    ([
         d.center.x, d.center.y, d.radii[0], d.radii[1], d.rotation[0], d.rotation[1],
         d.motion[0], d.motion[1], d.color_rgba_linear[0], d.color_rgba_linear[1],
         d.color_rgba_linear[2], d.color_rgba_linear[3], d.flow, d.hardness,
@@ -905,10 +907,10 @@ fn pack_dab(d: Dab) -> [f32; 32] {
         d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
         d.contact[0], d.contact[1], d.contact[2], d.contact[3],
         d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
-    ]
+    ], d.dilution)
 }
 
-fn unpack_dab(w: [f32; 32]) -> Dab {
+fn unpack_dab((w, dilution): PackedDab) -> Dab {
     Dab {
         center: layer_core::Point { x: w[0], y: w[1] },
         radii: [w[2], w[3]],
@@ -922,6 +924,7 @@ fn unpack_dab(w: [f32; 32]) -> Dab {
         previous: [w[20], w[21], w[22], w[23]],
         contact: [w[24], w[25], w[26], w[27]],
         previous_contact: [w[28], w[29], w[30], w[31]],
+        dilution,
     }
 }
 
@@ -1076,6 +1079,11 @@ pub(crate) fn live_frame_for_restore(
 mod tests {
     use super::*;
 
+    fn bits(dab: Dab) -> ([u32; 32], u32) {
+        let (values, dilution) = pack_dab(dab);
+        (values.map(f32::to_bits), dilution.to_bits())
+    }
+
     fn rich_stroke_points() -> Vec<layer_core::StrokePoint> {
         (0..12)
             .map(|i| {
@@ -1120,8 +1128,8 @@ mod tests {
                 assert_eq!(a_dabs.len(), b_dabs.len(), "{label}: dab count mismatch");
                 for (index, (a, b)) in a_dabs.iter().zip(b_dabs.iter()).enumerate() {
                     assert_eq!(
-                        pack_dab(*a).map(f32::to_bits),
-                        pack_dab(*b).map(f32::to_bits),
+                        bits(*a),
+                        bits(*b),
                         "{label}: dab {index} bits differed",
                     );
                 }
@@ -1142,7 +1150,7 @@ mod tests {
             center: layer_core::Point { x: 1.0, y: 2.0 },
             radii: [3.0, 4.0],
             rotation: [5.0, 6.0],
-            motion: [7.0, 8.0],
+            dilution: 0.0, motion: [7.0, 8.0],
             color_rgba_linear: [9.0, 10.0, 11.0, 12.0],
             flow: 13.0,
             hardness: 14.0,
@@ -1499,7 +1507,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.0,
                 output_bias: 1.0,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::Speed,
@@ -1509,7 +1517,7 @@ mod tests {
                 input_max: 85.0,
                 output_scale: -0.16,
                 output_bias: 1.16,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
         ]);
 
@@ -1528,7 +1536,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.965,
                 output_bias: 0.035,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::Speed,
@@ -1538,7 +1546,7 @@ mod tests {
                 input_max: 600.0,
                 output_scale: -0.42,
                 output_bias: 1.0,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
         ]);
 
@@ -1557,7 +1565,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.94,
                 output_bias: 0.06,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::Speed,
@@ -1567,7 +1575,7 @@ mod tests {
                 input_max: 680.0,
                 output_scale: -0.35,
                 output_bias: 1.0,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::TiltMagnitude,
@@ -1577,7 +1585,7 @@ mod tests {
                 input_max: 1.0,
                 output_scale: 0.52,
                 output_bias: 1.0,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
             BrushMapping {
                 sensor: BrushSensor::StrokeDistance,
@@ -1587,7 +1595,7 @@ mod tests {
                 input_max: 720.0,
                 output_scale: -0.33,
                 output_bias: 1.0,
-                curve: BrushCurve::LINEAR,
+                curve: BrushCurve::LINEAR, rule: None,
             },
         ]);
 
@@ -1624,8 +1632,8 @@ mod tests {
                 assert_eq!(dabs.len(), expected.len(), "{tag} dab count");
                 for (index, (a, b)) in dabs.iter().zip(&expected).enumerate() {
                     assert_eq!(
-                        pack_dab(*a).map(f32::to_bits),
-                        pack_dab(*b).map(f32::to_bits),
+                        bits(*a),
+                        bits(*b),
                         "{tag} dab {index} mismatch"
                     );
                 }

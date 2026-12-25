@@ -87,7 +87,7 @@ pub fn compile_natural_curve(knots: &[[f32; 2]]) -> [f32; NATURAL_CURVE_SAMPLES]
 
 pub fn sample_uniform_table<const N: usize>(table: &[f32; N], x: f32) -> f32 {
     let pos = x.clamp(0.0, 1.0) * (N - 1) as f32;
-    let lo = (pos.floor() as usize).min(N - 1);
+    let lo = (pos as usize).min(N - 1);
     let hi = (lo + 1).min(N - 1);
     table[lo] + (table[hi] - table[lo]) * (pos - lo as f32)
 }
@@ -127,6 +127,7 @@ impl NaturalCurveTable {
     }
     pub fn sample(&self, x: f32) -> f32 { sample_natural_curve(&self.0.samples, x) }
     pub(crate) fn samples(&self) -> &[f32] { &self.0.samples }
+    pub(crate) fn knots(&self) -> Vec<[f32; 2]> { self.0.knots.iter().map(|point| point.map(f32::from_bits)).collect() }
     pub fn shares_storage_with(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
 

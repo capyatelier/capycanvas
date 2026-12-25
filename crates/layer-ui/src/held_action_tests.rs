@@ -1230,7 +1230,7 @@ fn straight_line_reaches_both_ends_under_smoothing_and_keeps_even_speed_width_an
                 input_max: 2000.,
                 output_scale: 0.8,
                 output_bias: 0.2,
-                curve: layer_core::BrushCurve::LINEAR,
+                curve: layer_core::BrushCurve::LINEAR, rule: None,
             },
             layer_core::BrushMapping {
                 sensor: layer_core::BrushSensor::Speed,
@@ -1240,7 +1240,7 @@ fn straight_line_reaches_both_ends_under_smoothing_and_keeps_even_speed_width_an
                 input_max: 2000.,
                 output_scale: 0.8,
                 output_bias: 0.2,
-                curve: layer_core::BrushCurve::LINEAR,
+                curve: layer_core::BrushCurve::LINEAR, rule: None,
             },
             layer_core::BrushMapping {
                 sensor: layer_core::BrushSensor::Speed,
@@ -1250,7 +1250,7 @@ fn straight_line_reaches_both_ends_under_smoothing_and_keeps_even_speed_width_an
                 input_max: 2000.,
                 output_scale: 0.8,
                 output_bias: 0.2,
-                curve: layer_core::BrushCurve::LINEAR,
+                curve: layer_core::BrushCurve::LINEAR, rule: None,
             },
         ]);
         s.engine.set_brush(brush).unwrap();

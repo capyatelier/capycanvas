@@ -982,7 +982,7 @@ fn curve_coefficients(points:&[[f32;2]],i:usize)->([f64;4],f64) {
     let d0=h*curve_tangent(points,i);let d1=h*curve_tangent(points,i+1);
     ([f64::from(points[i][1]),d0,3.*delta-2.*d0-d1,-2.*delta+d0+d1],d1)
 }
-fn curve_segment(points: &[[f32; 2]], i: usize) -> [[f32; 4]; 2] {
+pub(crate) fn curve_segment(points: &[[f32; 2]], i: usize) -> [[f32; 4]; 2] {
     let (coefficient,d1)=curve_coefficients(points,i);
     [[points[i][0],points[i+1][0],points[i+1][1],d1 as f32],coefficient.map(|v|v as f32)]
 }
@@ -1037,8 +1037,10 @@ pub fn curve_value(points: &[[f32; 2]], x: f32) -> f32 {
         .partition_point(|p| p[0] < x)
         .saturating_sub(1)
         .min(points.len() - 2);
-    let [bounds, coefficient] = curve_segment(points, i);
-    let t = (x - bounds[0]) / (bounds[1] - bounds[0]);
+    let segment = curve_segment(points, i);
+    segment_value(&segment, (x - segment[0][0]) / (segment[0][1] - segment[0][0]))
+}
+pub(crate) fn segment_value([bounds, coefficient]: &[[f32; 4]; 2], t: f32) -> f32 {
     if t < 0. {
         return coefficient[0] + t * coefficient[1];
     }

@@ -594,7 +594,7 @@ pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -
         .iter()
         .filter(|m| target_setting(m.target).is_some_and(|id| tool_settings::supports_dynamic(&out, id)))
         .take(layer_core::MAX_BRUSH_MAPPINGS)
-        .copied()
+        .cloned()
         .collect();
     out.mappings = mappings.into();
     if layer_engine::can_taper(&out) {
@@ -1446,7 +1446,7 @@ pub(crate) fn target_setting(target: BrushTarget) -> Option<&'static str> {
         BrushTarget::Pull => "pull",
         BrushTarget::DeformStrength => "strength",
         BrushTarget::Count => "count",
-        BrushTarget::Deposit => return None,
+        BrushTarget::Deposit | BrushTarget::Dilution | BrushTarget::ShiftAlong | BrushTarget::ShiftAcross => return None,
     })
 }
 
