@@ -644,7 +644,7 @@ impl HostRequests {
                 for ((kind, aid), png) in &file.assets {
                     if seen.insert((*kind, aid.clone())) {
                         needed_bytes = needed_bytes.saturating_add(png.len() as u64);
-                        assets.push(AdmittedBrushAsset { kind: *kind, id: aid.clone(), png: png.clone() });
+                        assets.push(AdmittedBrushAsset { kind: Some(*kind), id: aid.clone(), png: png.clone() });
                     }
                 }
             }
@@ -687,7 +687,7 @@ impl HostRequests {
         self.choose_into(id, chooser, move |choice| ResultKind::ExportBytesChosen { bytes, choice });
     }
 
-    pub(super) fn sweep_brush_assets(&self, mut referenced: HashSet<(BrushAssetKind, String)>, ws_store: Option<HostStore>, loc: Arc<Localizer>) {
+    pub(super) fn sweep_brush_assets(&self, mut referenced: std::collections::BTreeSet<String>, ws_store: Option<HostStore>, loc: Arc<Localizer>) {
         let services = self.services.clone();
         self.worker.request_async(|| false, move || async move {
             let Some(store) = services.paper_store().ok().flatten() else { return };
@@ -1555,7 +1555,7 @@ impl HostRequests {
                         let staged = self.staged_backup.take().filter(|(t, _)| *t == *token).map(|(_, f)| f);
                         self.submit_async(id, move || async move {
                             let Some(file) = staged else { return ResultKind::BrushAssetsAdmitted(Err("Brush restore session expired".into())); };
-                            let assets: Vec<_> = file.assets.into_iter().map(|((kind, id), png)| AdmittedBrushAsset { kind, id, png }).collect();
+                            let assets: Vec<_> = file.assets.into_iter().map(|((kind, id), png)| AdmittedBrushAsset { kind: Some(kind), id, png }).collect();
                             ResultKind::BrushAssetsAdmitted(admit_brush_assets(services.as_ref(), &assets, &loc).await.map(|()| BrushLibraryAction::CommitRestoreBackup { manifest: Box::new(file.manifest), mode }))
                         });
                     }
@@ -3181,7 +3181,7 @@ mod tests {
             (tip_identity(64, 64, &pixels), encode_tip_png(64, 64, &pixels).unwrap())
         };
         let (orphan, orphan_png) = tip(17);
-        layer_host::papers::admit_brush_assets(&roots.papers(), &[layer_host::papers::AdmittedBrushAsset { kind: BrushAssetKind::Tip, id: orphan.clone(), png: orphan_png }]).unwrap();
+        layer_host::papers::admit_brush_assets(&roots.papers(), &[layer_host::papers::AdmittedBrushAsset { kind: Some(BrushAssetKind::Tip), id: orphan.clone(), png: orphan_png }]).unwrap();
         let (imported, imported_png) = tip(201);
         let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
         manifest.brushes.push(PackBrush {

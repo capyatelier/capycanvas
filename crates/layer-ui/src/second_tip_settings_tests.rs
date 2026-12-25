@@ -179,7 +179,7 @@ fn old_brush_files_hold_a_second_tip_only_from_version_two() {
     assert_eq!(pack.version, crate::brush_pack::BRUSH_ARCHIVE_RECIPE_VERSION);
     assert_eq!(pack.brushes[0].to_snapshot().unwrap().second_tip.unwrap().tip, crate::SavedBrushTip::Image { asset: custom }.to_brush_tip());
     assert!(pack.required_assets().contains(&(crate::paper_library::BrushAssetKind::Tip, "ab".repeat(32))));
-    assert!(tools.collect_referenced_brush_assets().contains(&(crate::paper_library::BrushAssetKind::Tip, "ab".repeat(32))));
+    assert!(tools.collect_referenced_brush_assets().contains(&"ab".repeat(32)));
 
     let brush = |extra: serde_json::Value| {
         let mut brush = serde_json::json!({"uid": layer_core::authored::PortableId::random(), "base": format!("builtin:{:?}", crate::tools::preset(id).unwrap()), "name": "Two tips"});

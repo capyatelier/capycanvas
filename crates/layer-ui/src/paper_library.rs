@@ -143,7 +143,7 @@ pub fn prepare_paper(id: &str, paper: &SourceImage, name: &str, stored: &[PaperE
 pub fn stored_paper(id: &str, png: &[u8]) -> Result<SourceImage, String> {
     if !valid_paper_id(id) { return Err("Unknown paper".into()); }
     let paper = layer_core::paper::decode_png(png)?;
-    if paper_identity(&paper)? != id { return Err("The stored paper changed".into()); }
+    if sha256_hex(png) != id && paper_identity(&paper)? != id { return Err("The stored paper changed".into()); }
     Ok(paper)
 }
 
@@ -172,7 +172,7 @@ pub fn prepare_tip(id: &str, width: u32, height: u32, pixels: &[u8], name: &str,
 pub fn stored_tip(id: &str, png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
     let (width, height, pixels) = layer_core::tip_masks::decode_tip_png(png)?;
-    if layer_core::tip_masks::tip_identity(width, height, &pixels) != id {
+    if sha256_hex(png) != id && layer_core::tip_masks::tip_identity(width, height, &pixels) != id {
         return Err("The stored tip image changed".into());
     }
     Ok((width, height, pixels))
@@ -182,7 +182,7 @@ pub fn canonical_source(id: &str, source: SourceImage, retained: &[Image]) -> Re
     let parent = paper_image_id(id).ok_or("Unknown paper")?;
     if let Some(image) = retained.iter().find(|image| image.id() == parent) {
         if image.extent != source.extent || layer_core::paper::image_ppi(image.resolution) != layer_core::paper::image_ppi(source.resolution)
-            || image.interpretation != source.interpretation || paper_identity(image.storage())? != id { return Err("The stored paper changed".into()); }
+            || image.interpretation != source.interpretation || paper_identity(image.storage())? != paper_identity(&source)? { return Err("The stored paper changed".into()); }
         return Ok(image.storage().as_ref().clone());
     }
     Ok(source)

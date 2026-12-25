@@ -2390,7 +2390,7 @@ impl OwnerRuntime {
         }
         if !self.brush_assets_swept && self.workspaces.as_ref().is_none_or(|c| c.accepts_input(wall_now_ms())) {
             self.brush_assets_swept = true;
-            let referenced = self.session.editing_state().tools.collect_referenced_brush_assets().into_iter().collect();
+            let referenced = self.session.editing_state().tools.collect_referenced_brush_assets();
             self.requests.sweep_brush_assets(referenced, self.workspaces.as_ref().map(|c| c.manager().store.clone()), self.localization.clone());
         }
     }
@@ -11117,7 +11117,7 @@ mod tests {
         let orphan_id = layer_core::tip_masks::tip_identity(8, 8, &orphan_pixels);
         let orphan_png = layer_core::tip_masks::encode_tip_png(8, 8, &orphan_pixels).unwrap();
         layer_host::papers::admit_brush_assets(&roots.papers(), &[
-            layer_host::papers::AdmittedBrushAsset { kind: BrushAssetKind::Tip, id: orphan_id.clone(), png: orphan_png },
+            layer_host::papers::AdmittedBrushAsset { kind: Some(BrushAssetKind::Tip), id: orphan_id.clone(), png: orphan_png },
         ]).unwrap();
 
         let recorder = Arc::new(RecordingShareServices { inner: Default::default(), shared: Mutex::default() });

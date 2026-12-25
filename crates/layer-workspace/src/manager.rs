@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, StoreError>;
 
-pub async fn store_pending_brush_assets<S: WorkspaceStore>(store: &S, loc: &layer_ui::Localizer) -> std::collections::BTreeSet<(layer_ui::paper_library::BrushAssetKind, String)> {
+pub async fn store_pending_brush_assets<S: WorkspaceStore>(store: &S, loc: &layer_ui::Localizer) -> std::collections::BTreeSet<String> {
     let mut assets = std::collections::BTreeSet::new();
     if let Ok(StoreResponse::Pending(batches)) = store.execute(StoreRequest::Pending).await {
         for json in batches.into_iter().filter_map(|b| b.editing_json) {
@@ -346,9 +346,6 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             HeadContent::Workspace { head, .. } => Some((e.id.clone(), head.current.layout.clone())),
             HeadContent::Toolbar { .. } => None,
         })
-    }
-    pub async fn pending_referenced_brush_assets(&self) -> std::collections::BTreeSet<(layer_ui::paper_library::BrushAssetKind, String)> {
-        store_pending_brush_assets(&self.store, &self.localization()).await
     }
     pub fn observe_editing(&self, editing: layer_ui::EditingState) { self.state.borrow_mut().editing = Some(Box::new(editing)); }
     pub(crate) fn adopt_editing(&self, editing: layer_ui::EditingState) {

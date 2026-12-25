@@ -326,3 +326,19 @@ fn a_rule_keeps_its_condition_through_unsaved_and_saved_changes() {
         assert_eq!(value(&tools.brush(id).unwrap(), TURN), Some(0.5));
     }
 }
+
+#[test]
+fn a_slider_step_keeps_the_prepared_motion_kernels() {
+    let imported = BrushSnapshot {
+        curve_evaluator: layer_core::CurveEvaluator::NaturalTable,
+        options: Some(Arc::new(layer_core::BrushOptions { motion: [0.5, 0.25, 0.0], ..Default::default() })),
+        ..defaults(DefaultBrushPreset::Paintbrush)
+    };
+    let recipe = from_snapshot(&imported, ID, "Imported", recipe::Tool::Brush, &picture_name).recipe;
+    let mut tools = ToolMemory::default();
+    tools.brushes.insert(OWN, OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, "Imported".into(), &recipe));
+    let kernels = |tools: &ToolMemory| tools.brush(OWN).unwrap().motion_kernels.0.unwrap();
+    let before = kernels(&tools);
+    tools.overrides.entry(OWN).or_default().insert("opacity".into(), 0.4);
+    assert!(Arc::ptr_eq(&before, &kernels(&tools)));
+}

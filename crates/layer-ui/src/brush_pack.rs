@@ -587,15 +587,13 @@ pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, Manif
 }
 
 impl ToolMemory {
-    pub fn collect_referenced_brush_assets(&self) -> BTreeSet<(BrushAssetKind, String)> {
+    pub fn collect_referenced_brush_assets(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        for own in self.brushes.values() {
-            collect_assets(own.images(), &mut out);
-            if let Some(recipe) = &own.recipe { collect_pictures(recipe, &mut out); }
-        }
+        for own in self.brushes.values() { collect_assets(own.images(), &mut out); }
         for tip in self.tips.values().chain(self.second_tips.values()) { collect_assets(SavedBrushImages { tip: Some(tip), ..SavedBrushImages::default() }, &mut out); }
         for tex in self.textures.values() { collect_assets(SavedBrushImages { texture: Some(tex), ..SavedBrushImages::default() }, &mut out); }
-        out
+        let pictures = self.brushes.values().filter_map(|own| own.recipe.as_ref()).flat_map(SavedRecipe::pictures);
+        pictures.map(|(_, name)| name).chain(out.into_iter().map(|(_, id)| id)).collect()
     }
 
     pub fn sets_needing_uids(&self, target: &BrushExportTarget) -> Vec<u32> {
