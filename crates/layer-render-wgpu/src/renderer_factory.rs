@@ -25,8 +25,6 @@ struct Factory {
     #[cfg(not(target_arch = "wasm32"))]
     memory: Mutex<std::sync::Weak<crate::memory_sample::MemorySampler>>,
     #[cfg(not(target_arch = "wasm32"))]
-    allocator_memory: layer_core::MemoryOwner,
-    #[cfg(not(target_arch = "wasm32"))]
     fixed_memory: bool,
 }
 impl Drop for Factory {
@@ -68,14 +66,10 @@ impl RendererFactory {
         let mut shared = pipeline_device::DeviceRecipes::from(device);
         shared.watercolor_carry = crate::watercolor::carry_variant_for_adapter(&adapter_info);
         shared.transient_memory = Some(budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)));
-        #[cfg(not(target_arch = "wasm32"))]
-        let allocator_memory = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device));
-        
         Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter_info)), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device,
             #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
             #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] memory: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))] allocator_memory,
             #[cfg(not(target_arch = "wasm32"))] fixed_memory: fixed.is_some() }))
     }
     pub(super) fn pipeline_device(&self, color: layer_core::color::DocumentColor) -> PipelineDevice {
@@ -111,7 +105,7 @@ impl RendererFactory {
         if let Some(memory)=cached.upgrade() { return memory; }
         let (budget,device)=(self.0.budget.clone(),self.0.memory_device);
         let memory=Arc::new(if self.0.fixed_memory {crate::memory_sample::MemorySampler::of_budget(budget,device)}
-            else {crate::memory_sample::MemorySampler::new(self.device().clone(),budget,device,self.0.allocator_memory.clone())});
+            else {crate::memory_sample::MemorySampler::new(self.device().clone(),budget,device)});
         *cached=Arc::downgrade(&memory);
         memory
     }
