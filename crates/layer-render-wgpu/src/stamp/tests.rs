@@ -11058,6 +11058,10 @@ fn a_two_colour_load_from_fine_stripes_lays_an_even_mix_at_reservoir_scale() {
     }
 }
 
+fn used_wet_deposits(reqs: &super::StampPacketRequirements) -> Vec<usize> {
+    (0..super::WET_DEPOSIT_COUNT).filter(|&variant| reqs.wet[variant]).collect()
+}
+
 #[test]
 fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_pipelines() {
     use layer_core::{BrushSecondTip, BrushWetMix, SecondTipMode};
@@ -11075,7 +11079,7 @@ fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_p
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, two, extent),
     ];
     let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
-    assert_eq!(reqs.wet, [true, false, true, false, false, false, false, false, false], "both the one-colour and the two-colour wet pipelines are required");
+    assert_eq!(used_wet_deposits(&reqs), [0, 2], "both the one-colour and the two-colour wet pipelines are required");
 }
 
 #[test]
@@ -11096,13 +11100,30 @@ fn a_pigment_wet_stroke_needs_its_own_wet_pipelines() {
         make_batch(tid, 3, DabBatchKind::Persistent, true, false, 2, 1, textured_style.clone(), extent),
     ];
     let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
-    assert_eq!(reqs.wet, [true, false, false, false, true, false, false, false, true], "Oklab, textured pigment, and plain pigment wet strokes use separate wet pipelines");
+    assert_eq!(used_wet_deposits(&reqs), [0, 4, super::WET_DEPOSIT_PLAIN_PAINT], "Oklab, textured pigment, and plain pigment wet strokes use separate wet pipelines");
     let plain_paint = style(ColorMixSpace::Paint);
     assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(0)), super::WET_DEPOSIT_PLAIN_PAINT);
     assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(super::binning::FLAG_HAS_GRAIN)), 4);
     assert_eq!(super::wet_deposit_variant(false, &plain_paint, Some(super::binning::FLAG_FRACTIONAL_CEILING)), 4);
     assert_eq!(super::wet_deposit_variant(true, &plain_paint, Some(0)), 5);
     assert_eq!(super::wet_deposit_variant(false, &textured_style, Some(0)), 4);
+}
+
+#[test]
+fn only_a_mirrored_wet_stroke_runs_the_deposit_that_compares_copies() {
+    for preset in DefaultBrushPreset::ALL {
+        let mut style = DabStyle::for_brush(&default_brush(preset), StrokeTool::Brush);
+        if !style.stamp_wet_mix() { continue; }
+        for is_f32 in [false, true] {
+            style.symmetry = None;
+            let alone = super::wet_variant(is_f32, &style);
+            assert!(super::wet_grained_deposit(alone) < super::WET_DEPOSIT_COPIES, "{preset:?}");
+            style.symmetry = Some(layer_render::DabSymmetry { guide: layer_core::Symmetry { center: layer_core::Point { x: 64.0, y: 32.0 }, axis: layer_core::Point { x: 0.0, y: 1.0 }, mode: layer_core::SymmetryMode::Mirror, sections: 2 }, placed: true });
+            let mirrored = super::wet_variant(is_f32, &style);
+            assert_eq!(super::wet_grained_deposit(mirrored), super::wet_grained_deposit(alone) + super::WET_DEPOSIT_COPIES, "{preset:?}");
+            assert_eq!(super::wet_base_from_deposit(mirrored), super::wet_base_from_deposit(alone), "{preset:?}");
+        }
+    }
 }
 
 #[test]

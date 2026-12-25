@@ -1001,8 +1001,9 @@ fn accum_flags(style: &DabStyle, binned: &BinnedBatch) -> u32 {
     f
 }
 
-pub(crate) const WET_DEPOSIT_PLAIN_PAINT: usize = 8;
-pub(crate) const WET_DEPOSIT_COUNT: usize = 9;
+pub(crate) const WET_DEPOSIT_COPIES: usize = 8;
+pub(crate) const WET_DEPOSIT_PLAIN_PAINT: usize = 2 * WET_DEPOSIT_COPIES;
+pub(crate) const WET_DEPOSIT_COUNT: usize = WET_DEPOSIT_PLAIN_PAINT + 2;
 const WET_PLAIN_DISQUALIFY_FLAGS: u32 = FLAG_HAS_GRAIN | FLAG_MOVING_GRAIN | FLAG_FRACTIONAL_CEILING;
 
 pub(crate) fn wet_base_variant(is_f32: bool, style: &DabStyle) -> usize {
@@ -1011,11 +1012,12 @@ pub(crate) fn wet_base_variant(is_f32: bool, style: &DabStyle) -> usize {
         + 4 * usize::from(style.wet_mix.mix_space == layer_core::ColorMixSpace::Paint)
 }
 
+pub(crate) fn wet_grained_deposit(variant: usize) -> usize {
+    variant.checked_sub(WET_DEPOSIT_PLAIN_PAINT).map_or(variant, |copies| 4 + copies * WET_DEPOSIT_COPIES)
+}
+
 pub(crate) fn wet_base_from_deposit(variant: usize) -> usize {
-    match variant {
-        WET_DEPOSIT_PLAIN_PAINT => 4,
-        base => base,
-    }
+    wet_grained_deposit(variant) % WET_DEPOSIT_COPIES
 }
 
 fn style_may_use_dab_grain(style: &DabStyle) -> bool {
@@ -1035,7 +1037,8 @@ pub(crate) fn wet_deposit_variant(is_f32: bool, style: &DabStyle, accum_flags: O
     let plain_paint = base == 4
         && !style_may_use_dab_grain(style)
         && accum_flags.is_none_or(|flags| (flags & WET_PLAIN_DISQUALIFY_FLAGS) == 0);
-    if plain_paint { WET_DEPOSIT_PLAIN_PAINT } else { base }
+    let copies = usize::from(style.symmetry.is_some());
+    if plain_paint { WET_DEPOSIT_PLAIN_PAINT + copies } else { base + copies * WET_DEPOSIT_COPIES }
 }
 
 pub(crate) fn wet_variant(is_f32: bool, style: &DabStyle) -> usize {
@@ -1498,7 +1501,7 @@ pub(crate) struct StampPacketRequirements {
     pub promote_reduced: bool,
     pub copy_slots: bool,
     pub wet: [bool; WET_DEPOSIT_COUNT],
-    pub wet_paper: [bool; 8],
+    pub wet_paper: [bool; WET_DEPOSIT_PLAIN_PAINT],
     pub wet_spread: u8,
 }
 
@@ -2164,7 +2167,7 @@ impl StampEngine {
         let mark_wet_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, style: &DabStyle| {
             let (variant, spread) = wet_requirements(mode, style);
             if style.grain_eligibility().paper_tooth {
-                reqs.wet_paper[wet_base_from_deposit(variant)] = true;
+                reqs.wet_paper[wet_grained_deposit(variant)] = true;
             } else {
                 reqs.wet[variant] = true;
             }
@@ -4872,7 +4875,7 @@ impl WgpuRasterizer {
                         ],
                     );
                     pass.set_pipeline(if paper_tooth.is_some() {
-                        &self.pipelines.stamp.wet_deposit_paper[base_wet_idx]
+                        &self.pipelines.stamp.wet_deposit_paper[wet_grained_deposit(deposit_idx)]
                     } else {
                         &self.pipelines.stamp.wet_deposit[deposit_idx]
                     });

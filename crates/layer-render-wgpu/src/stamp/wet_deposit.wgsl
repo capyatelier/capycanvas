@@ -137,15 +137,15 @@ fn wet_load_h(aword_idx: u32, lane: u32, h_pair: ptr<function, vec2<f32>>, h_loa
     }
 }
 
-struct Nearest {
+struct Laid {
     plot: u32,
-    nearness: f32,
-    laid: vec2<f32>,
+    strength: f32,
+    top: f32,
+    loc: vec2<f32>,
 }
 
-fn plot_local(plot: u32, d: vec2<f32>) -> vec2<f32> {
-    let ay = wet_dabs.plots[plot].dab.ay_packed.xy;
-    return vec2<f32>(dot(d, wet_dabs.plots[plot].dab.c_ax.zw), dot(d, vec2<f32>(bitcast<f32>(ay.x), bitcast<f32>(ay.y))));
+fn nearness(laid: Laid) -> f32 {
+    return laid.strength * laid.top / (1.0 + 0.01 * length(laid.loc));
 }
 
 @compute @workgroup_size(8, 8)
@@ -184,39 +184,43 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         var h = select(h_pair.x, h_pair.y, lane != 0u);
         var rem = mask;
 
-        var nearest = Nearest();
+        var nearest = Laid();
         while rem != 0u {
             let candidate = countTrailingZeros(rem);
             rem &= rem - 1u;
-            let d = world - wet_dabs.plots[candidate].dab.c_ax.xy;
-            let local = plot_local(candidate, d);
+            let c_ax = wet_dabs.plots[candidate].dab.c_ax;
+            let ay = wet_dabs.plots[candidate].dab.ay_packed.xy;
+            let d = world - c_ax.xy;
+            var laid = Laid(candidate, 0.0, 0.0, vec2<f32>(dot(d, c_ax.zw), dot(d, vec2<f32>(bitcast<f32>(ay.x), bitcast<f32>(ay.y)))));
             let tip_pe = wet_dabs.plots[candidate].extra.params.xy;
-            var m = eval_tip(local, tip_pe.x, tip_pe.y, no_aa);
+            var m = eval_tip(laid.loc, tip_pe.x, tip_pe.y, no_aa);
             if (flags & FLAG_TILT_FADE) != 0u {
                 m *= clamp(1.0 - dot(d, wet_dabs.plots[candidate].extra.fade_grain_lod.xy), 0.0, 1.0);
             }
+            if !WET_COPIES && m <= 0.0 { continue; }
             if m > 0.0 {
                 let grained = wet_grain(m, world, d, candidate, flags, &canvas_g, &paper_q, &paper_loaded);
-                let strength = clamp(wet_dabs.plots[candidate].extra.params.w * grained.x, 0.0, 1.0);
-                let nearness = strength * grained.y / (1.0 + 0.01 * length(local));
-                if nearness > nearest.nearness { nearest = Nearest(candidate, nearness, vec2<f32>(strength, grained.y)); }
+                laid.strength = clamp(wet_dabs.plots[candidate].extra.params.w * grained.x, 0.0, 1.0);
+                laid.top = grained.y;
             }
-            if rem != 0u && wet_dabs.plots[countTrailingZeros(rem)].dab.ay_packed.w == wet_dabs.plots[candidate].dab.ay_packed.w { continue; }
-            let plot_idx = nearest.plot;
-            let laid = nearest.laid;
-            nearest = Nearest();
-            if laid.x <= 0.0 { continue; }
-            let loc = plot_local(plot_idx, world - wet_dabs.plots[plot_idx].dab.c_ax.xy);
+            if WET_COPIES {
+                if nearness(laid) > nearness(nearest) { nearest = laid; }
+                if rem != 0u && wet_dabs.plots[countTrailingZeros(rem)].dab.ay_packed.w == wet_dabs.plots[candidate].dab.ay_packed.w { continue; }
+                laid = nearest;
+                nearest = Laid();
+            }
+            if laid.strength <= 0.0 { continue; }
+            let plot_idx = laid.plot;
             wet_load_h(aword_idx, lane, &h_pair, &h_loaded, &h);
-            let stepped = wet_step(h, laid.x, wet_dabs.plots[plot_idx].extra.color.w, laid.y, flags);
+            let stepped = wet_step(h, laid.strength, wet_dabs.plots[plot_idx].extra.color.w, laid.top, flags);
             let sa = stepped.y;
             if sa <= 0.0 { continue; }
-            let held = sample_reservoir(wet_dabs.plots[plot_idx].dab.ay_packed.z, loc);
+            let held = sample_reservoir(select(plot_idx, wet_dabs.plots[plot_idx].dab.ay_packed.z, WET_COPIES), laid.loc);
             var fresh = wet_dabs.plots[plot_idx].fresh;
             if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
             let mix_space = frame.blend_params.w & 0xffu;
             let transparency = frame.blend_params.w >> 8u;
-            fresh = wet_mix_second(fresh, held.paint.a, loc, mix_space);
+            fresh = wet_mix_second(fresh, held.paint.a, laid.loc, mix_space);
             let src = wet_source(held.paint, fresh);
             if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR { continue; }
             if !dirty {

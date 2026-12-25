@@ -897,6 +897,7 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize, paper: b
     let base = super::wet_base_from_deposit(variant);
     let color = working_color::source(space);
     let mut parts = vec![
+        if super::wet_grained_deposit(variant) == base { "const WET_COPIES: bool = false;\n" } else { "const WET_COPIES: bool = true;\n" },
         two_color_wgsl(base & 2 != 0),
         pigment_wgsl(base >= 4),
         color.as_str(),
@@ -907,7 +908,7 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize, paper: b
         if base & 1 == 1 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
         include_str!("tip.wgsl"),
     ];
-    if variant == super::WET_DEPOSIT_PLAIN_PAINT {
+    if variant >= super::WET_DEPOSIT_PLAIN_PAINT {
         parts.extend([ACCUM_RECORDS_WGSL, include_str!("wet_deposit.wgsl"), WET_DEPOSIT_GRAIN_PLAIN]);
     } else {
         parts.extend([
@@ -973,7 +974,7 @@ pub(crate) struct StampPipelines {
     pub wet_average_h: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_blur_v: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_deposit: [Deferred<wgpu::ComputePipeline>; super::WET_DEPOSIT_COUNT],
-    pub wet_deposit_paper: [Deferred<wgpu::ComputePipeline>; 8],
+    pub wet_deposit_paper: [Deferred<wgpu::ComputePipeline>; super::WET_DEPOSIT_PLAIN_PAINT],
 }
 
 impl StampPipelines {
@@ -1487,7 +1488,7 @@ impl StampPipelines {
         [
             Some(&self.wet_seed[base & 1]),
             Some(&self.wet_pickup[base]),
-            Some(if paper { &self.wet_deposit_paper[base] } else { &self.wet_deposit[variant] }),
+            Some(if paper { &self.wet_deposit_paper[super::wet_grained_deposit(variant)] } else { &self.wet_deposit[variant] }),
             (spread & super::LOAD_BLURRED != 0).then_some(&self.wet_blur_h[base >> 2]),
             (spread & super::LOAD_AVERAGED != 0).then_some(&self.wet_average_h[base >> 2]),
             (spread != 0).then_some(&self.wet_blur_v[base >> 2]),
@@ -1613,7 +1614,7 @@ mod tests {
     #[test]
     fn wet_deposit_uses_scalar_locals_without_function_arrays() {
         for space in [layer_core::color::RgbSpace::Srgb, layer_core::color::RgbSpace::DisplayP3] {
-            for (paper, count) in [(false, crate::stamp::WET_DEPOSIT_COUNT), (true, 8usize)] {
+            for (paper, count) in [(false, crate::stamp::WET_DEPOSIT_COUNT), (true, crate::stamp::WET_DEPOSIT_PLAIN_PAINT)] {
                 for variant in 0..count {
                     let src = wet_deposit_wgsl(space, variant, paper);
                     let module = naga::front::wgsl::parse_str(&src).unwrap();
