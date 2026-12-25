@@ -47,6 +47,13 @@ fn surface(texture: &str, mode: GrainBlendMode, depth: f32, contrast: f32, brigh
     Some(BrushGrain { mode, contrast, brightness, scale, ..presets::fixed_paper_grain(texture, depth) })
 }
 
+fn contact_paper(texture: &str, scale: f32) -> BrushGrain {
+    BrushGrain {
+        mode: GrainBlendMode::Contact, scale, rotation_radians: 0.23, contact_gain: 4., contact_rim_fade: 1.,
+        ..presets::fixed_paper_grain(texture, 1.)
+    }
+}
+
 fn textured_eraser() -> BrushSnapshot {
     BrushSnapshot { color_rgba_linear: [0., 0., 0., 1.], hardness: 0.05, flow: 1., seed: 0x5345_5241, ..Default::default() }
 }
@@ -959,9 +966,12 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             shape: BrushShape { flip_x_probability: 0.5, ..tufts(0.32, 0.19) },
             path: BrushPath { jitter_along: 0.16, jitter_across: 0.2, ..Default::default() },
             color_dynamics: BrushColorDynamics { stamp_hue_jitter: 0.003, stamp_lightness_jitter: 0.002, ..Default::default() },
-            grain: surface("rough", GrainBlendMode::Compare, 0.3, 0.65, 0.21, 0.42),
+            grain: Some(BrushGrain {
+                brightness: 0.09, contrast: 0.18, edge_softness: 0.17, contact_rim_relief: 0.4, contact_rim_fade: 0.98,
+                ..contact_paper("handmade_paper", 0.48)
+            }),
             rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.52, ..Default::default() },
-            mappings: Arc::from([size(0.37, 1.), flow(0.98, 1., 1.), added(pressure(BrushTarget::GrainDepth, 0.1, 0.02, 1.))]),
+            mappings: Arc::from([size(0.37, 1.), flow(0.98, 1., 1.)]),
             wet_mix: BrushWetMix { mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
         }),
@@ -972,13 +982,28 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ]),
             diameter: 110.,
             angle_radians: FRAC_PI_2,
-            flow: 0.98,
-            spacing: 0.037,
+            flow: 1.,
+            spacing: 0.052,
             shape: BrushShape { flip_x_probability: 0.14, ..tufts(0.009, 0.031) },
             path: BrushPath { jitter_along: 0.038, jitter_across: 0.006, spacing_jitter: 0.65, ..Default::default() },
-            grain: surface("canvas", GrainBlendMode::Compare, 0.27, 0.2, 0.1, 0.81),
-            rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.204082, ..Default::default() },
-            mappings: Arc::from([size(0.43, 1.), flow(0.055, 1., 1.12), added(pressure(BrushTarget::GrainDepth, 0.32, 0.07, 1.))]),
+            grain: Some(BrushGrain {
+                texture: Some(AssetId::from(DRY_INK_STROKE_TEXTURE)),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                offset_jitter: true,
+                texture_width: 0.85,
+                repeat_length: 64.,
+                brightness: 0.025,
+                contact_fill: 0.925,
+                contact_gain: 3.08,
+                contact_contrast: 0.96,
+                edge_softness: 0.225,
+                contact_rim_relief: 0.26,
+                contact_rim_fade: 0.97,
+                ..Default::default()
+            }),
+            rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.16, ..Default::default() },
+            mappings: Arc::from([size(0.43, 1.), flow(0.055, 1., 1.12)]),
             wet_mix: BrushWetMix { mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
         }),
@@ -994,7 +1019,10 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             spacing: 0.34,
             shape: BrushShape { flip_x_probability: 0.5, ..tufts(0.98, 0.31) },
             path: BrushPath { jitter_across: 0.1, ..Default::default() },
-            grain: surface("rough", GrainBlendMode::Compare, 0.035, 0.53, 0.18, 0.39),
+            grain: Some(BrushGrain {
+                brightness: -0.026, contrast: 0.08, contact_fill: 0.95, edge_softness: 0.16, contact_rim_relief: 0.49,
+                ..contact_paper("rough", 0.265)
+            }),
             rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.36, ..Default::default() },
             mappings: Arc::from([size(0.38, 1.), flow(0.92, 1., 1.)]),
             wet_mix: oil_load(0.65, 0.003, 0.94, 0.025),
@@ -1007,10 +1035,24 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             aspect: 0.82,
             angle_radians: FRAC_PI_2,
             flow: 1.,
-            spacing: 0.055,
+            spacing: 0.068,
             shape: tufts(0.005, 0.012),
-            path: BrushPath { spacing_offset_px: 0.56, ..Default::default() },
-            grain: surface("rough", GrainBlendMode::Multiply, 0., 0.53, 0.18, 0.37),
+            path: BrushPath { spacing_offset_px: 0.86, ..Default::default() },
+            grain: Some(BrushGrain {
+                texture: Some(AssetId::from(SUMI_STROKE_TEXTURE)),
+                placement: GrainPlacement::FollowsStroke,
+                mode: GrainBlendMode::Contact,
+                offset_jitter: true,
+                texture_width: 0.97,
+                repeat_length: 54.,
+                brightness: 0.061,
+                contact_fill: 1.24,
+                contact_gain: 4.,
+                edge_softness: 0.18,
+                contact_rim_relief: 0.76,
+                contact_rim_fade: 1.,
+                ..Default::default()
+            }),
             rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.18, ..Default::default() },
             taper: BrushTaper { fixed_widths: [0., 1.2], pointiness: 0.72, ..Default::default() },
             mappings: Arc::from([

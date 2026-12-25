@@ -4924,7 +4924,10 @@ mod tests {
     #[test]
     fn contact_strength_sets_the_paint_that_reaches_the_texture() {
         use layer_core::DefaultBrushPreset as P;
-        for preset in [P::Sumi, P::FlyingWhite, P::HogFlat, P::GouacheFlat, P::AcrylicRound, P::PaperTowel] {
+        for preset in [
+            P::Sumi, P::FlyingWhite, P::HogFlat, P::GouacheFlat, P::AcrylicRound, P::PaperTowel,
+            P::AcrylicFan, P::BristleDab, P::ScatteredGouache, P::OilFineRound,
+        ] {
             let mut brush = layer_core::default_brush(preset);
             let contrast = brush.grain.as_ref().unwrap().contact_contrast;
             brush.flow = 1.;
