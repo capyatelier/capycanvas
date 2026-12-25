@@ -292,7 +292,7 @@ fn prepare(canvas: &mut Canvas, contact: &recording::Contact) -> Result<(), Stri
 }
 
 fn summary(extent: [u32; 2], contacts: &[Played]) -> Value {
-    let names: HashMap<u32, std::sync::Arc<str>> = layer_ui::brush_catalog().map(|choice| (choice.id, choice.label)).collect();
+    let english = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     json!({
         "canvas": {"width_px": extent[0], "height_px": extent[1]},
         "contacts": contacts.iter().map(|played| {
@@ -303,7 +303,7 @@ fn summary(extent: [u32; 2], contacts: &[Played]) -> Value {
                 "start_s": played.start.as_secs_f64(),
                 "end_s": played.end.as_secs_f64(),
                 "tool": played.settings.tool,
-                "brush": played.settings.preset.and_then(|preset| names.get(&preset)),
+                "brush": played.settings.preset.and_then(|preset| layer_ui::brush_label_localized(preset, &english)),
                 "bounds_px": [clip(left - radius, extent[0]), clip(top - radius, extent[1]), clip(right + radius, extent[0]), clip(bottom + radius, extent[1])],
             })
         }).collect::<Vec<_>>(),

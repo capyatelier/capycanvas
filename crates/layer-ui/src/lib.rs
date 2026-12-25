@@ -182,7 +182,7 @@ pub use tool_settings::{
     ToolSetting, ToolSettingAction, ToolSettingDetails, WORKING_SETTINGS,
 };
 pub use tools::{
-    OwnBrush, Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
+    OwnBrush, Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog, brush_label_localized,
     brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST, brush_menu, tool_set_plus_menu,
 };
 mod cursor;
