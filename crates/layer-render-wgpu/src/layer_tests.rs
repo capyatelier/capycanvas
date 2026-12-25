@@ -539,6 +539,21 @@ fn alpha_lock_preserves_partial_alpha_and_eraser_is_noop() {
     assert_eq!(pixel(&mut r, 64, 64), p);
 }
 
+fn pencil_contact(target: SourceTarget, center: Point, radius: f32) -> (Dab, DabBatch) {
+    let style = preset_style(layer_core::DefaultBrushPreset::Pencil);
+    let relief = style.contact.unwrap().dry.unwrap().pose(0.5).relief;
+    let mut ink = dab([0.2, 0.3, 0.4, 0.9]);
+    ink.center = center;
+    ink.radii = [radius; 2];
+    ink.previous = [radius, radius, 1., 0.];
+    ink.contact = [0.7, relief[0], relief[1], relief[2]];
+    ink.previous_contact = ink.contact;
+    let mut stroke = batch(target);
+    stroke.style = style;
+    stroke.damage = ink.bounds();
+    (ink, stroke)
+}
+
 #[test]
 fn in_place_dry_strokes_match_ping_pong_pages() {
     let extent = [1280; 2];
@@ -546,17 +561,7 @@ fn in_place_dry_strokes_match_ping_pong_pages() {
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         if !in_place { crate::test_support::write_only_dry_material(&mut r); }
         let document = paint_document(extent, "wide dry stroke");
-        let style = preset_style(layer_core::DefaultBrushPreset::Pencil);
-        let relief = style.contact.unwrap().dry.unwrap().pose(0.5).relief;
-        let mut ink = dab([0.2, 0.3, 0.4, 0.9]);
-        ink.center = Point { x: 640., y: 640. };
-        ink.radii = [600.; 2];
-        ink.previous = [600., 600., 1., 0.];
-        ink.contact = [0.7, relief[0], relief[1], relief[2]];
-        ink.previous_contact = ink.contact;
-        let mut stroke = batch(target(&document));
-        stroke.style = style;
-        stroke.damage = ink.bounds();
+        let (ink, stroke) = pencil_contact(target(&document), Point { x: 640., y: 640. }, 600.);
         crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(document.scene(), extent) }).unwrap();
         let versions = r.raster_versions(document.scene(), target(&document)).unwrap();
         let mut pages: Vec<_> = r.paint_layers.iter().find(|l| l.id == target(&document)).unwrap().pages.iter()
@@ -567,6 +572,25 @@ fn in_place_dry_strokes_match_ping_pong_pages() {
     let in_place = render(true);
     assert!(in_place.iter().any(|(_, bytes)| bytes.as_chunks::<16>().0.iter().any(|p| p[12..] != [0; 4])), "the stroke paints");
     assert!(in_place == render(false), "in-place pages match the ping-pong pages exactly");
+}
+
+#[test]
+fn mask_strokes_match_on_devices_without_in_place_storage() {
+    let render = |in_place: bool| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        if !in_place { crate::test_support::write_only_dry_material(&mut r); }
+        let mut document = paint_document([128; 2], "mask stroke");
+        set_mask(&mut document, reveal_all([128; 2], [0; 2]));
+        let mask = SourceTarget::Coverage(mask_snapshot(&document).target);
+        let (ink, mut stroke) = pencil_contact(mask, Point { x: 64., y: 64. }, 40.);
+        stroke.style.mode = DabMode::Erase;
+        submit(&mut r, document.scene(), &[ink], &[stroke], false);
+        crate::test_support::mask_page_bytes(&r, mask, [0, 0])
+    };
+    let in_place = render(true);
+    let shown = |x: usize, y: usize| f32::from_le_bytes(in_place[(y * 256 + x) * 4..][..4].try_into().unwrap());
+    assert!(shown(64, 64) < 1. && shown(1, 1) == 1., "the stroke hides only what it touches");
+    assert!(in_place == render(false), "both kinds of device leave the same mask");
 }
 
 #[test]

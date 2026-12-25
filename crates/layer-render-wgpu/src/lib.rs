@@ -2836,6 +2836,7 @@ impl WgpuRasterizer {
         let mut stroke_pages: std::collections::BTreeMap<(SourceTarget, layer_core::StrokeId), Vec<[u32; 2]>> = std::collections::BTreeMap::new();
         for (batch, tiles) in batches.iter().zip(tiles).filter(|(batch, _)| {
             batch.kind == DabBatchKind::Persistent
+                && !batch.target.is_coverage()
                 && !batch.style.is_stamp()
                 && batch.style.execution != BrushExecution::Liquify
         }) {
