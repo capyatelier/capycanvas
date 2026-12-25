@@ -268,8 +268,9 @@ pub(crate) fn backup_database(source: &Path, destination: &Path) -> Result<()> {
         let unavailable = |e: std::io::Error| StoreError::new(ErrorKind::Unavailable, e.to_string());
         let database = rusqlite::Connection::open_with_flags(
             std::fs::canonicalize(source).map_err(unavailable)?,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        database.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         database.backup(rusqlite::MAIN_DB, std::fs::canonicalize(temporary).map_err(unavailable)?, None)?;
         Ok(())
     })
