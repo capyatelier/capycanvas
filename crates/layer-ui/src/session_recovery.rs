@@ -1359,4 +1359,160 @@ pub(crate) mod tests {
         let (decoded,_)=SessionRestore::decode_metadata(metadata).unwrap();
         assert!(!decoded.pending_import && !decoded.guides_hidden && !decoded.guides_unsnapped);
     }
+
+    #[test]
+    fn recovery_refuses_capture_during_live_preview_edits_and_restores_original_after_cancel() {
+        use crate::recovery::{RecoveryEvent, RecoveryState, RecoveryWorkKind};
+        use layer_core::authored::vector::{Anchor, Cap, ItemId, Join, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+        use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+
+        let make_path = |id: u64, pts: &[[f64; 2]], closed: bool| {
+            let anchors: Vec<_> = pts.iter().map(|&p| Anchor::corner(p)).collect();
+            let geometry = PathGeometry::new(vec![Subpath::new(&anchors, closed)]).unwrap();
+            let color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0., 0., 0., 1.]).unwrap();
+            let mut stroke = Stroke::new(Paint::color(color), 4.);
+            stroke.cap = Cap::Round;
+            stroke.join = Join::Round;
+            Record::Path(PathItem::new(ItemId(id), Arc::new(geometry), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)]))))
+        };
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([800., 600.], [800, 600]).unwrap();
+        s.frame(0, 0).unwrap();
+        layer(&mut s, LayerAction::NewVector);
+        let vlayer = s.engine.document().working.occurrence.unwrap();
+        let vtok = crate::session::occurrence_token(vlayer);
+        let initial = VectorObject::from_records(vec![
+            make_path(1, &[[100., 100.], [260., 100.], [260., 260.]], false),
+            make_path(2, &[[100., 320.], [260., 320.]], false),
+            make_path(3, &[[260., 260.], [100., 260.], [100., 100.]], false),
+        ]);
+        let edit = s.engine.document().vector_object_edit(vlayer, initial.clone()).unwrap();
+        s.layer_edit(edit).unwrap();
+        s.frame(1_000_000, 1_000_000).unwrap();
+
+        let to_surface = |s: &UiSession<Recorder>, [x, y]: [f32; 2]| {
+            let [a, b, c, d, tx, ty] = s.state.camera.document_to_surface();
+            layer_core::Point { x: a * x + c * y + tx, y: b * x + d * y + ty }
+        };
+        let pen = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, doc_pt: [f32; 2], ts: u64| PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: ts,
+            view_revision: s.state.camera.revision,
+            surface_position: to_surface(s, doc_pt),
+            pressure: 0.7,
+            tilt_radians: [0.; 2],
+            twist_radians: 0.,
+            distance: 0.,
+            phase,
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        };
+        let path_count = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(vlayer).unwrap().paths().count();
+
+        let mut recovery = RecoveryState::default();
+        let first = recovery.event(RecoveryEvent::Observe { document: s.recovery_document(), owned: true }).unwrap().work.unwrap();
+        assert_eq!(first.kind, RecoveryWorkKind::Capture);
+        let baseline = checkpoint(&s);
+        assert!(recovery.event(RecoveryEvent::Complete { token: first.token, success: true }).unwrap().current);
+
+        s.state.settings.finger_drawing = FingerDrawing::On;
+        invoke(&mut s, CommandId::Eraser);
+        invoke(&mut s, CommandId::EraseWholePaths);
+        s.dispatch(UiAction::SetBrushSize { value: 16. }).unwrap();
+        for cancel_by_escape in [true, false] {
+            let t0 = if cancel_by_escape { 10_000_000 } else { 30_000_000 };
+            let mut down = pen(&s, 10, PenPhase::Down, [180., 300.], t0);
+            let mut mv = pen(&s, 11, PenPhase::Move, [180., 340.], t0 + 1_000_000);
+            if !cancel_by_escape {
+                (down.device_id, down.tool, mv.device_id, mv.tool) = (2, ToolKind::Finger, 2, ToolKind::Finger);
+                let p0 = to_surface(&s, [180., 300.]);
+                s.input(UiInput::Pointer { id: 2, phase: ContactPhase::Down, kind: PointerKind::Touch, button: PointerButton::Primary, position: [p0.x, p0.y], time_ns: t0 }).unwrap();
+            }
+            s.pen(down);
+            s.pen(mv);
+            s.frame(t0 + 2_000_000, t0 + 2_000_000).unwrap();
+            assert_eq!(path_count(&s), 2);
+            let during = s.recovery_document();
+            assert!(during.busy);
+            assert!(recovery.event(RecoveryEvent::Observe { document: during, owned: true }).unwrap().work.is_none());
+            assert!(s.capture_session().is_err());
+
+            if cancel_by_escape {
+                s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+                s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: false, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+                s.pen(pen(&s, 12, PenPhase::Up, [180., 340.], t0 + 3_000_000));
+            } else {
+                let p1 = to_surface(&s, [180., 340.]);
+                s.input(UiInput::Pointer { id: 2, phase: ContactPhase::Cancel, kind: PointerKind::Touch, button: PointerButton::Primary, position: [p1.x, p1.y], time_ns: t0 + 3_000_000 }).unwrap();
+            }
+            s.frame(t0 + 4_000_000, t0 + 4_000_000).unwrap();
+            assert_eq!(path_count(&s), 3);
+            let after = s.recovery_document();
+            assert!(!after.busy);
+            let work = recovery.event(RecoveryEvent::Observe { document: after, owned: true }).unwrap().work.unwrap();
+            let saved = checkpoint(&s);
+            let restored = restore(&saved, true);
+            assert_eq!(restored.engine.document().scene().vector_layer(vlayer).unwrap().paths().count(), 3);
+            assert!(recovery.event(RecoveryEvent::Complete { token: work.token, success: true }).unwrap().current);
+        }
+        assert_eq!(restore(&baseline, true).engine.document().scene().vector_layer(vlayer).unwrap().paths().count(), 3);
+
+        invoke(&mut s, CommandId::Move);
+        s.input(UiInput::Key { key: "alt".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers { alt: true, ..Modifiers::default() }, editing: false, divider: None }).unwrap();
+        s.pen(pen(&s, 20, PenPhase::Down, [180., 320.], 51_000_000));
+        assert_eq!(path_count(&s), 4);
+        assert!(s.recovery_document().busy && s.capture_session().is_err());
+        s.pen(pen(&s, 21, PenPhase::Cancel, [180., 320.], 52_000_000));
+        s.input(UiInput::Key { key: "alt".into(), latin: None, pressed: false, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+        assert_eq!(path_count(&s), 3);
+        assert!(!s.recovery_document().busy && s.capture_session().is_ok());
+
+        s.select_vector_items(vlayer, [ItemId(1)].into()).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::EditPoints } }).unwrap();
+        let anchor_pt = to_surface(&s, [260., 100.]);
+        let finger_pen = |s: &UiSession<Recorder>, seq, phase, ts| PenEvent {
+            device_id: 3, tool: ToolKind::Finger, ..pen(s, seq, phase, [260., 100.], ts)
+        };
+        s.input(UiInput::Pointer { id: 3, phase: ContactPhase::Down, kind: PointerKind::Touch, button: PointerButton::Primary, position: [anchor_pt.x, anchor_pt.y], time_ns: 100_000_000 }).unwrap();
+        s.pen(finger_pen(&s, 30, PenPhase::Down, 100_000_000));
+        s.pen(finger_pen(&s, 31, PenPhase::Up, 120_000_000));
+        s.input(UiInput::Pointer { id: 3, phase: ContactPhase::Up, kind: PointerKind::Touch, button: PointerButton::Primary, position: [anchor_pt.x, anchor_pt.y], time_ns: 120_000_000 }).unwrap();
+        s.input(UiInput::Pointer { id: 3, phase: ContactPhase::Down, kind: PointerKind::Touch, button: PointerButton::Primary, position: [anchor_pt.x, anchor_pt.y], time_ns: 180_000_000 }).unwrap();
+        s.pen(finger_pen(&s, 32, PenPhase::Down, 180_000_000));
+        assert!(s.vector_taps.provisional_anchor.is_some());
+        assert!(s.recovery_document().busy && s.capture_session().is_err());
+        s.input(UiInput::Pointer { id: 3, phase: ContactPhase::Cancel, kind: PointerKind::Touch, button: PointerButton::Primary, position: [anchor_pt.x, anchor_pt.y], time_ns: 190_000_000 }).unwrap();
+        assert!(s.vector_taps.provisional_anchor.is_none());
+        assert!(!s.recovery_document().busy && s.capture_session().is_ok());
+
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: crate::RegionSource::Editing } } }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.7, 0.3, 1.] }).unwrap();
+        s.pen(pen(&s, 40, PenPhase::Down, [180., 180.], 300_000_000));
+        s.frame(300_000_000, 300_000_000).unwrap();
+        s.frame(900_000_000, 900_000_000).unwrap();
+        assert_eq!(path_count(&s), 4);
+        assert!(s.region_tools.publishing_edit());
+        assert!(!s.region_tools.busy());
+        assert!(s.recovery_document().busy && s.capture_session().is_err());
+        s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+        s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: false, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+        s.pen(pen(&s, 41, PenPhase::Up, [180., 180.], 910_000_000));
+        s.frame(920_000_000, 920_000_000).unwrap();
+        assert_eq!(path_count(&s), 3);
+        assert!(!s.recovery_document().busy && s.capture_session().is_ok());
+
+        layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Down, id: Some(vtok), value: false });
+        assert!(!s.engine.document().effective_visibility(vlayer));
+        assert!(s.recovery_document().busy && s.capture_session().is_err());
+        layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Cancel, id: None, value: false });
+        assert!(s.engine.document().effective_visibility(vlayer));
+        assert!(!s.recovery_document().busy && s.capture_session().is_ok());
+
+        s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Down, action: Box::new(EffectAction::LayerOpacity { layer: vtok, opacity: 0.4 }) } }).unwrap();
+        assert!(s.effect_gesture.is_some());
+        assert!(s.recovery_document().busy && s.capture_session().is_err());
+        s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Cancel, action: Box::new(EffectAction::LayerOpacity { layer: vtok, opacity: 0.4 }) } }).unwrap();
+        assert!(!s.recovery_document().busy && s.capture_session().is_ok());
+    }
 }

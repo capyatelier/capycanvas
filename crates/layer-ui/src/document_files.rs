@@ -1785,13 +1785,19 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn require_session_capture(&self) -> Result<(), String> {
         if self.painted_selections.busy() { return Err(FileFailure::SelectionCapture.message(self.localization())); }
         if self.sdr_gesture.is_some() || self.object_motion.is_some()
+            || self.effect_gesture.is_some()
             || self.targeted_curve_busy() || self.auto_levels.is_some()
             || self.eyedropper.calibration.as_ref().is_some_and(|calibration| calibration.request.is_some())
             || self.operation.active()
             || self.objects.placing()
             || self.objects.dragging()
             || (self.region_tools.busy() && !self.refine_previewing())
+            || self.region_tools.publishing_edit()
             || !self.layer_interaction.path.is_empty()
+            || self.layer_interaction.sweeping_visibility()
+            || self.vector_lines.erasing()
+            || self.vector_moves.gesturing()
+            || self.vector_taps.provisional_anchor.is_some()
         {
             Err(FileFailure::CanvasOperation.message(self.localization()))
         } else {

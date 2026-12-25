@@ -591,6 +591,7 @@ pub(super) struct LayerInteraction {
     pub vector_transform_return: Option<(OccurrenceHandle, LayerCanvasTool)>,
 }
 impl LayerInteraction {
+    pub fn sweeping_visibility(&self) -> bool { self.visibility_sweep.is_some() }
     pub fn depth(&self, doc: &Document, id: OccurrenceHandle) -> u32 {
         let scene = doc.scene();
         let mut parent = scene.parent(id);
