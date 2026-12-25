@@ -24,6 +24,12 @@ struct ResolveParams {
 @group(0) @binding(5) var grain_sampler: sampler;
 @group(0) @binding(6) var<storage, read> transfer: array<vec2<f32>>;
 
+const ROUTE_ANY: u32 = 0u;
+const ROUTE_PACKED: u32 = 1u;
+const ROUTE_ORDERED: u32 = 2u;
+const ROUTE_DIRECT: u32 = 3u;
+const ROUTE_WET: u32 = 4u;
+
 const RESOLVE_ERASE: u32 = 1u;
 const RESOLVE_BEHIND: u32 = 2u;
 const RESOLVE_ALPHA_LOCKED: u32 = 4u;
@@ -36,11 +42,8 @@ const RESOLVE_HAS_BASE: u32 = 256u;
 const RESOLVE_MASK: u32 = 512u;
 const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024u;
 const RESOLVE_PITCH_4: u32 = 2048u;
-const RESOLVE_WET_MIX: u32 = 4096u;
 const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192u;
 const RESOLVE_SHARP_GRAIN: u32 = 16384u;
-const RESOLVE_DIRECT_FEEDBACK: u32 = 32768u;
-const RESOLVE_DIRECT_SEPARATE: u32 = 65536u;
 const RESOLVE_ORDERED: u32 = 131072u;
 const RESOLVE_HARD_CUT: u32 = 262144u;
 const RESOLVE_RECURSIVE: u32 = 524288u;
@@ -283,14 +286,14 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
     }
     let world = vec2<f32>(world_u) + vec2<f32>(0.5);
     let edge_code = params.flags.z >> 8u;
-    if RESOLVE_ROUTE == 1u || RESOLVE_ROUTE == 3u || (RESOLVE_ROUTE == 0u && (mode_flags & RESOLVE_DIRECT_FEEDBACK) != 0u) {
+    if RESOLVE_ROUTE == ROUTE_PACKED || RESOLVE_ROUTE == ROUTE_DIRECT {
         let slot = slot_at((local_u.x >> 6u) + 1u, (local_u.y >> 6u) + 1u);
         if slot < 0 { return untouched_value(base, mode_flags, convert_mode); }
         let st = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
         if st.w < 256.0 { return untouched_value(base, mode_flags, convert_mode); }
         let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
         var out_col = unpack_direct_rgba(st.x, st.w);
-        if RESOLVE_ROUTE != 1u && (mode_flags & RESOLVE_DIRECT_SEPARATE) != 0u {
+        if RESOLVE_ROUTE == ROUTE_DIRECT {
             let laid = clamp(st.z, 0.0, 1.0);
             if laid <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
             let pooled = pool_ordered(laid, params.grain_edge.y);
@@ -309,7 +312,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         *touched = true;
         return finalize_color_out(select(out_col, working_decode(out_col), perceptual), convert_mode);
     }
-    if RESOLVE_ROUTE == 2u || (RESOLVE_ROUTE == 0u && (mode_flags & RESOLVE_ORDERED) != 0u) {
+    if RESOLVE_ROUTE == ROUTE_ORDERED || (RESOLVE_ROUTE == ROUTE_ANY && (mode_flags & RESOLVE_ORDERED) != 0u) {
         let raw = read_stroke_sample(coord, world, mode_flags);
         if raw.a <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
         let is_mask = (mode_flags & RESOLVE_MASK) != 0u;
@@ -370,7 +373,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         if (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u { r *= dst.a / max(r.a, 1e-6); }
         return finalize_color_out(select(r, working_decode(r), perceptual), convert_mode);
     }
-    if (mode_flags & RESOLVE_WET_MIX) != 0u {
+    if RESOLVE_ROUTE == ROUTE_WET {
         let tx = (local_u.x >> 6u) + 1u;
         let ty = (local_u.y >> 6u) + 1u;
         let slot = slot_at(tx, ty);

@@ -13959,7 +13959,7 @@ fn packed_feedback_prepares_both_outputs_and_admits_one_large_preview() {
     for (set, plain, edges) in [(packed, true, false), (separate, false, true), (packed | separate, true, true)] {
         for half in [false, true] {
             for (route, want) in [
-                (pipelines::ResolveRoute::General, false),
+                (pipelines::ResolveRoute::Plain, false),
                 (pipelines::ResolveRoute::OrderedPacked, plain),
                 (pipelines::ResolveRoute::OrderedDirect, edges),
                 (pipelines::ResolveRoute::OrderedSeparate, false),
@@ -14102,6 +14102,26 @@ fn ordered_styles_never_require_general_resolve() {
         .collect();
     assert!(control_ids.contains(&p.resolve[StorageMode::Scalar.index()].identity()));
     assert!(control_ids.contains(&p.resolve_half[StorageMode::Scalar.index()].identity()));
+}
+
+#[test]
+fn wet_strokes_prepare_only_the_wet_resolve() {
+    let mut style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::HogFlat), StrokeTool::Brush);
+    for (depth, mode) in [(SampleDepth::U8, StorageMode::ColorHdr16), (SampleDepth::F32, StorageMode::ColorF32)] {
+        let r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth }).unwrap();
+        let p = &r.pipelines.stamp;
+        for ordered in [false, true] {
+            style.ordered_stamp = ordered;
+            assert!(style.stamp_wet_mix() && binning::style_storage(&style, false, depth) == mode);
+            let mut needs = crate::compile::Needs::default();
+            needs.stroke(&r, &style, crate::dry_material::Reach::NONE, false, true);
+            let has = |route, half| needs.compute.iter().any(|k| k.identity() == p.color_resolve(mode, half, route).identity());
+            for half in [false, true] {
+                assert_eq!(has(pipelines::ResolveRoute::Wet, half), !half || depth == SampleDepth::U8);
+                assert!(!has(pipelines::ResolveRoute::Plain, half) && !has(pipelines::ResolveRoute::OrderedSeparate, half));
+            }
+        }
+    }
 }
 
 #[test]

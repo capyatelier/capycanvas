@@ -678,7 +678,8 @@ fn compose_resolve(space: layer_core::color::RgbSpace, sampling: &str, out_kind:
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolveRoute {
-    General,
+    Plain,
+    Wet,
     OrderedPacked,
     OrderedDirect,
     OrderedSeparate,
@@ -689,11 +690,15 @@ pub(crate) const ACCUM_ORDERED: usize = 1;
 pub(crate) const ACCUM_SHARP: usize = 2;
 pub(crate) const ACCUM_DIRECT: usize = 4;
 pub(crate) const ACCUM_VARIANTS: usize = 8;
-pub(crate) const RESOLVE_GENERAL: u16 = 1 << ACCUM_VARIANTS;
-pub(crate) const RESOLVE_DIRECT: u16 = RESOLVE_GENERAL << 1;
+pub(crate) const RESOLVE_PLAIN: u16 = 1 << ACCUM_VARIANTS;
+pub(crate) const RESOLVE_DIRECT: u16 = RESOLVE_PLAIN << 1;
 pub(crate) const RESOLVE_ORDERED: u16 = RESOLVE_DIRECT << 1;
 pub(crate) const RESOLVE_FAST_BIT: u16 = RESOLVE_ORDERED << 1;
 pub(crate) const RESOLVE_PACKED: u16 = RESOLVE_FAST_BIT << 1;
+pub(crate) const RESOLVE_WET: u16 = RESOLVE_PACKED << 1;
+const WET_MODES: [StorageMode; 2] = [StorageMode::ColorHdr16, StorageMode::ColorF32];
+const RESOLVE_WET_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 4.0)];
+const RESOLVE_PLAIN_ONLY: &[(&str, f64)] = &[("RESOLVE_ROUTE", 5.0)];
 const FAST_MODES: [StorageMode; 2] = [StorageMode::Scalar, StorageMode::ColorSdr];
 
 fn accum_mode_used(mode: StorageMode) -> usize {
@@ -1046,6 +1051,7 @@ pub(crate) struct StampPipelines {
     pub resolve_direct_half: [Deferred<wgpu::ComputePipeline>; 2],
     pub resolve_ordered: [Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()],
     pub resolve_ordered_half: [Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()],
+    pub resolve_wet: [[Deferred<wgpu::ComputePipeline>; WET_MODES.len()]; 2],
     pub resolve_fast: [Deferred<wgpu::ComputePipeline>; FAST_MODES.len()],
     pub resolve_fast_half: [Deferred<wgpu::ComputePipeline>; FAST_MODES.len()],
     pub resolve_second: [Deferred<wgpu::ComputePipeline>; 4],
@@ -1305,14 +1311,14 @@ impl StampPipelines {
         });
         let resolve = std::array::from_fn(|i| {
             let mode = modes[i];
-            Deferred::compute(device, format!("stamp resolve {mode:?}"), &resolve_pl_layout, &resolve_shaders[i], "main")
+            Deferred::compute_with_constants(device, format!("stamp resolve {mode:?}"), &resolve_pl_layout, &resolve_shaders[i], "main", RESOLVE_PLAIN_ONLY)
         });
         let resolve_half_shaders = modes.map(|mode| {
             Deferred::wgsl(device, "stamp resolve half", resolve_wgsl(space, sampling, mode, ResolveOut::Rgba16Float))
         });
         let resolve_half = std::array::from_fn(|i| {
             let mode = modes[i];
-            Deferred::compute(device, format!("stamp resolve half {mode:?}"), &resolve_half_pl_layout, &resolve_half_shaders[i], "main")
+            Deferred::compute_with_constants(device, format!("stamp resolve half {mode:?}"), &resolve_half_pl_layout, &resolve_half_shaders[i], "main", RESOLVE_PLAIN_ONLY)
         });
         let specialized = |mode: StorageMode, label: &str, layout, shader, constants: &'static [(&'static str, f64)]| {
             Deferred::compute_with_constants(device, format!("stamp resolve {label} {mode:?}"), layout, shader, "main", constants)
@@ -1324,6 +1330,10 @@ impl StampPipelines {
             .map(|(label, route)| specialized(StorageMode::ColorF32, label, &resolve_half_pl_layout, &resolve_half_shaders[f32_i], route));
         let resolve_ordered = SECOND_MODES.map(|m| specialized(m, "ordered", &resolve_pl_layout, &resolve_shaders[m.index()], &[("RESOLVE_ROUTE", 2.0)]));
         let resolve_ordered_half = SECOND_MODES.map(|m| specialized(m, "ordered half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()], &[("RESOLVE_ROUTE", 2.0)]));
+        let resolve_wet = [
+            WET_MODES.map(|m| specialized(m, "wet", &resolve_pl_layout, &resolve_shaders[m.index()], RESOLVE_WET_ONLY)),
+            WET_MODES.map(|m| specialized(m, "wet half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()], RESOLVE_WET_ONLY)),
+        ];
         let resolve_fast = FAST_MODES.map(|m| specialized(m, "fast", &resolve_pl_layout, &resolve_shaders[m.index()], &[("RESOLVE_FAST", 1.0)]));
         let resolve_fast_half = FAST_MODES.map(|m| specialized(m, "fast half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()], &[("RESOLVE_FAST", 1.0)]));
         let second_shaders = SECOND_IO.map(|io| {
@@ -1416,6 +1426,7 @@ impl StampPipelines {
             resolve_direct_half,
             resolve_ordered,
             resolve_ordered_half,
+            resolve_wet,
             resolve_fast,
             resolve_fast_half,
             resolve_second,
@@ -1469,13 +1480,13 @@ impl StampPipelines {
         }
     }
 
-    pub fn resolve_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
-        &self.resolve[mode.index()]
-    }
-
     pub fn color_resolve(&self, mode: StorageMode, half: bool, route: ResolveRoute) -> &Deferred<wgpu::ComputePipeline> {
         match route {
-            ResolveRoute::General => if half { &self.resolve_half[mode.index()] } else { self.resolve_pipeline(mode) },
+            ResolveRoute::Plain => if half { &self.resolve_half[mode.index()] } else { &self.resolve[mode.index()] },
+            ResolveRoute::Wet => {
+                let i = WET_MODES.iter().position(|&m| m == mode).expect("wet resolve storage");
+                &self.resolve_wet[usize::from(half)][i]
+            }
             ResolveRoute::OrderedPacked | ResolveRoute::OrderedDirect => {
                 debug_assert_eq!(mode, StorageMode::ColorF32);
                 let i = usize::from(route == ResolveRoute::OrderedDirect);
@@ -1548,7 +1559,8 @@ impl StampPipelines {
         include_mask: bool,
         paper: bool,
     ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        let general = variants & RESOLVE_GENERAL != 0;
+        let plain = variants & RESOLVE_PLAIN != 0;
+        let wet = WET_MODES.contains(&mode) && variants & RESOLVE_WET != 0;
         let packed = mode == StorageMode::ColorF32 && variants & RESOLVE_PACKED != 0;
         let direct = mode == StorageMode::ColorF32 && variants & RESOLVE_DIRECT != 0;
         let ordered = !mode.is_reduced() && variants & RESOLVE_ORDERED != 0;
@@ -1561,13 +1573,15 @@ impl StampPipelines {
             .chain(self.accum_paper_pipelines(mode, paper_variants))
             .chain(fast_accum)
             .chain([
-            general.then(|| self.color_resolve(mode, false, ResolveRoute::General)),
+            plain.then(|| self.color_resolve(mode, false, ResolveRoute::Plain)),
+            wet.then(|| self.color_resolve(mode, false, ResolveRoute::Wet)),
             packed.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedPacked)),
             direct.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedDirect)),
             ordered.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedSeparate)),
             fast.then(|| self.color_resolve(mode, false, ResolveRoute::Fast)),
             (mode == StorageMode::ColorF32).then_some(&self.wet_seed[1]),
-            (include_half && general).then(|| self.color_resolve(mode, true, ResolveRoute::General)),
+            (include_half && plain).then(|| self.color_resolve(mode, true, ResolveRoute::Plain)),
+            (include_half && wet).then(|| self.color_resolve(mode, true, ResolveRoute::Wet)),
             (include_half && packed).then(|| self.color_resolve(mode, true, ResolveRoute::OrderedPacked)),
             (include_half && direct).then(|| self.color_resolve(mode, true, ResolveRoute::OrderedDirect)),
             (include_half && ordered).then(|| self.color_resolve(mode, true, ResolveRoute::OrderedSeparate)),
@@ -1596,8 +1610,8 @@ impl StampPipelines {
         let mode = if base & 1 != 0 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 };
         self.wet_pipelines(variant, include_blur, paper).chain([
             Some(&self.copy_slots),
-            Some(self.color_resolve(mode, false, ResolveRoute::General)),
-            include_half.then(|| self.color_resolve(mode, true, ResolveRoute::General)),
+            Some(self.color_resolve(mode, false, ResolveRoute::Wet)),
+            include_half.then(|| self.color_resolve(mode, true, ResolveRoute::Wet)),
         ].into_iter().flatten())
     }
 
@@ -1832,7 +1846,7 @@ mod tests {
                 StorageMode::ReducedAnchor4,
             ] {
                 let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
-                check(&format!("stamp resolve {mode:?}"), &src, &[]);
+                check(&format!("stamp resolve {mode:?}"), &src, RESOLVE_PLAIN_ONLY);
             }
             let f32_src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, StorageMode::ColorF32, out);
             check("stamp resolve packed", &f32_src, &[("RESOLVE_ROUTE", 1.0)]);
@@ -1840,6 +1854,10 @@ mod tests {
             for mode in SECOND_MODES {
                 let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
                 check(&format!("stamp resolve ordered {mode:?}"), &src, &[("RESOLVE_ROUTE", 2.0)]);
+            }
+            for mode in WET_MODES {
+                let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
+                check(&format!("stamp resolve wet {mode:?}"), &src, RESOLVE_WET_ONLY);
             }
             for mode in FAST_MODES {
                 let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);

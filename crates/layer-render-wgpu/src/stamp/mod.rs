@@ -19,10 +19,10 @@ use binning::{
     FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN,
     FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, PaperToothUniform, PodBytes, PreviewDab, PreviewParams,
     PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES,
-    RESOLVE_BEHIND, RESOLVE_DIRECT_FEEDBACK, RESOLVE_DIRECT_SEPARATE, RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
+    RESOLVE_BEHIND, RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
-    RESOLVE_SHARP_GRAIN, RESOLVE_WET_HOLDS_ALPHA, RESOLVE_WET_MIX, ResolveParams,
+    RESOLVE_SHARP_GRAIN, RESOLVE_WET_HOLDS_ALPHA, ResolveParams,
     StripLitParams, TileJob, WET_STEP_DIAMETERS, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes,
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
@@ -115,8 +115,10 @@ pub(crate) fn style_resolve_route(style: &DabStyle, is_mask: bool) -> pipelines:
         if style.stamp_direct_separate() { pipelines::ResolveRoute::OrderedDirect } else { pipelines::ResolveRoute::OrderedPacked }
     } else if style.ordered_stamp && (is_mask || !style.stamp_wet_mix()) {
         pipelines::ResolveRoute::OrderedSeparate
+    } else if style.stamp_wet_mix() && !is_mask {
+        pipelines::ResolveRoute::Wet
     } else {
-        pipelines::ResolveRoute::General
+        pipelines::ResolveRoute::Plain
     }
 }
 
@@ -151,8 +153,9 @@ pub(crate) fn accum_variants(style: &DabStyle, is_mask: bool) -> u16 {
                     0
                 }
         }
-        pipelines::ResolveRoute::General | pipelines::ResolveRoute::Fast => {
-            pipelines::RESOLVE_GENERAL | pipelines::RESOLVE_FAST_BIT
+        pipelines::ResolveRoute::Wet => pipelines::RESOLVE_WET,
+        pipelines::ResolveRoute::Plain | pipelines::ResolveRoute::Fast => {
+            pipelines::RESOLVE_PLAIN | pipelines::RESOLVE_FAST_BIT
         }
     };
     1 << variant | second | resolve
@@ -323,13 +326,10 @@ fn resolve_mode_flags(
         (is_mask, RESOLVE_MASK),
         (reduce_perceptual, RESOLVE_REDUCE_PERCEPTUAL),
         (pitch_4, RESOLVE_PITCH_4),
-        (direct, RESOLVE_DIRECT_FEEDBACK),
-        (direct && style.stamp_direct_separate(), RESOLVE_DIRECT_SEPARATE),
         (style.ordered_stamp && !wet_mix && !direct, RESOLVE_ORDERED),
         (style.rendering.alpha_cutoff_mode == layer_core::AlphaCutoffMode::Hard, RESOLVE_HARD_CUT),
         (style.recursive_mixing, RESOLVE_RECURSIVE),
         (style.gamma_blend, RESOLVE_GAMMA_BLEND),
-        (wet_mix, RESOLVE_WET_MIX),
         (wet_mix && style.wet_mix.transparency != layer_core::WetTransparency::Fill, RESOLVE_WET_HOLDS_ALPHA),
     ] {
         if on { f |= bit; }

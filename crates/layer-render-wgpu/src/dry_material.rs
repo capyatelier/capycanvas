@@ -1184,7 +1184,7 @@ mod tests {
                         crate::stamp::pool::StorageMode::Scalar
                     };
                     assert!(renderer.pipelines.stamp.accum_pipeline(mode, crate::stamp::accum_variant(&style, false)).ready());
-                    assert!(renderer.pipelines.stamp.resolve_pipeline(mode).ready());
+                    assert!(renderer.pipelines.stamp.color_resolve(mode, false, crate::stamp::style_resolve_route(&style, false)).ready());
                     continue;
                 }
                 let copied = if p.in_place() {1+usize::from(plan.coverage)}
