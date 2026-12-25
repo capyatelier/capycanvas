@@ -382,11 +382,11 @@ fn native_brush_library_and_stroke() {
     let menu_row = loop {
         app.sync_ui();
         if app.menu_popup_mapped()
-            && let Some(r) = app.target_rect(TargetQuery::PopupRow("Brush Library…"))
+            && let Some(r) = app.target_rect(TargetQuery::PopupRow("Brushes…"))
         {
             break r;
         }
-        assert!(Instant::now() < deadline, "Window menu did not map Brush Library…");
+        assert!(Instant::now() < deadline, "Window menu did not map Brushes…");
         std::thread::sleep(Duration::from_millis(20));
     };
     wait_settled(&app);
