@@ -118,6 +118,8 @@ class Runner:
     def check(self, name, command, tree, extra=None, output=None, inspect=None):
         log = self.logs / f"{len(self.checks) + 1:03d}.log"
         env = dict(self.env, **(extra or {}))
+        if tree != self.root:
+            env["CARGO_TARGET_DIR"] = str(self.scratch / "targets" / tree.name)
         details = {}
         try:
             with log.open("w") as stream:

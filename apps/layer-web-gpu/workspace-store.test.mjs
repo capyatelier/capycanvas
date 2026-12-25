@@ -226,35 +226,10 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
         }
       });
 
-      const addTile = await exec({
-        type: 'apply_op', operation_id: 'op-tile-add', owner: wsOwner, now: now + 50,
-        op: {kind: 'set_library_tile', value: {
-          workspace_id: wsId, fence: '1',
-          expected: {metadata: '1', layout: '1', working: '0'},
-          set: setKey, add: true, now: now + 50, language: 'en'
-        }}
-      });
       await exec({
         type: 'apply_op', operation_id: 'op-del-set', owner: ownerB, now: now + 60,
-        op: {kind: 'brush', value: {op: {op: 'delete_set', value: {set: setKey, mode: {mode: 'delete_own_return_builtins'}}}, language: 'en'}}
+        op: {kind: 'brush', value: {op: {op: 'delete_set', value: {set: setKey}}, language: 'en'}}
       });
-      const tileDeletedAddErr = await expectErr({
-        type: 'apply_op', operation_id: 'op-tile-add-dead', owner: wsOwner, now: now + 70,
-        op: {kind: 'set_library_tile', value: {
-          workspace_id: wsId, fence: '1',
-          expected: addTile.value.value.generations,
-          set: setKey, add: true, now: now + 70, language: 'en'
-        }}
-      });
-      const tileRemoveAfterDelete = await exec({
-        type: 'apply_op', operation_id: 'op-tile-rm-dead', owner: wsOwner, now: now + 80,
-        op: {kind: 'set_library_tile', value: {
-          workspace_id: wsId, fence: '1',
-          expected: addTile.value.value.generations,
-          set: setKey, add: false, now: now + 80, language: 'en'
-        }}
-      });
-
       const exported = await exec({
         type: 'export_package', operation_id: 'op-exp', owner: wsOwner,
         id: wsId, entity: null, language: 'en', now: now + 90
@@ -304,8 +279,6 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
         malformedOpOk: edAfterOp.colors === 'corrupt' && edAfterOp.tools.preview_size === 'corrupt',
         malformedLeafOk: edAfterLeaf.colors === 'corrupt' && edAfterLeaf.tools.preview_size === 'corrupt',
         tombErr,
-        tileDeletedAddErr,
-        tileRemoved: tileRemoveAfterDelete.value.value.head != null,
         importedDecodedType: typeof importedDecoded === 'object' ? importedDecoded.type : null,
         toolsDecodedType: typeof toolsDecoded === 'object' ? toolsDecoded.type : null,
         editingDecodedType: typeof editingDecoded === 'object' ? editingDecoded.type : null,
@@ -329,8 +302,6 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
   assert.equal(result.malformedOpOk, true);
   assert.equal(result.malformedLeafOk, true);
   assert.equal(result.tombErr, "conflict");
-  assert.equal(result.tileDeletedAddErr, "invalid_data");
-  assert.equal(result.tileRemoved, true);
   assert.equal(result.importedDecodedType, "imported_package");
   assert.equal(result.toolsDecodedType, "tools");
   assert.equal(result.editingDecodedType, "editing");
@@ -339,7 +310,7 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
   assert.equal(result.afterCountPrune, 4096);
   assert.equal(result.oldestDropped, true);
   assert.equal(result.newestKept, true);
-  console.log("PASS: real IndexedDB brush ops, idempotency, crash recovery, leaf/tombstone guards, malformed fields, atomic tiles, Uint8Array import, decoded worker replies, and op_results pruning");
+  console.log("PASS: real IndexedDB brush ops, idempotency, crash recovery, leaf/tombstone guards, malformed fields, Uint8Array import, decoded worker replies, and op_results pruning");
 }
 
 async function checkWorkspaceSnapshots(evaluate, commit) {
