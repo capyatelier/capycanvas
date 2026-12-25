@@ -37,7 +37,8 @@ pub(crate) struct CommittedImage {
     current:Option<Current>,
     authored:Option<layer_core::raster::ContentStamp>,
     complete:bool,
-    whole:Option<layer_core::BlendSpace>,
+    written:Vec<u32>,
+    blend:Option<layer_core::BlendSpace>,
     keyed:bool,
 }
 #[derive(Clone)]
@@ -51,7 +52,14 @@ impl CommittedImage {
     pub(super) fn authored(&self)->Option<layer_core::raster::ContentStamp> {self.authored}
     pub fn image(&self)->&Image {&self.image}
     pub fn view(&self)->&wgpu::TextureView {&self.image.view}
-    pub(super) fn whole(&self)->Option<layer_core::BlendSpace> {self.whole}
+    pub(super) fn whole(&self)->Option<layer_core::BlendSpace> {self.blend.filter(|_|self.complete)}
+    pub(super) fn covers(&self,area:PixelRect)->bool {
+        let plan=self.image.plan;
+        self.blend.is_some() && !area.is_empty() && plan.bounds.intersect(area)==area && (self.complete || coordinates(area,plan.level).all(|coordinate| {
+            let index=Cells::index(plan,coordinate);
+            self.written.get(index/32).is_some_and(|word|word&(1<<(index%32))!=0)
+        }))
+    }
     pub(super) fn complete(&self)->bool {self.complete}
     pub(super) fn submission(&self)->&submission::Submission {&self.submission}
     fn current_at(&self,frame:&Arc<SignatureFrame>,key:&Key)->Option<bool> {
@@ -66,7 +74,7 @@ impl Window {
     fn committed_mut(&mut self)->Option<&mut CommittedImage> {self.newest.iter_mut().chain(&mut self.good).find(|image|!image.submission.discarded())}
     fn commit(&mut self,submission:submission::Submission,pages:Vec<Held>,versions:Vec<Recorded>,current:Option<Current>,authored:Option<layer_core::raster::ContentStamp>) {
         if let Some(replaced)=self.newest.take().filter(|newest|!newest.submission.discarded() && !newest.submission.same(&submission)) {self.good=Some(replaced);}
-        self.newest=Some(CommittedImage {image:self.image.clone(),submission,pages,versions,current,authored,complete:false,whole:None,keyed:false});
+        self.newest=Some(CommittedImage {image:self.image.clone(),submission,pages,versions,current,authored,complete:false,written:Vec::new(),blend:None,keyed:false});
     }
     fn take_changes(&mut self,since:Option<u64>)->(u64,PixelRect) {
         let (plan,changed)=(self.image.plan,std::mem::replace(&mut self.changed,PixelRect::EMPTY));
@@ -100,7 +108,7 @@ impl<'a> PresentedPage<'a> {
             [display_mips::doc_to_texel_floor(plan.bounds.min_x(),plan.level) as f32, display_mips::doc_to_texel_floor(plan.bounds.min_y(),plan.level) as f32]
         })
     }
-    pub fn stand_in_perceptual(&self)->bool {self.stand_in.and_then(CommittedImage::whole)==Some(layer_core::BlendSpace::Perceptual)}
+    pub fn stand_in_perceptual(&self)->bool {self.stand_in.and_then(|image|image.blend)==Some(layer_core::BlendSpace::Perceptual)}
     pub fn next_scale(&self)->f32 {self.detail.map_or(0.,|[_,next]|display_mips::doc_per_texel(next.image.plan.level))}
     pub fn geometry(&self)->&'a wgpu::Buffer {self.geometry}
     pub(crate) fn covers_document(&self, extent: [u32; 2]) -> bool {
@@ -125,7 +133,7 @@ impl<'a> PresentedPage<'a> {
         };
         let presented=match self.stand_in.filter(|_|self.holes && stand_in_drawn) {
             None=>root,
-            Some(stand_in) if stand_in.whole.is_some() && !stand_in.submission.discarded()=>total,
+            Some(stand_in) if stand_in.blend.is_some() && !stand_in.submission.discarded()=>total,
             Some(_)=>return unknown,
         };
         crate::test_support::StormCoverage {root,presented,total,known:true}
@@ -138,13 +146,13 @@ impl Pixels {
     pub fn committed_next(&self)->Option<&CommittedImage> {self.next.as_ref()?.committed()}
     fn commit_root(&mut self,submission:submission::Submission,pages:Vec<Held>,versions:Vec<Recorded>,current:Option<Current>,authored:Option<layer_core::raster::ContentStamp>) {self.root.as_mut().unwrap().commit(submission,pages,versions,current,authored);}
     pub fn commit_next(&mut self,submission:submission::Submission,reduced:PixelRect) {
-        let covered=self.committed_next().is_some_and(|next|next.whole.is_some());
-        let root=self.committed_root().unwrap();let pages=root.pages.clone();let versions=root.versions.clone();let current=root.current.clone();let authored=root.authored;let whole=root.whole;
+        let covered=self.committed_next().is_some_and(|next|next.whole().is_some());
+        let root=self.committed_root().unwrap();let pages=root.pages.clone();let versions=root.versions.clone();let current=root.current.clone();let authored=root.authored;let whole=root.whole();
         let next=self.next.as_mut().unwrap();
         let whole=whole.filter(|_|covered || reduced==PixelRect::new(0,0,next.image.plan.size[0],next.image.plan.size[1]));
         self.unreduced.take(submission.clone());
         next.commit(submission,pages,versions,current,authored);next.changed=next.changed.union(reduced);
-        if let Some(image)=&mut next.newest {image.complete=whole.is_some();image.whole=whole;}
+        if let Some(image)=&mut next.newest {image.complete=whole.is_some();image.blend=whole;}
     }
     fn carry_to_next(&mut self,submission:submission::Submission) {
         if self.unreduced.region().is_empty() && self.committed_next().is_some() {self.commit_next(submission,PixelRect::EMPTY);}
@@ -158,10 +166,10 @@ impl Pixels {
         true
     }
     pub(super) fn commit_whole(&mut self,submission:submission::Submission,authored:Option<layer_core::raster::ContentStamp>,blend:layer_core::BlendSpace) {
-        self.commit_root(submission,Vec::new(),Vec::new(),None,authored);self.certify_root(true,Some(blend),false);
+        self.commit_root(submission,Vec::new(),Vec::new(),None,authored);self.certify_root(true,Vec::new(),Some(blend),false);
     }
-    fn certify_root(&mut self,complete:bool,whole:Option<layer_core::BlendSpace>,keyed:bool) {
-        if let Some(image)=self.root.as_mut().and_then(|window|window.newest.as_mut()) {image.complete=complete;image.whole=whole;image.keyed=keyed;}
+    fn certify_root(&mut self,complete:bool,written:Vec<u32>,blend:Option<layer_core::BlendSpace>,keyed:bool) {
+        if let Some(image)=self.root.as_mut().and_then(|window|window.newest.as_mut()) {image.complete=complete;image.written=written;image.blend=blend;image.keyed=keyed;}
     }
     pub(super) fn wrote(&mut self,region:PixelRect) {
         self.unreduced.add(region);
@@ -2230,13 +2238,13 @@ impl Cache {
             for (index,word) in written.iter().enumerate() {mapped.slice(32+index*4..36+index*4).copy_from_slice(&word.to_le_bytes());}
         })?;
         self.pixels.commit_root(encoder.submission(),Vec::new(),versions,current,authored.filter(|_|same));
-        self.pixels.certify_root(self.complete,(self.complete && self.graph.motion.is_none()).then(||self.graph.blend_space()),keyed);
+        self.pixels.certify_root(self.complete,written,self.graph.motion.is_none().then(||self.graph.blend_space()),keyed);
         self.pixels.carry_to_next(encoder.submission());
         #[cfg(test)]
         {
             let root=self.pixels.committed_root().unwrap();
             crate::test_support::record_published_coverage(crate::test_support::coverage_hash(&self.geometry),&root.submission,crate::test_support::PublishedCoverage {
-                plan:root.image.plan,receipt:root.submission.observation_id(),pages:Vec::new(),written,
+                plan:root.image.plan,receipt:root.submission.observation_id(),pages:Vec::new(),written:root.written.clone(),
             });
         }
         Ok(())
@@ -3647,10 +3655,10 @@ pub(super) mod query_tests {
         pixels.ensure_root(&renderer,display_mips::Plan::at([256;2],0),wgpu::TextureFormat::Rgba16Float,"coverage records",renderer.scene_tiers.windows.charge(0));
         let mut partial=submission::CommandEncoder::new(&renderer.device,&Default::default());
         let receipt=partial.submission();
-        pixels.commit_root(receipt.clone(),Vec::new(),Vec::new(),None,None);pixels.certify_root(false,None,false);
+        pixels.commit_root(receipt.clone(),Vec::new(),Vec::new(),None,None);pixels.certify_root(false,Vec::new(),None,false);
         partial.submit(&renderer.queue);
         let mut completing=submission::CommandEncoder::new(&renderer.device,&Default::default());
-        pixels.commit_root(completing.submission(),Vec::new(),Vec::new(),None,None);pixels.certify_root(true,Some(layer_core::BlendSpace::Linear),false);
+        pixels.commit_root(completing.submission(),Vec::new(),Vec::new(),None,None);pixels.certify_root(true,Vec::new(),Some(layer_core::BlendSpace::Linear),false);
         assert!(pixels.committed_root().is_some_and(|image|image.complete() && image.whole().is_some()));
         drop(completing);
         let image=pixels.committed_root().unwrap();
@@ -4114,13 +4122,17 @@ pub(super) mod query_tests {
             assert_eq!(next.presentable().map(|cache|cache.plan.bounds),Some(plan.bounds),"complete {complete}: the new window presents once it commits");
         }
         let near=PixelRect::new(0,0,1024,1024);
-        let zoomed_out=FramePacket {view:layer_render::ViewState {width_px:512,height_px:512,document_to_surface:[0.5,0.,0.,0.5,0.,0.]},..frame};
-        let mut detailed=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,0,near),evaluation:Evaluation::Display},document.scene().order().len());
-        write_cells(frame,&mut detailed,&mut renderer,&mut encoder,&mut commands,usize::MAX);
-        let (mut next,_)=Cache::select(Some(detailed),&renderer,zoomed_out,Request {plan:display_mips::Plan::window(extent,1,near),evaluation:Evaluation::Display});
-        write_cells(zoomed_out,&mut next,&mut renderer,&mut encoder,&mut commands,1);
-        next.release_previous(&renderer,zoomed_out);
-        assert!(next.presented_page(near).is_some_and(|page|page.covers_view()),"zooming out keeps the finished picture under the first cells of the new window");
+        for (visible,finished) in [(PixelRect::new(0,0,1024,512),false),(near,true)] {
+            let zoomed_out=FramePacket {view:layer_render::ViewState {width_px:visible.width()/2,height_px:visible.height()/2,document_to_surface:[0.5,0.,0.,0.5,0.,0.]},..frame};
+            let mut detailed=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,0,near),evaluation:Evaluation::Display},document.scene().order().len());
+            write_cells(frame,&mut detailed,&mut renderer,&mut encoder,&mut commands,coordinates(visible,0).count());
+            assert_eq!(detailed.complete,finished);
+            let (mut next,_)=Cache::select(Some(detailed),&renderer,zoomed_out,Request {plan:display_mips::Plan::window(extent,1,near),evaluation:Evaluation::Display});
+            write_cells(zoomed_out,&mut next,&mut renderer,&mut encoder,&mut commands,1);
+            next.release_previous(&renderer,zoomed_out);
+            assert!(next.presented_page(visible).is_some_and(|page|page.covers_view()),"finished {finished}: zooming out keeps a picture that covers the view under the first cells of the new window");
+            assert!(next.presented_page(near).is_some_and(|page|page.covers_view()==finished),"finished {finished}: only the finished part stands in");
+        }
         let plan=display_mips::Plan::window(extent,1,PixelRect::new(0,0,1024,512));
         let mut shown=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
         write_cells(frame,&mut shown,&mut renderer,&mut encoder,&mut commands,1);
@@ -4138,7 +4150,7 @@ pub(super) mod query_tests {
         let after=next.presented_page(PixelRect::full(extent)).expect("rebuilding retains the only presented descendant of the old overview");
         assert_eq!(crate::test_support::coverage_hash(after.geometry()),geometry);
         assert_eq!(after.storm_coverage(frame.view,false).presented,coverage.presented);
-        let near=PixelRect::new(0,0,512,512);let view=view_over(near);
+        let view=view_over(near);
         let mut edited=document.clone();edited.revision+=1;
         for shown in document.artwork.occurrences.iter().map(|(shown,..)|shown) {edited.artwork.occurrences.get_mut(shown).unwrap().opacity=0.5;}
         let mut again=edited.clone();again.revision+=1;

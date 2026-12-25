@@ -759,7 +759,7 @@ impl Cache {
         if let Some(old)=&old {old.exit_contact();}
         let view=old.as_ref().is_some_and(|old|old.plan.extent==plan.extent && old.layer_count==next.layer_count);
         let covers_required = |old: &Cache| old.plan.level > plan.level
-            && old.pixels.committed_root().is_some_and(|root| root.complete() && root.whole().is_some() && !required.is_empty() && root.image().plan.bounds.intersect(required) == required);
+            && old.pixels.committed_root().is_some_and(|root| root.covers(required));
         match old {
             Some(old) if view && (old.picture().is_some() || covers_required(&old))=>next.stand_in_for(old),
             Some(mut old)=>{
@@ -997,7 +997,7 @@ impl Cache {
     }
     fn cover(&self,visible:PixelRect)->Option<&pages::CommittedImage> {
         self.pixels.committed_root()
-            .filter(|root|root.complete() && root.whole().is_some() && !visible.is_empty() && root.image().plan.bounds.intersect(visible)==visible)
+            .filter(|root|root.covers(visible))
             .or_else(||self.picture())
     }
     fn stand_in(&self,visible:PixelRect)->Option<&pages::CommittedImage> {
