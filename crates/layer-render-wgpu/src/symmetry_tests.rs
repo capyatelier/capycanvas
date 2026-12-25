@@ -102,9 +102,9 @@ fn mirror_images(presets: impl Iterator<Item = DefaultBrushPreset>, side: usize,
     copies_match((SymmetryMode::Mirror, 2), |x, y| [511 - x, y], presets, side, limit);
 }
 
-fn copies_match((mode, sections): (SymmetryMode, u8), image: fn(usize, usize) -> [usize; 2], presets: impl Iterator<Item = DefaultBrushPreset>, side: usize, limit: f32) {
+fn underpainted(geometry: RulerGeometry) -> Canvas {
     let mut canvas = canvas(false);
-    set_guide(&mut canvas, Some(guide(mode, sections)));
+    set_guide(&mut canvas, Some(geometry));
     let mut ink = plain(DefaultBrushPreset::GPen, 60.);
     for (row, (color, soft)) in [([0.05, 0.3, 0.6, 1.], false), ([0.7, 0.5, 0.05, 1.], false), ([0.1, 0.4, 0.1, 1.], true)].into_iter().enumerate() {
         if soft { ink = plain(DefaultBrushPreset::Airbrush, 160.); }
@@ -112,6 +112,11 @@ fn copies_match((mode, sections): (SymmetryMode, u8), image: fn(usize, usize) ->
         let y = 130. + 80. * row as f32;
         painted(&mut canvas, ink.clone(), &wave(100 * (1 + row as u64), [70., y], [270., y + 30.]));
     }
+    canvas
+}
+
+fn copies_match((mode, sections): (SymmetryMode, u8), image: fn(usize, usize) -> [usize; 2], presets: impl Iterator<Item = DefaultBrushPreset>, side: usize, limit: f32) {
+    let mut canvas = underpainted(guide(mode, sections));
     let before = pixels(&mut canvas);
     assert_eq!(differences(&before, 1, 2., image).0, 0, "the paint underneath has matching copies");
     let mut failures = Vec::new();
@@ -141,6 +146,18 @@ fn moving_paint_leaves_mirror_images() {
     let on_page_grid = |brush: &BrushSnapshot| matches!(brush.blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter);
     mirror_images(presets(|brush| moving(brush) && !on_page_grid(brush)), 4, 2.);
     mirror_images(presets(|brush| moving(brush) && on_page_grid(brush)), 64, 3.);
+}
+
+#[test]
+fn a_painterly_stroke_breaks_ties_the_same_way_on_both_sides() {
+    let mut canvas = underpainted(guide(SymmetryMode::Mirror, 2));
+    let brush = plain(DefaultBrushPreset::PainterlyBlender, 36.);
+    for (first, from, to) in [(2000, [63., 122.], [234., 355.]), (4000, [69., 126.], [242., 345.])] {
+        let after = painted(&mut canvas, brush.clone(), &wave(first, from, to));
+        let found = differences(&after, 4, 2., |x, y| [511 - x, y]);
+        assert_eq!(found.0, 0, "{from:?} to {to:?}: up to {}", found.1);
+        undo(&mut canvas);
+    }
 }
 
 #[test]

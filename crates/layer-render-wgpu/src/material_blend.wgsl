@@ -342,7 +342,7 @@ fn painterly_field(contact: BlendContact) -> vec4<f32> {
     let radius = blend_radius(contact, BLEND_REACH_LIMIT / sqrt(stretch));
     let u = contact.direction * radius * sqrt(stretch);
     let v = vec2<f32>(-contact.direction.y, contact.direction.x) * radius / sqrt(stretch);
-    let rotation = contact.side * (gradient_noise(contact.source) - 0.5) * 0.4;
+    let rotation = (gradient_noise(contact.source) - 0.5) * 0.4;
     var best = vec4<f32>(0.0);
     var best_heading = rotation;
     var lowest = 0.0;
@@ -351,7 +351,7 @@ fn painterly_field(contact: BlendContact) -> vec4<f32> {
         var sum = vec4<f32>(0.0);
         var spread = 0.0;
         for (var side = -1.0; side < 1.5; side += 1.0) {
-            let angle = heading + side * 0.3;
+            let angle = contact.side * (heading + side * 0.3);
             let sample = blend_tap(contact.trace + (u * cos(angle) + v * sin(angle)) * (0.9 - 0.45 * abs(side)));
             let deviation = sample * (side + 1.0) - sum;
             spread += dot(deviation, deviation) * (3.0 - 2.0 * side);
@@ -367,7 +367,7 @@ fn painterly_field(contact: BlendContact) -> vec4<f32> {
     if !PIGMENT { return best / 3.0; }
     var average = paint_average();
     for (var side = -1.0; side < 1.5; side += 1.0) {
-        let angle = best_heading + side * 0.3;
+        let angle = contact.side * (best_heading + side * 0.3);
         paint_average_add(&average, blend_tap(contact.trace + (u * cos(angle) + v * sin(angle)) * (0.9 - 0.45 * abs(side))), 1.0);
     }
     return paint_average_field(average);
