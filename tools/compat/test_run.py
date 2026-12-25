@@ -131,6 +131,16 @@ class RunnerTest(unittest.TestCase):
             self.assertTrue((destination / name).is_file(), name)
         self.assertTrue(list((destination / "data/color-profiles").glob("*.icc")))
 
+    def test_app_data_skips_releases_without_committed_fixtures(self):
+        self.args.app_data = []
+        runner = run.Runner(self.args)
+        runner.releases = ["v1.0.15", "v1.1.1"]
+        with patch.object(runner, "check", return_value=True) as check:
+            runner.app_data()
+        self.assertEqual([call.args[0] for call in check.call_args_list], ["app-data.build", "app-data.v1.0.15"])
+        self.assertEqual([(entry["status"], entry["name"]) for entry in runner.checks], [("SKIP", "app-data.v1.1.1")])
+        runner.finish()
+
     def test_windows_without_a_local_pool_reports_a_skip(self):
         runner = run.Runner(self.args)
         with patch.object(run.os, "access", return_value=False), patch.object(run.subprocess, "run") as command:

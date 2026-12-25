@@ -237,6 +237,9 @@ class Runner:
         output = self.output_root("app-data")
         executable = Path(self.env["CARGO_TARGET_DIR"]) / "debug/examples" / ("check-saved-data.exe" if os.name == "nt" else "check-saved-data")
         for release in self.releases:
+            if not (self.root / "crates/layer-workspace/tests/compat" / release.removeprefix("v")).is_dir():
+                self.record("SKIP", f"app-data.{release}", "no committed fixtures")
+                continue
             directory = output / release
             assemble_release(self.root, release, directory)
             self.check(f"app-data.{release}", [str(executable), str(directory)], self.root,
