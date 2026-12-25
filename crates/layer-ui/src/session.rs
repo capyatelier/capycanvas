@@ -8418,9 +8418,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let state = &self.state.brush;
         let mut brush = self.engine.configured_brush().clone();
         brush.diameter = state.diameter;
+        brush.diameter = brush.resolved_diameter();
         brush.opacity = state.opacity;
         let tool = stroke_paint(state.tool, &self.state.colors, self.engine.document().composition().color.space, &mut brush)?;
         let paint_color = self.state.colors.primary_for(&brush);
+        self.state.brush.diameter = brush.diameter;
         self.engine.set_brush(brush).map_err(error)?;
         self.engine.set_paint_color(paint_color);
         self.engine.set_tool(tool);

@@ -3057,7 +3057,7 @@ fn procreate_imports_edges_pressure_smoothing_and_preview_fields() {
     assert_eq!(brush.settings.get("minimum_size"), None);
     assert_eq!(brush.settings.get("maximum_size"), None);
     assert!((snap.bounds.minimum_size - 0.1 * unit).abs() < 1e-3);
-    assert!((snap.bounds.maximum_size - 2.0 * unit).abs() < 1e-3);
+    assert!((snap.bounds.maximum_size - unit).abs() < 1e-3);
     let (resolved_min, resolved_max) = snap.resolved_size_bounds();
     assert!((resolved_min - 0.1 * unit).abs() < 1e-3);
     assert!((resolved_max - unit).abs() < 1e-3);
@@ -3185,9 +3185,7 @@ fn procreate_paired_sliders_finger_pressures_and_raw_defaults() {
     ]);
     let snap = brush.to_snapshot().unwrap();
     let ext = snap.options.as_ref().unwrap();
-    assert_eq!(brush.settings.get("min_size"), None);
-    assert_eq!(brush.settings.get("max_size"), None);
-    assert!(ext.spacing_caps_size);
+    assert!(!ext.spacing_caps_size);
     assert!((snap.bounds.maximum_size - SIZE_UNIT_PX * ANALYTIC_UNIT_SCALE).abs() < 1e-3);
     assert_eq!(snap.bounds.minimum_size, 1.0);
     assert_eq!(ext.tool_pairs[ToolSlot::Paint as usize], Some(ToolSliderPair::from_raw(0.25, 0.8)));
@@ -3245,7 +3243,7 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
 
     let snap = restored.to_snapshot().unwrap();
     let unit = layer_core::SIZE_UNIT_PX * layer_core::ANALYTIC_UNIT_SCALE;
-    assert!((snap.bounds.maximum_size - 4.0 * unit).abs() < 1e-3);
+    assert!((snap.bounds.maximum_size - unit).abs() < 1e-3);
     assert!((snap.resolved_size_bounds().1 - unit).abs() < 1e-3);
     assert_eq!(snap.rendering.accumulation, BrushAccumulation::Capped);
     assert_eq!(snap.rendering.alpha_cutoff(), AlphaCutoff::Hard(0.0));
@@ -3301,7 +3299,7 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
     );
     let edited = reloaded.tools.brush(own_id).unwrap();
     assert_eq!(edited.spacing, 0.5);
-    assert!((edited.resolved_size_bounds().1 - 4.0 * unit).abs() < 1e-3);
+    assert_eq!(edited.resolved_size_bounds().1, 320.0);
     assert_eq!(edited.rendering.alpha_cutoff(), AlphaCutoff::Hard(0.4));
     assert_eq!(edited.rendering.accumulation, BrushAccumulation::Flow);
     assert_eq!(edited.diameter, 320.0);
@@ -3473,7 +3471,7 @@ fn bounds_panics_inverted_opacity_zero_max_size_and_legacy_v4_overrides_are_safe
     assert!((inv_dabs[0].color_rgba_linear[3] - inv_op.color_rgba_linear[3]).abs() < 1e-6);
 
     let zero_max = procreate_brush(vec![("maxSize", 0.0)]).to_snapshot().unwrap();
-    assert_eq!(zero_max.bounds.minimum_size, 1.0);
+    assert_eq!(zero_max.bounds.minimum_size, 0.5);
     assert_eq!(zero_max.bounds.maximum_size, 0.5);
     assert_eq!(zero_max.resolved_size_bounds(), (0.5, 0.5));
     let zero_style = layer_render::DabStyle::for_brush(&zero_max, layer_core::StrokeTool::Brush);
@@ -3504,7 +3502,15 @@ fn live_bounds_track_spacing_and_tip_edits_in_both_directions_and_across_save_re
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let unit_analytic = layer_core::SIZE_UNIT_PX * layer_core::ANALYTIC_UNIT_SCALE;
 
-    let mut spaced = procreate_brush(vec![("maxSize", 4.0), ("plotSpacing", 0.2), ("paintSize", 1.0), ("paintOpacity", 1.0)]);
+    let capped = |fields| {
+        let mut brush = procreate_brush(fields);
+        brush.options.as_mut().unwrap().spacing_caps_size = true;
+        for key in ["min_size", "max_size"] { brush.settings.remove(key); }
+        brush
+    };
+    let mut spaced = capped(vec![("plotSpacing", 0.2), ("paintSize", 1.0), ("paintOpacity", 1.0)]);
+    spaced.settings.insert("max_size".into(), 4.0 * unit_analytic);
+    spaced.settings.insert("size".into(), 4.0 * unit_analytic);
     let wide_snap = spaced.to_snapshot().unwrap();
     let wide_upper = wide_snap.resolved_size_bounds().1;
     assert!((wide_upper - 4.0 * unit_analytic).abs() < 1e-2);
@@ -3519,7 +3525,7 @@ fn live_bounds_track_spacing_and_tip_edits_in_both_directions_and_across_save_re
     let tight_stroke = eval_stroke(&tight_snap, 1.0);
     assert!(tight_stroke.iter().all(|d| d.radii[0] * 2.0 <= tight_upper + 1e-3));
 
-    let analytic_brush = procreate_brush(vec![("plotSpacing", 0.0)]);
+    let analytic_brush = capped(vec![("plotSpacing", 0.0)]);
     let id = layer_ui::OWN_BRUSH_FIRST;
     let saved = serde_json::json!({"version": 1, "tools": {"brushes": {id.to_string(): {
         "base": analytic_brush.base_preset().unwrap() as u32, "name": analytic_brush.name,

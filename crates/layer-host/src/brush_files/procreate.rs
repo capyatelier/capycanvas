@@ -707,12 +707,8 @@ fn import_brush_in<R: Read + Seek>(
     let size = slider_diameter_px(lower_px, upper_px, paint_pair.size);
     settings.insert("curve_evaluator".into(), f32::from(CurveEvaluator::NaturalTable as u8));
     settings.insert("size".into(), size);
-    if let Some(min_raw) = raw_min_size {
-        settings.insert("min_size".into(), (unit * min_raw).min(layer_core::MAX_BRUSH_DIAMETER));
-    }
-    if let Some(max_raw) = raw_max_size {
-        settings.insert("max_size".into(), (unit * max_raw).clamp(0.5, layer_core::MAX_BRUSH_DIAMETER));
-    }
+    settings.insert("min_size".into(), lower_px);
+    settings.insert("max_size".into(), upper_px);
     settings.insert("spacing".into(), spacing);
     if spacing_jitter > 0.0 {
         settings.insert("spacing_jitter".into(), spacing_jitter);
@@ -1048,7 +1044,7 @@ fn import_brush_in<R: Read + Seek>(
         (TiltGateChannel::SecondaryColorJitter, "secondaryColorJitterTilt", "secondaryColorJitterTiltAngle"),
     ] { add_gate(ch, switched_on(sw), number(key).map(sat_f32)); }
     let options = BrushOptions {
-        spacing_caps_size: true, tool_pairs, finger_pressure, spacing_speed, legacy_spacing_stride,
+        spacing_caps_size: false, tool_pairs, finger_pressure, spacing_speed, legacy_spacing_stride,
         recursive_mixing, global_tilt_angle, tilt_gates, classic_tip_lod, sharp_grain,
         preview: Some(StrokePreviewParams {
             stamp: switched_on("stamp"), size: preview_size,

@@ -1,5 +1,7 @@
 use layer_core::SourceTarget;
 use layer_render::{CanvasRenderer, FramePacket, HostImage, WetStatus, BrushStampRequest};
+use layer_ui::brush_pack::{BrushArchiveManifest, ImportPackFilePlan};
+use layer_ui::{UiAction, UiSession};
 type Field = (&'static str,f64);
 
 fn source(fields: &[Field]) -> Vec<Field> {
@@ -39,9 +41,7 @@ fn document() -> layer_core::Document {
         layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() })
 }
 
-fn swatch(fields: &[Field], files: &[(&str, &[u8])]) -> BrushStampRequest {
-    use layer_ui::{BrushLibraryOp, Localizer, Platform, ToolMemory, ToolSlotMemory, UiLanguage, UiSession};
-    use layer_ui::brush_pack::ImportPackFilePlan;
+fn imported(fields: &[Field], files: &[(&str, &[u8])]) -> BrushArchiveManifest {
     use super::{BrushJobBudget, build_procreate_archive, build_zip, read_brush_file};
     use std::{io::Cursor, sync::atomic::AtomicBool};
     let archive = build_procreate_archive(|b| {
@@ -52,8 +52,12 @@ fn swatch(fields: &[Field], files: &[(&str, &[u8])]) -> BrushStampRequest {
     let members: Vec<_> = [("Brush.archive",archive.as_slice())].into_iter().chain(files.iter().copied())
         .map(|(k,v)| (k,v,0,v.len() as u64)).collect();
     let raw = build_zip(&members);
-    let manifest = read_brush_file(&mut Cursor::new(&raw), "Card.brush", None,
-        &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest;
+    read_brush_file(&mut Cursor::new(&raw), "Card.brush", None,
+        &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest
+}
+
+fn library(manifest: BrushArchiveManifest) -> (UiSession<Trace>, u32) {
+    use layer_ui::{BrushLibraryOp, Localizer, Platform, ToolMemory, ToolSlotMemory, UiLanguage};
     let mut memory = ToolMemory::default();
     let mut slots = ToolSlotMemory::default();
     let localizer = Localizer::shared(UiLanguage::English);
@@ -62,11 +66,44 @@ fn swatch(fields: &[Field], files: &[(&str, &[u8])]) -> BrushStampRequest {
     let id = memory.own_brush_uids().next().unwrap().0;
     let mut session = UiSession::new(Trace::default(), document(), [512,256], Platform::Gtk).unwrap();
     session.apply_tools_reload(memory, slots).unwrap();
+    (session, id)
+}
+
+fn card(session: &mut UiSession<Trace>, id: u32) -> BrushStampRequest {
     assert!(session.brush_swatch(id,None).unwrap().is_none());
     let request = session.renderer_mut().card.take().unwrap();
     assert!(session.brush_swatch(id,None).unwrap().is_none());
     assert!(session.renderer_mut().card.is_none(), "identical pending request resubmitted");
     request
+}
+
+fn swatch(fields: &[Field], files: &[(&str, &[u8])]) -> BrushStampRequest {
+    let (mut session, id) = library(imported(fields, files));
+    card(&mut session, id)
+}
+
+#[test]
+fn the_size_shown_for_an_imported_brush_is_the_size_it_paints() {
+    use super::procreate_strokes::{draw, path};
+    let manifest = imported(&[("maxSize", 1.), ("minSize", 0.05), ("plotSpacing", 0.)], &[]);
+    let mut earlier = manifest.clone();
+    earlier.brushes[0].options.as_mut().unwrap().spacing_caps_size = true;
+    let largest = layer_core::tip_unit_px(true);
+    let mut cards = Vec::new();
+    for (manifest, expected) in [(manifest, [4., 300., 1000., 2048.]), (earlier, [12.8 * layer_core::ANALYTIC_UNIT_SCALE, largest, largest, largest])] {
+        let (mut session, id) = library(manifest);
+        cards.push(card(&mut session, id).dabs);
+        session.dispatch(UiAction::SelectBrush { id }).unwrap();
+        for (asked, expected) in [4., 300., 1000., 2048.].into_iter().zip(expected) {
+            session.dispatch(UiAction::SetBrushSize { value: asked }).unwrap();
+            let shown = session.state().brush.diameter;
+            assert!((shown - expected).abs() < 1e-3, "asked {asked}, shown {shown}, expected {expected}");
+            assert_eq!(session.state().tool_settings.iter().find(|s| s.id == "size").unwrap().value, shown);
+            let dabs = draw(session.engine().configured_brush(), &path(&[(0., 0), (40., 40_000)]));
+            assert!(dabs.iter().all(|dab| (dab.radii[0] * 2. - shown).abs() < 1e-2), "asked {asked}, shown {shown}, painted {}", dabs[0].radii[0] * 2.);
+        }
+    }
+    assert_eq!(cards[0], cards[1]);
 }
 
 #[test]

@@ -1230,6 +1230,7 @@ fn finalize_brush(
         if !has("max_size") { brush.bounds.maximum_size = layer_core::tip_size_unit_px(&brush.tip); }
         if !has("min_size") { brush.bounds.minimum_size = 1.0; }
     }
+    brush.diameter = brush.resolved_diameter();
     resolve_curves(base_id, brush, curves, saved, cached);
 }
 

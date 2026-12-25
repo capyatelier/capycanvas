@@ -398,7 +398,7 @@ fn prepare_authored_preview(
         brush.wet_mix = Default::default();
         brush.transport = None;
     }
-    let (lower, upper) = brush.resolved_size_bounds();
+    let (lower, upper) = brush.authored_size_range();
     let scale = canvas[1] / crate::PROCREATE_PREVIEW_CANVAS[1];
     if p.stamp {
         let lo = lower.clamp(0.0, upper);

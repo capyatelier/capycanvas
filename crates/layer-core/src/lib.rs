@@ -1850,7 +1850,7 @@ impl BrushSnapshot {
     pub fn transfer_unset(&self) -> bool {
         self.is_recursive_mixing() && matches!(self.rendering.accumulation, BrushAccumulation::Max | BrushAccumulation::Capped)
     }
-    pub fn resolved_size_bounds(&self) -> (f32, f32) {
+    pub fn authored_size_range(&self) -> (f32, f32) {
         resolve_size_bounds_px(
             self.spacing,
             self.tip == BrushTip::AnalyticEllipse,
@@ -1858,6 +1858,14 @@ impl BrushSnapshot {
             self.bounds.minimum_size,
             self.bounds.maximum_size,
         )
+    }
+    pub fn resolved_size_bounds(&self) -> (f32, f32) {
+        let (lower, upper) = self.authored_size_range();
+        if self.options.as_ref().is_some_and(|o| !o.spacing_caps_size) {
+            (lower.min(self.diameter), upper.max(self.diameter))
+        } else {
+            (lower, upper)
+        }
     }
     pub fn resolved_diameter(&self) -> f32 {
         let (lower, upper) = self.resolved_size_bounds();

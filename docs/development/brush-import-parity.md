@@ -103,7 +103,7 @@ also limits what an import can reproduce:
 | Wet mix | Dilution, Charge and Attack become how much paint each 0.4 diameters lays, using the charge left after a short stroke, so a brush never runs dry; a brush with full dilution, no charge and no attack becomes water. Grade and blur jitter are dropped; either gives the same wet mix report. Other losses can be silent | Procreate's wet mix |
 | Lighter and darker jitter | **Silent.** With no darker jitter, lighter jitter only lightens: per stroke, and per dab with one copy and no lightness jitter pressure curve. Otherwise the larger amount lightens and darkens | Each jitter |
 | Blend modes | **Silent.** Unrecognised brush modes keep Normal; unrecognised grain modes use Multiply | The missing modes |
-| Brush size | **Silent.** Estimated in pixels from where the size sits between its minimum and maximum, with its own scale for round tips | Procreate's size law |
+| Brush size | **Silent.** Estimated in pixels from where the size sits between its minimum and maximum, with its own scale for round tips. The minimum and maximum also set how far pressure thins the brush; the size control goes past both | Procreate's size law |
 | Wet and burnt edges | Left out; any amount of either is reported once per file | Both edges |
 | Metallic and roughness | Left out; reported for material images, bundled paths or metallic above 1%. Roughness alone isn't reported | Materials for 3D painting |
 | Procreate's built-in tips and textures | Similar Capy images; reported. A named blank grain gets no stand-in | — |
