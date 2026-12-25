@@ -485,10 +485,6 @@ impl DabGenerator {
         self.breakup.as_deref().map_or_else(|| BreakupResponse::new(brush, self.diameter_scale), |b| b.response)
     }
 
-    fn presses_at_rest(&self, brush: &BrushSnapshot) -> bool {
-        (self.pooling || brush.taper.mode == layer_core::TaperMode::Auto) && brush.plain_dry_ink_contact()
-    }
-
     #[cold]
     #[inline(never)]
     fn flush_pending_before_rest(&mut self, last: DynamicPoint, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
@@ -1634,8 +1630,7 @@ impl DabGenerator {
                     current.set_breakup(next);
                     current.clear_breakup_start();
                 }
-                if self.presses_at_rest(brush)
-                    && current.speed_known
+                if current.speed_known
                     && self.evaluation.last.is_none_or(|emitted| {
                         current.point.pressure > emitted.point.pressure + 0.02
                             || (self.pooling
@@ -7020,8 +7015,8 @@ mod tests {
             elapsed_micros: 434_000,
         });
         assert_eq!(
-            gen_stroke(pose_change_rest),
-            no_rest,
+            gen_stroke(pose_change_rest)[..no_rest.len()],
+            no_rest[..],
             "first stationary sample changing pressure/tilt with 0 dt must still preserve pending moving pose"
         );
 

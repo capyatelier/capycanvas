@@ -914,3 +914,34 @@ fn fast_rising_dry_stroke_keeps_opening_monotone_and_taps_keep_peak() {
     assert_eq!(dabs[0].radii, expected[0].radii);
     assert_eq!(dabs[0].contact, expected[0].contact);
 }
+
+fn still_ink(preset: DefaultBrushPreset, points: Vec<StrokePoint>) -> Vec<Dab> {
+    let mut brush = default_brush(preset);
+    brush.stabilization.strength = 0.;
+    brush.stabilization.pressure_smoothing = 0.;
+    let stroke = Stroke::new(
+        StrokeId(1),
+        layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0)),
+        layer_core::StrokeTool::Brush,
+        brush,
+        points,
+    )
+    .unwrap();
+    let mut dabs = Vec::new();
+    DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    dabs
+}
+
+#[test]
+fn a_still_tap_prints_its_heaviest_press_with_every_plain_ink_brush() {
+    for preset in DefaultBrushPreset::ALL.into_iter().filter(|preset| {
+        let brush = default_brush(*preset);
+        brush.plain_dry_ink_contact() && !brush.is_stamp()
+    }) {
+        let at = |pressure, elapsed| point(80., 80., pressure, elapsed);
+        let widest = |points| still_ink(preset, points).iter().map(|dab| dab.radii[0]).fold(0., f32::max);
+        let tap = widest(vec![at(0.1, 0), at(0.4, 8_000), at(0.8, 16_000), at(0.3, 24_000), at(0., 32_000)]);
+        let heavy = widest(vec![at(0.8, 0), at(0., 8_000)]);
+        assert!(tap >= 0.99 * heavy, "{preset:?}: {tap} versus {heavy}");
+    }
+}
