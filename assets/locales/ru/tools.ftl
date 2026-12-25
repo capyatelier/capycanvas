@@ -727,7 +727,7 @@ brush-library-import-note-abr-unsupported-dynamics = Некоторые пара
 brush-library-import-note-abr-bristle-tips = Щетинные и стираемые кончики Photoshop импортированы как круглые.
 brush-library-import-note-abr-color-purity = Чистота цвета Photoshop не поддерживается и отключена.
 brush-library-import-note-abr-dual-brush = Двойные кисти Photoshop импортируются только с первым отпечатком.
-brush-library-import-note-abr-wet-edges = Влажные края не поддерживаются и отключены.
+brush-library-import-note-abr-wet-edges = Влажные края переданы приблизительно.
 brush-library-import-note-abr-tip-noise = Шум отпечатка не поддерживается и отключён.
 brush-library-import-note-abr-blend-mode = Неподдерживаемый режим наложения Photoshop заменён на Обычный.
 brush-library-import-note-abr-missing-tips = { $count ->
@@ -748,6 +748,7 @@ brush-library-import-note-sut-non-brushes = { $count ->
 brush-library-import-note-sut-missing-materials = Часть отпечатков или текстур Clip Studio отсутствует, поэтому использованы круглые кончики или обычные штрихи.
 brush-library-import-note-sut-mm-ppi = Размеры кистей в миллиметрах пересчитаны при 350 PPI.
 brush-library-import-note-sut-preview-tips = В качестве отпечатков кистей использованы изображения предпросмотра из файла Clip Studio.
+brush-library-import-note-sut-watercolor-edges = Акварельные края не поддерживаются и отключены.
 brush-library-import-note-sut-brush-limit = Импортированы только первые { $limit } кистей из этого файла Clip Studio.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] { $count } кисть повреждена и пропущена.

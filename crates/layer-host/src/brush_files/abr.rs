@@ -525,7 +525,8 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 }
             }
             if desc_bool(preset, "Wtdg") == Some(true) {
-                push_note(&mut notes, BrushImportNote::AbrWetEdgesLeftOff);
+                settings.insert("wet_edge_strength".into(), 0.2);
+                push_note(&mut notes, BrushImportNote::AbrWetEdgesApproximate);
             }
             if desc_bool(preset, "Nose") == Some(true) {
                 push_note(&mut notes, BrushImportNote::AbrTipNoiseLeftOff);

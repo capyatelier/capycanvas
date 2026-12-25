@@ -50,7 +50,8 @@ also limits what an import can reproduce:
 | Color purity | Left off; reported when colour dynamics are on and purity changes by more than 1% | Purity in colour dynamics |
 | Build-up | **Silent.** Becomes flow with timed painting left off, so holding the pen still adds no paint | Map the rate and check the mark at rest |
 | Spacing switched off | **Silent.** The spacing value is read even when spacing is off | Photoshop's spacing when it's off |
-| Wet edges, tip noise | Both left off; reported | Wet edges on imported stamps, and tip noise |
+| Wet edges | A 20% wet edge that darkens the rim and leaves the middle alone, so an opaque brush shows none; reported | Photoshop's thinner middle |
+| Tip noise | Left off; reported | Tip noise |
 | Bristle and erodible tips | Round tips when there is no sampled image; reported for the two recognised tip types | Bristle shape, length, thickness, stiffness and wear |
 | Brush blend modes without a Capy mode | Set to Normal; reported | The missing modes |
 | Missing images | A missing tip skips the brush and a missing pattern leaves off the texture; reported. A pattern that fails conversion is dropped silently | — |
@@ -68,7 +69,7 @@ also limits what an import can reproduce:
 | Ribbon strokes | **Silent.** The tips, at their fixed angle, become one strip that bends with the stroke and repeats, as wide as the brush size. Tips in random order keep the file's order. Random rotation, thickness and a paper texture are lost | Tips in random order, and paper on a ribbon |
 | Spray | **Silent.** On sprays sized in pixels with no taper, linked size or automatic gap, whose particle size varies at random, whose width varies at most at random and whose spread fits within 16 particle widths and varies by at most 2, particles keep their own size range and the width sets how far they spread. Otherwise particle size becomes the tip size and brush size controls act on the particles. Spread, count and bias import. In the two particle angle modes Capy recognises, a fixed or random particle angle imports as the tip angle and its range; other particle directions are lost. Particles don't turn toward the centre and don't spray at rest | Independent spray and particle controls, direction and spraying at rest |
 | Texture emphasis | **Silent.** Doubles texture depth, up to 100% | Clip Studio's emphasis |
-| Watercolor edge | **Silent.** Skipped | Its blur, brightness and texture modes |
+| Watercolor edge | Left off; reported | Its blur, brightness and texture modes |
 | Ink amount, density, running colour and colour stretch | **Silent.** Paint amount sets charge, stretch sets Pull, running colour can add blur and some mixing settings select Paint. Separate density, blur radius and brightness correction are lost | Clip Studio's mixing model |
 | Stroke correction | **Silent.** With speed adjustment and sharp corners off, stabilization imports its strength, and smoothing is off when post correction is off too. Otherwise the brush can inherit smoothing. Post correction, speed adjustment and sharp corners are lost | The matching correction |
 | View-linked size | **Silent.** The size stays fixed in drawing pixels as you zoom | Size linked to the view |

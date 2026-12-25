@@ -717,7 +717,7 @@ brush-library-import-note-abr-unsupported-dynamics = Alcune dinamiche della penn
 brush-library-import-note-abr-bristle-tips = Le punte a setole ed erodibili di Photoshop sono state importate come punte rotonde.
 brush-library-import-note-abr-color-purity = La purezza del colore di Photoshop non è supportata ed è stata disattivata.
 brush-library-import-note-abr-dual-brush = I pennelli doppi di Photoshop vengono importati solo con la prima punta.
-brush-library-import-note-abr-wet-edges = I bordi bagnati non sono supportati e sono stati disattivati.
+brush-library-import-note-abr-wet-edges = I bordi bagnati sono approssimati.
 brush-library-import-note-abr-tip-noise = Il disturbo della punta non è supportato ed è stato disattivato.
 brush-library-import-note-abr-blend-mode = Un metodo di fusione di Photoshop non supportato è stato impostato su Normale.
 brush-library-import-note-abr-missing-tips = { $count ->
@@ -735,6 +735,7 @@ brush-library-import-note-sut-non-brushes = { $count ->
 brush-library-import-note-sut-missing-materials = Alcune punte o texture di Clip Studio non erano incluse, quindi sono state usate punte rotonde o tratti uniformi.
 brush-library-import-note-sut-mm-ppi = Le dimensioni in millimetri dei pennelli sono state convertite a 350 PPI.
 brush-library-import-note-sut-preview-tips = Le punte usano le immagini di anteprima del file Clip Studio.
+brush-library-import-note-sut-watercolor-edges = I bordi acquerello non sono supportati e sono stati disattivati.
 brush-library-import-note-sut-brush-limit = Sono stati importati solo i primi { $limit } pennelli di questo file Clip Studio.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Un pennello era danneggiato ed è stato saltato.

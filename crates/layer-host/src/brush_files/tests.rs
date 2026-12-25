@@ -1670,6 +1670,21 @@ fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
     assert_eq!(rows.map(|row| overlap(row.0)), [max, uniform, uniform, uniform, uniform, uniform]);
 }
 
+#[test]
+fn a_clip_studio_watercolor_edge_is_left_off_with_a_note() {
+    let read = |edge: i64| {
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Wash".into()), SqlValue::Int(1)]]),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseWaterEdge INTEGER)", vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(edge)]]),
+        ]);
+        read_sut(&db, "wash.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap()
+    };
+    let (edged, plain) = (read(1), read(0));
+    assert_eq!(edged.notes, [BrushImportNote::SutWatercolorEdgesLeftOff]);
+    assert_eq!(edged.manifest.brushes[0].to_snapshot().unwrap().rendering.wet_edge, 0.0);
+    assert!(plain.notes.is_empty());
+}
+
 mod procreate_grain;
 
 #[test]
@@ -2179,7 +2194,9 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     assert_eq!(b.settings.get("wetness_jitter"), Some(&0.35));
     assert_eq!(b.settings.get("color_mixing"), Some(&(ColorMixSpace::Classic as u8 as f32)));
     assert_eq!(imported.manifest.brushes[1].settings.get("color_mixing"), None);
-    assert!(imported.notes.contains(&BrushImportNote::AbrWetEdgesLeftOff));
+    let edges: Vec<_> = imported.manifest.brushes.iter().map(|b| b.to_snapshot().unwrap().rendering.wet_edge).collect();
+    assert_eq!(edges, [0.2, 0.0]);
+    assert!(imported.notes.contains(&BrushImportNote::AbrWetEdgesApproximate));
     assert!(!imported.notes.contains(&BrushImportNote::AbrTipNoiseLeftOff));
 
     let u_root = vec![1, 1, 1, 1];
@@ -2330,7 +2347,7 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::AbrBristleTipsRound,
         BrushImportNote::AbrColorPurityLeftOff,
         BrushImportNote::AbrDualBrushFirstTipOnly,
-        BrushImportNote::AbrWetEdgesLeftOff,
+        BrushImportNote::AbrWetEdgesApproximate,
         BrushImportNote::AbrTipNoiseLeftOff,
         BrushImportNote::AbrUnsupportedBlendMode,
         BrushImportNote::AbrMissingTips { count: 1 },
@@ -2342,6 +2359,7 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::SutMissingMaterials,
         BrushImportNote::SutPhysicalSizeDefaultPpi,
         BrushImportNote::SutPreviewTips,
+        BrushImportNote::SutWatercolorEdgesLeftOff,
         BrushImportNote::SutBrushLimit { limit: 256 },
         BrushImportNote::ProcreateDamagedBrushes { count: 1 },
         BrushImportNote::ProcreateDamagedBrushes { count: 3 },

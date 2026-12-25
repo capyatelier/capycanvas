@@ -717,7 +717,7 @@ brush-library-import-note-abr-unsupported-dynamics = Certains réglages de dynam
 brush-library-import-note-abr-bristle-tips = Les pointes à poils et érodables de Photoshop ont été importées comme pointes rondes.
 brush-library-import-note-abr-color-purity = La pureté des couleurs de Photoshop n'est pas prise en charge et a été désactivée.
 brush-library-import-note-abr-dual-brush = Les pinceaux doubles de Photoshop sont importés avec leur première pointe uniquement.
-brush-library-import-note-abr-wet-edges = Les bords humides ne sont pas pris en charge et ont été désactivés.
+brush-library-import-note-abr-wet-edges = Les bords humides sont approximatifs.
 brush-library-import-note-abr-tip-noise = Le bruit de pointe n'est pas pris en charge et a été désactivé.
 brush-library-import-note-abr-blend-mode = Un mode de fusion Photoshop non pris en charge a été remplacé par Normal.
 brush-library-import-note-abr-missing-tips = { $count ->
@@ -735,6 +735,7 @@ brush-library-import-note-sut-non-brushes = { $count ->
 brush-library-import-note-sut-missing-materials = Certaines pointes ou textures Clip Studio n'étaient pas incluses ; des pointes rondes ou des traits unis ont été utilisés.
 brush-library-import-note-sut-mm-ppi = Les tailles de pinceau en millimètres ont été converties à 350 PPI.
 brush-library-import-note-sut-preview-tips = Les pointes utilisent les images d'aperçu du fichier Clip Studio.
+brush-library-import-note-sut-watercolor-edges = Les bords aquarelle ne sont pas pris en charge et ont été désactivés.
 brush-library-import-note-sut-brush-limit = Seuls les { $limit } premiers pinceaux de ce fichier Clip Studio ont été importés.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Un pinceau était endommagé et a été ignoré.

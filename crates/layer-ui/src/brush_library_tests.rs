@@ -2771,7 +2771,7 @@ fn direct_import_puts_refused_filenames_before_notes_in_first_lines() {
         BrushImportNote::AbrMissingTips { count: 3 },
         BrushImportNote::AbrMissingTextures { count: 2 },
         BrushImportNote::AbrUnsupportedDynamics,
-        BrushImportNote::AbrWetEdgesLeftOff,
+        BrushImportNote::AbrWetEdgesApproximate,
     ];
     brush_library(&mut s, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {

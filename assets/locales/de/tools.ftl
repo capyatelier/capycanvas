@@ -717,7 +717,7 @@ brush-library-import-note-abr-unsupported-dynamics = Einige Photoshop-Stiftdynam
 brush-library-import-note-abr-bristle-tips = Borsten- und abnutzbare Photoshop-Spitzen wurden als runde Spitzen importiert.
 brush-library-import-note-abr-color-purity = Photoshop-Farbreinheit wird nicht unterstützt und wurde ausgeschaltet.
 brush-library-import-note-abr-dual-brush = Photoshop-Doppelpinsel werden nur mit ihrer ersten Spitze importiert.
-brush-library-import-note-abr-wet-edges = Nasse Kanten werden nicht unterstützt und wurden ausgeschaltet.
+brush-library-import-note-abr-wet-edges = Nasse Ränder sind angenähert.
 brush-library-import-note-abr-tip-noise = Spitzenrauschen wird nicht unterstützt und wurde ausgeschaltet.
 brush-library-import-note-abr-blend-mode = Ein nicht unterstützter Photoshop-Mischmodus wurde auf Normal gesetzt.
 brush-library-import-note-abr-missing-tips = { $count ->
@@ -735,6 +735,7 @@ brush-library-import-note-sut-non-brushes = { $count ->
 brush-library-import-note-sut-missing-materials = Einige Clip-Studio-Spitzen oder -Texturen waren nicht enthalten; es wurden runde Spitzen oder glatte Striche verwendet.
 brush-library-import-note-sut-mm-ppi = Pinselgrößen in Millimetern wurden mit 350 PPI umgerechnet.
 brush-library-import-note-sut-preview-tips = Pinselspitzen verwenden Vorschaubilder aus der Clip-Studio-Datei.
+brush-library-import-note-sut-watercolor-edges = Aquarellkanten werden nicht unterstützt und wurden ausgeschaltet.
 brush-library-import-note-sut-brush-limit = Nur die ersten { $limit } Pinsel dieser Clip-Studio-Datei wurden importiert.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Ein Pinsel war beschädigt und wurde übersprungen.

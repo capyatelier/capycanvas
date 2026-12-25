@@ -718,7 +718,7 @@ brush-library-import-note-abr-unsupported-dynamics = Algumas dinâmicas de canet
 brush-library-import-note-abr-bristle-tips = Pontas de cerdas e desgastáveis do Photoshop foram importadas como pontas redondas.
 brush-library-import-note-abr-color-purity = A pureza de cor do Photoshop não é compatível e foi desativada.
 brush-library-import-note-abr-dual-brush = Pincéis duplos do Photoshop são importados apenas com a primeira ponta.
-brush-library-import-note-abr-wet-edges = Bordas úmidas não são compatíveis e foram desativadas.
+brush-library-import-note-abr-wet-edges = Bordas úmidas são aproximadas.
 brush-library-import-note-abr-tip-noise = Ruído da ponta não é compatível e foi desativado.
 brush-library-import-note-abr-blend-mode = Um modo de mesclagem incompatível do Photoshop foi definido como Normal.
 brush-library-import-note-abr-missing-tips = { $count ->
@@ -736,6 +736,7 @@ brush-library-import-note-sut-non-brushes = { $count ->
 brush-library-import-note-sut-missing-materials = Algumas pontas ou texturas do Clip Studio não estavam incluídas, por isso foram usadas pontas redondas ou traços lisos.
 brush-library-import-note-sut-mm-ppi = Tamanhos de pincel em milímetros foram convertidos a 350 PPI.
 brush-library-import-note-sut-preview-tips = As pontas usam imagens de pré-visualização do arquivo do Clip Studio.
+brush-library-import-note-sut-watercolor-edges = Bordas de aquarela não são compatíveis e foram desativadas.
 brush-library-import-note-sut-brush-limit = Apenas os primeiros { $limit } pincéis deste arquivo do Clip Studio foram importados.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Um pincel estava danificado e foi ignorado.

@@ -886,6 +886,9 @@ pub fn read_sut(
         if darkens_once {
             settings.insert("overlap".into(), BrushAccumulation::Max as u8 as f32);
         }
+        if num("brushusewateredge").is_some_and(|v| v != 0.0) {
+            push_note(&mut notes, BrushImportNote::SutWatercolorEdgesLeftOff);
+        }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
             let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
             let ext = num("brushmixcolorextension").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);

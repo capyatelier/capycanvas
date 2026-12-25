@@ -717,7 +717,7 @@ brush-library-import-note-abr-unsupported-dynamics = Bazı Photoshop kalem dinam
 brush-library-import-note-abr-bristle-tips = Kıl ve aşınabilir Photoshop uçları yuvarlak uç olarak içe aktarıldı.
 brush-library-import-note-abr-color-purity = Photoshop renk saflığı desteklenmiyor ve kapatıldı.
 brush-library-import-note-abr-dual-brush = Photoshop çift fırçaları yalnızca ilk ucuyla içe aktarılır.
-brush-library-import-note-abr-wet-edges = Islak kenarlar desteklenmiyor ve kapatıldı.
+brush-library-import-note-abr-wet-edges = Islak kenarlar yaklaşıktır.
 brush-library-import-note-abr-tip-noise = Uç paraziti desteklenmiyor ve kapatıldı.
 brush-library-import-note-abr-blend-mode = Desteklenmeyen bir Photoshop karıştırma modu Normal olarak ayarlandı.
 brush-library-import-note-abr-missing-tips = { $count ->
@@ -735,6 +735,7 @@ brush-library-import-note-sut-non-brushes = { $count ->
 brush-library-import-note-sut-missing-materials = Bazı Clip Studio uçları veya dokuları dahil edilmediği için yuvarlak uçlar veya düz çizgiler kullanıldı.
 brush-library-import-note-sut-mm-ppi = Milimetre cinsinden fırça boyutları 350 PPI ile dönüştürüldü.
 brush-library-import-note-sut-preview-tips = Fırça uçları Clip Studio dosyasındaki önizleme görsellerini kullanır.
+brush-library-import-note-sut-watercolor-edges = Sulu boya kenarları desteklenmiyor ve kapatıldı.
 brush-library-import-note-sut-brush-limit = Bu Clip Studio dosyasındaki yalnızca ilk { $limit } fırça içe aktarıldı.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] Bir fırça hasarlı olduğu için atlandı.

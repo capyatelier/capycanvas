@@ -716,7 +716,7 @@ pub enum BrushImportNote {
     AbrBristleTipsRound,
     AbrColorPurityLeftOff,
     AbrDualBrushFirstTipOnly,
-    AbrWetEdgesLeftOff,
+    AbrWetEdgesApproximate,
     AbrTipNoiseLeftOff,
     AbrUnsupportedBlendMode,
     AbrMissingTips { count: usize },
@@ -725,6 +725,7 @@ pub enum BrushImportNote {
     SutMissingMaterials,
     SutPhysicalSizeDefaultPpi,
     SutPreviewTips,
+    SutWatercolorEdgesLeftOff,
     SutBrushLimit { limit: usize },
     ProcreateDamagedBrushes { count: usize },
     ProcreateUnsupportedVersions { count: usize },
@@ -756,7 +757,7 @@ impl BrushImportNote {
             Self::AbrBristleTipsRound => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_BRISTLE_TIPS).to_string(),
             Self::AbrColorPurityLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_COLOR_PURITY).to_string(),
             Self::AbrDualBrushFirstTipOnly => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_DUAL_BRUSH).to_string(),
-            Self::AbrWetEdgesLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_WET_EDGES).to_string(),
+            Self::AbrWetEdgesApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_WET_EDGES).to_string(),
             Self::AbrTipNoiseLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_TIP_NOISE).to_string(),
             Self::AbrUnsupportedBlendMode => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_BLEND_MODE).to_string(),
             Self::AbrMissingTips { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_MISSING_TIPS, &count_arg(*count)),
@@ -765,6 +766,7 @@ impl BrushImportNote {
             Self::SutMissingMaterials => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_MISSING_MATERIALS).to_string(),
             Self::SutPhysicalSizeDefaultPpi => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_MM_PPI).to_string(),
             Self::SutPreviewTips => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_PREVIEW_TIPS).to_string(),
+            Self::SutWatercolorEdgesLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_WATERCOLOR_EDGES).to_string(),
             Self::SutBrushLimit { limit } => {
                 let mut a = fluent_bundle::FluentArgs::new();
                 a.set("limit", *limit as i64);

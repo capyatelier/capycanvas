@@ -718,7 +718,7 @@ brush-library-import-note-abr-unsupported-dynamics = Some Photoshop pen dynamics
 brush-library-import-note-abr-bristle-tips = Bristle and erodible Photoshop tips were imported as round tips.
 brush-library-import-note-abr-color-purity = Photoshop color purity isn't supported and was left off.
 brush-library-import-note-abr-dual-brush = Photoshop dual brushes import with their first tip only.
-brush-library-import-note-abr-wet-edges = Wet edges aren't supported and were left off.
+brush-library-import-note-abr-wet-edges = Wet edges are approximate.
 brush-library-import-note-abr-tip-noise = Tip noise isn't supported and was left off.
 brush-library-import-note-abr-blend-mode = An unsupported Photoshop blend mode was set to Normal.
 brush-library-import-note-abr-missing-tips = { $count ->
@@ -736,6 +736,7 @@ brush-library-import-note-sut-non-brushes = { $count ->
 brush-library-import-note-sut-missing-materials = Some Clip Studio tips or textures weren't included, so round tips or plain strokes were used.
 brush-library-import-note-sut-mm-ppi = Millimeter brush sizes were converted at 350 PPI.
 brush-library-import-note-sut-preview-tips = Brush tips use preview images from the Clip Studio file.
+brush-library-import-note-sut-watercolor-edges = Watercolor edges aren't supported and were left off.
 brush-library-import-note-sut-brush-limit = Only the first { $limit } brushes in this Clip Studio file were imported.
 brush-library-import-note-procreate-damaged-brushes = { $count ->
     [one] One brush was damaged and skipped.
