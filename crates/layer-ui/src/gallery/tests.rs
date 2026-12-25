@@ -929,15 +929,15 @@ fn gallery_path_appends_stacks_links_only_the_root_and_shows_recently_deleted_on
 }
 
 #[test]
-fn quick_new_uses_last_size_used_or_startup_sheet_and_menu_offers_recent_and_saved_sizes() {
+fn quick_new_uses_last_size_used_or_this_screen_and_menu_offers_recent_and_saved_sizes() {
     let en = Localizer::shared(UiLanguage::English);
     let screen = Some(crate::ScreenInfo { extent: [2560, 1440], ppi: Some(144) });
 
     let empty = crate::NewDocumentSettings::default();
     assert_eq!(
-        empty.quick_new_setup(screen),
-        crate::new_drawing::startup_setup(screen),
-        "with no history + New must use the startup sheet rather than default A4"
+        empty.opening_setup(screen),
+        crate::new_drawing::built_in(crate::new_drawing::THIS_SCREEN, screen).unwrap(),
+        "with no history + New must use this screen's size"
     );
 
     let mut with_history = crate::NewDocumentSettings::default();
@@ -949,7 +949,7 @@ fn quick_new_uses_last_size_used_or_startup_sheet_and_menu_offers_recent_and_sav
         })
         .unwrap();
     assert_eq!(
-        with_history.quick_new_setup(screen),
+        with_history.opening_setup(screen),
         square,
         "with history + New must use the first entry in recent"
     );

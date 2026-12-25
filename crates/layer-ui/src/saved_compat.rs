@@ -450,7 +450,7 @@ fn complete_settings()->Settings {
     settings.shortcuts.insert(CommandId::Undo.shortcut_id(),vec![]);
     settings.gestures.insert("touch.tap.2".into(),CommandId::Redo.shortcut_id());
     settings.hold_keys=Some(settings.default_hold_keys(Platform::Gtk));
-    let mut setup=crate::new_drawing::default_setup();
+    let mut setup=crate::new_drawing::built_in("sketchbook-a4",None).unwrap();
     setup.paper.texture=Some("coverage".into());setup.paper.transparent=true;setup.paper.color=complete_colors().foreground;
     let mut value=serde_json::to_value(settings).unwrap();
     let options=json!({

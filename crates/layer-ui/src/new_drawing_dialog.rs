@@ -507,7 +507,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             preset
                 .as_ref()
                 .and_then(|key| catalog.get(key).map(|view| view.setup))
-                .unwrap_or_else(|| self.state.settings.new_document.quick_new_setup(screen))
+                .unwrap_or_else(|| self.state.settings.new_document.opening_setup(screen))
         };
         setup.validate(limits).map_err(|problem| problem.error(self.localization()))?;
         let matched = {
@@ -804,9 +804,9 @@ mod tests {
         assert!(s.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).is_err());
         open(&mut s);
         let opened = view(&s);
-        assert_eq!((opened.untitled.as_str(), opened.page.preset.as_str()), ("Untitled 2", "Sketchbook A4"));
+        assert_eq!((opened.untitled.as_str(), opened.page.preset.as_str()), ("Untitled 2", "This screen"));
         assert_eq!(opened.page.orientation, Orientation::Landscape);
-        assert_eq!(opened.resolutions.iter().filter(|choice| choice.selected).map(|choice| choice.value).collect::<Vec<_>>(), [300]);
+        assert_eq!((opened.setup.extent(), opened.setup.resolution), ([2880, 1800], 220));
         act(&mut s, NewDrawingAction::Name { text: "  Harbor study ".into() });
         act(&mut s, NewDrawingAction::Unit { unit: LengthUnit::Px });
         act(&mut s, NewDrawingAction::Width { value: 1200. });
@@ -814,10 +814,10 @@ mod tests {
         act(&mut s, NewDrawingAction::Create);
         assert!(s.state.new_drawing.is_none());
         let order = s.new_drawing_order().unwrap().clone();
-        assert_eq!((order.name.as_str(), order.setup.extent()), ("Harbor study", [1200, 2480]));
+        assert_eq!((order.name.as_str(), order.setup.extent()), ("Harbor study", [1200, 1800]));
         assert_eq!(s.state.settings.new_document.recent, [PresetKey::Last]);
         let project = order.project(order.paper.fallback(), &english(), layer_core::MemoryBudget::process()).unwrap();
-        assert_eq!((project.artwork.id, project.composition().size), (order.artwork, [1200, 2480]));
+        assert_eq!((project.artwork.id, project.composition().size), (order.artwork, [1200, 1800]));
         let request = s.state.requests.iter().find(|request| matches!(request.kind, HostRequestKind::Document { request: DocumentRequest::New })).unwrap().id;
         s.complete_document_request(request, Ok(true)).unwrap();
         let mut next = UiSession::from_project(crate::session::test_support::Recorder::default(), project, None, [64, 64], Platform::Gtk).unwrap();
@@ -891,8 +891,8 @@ mod tests {
         open(&mut s);
         act(&mut s, NewDrawingAction::Presets);
         let opened = browser(&s);
-        assert_eq!(opened.tabs.iter().find(|tab| tab.selected).map(|tab| tab.label.as_ref()), Some("Sketch"));
-        assert_eq!((opened.summary.name.as_str(), opened.save_label.as_ref(), opened.can_select), ("Sketchbook A4", "Save As…", true));
+        assert_eq!(opened.tabs.iter().find(|tab| tab.selected).map(|tab| tab.label.as_ref()), Some("Digital"));
+        assert_eq!((opened.summary.name.as_str(), opened.save_label.as_ref(), opened.can_select), ("This screen", "Save As…", true));
         act(&mut s, NewDrawingAction::Search { query: "chalk".into() });
         assert!(!browser(&s).tabs_enabled);
         act(&mut s, NewDrawingAction::PickPreset { index: 0 });
@@ -937,6 +937,7 @@ mod tests {
     #[test]
     fn paper_and_paper_color_drawers_choose_texture_color_and_transparency() {
         let mut s = session(Platform::Gtk);
+        s.state.settings.new_document.recent = vec![PresetKey::BuiltIn("sketchbook-a4".into())];
         open(&mut s);
         let paper = |s: &UiSession<_>| match view(s).drawer { Some(NewDrawingDrawerView::Paper { tiles, relief }) => (tiles, relief), other => panic!("{other:?}") };
         act(&mut s, NewDrawingAction::Paper);

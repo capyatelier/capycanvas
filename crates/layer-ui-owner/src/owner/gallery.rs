@@ -12715,7 +12715,7 @@ mod tests {
         }));
 
         let expected_startup = layer_ui::NewDocumentSettings::default()
-            .quick_new_setup(owner.screen())
+            .opening_setup(owner.screen())
             .extent();
         owner.dispatch(UiAction::Gallery {
             action: GalleryAction::CreateQuick { preset: None },

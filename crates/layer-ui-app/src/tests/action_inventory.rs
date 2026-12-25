@@ -59,6 +59,8 @@ fn inventory_scene(key: &str) -> Option<Scene> {
     };
     let invoke = |command| UiAction::Invoke { command };
     let settings = |page| UiAction::OpenSettings { page };
+    let sketchbook = || layer_ui::built_in("sketchbook-a4", None).unwrap();
+    let last_used = |preset| UiAction::NewDocumentPreferences { action: layer_ui::NewDocumentAction::Created { setup: sketchbook(), preset: Some(preset) } };
     let paper_layer = |session: &mut UiSession<DummyRenderer>| {
         let layer = layer_ui::occurrence_token(session.engine().document().bottom_paper().unwrap());
         session.dispatch(UiAction::SelectLayer { id: layer }).unwrap();
@@ -81,9 +83,9 @@ fn inventory_scene(key: &str) -> Option<Scene> {
         "canvassize" => desktop(&[invoke(CommandId::CanvasSize)], None),
         "search" => desktop(&[invoke(CommandId::SearchCommands)], None),
         "managetoolbars" => desktop(&[invoke(CommandId::ManageToolbars)], None),
-        "newdrawing" => desktop(&[invoke(CommandId::NewDocument), UiAction::OpenNewDrawing { screen: None, untitled: 2 }], None),
-        "newdrawingown" => desktop(&[UiAction::NewDocumentPreferences { action: layer_ui::NewDocumentAction::SaveSetup { name: "Studio".into(), group: layer_ui::PresetGroup::Yours, setup: layer_ui::default_setup() } },
-            invoke(CommandId::NewDocument), UiAction::OpenNewDrawing { screen: None, untitled: 2 }], None),
+        "newdrawing" => desktop(&[last_used(layer_ui::PresetKey::BuiltIn("sketchbook-a4".into())), invoke(CommandId::NewDocument), UiAction::OpenNewDrawing { screen: None, untitled: 2 }], None),
+        "newdrawingown" => desktop(&[UiAction::NewDocumentPreferences { action: layer_ui::NewDocumentAction::SaveSetup { name: "Studio".into(), group: layer_ui::PresetGroup::Yours, setup: sketchbook() } },
+            last_used(layer_ui::PresetKey::Saved("Studio".into())), invoke(CommandId::NewDocument), UiAction::OpenNewDrawing { screen: None, untitled: 2 }], None),
         "brushfull" => desktop(&[invoke(CommandId::EditBrush)], None),
         "brush" => Scene { viewport: [px(1000), px(500)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
         "brushnarrow" => Scene { viewport: [px(480), px(1400)], ..desktop(&[invoke(CommandId::EditBrush)], None) },

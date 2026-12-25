@@ -299,7 +299,6 @@ pub const PAPER_COLORS: [(MessageId, RgbColor); 20] = [
 pub const MAX_PAPER_COLORS: usize = 64;
 pub const SCREEN_PPI: u32 = 144;
 pub const THIS_SCREEN: &str = "this-screen";
-pub const DEFAULT_PRESET: &str = "sketchbook-a4";
 pub const MAX_RECENT: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
@@ -440,8 +439,6 @@ pub fn built_in(id: &str, screen: Option<ScreenInfo>) -> Option<DrawingSetup> {
     }
     Some(setup)
 }
-
-pub fn default_setup() -> DrawingSetup { built_in(DEFAULT_PRESET, None).expect("default preset") }
 
 /// The sheet a new window opens with.
 pub fn startup_setup(screen: Option<ScreenInfo>) -> DrawingSetup {
@@ -854,19 +851,14 @@ impl NewDocumentSettings {
             None => PresetNameCheck::Save,
         }
     }
-    fn last_used_setup(&self, screen: Option<ScreenInfo>) -> Option<DrawingSetup> {
+    pub fn opening_setup(&self, screen: Option<ScreenInfo>) -> DrawingSetup {
         match self.recent.first() {
             Some(PresetKey::BuiltIn(id)) => built_in(id, screen),
             Some(PresetKey::Saved(name)) => self.setups.iter().find(|saved| saved.name == *name).map(|saved| saved.setup.clone()),
             Some(PresetKey::Last) => self.last.clone(),
             None => None,
         }
-    }
-    pub fn opening_setup(&self, screen: Option<ScreenInfo>) -> DrawingSetup {
-        self.last_used_setup(screen).unwrap_or_else(default_setup)
-    }
-    pub fn quick_new_setup(&self, screen: Option<ScreenInfo>) -> DrawingSetup {
-        self.last_used_setup(screen).unwrap_or_else(|| startup_setup(screen))
+        .unwrap_or_else(|| built_in(THIS_SCREEN, screen).expect("this screen preset"))
     }
     pub fn paper_palette(&self) -> Vec<RgbColor> {
         self.paper_colors.clone().unwrap_or_else(|| PAPER_COLORS.iter().map(|(_, color)| *color).collect())
@@ -971,9 +963,11 @@ mod tests {
         }
     }
 
+    fn sketchbook() -> DrawingSetup { built_in("sketchbook-a4", None).unwrap() }
+
     #[test]
     fn physical_sizes_keep_the_sheet_and_pixels_keep_the_pixels_when_resolution_changes() {
-        let mut draft = NewDrawingDraft::new(default_setup());
+        let mut draft = NewDrawingDraft::new(sketchbook());
         draft.apply(NewDrawingEdit::Resolution(600));
         assert_eq!(draft.setup.extent(), [7016, 4961]);
         assert_eq!(dimensions_text(&draft.setup, &english()), "297 × 210 mm");
@@ -1029,7 +1023,7 @@ mod tests {
 
     #[test]
     fn float_depths_blend_linearly_and_return_to_the_chosen_blending() {
-        let mut draft = NewDrawingDraft::new(default_setup());
+        let mut draft = NewDrawingDraft::new(sketchbook());
         draft.apply(NewDrawingEdit::Blending(BlendSpace::Linear));
         draft.apply(NewDrawingEdit::Blending(BlendSpace::Perceptual));
         draft.apply(NewDrawingEdit::Depth(SampleDepth::F16));
@@ -1048,7 +1042,7 @@ mod tests {
         let l = english();
         let settings = NewDocumentSettings::default();
         let limits = CanvasLimits::new(16384, Some(6 * 1024 * 1024 * 1024));
-        let draft = NewDrawingDraft::new(default_setup());
+        let draft = NewDrawingDraft::new(sketchbook());
         let view = NewDrawingView::new(&draft, &catalog(&settings, &l), limits);
         assert_eq!(view.preset, "Sketchbook A4");
         assert_eq!(view.capacity, "8.7 MP");
@@ -1105,7 +1099,11 @@ mod tests {
         assert!(catalog(&settings, &l).recent().is_empty());
         assert_eq!(catalog(&settings, &l).default_tab(), BrowserTab::Group(PresetGroup::Sketch));
         assert_eq!(tabs(&settings)[0], "Sketch");
-        let mut custom = default_setup();
+        let screen = Some(ScreenInfo { extent: [2880, 1800], ppi: Some(243) });
+        let first = settings.opening_setup(screen);
+        assert_eq!((first.extent(), first.resolution), ([2880, 1800], 243), "a new install starts on this screen's own size");
+        assert_eq!(catalog(&settings, &l).matching(&settings.opening_setup(None), true).unwrap().key, PresetKey::BuiltIn(THIS_SCREEN.into()));
+        let mut custom = sketchbook();
         custom.resolution = 450;
         created(&mut settings, custom.clone());
         assert_eq!(settings.recent, [PresetKey::Last]);
@@ -1137,7 +1135,7 @@ mod tests {
         assert_eq!(preset, Some(PresetKey::Saved("Studio".into())));
         settings.apply(NewDocumentAction::Created { setup, preset }).unwrap();
         assert_eq!(settings.recent, [PresetKey::Saved("Studio".into())]);
-        settings.apply(NewDocumentAction::SaveSetup { name: "STUDIO".into(), group: PresetGroup::Yours, setup: default_setup() }).unwrap();
+        settings.apply(NewDocumentAction::SaveSetup { name: "STUDIO".into(), group: PresetGroup::Yours, setup: sketchbook() }).unwrap();
         assert_eq!(settings.setups.len(), 1);
         assert!(settings.recent.is_empty());
         settings.apply(NewDocumentAction::RenameSetup { from: "STUDIO".into(), to: "Comics desk".into(), group: PresetGroup::Comics }).unwrap();

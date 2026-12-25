@@ -76,7 +76,8 @@ An unreported Metal working-set recommendation supplies no GPU budget; sheet
 admission uses measured process or system headroom. Optional GPU caches retain
 their zero budget without a driver recommendation.
 
-The dialog opens with the last used preset or custom sheet. Built-in preset
+The dialog opens with the last used preset or custom sheet, or `This screen`
+before the first one. Built-in preset
 identities, saved setups and recents are stored in settings; `This screen`
 takes the display's pixels and density from the host.
 
