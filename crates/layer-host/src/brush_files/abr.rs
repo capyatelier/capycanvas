@@ -25,6 +25,9 @@ use psd_format::patterns::PsdPattern;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
+const FULL_SCATTER_DIAMETERS: f32 = 0.5;
+const MAX_ABR_SCATTER: f32 = 10.0;
+
 fn desc_obj<'a>(d: &'a Descriptor, key: &str) -> Option<&'a Descriptor> {
     match d.get(key)? {
         Value::Descriptor(o) | Value::GlobalObject(o) => Some(o),
@@ -68,6 +71,11 @@ fn desc_enum(d: &Descriptor, key: &str) -> Option<String> {
         Value::Enumerated { value, .. } => Some(String::from_utf8_lossy(value.as_bytes()).into_owned()),
         _ => None,
     }
+}
+
+fn scatter_reach(brush: &Descriptor) -> f32 {
+    let scatter = desc_obj(brush, "scatterDynamics").and_then(|v| desc_pct(v, "jitter")).unwrap_or(0.0);
+    (scatter * FULL_SCATTER_DIAMETERS).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS)
 }
 
 fn dynamic_spec(d: Option<&Descriptor>) -> (i32, f32, f32, u32) {
@@ -278,7 +286,7 @@ fn second_tip_settings(dual: &Descriptor, second: &Descriptor, size: f32) -> Vec
         ("second_count", desc_num(dual, "Cnt ").map_or(1.0, |v| v.round().clamp(1.0, f64::from(MAX_SECOND_TIP_COUNT)) as f32)),
     ];
     if desc_bool(dual, "useScatter") == Some(true) {
-        let reach = desc_obj(dual, "scatterDynamics").and_then(|v| desc_pct(v, "jitter")).unwrap_or(0.0).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS);
+        let reach = scatter_reach(dual);
         settings.push(("second_scatter_across", reach));
         if desc_bool(dual, "bothAxes") == Some(true) { settings.push(("second_scatter_along", reach)); }
     }
@@ -436,8 +444,8 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 if desc_bool(preset, "flipY") == Some(true) { settings.insert("flip_y".into(), 0.5); }
             }
             if desc_bool(preset, "useScatter") == Some(true) {
-                let (sc, amt, _, sf) = dynamic_spec(desc_obj(preset, "scatterDynamics"));
-                let reach = (amt * 5.0).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS);
+                let (sc, _, _, sf) = dynamic_spec(desc_obj(preset, "scatterDynamics"));
+                let reach = scatter_reach(preset);
                 if reach > 0.0 {
                     let controlled = matches!(sc, 1 | 2 | 3 | 8);
                     if sc != 0 && !controlled { push_note(&mut notes, BrushImportNote::AbrUnsupportedDynamics); }
@@ -653,7 +661,7 @@ fn brvr(ctrl: i32, jitter: f32, min: f32, fade: u32) -> Value {
         Descriptor::new("brVr")
             .with("bVTy", Value::Integer(ctrl))
             .with("fStp", Value::Integer(fade.min(i32::MAX as u32) as i32))
-            .with("jitter", abr_pct(jitter.clamp(0.0, 1.0)))
+            .with("jitter", abr_pct(jitter))
             .with("Mnm ", abr_pct(min.clamp(0.0, 1.0))),
     )
 }
@@ -781,7 +789,7 @@ pub fn export_abr(
                 .with("flipY", Value::Boolean(snap.shape.flip_y_probability > 0.0));
         }
         if use_scatter {
-            let scatter = across_reach.max(along_reach) / 5.0;
+            let scatter = (across_reach.max(along_reach) / FULL_SCATTER_DIAMETERS).min(MAX_ABR_SCATTER);
             let sc_c = [BrushTarget::ScatterAcross, BrushTarget::ScatterAlong]
                 .into_iter()
                 .map(|target| mapping_for(&snap, target).0)

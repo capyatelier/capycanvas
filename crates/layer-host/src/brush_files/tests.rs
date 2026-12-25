@@ -158,7 +158,7 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTips { count: 1 }));
     assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTextures { count: 1 }));
     assert!(parsed.notes.contains(&BrushImportNote::AbrUnsupportedDynamics), "a scatter driven by an unsupported control must say so");
-    assert_eq!(parsed.manifest.brushes[1].settings.get("scatter_across"), Some(&1.0));
+    assert_eq!(parsed.manifest.brushes[1].settings.get("scatter_across"), Some(&0.1));
 }
 
 fn photoshop_round(name: &str) -> Descriptor {
@@ -259,13 +259,13 @@ fn photoshop_dual_brushes_paint_through_their_second_tip() {
     };
     let whole = read(&presets[..2]);
     assert_eq!((whole.manifest.brushes.len(), &whole.notes[..]), (2, &[][..]));
-    for (brush, (mode, images, along)) in whole.manifest.brushes.iter().zip([(layer_core::SecondTipMode::Multiply, 1, 0.0), (layer_core::SecondTipMode::LinearHeight, 0, 1.5)]) {
+    for (brush, (mode, images, along)) in whole.manifest.brushes.iter().zip([(layer_core::SecondTipMode::Multiply, 1, 0.0), (layer_core::SecondTipMode::LinearHeight, 0, 0.75)]) {
         let snapshot = brush.to_snapshot().unwrap();
         let style = layer_render::DabStyle::for_brush(&snapshot, layer_core::StrokeTool::Brush);
         let second = layer_render::stamp_second_field(&style, false).unwrap();
         assert_eq!((second.mode, second.tip.assets().len(), second.strength), (mode, images, 1.0));
         assert_eq!((second.size, second.spacing, second.roundness, second.count), (2.0, 0.4, 0.5, 3));
-        assert_eq!((second.scatter_across, second.scatter_along), (1.5, along));
+        assert_eq!((second.scatter_across, second.scatter_along), (0.75, along));
         assert!((second.angle + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
     }
     for preset in &presets[2..] {
@@ -327,6 +327,24 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
     assert!((b0.settings["spacing"] - 0.22).abs() < 0.01);
     assert!((b0.settings["angle"] - (-0.5)).abs() < 0.01);
     assert!((b0.settings["size@pressure"] - 0.7).abs() < 0.01);
+}
+
+#[test]
+fn photoshop_scatter_reaches_half_a_tip_width_per_hundred_percent_up_to_its_thousand() {
+    let presets = [8.0, 114.0, 368.0, 1000.0].map(|percent| photoshop_round("Scattered")
+        .with("useScatter", Value::Boolean(true))
+        .with("bothAxes", Value::Boolean(true))
+        .with("scatterDynamics", brvr(0, percent, 0.0)));
+    let read = read_photoshop(&presets);
+    let exported = export_abr(&read.manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let again = read_abr(&exported, "again.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    for manifest in [&read.manifest, &again.manifest] {
+        for (brush, reach) in manifest.brushes.iter().zip([0.04, 0.57, 1.84, 5.0]) {
+            for axis in ["scatter_across", "scatter_along"] {
+                assert!((brush.settings[axis] - reach).abs() < 1e-4, "{axis}: {} for {reach}", brush.settings[axis]);
+            }
+        }
+    }
 }
 
 #[test]
