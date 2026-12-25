@@ -712,7 +712,7 @@ pub enum BrushImportNote {
     ProcreateDualBrushFirstOnly,
     ProcreateMaterialsLeftOut,
     ProcreateWetMixApproximate,
-    ProcreateEdgesLeftOut,
+    ProcreateEdgesApproximate,
     ProcreateBrushLimit { limit: usize },
     ProcreateMemoryBudgetPartial { count: usize },
 }
@@ -756,7 +756,7 @@ impl BrushImportNote {
             Self::ProcreateDualBrushFirstOnly => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_DUAL_BRUSH).to_string(),
             Self::ProcreateMaterialsLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MATERIALS).to_string(),
             Self::ProcreateWetMixApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_WET_MIX).to_string(),
-            Self::ProcreateEdgesLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_EDGES).to_string(),
+            Self::ProcreateEdgesApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_EDGES).to_string(),
             Self::ProcreateBrushLimit { limit } => {
                 let mut a = fluent_bundle::FluentArgs::new();
                 a.set("limit", *limit as i64);

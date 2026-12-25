@@ -749,7 +749,7 @@ brush-library-import-note-procreate-damaged-images = Alcune immagini di punta o 
 brush-library-import-note-procreate-dual-brush = I doppi pennelli Procreate vengono importati solo con il loro primo pennello.
 brush-library-import-note-procreate-materials = Le impostazioni metalliche e di rugosità per la pittura 3D sono state omesse.
 brush-library-import-note-procreate-wet-mix = Alcune impostazioni di miscelazione umida, come Grade, sono approssimate.
-brush-library-import-note-procreate-edges = I bordi umidi e bruciati sono stati omessi.
+brush-library-import-note-procreate-edges = I bordi bagnati e bruciati sono approssimati nei pennelli che mescolano il colore.
 brush-library-import-note-procreate-brush-limit = Sono stati importati solo i primi { $limit } pennelli di questo set Procreate.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Solo il primo pennello rientrava nella memoria disponibile ed è stato importato.

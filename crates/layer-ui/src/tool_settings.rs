@@ -570,7 +570,7 @@ fn textured(brush: &BrushSnapshot) -> bool {
 }
 
 fn edged_stamp(brush: &BrushSnapshot) -> bool {
-    brush.is_stamp() && brush.rendering.edge_after_stroke
+    brush.is_stamp() && (brush.rendering.edge_after_stroke || brush.stabilization.filter == layer_core::InputFilter::Ordered)
 }
 
 const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBlendMode::Multiply, BrushBlendMode::Screen,
@@ -2761,7 +2761,10 @@ mod tests {
         assert!(wash_rows.contains(&"wet_edge") && wash_rows.contains(&"burnt_edge"), "stamps that draw their edges show both edge rows");
         let mut ordered = stamp.clone();
         ordered.stabilization.filter = layer_core::InputFilter::Ordered;
-        assert!(controls(stamp_id, &ordered, &english).iter().any(|c| c.id == "pressure_smoothing"), "brushes that smooth pressure show the row");
+        let imported_rows: Vec<_> = controls(stamp_id, &ordered, &english).into_iter().map(|c| c.id).collect();
+        for row in ["pressure_smoothing", "wet_edge", "burnt_edge"] {
+            assert!(imported_rows.contains(&row), "a brush imported from Procreate shows {row}");
+        }
         let settings: std::collections::BTreeMap<String, f32> = [
             ("pressure_smoothing", 0.25),
             ("spacing_offset_px", 0.5),

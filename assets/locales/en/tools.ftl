@@ -750,7 +750,7 @@ brush-library-import-note-procreate-damaged-images = Some tip or texture images 
 brush-library-import-note-procreate-dual-brush = Procreate dual brushes import with their first brush only.
 brush-library-import-note-procreate-materials = Metallic and roughness settings for 3D painting were left out.
 brush-library-import-note-procreate-wet-mix = Some Wet Mix settings, such as Grade, are approximate.
-brush-library-import-note-procreate-edges = Wet and burnt edges were left out.
+brush-library-import-note-procreate-edges = Wet and burnt edges are approximate on brushes that mix paint.
 brush-library-import-note-procreate-brush-limit = Only the first { $limit } brushes in this Procreate set were imported.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Only the first brush fit in available memory and was imported.

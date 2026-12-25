@@ -749,7 +749,7 @@ brush-library-import-note-procreate-damaged-images = Einige Spitzen- oder Textur
 brush-library-import-note-procreate-dual-brush = Procreate-Doppelpinsel werden nur mit ihrem ersten Pinsel importiert.
 brush-library-import-note-procreate-materials = Metall- und Rauheitseinstellungen für 3D-Malerei wurden weggelassen.
 brush-library-import-note-procreate-wet-mix = Einige Einstellungen für Nassmischen, etwa Farbverlauf, sind angenähert.
-brush-library-import-note-procreate-edges = Nasse und verbrannte Ränder wurden weggelassen.
+brush-library-import-note-procreate-edges = Nasse und verbrannte Ränder sind bei Pinseln, die Farbe mischen, angenähert.
 brush-library-import-note-procreate-brush-limit = Nur die ersten { $limit } Pinsel dieses Procreate-Sets wurden importiert.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Nur der erste Pinsel passte in den verfügbaren Speicher und wurde importiert.

@@ -1388,6 +1388,12 @@ impl BrushWetMix {
             || self.charge < 1.0
             || self.attack < 1.0
     }
+
+    pub fn lays_paint(&self) -> bool {
+        self.transparency == WetTransparency::Fill
+            && self.charge > 0.0
+            && (self.dilution < 1.0 || self.wetness_jitter > 0.0)
+    }
 }
 
 impl Default for BrushWetMix {

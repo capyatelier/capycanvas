@@ -225,12 +225,14 @@ fn untouched_value(base: vec4<f32>, mode_flags: u32, convert_mode: u32) -> vec4<
     return convert_scene_out(base, convert_mode);
 }
 
+fn enough_paint(laid: f32) -> f32 { return min(laid / 0.015686275, 1.0); }
+
 fn apply_per_stroke_grain(a: f32, laid: f32, world: vec2<f32>, mode_flags: u32) -> f32 {
     if (mode_flags & RESOLVE_PER_STROKE_GRAIN) == 0u { return a; }
     let g = resolve_grain(world, mode_flags);
     let gm = params.flags.w >> 16u;
     let x = apply_grain_mode(a, g, params.grain_edge.x, gm);
-    return select(x, laid + min(laid / 0.015686275, 1.0) * (x - laid), (gm & 32u) != 0u && x > laid);
+    return select(x, laid + enough_paint(laid) * (x - laid), (gm & 32u) != 0u && x > laid);
 }
 
 fn finalize_color_out(out_lin: vec4<f32>, convert_mode: u32) -> vec4<f32> {
@@ -247,6 +249,18 @@ fn pool_ordered(a: f32, e: f32) -> f32 {
         x < 0.5,
     );
     return clamp(a * mix(1.0, p, e), 0.0, 1.0);
+}
+
+fn ordered_burn(pooled: f32, shown: f32, mode_flags: u32) -> f32 {
+    if pooled <= 0.0 { return 0.0; }
+    let gap = select(1.0 - shown, abs(pooled - shown), (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u);
+    return clamp(params.grain_edge.z * gap, 0.0, 1.0);
+}
+
+fn add_coat(under: vec4<f32>, laid: f32, wanted: f32, mode_flags: u32) -> vec4<f32> {
+    let color = vec4<f32>(params.constant_color.rgb, 1.0);
+    let paint = select(color, working_decode(color), (mode_flags & RESOLVE_PERCEPTUAL) != 0u);
+    return mix(under, paint, clamp((wanted - laid) / max(1.0 - laid, 1e-5), 0.0, 1.0));
 }
 
 fn ordered_blend_composite(src: vec4<f32>, dst: vec4<f32>, code: u32, gamma: bool) -> vec4<f32> {
@@ -317,7 +331,6 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         if raw.a <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
         let is_mask = (mode_flags & RESOLVE_MASK) != 0u;
         let erase = (mode_flags & RESOLVE_ERASE) != 0u;
-        let has_fixed = (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u;
         let hard_cut = (mode_flags & RESOLVE_HARD_CUT) != 0u;
         let laid = clamp(raw.a, 0.0, 1.0);
         let pooled = pool_ordered(laid, params.grain_edge.y);
@@ -353,11 +366,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         }
         let op = clamp(params.constant_color.a, 0.0, 1.0);
         src = vec4<f32>(src.rgb * op, clamp(src.a * op, 0.0, 1.0));
-        let burn_w = select(
-            0.0,
-            clamp(params.grain_edge.z * select(1.0 - shown, abs(pooled - shown), has_fixed), 0.0, 1.0),
-            !is_mask && !erase && pooled > 0.0 && params.grain_edge.z > 0.0,
-        );
+        let burn_w = select(0.0, ordered_burn(pooled, shown, mode_flags), !is_mask && !erase);
         if src.a <= 0.0 && burn_w <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
         *touched = true;
         if is_mask {
@@ -385,17 +394,30 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         if h_raw <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
-        var a = h_raw;
-        if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
+        let ordered = (mode_flags & RESOLVE_ORDERED) != 0u;
+        let load = select(1.0, params.alpha_threshold_grain_lod.z, ordered);
+        let pooled = select(h_raw, pool_ordered(h_raw * load, params.grain_edge.y) / load, ordered);
+        let extra = max(pooled, 1.0);
+        var a = pooled / extra;
+        if ordered {
+            a = apply_per_stroke_grain(a, h_raw, world, mode_flags);
+        } else if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
             let g = resolve_grain(world, mode_flags);
             a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
         }
+        let selected = brush_selection_at(world);
+        let burn_w = select(
+            0.0, ordered_burn(pooled * load, a * extra * load, mode_flags) * enough_paint(h_raw * load) * selected, ordered,
+        );
         a = apply_alpha_threshold(a, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u);
-        if a <= 0.0 {
+        if a <= 0.0 && burn_w <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
         var work = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
-        let coverage_scale = clamp(a / max(h_raw, 1e-5), 0.0, 1.0);
+        let coverage_scale = clamp(a * extra / max(h_raw, 1e-5), 0.0, 1.0);
+        if ordered {
+            work = add_coat(work, h_raw * load, a * extra * load, mode_flags);
+        }
         if (mode_flags & RESOLVE_APPLY_EDGES) != 0u {
             let band = a * edge_profile(coord, mode_flags, true, apply_alpha_threshold(h_raw, params.alpha_threshold_grain_lod.x, (mode_flags & RESOLVE_NO_AA) != 0u));
             let gain = select(params.grain_edge.y, 0.0, (mode_flags & RESOLVE_WET_HOLDS_ALPHA) != 0u);
@@ -406,8 +428,8 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
             work_rgb = mix(work_rgb, work_rgb * (1.0 - darken), band);
             work = vec4<f32>(work_rgb * work_a, work_a);
         }
-        let blend_t = clamp(coverage_scale * params.constant_color.a * brush_selection_at(world), 0.0, 1.0);
-        if blend_t <= 0.0 {
+        let blend_t = clamp(coverage_scale * params.constant_color.a * selected, 0.0, 1.0);
+        if blend_t <= 0.0 && burn_w <= 0.0 {
             return untouched_value(base, mode_flags, convert_mode);
         }
         let alpha_locked = (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u;
@@ -417,6 +439,13 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         }
         *touched = true;
         var out_lin = mix(base, work, blend_t);
+        if burn_w > 0.0 {
+            let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
+            let burnt = apply_burnt_edge(
+                select(out_lin, working_encode(out_lin), perceptual), select(base, working_encode(base), perceptual), edge_code, burn_w,
+            );
+            out_lin = select(burnt, working_decode(burnt), perceptual);
+        }
         if alpha_locked {
             let rgb = select(base.rgb / max(base.a, 1e-6), out_lin.rgb / out_lin.a, out_lin.a > 1e-6);
             out_lin = vec4<f32>(rgb * base.a, base.a);

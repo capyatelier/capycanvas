@@ -809,16 +809,15 @@ fn import_brush_in<R: Read + Seek>(
     }
     if let Some(wet) = number("wetEdgesAmount").filter(|&v| v > 0.0) {
         settings.insert("wet_edge".into(), wet.clamp(0.0, 1.0) as f32);
-        flags.edges_approx = true;
     }
     if let Some(burnt) = number("burntEdgesAmount").filter(|&v| v > 0.0) {
         settings.insert("burnt_edge".into(), burnt.clamp(0.0, 1.0) as f32);
-        flags.edges_approx = true;
     }
 
     let raw_dilution = if clear_dilution { 0.0 } else { number("dynamicsMix").map_or(0.0, signed_f32) };
     let dilution = raw_dilution.max(0.0);
     if dilution > 0.0 {
+        flags.edges_approx = settings.contains_key("wet_edge") || settings.contains_key("burnt_edge");
         let charge = number("dynamicsLoad").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
         let attack = number("dynamicsPressureMix").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         settings.insert("dilution".into(), dilution);
@@ -1281,7 +1280,7 @@ pub fn read_procreate<R: Read + Seek>(
         push_note(&mut notes, BrushImportNote::ProcreateWetMixApproximate);
     }
     if flags.edges_approx {
-        push_note(&mut notes, BrushImportNote::ProcreateEdgesLeftOut);
+        push_note(&mut notes, BrushImportNote::ProcreateEdgesApproximate);
     }
     if flags.downsampled {
         push_note(&mut notes, BrushImportNote::TipsScaledDown);

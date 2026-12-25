@@ -1155,16 +1155,17 @@ fn procreate_lighter_only_jitter_never_darkens() {
 }
 
 #[test]
-fn procreate_faint_wet_and_burnt_edges_are_reported() {
+fn procreate_edges_are_reported_as_approximate_on_brushes_that_mix() {
     let edge_notes = |fields: Vec<(&'static str, f64)>| {
         let archive = build_procreate_archive(|b| [vec![("name", b.string("Brush"))], fields.iter().map(|&(key, v)| (key, super::plist::Value::Real(v))).collect()].concat(), 100_000);
         let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
         let read = read_brush_file(&mut Cursor::new(&zip), "edges.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-        read.notes.iter().filter(|n| **n == BrushImportNote::ProcreateEdgesLeftOut).count()
+        read.notes.iter().filter(|n| **n == BrushImportNote::ProcreateEdgesApproximate).count()
     };
-    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.005)]), 1);
-    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.005), ("burntEdgesAmount", 0.005)]), 1);
-    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.0), ("burntEdgesAmount", 0.0)]), 0);
+    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.005), ("dynamicsMix", 0.5)]), 1);
+    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.005), ("burntEdgesAmount", 0.005), ("dynamicsMix", 0.5)]), 1);
+    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.8), ("burntEdgesAmount", 0.5)]), 0);
+    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.0), ("burntEdgesAmount", 0.0), ("dynamicsMix", 0.5)]), 0);
 }
 
 #[test]
@@ -2351,7 +2352,7 @@ fn brush_import_notes_and_refusals_localize() {
         BrushImportNote::ProcreateDualBrushFirstOnly,
         BrushImportNote::ProcreateMaterialsLeftOut,
         BrushImportNote::ProcreateWetMixApproximate,
-        BrushImportNote::ProcreateEdgesLeftOut,
+        BrushImportNote::ProcreateEdgesApproximate,
         BrushImportNote::ProcreateBrushLimit { limit: 256 },
         BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 },
         BrushImportNote::ProcreateMemoryBudgetPartial { count: 4 },
@@ -2641,7 +2642,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert!(res.notes.contains(&BrushImportNote::ProcreateDualBrushFirstOnly));
     assert!(res.notes.contains(&BrushImportNote::ProcreateMaterialsLeftOut));
     assert!(res.notes.contains(&BrushImportNote::ProcreateWetMixApproximate));
-    assert!(res.notes.contains(&BrushImportNote::ProcreateEdgesLeftOut));
+    assert!(res.notes.contains(&BrushImportNote::ProcreateEdgesApproximate));
 
     let single = build_zip(&[("Brush.archive", &stock_archive, 0, stock_archive.len() as u64)]);
     assert_eq!(classify_prefix(&single, "single.zip"), PrefixClass::BrushArchive);

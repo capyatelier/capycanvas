@@ -749,7 +749,7 @@ brush-library-import-note-procreate-damaged-images = Certaines images de pointe 
 brush-library-import-note-procreate-dual-brush = Les doubles pinceaux Procreate sont importés avec leur premier pinceau uniquement.
 brush-library-import-note-procreate-materials = Les réglages métalliques et de rugosité pour la peinture 3D ont été omis.
 brush-library-import-note-procreate-wet-mix = Certains réglages de mélange humide, comme Grade, sont approximatifs.
-brush-library-import-note-procreate-edges = Les bords humides et brûlés ont été omis.
+brush-library-import-note-procreate-edges = Les bords humides et brûlés sont approximatifs pour les pinceaux qui mélangent la peinture.
 brush-library-import-note-procreate-brush-limit = Seuls les { $limit } premiers pinceaux de cet ensemble Procreate ont été importés.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] Seul le premier pinceau tenait dans la mémoire disponible et a été importé.

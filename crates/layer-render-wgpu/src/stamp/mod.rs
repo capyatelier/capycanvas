@@ -27,7 +27,7 @@ use binning::{
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
     hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
-    rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted, wet_unevened,
+    rule_code, stamp_wet_dab_factors, stroke_grain_transform, stroke_grain_transform_shifted, wet_paint_load, wet_unevened,
 };
 use layer_core::{
     BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, LayerBlend, SecondTipMode,
@@ -318,7 +318,7 @@ fn resolve_mode_flags(
         (is_mask, RESOLVE_MASK),
         (reduce_perceptual, RESOLVE_REDUCE_PERCEPTUAL),
         (pitch_4, RESOLVE_PITCH_4),
-        (style.ordered_stamp && !wet_mix && !direct, RESOLVE_ORDERED),
+        (style.ordered_stamp && !direct && (!wet_mix || pools_wet_paint(style)), RESOLVE_ORDERED),
         (style.rendering.alpha_cutoff_mode == layer_core::AlphaCutoffMode::Hard, RESOLVE_HARD_CUT),
         (style.recursive_mixing, RESOLVE_RECURSIVE),
         (style.gamma_blend, RESOLVE_GAMMA_BLEND),
@@ -327,6 +327,10 @@ fn resolve_mode_flags(
         if on { f |= bit; }
     }
     f
+}
+
+fn pools_wet_paint(style: &DabStyle) -> bool {
+    (style.rendering.wet_edge > 0.0 || style.rendering.burnt_edge > 0.0) && style.wet_mix.lays_paint()
 }
 
 fn retire_preview_slots(pool: &mut SlotPool, sub: Option<submission::Submission>, slots: Vec<u32>) {
@@ -2870,7 +2874,7 @@ impl StampEngine {
                 rendering.burnt_edge.clamp(0.0, 1.0), rendering.edge_width.clamp(1.0, 16.0),
             ],
             grain_tone: [grain_brightness, grain_contrast, grain_sharp[0] as f32, grain_sharp[1] as f32],
-            alpha_threshold_grain_lod: [rendering.alpha_threshold.clamp(0.0, 1.0), grain_lod, 0.0, 0.0],
+            alpha_threshold_grain_lod: [rendering.alpha_threshold.clamp(0.0, 1.0), grain_lod, wet_paint_load(&stroke.style), 0.0],
             flags: [
                 blend_code, mode_flags, conv | (edge_code << 8),
                 u32::from(region.slot_mask) | (grain_mode << 16),

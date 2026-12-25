@@ -209,6 +209,12 @@ pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32,
     WetDabFactors { fresh, empty_alpha, kept, hold: (1.0 - full) * pull }
 }
 
+pub(crate) fn wet_paint_load(style: &DabStyle) -> f32 {
+    let wm = style.wet_mix;
+    let unit = |v: f32| v.clamp(0.0, 1.0);
+    unit(wm.charge) * (0.15 + 0.85 * unit(wm.attack)) * (1.0 - 0.75 * unit(wm.dilution))
+}
+
 pub(crate) fn wet_exchange(fresh: f32, pull: f32, steps: f32) -> (f32, f32) {
     let kept = (1.0 - fresh) * pull;
     if steps.is_infinite() {

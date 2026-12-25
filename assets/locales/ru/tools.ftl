@@ -764,7 +764,7 @@ brush-library-import-note-procreate-damaged-images = Некоторые изоб
 brush-library-import-note-procreate-dual-brush = Двойные кисти Procreate импортируются только с первой кистью.
 brush-library-import-note-procreate-materials = Параметры металличности и шероховатости для 3D-рисования не импортированы.
 brush-library-import-note-procreate-wet-mix = Некоторые параметры влажного смешивания, такие как Grade, перенесены приблизительно.
-brush-library-import-note-procreate-edges = Влажные и обгоревшие края не импортированы.
+brush-library-import-note-procreate-edges = У кистей, смешивающих краску, влажные и обожжённые края переданы приблизительно.
 brush-library-import-note-procreate-brush-limit = Импортированы только первые { $limit } кистей из этого набора Procreate.
 brush-library-import-note-procreate-memory-partial = { $count ->
     [one] В доступную память поместилась и импортирована только { $count } первая кисть.

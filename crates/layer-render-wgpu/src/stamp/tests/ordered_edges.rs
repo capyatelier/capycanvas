@@ -6,17 +6,21 @@ fn one(weight: f32, color: [f32; 3]) -> Dab {
     make_dab([32.5; 2], 16., [r, g, b, 1.], weight, 1.)
 }
 
-fn layer(mut style: DabStyle, backdrop: Dab, paint: Dab) -> [f32; 4] {
+fn layer(style: DabStyle, backdrop: Dab, paint: Dab) -> [f32; 4] {
+    layers(style, backdrop, &[paint])
+}
+
+fn layers(mut style: DabStyle, backdrop: Dab, paint: &[Dab]) -> [f32; 4] {
     let extent = [64, 64];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     let doc = doc_with_color(extent, color);
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     style.blend_space = BlendSpace::Linear;
     let base = stamp_style(BrushAccumulation::Flow, 1., BlendSpace::Linear, BrushBlendMode::Normal);
-    for (n, item, s) in [(1, backdrop, base), (2, paint, style)] {
-        let batch = make_batch(target(&doc), n, DabBatchKind::Persistent, true, true, 0, 1, s, extent);
+    for (n, dabs, s) in [(1, &[backdrop][..], base), (2, paint, style)] {
+        let batch = make_batch(target(&doc), n, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, s, extent);
         submit_settled(&mut r, FramePacket {
-            dabs: &[item], dab_batches: &[batch], ..packet(doc.scene(), extent)
+            dabs, dab_batches: &[batch], ..packet(doc.scene(), extent)
         });
     }
     pixel_at(&canonical_pixels(&mut r), 64, 32, 32)
@@ -288,4 +292,73 @@ fn simple_ordered_keeps_fast_resolve_and_display_shift() {
     eprintln!("mapped {mapped:?}, ordered {ordered:?}");
     assert_eq!(mapped, (true, 1));
     assert_eq!(ordered, mapped);
+}
+
+fn mixing(dilution: f32) -> DabStyle {
+    let mut s = ordered(BrushAccumulation::Flow);
+    s.wet_mix = layer_core::BrushWetMix { dilution, ..Default::default() };
+    assert!(s.stamp_wet_mix());
+    s
+}
+
+fn mixing_dab(weight: f32, color: [f32; 3]) -> Dab {
+    Dab { contact: [1., 0., 0., 1.], ..one(weight, color) }
+}
+
+#[test]
+fn a_mixing_brush_pools_the_paint_it_lays() {
+    let clear = one(0., [1.; 3]);
+    let mut s = mixing(0.4);
+    let load = 1. - 0.75 * 0.4;
+    close(layer(s.clone(), clear, mixing_dab(0.9, [1.; 3]))[3], 0.9 * load);
+    s.rendering.wet_edge = 1.;
+    for weight in [0.2, 0.5, 0.9] {
+        let x = 4.5 * weight * load;
+        let pooled = 1. - (x.sin() / x).abs();
+        assert_eq!(pooled > weight * load, weight > 0.4);
+        same(layer(s.clone(), clear, mixing_dab(weight, [0.2, 0.4, 0.8])), [0.2 * pooled, 0.4 * pooled, 0.8 * pooled, pooled]);
+    }
+}
+
+#[test]
+fn a_mixing_brush_at_full_dilution_has_no_edge() {
+    let edge_shows = |dilution| {
+        let mut s = mixing(dilution);
+        let (canvas, dab) = (one(1., [0.6, 0.1, 0.3]), mixing_dab(0.5, [0.2, 0.3, 0.7]));
+        let plain = layer(s.clone(), canvas, dab);
+        (s.rendering.wet_edge, s.rendering.burnt_edge) = (1., 1.);
+        plain != layer(s, canvas, dab)
+    };
+    assert!(edge_shows(0.99) && !edge_shows(1.));
+}
+
+#[test]
+fn a_pooled_edge_stays_between_the_canvas_and_the_paint() {
+    let (canvas, paint) = ([0.6, 0.1, 0.3], [0.2, 0.3, 0.7]);
+    let mut s = mixing(0.4);
+    let dabs = |count| vec![mixing_dab(0.5, paint); count];
+    for count in [1, 2, 8] {
+        s.rendering.wet_edge = 0.;
+        let laid = layers(s.clone(), one(1., canvas), &dabs(count));
+        s.rendering.wet_edge = 1.;
+        let pooled = layers(s.clone(), one(1., canvas), &dabs(count));
+        for c in 0..3 {
+            let share = |p: [f32; 4]| (p[c] - canvas[c]) / (paint[c] - canvas[c]);
+            assert!(share(pooled) > share(laid) && share(pooled) < 1.002, "{count} dabs, channel {c}: {laid:?} -> {pooled:?}");
+        }
+    }
+}
+
+#[test]
+fn a_mixing_brush_burns_its_edge() {
+    let mut s = mixing(0.4);
+    s.burnt_edge_blend = BrushBlendMode::Multiply;
+    let (canvas, paint) = (one(1., [0.5; 3]), mixing_dab(0.5, [0.8; 3]));
+    let plain = layer(s.clone(), canvas, paint)[0];
+    s.rendering.burnt_edge = 1.;
+    let weight = 1. - 0.5 * (1. - 0.75 * 0.4);
+    let burnt = layer(s.clone(), canvas, paint)[0];
+    close(burnt, plain * (1. - weight) + plain * 0.5 * weight);
+    let trace = layer(s, canvas, mixing_dab(0.0005, [0.8; 3]))[0];
+    assert!((0.48..0.5).contains(&trace), "a trace of paint must not burn the canvas: {trace}");
 }
