@@ -46,20 +46,20 @@ impl IoProfile {
 }
 #[derive(Default,Debug)]
 struct CoverageProgress {
-    previous:Option<([u64;3],Option<u64>,f64)>,first_visible:Option<usize>,zero:usize,partial:usize,full:usize,
+    previous:Option<([u64;3],Option<u64>,f64,bool)>,first_visible:Option<usize>,zero:usize,partial:usize,full:usize,
 }
 impl CoverageProgress {
     fn observe(&mut self,frame:usize,context:[u64;3],contact:Option<u64>,coverage:crate::test_support::StormCoverage,artwork:bool) {
         let crate::test_support::StormCoverage {root,presented,total:visible,..}=coverage;
         let presented=if artwork {presented}else {0.};
-        if let Some((previous,stroke,area))=self.previous && previous==context && (contact.is_none() || contact==stroke) {
-            let projection_roundoff=visible.max(1.)*f64::EPSILON*128.;
+        let projection_roundoff=visible.max(1.)*f64::EPSILON*128.;
+        if let Some((previous,stroke,area,whole))=self.previous && previous==context && (whole || contact.is_none() || contact==stroke) {
             assert!(presented+projection_roundoff>=area,"compatible view lost presented coverage: frame={frame}, previous={area}, presented={presented}, root={root}, context={context:?}");
         }
-        self.previous=Some((context,contact,presented));
+        self.previous=Some((context,contact,presented,presented+projection_roundoff>=visible));
         if self.first_visible.is_none() && artwork && root>0. {self.first_visible=Some(frame);}
         if visible>0. && self.first_visible.is_some() {
-            if presented==0. {self.zero+=1;}else if presented+visible*f64::EPSILON*128.<visible {self.partial+=1;}else{self.full+=1;}
+            if presented==0. {self.zero+=1;}else if presented+projection_roundoff<visible {self.partial+=1;}else{self.full+=1;}
         }
     }
 }
