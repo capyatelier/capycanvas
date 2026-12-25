@@ -46,17 +46,17 @@ impl IoProfile {
 }
 #[derive(Default,Debug)]
 struct CoverageProgress {
-    previous:Option<([u64;3],f64)>,first_visible:Option<usize>,zero:usize,partial:usize,full:usize,
+    previous:Option<([u64;3],Option<u64>,f64)>,first_visible:Option<usize>,zero:usize,partial:usize,full:usize,
 }
 impl CoverageProgress {
-    fn observe(&mut self,frame:usize,context:[u64;3],coverage:crate::test_support::StormCoverage,artwork:bool) {
+    fn observe(&mut self,frame:usize,context:[u64;3],contact:Option<u64>,coverage:crate::test_support::StormCoverage,artwork:bool) {
         let crate::test_support::StormCoverage {root,presented,total:visible,..}=coverage;
         let presented=if artwork {presented}else {0.};
-        if let Some((previous,area))=self.previous && previous==context {
+        if let Some((previous,stroke,area))=self.previous && previous==context && (contact.is_none() || contact==stroke) {
             let projection_roundoff=visible.max(1.)*f64::EPSILON*128.;
             assert!(presented+projection_roundoff>=area,"compatible view lost presented coverage: frame={frame}, previous={area}, presented={presented}, root={root}, context={context:?}");
         }
-        self.previous=Some((context,presented));
+        self.previous=Some((context,contact,presented));
         if self.first_visible.is_none() && artwork && root>0. {self.first_visible=Some(frame);}
         if visible>0. && self.first_visible.is_some() {
             if presented==0. {self.zero+=1;}else if presented+visible*f64::EPSILON*128.<visible {self.partial+=1;}else{self.full+=1;}
@@ -288,7 +288,7 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
             let presented=crate::test_support::storm_coverage(r,&presenter,view,extent);
             assert!(presented.known,"presented picture has no matching publication witness: {presented:?}");
             let camera=crate::test_support::coverage_hash(&(view.document_to_surface.map(f32::to_bits),[view.width_px,view.height_px]));
-            coverage.observe(frame,[owner,revision,camera],presented,presenter.canvas_revision().is_some() && presenter.presented_camera()==Some(view));
+            coverage.observe(frame,[owner,revision,camera],r.scale_display.as_ref().and_then(crate::scene::scale::Cache::contact_id),presented,presenter.canvas_revision().is_some() && presenter.presented_camera()==Some(view));
             pictured=coverage.first_visible.is_some();
             if !cfg!(debug_assertions) && matches!(grant,Grant::Desktop) {assert!(timings.last().unwrap()<=&CPU_MAX,"CPU max: {profile:?}/{fixture:?}/{grant:?}, seed={seed:x}, frame={frame}, cpu={:?}",timings.last());}
             let host=[&r.scene_tiers.ram,&r.scene_tiers.decodes,&r.raster_buffers.working].map(|tier|tier.used());
@@ -332,7 +332,7 @@ fn storm(fixture:Fixture,grant:Grant,profile:IoProfile) {
             let presented=crate::test_support::storm_coverage(r,&presenter,view,extent);
             assert!(presented.known,"settled picture has no matching publication witness: {presented:?}");
             let camera=crate::test_support::coverage_hash(&(view.document_to_surface.map(f32::to_bits),[view.width_px,view.height_px]));
-            coverage.observe(FRAMES+frame,[owner,revision,camera],presented,presenter.canvas_revision().is_some());
+            coverage.observe(FRAMES+frame,[owner,revision,camera],r.scale_display.as_ref().and_then(crate::scene::scale::Cache::contact_id),presented,presenter.canvas_revision().is_some());
             let waiting=!live.has_pending_input() && !live.has_pending_document_edits() && !live.raster_backing_pending()
                 && live.frame_demand() == layer_render::FrameDemand::Wait;
             if waiting && wakes.recv_timeout(QUIET).is_err() {
