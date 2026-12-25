@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct PreparedMask {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -23,7 +24,7 @@ impl Masks {
                 .filter(|(id, _)| *id != WHITE_MASK_ASSET)
                 .map(|(id, generate)| Mask {
                     id: AssetId::from(id),
-                    pixels: Deferred::independent(move || std::sync::Mutex::new(Some(generate(id)))),
+                    pixels: Deferred::independent(move || std::sync::Mutex::new(Some(traced(id, generate)))),
                     requested: false,
                     uploaded: false,
                 })
@@ -71,6 +72,22 @@ impl Masks {
     }
 }
 
+fn traced(id: &'static str, generate: Generate) -> Result<PreparedMask, GpuRasterError> {
+    let mut mask = generate(id)?;
+    if layer_core::tip_masks::BUILTIN_TIPS.contains(&id) {
+        mask.outline = Some(std::sync::Arc::new(layer_render::mask_outline(mask.width, mask.height, mask.width, &mask.pixels)));
+    }
+    Ok(mask)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn all() -> &'static [(&'static str, PreparedMask)] {
+    static MASKS: std::sync::LazyLock<Vec<(&'static str, PreparedMask)>> = std::sync::LazyLock::new(|| {
+        builtin_masks().map(|(id, generate)| (id, generate(id).expect("built-in mask"))).collect()
+    });
+    &MASKS
+}
+
 // Recipes are cheap to enumerate. Procedural textures are generated only when
 // selected by the startup dependency queue (or immediately by eager hosts).
 pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> {
@@ -87,8 +104,7 @@ pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> 
     ];
     let tip: Generate = |asset| {
         let (width, height, pixels) = layer_core::tip_masks::builtin_tip_pixels(asset).expect("built-in tip");
-        let outline = std::sync::Arc::new(layer_render::mask_outline(width, height, width, &pixels));
-        Ok(PreparedMask { width, height, pixels: pixels.into(), outline: Some(outline) })
+        Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
     };
     let texture: Generate = |asset| {
         let (width, height, pixels) = layer_core::tip_masks::builtin_stroke_texture_pixels(asset).expect("built-in stroke texture");

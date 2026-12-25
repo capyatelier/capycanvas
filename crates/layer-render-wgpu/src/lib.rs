@@ -2003,9 +2003,8 @@ impl WgpuRasterizer {
 
     #[cfg(not(target_arch="wasm32"))]
     fn install_builtin_masks(&mut self) -> Result<(), GpuRasterError> {
-        for (id, generate) in builtin_masks::builtin_masks() {
-            let mask = generate(id)?;
-            self.upload_prepared_mask(&AssetId::from(id), mask)?;
+        for (id, mask) in builtin_masks::all() {
+            self.upload_prepared_mask(&AssetId::from(*id), mask.clone())?;
         }
         Ok(())
     }
