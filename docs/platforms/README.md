@@ -82,29 +82,29 @@ workflow to browser file access and download handling.
 ## Android presentation
 
 Android draws pen strokes into one retained Vulkan shared-demand image
-(`VK_KHR_shared_presentable_image`), redrawing only the damaged regions. The
-display can read while the app writes, so ink can tear; the trade is lower pen
-latency. A new canvas worker, such as the one opening another drawing starts,
-presents through FIFO, so its held-canvas frames and dissolve are never
-front-buffered; the drawing switches to shared presentation once the canvas
-screen has been still for 100 ms, so the first stroke needs no switch. The
-gallery, the flights to and from it, and frames that show the UI without the
-canvas present through FIFO; closing a drawing pays its switch on the first
-frame of the close. UI redraws over the canvas, such as hover, menus and
-drawers, also present through FIFO, because the display can show a half-drawn
-image while the app writes it. Redraws within 100 ms of ink, or within a second
-while the brush is still over the canvas, stay shared so quick strokes don't pay
-a switch each. Camera changes switch to FIFO until the next paint contact.
-Buffered navigation permits two GPU frames in flight. Driver presentation
-backpressure can still delay the canvas owner; the tier tables record that
-response cost separately from presented frame rate.
-Each switch resets damage history, so its first frame is a full redraw. A driver
-without shared presentation or present fences presents ink through FIFO with a
-frame latency of one, as soon as each frame is submitted; camera changes switch
-it to the buffered navigation path as above. Ink then reaches the display about
-one frame later than shared ink and cannot tear.
-The swapchain is pre-rotated to the display's native orientation, and the
-changes to wgpu's HAL are listed in [vendor/README.md](../../vendor/README.md).
+(`VK_KHR_shared_presentable_image`), updating only the damaged regions. The
+display can read while the app writes, so each region is finished off screen, UI
+included, and then copied over: ink can tear, but no canvas shows through the UI
+above it. The trade is lower pen latency. A new canvas worker, such as the one
+opening another drawing starts, presents through FIFO, so its held-canvas frames
+and dissolve are never front-buffered; the drawing switches to shared
+presentation once the canvas screen has been still for 100 ms, so the first
+stroke needs no switch. The gallery, the flights to and from it, and frames that
+show the UI without the canvas present through FIFO; closing a drawing pays its
+switch on the first frame of the close. UI redraws over the canvas, such as
+hover, menus and drawers, also present through FIFO, so their motion doesn't
+tear. Redraws within 100 ms of ink, or within a second while the brush is still
+over the canvas, stay shared so quick strokes don't pay a switch each. Camera
+changes switch to FIFO until the next paint contact. Buffered navigation permits
+two GPU frames in flight. Driver presentation backpressure can still delay the
+canvas owner; the tier tables record that response cost separately from
+presented frame rate. Each switch resets damage history, so its first frame is a
+full redraw. A driver without shared presentation or present fences presents ink
+through FIFO with a frame latency of one, as soon as each frame is submitted;
+camera changes switch it to the buffered navigation path as above. Ink then
+reaches the display about one frame later than shared ink and cannot tear. The
+swapchain is pre-rotated to the display's native orientation, and the changes to
+wgpu's HAL are listed in [vendor/README.md](../../vendor/README.md).
 
 `GpuActivity` hosts the surfaces and forwards lifecycle and input to
 `ctk-android`; the Rust app runs on the `capy-gpu-app` thread. The system bars

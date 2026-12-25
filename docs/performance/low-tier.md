@@ -597,6 +597,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Drawing with 8 visible paint layers, G-Pen 1024 px | 60 | **Not met.** Navigator open, Fit: 50.12 fresh updates/s (48.65–51.65), completion gap p99 29.30–32.87 ms | Retained-Navigator painting below; seven photo layers and one drawing layer |
 | Panel, tab, column or toolbar drag and docking | 60 | Not yet measured on the ctk client | |
 | Tool Set hover and press animation | 60 | Not yet measured on the ctk client | |
+| Watercolor painting beside the Sketch sliders | 60 | **Not met on either build.** GPU composition p50 3.85 → 4.04 ms, p95 5.21 → 5.38 ms; GPU work per frame mean 10.09 → 10.19 ms; presents while painting 43.2 → 42.7/s | 2026-12-25, `0944225802` → ink regions finished off screen and copied; one 9 s trace of four strokes per build after a warm-up trace, debug APK, 1920 × 1200 canvas, Sketch; `artifacts/ui-front-buffer-2026-12-24/ink-copy/` |
 | Panel or column resize | 60 | Not yet measured on the ctk client | |
 | Pen pressure utility and curve drag | 60 | Unmeasured on reference hardware | [Pen pressure measurement protocol](../ui/pen-pressure.md#validation) |
 | Android tool bubble drag through four neighbours | 60 | Not yet measured on the ctk client | |

@@ -390,7 +390,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             );
             let prior_usage = if bar.texture.shared_present && bar.texture.shared_initialized
                 && bar.usage.from.contains(wgt::TextureUses::UNINITIALIZED) {
-                wgt::TextureUses::COLOR_TARGET
+                wgt::TextureUses::COLOR_TARGET | wgt::TextureUses::COPY_DST
             } else { bar.usage.from };
             let retained_present = bar.texture.retained_initialized
                 && !bar.texture.shared_present

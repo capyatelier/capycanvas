@@ -2039,7 +2039,7 @@ impl ViewportPresenter {
     pub fn set_target_retention(&mut self, retention: TargetRetention) {
         self.retention = retention;
         self.history = Default::default();
-        self.retained_image = self.retained_image.take().filter(|_| retention == TargetRetention::Copied);
+        self.retained_image = self.retained_image.take().filter(|_| retention != TargetRetention::Discarded);
     }
 
     fn retained_image(&mut self, device: &wgpu::Device, size: wgpu::Extent3d) -> (wgpu::Texture, bool) {
@@ -3521,10 +3521,7 @@ impl ViewportPresenter {
             [view.height_px, view.width_px]
         };
         let reveal_damage=crate::present_damage::fill_reveal(self.fill_reveal,renderer.fill_reveal,view,self.quarter_turns);
-        // A retained target may be scanned out while this pass runs. Even a
-        // full camera redraw must preserve its old pixels until the fullscreen
-        // shader replaces them; a fast clear can otherwise flash on screen.
-        let preserve_target = !overview_only && self.retention == TargetRetention::Kept && self.history.valid();
+        let target_displayed = !overview_only && self.retention == TargetRetention::Kept && self.history.valid();
         let (mut regions, full, content_damage, moved, base_chrome_damage, elevated_chrome_damage) = if !overview_only {
             let previous = &self.history;
             // A displayed selection replaced once since the last present
@@ -3635,7 +3632,7 @@ impl ViewportPresenter {
         } else {
             (vec![crate::pixel_rect::PixelRect::full(extent)], true, None, false, Vec::new(), Vec::new())
         };
-        let image = (!full && self.retention == TargetRetention::Copied).then(|| self.retained_image(&renderer.device, target.texture().size()));
+        let image = (target_displayed || !full && self.retention == TargetRetention::Copied).then(|| self.retained_image(&renderer.device, target.texture().size()));
         let retained_regions = overview_only || match self.retention {
             TargetRetention::Kept => true,
             TargetRetention::Copied => image.as_ref().is_some_and(|(_, current)| *current),
@@ -3737,7 +3734,7 @@ impl ViewportPresenter {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: if preserve_target || image.is_some() && !full {
+                        load: if image.is_some() {
                             wgpu::LoadOp::Load
                         } else {
                             wgpu::LoadOp::Clear(if overview_only { wgpu::Color::TRANSPARENT } else { self.color.clear_color(self.format,surround_linear)? })
@@ -3862,7 +3859,15 @@ impl ViewportPresenter {
             }
         }
         if let Some((texture, _)) = &image {
-            encoder.copy_texture_to_texture(texture.as_image_copy(), target.texture().as_image_copy(), texture.size());
+            let copied = if target_displayed { regions.as_slice() } else { &[bounds] };
+            for area in copied {
+                let at = |texture| wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d { x: area.min_x(), y: area.min_y(), z: 0 },
+                    ..wgpu::Texture::as_image_copy(texture)
+                };
+                encoder.copy_texture_to_texture(at(texture), at(target.texture()),
+                    wgpu::Extent3d { width: area.width(), height: area.height(), depth_or_array_layers: 1 });
+            }
         }
         self.pending_commit = Some(PendingPresentCommit {
             view: (view, surround_linear, self.quarter_turns, self.corner_radius),
@@ -3886,7 +3891,7 @@ impl ViewportPresenter {
             drop_canvas,
             drop_navigator,
             capture_before: capture_before.is_some(),
-            retained_current: image.is_some(),
+            retained_current: image.is_some() && !target_displayed,
         });
         if overview_only {
             self.history.overviews = self.drawn_overviews().to_vec();

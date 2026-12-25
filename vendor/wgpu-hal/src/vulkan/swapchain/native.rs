@@ -220,7 +220,7 @@ impl Surface for NativeSurface {
             present_modes: raw_present_modes
                 .into_iter()
                 .filter(|mode| *mode != vk::PresentModeKHR::SHARED_DEMAND_REFRESH ||
-                    shared_usage.is_some_and(|u| u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)))
+                    shared_usage.is_some_and(|u| u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)))
                 .flat_map(conv::map_vk_present_mode)
                 .collect(),
             composite_alpha_modes: conv::map_vk_composite_alpha(caps.supported_composite_alpha),

@@ -4918,7 +4918,7 @@ impl Worker {
 
     fn configure_surface(&mut self) {
         let shared = self.config.present_mode == wgpu::PresentMode::SharedDemandRefresh;
-        self.config.usage = if shared { wgpu::TextureUsages::RENDER_ATTACHMENT } else { self.presentation.navigation_usage };
+        self.config.usage = if shared { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST } else { self.presentation.navigation_usage };
         self.config.desired_maximum_frame_latency = if shared { 1 } else { self.platform.frames_in_flight as u32 };
         let swap_chain_addresses = match &mut self.surface {
             WorkerSurface::Surface(surface) => {

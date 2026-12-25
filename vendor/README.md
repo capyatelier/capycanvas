@@ -511,12 +511,13 @@ in the command above, which counts checkouts for 256 and 2,048 retained
 encoders on the noop device.
 
 The Vulkan HAL adds `SharedDemandRefresh`, advertised only by Android surfaces
-with shared-image color-attachment support and present fences. It acquires one
-image once, retains `SHARED_PRESENT_KHR` layout, retires a bounded pool of present
-semaphores using explicit fences, and limits tile attachment loads/stores to
-retained render areas. Android's loader feature must be queried through the core
-Vulkan 1.1 entry point; its KHR alias returns false on both tested Mali and Adreno
-devices. Surface copies use the same shared layout for instrumented HDR readback.
+with shared-image color-attachment and copy-destination support and present
+fences. It acquires one image once, retains `SHARED_PRESENT_KHR` layout, retires
+a bounded pool of present semaphores using explicit fences, and limits tile
+attachment loads/stores to retained render areas. Android's loader feature must
+be queried through the core Vulkan 1.1 entry point; its KHR alias returns false
+on both tested Mali and Adreno devices. Surface copies use the same shared
+layout for instrumented HDR readback.
 
 After the initial shared-image acquisition, the HAL skips the ordinary
 acquire-semaphore reuse wait: subsequent updates do not acquire the image or

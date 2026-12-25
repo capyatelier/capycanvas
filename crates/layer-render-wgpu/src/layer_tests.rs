@@ -144,6 +144,47 @@ fn retained_scene_viewport_preserves_pixels_outside_local_paint_and_preview_dama
 }
 
 #[test]
+fn a_displayed_target_only_receives_finished_regions() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let camera = ViewState { width_px: 512, height_px: 512, ..view() };
+    let document = paint_document([1024; 2], "displayed viewport");
+    let displayed = r.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("displayed image that refuses rendering"),
+        size: wgpu::Extent3d { width: 512, height: 512, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    let mut live = crate::ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+    live.set_target_retention(crate::TargetRetention::Kept);
+    pollster::block_on(live.prepare(&r)).unwrap();
+    for (i, (x, surround)) in [(85., 0.2), (365., 0.2), (200., 0.2), (300., 0.6), (120., 0.6)].into_iter().enumerate() {
+        let ink = Dab { center: Point { x, y: x }, radii: [24.; 2], previous: [24., 24., 1., 0.],
+            contact: [1., 0., 0., 0.], ..dab([0.8, 0.1, 0.2, 0.7]) };
+        let stroke = DabBatch { style: preset_style(layer_core::DefaultBrushPreset::Pencil), damage: ink.bounds(), ..batch(placement::target(&document)) };
+        crate::test_support::submit_ready(&mut r, FramePacket { view: camera, dabs: &[ink], dab_batches: &[stroke],
+            reset_layers: i == 0, composite_all: i == 0, ..packet(document.scene(), [1024; 2]) }).unwrap();
+        let cursor = [layer_render::CursorSegment { from: [x - 40., x], to: [x + 40., x], distance: 0., marker: 2., scale: 1. }];
+        let reference = crate::create_target(&r.device, [512; 2], format, "full repaint").0;
+        let mut full = crate::ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+        pollster::block_on(full.prepare(&r)).unwrap();
+        full.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
+        full.present(&r, &reference.create_view(&Default::default()), camera, [surround; 4]).unwrap();
+        live.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
+        if i == 0 {
+            let first = crate::create_target(&r.device, [512; 2], format, "first image").0;
+            live.present(&r, &first.create_view(&Default::default()), camera, [surround; 4]).unwrap();
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(first.as_image_copy(), displayed.as_image_copy(), first.size());
+            r.queue.submit([encoder.finish()]);
+        } else {
+            live.present(&r, &displayed.create_view(&Default::default()), camera, [surround; 4]).unwrap();
+        }
+        assert_eq!(page_bytes(&r, &displayed), page_bytes(&r, &reference), "frame {i}");
+    }
+}
+
+#[test]
 fn copied_retention_matches_full_repaints_and_shades_only_damage_into_fresh_targets() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
