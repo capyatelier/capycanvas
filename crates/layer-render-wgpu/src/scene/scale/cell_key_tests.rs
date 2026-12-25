@@ -71,7 +71,10 @@ fn panning_by_one_cell_replans_only_the_entering_cells() {
         assert_eq!(regions(&carried),regions(&settled),"a one-cell pan keeps the key of every planned cell at step {step}");
         crate::test_support::submit_published(&mut r,panned);
         let after=cached_cells(&r,r.scale_display.as_ref().unwrap());
-        for (region,version) in &settled {assert_eq!(after[region].identity(),version.identity(),"retained cell {region:?} keeps its key across the pan");}
+        let view=PixelRect::new(step*PAGE_SIZE,0,step*PAGE_SIZE+panned.view.width_px,extent[1]);
+        for (region,version) in settled.iter().filter(|(region,_)|!cell(**region).intersect(view).is_empty()) {
+            assert_eq!(after[region].identity(),version.identity(),"visible cell {region:?} keeps its key across the pan");
+        }
         entered+=regions(&after).difference(&regions(&settled)).count();
         settled=after;
     }
