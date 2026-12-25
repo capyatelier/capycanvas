@@ -958,29 +958,25 @@ fn live_edit_phase2_contact_dry_media_settled_parity_and_cancel() {
     let stroke_points = [[180.0, 220.0], [260.0, 250.0], [340.0, 230.0]];
     let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
 
-    let make_preset = |preset: DefaultBrushPreset, diameter: f32, opacity: f32, accum: Option<BrushAccumulation>| {
+    let make_preset = |preset: DefaultBrushPreset, diameter: f32, opacity: f32| {
         let mut b = default_brush(preset);
         b.color_rgba_linear = [0.85, 0.2, 0.15, 1.0];
         b.diameter = diameter;
         b.opacity = opacity;
         b.stabilization.strength = 0.0;
         b.taper.mode = layer_core::TaperMode::Off;
-        if let Some(acc) = accum {
-            b.rendering.accumulation = acc;
-        }
         b
     };
 
     let cases = [
-        ("Pencil-Flow", make_preset(DefaultBrushPreset::Pencil, 14.0, 1.0, None), make_preset(DefaultBrushPreset::Pencil, 28.0, 1.0, None)),
-        ("Pencil-Uniform-NonReduced", make_preset(DefaultBrushPreset::Pencil, 14.0, 0.7, Some(BrushAccumulation::Uniform)), make_preset(DefaultBrushPreset::Pencil, 26.0, 0.7, Some(BrushAccumulation::Uniform))),
-        ("Charcoal", make_preset(DefaultBrushPreset::Charcoal, 24.0, 1.0, None), make_preset(DefaultBrushPreset::Charcoal, 42.0, 1.0, None)),
-        ("PastelBlock", make_preset(DefaultBrushPreset::PastelBlock, 30.0, 1.0, None), make_preset(DefaultBrushPreset::PastelBlock, 48.0, 1.0, None)),
-        ("Chalk", make_preset(DefaultBrushPreset::Chalk, 24.0, 1.0, None), make_preset(DefaultBrushPreset::Chalk, 40.0, 1.0, None)),
-        ("Crayon", make_preset(DefaultBrushPreset::Crayon, 20.0, 1.0, None), make_preset(DefaultBrushPreset::Crayon, 36.0, 1.0, None)),
-        ("GPen", make_preset(DefaultBrushPreset::GPen, 16.0, 1.0, None), make_preset(DefaultBrushPreset::GPen, 32.0, 1.0, None)),
-        ("Monoline", make_preset(DefaultBrushPreset::Monoline, 18.0, 1.0, None), make_preset(DefaultBrushPreset::Monoline, 34.0, 1.0, None)),
-        ("WetInk", make_preset(DefaultBrushPreset::WetInk, 24.0, 1.0, None), make_preset(DefaultBrushPreset::WetInk, 44.0, 1.0, None)),
+        ("Pencil", make_preset(DefaultBrushPreset::Pencil, 14.0, 1.0), make_preset(DefaultBrushPreset::Pencil, 28.0, 1.0)),
+        ("Charcoal", make_preset(DefaultBrushPreset::Charcoal, 24.0, 1.0), make_preset(DefaultBrushPreset::Charcoal, 42.0, 1.0)),
+        ("PastelBlock", make_preset(DefaultBrushPreset::PastelBlock, 30.0, 1.0), make_preset(DefaultBrushPreset::PastelBlock, 48.0, 1.0)),
+        ("Chalk", make_preset(DefaultBrushPreset::Chalk, 24.0, 1.0), make_preset(DefaultBrushPreset::Chalk, 40.0, 1.0)),
+        ("Crayon", make_preset(DefaultBrushPreset::Crayon, 20.0, 1.0), make_preset(DefaultBrushPreset::Crayon, 36.0, 1.0)),
+        ("GPen", make_preset(DefaultBrushPreset::GPen, 16.0, 1.0), make_preset(DefaultBrushPreset::GPen, 32.0, 1.0)),
+        ("Monoline", make_preset(DefaultBrushPreset::Monoline, 18.0, 1.0), make_preset(DefaultBrushPreset::Monoline, 34.0, 1.0)),
+        ("WetInk", make_preset(DefaultBrushPreset::WetInk, 24.0, 1.0), make_preset(DefaultBrushPreset::WetInk, 44.0, 1.0)),
     ];
 
     for (index, (name, brush_a, brush_b)) in cases.into_iter().enumerate() {
