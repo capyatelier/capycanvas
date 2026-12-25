@@ -371,6 +371,24 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             mappings: Arc::from([flow(0.2, 1., 1.), tilt(BrushTarget::Aspect, 1., 0.73)]),
             ..bristles(SMEAR_COMB_NATURAL_TIP_ASSET, 110., smear(0.1))
         }),
+        P::WatercolorBlender => in_own_frame(|| BrushSnapshot {
+            tip: images(&[
+                PA5_NATURAL_GRAIN_01_TIP_ASSET, PA5_NATURAL_GRAIN_02_TIP_ASSET, PA5_NATURAL_GRAIN_03_TIP_ASSET,
+                PA5_NATURAL_GRAIN_04_TIP_ASSET, PA5_NATURAL_GRAIN_05_TIP_ASSET, PA5_NATURAL_GRAIN_06_TIP_ASSET,
+                PA5_NATURAL_GRAIN_07_TIP_ASSET,
+            ]),
+            diameter: 190.,
+            flow: 1.,
+            spacing: 0.35,
+            shape: BrushShape { flip_x_probability: 0.5, ..tufts(1., 0.19) },
+            path: BrushPath { jitter_along: 0.16, jitter_across: 0.2, ..Default::default() },
+            rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.52, ..Default::default() },
+            mappings: Arc::from([size(0.37, 1.)]),
+            execution: BrushExecution::Smudge,
+            wet_mix: BrushWetMix { amount_of_paint: 0., pull: 0.985, mix_space: ColorMixSpace::Paint, ..Default::default() },
+            blender: BrushBlender { reach: 0.08, rate: 16., ..Default::default() },
+            ..Default::default()
+        }),
         P::GouacheFlat => in_own_frame(|| BrushSnapshot {
             tip: images(&[GOUACHE_R3V2_01_TIP_ASSET, GOUACHE_R3V2_02_TIP_ASSET, GOUACHE_R3V2_03_TIP_ASSET, GOUACHE_R3V2_04_TIP_ASSET]),
             diameter: 90.,

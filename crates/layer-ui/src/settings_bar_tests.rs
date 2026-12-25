@@ -3440,6 +3440,7 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[TexturedSmear], &["pull", "grain_depth"], &["grain_scale", "spacing"]),
         (&[CanvasSmear], &["grain_depth", "pull"], &["grain_scale", "hardness"]),
         (&[StreakySmear], &["pull"], &["angle", "roundness", "spacing"]),
+        (&[WatercolorBlender], &["pull", "spacing"], &["spread"]),
         (&[HueBlender], &["blend_lightness", "spread"], &["hardness", "pull"]),
         (&[NaturalBlender, BristleBlender], &["pull", "streaks"], &["grain_depth", "hardness", "spread"]),
         (&[WetBlender], &["pull", "average_pickup"], &["dilution", "paint", "persistence", "pressure_refill"]),

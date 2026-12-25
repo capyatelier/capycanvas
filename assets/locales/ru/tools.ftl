@@ -845,6 +845,7 @@ brush-preset-spatter = Брызги
 brush-preset-textured-smear = Фактурное смешивание
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Акварельное смешивание
 brush-preset-gouache-flat = Гуашь
 brush-preset-acrylic-round = Круглая для акрила
 brush-preset-scrub = Scrabster

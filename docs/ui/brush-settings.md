@@ -182,8 +182,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Dither, and stamps with wet mixing active; Brush Settings also keeps it on
   painting stamps. Watercolor uses its own wash mixing and hides this control.
   Wet paint presets, Smudge, Hessle, Slaidburn, Blending Stump, Tissue, Chamois, Blending
-  Knife and the Textured, Soft, Grainy, Natural, Bristle, Painterly and Comb
-  Blenders default to Pigment; the other blenders default to Oklab.
+  Knife and the Textured, Watercolor, Soft, Grainy, Natural, Bristle, Painterly
+  and Comb Blenders default to Pigment; the other blenders default to Oklab.
 - **Changes.** A setting that differs from the brush's default has a dot after
   its label; its tooltip gives the default and clicking it, or double-clicking
   the label, resets the setting. Sections with changes carry the dot in the

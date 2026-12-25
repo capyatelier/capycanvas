@@ -375,6 +375,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::TexturedSmear, MessageId::BRUSH_PRESET_TEXTURED_SMEAR, ToolGroup::Blend),
     (DefaultBrushPreset::CanvasSmear, MessageId::BRUSH_PRESET_CANVAS_SMEAR, ToolGroup::Blend),
     (DefaultBrushPreset::StreakySmear, MessageId::BRUSH_PRESET_STREAKY_SMEAR, ToolGroup::Blend),
+    (DefaultBrushPreset::WatercolorBlender, MessageId::BRUSH_PRESET_WATERCOLOR_BLENDER, ToolGroup::Blend),
     (DefaultBrushPreset::HueBlender, MessageId::BRUSH_PRESET_HUE_BLENDER, ToolGroup::Blend),
     (DefaultBrushPreset::NaturalBlender, MessageId::BRUSH_PRESET_NATURAL_BLENDER, ToolGroup::WetPaint),
     (DefaultBrushPreset::WetBlender, MessageId::BRUSH_PRESET_WET_BLENDER, ToolGroup::WetPaint),
@@ -453,6 +454,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             (BlenderKind::Soft, Some(Smudge)) => &profiles::SMUDGE,
             (BlenderKind::Soft, Some(SoftBlender | Tissue)) => &profiles::WIDE_SOFT_BLENDER,
             (BlenderKind::Soft, Some(Chamois)) => &profiles::CHAMOIS,
+            (BlenderKind::Soft, Some(WatercolorBlender)) => &profiles::WATERCOLOR_BLENDER,
             (BlenderKind::Soft, Some(NaturalBlender)) => &profiles::NATURAL_BLENDER,
             (kind, _) => profiles::for_blender(kind),
         };
@@ -548,7 +550,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             MultiplyGlaze | TexturedFlat | DryScumble | TransparentGlaze => p!(&["hardness"], &[]),
             BristlePaintbrush => &profiles::BRISTLE_CONTACT,
             WetRound | LoadedOil | PaletteKnife | MixingBrush => &profiles::GENERIC_WET,
-            Smudge | SoftBlender | Blur | BristleBlender | GrainyBlender | ScatterBlender
+            Smudge | SoftBlender | WatercolorBlender | Blur | BristleBlender | GrainyBlender | ScatterBlender
             | PainterlyBlender | CrystalBlender | Marbling | CombBlender | DitherBlender
             | BlendingKnife | Sharpen | TextureBlender | HueBlender | BlendingStump
             | Tissue | Chamois | NaturalBlender | CharcoalPalmRub | LiquifyPush | LiquifyTwirl
@@ -2731,7 +2733,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 148);
+        assert_eq!(PRESETS.len(), 149);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {

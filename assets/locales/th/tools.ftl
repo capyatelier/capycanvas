@@ -801,6 +801,7 @@ brush-preset-spatter = สีกระเซ็น
 brush-preset-textured-smear = เกลี่ยสีมีพื้นผิว
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = เกลี่ยสีน้ำ
 brush-preset-gouache-flat = สีกวอช
 brush-preset-acrylic-round = พู่กันกลมอะคริลิก
 brush-preset-scrub = Scrabster

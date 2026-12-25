@@ -237,7 +237,7 @@ fn paint_groups_keep_all_blenders_at_their_origin() {
     let tile = tiles.iter().find(|tile| tile.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }).unwrap().id;
     let anchor = DrawerAnchor::Tile { panel: Panel::Toolbar, tile };
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }) }).unwrap();
-    let groups = [(ToolGroup::Blend, 10), (ToolGroup::WetPaint, 6), (ToolGroup::Effects, 7)];
+    let groups = [(ToolGroup::Blend, 11), (ToolGroup::WetPaint, 6), (ToolGroup::Effects, 7)];
     let variants = groups.map(|(group, _)| ToolVariant::BrushGroup { group });
     assert_eq!(slot_menu(&s, anchor).into_iter().map(|item| item.action.unwrap()).collect::<Vec<_>>(),
         variants.map(|variant| UiAction::ChooseToolVariant { anchor, variant }));

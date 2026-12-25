@@ -830,6 +830,7 @@ brush-preset-spatter = Spatter
 brush-preset-textured-smear = Textured Blender
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Watercolor Blender
 brush-preset-gouache-flat = Gouache
 brush-preset-acrylic-round = Acrylic Round
 brush-preset-scrub = Scrabster

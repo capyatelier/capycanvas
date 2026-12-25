@@ -965,6 +965,7 @@ brush-preset-spatter = Percikan
 brush-preset-textured-smear = Pembaur Bertekstur
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Pembaur Cat Air
 brush-preset-gouache-flat = Gouache
 brush-preset-acrylic-round = Kuas Bulat Akrilik
 brush-preset-scrub = Scrabster

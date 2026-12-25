@@ -250,7 +250,8 @@ layer and lays no color of its own. They come in three sets:
   peaks and lifts some away, the Grainy Blender, which puts the paper tooth
   back, the Textured Blender, which drags paint with a rough cloth, Hessle,
   which drags it through a canvas weave, Slaidburn, which drags it with separate
-  bristles, and the Hue Blender, which blends hue and saturation but keeps every
+  bristles, the Watercolor Blender, which pushes it out in puffs with crisp,
+  cloudy edges, like wet paint spreading, and the Hue Blender, which blends hue and saturation but keeps every
   pixel's lightness.
 - **Paint mixing**, which moves paint as a brush or knife does: the Natural
   Blender, the Wet Blender, which carries what each part of the tip picked up
@@ -340,6 +341,7 @@ Color pickup controls the pulling of paint along the stroke.
 | Bristle Blender | Color pickup, Streaks, Spread | Texture strength |
 | Blending Knife | Color pickup, Streaks | Texture strength |
 | Textured Blender, Slaidburn | Color pickup | — |
+| Watercolor Blender | Color pickup, Spacing | Spread |
 | Hessle | Color pickup, Texture strength | — |
 | Hue Blender | Blend lightness, Spread | Color pickup |
 | Wet Blender | Color pickup, Dilution, Average pickup | Paint load, Pressure refill, Persistence |

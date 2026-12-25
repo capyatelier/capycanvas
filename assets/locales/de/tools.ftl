@@ -829,6 +829,7 @@ brush-preset-spatter = Spritzer
 brush-preset-textured-smear = Textur-Mischpinsel
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Aquarell-Mischpinsel
 brush-preset-gouache-flat = Gouache
 brush-preset-acrylic-round = Acryl-Rundpinsel
 brush-preset-scrub = Scrabster

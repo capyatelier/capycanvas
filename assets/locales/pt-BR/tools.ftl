@@ -830,6 +830,7 @@ brush-preset-spatter = Respingos
 brush-preset-textured-smear = Misturador texturizado
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Misturador de aquarela
 brush-preset-gouache-flat = Guache
 brush-preset-acrylic-round = Redondo para acrílico
 brush-preset-scrub = Scrabster

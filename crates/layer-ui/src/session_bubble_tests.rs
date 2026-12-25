@@ -2899,7 +2899,7 @@ fn blender_profiles() -> Vec<(DefaultBrushPreset, &'static [&'static str])> {
     [
         Smudge, NaturalBlender, SoftBlender, BlendingStump, Tissue, CharcoalPalmRub,
         Blur, GrainyBlender, BristleBlender, BlendingKnife,
-        TexturedSmear, CanvasSmear, StreakySmear, HueBlender,
+        TexturedSmear, CanvasSmear, StreakySmear, WatercolorBlender, HueBlender,
         WetBlender, ColorMixer, SplitPickup,
         PainterlyBlender, CombBlender, ScatterBlender, Sharpen,
         Marbling, CrystalBlender, DitherBlender,

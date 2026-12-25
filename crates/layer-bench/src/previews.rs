@@ -155,7 +155,7 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
                 lens(canvas, Preset::Charcoal, charcoal, 26.0, rise, 14.0, 386.0)?;
             }
         }
-        Preset::BlendingKnife | Preset::TexturedSmear | Preset::CanvasSmear | Preset::StreakySmear => {
+        Preset::BlendingKnife | Preset::TexturedSmear | Preset::CanvasSmear | Preset::StreakySmear | Preset::WatercolorBlender => {
             let blocks = if tones.strong[0] > 0.5 { [0x9a9a9a, 0xe4e4e4, 0x6a6a6a, 0xbdbdbd] } else { [0xb0b0b0, 0x353535, 0x7a7a7a, 0x505050] };
             for (k, color) in blocks.map(srgb).into_iter().enumerate() {
                 let from = 14.0 + k as f32 * 93.0;

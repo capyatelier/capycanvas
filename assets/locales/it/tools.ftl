@@ -829,6 +829,7 @@ brush-preset-spatter = Schizzi
 brush-preset-textured-smear = Sfumino con trama
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Sfumino acquerello
 brush-preset-gouache-flat = Gouache
 brush-preset-acrylic-round = Tondo per acrilico
 brush-preset-scrub = Scrabster

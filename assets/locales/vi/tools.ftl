@@ -802,6 +802,7 @@ brush-preset-spatter = Vẩy màu
 brush-preset-textured-smear = Hòa màu có kết cấu
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Hòa màu nước
 brush-preset-gouache-flat = Màu bột
 brush-preset-acrylic-round = Cọ tròn acrylic
 brush-preset-scrub = Scrabster

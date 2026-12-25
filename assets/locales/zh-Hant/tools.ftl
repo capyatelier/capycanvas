@@ -802,6 +802,7 @@ brush-preset-spatter = 飛濺
 brush-preset-textured-smear = 紋理混色
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = 水彩混色
 brush-preset-gouache-flat = 水粉
 brush-preset-acrylic-round = 壓克力圓筆
 brush-preset-scrub = Scrabster

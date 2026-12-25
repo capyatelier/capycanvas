@@ -829,6 +829,7 @@ brush-preset-spatter = Éclaboussures
 brush-preset-textured-smear = Mélangeur texturé
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Mélangeur aquarelle
 brush-preset-gouache-flat = Gouache
 brush-preset-acrylic-round = Rond acrylique
 brush-preset-scrub = Scrabster

@@ -829,6 +829,7 @@ brush-preset-spatter = Sıçratma
 brush-preset-textured-smear = Dokulu karıştırıcı
 brush-preset-canvas-smear = Hessle
 brush-preset-streaky-smear = Slaidburn
+brush-preset-watercolor-blender = Suluboya karıştırıcı
 brush-preset-gouache-flat = Guaj
 brush-preset-acrylic-round = Akrilik yuvarlak fırça
 brush-preset-scrub = Scrabster
