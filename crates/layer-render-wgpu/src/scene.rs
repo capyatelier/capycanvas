@@ -1363,9 +1363,11 @@ impl Scene {
         let _input = self.own(input);
         let handle = indices[0];
         if packet.scene.effect(handle).unwrap().program.image_boundary() {
-            let image = self.images.output(handle).ok_or_else(|| GpuRasterError::Effect("Missing image effect stage".into()))?;
-            let bounds=image.plan.doc_bounds.translated(self.images.doc_bounds.min);
-            let out = self.image_tile(r, image.view, bounds, tile)?;
+            let out = if self.declaring { self.reserve(r)? } else {
+                let image = self.images.output(handle).ok_or_else(|| GpuRasterError::Effect("Missing image effect stage".into()))?;
+                let bounds=image.plan.doc_bounds.translated(self.images.doc_bounds.min);
+                self.image_tile(r, image.view, bounds, tile)?
+            };
             self.free(input);
             return Ok(out);
         }

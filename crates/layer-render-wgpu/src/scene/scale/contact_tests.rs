@@ -3427,3 +3427,24 @@ fn a_stroke_under_a_filter_that_reads_the_whole_drawing_leaves_no_cell_more_than
     }
     assert!(behind.is_empty(),"each cell shows the whole picture of its frame or the one before: {behind:#?}");
 }
+
+#[test]
+fn a_stroke_on_a_filter_mask_lifted_while_its_cells_still_load_settles_like_a_fresh_renderer() {
+    let extent=[2048,1024];let mut doc=document_at(extent);
+    let halftone=effect_occurrence(&mut doc,layer_core::EffectInstance::new(layer_core::bundled_effect_catalog().get("halftone").unwrap().program()),"Halftone");
+    insert_occurrence(&mut doc,halftone,0);
+    let target=SourceTarget::Coverage(coverage_mask(&mut doc,halftone,[0,0],None));
+    doc.working.occurrence=Some(halftone);doc.working.target=Some(target);
+    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,2);
+    let mut dab=stroke_dab(700.,500.);dab.radii=[150.;2];dab.color_rgba_linear=[0.,0.,0.,1.];
+    let batch=stroke_batch(target,&dab,true,true);
+    let [loading,loaded]=[false,true].map(|loaded| {
+        let mut r=renderer(&doc);
+        if loaded {crate::test_support::submit_settled(&mut r,frame);}
+        crate::test_support::submit_ready(&mut r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),time_seconds:0.01,..frame}).unwrap();
+        crate::test_support::submit_settled(&mut r,FramePacket {time_seconds:1.,..frame});
+        display_pixels(&r)
+    });
+    let error=max_error(&loading,&loaded);
+    assert!(error<1e-4,"a stroke lifted while its cells load differs from one drawn on a loaded view by {error}");
+}
