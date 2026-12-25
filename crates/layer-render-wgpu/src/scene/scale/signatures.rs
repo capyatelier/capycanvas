@@ -484,7 +484,7 @@ impl Prepared {
     pub(crate) fn tile_version(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Option<ContentVersion> {self.versions(target).map(|versions|versions.tile(plane,coordinate))}
     pub fn capture_for(&self,target:SourceTarget)->Option<&Capture> {self.snapshot.captures.get(&target)}
     pub fn preview_for(&self,target:SourceTarget)->Option<&PreviewDeclaration> {self.snapshot.previews.get(&target).map(Arc::as_ref)}
-    fn expected(&self,node:&graph::Node,region:DocRect,level:i32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,false),None)}
+    pub(super) fn expected(&self,node:&graph::Node,region:DocRect,level:i32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,false),None)}
     fn expected_source(&self,node:&graph::Node,region:DocRect,level:i32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,true),None)}
     pub(super) fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:DocRect,input_level:i32,moving:bool)->u32 {
         self.snapshot.source_level(id,frame,extent,Some(region),input_level,moving)

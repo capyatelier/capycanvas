@@ -104,7 +104,7 @@ fn an_ordered_correction_resumes_each_pending_page_with_its_own_inputs() {
         match result {Ok(())=>Ok(()),Err(pending@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)))=>{crate::test_support::settle_decodes(&mut r);Err(pending)},Err(error)=>panic!("{error}")}
     });
     let stage=scene.images.stages.iter().find(|stage|stage.id==effect).unwrap();
-    assert!(stage.valid && stage.input_gather.is_none());
+    assert!(stage.output_valid && stage.input_gather.is_none());
     let pixels=crate::test_support::float_pixels(&r,&stage.output.texture);
     assert_eq!(pixels.len(),(extent[0]*extent[1]) as usize);
     for (index,pixel) in pixels.iter().enumerate() {
@@ -230,7 +230,7 @@ fn correction_progress(change: CorrectionChange) {
         }
     });
     let stage = scene.images.stages.iter().find(|stage| stage.id == effect).unwrap();
-    assert!(stage.valid && stage.input_gather.is_none());
+    assert!(stage.output_valid && stage.input_gather.is_none());
     let pixels = crate::test_support::float_pixels(&r, &stage.output.texture);
     assert_eq!(pixels.len(), EXTENT[0] as usize * EXTENT[1] as usize);
     let seed = if matches!(change, CorrectionChange::Discard | CorrectionChange::Scope) { 17 } else { 0 };

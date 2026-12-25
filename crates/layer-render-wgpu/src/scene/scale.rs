@@ -1215,7 +1215,7 @@ impl Cache {
         Ok(self.used[slot].lease(slot))
     }
     pub(super) fn render_preview(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoding: &mut Encoding<'_>) -> Result<bool, GpuRasterError> {
-        if self.overview.is_some() || self.gesture.is_some() || !packet.dab_batches.is_empty() {return Ok(false);}
+        if self.overview.is_some() || self.gesture.is_some() || !packet.dab_batches.is_empty() || self.draws_whole(r,packet) {return Ok(false);}
         self.render_coarse_preview(scene,r,packet,encoding)
     }
     fn render_coarse_preview(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoding: &mut Encoding<'_>) -> Result<bool, GpuRasterError> {
@@ -1341,7 +1341,8 @@ impl Cache {
         let halves=if view && !live {self.edit_cells(packet,budget)}else {Vec::new()};
         let pivot=if halves.is_empty() {None}else {self.pivot_allowance(r)};
         let own=if view && stroking && !packet.dab_batches.iter().any(|batch|batch.target.is_coverage()) {self.dab_cells(r,packet)}else {Vec::new()};
-        let target=if transition && !direct {Root::Store}else {Root::Window};
+        let whole=!live && self.draws_whole(r,packet);
+        let target=if whole || transition && !direct {Root::Store}else {Root::Window};
         let mut blocks=Vec::new();let mut refusals=Vec::new();
         let class=|region:PixelRect|if region.intersect(visible).is_empty() {deferred}else if transition || own.contains(&region) {Class::Authored}else {Class::Visible};
         let output_bounds=self.output_plan().bounds;
@@ -1374,6 +1375,19 @@ impl Cache {
             if let Some(allowance)=pivot {self.settle_pivot(sources.or(exact.pivot),allowance);}
             blocks.extend(exact.blocks.into_iter().map(|(key,input)|(key.plan().bounds,input)));
             refusals.extend(exact.refusals);
+            if whole && let Some(&first)=composes.first() {
+                let cells:Vec<_>=std::mem::take(&mut composes).into_iter().map(|region|self.refinement_interest(level,region).key).collect();
+                let need=if scene.holds_drawn_images() {0}else {Scene::capture_bound(packet.scene,first,false)
+                    +cells.iter().filter(|cell|class(cell.plan().bounds).demanded()).map(pages::Key::bytes).sum::<u64>()};
+                let allowance=self.cell_allowance(r,first);
+                if let Err(refusal)=r.admit_display(Some(scene),class(first),need,allowance) {
+                    refusals.extend(cells.iter().map(|cell|(cell.plan().bounds,refusal.clone(),allowance)));
+                } else {
+                    let exact=self.exact_units(scene,r,packet,encoder,budget,&[self.graph.content.clone().unwrap_or_else(||root.clone())],cells,&class,false,None)?;
+                    blocks.extend(exact.blocks.into_iter().map(|(key,input)|(key.plan().bounds,input)));
+                    refusals.extend(exact.refusals);
+                }
+            }
             let (prepared,more) = self.prepared_regions(scene, packet, &destination, budget);
             let halves:Vec<_>=self.graph.prepared.clone().into_iter().flatten().filter(|half|self.graph.caches(half)).collect();
             let preview=matches!(destination,Destination::Preview);
@@ -1602,13 +1616,25 @@ impl Cache {
         }
         self.commit_window(r,encoder)
     }
+    fn drawn(&self, r: &WgpuRasterizer, packet: FramePacket<'_>, node: &graph::Node, window: DocRect, exact: bool) -> Result<Option<images::Drawn>, GpuRasterError> {
+        if !self.at_rest(r, packet) || !r.preview_layers.is_empty() || r.stamp.has_any_overlay() || r.transform_preview.is_some() { return Ok(None); }
+        let frame = self.expected_frame().ok_or(GpuRasterError::Invariant("signature frame is missing or inconsistent"))?;
+        Ok(Some(images::Drawn { content: frame.expected(node, window, 0, 0)?, exact }))
+    }
+    fn at_rest(&self, r: &WgpuRasterizer, packet: FramePacket<'_>) -> bool {
+        self.gesture.is_none() && packet.dab_batches.is_empty() && refinement::refining(r)
+    }
+    fn draws_whole(&self, r: &WgpuRasterizer, packet: FramePacket<'_>) -> bool {
+        self.plan.level == 0 && self.at_rest(r, packet) && stack::support(packet.scene, 0).is_none()
+    }
     fn prepare_native(&self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder, region: PixelRect, input: display_mips::Plan)
         -> Result<(), GpuRasterError> {
         let jobs = std::mem::take(&mut scene.jobs);
         let source_jobs = std::mem::take(&mut scene.source_jobs);
         let output = DocRect::from(region).aligned(PAGE_SIZE.max(display_mips::doc_align(self.plan.level))).intersect(input.doc_bounds).in_frame(packet.document_extent);
         let window = scene.cached_capture_window(packet.scene, output);
-        let result = scene.prepare_region_in_frame(r, packet, (output, window), PixelRect::EMPTY, false, encoder);
+        let drawn = self.drawn(r, packet, self.graph.root.as_ref().unwrap(), window, false)?;
+        let result = scene.prepare_drawn_region(r, packet, (output, window), drawn, encoder);
         scene.discard_unencoded_jobs();
         scene.jobs = jobs; scene.source_jobs = source_jobs;
         scene.placement_display = true;

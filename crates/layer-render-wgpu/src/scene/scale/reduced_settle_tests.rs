@@ -48,6 +48,17 @@ impl Fit {
         session.dispatch(UiAction::Invoke {command:CommandId::FitCanvas}).unwrap();
         Self {session,presenter,target,clock:std::time::Instant::now()}
     }
+    fn within(bytes:u64,document:layer_core::Document)->Self {
+        let budget=layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {host_default_bytes:Some(bytes),override_bytes:Some(bytes),..Default::default()});
+        let mut renderer=crate::memory::memory_tests::renderer_in_budget(document.composition().color,
+            layer_core::DeviceMemoryFacts {unified:true,budget_bytes:Some(bytes),..Default::default()},budget).unwrap();
+        renderer.set_preparation_wake(Arc::new(||{}));
+        let presenter=crate::test_support::float_presenter(&renderer);
+        let (_texture,target)=create_target(&renderer.device,[2880,1590],wgpu::TextureFormat::Rgba32Float,"budgeted settle target");
+        let mut session=UiSession::new(renderer,document,[2880,1590],Platform::Web).unwrap();
+        session.dispatch(UiAction::Invoke {command:CommandId::FitCanvas}).unwrap();
+        Self {session,presenter,target,clock:std::time::Instant::now()}
+    }
     fn renderer(&self)->&WgpuRasterizer {self.session.engine().backend()}
     fn frame(&mut self,served:&mut Served) {
         let now=1_000_000_000+self.clock.elapsed().as_nanos() as u64;
@@ -165,6 +176,30 @@ fn a_stroke_at_fit_over_a_photo_builds_view_level_halves_and_keeps_one_contact()
     let stroke=fit.ellipse(1,0.3,[0.1,0.3,0.9,1.]);
     assert_eq!(stroke.level_zero_captures,0,"a stroke below 100% builds its halves at the view level: {stroke:?}");
     assert!(!stroke.contacts.is_empty() && !stroke.ended,"the stroke enters contact and keeps it across cells: {stroke:?}");
+}
+
+#[test]
+fn a_filter_that_reads_the_whole_drawing_settles_from_one_copy_of_its_input() {
+    let pictures=[(4u64<<30,1),(1<<30,1),(640<<20,4)].map(|(bytes,most)| {
+        let mut fit=Fit::within(bytes,photo_document([2880,1620]));
+        fit.serve(u64::MAX,None);
+        assert_eq!(fit.level(),0,"the fixture views the drawing at level 0");
+        let plain=display_pixels(fit.renderer());
+        let insert=|effect:&str|Some(UiAction::Effect {action:layer_ui::EffectAction::Insert {effect:Arc::from(effect)}});
+        let images=|fit:&Fit|{let scene=fit.renderer().scene.as_ref().unwrap();(scene.images.input_updates,scene.images.storage_bytes())};
+        let before=images(&fit).0;
+        let added=fit.serve(80,insert("kaleidoscope"));
+        let (drawn,held)=images(&fit);
+        assert!(drawn-before<=most && held==0,"{} MiB: cells share a copy of the drawing, and a resting view keeps none: {} copies, {held} bytes, {added:?}",bytes>>20,drawn-before);
+        let folded=display_pixels(fit.renderer());
+        assert_ne!(folded,plain,"{} MiB: the filter shows",bytes>>20);
+        fit.serve(200,insert("gaussian_blur"));
+        assert_eq!(images(&fit).1,0,"{} MiB: a resting view keeps no filter image",bytes>>20);
+        [Some(folded),(fit.renderer().filter_skips==0).then(||display_pixels(fit.renderer()))]
+    });
+    let [roomy,tight,least]=&pictures;
+    assert!(roomy==tight && roomy[1].is_some(),"1 GiB shows the pictures 4 GiB does");
+    assert!(roomy[0]==least[0] && least[1].is_none(),"640 MiB shows the same single filter, and reports the one it leaves out of two");
 }
 
 fn web_renderer(session:&UiSession<crate::AttachedRenderer>)->&WgpuRasterizer {session.engine().backend().0.as_deref().unwrap()}

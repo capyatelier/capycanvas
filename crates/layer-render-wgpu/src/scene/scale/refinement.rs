@@ -306,12 +306,14 @@ impl Cache {
         let admitted=self.streaming.units.iter().map(|unit|unit.interest.key.clone()).filter(|unit|expressions.contains(&unit.expression)).collect::<Vec<_>>();
         let mut pass=Pass {started:false,owed,closed:None};
         let flying=admitted.len();
+        let mut gathering=None;
         for (index,cell) in admitted.into_iter().chain(cells).enumerate() {
             let half=halves.contains(&cell.expression);
             let region=cell.plan().bounds;
             if index>=flying && (self.refused(r,region) || half && pivot.is_none()) {continue;}
-            if index>=flying && !half && self.awaits_pair(region) {continue;}
+            if index>=flying && !half && !class(region).demanded() && self.awaits_pair(region) {continue;}
             let allowance=if !owed && self.cell_allowance(r,region)==Allowance::Spent || half && pivot!=Some(Allowance::Fresh) {Allowance::Spent}else {Allowance::Fresh};
+            if let Some(wait)=&gathering {exact.blocks.push((cell,Some(crate::frame_demand::UnitWait::clone(wait))));continue;}
             if index>=flying && let Some(closed)=pass.closed.as_ref().filter(|closed|closed.applies(class(region),allowance)) {
                 match self.flight(region,closed) {
                     Outcome::Waiting(input)=>exact.blocks.push((cell.clone(),Some(input))),
@@ -334,10 +336,11 @@ impl Cache {
                         outcomes.insert(cell.clone(),(pending,waiting.clone()));
                     },
                     Outcome::Refused(region,refusal)=>exact.refuse(region,refusal,allowance,half),
-                    Outcome::Skipped=>{},
+                    Outcome::Skipped=>if class(region).demanded() {exact.refuse(region,outgrown(r,class(region)),allowance,half);},
                 }
             }
             for page in pinned {page.track(encoder);}
+            gathering=waiting.clone().filter(|_|scene.gathers_whole_input(packet.scene));
             if waiting.is_some() {exact.blocks.push((cell,waiting));}
             else if !pending && let Some(allowance)=pivot.filter(|_|exact.pivot.refusal.is_none()) {
                 let requests=self.pivot_requests(scene,r,packet,region);
@@ -379,6 +382,10 @@ impl Cache {
         Ok(prepared)
     }
 
+    pub(crate) fn draws_next(&self,r:&WgpuRasterizer)->bool {
+        use crate::frame_demand::{Input,Outstanding::Blocked};
+        self.outstanding(r).is_some_and(|demand|demand!=Blocked(Input::Residency))
+    }
     #[expect(clippy::too_many_arguments, reason = "An exact unit shares the frame's scene, encoding and budget with its cell")]
     fn exact_unit(
         &mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>,
@@ -425,7 +432,9 @@ impl Cache {
         let window=scene.cached_capture_window(packet.scene,region);
         let plan=key.plan();
         let destination=Image {texture:r.empty_texture.clone(),view:r.empty_view.clone(),plan};
-        let prepared=r.ensure_exact_preview(packet.scene,encoder).and_then(|()|scene.prepare_region(r,packet,(region,window),PixelRect::EMPTY,false,encoder))
+        let drawn=self.drawn(r,packet,&key.expression,window,true)?;
+        let drawn_before=scene.images.input_updates;
+        let prepared=r.ensure_exact_preview(packet.scene,encoder).and_then(|()|{scene.begin_frame();scene.prepare_drawn_region(r,packet,(region,window),drawn,encoder)})
             .and_then(|()|scene.declare_capture(r,packet,&destination,&[region],scene::Output::Display,None,None));
         let inputs=match prepared {
             Ok(inputs)=>inputs,
@@ -433,8 +442,9 @@ impl Cache {
             Err(GpuRasterError::SourceWorkingSetExceeded)=>return Ok(Outcome::Skipped),
             Err(error)=>return Err(error),
         };
+        let filtered=if scene.images.input_updates==drawn_before {region}else {window.in_frame(packet.document_extent)};
         let folds=halves.as_ref().map_or(0,|halves|halves.iter().flatten().count() as u64+1);
-        let work=region.area().saturating_mul((inputs.reads()+folds).max(1)).saturating_add(window.area().saturating_mul(passes));
+        let work=region.area().saturating_mul((inputs.reads()+folds).max(1)).saturating_add(filtered.area().saturating_mul(passes));
         let scratch=self.graph.root.as_ref().unwrap().cost().1 as usize+1;
         let interest=Self::exact_interest(key.clone(),region);
         if bounded && self.full(r,budget,work) {

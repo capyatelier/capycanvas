@@ -2238,7 +2238,7 @@ impl Scene {
         let sampled = scene.order().iter().any(|owner| scene.object_layer(*owner).is_some());
         Self::capture_bound(scene, output, false).saturating_add(if sampled { objects::INLINE_SAMPLING_BYTES } else { 0 })
     }
-    fn capture_bound(scene: SceneView<'_>, output: PixelRect, object_pages: bool) -> u64 {
+    pub(super) fn capture_bound(scene: SceneView<'_>, output: PixelRect, object_pages: bool) -> u64 {
         if matches!(scene.scope(),Some(layer_core::SceneScope::Raw(_))) {return 0;}
         let window=DocRect::from(output);
         let raw = match scene.scope() { Some(layer_core::SceneScope::RawObjects(owner)) => Some(*owner), _ => None };
@@ -2344,9 +2344,22 @@ impl Scene {
         &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, (output, window): (PixelRect, DocRect),
         dirty: PixelRect, raw: bool, encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<(), GpuRasterError> {
+        if self.placement_display || self.images.content.is_some() { self.reset_images(None); }
+        self.update_region(r, packet, (output, window), dirty, raw, encoder)
+    }
+    fn prepare_drawn_region(
+        &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, (output, window): (PixelRect, DocRect),
+        drawn: Option<images::Drawn>, encoder: &mut crate::submission::CommandEncoder,
+    ) -> Result<(), GpuRasterError> {
+        if images::has_images(packet.scene) && !self.images.hold(drawn.as_ref()) { self.reset_images(drawn); }
+        self.update_region(r, packet, (output, window), PixelRect::EMPTY, false, encoder)
+    }
+    fn update_region(
+        &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, (output, window): (PixelRect, DocRect),
+        dirty: PixelRect, raw: bool, encoder: &mut crate::submission::CommandEncoder,
+    ) -> Result<(), GpuRasterError> {
         let write = self.begin_write(r,encoder)?;
         self.object_spatial.prepare(packet.scene);
-        if self.placement_display { self.retire_images(|scene| scene.images = images::ImageStages::charged(&scene.tiers.gpu, &scene.tiers.ram)); }
         self.placement_display = false;
         if let Some(mut transforms) = r.transforms.take() {
             let result = transforms.materialize_region(r, encoder, packet.scene, window);
@@ -2361,7 +2374,7 @@ impl Scene {
         if let Some((_,queue))=&mut r.moving_decode {queue.prioritize(packet.view,output);}
         self.effects.retain(packet.scene);
         let result = if raw {
-            self.retire_images(|scene|scene.images=images::ImageStages::charged(&scene.tiers.gpu,&scene.tiers.ram));
+            self.reset_images(None);
             Ok(())
         } else { self.update_images(r, packet, dirty, encoder).map(|_|()) };
         self.stop_before = None;
@@ -2747,7 +2760,7 @@ impl Scene {
                 && cache.render_preview(self, r, packet, &mut scale::Encoding { encoder, commands: &mut commands, retained:0, budget })? {
                 return Ok(PixelRect::full(packet.document_extent));
             }
-                self.retire_images(|scene| scene.images.release_window_pixels());
+                if self.images.content.is_none() { self.reset_images(None); }
                 self.image_window = None; self.image_output = None;
                 if cache.plan.level > 0 && !scale::bounded(packet.scene) {
                     self.clear_material_pages();

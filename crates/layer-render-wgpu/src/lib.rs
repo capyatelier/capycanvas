@@ -6258,6 +6258,9 @@ impl WgpuRasterizer {
             refined = !changed.is_empty();
             publications[1] = changed;
         }
+        if self.scene.as_ref().is_some_and(|scene| scene.holds_drawn_images()) && !self.scale_display.as_ref().is_some_and(|cache| cache.draws_next(self)) {
+            self.scene.as_mut().unwrap().reset_images(None);
+        }
         if self.transform_preview.is_none() && !reset && packet.dabs.is_empty()
             && packet.dab_batches.is_empty() && packet.restore_rasters.is_empty()
             && !self.moving_pixels.is_empty()

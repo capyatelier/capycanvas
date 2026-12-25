@@ -883,17 +883,16 @@ fn idle_display_reuses_global_effect_dependencies_until_the_next_edit() {
     for opacity in [0.7, 0.4] {
         occurrence_mut(&mut doc,1).opacity = opacity;
         let frame = packet(doc.scene(), extent);
+        let earlier = r.scene.as_ref().map_or(0, |scene| scene.image_pass_pixels());
         submit_published(&mut r, frame); submit_published(&mut exact, frame);
         let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
-        while r.scene.as_ref().unwrap().image_pass_pixels()==0 {
+        while r.scene.as_ref().unwrap().image_pass_pixels()==earlier {
             crate::test_support::submit_ready(&mut r, FramePacket { composite_all: false, ..frame }).unwrap();
             r.wait_idle().unwrap();
             assert!(std::time::Instant::now()<deadline,"global effect work must start");
         }
-        let work = r.scene.as_ref().unwrap().image_pass_pixels();
-        assert!(work > 0);
         assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
-        assert_eq!(r.scene.as_ref().unwrap().image_pass_pixels(), u64::from(extent[0]) * u64::from(extent[1]), "unchanged global dependencies execute once across all requested pages");
+        assert_eq!(r.scene.as_ref().unwrap().image_pass_pixels() - earlier, u64::from(extent[0]) * u64::from(extent[1]), "unchanged global dependencies execute once across all requested pages");
         let work = r.scene.as_ref().unwrap().image_pass_pixels();
         crate::test_support::submit_ready(&mut r, FramePacket { composite_all: false, ..frame }).unwrap();
         assert_eq!(r.scene.as_ref().unwrap().image_pass_pixels(), work, "unchanged global dependencies execute once");
