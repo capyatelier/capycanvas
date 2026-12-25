@@ -35,6 +35,7 @@ pub use taper::can_taper;
 pub(crate) use taper::{landing_preview, tapers, HeldStroke, Release};
 use taper::{ContactRecord, TaperPlan, Transfer};
 
+const WEAKEST_CONTACT_LIFT: f32 = 0.25;
 const SPEED_FILTER_SECONDS: f32 = 0.015;
 const BARREL_TWIST_RESPONSE_SECONDS: f32 = 0.025;
 const HOVER_NOISE_RADIUS_PX: f32 = 3.5;
@@ -2316,6 +2317,10 @@ impl DabGenerator {
             * (-brush.wet_mix.charge_depletion * point.stroke_distance / scaled_diameter).exp();
         let one_sided = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
         let one_sided_stamp = one_sided && brush.is_stamp();
+        let grain_eligibility = brush.grain.as_ref().map(|grain| layer_core::StampGrainEligibility::resolve(
+            brush.supports_native_stamp_grain(), Some(grain), true, false, brush.rendering.accumulation, false,
+        ));
+        let contact_grain = !one_sided && grain_eligibility.is_some_and(|eg| eg.contact);
         let (strength, grad_tilt, grain_tilt, bleed) =
             if one_sided {
                 use layer_core::TiltGateChannel as Tc;
@@ -2367,7 +2372,8 @@ impl DabGenerator {
                     (1.0 - point.stroke_distance / (brush.path.falloff_distance * diameter).max(0.01)).clamp(0.0, 1.0)
                 } else { 1.0 };
                 values.opacity = (values.opacity * falloff).clamp(0.0, 1.0);
-                (brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0), tilt, 0.0, None)
+                let applied = if contact_grain { f32::from(brush.flow > 0.0) } else { brush.flow };
+                (applied * finite_or(values.flow, 1.).clamp(0.0, 1.0), tilt, 0.0, None)
             };
         let shaped_pressure = transfer
             .map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |p| p));
@@ -2434,14 +2440,12 @@ impl DabGenerator {
             dab.material = [0.0, breakup, breakup, 0.0];
             dab.contact[1] = 0.0;
         }
-        let grain_frame = brush.grain.as_ref().and_then(|grain| {
-            let eg = layer_core::StampGrainEligibility::resolve(
-                brush.supports_native_stamp_grain(), Some(grain), true, false, brush.rendering.accumulation, false,
-            );
+        let grain_frame = brush.grain.as_ref().zip(grain_eligibility).and_then(|(grain, eg)| {
             (eg.follows_stroke() || eg.contact).then(|| {
                 let p = point.point.pressure.clamp(0.0, 1.0);
                 let w = finite_or(values.grain_texture_width, grain.texture_width).clamp(0.05, 16.0);
                 let fill = finite_or(values.grain_fill_gaps, grain.contact_fill).clamp(0.0, 4.0);
+                let strength = if contact_grain { brush.flow.clamp(0.0, 1.0) } else { 1.0 };
                 let raw_load = (grain.contact_gain * p).min(1.0) * fill;
                 let load_cap = if eg.paper_tooth {
                     let pt = grain.paper_tooth.clamp(0.0, 1.0).min(grain.contact_contrast);
@@ -2449,11 +2453,12 @@ impl DabGenerator {
                 } else {
                     grain.contact_contrast
                 };
+                let full_load = if grain.gaps_stay_empty { raw_load.min(load_cap) } else { raw_load }.max(0.0);
                 EvaluatedGrain {
                     follows_stroke: eg.follows_stroke(), contact: eg.contact,
                     moving_contact: eg.placement == layer_core::ResolvedGrainPlacement::Moving,
                     path_direction, stroke_width: (diameter * w * grain.spread_scale(p)).max(0.01),
-                    load: if grain.gaps_stay_empty { raw_load.min(load_cap) } else { raw_load }.max(0.0),
+                    load: strength * full_load - (1.0 - strength) * WEAKEST_CONTACT_LIFT * full_load.min(grain.contact_contrast),
                     interior_streaks: finite_or(values.grain_interior_streaks, grain.interior_streaks).clamp(0.0, 1.0),
                     edge_softness: finite_or(values.grain_edge_softness, grain.edge_softness).clamp(0.005, 1.0),
                 }
@@ -4914,6 +4919,27 @@ mod tests {
         }
         generator.finish(brush, &mut dabs);
         dabs
+    }
+
+    #[test]
+    fn contact_strength_sets_the_paint_that_reaches_the_texture() {
+        use layer_core::DefaultBrushPreset as P;
+        for preset in [P::Sumi, P::FlyingWhite, P::HogFlat, P::GouacheFlat, P::AcrylicRound, P::PaperTowel] {
+            let mut brush = layer_core::default_brush(preset);
+            let contrast = brush.grain.as_ref().unwrap().contact_contrast;
+            brush.flow = 1.;
+            let full = straight_stroke(&brush, |_| 0.6);
+            brush.flow = 0.25;
+            let light = straight_stroke(&brush, |_| 0.6);
+            assert_eq!(full.len(), light.len(), "{preset:?}");
+            for (full, light) in full.iter().zip(&light) {
+                assert_eq!((light.center, light.radii, light.flow), (full.center, full.radii, full.flow), "{preset:?}");
+                let lifted = 0.25 * full.material[0] - 0.75 * WEAKEST_CONTACT_LIFT * full.material[0].min(contrast);
+                assert!((light.material[0] - lifted).abs() < 1e-5, "{preset:?}: {}, not {lifted}", light.material[0]);
+            }
+            brush.flow = 0.;
+            assert!(straight_stroke(&brush, |_| 0.6).iter().all(|dab| dab.flow == 0.), "{preset:?} paints at no strength");
+        }
     }
 
     #[test]

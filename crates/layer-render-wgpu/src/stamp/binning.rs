@@ -525,7 +525,7 @@ pub(crate) fn pack_dab_grain_frame(
     relief: f32,
     for_swatch: bool,
 ) -> (f32, [f32; 4], [f32; 2], f32, f32, f32) {
-    let gd = if is_contact { dab.material[0].max(0.0) } else { (dab.material[0] * relief).clamp(0.0, 1.0) };
+    let gd = if is_contact { dab.material[0] } else { (dab.material[0] * relief).clamp(0.0, 1.0) };
     let (xf, off, lod) = match placement {
         layer_core::ResolvedGrainPlacement::FollowsStroke => {
             dab_stroke_grain_xform(style, dab, grain_tile, grain_axes, grain_extent, stroke_scale, step)
