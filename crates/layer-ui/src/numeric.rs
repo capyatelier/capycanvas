@@ -288,7 +288,7 @@ impl NumericControl {
         }
     }
     /// View zoom in percent; the slider travels evenly through each doubling.
-    pub fn zoom() -> Self {
+    pub fn zoom(max: f32) -> Self {
         Self {
             kind: NumericKind::Slider,
             mapping: NumericMapping::Log,
@@ -296,7 +296,7 @@ impl NumericControl {
             unit: "%".into(),
             slider_snap: NumericSliderSnap::Percent,
             resolution: 0.0001,
-            ..Self::number(f64::from(crate::MIN_ZOOM), f64::from(crate::MAX_ZOOM), 0.1, 0)
+            ..Self::number(f64::from(crate::MIN_ZOOM), f64::from(max), 0.1, 0)
         }
     }
     pub fn rotation() -> Self {

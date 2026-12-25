@@ -1890,6 +1890,7 @@ impl Placed {
             clip: layer_core::Affine([scale, 0., 0., scale, -(target.doc_bounds.min[0] as f32), -(target.doc_bounds.min[1] as f32)]), extent: [output.bounds.width(), output.bounds.height()], texels,
             display: pixel_transform::DisplayLevel { side: display_mips::doc_align(output.level), opacity: self.opacity, extent: output.extent, backdrop: self.backdrop, encode: self.encode, tone: 0 },
             target, source: self.plan, origins: [[0; 2]; 2], max_lod: 0, outside: self.outside, keep_source: false, identity: false, mesh_offset: [0.; 2], clamp_edges: self.clamp_edges,
+            pixel_edge: if self.plan.level == 0 { display_mips::pixel_edge(0.75 / display_mips::doc_per_texel(output.level)) } else { 1. },
         })
     }
 }

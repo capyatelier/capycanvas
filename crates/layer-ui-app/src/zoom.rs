@@ -17,8 +17,8 @@ pub enum CameraField { Zoom, Rotation }
 
 impl CameraField {
     const ALL: [Self; 2] = [Self::Zoom, Self::Rotation];
-    fn numeric(self) -> NumericControl {
-        match self { Self::Zoom => NumericControl::zoom(), Self::Rotation => NumericControl::rotation() }
+    fn numeric(self, snap: &UiSnapshot) -> NumericControl {
+        match self { Self::Zoom => NumericControl::zoom(snap.max_zoom), Self::Rotation => NumericControl::rotation() }
     }
     fn value(self, camera: &Camera) -> f32 {
         match self { Self::Zoom => camera.zoom, Self::Rotation => camera.rotation }
@@ -95,7 +95,7 @@ impl ZoomPopoverState {
         if !down && self.sliders.is_dragging() { return self.sliders.handle_pointer(ev, None, seq, resolve, message); }
         match part? {
             WorkspacePart::ZoomField(field) if down => {
-                let numeric = field.numeric();
+                let numeric = field.numeric(snap);
                 let hit = SliderHit { id: &field, track: rect?, vertical: false, value: field.value(&snap.camera), meta: &numeric };
                 self.sliders.handle_pointer(ev, Some(hit), seq, resolve, message)
             }
@@ -128,7 +128,7 @@ impl ZoomPopoverState {
     pub(crate) fn handle_key(&mut self, key: &ctk::KeyPress, part: WorkspacePart, snap: &UiSnapshot, seq: impl FnOnce() -> u64) -> Option<Update<AppIntent>> {
         if !self.is_open() { return None; }
         let WorkspacePart::ZoomField(field) = part else { return None };
-        let policy = layer_ui_kit::components::number_row::NumericControlPolicy(field.numeric());
+        let policy = layer_ui_kit::components::number_row::NumericControlPolicy(field.numeric(snap));
         let next = ctk::step_numeric_key(key, self.value(field, &snap.camera), &policy)?;
         Some(self.sliders.set_value(field, next, Some(seq()), AppIntent::from(field.action(next))))
     }
@@ -202,7 +202,7 @@ pub(crate) fn build(
                     let label = loc.text(match field { CameraField::Zoom => layer_ui::MessageId::MENU_ZOOM, CameraField::Rotation => layer_ui::MessageId::MENU_ROTATION });
                     let (hit, state) = part_hit(out, WorkspacePart::ZoomField(field), rect, &label, Role::Slider, Some(MountedFocus::Numeric));
                     let layout = layer_ui_kit::components::number_row::paint_inline_slider(out, &theme,
-                        layer_ui_kit::components::number_row::InlineSlider { rect, numeric: &field.numeric(), value: zoom.value(field, &snap.camera), state, scale: true },
+                        layer_ui_kit::components::number_row::InlineSlider { rect, numeric: &field.numeric(snap), value: zoom.value(field, &snap.camera), state, scale: true },
                         |ctx, track, fill| ctx.slider_thumb(allocator, PropertyTarget::CameraSlider(field), track, false, fill));
                     out.hit(layout.hit_rect, hit);
                 }

@@ -2675,7 +2675,7 @@ fn analytic_display_resample(transform: layer_core::Projective) {
         let values=crate::scene::resample::Resample::values(crate::scene::resample::Request {moved:&moved,kept:&ImageTransform::default(),
             clip:layer_core::Affine::IDENTITY,extent,texels,
             display:pixel_transform::DisplayLevel {side:1,extent,opacity:0.65,backdrop:[0.1,0.05,0.15,0.5],encode,tone:0},
-            target:plan,source:plan,origins:[[0;2];2],max_lod:0,outside:0.,keep_source:false,identity:false,mesh_offset:[0.;2],clamp_edges:0}).unwrap();
+            target:plan,source:plan,origins:[[0;2];2],max_lod:0,outside:0.,keep_source:false,identity:false,mesh_offset:[0.;2],clamp_edges:0,pixel_edge:1.}).unwrap();
         let uniforms=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:&values,usage:wgpu::BufferUsages::UNIFORM});
         let compute=(transform.0[6..]==[0.,0.,1.]).then(||crate::test_support::page_texture(&r,wgpu::TextureFormat::Rgba32Float));
         let fragment=crate::test_support::page_texture(&r,wgpu::TextureFormat::Rgba32Float);

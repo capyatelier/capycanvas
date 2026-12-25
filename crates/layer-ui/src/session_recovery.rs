@@ -39,7 +39,7 @@ impl SessionCamera {
     }
     pub(super) fn restore(&self, current: &Camera) -> Result<Camera,String> {
         if !self.center.into_iter().chain([self.zoom,self.rotation]).all(f32::is_finite)
-            || !(crate::camera::MIN_ZOOM..=crate::camera::MAX_ZOOM).contains(&self.zoom) {
+            || !crate::camera::ZOOM_RANGE.contains(&self.zoom) {
             return Err("Invalid session camera".into());
         }
         let mut camera=current.clone();

@@ -1944,6 +1944,43 @@ fn vector_layers_render_sharp_past_one_hundred_percent_zoom() {
 }
 
 #[test]
+fn canvas_pixels_become_flat_squares_when_enlarged_with_or_without_vector_layers() {
+    let extent = [64u32, 64u32];
+    let dark = |x: u32, y: u32| (x + y).is_multiple_of(2);
+    for vectors in [false, true] {
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (layer, _) = crate::test_support::add_paint(&mut artwork, "Paint", extent);
+        let layer_core::authored::OccurrenceContent::Paint(paint) = artwork.occurrences.get(layer).unwrap().content else { unreachable!() };
+        let source = layer_core::color::source::rgba8_source(extent, |x, y| if dark(x, y) { [0, 0, 0, 255] } else { [255; 4] });
+        artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new(source.into()));
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        if vectors {
+            let line = VectorObject::from_records(vec![stroke(1, &[[1., 1.], [4., 1.]], 1., [1., 0., 0., 1.])]);
+            let (_, edit) = editor.document().create_vector_layer_edit("Ink", line, None, 0).unwrap();
+            editor.perform(edit).unwrap();
+        }
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        let (texture, target) = create_color_target(&r.device, [256, 256], "enlarged pixels");
+        let mut presenter = crate::test_support::float_presenter(&r);
+        presenter.set_target_retention(crate::TargetRetention::Kept);
+        let mut mixed = |zoom: f32| {
+            let view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [zoom, 0., 0., zoom, 128. - 32. * zoom, 128. - 32. * zoom] };
+            submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            presenter.present(&r, &target, view, [1.; 4]).unwrap();
+            r.wait_idle().unwrap();
+            let shown = float_pixels(&r, &texture);
+            shown.iter().filter(|pixel| (0.02..0.98).contains(&pixel[0])).count() as f32 / shown.len() as f32
+        };
+        assert!(mixed(4.) > 0.6, "vectors {vectors}: 400% stays smooth");
+        for zoom in [16., 32., 128.] {
+            let share = mixed(zoom);
+            assert!(share < 5. / zoom, "vectors {vectors}: {share} of the view is blended at {zoom}x");
+        }
+    }
+}
+
+#[test]
 fn sharp_zoom_bounds_memory_to_visible_area_on_large_canvas() {
     let extent = [4000u32, 3000u32];
     let records = vec![

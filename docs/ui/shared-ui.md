@@ -677,7 +677,10 @@ Parking an idle drawing releases held keys and temporary tools, so returning to
 it cannot retain a shortcut as a repeated press. Drawing-switch commands remain
 available when its renderer is unavailable.
 
-Zoom stays between 1% and 1600%, and at least 64 logical pixels of the canvas stay
+Zoom starts at 1% and ends where 16 canvas pixels fill the shorter side of the work
+area, never below 1600% (`ViewBounds::max_zoom`). A smaller work area keeps the
+zoom on screen. Up to 400% canvas pixels blend smoothly; from there they turn into
+flat squares by 800%. At least 64 logical pixels of the canvas stay
 inside the work area. `Camera::bounded` applies both limits to what is shown. A
 pinch, trackpad gesture or drag keeps its unlimited view in `Navigation.free`, so
 passing a limit and coming back ends where the fingers do; the next gesture starts

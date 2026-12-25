@@ -228,6 +228,7 @@ pub struct UiSnapshot {
     pub launch: crate::LaunchView,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
     pub zoom_menu: Option<Arc<crate::ZoomMenu>>,
+    pub max_zoom: f32,
     pub header_items: Arc<[crate::HeaderItemView]>,
     pub phone_bar: Option<Arc<crate::PhoneBarView>>,
     pub phone_menu: Option<Arc<crate::PhoneMenuView>>,
@@ -614,7 +615,7 @@ impl UiSnapshot {
             recording_button: RecordingButton::default(),
             launch: crate::LaunchView::SETTLED,
             application_menus: Arc::from([]),
-            zoom_menu: None,
+            zoom_menu: None, max_zoom: 0.,
             header_items: Arc::from([]),
             phone_bar: None,
             phone_menu: None,
@@ -875,7 +876,7 @@ impl UiSnapshot {
             recording_button: self.recording_button,
             launch: self.launch,
             application_menus: Arc::clone(&self.application_menus),
-            zoom_menu: self.zoom_menu.clone(),
+            zoom_menu: self.zoom_menu.clone(), max_zoom: self.max_zoom,
             header_items: self.header_items.clone(),
             phone_bar: self.phone_bar.clone(),
             phone_menu: self.phone_menu.clone(),
@@ -1055,6 +1056,7 @@ impl UiSnapshot {
         if next.zoom_menu.is_none() || (mask & (regions::COMMANDS | regions::SETTINGS)) != 0 || locks(&self.camera) != locks(&next.camera) {
             next.zoom_menu = Some(Arc::new(session.zoom_menu()));
         }
+        next.max_zoom = session.view_bounds().max_zoom;
         if self.header_items.is_empty() || ws_changed || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
             next.header_items = session.header_view_with(None).items.into();
             let phone_active = session.phone_layout().is_some();

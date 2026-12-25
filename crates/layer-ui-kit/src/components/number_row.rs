@@ -1192,7 +1192,7 @@ mod tests {
     fn popover_sliders_paint_the_libadwaita_scale_with_an_accent_fill_and_a_shadowed_knob() {
         let theme = CapyTheme::light_default();
         let c = theme.palette;
-        let numeric = NumericControl::zoom();
+        let numeric = NumericControl::zoom(16.);
         let (_, scale) = capture([300., 60.], |ctx| paint_inline_slider(ctx, &theme, InlineSlider { rect: Rect::new(10., 10., 220., 32.), numeric: &numeric, value: 0.5, state: Interaction::default(), scale: true }, |_, _, _| TransformId::ROOT));
         assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if *fill == c.accent.0)));
         assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, shape: ctk_scene::ShapeKind::Circle, rect, .. } if *fill == c.thumb.0 && rect.width == 18.)));

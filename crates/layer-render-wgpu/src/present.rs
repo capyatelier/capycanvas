@@ -2416,7 +2416,7 @@ impl ViewportPresenter {
         data[62] = 0.0;
         data[63] = 0.0;
         data[159] = 0.0;
-        data[164..168].fill(0.0);
+        data[163..168].fill(0.0);
         let bytes = unsafe {
             std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(&data))
         };
@@ -3446,6 +3446,7 @@ impl ViewportPresenter {
         let stand_in_origin = page.as_ref().map_or([0.; 2], |page| page.stand_in_origin());
         data[160..162].copy_from_slice(&stand_in_origin);
         data[162] = f32::from(page.as_ref().is_some_and(|page| page.views(&renderer.empty_view)[1].texture().format() == wgpu::TextureFormat::Rgba16Float));
+        data[163] = crate::display_mips::view_scale(view.document_to_surface).map_or(1., |zoom| crate::display_mips::pixel_edge(zoom as f32));
         let pipeline = self.frame_pipeline(renderer, lit, &data).unwrap_or(pipeline);
         // A fixed f32 array has no padding or uninitialized bytes.
         let bytes = unsafe {

@@ -299,10 +299,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         camera
     }
-    fn view_bounds(&self) -> crate::camera::ViewBounds {
+    pub(crate) fn view_bounds(&self) -> crate::camera::ViewBounds {
+        let document = self.engine.document().composition().size;
         crate::camera::ViewBounds {
-            document: self.engine.document().composition().size,
+            document,
             margin: VISIBLE_CANVAS_MARGIN * self.surface_scale(),
+            max_zoom: self.state.camera.max_zoom(document),
         }
     }
     pub(super) fn keep_canvas_in_view(&mut self) -> bool {
@@ -385,7 +387,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let [_, _, width, height] = camera.view_area();
                     let scale = (width / (position[0] - contact.origin[0]).abs().max(1.))
                         .min(height / (position[1] - contact.origin[1]).abs().max(1.));
-                    camera.zoom = (camera.zoom * scale).clamp(MIN_ZOOM, MAX_ZOOM);
+                    camera.zoom = (camera.zoom * scale).clamp(MIN_ZOOM, self.view_bounds().max_zoom);
                     camera.center_on(point);
                     self.show_camera(camera, center);
                 }
@@ -553,7 +555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 C::FitWidth => camera.fit_document(size, Fit::Width),
                 C::FillView => camera.fit_document(size, Fit::Fill),
                 C::ZoomSelection => if let Some(bounds) = selection {
-                    camera.fit_bounds([bounds.min.x, bounds.min.y, bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y], fit);
+                    camera.fit_bounds(size, [bounds.min.x, bounds.min.y, bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y], fit);
                 },
                 C::ActualPixels => camera.zoom_to(1.)?,
                 C::ResetRotation => camera.rotate_to(0.)?,

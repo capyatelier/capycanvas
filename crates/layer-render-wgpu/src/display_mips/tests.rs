@@ -197,7 +197,9 @@ fn signed_view_levels_and_fine_windows_scale_past_one_hundred_percent() {
         (4.0, -2),
         (8.0, -3),
         (16.0, -4),
-        (32.0, -4),
+        (32.0, -5),
+        (128.0, -7),
+        (256.0, -7),
     ] {
         assert_eq!(view_level_signed(at(zoom), -MAX_FINE_LEVEL, 4), Some(expected), "zoom {zoom}");
     }

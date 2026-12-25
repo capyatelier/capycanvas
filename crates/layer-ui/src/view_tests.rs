@@ -35,8 +35,9 @@ fn actual_pixels_zooms_to_one_on_whole_device_pixels() {
 #[test]
 fn set_zoom_clamps_to_the_camera_limits_and_waits_for_idle() {
     let mut s = session(Platform::Web);
-    s.dispatch(UiAction::SetZoom { zoom: 100.0 }).unwrap();
-    assert_eq!(s.state.camera.zoom, MAX_ZOOM);
+    let max = s.view_bounds().max_zoom;
+    s.dispatch(UiAction::SetZoom { zoom: 10_000.0 }).unwrap();
+    assert_eq!(s.state.camera.zoom, max);
     assert!(!s.command(CommandId::ZoomIn).enabled);
     s.dispatch(UiAction::SetZoom { zoom: 0.0001 }).unwrap();
     assert_eq!(s.state.camera.zoom, MIN_ZOOM);
@@ -99,20 +100,41 @@ fn zoom_menu_groups_zoom_and_rotation_controls() {
     for item in menu.menu.sections.iter().flatten() {
         assert!(s.dispatch(item.action.clone().unwrap()).is_err(), "no zoom item runs under a contact: {item:?}");
     }
-    assert_eq!(serde_json::to_value(NumericControl::zoom()).unwrap()["mapping"], serde_json::json!({"type": "log"}));
+    assert_eq!(serde_json::to_value(NumericControl::zoom(16.)).unwrap()["mapping"], serde_json::json!({"type": "log"}));
+}
+
+#[test]
+fn a_smaller_work_area_keeps_the_zoom_until_the_next_zoom() {
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1600., 1600.], [1600, 1600]).unwrap();
+    s.dispatch(UiAction::SetZoom { zoom: 10_000. }).unwrap();
+    let zoom = s.state.camera.zoom;
+    s.set_viewport([800., 800.], [800, 800]).unwrap();
+    assert_eq!(s.state.camera.zoom, zoom);
+    let at = s.state.camera.view_center();
+    s.gesture(at, [at[0] + 40., at[1]], 1., 0.).unwrap();
+    s.scroll(at, [0., -400.], 1., true, false).unwrap();
+    assert_eq!(s.state.camera.zoom, zoom, "a pan or a zoom in leaves the size alone");
+    assert!(!s.command(CommandId::ZoomIn).enabled);
+    s.gesture(at, at, 0.1, 0.).unwrap();
+    assert!((s.state.camera.zoom - zoom * 0.1).abs() < 0.01);
+    s.dispatch(UiAction::SetZoom { zoom: 10_000. }).unwrap();
+    assert!(s.state.camera.zoom < zoom);
 }
 
 #[test]
 fn zoom_field_types_percent_on_a_logarithmic_track() {
-    let zoom = NumericControl::zoom();
+    let max = 100.;
+    let zoom = NumericControl::zoom(max);
     let typed = |text: &str| zoom.resolve(1.0, NumericOperation::Expression { text: text.into() }).unwrap();
     assert_eq!(typed("200").value, 2.0);
     assert!((typed("33.3 %").value - 0.333).abs() < 1e-9);
-    assert_eq!(typed("5000").value, f64::from(MAX_ZOOM));
+    assert_eq!(typed("5000").value, 50.0);
+    assert_eq!(typed("90000").value, f64::from(max));
     assert_eq!(typed("0").value, f64::from(MIN_ZOOM));
     assert_eq!(zoom.resolve(1.0, NumericOperation::Format).unwrap().text, "100 %");
     let halfway = zoom.resolve(1.0, NumericOperation::Position { position: 0.5 }).unwrap().value;
-    let midpoint_percent = ((f64::from(MIN_ZOOM) * f64::from(MAX_ZOOM)).sqrt() * 100.).round();
+    let midpoint_percent = ((f64::from(MIN_ZOOM) * f64::from(max)).sqrt() * 100.).round();
     assert!((halfway * 100. - midpoint_percent).abs() < 1e-9, "{halfway}");
     assert_eq!(typed("33.3 %").text, "33.3 %");
     let doubling = |v: f64| zoom.resolve(v, NumericOperation::Format).unwrap().fill;

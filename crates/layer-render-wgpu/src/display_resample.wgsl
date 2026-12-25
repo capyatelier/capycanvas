@@ -55,6 +55,16 @@ fn mesh_source(owner:vec2<f32>)->vec2<f32> {
 @fragment fn background_color_kept(@builtin(position) position:vec4<f32>)->@location(0) vec4<f32> {
     return resample_color(vec2<u32>(position.xy),true,true,vec2(UNCOVERED),vec2(0.),vec2(0.));
 }
+fn affine_tap(position:vec2<f32>)->vec4<f32> {
+    var q=position;
+    let clamp_mask=u32(resample.encoding.w);
+    if (clamp_mask&1u)!=0u {q.x=max(q.x,.5);}
+    if (clamp_mask&2u)!=0u {q.y=max(q.y,.5);}
+    if (clamp_mask&4u)!=0u {q.x=min(q.x,resample.source_extent.x-.5);}
+    if (clamp_mask&8u)!=0u {q.y=min(q.y,resample.source_extent.y-.5);}
+    if resample.pixel_edge>1. {q=square_pixels(q-.5,resample.pixel_edge)+.5;}
+    return border_sample(moved,linear_sampler,resample.source_extent.xy,resample.options.w,q);
+}
 @compute @workgroup_size(8,8)
 fn resample_affine_area(@builtin(global_invocation_id) id:vec3<u32>) {
     if any(id.xy>=resample.texels.zw) {return;}
@@ -65,20 +75,16 @@ fn resample_affine_area(@builtin(global_invocation_id) id:vec3<u32>) {
     let center=vec2(dot(resample.x.xyz,h),dot(resample.y.xyz,h));
     let dx=vec2(resample.x.x,resample.y.x)*footprint.x;
     let dy=vec2(resample.x.y,resample.y.y)*footprint.y;
-    let taps=vec2<u32>(clamp(floor(vec2(length(dx),length(dy))+.5),vec2(1.),vec2(f32(resample.affine_taps.x))));
+    let taps=vec2<u32>(clamp(floor(vec2(length(dx),length(dy))+.5),vec2(1.),vec2(f32(resample.affine_taps))));
     var color=vec4(0.);
-    if all(taps==vec2(2u)) {
+    if all(taps==vec2(1u)) {
+        color=affine_tap(center);
+    } else if all(taps==vec2(2u)) {
         color=area_sample(moved,linear_sampler,resample.source_extent.xy,resample.options.w,center,dx*.25,dy*.25);
     } else {
-        let clamp_mask=u32(resample.encoding.w);
         for (var y=0u;y<taps.y;y++) {for (var x=0u;x<taps.x;x++) {
             let delta=(vec2<f32>(f32(x),f32(y))+.5)/vec2<f32>(taps)-.5;
-            var sample_q=center+dx*delta.x+dy*delta.y;
-            if (clamp_mask&1u)!=0u {sample_q.x=max(sample_q.x,.5);}
-            if (clamp_mask&2u)!=0u {sample_q.y=max(sample_q.y,.5);}
-            if (clamp_mask&4u)!=0u {sample_q.x=min(sample_q.x,resample.source_extent.x-.5);}
-            if (clamp_mask&8u)!=0u {sample_q.y=min(sample_q.y,resample.source_extent.y-.5);}
-            color+=border_sample(moved,linear_sampler,resample.source_extent.xy,resample.options.w,sample_q);
+            color+=affine_tap(center+dx*delta.x+dy*delta.y);
         }}
         color/=f32(taps.x*taps.y);
     }

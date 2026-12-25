@@ -1217,7 +1217,7 @@ fn zoom_readout_popover_runs_shared_items_fields_and_navigation_until_escape() {
     let at = [field.x + field.width * 0.25, field.y + field.height * 0.5];
     host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 10);
     let dragged = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 11);
-    let expected = layer_ui::NumericControl::zoom().resolve_position(1.0, 0.25) as f32;
+    let expected = layer_ui::NumericControl::zoom(session.state().camera.max_zoom(session.engine().document().composition().size)).resolve_position(1.0, 0.25) as f32;
     let action = dragged.into_ui_actions().find(|a| matches!(a, UiAction::SetZoom { .. })).expect("zoom field release");
     assert!(matches!(action, UiAction::SetZoom { zoom } if (zoom - expected).abs() < 1e-4));
     session.dispatch(action).unwrap();

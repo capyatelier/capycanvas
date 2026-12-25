@@ -551,7 +551,7 @@ paths are derived within the frame's 6 ms
 (`crossing_a_level_shows_the_previous_one_resampled_and_refines_a_few_pages_a_frame`).
 When zooming past 100% on a document with visible vector layers (and no
 native-space effects or active transform preview), display levels extend down to
-`-4` (1600%): only visible 64×64-tile chunks of each path are clip-culled and
+`-7` (12800%): only visible 64×64-tile chunks of each path are clip-culled and
 derived so memory stays bounded to the visible window, upsampled raster layers
 expand by one neighbor pixel with document-edge clamp masks to avoid seams and
 halos, and a windowed finer stand-in bridges zoom transitions

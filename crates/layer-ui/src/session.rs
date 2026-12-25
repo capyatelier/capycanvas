@@ -3569,7 +3569,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .is_some_and(|selection| selection.inverted || !selection.bounds().is_empty()),
             CommandId::PreviousView => self.navigation_idle() && self.navigation.previous.is_some(),
             CommandId::RestoreView => self.navigation_idle() && self.navigation.saved.is_some(),
-            CommandId::ZoomIn => self.navigation_idle() && self.state.camera.zoom < MAX_ZOOM,
+            CommandId::ZoomIn => self.navigation_idle() && self.state.camera.zoom < self.view_bounds().max_zoom,
             CommandId::ZoomOut => self.navigation_idle() && self.state.camera.zoom > MIN_ZOOM,
             CommandId::ColorMixOklab | CommandId::ColorMixLinear | CommandId::ColorMixClassic | CommandId::ColorMixPaint => {
                 tool_settings::color_mixing_available_for(self.state.brush.base, self.engine.configured_brush())
@@ -4841,7 +4841,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.require_navigation_idle()?;
                 self.remember_view();
                 let mut camera = self.state.camera.clone();
-                camera.zoom_to(zoom)?;
+                let max = self.view_bounds().max_zoom;
+                camera.zoom_to(if zoom.is_finite() { zoom.min(max) } else { zoom })?;
                 let center = camera.view_center();
                 self.show_camera(camera, center);
                 (CAMERA, true)
@@ -6476,7 +6477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let anchor = self.zoom_anchor(anchor);
             let current = self.state.camera.zoom;
             let scale = (-delta[1] * 0.0015 * self.state.settings.zoom_speed)
-                .clamp((camera::MIN_ZOOM / current).ln(), (camera::MAX_ZOOM / current).ln()).exp();
+                .clamp((camera::MIN_ZOOM / current).ln(), (self.view_bounds().max_zoom / current).ln()).exp();
             return self.gesture(
                 anchor,
                 anchor,
@@ -19619,7 +19620,7 @@ mod tests {
         assert!(s.scroll(anchor, [0., 0.25], 2., false, false).unwrap().canvas_wake);
         assert_eq!(s.state.camera.translation[1], before.translation[1] - 0.5);
         s.state.camera.zoom_locked = false;
-        for (delta, expected) in [(-f32::MAX, camera::MAX_ZOOM), (f32::MAX, camera::MIN_ZOOM)] {
+        for (delta, expected) in [(-f32::MAX, s.view_bounds().max_zoom), (f32::MAX, camera::MIN_ZOOM)] {
             s.scroll(anchor, [0., delta], 2., true, false).unwrap();
             assert!((s.state.camera.zoom - expected).abs() < 0.00001);
             assert!(s.state.camera.translation.into_iter().all(f32::is_finite));

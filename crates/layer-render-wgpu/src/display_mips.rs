@@ -7,7 +7,7 @@ mod window;
 pub(crate) use window::{Window, WindowPipelines};
 
 pub(super) const MAX_LEVEL: u32 = PAGE_SIZE.ilog2();
-pub(super) const MAX_FINE_LEVEL: i32 = 4;
+pub(super) const MAX_FINE_LEVEL: i32 = 7;
 const MIP_COUNT: u32 = MAX_LEVEL + 1;
 pub(super) const MAX_SIDE: u32 = 512;
 
@@ -32,6 +32,11 @@ pub(crate) fn texel_to_doc(rect: PixelRect, origin: [u32; 2], level: i32, clip: 
     let lo = |v: u32, o: u32| if level >= 0 { o + (v << level) } else { o + (v >> (-level)) };
     let hi = |v: u32, o: u32| if level >= 0 { o + (v << level) } else { o + v.div_ceil(1u32 << (-level)) };
     PixelRect::new(lo(rect.min_x(), origin[0]), lo(rect.min_y(), origin[1]), hi(rect.max_x(), origin[0]), hi(rect.max_y(), origin[1])).intersect(clip)
+}
+
+pub(crate) fn pixel_edge(magnification: f32) -> f32 {
+    let t = ((magnification - 4.) / 4.).clamp(0., 1.);
+    1. + (magnification - 1.) * t * t * (3. - 2. * t)
 }
 
 pub(super) fn view_scale(transform: [f32; 6]) -> Option<f64> {

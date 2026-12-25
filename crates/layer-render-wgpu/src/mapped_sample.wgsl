@@ -4,7 +4,7 @@ struct Resample {
     clip_x:vec4<f32>, clip_y:vec4<f32>, extent:vec4<f32>,
     texels:vec4<u32>, backdrop:vec4<f32>, options:vec4<f32>,
     source_extent:vec2<f32>, moved_origin:vec2<f32>, target_extent:vec2<f32>, kept_origin:vec2<f32>,
-    affine_taps:vec4<u32>,
+    affine_taps:u32, pixel_edge:f32,
     encoding:vec4<f32>,
 }
 fn mapped_source(plane:u32,q:vec2<f32>,lod:f32)->vec4<f32> {

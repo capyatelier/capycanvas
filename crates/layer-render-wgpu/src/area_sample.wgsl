@@ -1,3 +1,7 @@
+fn square_pixels(q:vec2<f32>,edge:f32)->vec2<f32> {
+    let boundary=floor(q)+.5;
+    return boundary+clamp((q-boundary)*edge,vec2(-.5),vec2(.5));
+}
 fn border_tap(image:texture_2d<f32>,extent:vec2<f32>,outside:f32,p:vec2<i32>)->vec4<f32> {
     if any(p<vec2(0)) || any(p>=vec2<i32>(textureDimensions(image))) {return vec4(outside);}
     let covered=clamp(extent-vec2<f32>(p),vec2(0.),vec2(1.));

@@ -2317,7 +2317,7 @@ impl ImageTransformState {
             source: display_mips::Plan::at([extent[0]+inputs.phase[0],extent[1]+inputs.phase[1]],inputs.level as i32),
             origins: [&inputs.image,inputs.kept.as_ref().unwrap_or(&inputs.image)].map(display_mips::Image::origin),
             max_lod: inputs.image.last_level()-inputs.level, outside: 0.,
-            keep_source: next.transform.keep_source, identity: next.transform.is_identity(), mesh_offset, clamp_edges: 0 })
+            keep_source: next.transform.keep_source, identity: next.transform.is_identity(), mesh_offset, clamp_edges: 0, pixel_edge: 1. })
     }
     /// Draw `part` of `drawn`, whose corners lie on texel corners, by
     /// evaluating every layer pixel of every texel from the captured originals,

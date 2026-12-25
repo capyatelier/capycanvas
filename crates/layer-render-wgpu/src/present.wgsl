@@ -98,6 +98,7 @@ fn detail_point(p: vec2<f32>) -> vec4<f32> {
             q=page;
         }
     }
+    if camera.stand_in.w > 1. && scale == 1. { q = square_pixels(q, camera.stand_in.w); }
     return level_sample(moved, moved_level, (q - vec2<f32>(cache.window.xy) + .5) / vec2<f32>(textureDimensions(moved)));
 }
 fn grid_complete()->bool {return cache.written_pages==((cache.window.z-cache.window.x+255u)/256u)*((cache.window.w-cache.window.y+255u)/256u);}

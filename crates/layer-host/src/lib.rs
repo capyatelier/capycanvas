@@ -4246,7 +4246,6 @@ mod tests {
         let actual = menu["sections"][0].as_array().unwrap().iter().find(|item| item["label"] == "Actual Pixels").unwrap();
         app.dispatch(serde_json::from_value(actual["action"].clone()).unwrap()).unwrap();
         assert_eq!(app.session.state().camera.zoom, 1.0);
-        assert_eq!(app.query(json!({"type": "catalog"})).unwrap()["zoom"], json!(layer_ui::NumericControl::zoom()));
         app.take_value().unwrap();
         for action in [layer_ui::UiAction::SetZoomLocked { locked: true }, layer_ui::UiAction::SetRotationLocked { locked: true }] {
             app.dispatch(action).unwrap();

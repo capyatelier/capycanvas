@@ -251,7 +251,7 @@ pub use session::{
 };
 pub use stats::{StatRow, StatsView, stroke_recording_label};
 
-pub use camera::{Camera, Fit, MAX_ZOOM, MIN_ZOOM, TouchGesture, WORK_AREA_FIT_FRACTION};
+pub use camera::{Camera, Fit, MIN_ZOOM, TouchGesture, WORK_AREA_FIT_FRACTION};
 pub use layer_core::PortableId;
 pub use cursor::{BrushOutline, CanvasCursor, CanvasSystemCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
@@ -503,7 +503,6 @@ pub struct UiCatalog {
     pub brush_size: NumericControl,
     pub opacity: NumericControl,
     pub layer_opacity: NumericControl,
-    pub zoom: NumericControl,
     pub rotation: NumericControl,
     pub navigator_commands: &'static [CommandId],
     /// Blend mode labels in code order, for hosts that show a flat list.
@@ -547,7 +546,6 @@ pub fn ui_catalog_localized(localization: &Localizer) -> UiCatalog {
         brush_size: NumericControl::brush_size(),
         opacity: NumericControl::percent(),
         layer_opacity: NumericControl::layer_opacity(),
-        zoom: NumericControl::zoom(),
         rotation: NumericControl::rotation(),
         navigator_commands: &NAVIGATOR_COMMANDS,
         layer_blends: layer_core::LayerBlend::ALL

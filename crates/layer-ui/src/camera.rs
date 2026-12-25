@@ -6,7 +6,9 @@ use layer_render::ViewState;
 use serde::{Deserialize, Serialize};
 
 pub const MIN_ZOOM: f32 = 0.01;
-pub const MAX_ZOOM: f32 = 16.0;
+pub(crate) const ZOOM_RANGE: std::ops::RangeInclusive<f32> = MIN_ZOOM..=4_194_304.0;
+const LEAST_MAX_ZOOM: f32 = 16.0;
+const PIXELS_ACROSS_AT_MAX_ZOOM: u32 = 16;
 pub const WORK_AREA_FIT_FRACTION: f32 = 0.95;
 const ZOOM_OVERTRAVEL: f32 = 1024.0;
 
@@ -17,6 +19,7 @@ pub enum Fit { #[default] WorkArea, Screen, Width, Fill }
 pub(crate) struct ViewBounds {
     pub document: [u32; 2],
     pub margin: f32,
+    pub max_zoom: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,7 +63,7 @@ impl Camera {
     }
 
     pub(crate) fn fit_document(&mut self, document: [u32; 2], fit: Fit) {
-        self.fit_bounds([0., 0., document[0] as f32, document[1] as f32], fit);
+        self.fit_bounds(document, [0., 0., document[0] as f32, document[1] as f32], fit);
     }
 
     pub fn opening(&self, document: [u32; 2], fit: Fit) -> Self {
@@ -68,6 +71,14 @@ impl Camera {
         camera.fit_document(document, fit);
         camera
     }
+
+    fn zoom_limit(&self, [w, h]: [u32; 2]) -> f32 {
+        let [_, _, width, height] = self.view_area();
+        let across = PIXELS_ACROSS_AT_MAX_ZOOM.min(w).min(h).max(1);
+        (width.min(height) / across as f32).min(ZOOM_RANGE.end() / w.max(h).max(1) as f32).max(LEAST_MAX_ZOOM)
+    }
+
+    pub fn max_zoom(&self, document: [u32; 2]) -> f32 { self.zoom_limit(document).max(self.zoom) }
 
     pub(crate) fn view_area(&self) -> [f32; 4] {
         match self.fit {
@@ -104,7 +115,7 @@ impl Camera {
         moment.map(|value| (value / (3. * area)) as f32)
     }
 
-    pub(crate) fn fit_bounds(&mut self, bounds: [f32; 4], fit: Fit) {
+    pub(crate) fn fit_bounds(&mut self, document: [u32; 2], bounds: [f32; 4], fit: Fit) {
         let [left, top, width, height] = self.fit_area(fit);
         let (sin, cos) = self.rotation.sin_cos();
         let [w, h] = [bounds[2].max(1.), bounds[3].max(1.)];
@@ -115,7 +126,7 @@ impl Camera {
             Fit::Fill => x.max(y),
             Fit::WorkArea => x.min(y) * WORK_AREA_FIT_FRACTION,
             Fit::Screen => x.min(y),
-        }.clamp(MIN_ZOOM, MAX_ZOOM);
+        }.clamp(MIN_ZOOM, self.zoom_limit(document));
         self.place([bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5],
             [left + width * 0.5, top + height * 0.5]);
     }
@@ -198,7 +209,7 @@ impl Camera {
         {
             return Err("Invalid camera gesture".into());
         }
-        let zoom = (self.zoom * scale).clamp(MIN_ZOOM / ZOOM_OVERTRAVEL, MAX_ZOOM * ZOOM_OVERTRAVEL);
+        let zoom = (self.zoom * scale).clamp(MIN_ZOOM / ZOOM_OVERTRAVEL, *ZOOM_RANGE.end());
         let scale = zoom / self.zoom;
         let (sin, cos) = rotation.sin_cos();
         let dx = self.translation[0] - from[0];
@@ -223,7 +234,7 @@ impl Camera {
 
     pub(crate) fn bounded(&self, bounds: ViewBounds, anchor: [f32; 2]) -> Self {
         let mut camera = self.clone();
-        camera.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        camera.zoom = self.zoom.clamp(MIN_ZOOM, bounds.max_zoom);
         if camera.zoom != self.zoom {
             let scale = camera.zoom / self.zoom;
             for axis in 0..2 {
@@ -351,7 +362,7 @@ impl Camera {
         }
         let [x, y] = self.view_center();
         let center = self.input_transform().map(layer_core::Point { x, y });
-        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = zoom.clamp(MIN_ZOOM, *ZOOM_RANGE.end());
         let quarters = self.rotation / std::f32::consts::FRAC_PI_2;
         let aligned = (quarters - quarters.round()).abs() < 1e-4;
         if aligned {
@@ -584,13 +595,29 @@ mod tests {
         camera.zoom_to(1.0).unwrap();
         near(before, camera.input_transform().map(Point { x, y }));
         assert!((camera.rotation - 0.3).abs() < 1e-6, "free rotations are kept");
-        camera.zoom_to(100.0).unwrap();
-        assert_eq!(camera.zoom, MAX_ZOOM);
         camera.zoom_to(0.0).unwrap();
         assert_eq!(camera.zoom, MIN_ZOOM);
         let before = camera.clone();
         assert!(camera.zoom_to(f32::NAN).is_err());
         assert_eq!(camera, before);
+    }
+    #[test]
+    fn the_largest_zoom_fills_the_view_with_sixteen_canvas_pixels_on_any_screen() {
+        for (document, viewport, expected) in [
+            ([2000, 3000], [2560, 1440], 90.),
+            ([64, 64], [2560, 1440], 90.),
+            ([8, 200], [2560, 1440], 180.),
+            ([2000, 3000], [1170, 2532], 73.125),
+            ([2000, 3000], [200, 180], 16.),
+            ([65_536, 100], [2560, 1440], 64.),
+        ] {
+            let mut camera = Camera::new(document, viewport);
+            assert_eq!(camera.max_zoom(document), expected, "{document:?} in {viewport:?}");
+            for fit in [Fit::WorkArea, Fit::Screen, Fit::Width, Fit::Fill] {
+                camera.fit_document(document, fit);
+                assert!(camera.zoom <= expected, "{fit:?} {document:?} in {viewport:?}");
+            }
+        }
     }
     #[test]
     fn touch_snapping_preserves_the_midpoint_and_rebases_when_fingers_change() {

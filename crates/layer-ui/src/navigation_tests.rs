@@ -346,7 +346,8 @@ mod navigation_controls {
     #[test]
     fn zoom_commands_that_reach_the_limit_keep_the_nearest_canvas_point_still() {
         for platform in Platform::ALL {
-            for (zoom, command, limit) in [(14., CommandId::ZoomIn, crate::camera::MAX_ZOOM), (0.012, CommandId::ZoomOut, crate::camera::MIN_ZOOM)] {
+            let max = session(platform).view_bounds().max_zoom;
+            for (zoom, command, limit) in [(max * 0.875, CommandId::ZoomIn, max), (0.012, CommandId::ZoomOut, crate::camera::MIN_ZOOM)] {
                 let mut s = session(platform);
                 s.dispatch(UiAction::SetZoom { zoom }).unwrap();
                 for _ in 0..200 { s.scroll([500., 500.], [900., 0.], 1., false, false).unwrap(); }
