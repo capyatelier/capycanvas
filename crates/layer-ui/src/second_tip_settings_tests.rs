@@ -22,7 +22,7 @@ fn second_tip_settings_survive_a_saved_round_trip() {
     let mut tools = crate::tools::ToolMemory::default();
     tools.second_tips.insert(id, leaf_tip());
     let values = [
-        ("second_mode", f32::from(layer_core::SecondTipMode::Height as u8)), ("second_follow", 1.), ("second_size", 0.5),
+        ("second_mode", f32::from(layer_core::SecondTipMode::LinearHeight as u8)), ("second_follow", 1.), ("second_size", 0.5),
         ("second_spacing", 0.4), ("second_count", 3.), ("second_scatter_across", 2.), ("second_scatter_along", 1.),
         ("second_angle", 0.5), ("second_roundness", 0.5), ("second_rotation_jitter", 0.25), ("second_strength", 0.75),
     ];
@@ -33,7 +33,7 @@ fn second_tip_settings_survive_a_saved_round_trip() {
     assert_eq!(restored.tools.second_tips, editing.tools.second_tips);
     let second = restored.tools.brush(id).unwrap().second_tip.unwrap();
     assert_eq!(second.tip, leaf_tip().to_brush_tip());
-    assert_eq!(second.mode, layer_core::SecondTipMode::Height);
+    assert_eq!(second.mode, layer_core::SecondTipMode::LinearHeight);
     assert_eq!(
         (second.follow, second.size, second.spacing, second.count, second.scatter_across, second.scatter_along, second.angle, second.roundness, second.rotation_jitter, second.strength),
         (1., 0.5, 0.4, 3, 2., 1., 0.5, 0.5, 0.25, 0.75),
@@ -62,19 +62,43 @@ fn unreadable_second_tip_values_fall_back_one_field_at_a_time() {
 }
 
 #[test]
+fn a_brush_saved_with_a_retired_second_tip_mode_opens_with_its_second_tip_off() {
+    let (l, id) = (english(), dry_stamp());
+    let own = crate::tools::OWN_BRUSH_FIRST;
+    for mode in [3., 4., 6.] {
+        let settings = serde_json::json!({"second_mode": mode, "second_size": 0.5});
+        let saved = serde_json::json!({"tools": {
+            "overrides": {id.to_string(): settings},
+            "second_tips": {id.to_string(): leaf_tip()},
+            "brushes": {own.to_string(): {"base": id, "name": "Mine", "second_tip": leaf_tip(), "settings": settings}},
+        }});
+        let restored = crate::EditingState::restore(&saved.to_string(), &l);
+        for brush in [id, own] {
+            let brush = restored.tools.brush(brush).unwrap();
+            assert!(brush.active_second_tip().is_none(), "{mode}");
+            assert_eq!(brush.second_tip.map(|second| (second.mode, second.size, second.tip)), Some((layer_core::SecondTipMode::Off, 0.5, leaf_tip().to_brush_tip())), "{mode}");
+        }
+        let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
+            "uid": layer_core::authored::PortableId::random(), "base": format!("builtin:{:?}", crate::tools::preset(id).unwrap()), "name": "Mine", "settings": settings}]});
+        crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+}
+
+#[test]
 fn a_second_tip_mode_that_needs_an_image_borrows_the_tip_image() {
     let (l, id) = (english(), dry_stamp());
     let mut tools = crate::tools::ToolMemory::default();
+    wet(id, &mut tools);
     let second = |tools: &crate::tools::ToolMemory| tools.brush(id).unwrap().second_tip.map(|second| (second.mode, second.tip));
-    let lightness = layer_core::SecondTipMode::Lightness;
+    let color = layer_core::SecondTipMode::Color;
     let borrowed = tools.brush(id).unwrap().tip.assets().first().cloned().unwrap_or_else(|| layer_core::ROUGH_BLOB_TIP_ASSET.into());
-    tools.set_override(id, "second_mode", f32::from(lightness as u8), &l).unwrap();
-    assert_eq!(tools.overrides[&id]["second_mode"], 3.);
-    assert_eq!(second(&tools), Some((lightness, layer_core::BrushTip::Mask(borrowed.clone()))));
+    tools.set_override(id, "second_mode", f32::from(color as u8), &l).unwrap();
+    assert_eq!(tools.overrides[&id]["second_mode"], 5.);
+    assert_eq!(second(&tools), Some((color, layer_core::BrushTip::Mask(borrowed.clone()))));
     tools.second_tips.insert(id, leaf_tip());
-    assert_eq!(second(&tools), Some((lightness, leaf_tip().to_brush_tip())));
+    assert_eq!(second(&tools), Some((color, leaf_tip().to_brush_tip())));
     tools.second_tips.insert(id, crate::SavedBrushTip::Round);
-    assert_eq!(second(&tools), Some((lightness, layer_core::BrushTip::Mask(borrowed))));
+    assert_eq!(second(&tools), Some((color, layer_core::BrushTip::Mask(borrowed))));
     assert!(tools.second_tips.get(&id) == Some(&crate::SavedBrushTip::Round) && tools.validate().is_ok());
 }
 
@@ -217,7 +241,7 @@ fn second_mode_entries(s: &UiSession<Recorder>) -> Option<Vec<(String, bool, boo
 
 fn second_mode_items(s: &UiSession<Recorder>) -> Option<Vec<(String, bool)>> {
     let entries = second_mode_entries(s)?;
-    assert_eq!(entries.len(), 7, "every mode stays listed");
+    assert_eq!(entries.len(), 4, "every mode stays listed");
     Some(entries.into_iter().filter(|(_, _, _, usable)| *usable).map(|(label, selected, _, _)| (label, selected)).collect())
 }
 
@@ -239,7 +263,7 @@ fn set_second(s: &mut UiSession<Recorder>, id: &str, value: f32) {
 
 #[test]
 fn the_second_tip_lists_every_mode_and_offers_only_those_a_brush_can_use() {
-    assert_eq!(offered_second_modes(dry_paint, |_, _| {}).unwrap(), ["Off", "Mask", "Wash", "Tone", "Relief", "Gloss"]);
+    assert_eq!(offered_second_modes(dry_paint, |_, _| {}).unwrap(), ["Off", "Mask", "Wash"]);
     assert_eq!(offered_second_modes(dry_paint, wet).unwrap(), ["Off", "Two colors"]);
     assert_eq!(offered_second_modes(|id, brush| brush.is_stamp() && !crate::tool_settings::paints_color_for(id, brush), |_, _| {}).unwrap(), ["Off", "Mask", "Wash"]);
     assert_eq!(offered_second_modes(|_, brush| !brush.is_stamp(), |_, _| {}), None);
@@ -304,7 +328,8 @@ fn two_colors_on_a_wet_brush_borrow_the_tip_image_and_hide_placement() {
         Some((layer_core::SecondTipMode::Color, layer_core::BrushTip::Mask(primary.as_str().into()))));
     let view = s.state.brush_settings.clone().unwrap();
     assert!(view.row("second_strength").is_some());
-    assert!(["second_size", "second_spacing", "second_scatter_across", "second_angle"].iter().all(|id| view.row(id).is_none()) && view.choice("second_follow").is_none());
+    assert!(["second_size", "second_spacing", "second_scatter_across", "second_scatter_along", "second_angle", "second_count", "second_roundness", "second_rotation_jitter"]
+        .iter().all(|id| view.row(id).is_none()) && view.choice("second_follow").is_none());
     let well = view.second_tip_well.expect("Two colors shows the second tip image");
     assert!(well.shape_options.iter().all(|option| option.shape != crate::BrushTipShape::Round), "a mode that needs an image offers no round tip");
 }
@@ -349,19 +374,19 @@ fn the_second_tip_image_well_edits_and_resets_only_the_second_tip() {
 fn a_mode_its_baseline_saved_without_an_image_borrows_the_tip_image_until_an_override_gives_one() {
     let (l, id) = (english(), dry_stamp());
     let own = crate::tools::OWN_BRUSH_FIRST;
-    let height = f32::from(layer_core::SecondTipMode::Height as u8);
+    let color = f32::from(layer_core::SecondTipMode::Color as u8);
     let restore = |brush: serde_json::Value| crate::EditingState::restore(&serde_json::json!({"tools": {"brushes": {own.to_string(): brush}}}).to_string(), &l).tools;
     let mode = |tools: &crate::tools::ToolMemory| tools.brush(own).unwrap().second_tip.map(|second| second.mode);
-    let mut tools = restore(serde_json::json!({"base": id, "name": "Mine", "settings": {"second_mode": height}}));
+    let mut tools = restore(serde_json::json!({"base": id, "name": "Mine", "settings": {"second_mode": color, "dilution": 0.5}}));
     let brush = tools.brush(own).unwrap();
-    assert_eq!(brush.second_tip.map(|second| (second.mode, second.tip)), Some((layer_core::SecondTipMode::Height, crate::tool_settings::borrowed_second_tip(layer_core::SecondTipMode::Height, &layer_core::BrushTip::AnalyticEllipse, &brush.tip).unwrap())));
+    assert_eq!(brush.second_tip.map(|second| (second.mode, second.tip)), Some((layer_core::SecondTipMode::Color, crate::tool_settings::borrowed_second_tip(layer_core::SecondTipMode::Color, &layer_core::BrushTip::AnalyticEllipse, &brush.tip).unwrap())));
     tools.second_tips.insert(own, leaf_tip());
-    assert_eq!(tools.brush(own).unwrap().second_tip.map(|second| (second.mode, second.tip)), Some((layer_core::SecondTipMode::Height, leaf_tip().to_brush_tip())));
-    let mut tools = restore(serde_json::json!({"base": id, "name": "Mine", "second_tip": {"kind": "round"}}));
+    assert_eq!(tools.brush(own).unwrap().second_tip.map(|second| (second.mode, second.tip)), Some((layer_core::SecondTipMode::Color, leaf_tip().to_brush_tip())));
+    let mut tools = restore(serde_json::json!({"base": id, "name": "Mine", "settings": {"dilution": 0.5}, "second_tip": {"kind": "round"}}));
     tools.second_tips.insert(own, leaf_tip());
-    tools.set_override(own, "second_mode", height, &l).unwrap();
-    assert_eq!(tools.overrides.get(&own).and_then(|values| values.get("second_mode")), Some(&height), "the edit compares against the authored default");
-    assert_eq!(mode(&tools), Some(layer_core::SecondTipMode::Height));
+    tools.set_override(own, "second_mode", color, &l).unwrap();
+    assert_eq!(tools.overrides.get(&own).and_then(|values| values.get("second_mode")), Some(&color), "the edit compares against the authored default");
+    assert_eq!(mode(&tools), Some(layer_core::SecondTipMode::Color));
 }
 
 #[test]
@@ -445,12 +470,12 @@ fn a_mode_the_tool_cannot_paint_loads_nothing_and_keeps_its_saved_value() {
     let (l, id) = (english(), second_tip_preset(stamp_eraser));
     let mut tools = crate::tools::ToolMemory::default();
     tools.second_tips.insert(id, leaf_tip());
-    tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Height as u8), &l).unwrap();
+    tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Color as u8), &l).unwrap();
     tools.set_override(id, "second_strength", 1., &l).unwrap();
     let brush = tools.brush(id).unwrap();
     assert_eq!(brush.second_tip.as_ref().map(|second| second.mode), Some(layer_core::SecondTipMode::Off));
     assert!(crate::tool_settings::painted_second_tip_assets(&brush).is_empty(), "nothing to load, pin or wait for");
-    assert_eq!(tools.overrides[&id]["second_mode"], f32::from(layer_core::SecondTipMode::Height as u8));
+    assert_eq!(tools.overrides[&id]["second_mode"], f32::from(layer_core::SecondTipMode::Color as u8));
     assert_eq!(offered_second_modes(stamp_eraser, wet).unwrap(), ["Off"], "Two colors needs a painting tool");
     assert_eq!(offered_second_modes(stamp_eraser, |_, _| {}).unwrap(), ["Off", "Mask", "Wash"]);
 }
@@ -461,7 +486,7 @@ fn a_layer_mask_offers_only_off_and_shows_the_saved_mode_as_off() {
         tools.second_tips.insert(id, leaf_tip());
         tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Multiply as u8), &english()).unwrap();
     });
-    assert_eq!(second_mode_items(&s).unwrap(), [("Off".into(), false), ("Mask".into(), true), ("Wash".into(), false), ("Tone".into(), false), ("Relief".into(), false), ("Gloss".into(), false)]);
+    assert_eq!(second_mode_items(&s).unwrap(), [("Off".into(), false), ("Mask".into(), true), ("Wash".into(), false)]);
     layer(&mut s, crate::LayerAction::AddMask { id: 1, replace: false });
     layer(&mut s, crate::LayerAction::Select { id: 1, mask: true });
     assert_eq!(second_mode_items(&s).unwrap(), [("Off".to_string(), true)]);
@@ -561,52 +586,55 @@ fn the_eraser_end_paints_while_an_image_only_the_pen_tip_uses_loads_or_fails() {
     let mut s = session(Platform::Gtk);
     s.frame(1, 1).unwrap();
     let id = second_tip_preset(dry_paint);
-    let relief = "ab".repeat(32);
+    let color = "ab".repeat(32);
     s.try_mutate_session(|m| {
-        m.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&relief) });
-        m.tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Height as u8), m.localization)
+        m.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&color) });
+        wet(id, m.tools);
+        m.tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Color as u8), m.localization)
     }).unwrap();
     s.dispatch(UiAction::SelectBrush { id }).unwrap();
-    let request = tip_request(&s, &relief).unwrap();
+    let request = tip_request(&s, &color).unwrap();
     second_tip_stroke(&mut s, 1, Eraser);
     frames(&mut s, 2);
-    assert_eq!(s.engine.metrics().committed_strokes, 1, "the eraser end paints while Relief loads");
+    assert_eq!(s.engine.metrics().committed_strokes, 1, "the eraser end paints while the color image loads");
     s.pen(event(&s, 10, PenPhase::Down, 0.5));
-    assert!(s.holding_input(), "the pen tip waits for Relief");
+    assert!(s.holding_input(), "the pen tip waits for the color image");
     s.pen(event(&s, 11, PenPhase::Up, 0.5));
     s.dispatch(UiAction::CompleteRequest { id: request, error: Some("missing".into()) }).unwrap();
     frames(&mut s, 30);
     assert!(!s.holding_input() && s.engine.metrics().committed_strokes == 1, "the waiting pen tip is let go");
     second_tip_stroke(&mut s, 20, Eraser);
     frames(&mut s, 60);
-    assert_eq!(s.engine.metrics().committed_strokes, 2, "the eraser end paints after Relief fails");
+    assert_eq!(s.engine.metrics().committed_strokes, 2, "the eraser end paints after the color image fails");
     s.discarded_contacts.clear();
     second_tip_stroke(&mut s, 30, Pen);
     frames(&mut s, 90);
-    assert_eq!(s.engine.metrics().committed_strokes, 2, "the pen tip still needs Relief");
+    assert_eq!(s.engine.metrics().committed_strokes, 2, "the pen tip still needs the color image");
     let (_, custom) = missing_second_image(&mut s);
+    s.try_mutate_session(|m| m.tools.set_override(id, "dilution", 0., m.localization)).unwrap();
     s.dispatch(UiAction::SelectBrush { id }).unwrap();
     assert!(tip_request(&s, &custom).is_some());
     s.pen(layer_engine::PenEvent { tool: Eraser, ..event(&s, 40, PenPhase::Down, 0.5) });
     assert!(s.holding_input(), "an eraser with Mask waits for its image");
 }
 
-fn relief_pixels() -> (String, std::sync::Arc<[u8]>) {
+fn color_pixels() -> (String, std::sync::Arc<[u8]>) {
     let pixels: std::sync::Arc<[u8]> = vec![190u8; 16 * 16].into();
     (layer_core::tip_masks::tip_identity(16, 16, &pixels), pixels)
 }
 
-fn missing_relief() -> (UiSession<Recorder>, u32) {
+fn missing_color() -> (UiSession<Recorder>, u32) {
     let mut s = session(Platform::Gtk);
     s.frame(1, 1).unwrap();
     let id = second_tip_preset(dry_paint);
-    let (relief, _) = relief_pixels();
+    let (color, _) = color_pixels();
     s.try_mutate_session(|m| {
-        m.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&relief) });
-        m.tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Height as u8), m.localization)
+        m.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&color) });
+        wet(id, m.tools);
+        m.tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Color as u8), m.localization)
     }).unwrap();
     s.dispatch(UiAction::SelectBrush { id }).unwrap();
-    let request = tip_request(&s, &relief).unwrap();
+    let request = tip_request(&s, &color).unwrap();
     (s, request)
 }
 
@@ -618,7 +646,7 @@ fn last_stroke_erased(s: &UiSession<Recorder>) -> bool {
 fn a_press_cancelled_while_its_brush_images_load_stays_cancelled_behind_a_held_eraser() {
     let transparent = UiAction::Color { action: crate::ColorAction::ToggleTransparent };
     for (start_transparent, queued_toggle) in [(false, false), (false, true), (true, true)] {
-        let (mut s, _) = missing_relief();
+        let (mut s, _) = missing_color();
         if start_transparent { s.dispatch(transparent.clone()).unwrap(); }
         s.engine.backend_mut().painting_unready = true;
         second_tip_stroke(&mut s, 1, layer_engine::ToolKind::Eraser);
@@ -626,8 +654,8 @@ fn a_press_cancelled_while_its_brush_images_load_stays_cancelled_behind_a_held_e
         for (sequence, phase, x) in [(10, PenPhase::Down, 0.5), (11, PenPhase::Move, 0.6), (12, PenPhase::Cancel, 0.6)] {
             s.pen(event(&s, sequence, phase, x));
         }
-        let (relief, pixels) = relief_pixels();
-        s.tip_loaded(&relief, 16, 16, pixels).unwrap();
+        let (color, pixels) = color_pixels();
+        s.tip_loaded(&color, 16, 16, pixels).unwrap();
         s.engine.backend_mut().painting_unready = false;
         frames(&mut s, 2);
         assert!(!s.holding_input());
@@ -635,7 +663,7 @@ fn a_press_cancelled_while_its_brush_images_load_stays_cancelled_behind_a_held_e
             "only the eraser commits (transparent at start {start_transparent}, toggle queued {queued_toggle})");
     }
 
-    let (mut s, _) = missing_relief();
+    let (mut s, _) = missing_color();
     let eraser = |s: &UiSession<Recorder>, sequence, phase| layer_engine::PenEvent { tool: layer_engine::ToolKind::Eraser, ..event(s, sequence, phase, 0.5) };
     s.pen(eraser(&s, 1, PenPhase::Down));
     s.pen(eraser(&s, 2, PenPhase::Move));
@@ -646,8 +674,8 @@ fn a_press_cancelled_while_its_brush_images_load_stays_cancelled_behind_a_held_e
         s.pen(event(&s, sequence, phase, x));
     }
     frames(&mut s, 7);
-    let (relief, pixels) = relief_pixels();
-    s.tip_loaded(&relief, 16, 16, pixels).unwrap();
+    let (color, pixels) = color_pixels();
+    s.tip_loaded(&color, 16, 16, pixels).unwrap();
     frames(&mut s, 27);
     assert!(s.engine.metrics().committed_strokes == 1 && last_stroke_erased(&s), "a pen cancelled while the eraser before it finishes stays cancelled");
 }
@@ -655,7 +683,7 @@ fn a_press_cancelled_while_its_brush_images_load_stays_cancelled_behind_a_held_e
 #[test]
 fn a_failed_or_late_image_lets_go_of_the_waiting_pen_and_keeps_the_eraser_behind_it() {
     let transparent = UiAction::Color { action: crate::ColorAction::ToggleTransparent };
-    let (mut s, request) = missing_relief();
+    let (mut s, request) = missing_color();
     s.pen(event(&s, 1, PenPhase::Down, 0.5));
     s.pen(event(&s, 2, PenPhase::Up, 0.5));
     s.dispatch(transparent.clone()).unwrap();
@@ -665,7 +693,7 @@ fn a_failed_or_late_image_lets_go_of_the_waiting_pen_and_keeps_the_eraser_behind
     assert!(!s.holding_input() && s.state.colors.transparent());
     assert!(s.engine.metrics().committed_strokes == 1 && last_stroke_erased(&s), "the transparent stroke behind the failed pen erases");
 
-    let (mut s, _) = missing_relief();
+    let (mut s, _) = missing_color();
     s.engine.backend_mut().painting_unready = true;
     second_tip_stroke(&mut s, 1, layer_engine::ToolKind::Eraser);
     s.dispatch(transparent).unwrap();
@@ -676,10 +704,10 @@ fn a_failed_or_late_image_lets_go_of_the_waiting_pen_and_keeps_the_eraser_behind
     s.engine.backend_mut().painting_unready = false;
     frames(&mut s, 101);
     assert!(!s.holding_input());
-    assert!(s.engine.metrics().committed_strokes == 2 && last_stroke_erased(&s), "neither stroke needs Relief");
+    assert!(s.engine.metrics().committed_strokes == 2 && last_stroke_erased(&s), "neither stroke needs the color image");
 
     for timeout in [false, true] {
-        let (mut s, request) = missing_relief();
+        let (mut s, request) = missing_color();
         s.pen(event(&s, 1, PenPhase::Down, 0.5));
         s.pen(event(&s, 2, PenPhase::Up, 0.5));
         second_tip_stroke(&mut s, 3, layer_engine::ToolKind::Eraser);
@@ -728,10 +756,11 @@ fn a_drawing_tab_round_trip_keeps_the_second_tip_for_the_layer_it_returns_to() {
 }
 
 #[test]
-fn a_quick_return_from_transparent_paint_paints_the_next_stroke_with_its_tone() {
+fn a_quick_return_from_transparent_paint_paints_the_next_stroke_with_its_second_color() {
     let mut s = open_second_tip_editor(dry_paint, |id, tools| {
         tools.second_tips.insert(id, leaf_tip());
-        tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Lightness as u8), &english()).unwrap();
+        wet(id, tools);
+        tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Color as u8), &english()).unwrap();
     });
     frames(&mut s, 1);
     let transparent = UiAction::Color { action: crate::ColorAction::ToggleTransparent };
@@ -747,7 +776,7 @@ fn a_quick_return_from_transparent_paint_paints_the_next_stroke_with_its_tone() 
     }
     frames(&mut s, 40);
     assert_eq!(s.engine.metrics().committed_strokes, 2);
-    assert_eq!(painted_second_tip(&s), Some(layer_core::SecondTipMode::Lightness));
+    assert_eq!(painted_second_tip(&s), Some(layer_core::SecondTipMode::Color));
 }
 
 #[test]
@@ -771,17 +800,14 @@ fn a_saved_mask_mode_survives_a_trip_through_a_layer_mask() {
 fn the_brush_preview_on_a_layer_mask_leaves_out_the_second_tip() {
     let mut s = open_second_tip_editor(dry_paint, |id, tools| {
         tools.second_tips.insert(id, leaf_tip());
-        tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Lightness as u8), &english()).unwrap();
+        tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Multiply as u8), &english()).unwrap();
     });
     let second = |s: &UiSession<Recorder>| s.stamp_request().unwrap().0.style.second_tip.map(|second| second.mode);
-    let in_color = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().pad_in_color;
-    assert_eq!(second(&s), Some(layer_core::SecondTipMode::Lightness));
-    assert!(in_color(&s), "Tone previews in its own colours");
+    assert_eq!(second(&s), Some(layer_core::SecondTipMode::Multiply));
     let paint_key = s.preview_key();
     layer(&mut s, crate::LayerAction::AddMask { id: 1, replace: false });
     layer(&mut s, crate::LayerAction::Select { id: 1, mask: true });
     assert_eq!(second(&s), None);
-    assert!(!s.preview_key().1.previews_in_color() && !in_color(&s), "the mask previews in the theme's ink");
     assert!(s.preview_key() != paint_key, "the preview is drawn again for the mask");
 }
 
@@ -809,8 +835,8 @@ fn resetting_a_second_tip_choice_after_a_type_change_returns_to_the_type_default
 fn an_untouched_brush_with_a_saved_mode_and_no_image_shows_no_change_and_stores_no_image() {
     let (l, id) = (english(), dry_stamp());
     let own = crate::tools::OWN_BRUSH_FIRST;
-    let height = f32::from(layer_core::SecondTipMode::Height as u8);
-    let restored = crate::EditingState::restore(&serde_json::json!({"tools": {"brushes": {own.to_string(): {"base": id, "name": "Mine", "settings": {"second_mode": height}}}}}).to_string(), &l).tools;
+    let color = f32::from(layer_core::SecondTipMode::Color as u8);
+    let restored = crate::EditingState::restore(&serde_json::json!({"tools": {"brushes": {own.to_string(): {"base": id, "name": "Mine", "settings": {"second_mode": color, "dilution": 0.5}}}}}).to_string(), &l).tools;
     let mut s = session(Platform::Gtk);
     s.try_mutate_session(|m| { *m.tools = restored; Ok(()) }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: own }).unwrap();
@@ -818,9 +844,9 @@ fn an_untouched_brush_with_a_saved_mode_and_no_image_shows_no_change_and_stores_
     assert!(!second_choice_changed(&s, "second_mode"));
     s.dispatch(UiAction::ResetToolSetting { id: "second_mode".into() }).unwrap();
     assert_eq!(s.tools.second_tips.get(&own), None);
-    assert_eq!(s.tools.brush(own).unwrap().second_tip.map(|second| second.mode), Some(layer_core::SecondTipMode::Height));
+    assert_eq!(s.tools.brush(own).unwrap().second_tip.map(|second| second.mode), Some(layer_core::SecondTipMode::Color));
     assert!(!s.tools.has_changes(own));
-    set_second(&mut s, "second_mode", height);
+    set_second(&mut s, "second_mode", color);
     assert!(!s.tools.second_tips.contains_key(&own) && !s.tools.has_changes(own), "choosing the mode stores no image");
 }
 
@@ -968,15 +994,4 @@ fn picking_a_mode_that_needs_an_image_borrows_it_without_changing_the_second_tip
     assert_eq!((changes(&s), s.tools.second_tips.get(&id)), ((1, Some(false)), None), "only the mode changed");
     s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(layer_core::SecondTipMode::Off as u8) }).unwrap();
     assert_eq!((changes(&s), s.tools.second_tips.get(&id)), ((0, Some(false)), None), "Off is back to the brush as it was");
-}
-
-#[test]
-fn shaping_a_borrowed_second_tip_starts_from_the_image_it_shows() {
-    let mut s = open_second_tip_editor(|id, brush| dry_paint(id, brush) && brush.tip.assets().first().is_some_and(|asset| &*asset.0 != layer_core::ROUGH_BLOB_TIP_ASSET), |_, _| {});
-    let id = s.state.brush.preset;
-    let primary = s.tools.tip_of(id, crate::TipTarget::Primary).unwrap().assets()[0].clone();
-    set_second(&mut s, "second_mode", f32::from(layer_core::SecondTipMode::Lightness as u8));
-    assert_eq!(s.tools.tip_of(id, crate::TipTarget::Second).unwrap(), crate::SavedBrushTip::Image { asset: primary.clone() });
-    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetTipShape { target: crate::TipTarget::Second, shape: crate::BrushTipShape::Images } }).unwrap();
-    assert_eq!(s.tools.second_tips.get(&id), Some(&crate::SavedBrushTip::Images { assets: vec![primary], order: Default::default() }));
 }

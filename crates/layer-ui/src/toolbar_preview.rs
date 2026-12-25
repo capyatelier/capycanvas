@@ -569,11 +569,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             if matches!(purpose, StampPurpose::Swatch(_)) { 1. }
                             else { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) }
                         });
-                        let colored_ground = swatch.ground.is_some()
-                            && shape_strength.is_none() && resolved.previews_in_color();
                         let can_unbounded = authored.is_some() && BrushStampRequest::ordered_swatch_eligible(
                             &DabStyle::for_brush(&resolved, StrokeTool::Brush),
-                            swatch.bounds(), swatch.frame, shape_strength, colored_ground,
+                            swatch.bounds(), swatch.frame, shape_strength,
                         );
                         if can_unbounded || dabs.len() <= MAX_BRUSH_PAD_DABS || attempts == SWATCH_FIT_ATTEMPTS {
                             if !can_unbounded { dabs.truncate(MAX_BRUSH_PAD_DABS); }
@@ -625,7 +623,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Taper => (1., [(STAMP_ROWS as f32 * TAPER_STAMP[0] / TAPER_STAMP[1] / 4.).round() as u32 * 4, STAMP_ROWS]),
             StampPurpose::Swatch(_) | StampPurpose::Pad => (1., swatch_frame.1),
         };
-        let colored_ground = ground.filter(|_| shape_strength.is_none() && brush.previews_in_color());
+        let colored_ground = ground.filter(|_| shape_strength.is_none() && brush.mixes_stamp_paint());
         Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size, colored_ground }, extent))
     }
 

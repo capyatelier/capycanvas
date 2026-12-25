@@ -25,7 +25,7 @@ Mapping needs real exports from each app, with the second tip on and off, a
 known mode and a reference stroke. The [second tip](../internals/brushes.md#second-tip)
 also limits what an import can reproduce:
 
-- **Marks outside the first tip.** Dry second tips can mask or shade the first
+- **Marks outside the first tip.** Dry second tips can only cut into the first
   tip's mark, and wet stamps can mix two colours in the fresh paint. Neither can
   leave a mark outside the first tip, which Normal, Screen, Add and Lighten
   combinations do.

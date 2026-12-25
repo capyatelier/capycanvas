@@ -2032,7 +2032,6 @@ pub(crate) fn tip_shapes(target: TipTarget, mode: layer_core::SecondTipMode) -> 
     use BrushTipShape::*;
     match target {
         TipTarget::Second if mode.paints_wet() => &[Image],
-        TipTarget::Second if mode.needs_image() => &[Image, Images],
         _ => &[Round, Image, Images],
     }
 }

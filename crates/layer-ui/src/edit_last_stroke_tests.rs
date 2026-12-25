@@ -818,7 +818,7 @@ fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
     assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
     s.dispatch(UiAction::SetToolSetting {
         id: "second_mode".into(),
-        value: f32::from(layer_core::SecondTipMode::Height as u8),
+        value: f32::from(layer_core::SecondTipMode::LinearHeight as u8),
     })
     .unwrap();
     live_frame(&mut s, 540_000_000);
@@ -829,7 +829,7 @@ fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
             .live_edit_accepted_brush()
             .and_then(|b| b.second_tip.as_ref())
             .map(|st| st.mode),
-        Some(layer_core::SecondTipMode::Height),
+        Some(layer_core::SecondTipMode::LinearHeight),
     );
 
     let layer_id = s.state.layers[0].id;

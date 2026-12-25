@@ -12579,11 +12579,7 @@ fn second_tip_stroke_across_slot_and_page_seams_is_seamless() {
 }
 
 fn second_tip_strip(r: &mut WgpuRasterizer, id: u64, style: DabStyle, dabs: Vec<Dab>) -> Vec<u8> {
-    second_tip_stamp(r, id, style, dabs, false)
-}
-
-fn second_tip_stamp(r: &mut WgpuRasterizer, id: u64, style: DabStyle, dabs: Vec<Dab>, colored_ground: bool) -> Vec<u8> {
-    let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent([128, 128]), shape_strength: None, size: [128, 128], colored_ground: colored_ground.then_some([0.13, 0.13, 0.13, 1.0]) };
+    let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent([128, 128]), shape_strength: None, size: [128, 128], colored_ground: None };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(id, &req).unwrap() {
         assert!(Instant::now() < deadline, "strip compile timeout");
@@ -12670,108 +12666,6 @@ fn a_turned_square_second_tip_reaches_its_corners() {
     }
 }
 
-fn second_tip_map(r: &mut WgpuRasterizer, name: &'static str, value: impl Fn(f32, f32) -> u8) -> BrushTip {
-    let id = AssetId::from(name);
-    let bytes: Vec<u8> = (0..32 * 32).map(|i| value(((i % 32) as f32 - 15.5) / 16.0, ((i / 32) as f32 - 15.5) / 16.0)).collect();
-    r.prepare_asset(&id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
-    BrushTip::Mask(id)
-}
-
-fn lit_pixels(mode: layer_core::SecondTipMode, strength: f32, varied: bool, map: impl Fn(f32, f32) -> u8, hits: &[Dab]) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
-    let extent = [128, 128];
-    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color);
-    let mut primaries = vec![make_dab([64.0, 64.0], 44.0, [0.3, 0.45, 0.6, 1.0], 1.0, 1.0)];
-    if varied {
-        primaries.push(make_dab([64.0, 64.0], 44.0, [0.5, 0.35, 0.25, 1.0], 1.0, 1.0));
-    }
-    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
-    let plain = paint_frames(&mut r, &doc, extent, &stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), std::slice::from_ref(&primaries));
-    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
-    let tip = second_tip_map(&mut r, "test:second-lit", map);
-    let dabs: Vec<Dab> = primaries.iter().chain(hits).copied().collect();
-    let lit = paint_frames(&mut r, &doc, extent, &second_tip_style(mode, strength, tip), &[dabs]);
-    (plain, lit)
-}
-
-fn luma(pixel: [f32; 4]) -> f32 {
-    pixel[0] + pixel[1] + pixel[2]
-}
-
-#[test]
-fn second_tip_lightness_bytes_darken_keep_or_lighten_and_padding_stays_neutral() {
-    let hit = [second_hit(64.0, 64.0, 20.0)];
-    for varied in [false, true] {
-        for byte in [0u8, 128, 255] {
-            let (plain, lit) = lit_pixels(layer_core::SecondTipMode::Lightness, 1.0, varied, |_, _| byte, &hit);
-            let centre = pixel_at(&lit, 128, 64, 64);
-            assert_eq!(centre[3], pixel_at(&plain, 128, 64, 64)[3], "lightness keeps coverage");
-            match byte {
-                0 => assert!(centre[..3].iter().all(|&c| c < 1e-4), "byte 0 darkens to black: {centre:?}"),
-                255 => assert!(centre[..3].iter().all(|&c| c > 1.0 - 1e-3), "byte 255 lightens to white: {centre:?}"),
-                _ => assert_eq!(centre, pixel_at(&plain, 128, 64, 64), "byte 128 is neutral"),
-            }
-            for (x, y) in [(94, 64), (64, 30), (100, 100)] {
-                assert_eq!(pixel_at(&lit, 128, x, y), pixel_at(&plain, 128, x, y), "({x},{y}) outside the hit stays neutral, varied={varied}");
-            }
-        }
-    }
-}
-
-#[test]
-fn second_tip_height_is_neutral_on_flat_ground_and_shades_ramps_by_the_light() {
-    use layer_core::SecondTipMode::*;
-    let hit = [second_hit(64.0, 64.0, 30.0)];
-    for varied in [false, true] {
-        let (plain, flat) = lit_pixels(Height, 1.0, varied, |_, _| 255, &hit);
-        assert_eq!(pixel_at(&flat, 128, 64, 64), pixel_at(&plain, 128, 64, 64), "flat height is neutral, varied={varied}");
-        assert_ne!(pixel_at(&flat, 128, 94, 64), pixel_at(&plain, 128, 94, 64), "the step at the hit's edge is shaded");
-        let rising = |x: f32, _: f32| ((x + 1.0) * 127.5) as u8;
-        let falling = |x: f32, _: f32| ((1.0 - x) * 127.5) as u8;
-        let base = luma(pixel_at(&plain, 128, 64, 64));
-        let toward = luma(pixel_at(&lit_pixels(Height, 1.0, varied, rising, &hit).1, 128, 64, 64));
-        let away = luma(pixel_at(&lit_pixels(Height, 1.0, varied, falling, &hit).1, 128, 64, 64));
-        let shine = luma(pixel_at(&lit_pixels(Gloss, 1.0, varied, rising, &hit).1, 128, 64, 64));
-        assert!(toward > base + 0.02, "a slope facing the upper-left light is lighter: {toward} vs {base}");
-        assert!(away < base - 0.02, "a slope facing away from the light is darker: {away} vs {base}");
-        assert!(shine > toward, "gloss adds a highlight: {shine} vs {toward}");
-    }
-}
-
-#[test]
-fn second_tip_relief_keeps_its_light_on_the_canvas_when_the_stroke_reverses() {
-    let dome = |x: f32, y: f32| ((1.0 - x.hypot(y)).clamp(0.0, 1.0) * 255.0) as u8;
-    let forward: Vec<Dab> = (0..5).map(|i| Dab::second_tip(Point { x: 44.0 + 10.0 * i as f32, y: 64.0 }, [24.0, 24.0], [1.0, 0.0], 0, 0.0)).collect();
-    let backward: Vec<Dab> = forward.iter().rev().map(|hit| Dab { rotation: [-1.0, 0.0], ..*hit }).collect();
-    for mode in [layer_core::SecondTipMode::Height, layer_core::SecondTipMode::Gloss] {
-        let (_, ahead) = lit_pixels(mode, 1.0, false, dome, &forward);
-        let (_, reversed) = lit_pixels(mode, 1.0, false, dome, &backward);
-        for (x, y) in [(40, 56), (88, 72), (64, 64), (64, 50)] {
-            let [a, b] = [pixel_at(&ahead, 128, x, y), pixel_at(&reversed, 128, x, y)];
-            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4), "{mode:?} ({x},{y}): {a:?} vs {b:?}");
-        }
-        assert!(luma(pixel_at(&ahead, 128, 44, 56)) > luma(pixel_at(&ahead, 128, 84, 72)), "{mode:?} lit from the upper left");
-    }
-}
-
-#[test]
-fn second_tip_lightness_keeps_the_strongest_tone_and_the_later_of_equals() {
-    let turned = |hit: Dab| Dab { rotation: [-1.0, 0.0], ..hit };
-    let [ahead, behind] = [second_hit(64.0, 64.0, 20.0), turned(second_hit(64.0, 64.0, 20.0))];
-    for (light, at_left) in [(255u8, [false, true]), (200, [false, false])] {
-        for (order, later_is_behind) in [([ahead, behind], true), ([behind, ahead], false)] {
-            let (_, lit) = lit_pixels(layer_core::SecondTipMode::Lightness, 1.0, false, |x, _| if x < 0.0 { 0 } else { light }, &order);
-            let pixel = pixel_at(&lit, 128, 60, 64);
-            let white = at_left[usize::from(later_is_behind)];
-            if white {
-                assert!(pixel[..3].iter().all(|&c| c > 1.0 - 1e-3), "light={light} later wins an equal tone: {pixel:?}");
-            } else {
-                assert!(pixel[..3].iter().all(|&c| c < 1e-4), "light={light} darkest tone wins: {pixel:?}");
-            }
-        }
-    }
-}
-
 #[test]
 fn a_cold_renderer_prepares_a_never_used_built_in_second_tip_before_the_first_stroke() {
     let extent = [128, 128];
@@ -12787,45 +12681,6 @@ fn a_cold_renderer_prepares_a_never_used_built_in_second_tip_before_the_first_st
     crate::test_support::wait_startup(&mut cold, std::time::Instant::now() + std::time::Duration::from_secs(60), |progress| progress.brush_ready, format_args!("startup"));
     assert!(cold.texture_view(&leaf).is_err(), "the leaf is unused before the stroke");
     assert_eq!(paint_frames(&mut cold, &doc, extent, &style, &[dabs]), expected);
-}
-
-#[test]
-fn second_tip_preview_pad_shades_tone_relief_and_gloss_like_the_canvas() {
-    use layer_core::SecondTipMode::*;
-    let extent = [128, 128];
-    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
-    let doc = doc_with_color(extent, color);
-    let ink = [0.3, 0.45, 0.6, 1.0];
-    let unshaded: Vec<f32> = ink[..3].iter().map(|&c| (RgbSpace::Srgb.encode(f64::from(c)) * 255.0) as f32).collect();
-    let pad_matches_canvas = |mode: layer_core::SecondTipMode, name: &str, map: fn(f32, f32) -> u8| {
-        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
-        let tip = second_tip_map(&mut r, "test:second-pad", map);
-        let style = second_tip_style(mode, 1.0, tip);
-        let dabs = vec![make_dab([64.0, 64.0], 44.0, ink, 1.0, 1.0), second_hit(88.0, 64.0, 18.0)];
-        let canvas = paint_frames(&mut r, &doc, extent, &style, std::slice::from_ref(&dabs));
-        let pad = second_tip_stamp(&mut r, 1, style, dabs, true);
-        assert_eq!(pad.len(), 128 * 128 * 4, "{mode:?} {name}: the pad arrives in colour");
-        let mut shaded = 0.0f32;
-        for (x, y) in [(88u32, 64u32), (80, 56), (96, 72), (84, 64), (92, 60), (78, 70)] {
-            let painted = pixel_at(&canvas, 128, x, y);
-            assert_eq!(painted[3], 1.0);
-            let i = ((y * 128 + x) * 4) as usize;
-            assert_eq!(pad[i + 3], 255, "{mode:?} {name} ({x},{y}) is opaque");
-            for channel in 0..3 {
-                let expected = RgbSpace::Srgb.encode(f64::from(painted[channel])) as f32 * 255.0;
-                let got = f32::from(pad[i + channel]);
-                assert!((got - expected).abs() <= 2.5, "{mode:?} {name} ({x},{y}) channel {channel}: pad {got} vs canvas {expected}");
-                shaded = shaded.max((expected - unshaded[channel]).abs());
-            }
-        }
-        assert!(shaded > 8.0, "{mode:?} {name} must shade the canvas: {shaded}");
-        assert_eq!(pad[((4 * 128 + 4) * 4) as usize..][..4], [0; 4], "{mode:?} {name}: unpainted pad stays clear");
-    };
-    let dome = |x: f32, y: f32| ((1.0 - x.hypot(y)).clamp(0.0, 1.0) * 255.0) as u8;
-    pad_matches_canvas(Lightness, "black map", |_, _| 0);
-    pad_matches_canvas(Lightness, "white map", |_, _| 255);
-    pad_matches_canvas(Height, "dome", dome);
-    pad_matches_canvas(Gloss, "dome", dome);
 }
 
 #[test]

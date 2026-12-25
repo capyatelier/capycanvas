@@ -957,7 +957,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             color_dynamics: BrushColorDynamics { secondary_color_rgba_linear: [1., 0.51, 0.025, 1.], ..Default::default() },
             rendering: BrushRendering { alpha_threshold: 0.36, ..Default::default() },
             wet_mix: BrushWetMix { pull: 0.12, mix_space: ColorMixSpace::Paint, ..Default::default() },
-            second_tip: Some(BrushSecondTip { tip: images(&[DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_COLOR_01_TIP_ASSET]), mode: SecondTipMode::Color, spacing: 0.026, follow: 0.95, ..Default::default() }),
+            second_tip: Some(BrushSecondTip { tip: images(&[DOUBLE_LOADED_ACRYLIC_FLAT_R3V2_COLOR_01_TIP_ASSET]), mode: SecondTipMode::Color, ..Default::default() }),
             ..Default::default()
         }),
         P::ScatteredGouache => in_own_frame(|| BrushSnapshot {

@@ -12,6 +12,13 @@ fn stamp_with(second: BrushSecondTip) -> BrushSnapshot {
 fn a_second_tip_reads_unknown_modes_fields_and_absence_as_defaults() {
     let read: BrushSecondTip = serde_json::from_str(r#"{"mode":"Sideways","size":2.0,"glow":3}"#).unwrap();
     assert_eq!(read, BrushSecondTip { size: 2.0, ..Default::default() });
+    for mode in ["Lightness", "Height", "Gloss"] {
+        let mut saved = serde_json::to_value(stamp_with(enabled(SecondTipMode::Multiply))).unwrap();
+        saved["second_tip"]["mode"] = mode.into();
+        let brush: BrushSnapshot = serde_json::from_value(saved).unwrap();
+        assert_eq!(brush.second_tip, Some(enabled(SecondTipMode::Off)), "{mode}");
+        assert!(brush.validate().is_ok() && brush.active_second_tip().is_none(), "{mode}");
+    }
     let mut saved = serde_json::to_value(BrushSnapshot::default()).unwrap();
     saved.as_object_mut().unwrap().remove("second_tip");
     assert_eq!(serde_json::from_value::<BrushSnapshot>(saved).unwrap().second_tip, None);
@@ -42,9 +49,7 @@ fn a_second_tip_outside_its_ranges_is_refused() {
         break_it(&mut second);
         assert!(stamp_with(second).validate().is_err(), "case {index} validated");
     }
-    for mode in [SecondTipMode::Lightness, SecondTipMode::Height, SecondTipMode::Color, SecondTipMode::Gloss] {
-        assert!(stamp_with(BrushSecondTip { mode, ..Default::default() }).validate().is_err(), "{mode:?} needs an image");
-    }
+    assert!(stamp_with(BrushSecondTip { mode: SecondTipMode::Color, ..Default::default() }).validate().is_err(), "Color needs an image");
 }
 
 #[test]

@@ -4891,7 +4891,7 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
 
         open_tip();
         wait_for("Paintbrush offers the dry second tip modes", &|block| {
-            block.offered == ["Off", "Mask", "Wash", "Tone", "Relief", "Gloss"] && selected(block).as_deref() == Some("Off")
+            block.offered == ["Off", "Mask", "Wash"] && selected(block).as_deref() == Some("Off")
         });
         let off = block().unwrap();
         assert!(off.choices == ["second_mode"] && dimmed(&off), "{theme:?}: only the menu can be used while Off: {off:?}");

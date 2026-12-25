@@ -752,7 +752,7 @@ fn the_preview_strip_moves_or_flattens_its_full_width_stroke_clear_of_the_strip_
 }
 
 #[test]
-fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
+fn a_second_tip_on_dry_paint_keeps_the_coverage_strip() {
     use crate::BrushSettingsAction;
     use layer_core::SecondTipMode::*;
     let preset = DefaultBrushPreset::ALL.into_iter()
@@ -766,11 +766,11 @@ fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
     assert!(pad_request(&mut s).colored_ground.is_none(), "a dry stamp keeps its coverage strip");
     s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(Multiply as u8) }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
-    for (mode, colored) in [(Multiply, false), (LinearHeight, false), (Lightness, true), (Height, true), (Gloss, true), (Off, false)] {
+    for mode in [Multiply, LinearHeight, Off] {
         s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(mode as u8) }).unwrap();
-        assert_eq!(pad_request(&mut s).colored_ground.is_some(), colored, "{mode:?}");
+        assert!(pad_request(&mut s).colored_ground.is_none(), "{mode:?}");
         assert!(!s.state.brush_settings.as_ref().unwrap().pad_ground, "{mode:?}: dry paint lays no ground");
-        assert_eq!(s.state.brush_settings.as_ref().unwrap().pad_in_color, colored, "{mode:?}: only a colour pad shows its own colours");
+        assert!(!s.state.brush_settings.as_ref().unwrap().pad_in_color, "{mode:?}: only a colour pad shows its own colours");
     }
 }
 

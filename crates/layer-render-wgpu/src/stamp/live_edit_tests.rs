@@ -1263,8 +1263,7 @@ fn live_edit_phase2_second_tip_settled_parity_preview_and_cancel() {
 
     for (mode_name, mode) in [
         ("Multiply", layer_core::SecondTipMode::Multiply),
-        ("Height", layer_core::SecondTipMode::Height),
-        ("Lightness", layer_core::SecondTipMode::Lightness),
+        ("LinearHeight", layer_core::SecondTipMode::LinearHeight),
     ] {
         let mut brush_a = dry_brush(36.0, 0.85, 0.9);
         brush_a.second_tip = Some(layer_core::BrushSecondTip {
@@ -1347,17 +1346,17 @@ fn live_edit_phase2_second_tip_settled_parity_preview_and_cancel() {
     }
 
     let plain = dry_brush(36.0, 0.85, 0.9);
-    let mut with_lightness = plain.clone();
-    with_lightness.second_tip = Some(layer_core::BrushSecondTip {
+    let mut with_second = plain.clone();
+    with_second.second_tip = Some(layer_core::BrushSecondTip {
         tip: BrushTip::Mask(tip_id.clone()),
-        mode: layer_core::SecondTipMode::Lightness,
+        mode: layer_core::SecondTipMode::LinearHeight,
         strength: 0.9,
         size: 0.65,
         spacing: 0.35,
         count: 2,
         ..Default::default()
     });
-    let ref_lightness = reference_tiles(&base_doc, target, with_lightness.clone(), &stroke_points, 140, asset);
+    let ref_second = reference_tiles(&base_doc, target, with_second.clone(), &stroke_points, 140, asset);
     let (mut p_plain, mut eng_plain) = make_engine(base_doc);
     let init_plain = drive_until_settled(&mut eng_plain, 50_000_000);
     eng_plain
@@ -1372,21 +1371,21 @@ fn live_edit_phase2_second_tip_settled_parity_preview_and_cancel() {
     let mut now_plain = drive_until_settled(&mut eng_plain, init_plain.max(500_000_000));
     let plain_pixels = crate::test_support::canonical_pixels(eng_plain.backend_mut());
     assert_eq!(
-        eng_plain.preview_last_stroke(2, LiveBrushEdit::replace(with_lightness.clone())),
+        eng_plain.preview_last_stroke(2, LiveBrushEdit::replace(with_second.clone())),
         LiveEditSubmitResult::Accepted
     );
     now_plain = drive_until_settled(&mut eng_plain, now_plain);
     assert_ne!(
         crate::test_support::canonical_pixels(eng_plain.backend_mut()),
         plain_pixels,
-        "enabling Lightness second tip in live preview must compile and display"
+        "enabling a second tip in live preview must compile and display"
     );
     assert_eq!(
-        eng_plain.settle_last_stroke(LiveBrushEdit::replace(with_lightness)),
+        eng_plain.settle_last_stroke(LiveBrushEdit::replace(with_second)),
         LiveEditSubmitResult::Accepted
     );
     let _ = drive_until_settled(&mut eng_plain, now_plain);
-    assert_tiles_eq(&settled_tiles(&eng_plain, target), &ref_lightness, "plain -> Lightness second tip settle");
+    assert_tiles_eq(&settled_tiles(&eng_plain, target), &ref_second, "plain -> second tip settle");
 }
 
 #[test]
@@ -2777,7 +2776,7 @@ fn bin_live_steps(
     grant_at: impl Fn(usize) -> u64, mut visit: impl FnMut(bool, &super::binning::BinnedBatch),
 ) -> Vec<LiveBinStep> {
     let style = &batch.style;
-    let second = super::second_field(style, false).map(|s| (super::second_accum_style(style, s), s.mode == layer_core::SecondTipMode::Lightness));
+    let second = super::second_field(style, false).map(|s| super::second_accum_style(style, s));
     let (mut steps, mut offset, mut resume) = (Vec::new(), 0usize, None);
     while offset < dabs.len() {
         let grant = grant_at(steps.len());
@@ -2787,7 +2786,7 @@ fn bin_live_steps(
         let (hits, primaries): (Vec<layer_render::Dab>, Vec<layer_render::Dab>) = slice.iter().partition(|d| d.is_second_tip());
         let mut step = LiveBinStep { pairs: 0, encoded: 0, cost: plan.cost, grant };
         let primary = (false, style.clone(), primaries.iter().map(|d| layer_render::stamp_hairline(*d, style, 0)).collect::<Vec<_>>());
-        let hit = second.as_ref().map(|(s, _)| (true, s.clone(), hits.iter().map(|d| layer_render::stamp_hairline(super::second_hit_dab(d), s, 0)).collect()));
+        let hit = second.as_ref().map(|s| (true, s.clone(), hits.iter().map(|d| layer_render::stamp_hairline(super::second_hit_dab(d), s, 0)).collect()));
         for (is_hit, s, stream) in std::iter::once(primary).chain(hit).filter(|(_, _, stream)| !stream.is_empty()) {
             let tip = super::binning::TipMetrics { side: if s.tip.is_mask() { 64 } else { 0 }, coverage: &[], bounds: &[] };
             let binned = super::binning::bin_dabs_shifted(
@@ -2833,17 +2832,17 @@ fn live_edit_r4_second_tip_streams_share_the_grid_within_both_limits() {
     let extent = [256u32, 256];
     let target = Document::new(layer_core::authored::PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Paint".into(), paper: "Paper".into() })
         .working.target.unwrap();
-    let mut lightness = dense_r3_brush(0.01);
-    lightness.second_tip = Some(layer_core::BrushSecondTip {
-        mode: layer_core::SecondTipMode::Lightness,
-        tip: BrushTip::Mask(layer_core::AssetId::from("r4-lightness-64")),
+    let mut height = dense_r3_brush(0.01);
+    height.second_tip = Some(layer_core::BrushSecondTip {
+        mode: layer_core::SecondTipMode::LinearHeight,
+        tip: BrushTip::Mask(layer_core::AssetId::from("r4-height-64")),
         size: 0.5, spacing: 0.01, angle: std::f32::consts::FRAC_PI_4,
         ..Default::default()
     });
-    let dabs = r4_dabs(&lightness, target, (0..33).map(|i| Point { x: 29.0 + 6.0 * (i % 2) as f32, y: 32.0 }));
+    let dabs = r4_dabs(&height, target, (0..33).map(|i| Point { x: 29.0 + 6.0 * (i % 2) as f32, y: 32.0 }));
     assert_eq!(dabs.iter().filter(|d| d.is_second_tip()).count(), 769);
-    let batch = live_bin_batch(&lightness, target, dabs.len());
-    for (label, grant, cap) in [("lightness preview", 256u64 << 10, layer_render::LIVE_EDIT_PREVIEW_PAIRS), ("lightness settle", 4u64 << 20, layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION)] {
+    let batch = live_bin_batch(&height, target, dabs.len());
+    for (label, grant, cap) in [("height preview", 256u64 << 10, layer_render::LIVE_EDIT_PREVIEW_PAIRS), ("height settle", 4u64 << 20, layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION)] {
         assert_live_bin_steps_fit(label, &bin_live_steps(&batch, &dabs, extent, cap, |_| grant, |_, _| ()), cap);
     }
 

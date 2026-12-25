@@ -519,14 +519,11 @@ pub enum SecondTipMode {
     Off = 0,
     Multiply = 1,
     LinearHeight = 2,
-    Lightness = 3,
-    Height = 4,
     Color = 5,
-    Gloss = 6,
 }
 
 impl SecondTipMode {
-    pub const ALL: [Self; 7] = [Self::Off, Self::Multiply, Self::LinearHeight, Self::Lightness, Self::Height, Self::Color, Self::Gloss];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Multiply, Self::LinearHeight, Self::Color];
 
     pub fn paints_wet(self) -> bool {
         self == Self::Color
@@ -534,14 +531,6 @@ impl SecondTipMode {
 
     pub fn follows_path(self) -> bool {
         !matches!(self, Self::Off | Self::Color)
-    }
-
-    pub fn shades(self) -> bool {
-        matches!(self, Self::Lightness | Self::Height | Self::Gloss)
-    }
-
-    pub fn needs_image(self) -> bool {
-        matches!(self, Self::Lightness | Self::Height | Self::Color | Self::Gloss)
     }
 }
 
@@ -602,7 +591,7 @@ impl BrushSecondTip {
             || !(1..=MAX_SECOND_TIP_COUNT).contains(&self.count)
             || images > MAX_BRUSH_TIP_IMAGES
             || matches!(self.tip, BrushTip::Masks { .. }) && images == 0
-            || self.mode.needs_image() && images == 0
+            || self.mode.paints_wet() && images == 0
         {
             return Err(BrushError::InvalidAdvanced);
         }
@@ -1862,10 +1851,6 @@ impl BrushSnapshot {
         self.is_stamp() && self.wet_mix.is_active()
     }
 
-    pub fn previews_in_color(&self) -> bool {
-        self.mixes_stamp_paint() || self.active_second_tip().is_some_and(|second| second.mode.shades())
-    }
-
     pub fn uses_second_color(&self) -> bool {
         if matches!(self.execution_class(), BrushExecution::Smudge | BrushExecution::Liquify)
             || self.execution.retouches()
@@ -1891,7 +1876,7 @@ impl BrushSnapshot {
 
     pub fn second_tip_for(&self, tool: StrokeTool, coverage: bool) -> Option<&BrushSecondTip> {
         self.active_second_tip()
-            .filter(|second| !coverage && (tool == StrokeTool::Brush || matches!(second.mode, SecondTipMode::Multiply | SecondTipMode::LinearHeight)))
+            .filter(|second| !coverage && (tool == StrokeTool::Brush || second.mode.follows_path()))
     }
 
     pub fn normalized_for_mask(&self) -> Self {

@@ -371,18 +371,12 @@ The landing reveal and refusal replay use that distance together with the
 separate first-tip and second-tip counts (`Refusal::drawn`, `Refusal::hits`).
 
 The renderer collects a batch's hits into a separate scalar `S`, kept as the
-largest value or, for Tone, the strongest signed value. When the stroke
-resolves, `S` changes the first tip's paint by `SecondTipMode`, scaled by the
-strength `k`:
+largest value. When the stroke resolves, `S` changes the first tip's paint by
+`SecondTipMode`, scaled by the strength `k`:
 
 - **Mask** (`Multiply`) multiplies coverage `p` by `1 − k + k·S`.
 - **Wash** (`LinearHeight`) treats `S` as height. Light coverage reaches only
   its peaks, and full coverage follows `S`.
-- **Tone** (`Lightness`) lightens or darkens the paint by signed `S` in
-  encoded values.
-- **Relief** (`Height`) and **Gloss** shade the paint from the slope of `S`,
-  lit from the bottom paper's light angle when the stroke starts. Gloss adds a
-  highlight.
 - **Two colors** (`Color`) applies only to wet stamps. It needs no hits. The
   second image's first layer, read at the tip-local position at the
   reservoir's scale, mixes fresh paint toward the brush's second color, so one
@@ -404,8 +398,8 @@ a second tip compiles and runs as before. Only the active images are prepared
 (`stamp::second_tip_assets`). `BrushSnapshot::second_tip_for` gives the second
 tip a stroke paints: an eraser keeps only Mask and Wash and a mask stroke paints
 none. A press waits for a second tip image only when its stroke paints it.
-Tone, Relief, Gloss and Two colors need an image: while the second tip has
-none of its own, it uses the first tip's first image, or the rough blob
+Two colors needs an image: while the second tip has none of its own, it uses
+the first tip's first image, or the rough blob
 (`tool_settings::borrow_second_tip_image`), so choosing a mode changes nothing
 else.
 

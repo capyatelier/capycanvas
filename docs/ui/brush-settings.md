@@ -164,10 +164,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   with the brush's other settings.
 - **Second tip.** Every stamp brush has a Second tip page: the mode menu, the
   second tip's image well, then its rows. The menu lists every mode and turns
-  off, with a reason, the ones the brush can't use: dry stamps use Off, Mask,
-  Wash, Tone, Relief and Gloss, wet stamps Off and Two colors, and dry erasers
-  and dry stamps painting with transparency Off, Mask and Wash; wet stamps
-  painting with transparency use only Off. On a layer or selection mask the
+  off, with a reason, the ones the brush can't use: dry stamps use Off, Mask and
+  Wash, and wet stamps Off and Two colors; wet stamps painting with
+  transparency use only Off. On a layer or selection mask the
   brush paints with its first tip alone and only Off is usable. Off dims the
   well and rows and keeps every value. A stored mode the brush can't use shows
   as Off, with the stored value unchanged.
@@ -276,10 +275,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   into the band between the two texts, still full width. Wet paint renders in
   colour over the theme's switch-track shade on the left half (the button ink at
   switch-track opacity, so it sits on the glass like a switch track), where the
-  hint takes the theme's text colour (`brush_pad_ground`); a second tip
-  that shades (Tone, or Relief and Gloss lit from 225°) renders in colour on a
-  clear strip, and other brushes tint with the brush colour, or neutral ink for
-  brushes that only shape or move paint.
+  hint takes the theme's text colour (`brush_pad_ground`); other brushes tint
+  with the brush colour, or neutral ink for brushes that only shape or move
+  paint.
 
 In `layer-ui`,
 `update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them`,

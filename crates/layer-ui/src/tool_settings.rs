@@ -580,15 +580,13 @@ const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBl
     BrushBlendMode::ColorDodge, BrushBlendMode::HardLight, BrushBlendMode::VividLight, BrushBlendMode::LinearLight,
     BrushBlendMode::PinLight, BrushBlendMode::HardMix, BrushBlendMode::Difference, BrushBlendMode::Exclusion,
     BrushBlendMode::Divide, BrushBlendMode::Hue, BrushBlendMode::Saturation, BrushBlendMode::Luminosity];
-const SECOND_TIP_MODES: [(SecondTipMode, MessageId); 7] = [
+const SECOND_TIP_MODES: [(SecondTipMode, MessageId); 4] = [
     (SecondTipMode::Off, MessageId::SETTINGS_OFF),
     (SecondTipMode::Multiply, MessageId::BRUSH_SETTINGS_SECOND_TIP_MASK),
     (SecondTipMode::LinearHeight, MessageId::BRUSH_SETTINGS_SECOND_TIP_WASH),
-    (SecondTipMode::Lightness, MessageId::BRUSH_SETTINGS_SECOND_TIP_TONE),
-    (SecondTipMode::Height, MessageId::BRUSH_SETTINGS_SECOND_TIP_RELIEF),
-    (SecondTipMode::Gloss, MessageId::BRUSH_SETTINGS_SECOND_TIP_GLOSS),
     (SecondTipMode::Color, MessageId::BRUSH_SETTINGS_SECOND_TIP_TWO_COLORS),
 ];
+const RETIRED_SECOND_TIP_MODES: [u8; 3] = [3, 4, 6];
 
 fn second_tip(brush: &mut BrushSnapshot) -> Option<&mut BrushSecondTip> {
     if !brush.is_stamp() {
@@ -609,17 +607,14 @@ pub(crate) struct StrokeUse {
 
 pub(crate) fn second_tip_modes(preset: u32, brush: &BrushSnapshot, stroke: StrokeUse) -> &'static [SecondTipMode] {
     use SecondTipMode::*;
-    let erases = stroke.erases || !paints_color_for(preset, brush);
     if !brush.is_stamp() {
         &[]
-    } else if stroke.coverage || brush.wet_mix.is_active() && erases {
+    } else if stroke.coverage || brush.wet_mix.is_active() && (stroke.erases || !paints_color_for(preset, brush)) {
         &[Off]
     } else if brush.wet_mix.is_active() {
         &[Off, Color]
-    } else if erases {
-        &[Off, Multiply, LinearHeight]
     } else {
-        &[Off, Multiply, LinearHeight, Lightness, Height, Gloss]
+        &[Off, Multiply, LinearHeight]
     }
 }
 
@@ -659,7 +654,7 @@ pub(crate) fn second_tip_shows(preset: u32, id: &str, brush: &BrushSnapshot) -> 
 }
 
 pub(crate) fn borrowed_second_tip(mode: SecondTipMode, second: &BrushTip, primary: &BrushTip) -> Option<BrushTip> {
-    (mode.needs_image() && second.assets().is_empty())
+    (mode.paints_wet() && second.assets().is_empty())
         .then(|| BrushTip::Mask(primary.assets().first().cloned().unwrap_or_else(|| layer_core::ROUGH_BLOB_TIP_ASSET.into())))
 }
 
@@ -672,7 +667,7 @@ pub(crate) fn borrow_second_tip_image(brush: &mut BrushSnapshot) {
 }
 
 pub(crate) fn settle_second_tip(second: &mut BrushSecondTip) {
-    if second.mode.needs_image() && second.tip.assets().is_empty() {
+    if second.mode.paints_wet() && second.tip.assets().is_empty() {
         second.mode = SecondTipMode::Off;
     }
 }
@@ -708,12 +703,10 @@ pub(crate) fn painted_second_tip_assets(brush: &BrushSnapshot) -> &[layer_core::
     })
 }
 
-pub(crate) fn second_tip_mode(value: f32) -> Option<SecondTipMode> {
-    SecondTipMode::ALL.into_iter().find(|mode| f32::from(*mode as u8) == value)
-}
-
 fn set_second_tip_mode(brush: &mut BrushSnapshot, value: u8) -> bool {
-    let Some(mode) = second_tip_mode(f32::from(value)) else { return false };
+    let mode = SecondTipMode::ALL.into_iter().find(|mode| *mode as u8 == value)
+        .or_else(|| RETIRED_SECOND_TIP_MODES.contains(&value).then_some(SecondTipMode::Off));
+    let Some(mode) = mode else { return false };
     let Some(second) = second_tip(brush) else { return false };
     second.mode = mode;
     true
@@ -2271,6 +2264,7 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
             let options = if matches!(choice.id, "grain_placement" | "grain_mode") { choice.options_for(brush) } else { (choice.options)() };
             options.iter().any(|(v, _)| *v == option)
                 || (choice.id == "overlap" && option == BrushAccumulation::Capped as u8)
+                || (choice.id == "second_mode" && RETIRED_SECOND_TIP_MODES.contains(&option))
                 || (choice.id == "blend_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
                     && BrushBlendMode::from_u8(option).is_some())
                 || (choice.id == "grain_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided

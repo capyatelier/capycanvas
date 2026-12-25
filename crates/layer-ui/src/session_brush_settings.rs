@@ -1745,7 +1745,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             paper_library,
             document_paper_key,
             paper_tooth_fallback: self.engine.document().nearest_paper_binding(self.engine.document().working.target).is_none(),
-            pad_in_color: !crate::toolbar_preview::shape_only(self.state.brush.tool, brush) && self.shown_brush().previews_in_color(),
+            pad_in_color: !crate::toolbar_preview::shape_only(self.state.brush.tool, brush) && self.shown_brush().mixes_stamp_paint(),
             pad_ground: self.tools.preview_of(self.state.brush.preset).is_ok_and(|preview| {
                 crate::toolbar_preview::pad_mixes_paint(self.state.brush.tool, &self.shown_brush(), &preview)
             }),

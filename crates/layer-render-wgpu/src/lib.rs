@@ -2605,7 +2605,7 @@ impl WgpuRasterizer {
         for mode in stamp::pipelines::SECOND_MODES {
             if stamp_reqs.second_modes[mode.index()] {
                 self.require_brush(
-                    self.pipelines.stamp.second_pipelines(mode, stamp_reqs.accum_variants, include_half, stamp_reqs.second_signed),
+                    self.pipelines.stamp.second_pipelines(mode, stamp_reqs.accum_variants, include_half),
                     &mut compiling.compute,
                 );
             }
@@ -5607,7 +5607,7 @@ impl WgpuRasterizer {
 
         self.validate_raster_outputs()?;
         self.reconcile_stamp_frame();
-        self.stamp.begin_frame(packet.dab_batches, stroke_light(packet.scene));
+        self.stamp.begin_frame(packet.dab_batches);
         let mut stamp_extra_damage: Vec<(SourceTarget, PixelRect)> = Vec::new();
         let continuing_stamp_preview = self
             .live_edit_frame
@@ -6654,15 +6654,6 @@ fn liquify_mode_code(mode: LiquifyMode) -> f32 {
         LiquifyMode::Edge => 6.0,
         LiquifyMode::Reconstruct => 7.0,
     }
-}
-
-fn stroke_light(scene: layer_core::authored::SceneView<'_>) -> [f32; 2] {
-    scene
-        .children(None)
-        .last()
-        .and_then(|&paper| scene.effect(paper))
-        .and_then(layer_core::paper::light)
-        .map_or_else(stamp::default_light, layer_core::paper::PaperLight::direction)
 }
 
 fn batch_pixel_rect(batch: &DabBatch, extent: [u32; 2]) -> PixelRect {

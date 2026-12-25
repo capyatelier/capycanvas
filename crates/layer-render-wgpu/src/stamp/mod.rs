@@ -23,7 +23,7 @@ use binning::{
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
     RESOLVE_SHARP_GRAIN, RESOLVE_WET_HOLDS_ALPHA, ResolveParams,
-    StripLitParams, TileJob, WET_STEP_DIAMETERS, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes,
+    TileJob, WET_STEP_DIAMETERS, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes,
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
     hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
@@ -86,17 +86,8 @@ pub(crate) fn second_tip_assets(style: &DabStyle) -> &[layer_core::AssetId] {
     }
 }
 
-pub(crate) fn default_light() -> [f32; 2] {
-    layer_core::paper::PaperLight { relief: 0.0, angle: 225.0, through_paint: 1.0 }.direction()
-}
-
-fn second_role(second: &layer_core::BrushSecondTip, diameter: f32, light: [f32; 2]) -> [i32; 4] {
-    [
-        second.mode as i32,
-        second.strength.to_bits() as i32,
-        light[1].atan2(light[0]).to_bits() as i32,
-        (0.1 * second.width(diameter)).to_bits() as i32,
-    ]
+fn second_role(second: &layer_core::BrushSecondTip) -> [i32; 4] {
+    [second.mode as i32, second.strength.to_bits() as i32, 0, 0]
 }
 
 pub(crate) fn accum_variant(style: &DabStyle, is_mask: bool) -> usize {
@@ -1165,7 +1156,6 @@ struct StrokeResources {
     wet_mix: Option<StampWetMixState>,
     second_slots: IdMap<[u32; 2], u32>,
     second_preview_slots: IdMap<[u32; 2], u32>,
-    light: [f32; 2],
 }
 
 struct ActiveSnapshot {
@@ -1433,7 +1423,6 @@ pub(crate) struct StampEngine {
     dummy_copy_src: Option<wgpu::Buffer>,
     active: Option<StrokeResources>,
     opening: Option<(SourceTarget, StrokeId)>,
-    paper_light: [f32; 2],
     merging: Option<MergingStampStroke>,
     merge_urgent: bool,
     predecessor: Option<PredecessorPages>,
@@ -1470,7 +1459,6 @@ pub(crate) struct StampPacketRequirements {
     pub paper_modes: [bool; StorageMode::COUNT],
     pub resolve_mask_modes: [bool; StorageMode::COUNT],
     pub second_modes: [bool; StorageMode::COUNT],
-    pub second_signed: bool,
     pub accum_variants: u16,
     pub promote: bool,
     pub promote_reduced: bool,
@@ -1489,7 +1477,6 @@ impl StampEngine {
             dummy_copy_src: None,
             active: None,
             opening: None,
-            paper_light: [0.0; 2],
             merging: None,
             merge_urgent: false,
             predecessor: None,
@@ -1510,8 +1497,7 @@ impl StampEngine {
         self.preview_tier = residency::Tier::within(display_tier);
     }
 
-    pub fn begin_frame(&mut self, batches: &[DabBatch], paper_light: [f32; 2]) {
-        self.paper_light = paper_light;
+    pub fn begin_frame(&mut self, batches: &[DabBatch]) {
         self.opening = batches
             .iter()
             .find(|batch| {
@@ -2162,9 +2148,8 @@ impl StampEngine {
             }
             reqs.accum_variants |= variants_of(&stroke.style, stroke.is_mask);
             mark_mode(reqs, stroke.storage, stroke.is_mask, stroke.style.grain_eligibility().paper_tooth);
-            if let Some(second) = second_field(&stroke.style, stroke.is_mask).filter(|_| !stroke.storage.is_reduced()) {
+            if !stroke.storage.is_reduced() && second_field(&stroke.style, stroke.is_mask).is_some() {
                 reqs.second_modes[stroke.storage.index()] = true;
-                reqs.second_signed |= second.mode == SecondTipMode::Lightness;
             }
             if stroke.storage.is_reduced() {
                 reqs.promote_reduced = true;
@@ -2233,8 +2218,7 @@ impl StampEngine {
                 depth,
                 existing,
             );
-            if let Some(second) = second_field(&batch.style, is_mask) {
-                reqs.second_signed |= second.mode == SecondTipMode::Lightness;
+            if second_field(&batch.style, is_mask).is_some() {
                 reqs.second_modes[decision.storage.index()] = true;
                 if let Some(s) = sim.as_ref().filter(|_| matches) {
                     reqs.second_modes[s.storage.index()] = true;
@@ -2840,7 +2824,7 @@ impl StampEngine {
             [[-1; 4]; 9]
         };
         let preview_slots =
-            second.map_or(preview_slots, |second| second_role(second, stroke.style.diameter, stroke.light));
+            second.map_or(preview_slots, second_role);
         let (grain_sharp, grain_lod) = sharp_grain_host(&stroke.grain_view, stroke.style.grain_eligibility().sharp, stroke.grain_lod);
         let edge_code = brush_blend_code(stroke.style.burnt_edge_blend, &stroke.style, doc_color);
         let conv = if stroke.is_mask { 0 } else { convert_mode };
@@ -3335,7 +3319,6 @@ impl WgpuRasterizer {
         pitch: u32,
         binned: &mut binning::BinnedBatch,
         slot_fresh: &IdMap<[u32; 2], (u32, bool)>,
-        signed: bool,
         paper_tooth: Option<(&wgpu::TextureView, PaperToothUniform)>,
         custom: Option<(&wgpu::Buffer, &wgpu::BindGroup)>,
     ) {
@@ -3401,7 +3384,6 @@ impl WgpuRasterizer {
         let data_group = bindings::group(&self.device, "stamp accum data", &self.pipelines.stamp.accum_data_layout, [
             pool_buf.as_entire_binding(), jobs_buf.as_entire_binding(), dabs_buf.as_entire_binding(),
         ]);
-        let paper_tooth = paper_tooth.filter(|_| !signed);
         let pt_buf = paper_tooth.map(|(_, u)| self.init_uniform("stamp paper tooth uniform", &u));
         let tex_group = self.stamp_tex_group(
             "stamp accum textures", &self.pipelines.stamp.accum_tex_layout, &self.pipelines.stamp.accum_tex_paper_layout,
@@ -3429,14 +3411,12 @@ impl WgpuRasterizer {
             StorageMode::ReducedAnchor4 => ((SLOT_SIDE / pitch) >> 3).pow(2),
         };
         let variant = accum_variant(style, is_mask);
-        let accum_pipeline = if signed {
-            &self.pipelines.stamp.accum_signed
-        } else if use_fast_color {
+        let accum_pipeline = if use_fast_color {
             &self.pipelines.stamp.accum_color_fast[variant]
         } else {
             self.pipelines.stamp.accum_pipeline_for(storage, variant, paper_tooth.is_some())
         };
-        #[cfg(test)] if !signed { crate::test_support::record_accum_variant(variant); }
+        #[cfg(test)] crate::test_support::record_accum_variant(variant);
         #[cfg(test)] crate::test_support::record_stamp_job_pairs(encoder.submission(), &binned.jobs, false);
         let pass = encoder.compute_pass();
         pass.set_pipeline(accum_pipeline);
@@ -3674,7 +3654,7 @@ impl WgpuRasterizer {
         self.dispatch_binned_accum(
             encoder, storage, true, &batch.style, is_mask, display_extent, display_grain_tile,
             grain_axes, grain_depth, display_grain_lod, &grain_view, &tip.view, 0, &mut binned,
-            &slot_fresh, false, pt, None,
+            &slot_fresh, pt, None,
         );
 
         let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
@@ -3819,13 +3799,12 @@ impl WgpuRasterizer {
             return StampPreviewPreflight::Deferred;
         }
         let second_needed = if let Some(second) = second_field(&batch.style, is_mask) {
-            let signed = second.mode == SecondTipMode::Lightness;
             if planned_storage != StorageMode::Scalar {
                 return StampPreviewPreflight::Refused;
             }
-            if !self.pipelines.stamp.second_ready(planned_storage, variants, !is_float, signed) {
+            if !self.pipelines.stamp.second_ready(planned_storage, variants, !is_float) {
                 self.compilation.require(
-                    self.pipelines.stamp.second_pipelines(planned_storage, variants, !is_float, signed),
+                    self.pipelines.stamp.second_pipelines(planned_storage, variants, !is_float),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -4152,15 +4131,9 @@ impl WgpuRasterizer {
                 } else {
                     !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask, paper)
                 }
-                || second_field(&style, is_mask).is_some_and(|second| {
-                    planned_storage != StorageMode::Scalar
-                        || !self.pipelines.stamp.second_ready(
-                            planned_storage,
-                            accum_variants(&style, is_mask),
-                            !is_float,
-                            second.mode == SecondTipMode::Lightness,
-                        )
-                }))
+                || second_field(&style, is_mask).is_some()
+                    && (planned_storage != StorageMode::Scalar
+                        || !self.pipelines.stamp.second_ready(planned_storage, accum_variants(&style, is_mask), !is_float)))
             {
                 return Ok(PixelRect::EMPTY);
             }
@@ -4211,7 +4184,6 @@ impl WgpuRasterizer {
                 wet_mix: (style.stamp_wet_mix() && !is_mask).then(|| StampWetMixState::new(&self.device, preview)),
                 second_slots: IdMap::default(),
                 second_preview_slots: IdMap::default(),
-                light: self.stamp.paper_light,
             });
         }
         if opening {
@@ -4468,7 +4440,7 @@ impl WgpuRasterizer {
             self.dispatch_binned_accum(
                 encoder, storage, preview, &style, active_is_mask, extent, active_grain_tile,
                 active_grain_axes, active_grain_depth, active_grain_lod, &grain_view, &tip.view,
-                pitch, &mut binned, &slot_fresh, false, pt, None,
+                pitch, &mut binned, &slot_fresh, pt, None,
             );
         }
 
@@ -4524,11 +4496,10 @@ impl WgpuRasterizer {
         else {
             return Ok(PixelRect::EMPTY);
         };
-        let signed = second.mode == SecondTipMode::Lightness;
         if preview
             && (active.storage != StorageMode::Scalar
                 || !self.pipelines.stamp.second_ready(
-                    active.storage, self.dispatched_accum_variants(&batch.style, false), !self.document_color.depth.is_float(), signed,
+                    active.storage, self.dispatched_accum_variants(&batch.style, false), !self.document_color.depth.is_float(),
                 ))
         {
             return Ok(PixelRect::EMPTY);
@@ -4544,12 +4515,11 @@ impl WgpuRasterizer {
         let tile_clip = self.live_tile_grid();
         let dabs: Vec<Dab> = hits.iter().map(second_hit_dab).collect();
         let stream: Option<Vec<Dab>> = tile_clip.map(|_| all_dabs.iter().filter(|d| d.is_second_tip()).map(second_hit_dab).collect());
-        let tip_metrics = if signed { binning::TipMetrics { bounds: &[], ..tip.metrics() } } else { tip.metrics() };
         let mut binned = bin_dabs_shifted(
             &style,
             &hairlines(&dabs, &style, 0),
             extent,
-            tip_metrics,
+            tip.metrics(),
             self.device.working_space(),
             StorageMode::Scalar,
             0.0,
@@ -4616,8 +4586,7 @@ impl WgpuRasterizer {
                 (origin[1] + binned.tile_size).min(extent[1]),
             ))
         });
-        let halo = active.edge_radius + u32::from(matches!(second.mode, SecondTipMode::Height | SecondTipMode::Gloss));
-        let damage = changed.expand(halo, extent).intersect(active.total_bounds());
+        let damage = changed.expand(active.edge_radius, extent).intersect(active.total_bounds());
         let mut page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
         let mut page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         record_rect_pages(&mut page_rects, damage);
@@ -4639,7 +4608,7 @@ impl WgpuRasterizer {
         self.dispatch_slot_ops(encoder, StorageMode::Scalar, preview, &copy_pairs);
         self.dispatch_binned_accum(
             encoder, StorageMode::Scalar, preview, &style, false, extent, grain_tile, grain_axes,
-            0.0, 0.0, &grain_view, &tip.view, 0, &mut binned, &slot_fresh, signed, None, None,
+            0.0, 0.0, &grain_view, &tip.view, 0, &mut binned, &slot_fresh, None, None,
         );
 
         let generation = self.stamp.bump_generation();
@@ -6016,7 +5985,7 @@ impl WgpuRasterizer {
             let (grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = &sw.grain;
             self.dispatch_binned_accum(
                 &mut encoder, sw.storage, false, &sw.style, false, [src_w, src_h], *grain_tile, *grain_axes,
-                *grain_depth, *grain_lod, grain_view, &sw.tip, 1, &mut binned, &slot_fresh, false, None,
+                *grain_depth, *grain_lod, grain_view, &sw.tip, 1, &mut binned, &slot_fresh, None,
                 Some((&sw.pool_buf, &self.target_bind_group)),
             );
             if !sw.chunks.is_empty() {
@@ -6165,19 +6134,12 @@ impl WgpuRasterizer {
         if request.is_ordered_swatch_preview() {
             return self.request_ordered_swatch_preview(id, request);
         }
-        let second = second_field(&request.style, false).filter(|second| !second.mode.shades());
-        let lit = second_field(&request.style, false).filter(|second| {
-            second.mode.shades() && request.colored_ground.is_some() && request.shape_strength.is_none()
-        });
+        let second = second_field(&request.style, false);
         let use_paper = request.style.grain_eligibility().paper_tooth && request.shape_strength.is_none();
         let plain_pipeline = self.pipelines.stamp.preview.clone();
         let primary_pipeline = self.pipelines.stamp.preview_pipeline(second.is_some(), use_paper).clone();
-        let field_pipeline = self.pipelines.stamp.strip_field.clone();
-        let shade_pipeline = self.pipelines.stamp.strip_shade.clone();
         if !self.background_pipeline_ready(&primary_pipeline)
             || (second.is_some() && !self.background_pipeline_ready(&plain_pipeline))
-            || (lit.is_some() && !(self.background_pipeline_ready(&field_pipeline)
-                && self.background_pipeline_ready(&shade_pipeline)))
             || !self.paper_ready(&request.style, crate::startup::OTHER)?
             || self.missing_brush_texture(&request.style).is_some()
         {
@@ -6227,15 +6189,11 @@ impl WgpuRasterizer {
         let output = self.create_stamp_output_buffer("stamp preview output", width, height);
         let tex_group = self.stamp_preview_textures(&tip.view, &grain_view, &style, paper_tooth);
         let mut second_data = None;
-        let prep_second = |this: &mut Self, s: &layer_core::BrushSecondTip| -> Result<_, GpuRasterError> {
-            let st = second_accum_style(&style, s);
-            let stip = resolve_tip_source(this, &st)?;
+        let second_pass = if let Some(sec) = second {
+            let st = second_accum_style(&style, sec);
+            let stip = resolve_tip_source(self, &st)?;
             let hd: Vec<Dab> = hits.iter().map(second_hit_dab).collect();
             let (hdabs, hext) = preview_dabs(&st, &hd, &stip, 0.0, grain_tile, grain_axes, grain_extent, doc_step, st.grain_eligibility());
-            Ok((st, stip, hdabs, hext))
-        };
-        let second_pass = if let Some(sec) = second {
-            let (st, stip, hdabs, hext) = prep_second(self, sec)?;
             let sf = 16 | if st.rendering.anti_aliasing { 0 } else { 8 };
             let hp = PreviewParams {
                 grain_tone: [0.0; 4], params_f: [1.0, 0.0, 1.0, 0.0],
@@ -6249,44 +6207,10 @@ impl WgpuRasterizer {
             Some((data, tex))
         } else { None };
         let data_group = self.stamp_preview_data(&params, &dabs, &extents, &output, second_data.as_ref());
-        let lit_pass = if let Some(sec) = lit {
-            let (st, stip, hdabs, hext) = prep_second(self, sec)?;
-            let light = default_light();
-            let step = (0.5 * (doc_step[0] + doc_step[1])).max(1e-6);
-            let lp = StripLitParams {
-                bounds: params.bounds,
-                color: primaries.first().map_or([0.0; 4], |dab| dab.color_rgba_linear),
-                light: [sec.strength, light[1].atan2(light[0]), 0.05 * sec.width(style.diameter) / step, 0.0],
-                size: [width, height, hits.len() as u32, sec.mode as u32],
-            };
-            let uniform = self.init_uniform("stamp strip lit params", &lp);
-            let hbuf = init_buf(&self.device, "stamp strip hits", &hdabs, wgpu::BufferUsages::STORAGE);
-            let ebuf = init_buf(&self.device, "stamp strip extents", &hext, wgpu::BufferUsages::STORAGE);
-            let field = self.create_stamp_output_buffer("stamp strip field", width * 4, height);
-            let shaded = self.create_stamp_output_buffer("stamp strip shaded", width * 4, height);
-            let grp = |label, bufs: [&wgpu::Buffer; 4]| bindings::group(
-                &self.device, label, &self.pipelines.stamp.preview_second_data_layout,
-                std::iter::once(uniform.as_entire_binding()).chain(bufs.map(wgpu::Buffer::as_entire_binding)),
-            );
-            Some((
-                grp("stamp strip field", [&hbuf, &ebuf, &field, &output]),
-                grp("stamp strip shade", [&hbuf, &field, &shaded, &output]),
-                self.stamp_preview_textures(&stip.view, &grain_view, &st, None),
-                self.stamp_preview_textures(&tip.view, &grain_view, &style, None),
-                shaded,
-            ))
-        } else { None };
-        let passes = match (&second_pass, &lit_pass) {
-            (Some((data, tex)), _) => vec![(&*plain_pipeline, data, tex), (&*primary_pipeline, &data_group, &tex_group)],
-            (None, Some((fg, sg, stex, shade_tex, _))) => vec![
-                (&*primary_pipeline, &data_group, &tex_group),
-                (&*field_pipeline, fg, stex),
-                (&*shade_pipeline, sg, shade_tex),
-            ],
-            (None, None) => vec![(&*primary_pipeline, &data_group, &tex_group)],
-        };
-        let (target, channels) = lit_pass.as_ref().map_or((&output, 1), |pass| (&pass.4, 4));
-        Ok(Some(StampPreview::Reading(self.dispatch_stamp_readback(id, [width, height, channels], "stamp preview", &passes, target))))
+        let passes = second_pass.iter().map(|(data, tex)| (&*plain_pipeline, data, tex))
+            .chain([(&*primary_pipeline, &data_group, &tex_group)])
+            .collect::<Vec<_>>();
+        Ok(Some(StampPreview::Reading(self.dispatch_stamp_readback(id, [width, height, 1], "stamp preview", &passes, &output))))
     }
 
     fn stamp_preview_data(

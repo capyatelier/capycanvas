@@ -96,10 +96,7 @@ enum ResolveOut {
     Mask,
 }
 
-macro_rules! resolve_scalar_io {
-    ($pigment:literal) => {
-        concat!(
-            r#"
+const RESOLVE_SCALAR_IO: &str = r#"
 const IS_SCALAR: bool = true;
 const PREVIEW_SLOT_BIT: u32 = 0x40000000u;
 const PREVIEW_SLOT_MASK: u32 = 0x3fffffffu;
@@ -141,20 +138,12 @@ fn read_stroke_texel(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, read_stroke_alpha(slot, lx, ly));
 }
 fn resolve_pigment(raw: vec4<f32>) -> vec3<f32> {
-"#,
-            $pigment,
-            r#"}
+    return params.constant_color.rgb;
+}
 fn read_wet_amount(slot: u32, lx: u32, ly: u32) -> f32 {
     return 0.0;
 }
-"#
-        )
-    };
-}
-
-const RESOLVE_SCALAR_IO: &str = resolve_scalar_io!("    return params.constant_color.rgb;\n");
-
-const RESOLVE_SCALAR_SECOND_IO: &str = resolve_scalar_io!("    return second_tone(params.constant_color.rgb, raw.r);\n");
+"#;
 
 const RESOLVE_COLOR_SDR_IO: &str = r#"
 const IS_SCALAR: bool = false;
@@ -301,9 +290,6 @@ fn read_second_word(slot: u32, lx: u32, ly: u32) -> u32 {
     }
     return select(q.x, q.y, (lx & 2u) != 0u);
 }
-fn second_lit(raw: vec4<f32>, u: f32) -> vec4<f32> {
-    return vec4<f32>(u, 0.0, 0.0, raw.a);
-}
 "#;
 
 const SECOND_READ_PAIRS: &str = r#"
@@ -321,12 +307,6 @@ fn read_second_word(slot: u32, lx: u32, ly: u32) -> u32 {
 }
 "#;
 
-const SECOND_LIT_COLOR: &str = r#"
-fn second_lit(raw: vec4<f32>, u: f32) -> vec4<f32> {
-    return vec4<f32>(second_tone(raw.rgb / raw.a, u) * raw.a, raw.a);
-}
-"#;
-
 const RESOLVE_SECOND_SAMPLE: &str = r#"
 fn read_second_grid(gx: i32, gy: i32) -> f32 {
     if gx < 0 || gy < 0 || gx >= 384 || gy >= 384 {
@@ -338,30 +318,14 @@ fn read_second_grid(gx: i32, gy: i32) -> f32 {
     }
     let lx = u32(gx & 63);
     let word = read_second_word(u32(slot), lx, u32(gy & 63));
-    let pair = select(unpack2x16unorm(word), unpack2x16snorm(word), params.preview_slots.x == 3);
+    let pair = unpack2x16unorm(word);
     return select(pair.x, pair.y, (lx & 1u) != 0u);
-}
-fn second_shading(g: vec2<i32>) -> f32 {
-    let k = bitcast<f32>(params.preview_slots.y);
-    if params.preview_slots.x == 3 {
-        return clamp(k * read_second_grid(g.x, g.y), -1.0, 1.0);
-    }
-    let angle = bitcast<f32>(params.preview_slots.z);
-    let scale = 0.5 * bitcast<f32>(params.preview_slots.w);
-    let slope = scale * vec2<f32>(
-        read_second_grid(g.x + 1, g.y) - read_second_grid(g.x - 1, g.y),
-        read_second_grid(g.x, g.y + 1) - read_second_grid(g.x, g.y - 1),
-    );
-    return second_relief(slope, vec2<f32>(cos(angle), sin(angle)), k, params.preview_slots.x == 6);
 }
 fn read_stroke_sample(local_p: vec2<i32>, world: vec2<f32>, mode_flags: u32) -> vec4<f32> {
     let shifted = local_p + vec2<i32>(64, 64);
     let raw = read_grid_texel(shifted.x, shifted.y);
     if raw.a <= 0.0 {
         return raw;
-    }
-    if params.preview_slots.x > 2 {
-        return second_lit(raw, second_shading(shifted));
     }
     let s = read_second_grid(shifted.x, shifted.y);
     return raw * (second_coverage(raw.a, s, params.preview_slots.x, bitcast<f32>(params.preview_slots.y)) / raw.a);
@@ -371,11 +335,11 @@ fn read_stroke_sample(local_p: vec2<i32>, world: vec2<f32>, mode_flags: u32) -> 
 pub(crate) const SECOND_MODES: [StorageMode; 4] =
     [StorageMode::Scalar, StorageMode::ColorSdr, StorageMode::ColorHdr16, StorageMode::ColorF32];
 
-const SECOND_IO: [(&str, &str, &str); 4] = [
-    (RESOLVE_SCALAR_SECOND_IO, SECOND_READ_SCALAR, ""),
-    (RESOLVE_COLOR_SDR_IO, SECOND_READ_PAIRS, SECOND_LIT_COLOR),
-    (RESOLVE_COLOR_HDR16_IO, SECOND_READ_PAIRS, SECOND_LIT_COLOR),
-    (RESOLVE_COLOR_F32_IO, SECOND_READ_WIDE, SECOND_LIT_COLOR),
+const SECOND_IO: [(&str, &str); 4] = [
+    (RESOLVE_SCALAR_IO, SECOND_READ_SCALAR),
+    (RESOLVE_COLOR_SDR_IO, SECOND_READ_PAIRS),
+    (RESOLVE_COLOR_HDR16_IO, SECOND_READ_PAIRS),
+    (RESOLVE_COLOR_F32_IO, SECOND_READ_WIDE),
 ];
 
 const RESOLVE_REDUCED_COMMON: &str = r#"
@@ -631,7 +595,7 @@ fn resolve_wgsl(space: layer_core::color::RgbSpace, sampling: &str, mode: Storag
     compose_resolve(space, sampling, out_kind, &[io, sample])
 }
 
-fn resolve_second_wgsl(space: layer_core::color::RgbSpace, sampling: &str, io: (&str, &str, &str), out_kind: ResolveOut) -> String {
+fn resolve_second_wgsl(space: layer_core::color::RgbSpace, sampling: &str, io: (&str, &str), out_kind: ResolveOut) -> String {
     compose_resolve(
         space,
         sampling,
@@ -640,9 +604,7 @@ fn resolve_second_wgsl(space: layer_core::color::RgbSpace, sampling: &str, io: (
             io.0,
             RESOLVE_GRID,
             io.1,
-            io.2,
             include_str!("second_tip.wgsl"),
-            include_str!("second_light.wgsl"),
             RESOLVE_SECOND_SAMPLE,
         ],
     )
@@ -766,38 +728,6 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode, paper: bool
             ]).into_owned()
         }
     }
-}
-
-fn accum_signed_wgsl() -> String {
-    compose_wgsl(&[
-        ACCUM_RECORDS_WGSL,
-        include_str!("accum_common.wgsl"),
-        include_str!("tip.wgsl"),
-        include_str!("tone.wgsl"),
-        include_str!("accum_signed.wgsl"),
-    ])
-    .into_owned()
-}
-
-fn strip_field_wgsl() -> String {
-    compose_wgsl(&[
-        include_str!("strip_lit.wgsl"),
-        include_str!("tip.wgsl"),
-        include_str!("tone.wgsl"),
-        include_str!("strip_field.wgsl"),
-    ])
-    .into_owned()
-}
-
-fn strip_shade_wgsl(space: layer_core::color::RgbSpace) -> String {
-    let working = working_color::source(space);
-    compose_wgsl(&[
-        working.as_str(),
-        include_str!("strip_lit.wgsl"),
-        include_str!("second_light.wgsl"),
-        include_str!("strip_shade.wgsl"),
-    ])
-    .into_owned()
 }
 
 fn promote_wgsl() -> String {
@@ -1044,7 +974,6 @@ pub(crate) struct StampPipelines {
     pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::COUNT],
     pub accum_paper: [[Deferred<wgpu::ComputePipeline>; 2]; SECOND_MODES.len()],
     pub accum_color_fast: [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS],
-    pub accum_signed: Deferred<wgpu::ComputePipeline>,
     pub resolve: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
     pub resolve_half: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
     pub resolve_direct: [Deferred<wgpu::ComputePipeline>; 2],
@@ -1064,8 +993,6 @@ pub(crate) struct StampPipelines {
     pub preview_second: Deferred<wgpu::ComputePipeline>,
     pub preview_paper: Deferred<wgpu::ComputePipeline>,
     pub preview_second_paper: Deferred<wgpu::ComputePipeline>,
-    pub strip_field: Deferred<wgpu::ComputePipeline>,
-    pub strip_shade: Deferred<wgpu::ComputePipeline>,
     pub promote: Deferred<wgpu::ComputePipeline>,
     pub promote_reduced: Deferred<wgpu::ComputePipeline>,
     pub copy_slots: Deferred<wgpu::ComputePipeline>,
@@ -1304,8 +1231,6 @@ impl StampPipelines {
             device, "stamp accum color fast".into(), &accum_pl_layout,
             &accum_shaders[StorageMode::ColorSdr.index()], ACCUM_ORDERED, true,
         );
-        let accum_signed_shader = Deferred::wgsl(device, "stamp accum signed", accum_signed_wgsl());
-        let accum_signed = Deferred::compute(device, "stamp accum signed", &accum_pl_layout, &accum_signed_shader, "main");
         let resolve_shaders = modes.map(|mode| {
             Deferred::wgsl(device, "stamp resolve", resolve_wgsl(space, sampling, mode, ResolveOut::Rgba32Float))
         });
@@ -1368,12 +1293,6 @@ impl StampPipelines {
         let preview_second_paper_shader = Deferred::wgsl(device, "stamp preview second paper", preview_wgsl(true, true));
         let preview_second_paper =
             Deferred::compute(device, "stamp preview second paper", &preview_second_paper_pl_layout, &preview_second_paper_shader, "stamp");
-        let strip_field_shader = Deferred::wgsl(device, "stamp strip field", strip_field_wgsl());
-        let strip_field =
-            Deferred::compute(device, "stamp strip field", &preview_second_pl_layout, &strip_field_shader, "main");
-        let strip_shade_shader = Deferred::wgsl(device, "stamp strip shade", strip_shade_wgsl(space));
-        let strip_shade =
-            Deferred::compute(device, "stamp strip shade", &preview_second_pl_layout, &strip_shade_shader, "main");
         let promote_shader = Deferred::wgsl(device, "stamp promote", promote_wgsl());
         let promote = Deferred::compute(device, "stamp promote", &promote_pl_layout, &promote_shader, "main");
         let promote_reduced_shader = Deferred::wgsl(device, "stamp promote reduced", promote_reduced_wgsl());
@@ -1419,7 +1338,6 @@ impl StampPipelines {
             accum,
             accum_paper,
             accum_color_fast,
-            accum_signed,
             resolve,
             resolve_half,
             resolve_direct,
@@ -1439,8 +1357,6 @@ impl StampPipelines {
             preview_second,
             preview_paper,
             preview_second_paper,
-            strip_field,
-            strip_shade,
             promote,
             promote_reduced,
             copy_slots,
@@ -1516,10 +1432,8 @@ impl StampPipelines {
         mode: StorageMode,
         variants: u16,
         include_half: bool,
-        signed: bool,
     ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         self.accum_pipelines(StorageMode::Scalar, variants).chain([
-            signed.then_some(&self.accum_signed),
             Some(&self.copy_slots),
             Some(self.resolve_second_pipeline(mode, false)),
             include_half.then(|| self.resolve_second_pipeline(mode, true)),
@@ -1528,8 +1442,8 @@ impl StampPipelines {
         .flatten())
     }
 
-    pub fn second_ready(&self, mode: StorageMode, variants: u16, include_half: bool, signed: bool) -> bool {
-        self.second_pipelines(mode, variants, include_half, signed).all(Deferred::ready)
+    pub fn second_ready(&self, mode: StorageMode, variants: u16, include_half: bool) -> bool {
+        self.second_pipelines(mode, variants, include_half).all(Deferred::ready)
     }
 
     pub fn resolve_mask_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
@@ -1682,9 +1596,6 @@ mod tests {
                 preview_wgsl(true, false),
                 preview_wgsl(false, true),
                 preview_wgsl(true, true),
-                accum_signed_wgsl(),
-                strip_field_wgsl(),
-                strip_shade_wgsl(layer_core::color::RgbSpace::Srgb),
                 promote_wgsl(),
                 promote_reduced_wgsl(),
                 include_str!("copy_slots.wgsl").to_owned(),
@@ -1834,7 +1745,6 @@ mod tests {
             let constants = accum_constants(ACCUM_ORDERED, variant, true);
             check(&format!("stamp accum color fast {variant}"), &color_sdr, &constants);
         }
-        check("stamp accum signed", &accum_signed_wgsl(), &[]);
         let sampling = crate::pipeline_device::float_sampling_wgsl(true);
         for out in [ResolveOut::Rgba32Float, ResolveOut::Rgba16Float] {
             for mode in [

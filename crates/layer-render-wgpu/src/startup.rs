@@ -315,8 +315,8 @@ impl Needs {
                 return;
             }
             self.compute.extend(r.pipelines.stamp.mode_pipelines_for(mode, variants, include_half, mask, paper).cloned());
-            if let Some(second) = crate::stamp::second_field(style, mask) {
-                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, variants, include_half, second.mode == layer_core::SecondTipMode::Lightness).cloned());
+            if crate::stamp::second_field(style, mask).is_some() {
+                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, variants, include_half).cloned());
             }
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, variants, include_half, mask).cloned());
@@ -2455,19 +2455,16 @@ mod gpu_tests {
         let document = Document::new(layer_core::authored::PortableId::random(), 128, 128,
             layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         let leaf = layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::LEAF_TIP_ASSET));
-        for mode in [layer_core::SecondTipMode::Multiply, layer_core::SecondTipMode::Lightness] {
-            let brush = layer_core::BrushSnapshot {
-                second_tip: Some(layer_core::BrushSecondTip { mode, strength: 1., tip: leaf.clone(), ..Default::default() }),
-                ..Default::default()
-            };
-            renderer.prepare_startup(&document, &brush, false).unwrap();
-            crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
-                |progress| progress.brush_ready, format_args!("{mode:?} brush preparation timed out"));
-            let signed = mode == layer_core::SecondTipMode::Lightness;
-            let variants = crate::stamp::accum_variants(&layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush), false);
-            assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, variants, true, signed),
-                "{mode:?}: the second tip's passes are ready before the first preview");
-        }
+        let brush = layer_core::BrushSnapshot {
+            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 1., tip: leaf, ..Default::default() }),
+            ..Default::default()
+        };
+        renderer.prepare_startup(&document, &brush, false).unwrap();
+        crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
+            |progress| progress.brush_ready, format_args!("brush preparation timed out"));
+        let variants = crate::stamp::accum_variants(&layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush), false);
+        assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, variants, true),
+            "the second tip's passes are ready before the first preview");
     }
 
     #[test]

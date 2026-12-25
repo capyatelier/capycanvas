@@ -814,7 +814,7 @@ pub fn stamp_second_style(style: &DabStyle, second: &layer_core::BrushSecondTip)
         grain: None,
         rendering: layer_core::BrushRendering {
             accumulation: layer_core::BrushAccumulation::Max,
-            anti_aliasing: style.rendering.anti_aliasing || second.mode.shades(),
+            anti_aliasing: style.rendering.anti_aliasing,
             ..Default::default()
         },
         selection: None,
@@ -1261,7 +1261,6 @@ pub fn stamp_second_field(
             && !style.stamp_wet_mix()
             && second.strength > 0.0
             && second.mode.follows_path()
-            && (!second.mode.needs_image() || !second.tip.assets().is_empty())
     })
 }
 
@@ -1665,19 +1664,17 @@ impl BrushStampRequest {
         bounds: layer_core::Rect,
         size: [u32; 2],
         shape_strength: Option<f32>,
-        colored_ground: bool,
     ) -> bool {
         let bw = (bounds.max.x - bounds.min.x).abs();
         let bh = (bounds.max.y - bounds.min.y).abs();
-        let has_second = stamp_second_field(style, false).is_some_and(|s| !s.mode.shades() || colored_ground);
         style.is_stamp() && style.ordered_stamp && !style.stamp_wet_mix()
-            && shape_strength.is_none() && !has_second
+            && shape_strength.is_none() && stamp_second_field(style, false).is_none()
             && bounds.min.x == 0.0 && bounds.min.y == 0.0
             && bw >= size[0] as f32 && bh >= size[1] as f32 && bw <= 2048.0 && bh <= 1024.0
     }
 
     pub fn is_ordered_swatch_preview(&self) -> bool {
-        Self::ordered_swatch_eligible(&self.style, self.bounds, self.size, self.shape_strength, self.colored_ground.is_some())
+        Self::ordered_swatch_eligible(&self.style, self.bounds, self.size, self.shape_strength)
     }
 }
 

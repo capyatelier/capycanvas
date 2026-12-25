@@ -1586,7 +1586,7 @@ impl ToolMemory {
         };
         if target == crate::TipTarget::Second
             && tip.assets().is_empty()
-            && let Some(second) = self.brush(id)?.second_tip.filter(|second| second.mode.needs_image())
+            && let Some(second) = self.brush(id)?.second_tip.filter(|second| second.mode.paints_wet())
         {
             return Ok(crate::SavedBrushTip::from_tip(&second.tip));
         }

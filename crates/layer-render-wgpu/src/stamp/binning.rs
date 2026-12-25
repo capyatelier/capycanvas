@@ -310,17 +310,7 @@ unsafe impl PodBytes for PromoteParams {}
 unsafe impl PodBytes for PromoteReducedParams {}
 unsafe impl PodBytes for PromoteReducedSlot {}
 unsafe impl PodBytes for CopyParams {}
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StripLitParams {
-    pub bounds: [f32; 4],
-    pub color: [f32; 4],
-    pub light: [f32; 4],
-    pub size: [u32; 4],
-}
-
 unsafe impl PodBytes for PreviewParams {}
-unsafe impl PodBytes for StripLitParams {}
 unsafe impl PodBytes for PreviewDab {}
 unsafe impl PodBytes for WetPickupUniform {}
 unsafe impl PodBytes for WetPickupDab {}
