@@ -65,7 +65,7 @@ mod phone_restore_tests {
     }
 
     #[test]
-    fn phone_restore_desktop_keeps_starting_ids_and_remaps_only_retained_phone_grid_collisions() {
+    fn phone_restore_desktop_keeps_starting_ids_and_remaps_only_retained_phone_collisions() {
         let (mut current, mut starting, _) = colliding_phone_grid_pair();
         current.header.size = HeaderSize::Large;
         current.bands[0].extent += 19.;
@@ -74,11 +74,17 @@ mod phone_restore_tests {
         starting.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Command { command: CommandId::Undo }]).unwrap();
         let collision = starting.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id;
         assert_eq!(collision, current_last_id);
+        current = with_allocator(&current, 701);
+        let released = |first: u32| serde_json::json!([{"id": first, "control": {"kind": "color"}}, {"id": 700, "control": {"kind": "command", "command": "undo"}}]);
+        current.phone = Some(released(collision));
         assert!(current.starting_layout_available(&starting, false));
         let restored = current.starting_layout_candidate(&starting, false).unwrap();
         restored.validate().unwrap();
         assert_eq!(desktop(&restored), desktop(&starting));
         assert_eq!(restored.panels, starting.panels);
+        let moved = restored.phone.as_ref().unwrap()[0]["id"].as_u64().unwrap() as u32;
+        assert!(moved >= allocator(&current) && moved < allocator(&restored), "1.1.3 rejects a layout whose phone and desktop tools share an ID");
+        assert_eq!(restored.phone, Some(released(moved)));
         let restored_grid = restored.phone_grid.as_ref().unwrap();
         let current_grid = current.phone_grid.as_ref().unwrap();
         assert_eq!(restored_grid.tool_settings_bar, current_grid.tool_settings_bar);

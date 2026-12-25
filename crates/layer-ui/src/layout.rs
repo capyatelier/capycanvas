@@ -2329,16 +2329,18 @@ impl DockLayout {
             .next_tile_id
             .max(starting.next_tile_id)
             .max(highest.checked_add(1).ok_or("Toolbar tile ID space exhausted")?);
-        if let Some(grid) = &mut candidate.phone_grid {
-            for tile in &mut grid.tiles {
-                if desktop.contains(&tile.id) {
-                    tile.id = candidate.next_tile_id;
-                    candidate.next_tile_id = candidate
-                        .next_tile_id
-                        .checked_add(1)
-                        .ok_or("Toolbar tile ID space exhausted")?;
-                }
-            }
+        let next = &mut candidate.next_tile_id;
+        let mut fresh = || -> Result<u32, String> {
+            let id = *next;
+            *next = id.checked_add(1).ok_or("Toolbar tile ID space exhausted")?;
+            Ok(id)
+        };
+        for tile in candidate.phone_grid.iter_mut().flat_map(|grid| &mut grid.tiles) {
+            if desktop.contains(&tile.id) { tile.id = fresh()?; }
+        }
+        let released = candidate.phone.iter_mut().filter_map(|phone| phone.as_array_mut()).flatten().filter_map(|tile| tile.get_mut("id"));
+        for id in released {
+            if id.as_u64().and_then(|id| u32::try_from(id).ok()).is_some_and(|id| desktop.contains(&id)) { *id = fresh()?.into(); }
         }
         candidate.validate()?;
         Ok(candidate)
@@ -2349,6 +2351,7 @@ impl DockLayout {
     }
     pub(crate) fn canonical_for_equality(layout: &Self) -> Self {
         let mut normalized = crate::durable_layout(layout);
+        normalized.phone = None;
         normalized.next_tile_id = 0;
         for panel in &mut normalized.panels {
             if let Ok(tiles) = panel.tiles_mut() {
@@ -2368,7 +2371,6 @@ impl DockLayout {
     }
     pub(crate) fn canonical_for_desktop_equality(layout: &Self) -> Self {
         let mut normalized = Self::canonical_for_equality(layout);
-        normalized.phone = None;
         normalized.phone_grid = None;
         normalized
     }
