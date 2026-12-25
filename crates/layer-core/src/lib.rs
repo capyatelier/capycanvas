@@ -327,8 +327,6 @@ pub const MAX_BRUSH_DIAMETER: f32 = 32_768.0;
 pub const MAX_BRUSH_MAPPINGS: usize = 32;
 pub const MAX_BRUSH_SCATTER_DIAMETERS: f32 = 16.0;
 pub const SCATTER_DYNAMIC_DIAMETERS: f32 = 2.0;
-pub const MAX_CONTACT_POOL_GROWTH: f32 = 0.46;
-pub const CONTACT_POOL_EDGE: f32 = 0.12;
 pub const MAX_BRUSH_STAMP_COUNT: u8 = 100;
 pub const MAX_BRUSH_TIP_IMAGES: usize = 16;
 
@@ -1812,15 +1810,10 @@ impl BrushSnapshot {
         self.taper.for_input(pressure, self.fixed_auto_taper)
     }
 
-    pub fn contact_pooling_active(&self) -> bool {
-        self.contact.is_some_and(|contact| contact.pooling > 0.0)
-            && self.plain_dry_ink_contact()
-    }
-
     pub fn draws_vector_lines(&self) -> bool {
         let Some(contact) = &self.contact else { return false };
         contact.bristles.is_none() && contact.dry.is_none() && contact.paper == 0. && contact.edge_roughness == 0.
-            && contact.fiber_strength == 0. && contact.pooling == 0. && contact.depletion == 0.
+            && contact.fiber_strength == 0. && contact.depletion == 0.
             && !self.contact_breakup_active()
             && self.tip == BrushTip::AnalyticEllipse && self.execution_class() == BrushExecution::Dry && self.grain.is_none()
             && self.hardness >= contact_presets::PEN_HARDNESS && self.flow >= contact_presets::PEN_FLOW
@@ -2121,9 +2114,7 @@ impl BrushSnapshot {
             .min(MAX_BRUSH_SCATTER_DIAMETERS)
             .hypot(scatter[1].min(MAX_BRUSH_SCATTER_DIAMETERS))
             * extent;
-        let pooled = if self.contact_pooling_active() { self.contact.map_or(0.0, |c| c.pooling) } else { 0.0 };
-        let pool_edge = (1.0 + MAX_CONTACT_POOL_GROWTH * pooled) * (1.0 + CONTACT_POOL_EDGE * pooled);
-        let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5 * pool_edge, |m|
+        let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5, |m|
             m.poses.iter().flat_map(|p| p.radii).fold(1_f32, f32::max) * 1.5);
         let second = self.active_second_tip().filter(|second| second.mode.follows_path()).map_or(0.0, |second| second.reach(diameter));
         (shape_radius * contact_extent + scatter_radius + 2.0).max(second)
@@ -4684,9 +4675,10 @@ mod tests {
     #[test]
     fn contact_breakup_defaults_validation_legality_and_vector_exclusion() {
         let legacy: BrushContact = serde_json::from_str(
-            r#"{"bristles":null,"dry":null,"paper":0.0,"pressure_gain":0.65,"edge_roughness":0.1,"edge_scale":2.0,"fibers":24.0,"fiber_strength":0.0,"pooling":0.0,"depletion":0.0}"#,
+            r#"{"bristles":null,"dry":null,"paper":0.0,"pressure_gain":0.65,"edge_roughness":0.1,"edge_scale":2.0,"fibers":24.0,"fiber_strength":0.0,"pooling":0.8,"depletion":0.0}"#,
         )
         .unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap().get("pooling"), None);
         assert_eq!(legacy.breakup, 0.0);
         assert_eq!(legacy.breakup_speed, DEFAULT_BREAKUP_SPEED);
 

@@ -327,7 +327,7 @@ fn a_brush_blend_mode_equals_the_layer_blend_mode_when_predicted_or_committed_an
         canvas.paint(layer, test_style(BrushExecution::Dry), soft([100., 60.], [0.9, 0.1, 0.6, 1.], 90., 0.));
         canvas.paint(layer, test_style(BrushExecution::Dry), soft([300., 90.], [0.05, 0.08, 0.5, 0.8], 70., 0.3));
     };
-    let custom = layer_core::BrushContact { pooling: 0.25, linear_edge: true, ..Default::default() };
+    let custom = layer_core::BrushContact { linear_edge: true, ..Default::default() };
     layer_core::BrushSnapshot { contact: Some(custom), ..Default::default() }.validate().unwrap();
     for space in BlendSpace::ALL {
         let color = DocumentColor { depth: SampleDepth::U16, ..Default::default() };
@@ -600,7 +600,7 @@ fn independent_full_page_dispatch_preserves_contact_hull_pixels() {
     for (name,preset,center,radii,motion,angle,old_angle,large) in [
         ("tangent",P::Pencil,[255.49,256.49],[4.1,4.1],[180.,0.],0.37,0.37,false),
         ("thin-rotating",P::RoughGPen,[260.,258.],[41.,1.2],[180.,160.],1.1,-0.7,false),
-        ("pooled-offcanvas",P::BlottyInk,[1.,260.],[3.,49.],[-140.,180.],-0.8,0.6,false),
+        ("rough-offcanvas",P::BlottyInk,[1.,260.],[3.,49.],[-140.,180.],-0.8,0.6,false),
         ("fine-AA",P::Pencil,[257.,255.],[2.6,1.3],[119.,-85.],0.87,-0.42,false),
         ("rounded",P::PastelBlock,[256.7,257.1],[72.,23.],[150.,100.],0.73,-0.37,false),
         ("wide-turn",P::Charcoal,[253.,260.],[132.,28.],[210.,-140.],0.94,-0.9,false),
@@ -611,7 +611,7 @@ fn independent_full_page_dispatch_preserves_contact_hull_pixels() {
         let mut canvas=Canvas::at(DocumentColor {depth:SampleDepth::F32,..Default::default()},BlendSpace::Linear,None,extent);
         let mut style=crate::layer_tests::preset_style(preset);
         style.rendering.accumulation=BrushAccumulation::Flow;
-        if style.contact.unwrap().dry.is_none() {let c=style.contact.as_mut().unwrap();c.edge_roughness=0.9;c.pooling=1.;}
+        if style.contact.unwrap().dry.is_none() {style.contact.as_mut().unwrap().edge_roughness=0.9;}
         let mut dab=test_dab(center,[-0.15,0.7,1.9,0.6],0.41);
         dab.radii=radii;dab.motion=motion;dab.rotation=[angle.cos(),angle.sin()];
         dab.previous=[radii[0]*0.82,radii[1]*1.17,old_angle.cos(),old_angle.sin()];
@@ -898,7 +898,7 @@ fn dither_sparse_contact_pages_match_rectangular_evaluation() {
             brush.blender.cell_size = 1.;
             brush.diameter = 128.;
             brush.blender.reach = if bristles { 0.06 } else { 0.25 };
-            brush.contact = Some(layer_core::BrushContact { edge_roughness: 0.9, pooling: 1.,
+            brush.contact = Some(layer_core::BrushContact { edge_roughness: 0.9,
                 bristles: bristles.then(Default::default), ..Default::default() });
             brush.rendering.edge_after_stroke = rectangular;
             brush.validate().unwrap();

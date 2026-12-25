@@ -377,7 +377,7 @@ contact coverage before applying the stroke's paint/erase Opacity ceiling.
 projects the sweep in the nib's metric, avoiding scalloped edges on angled nibs.
 Ink combines contact requests as coverage union; Strength controls transfer and
 Opacity limits the stroke's contribution. Boundary roughness uses stationary noise. Brushed ink uses coherent
-strand gaps and declining ink supply; pooling follows the transverse profile.
+strand gaps and declining ink supply.
 The [Bristle Paintbrush](../development/bristle-paintbrush.md) retains its hair fan
 and paint-loading evaluator. These responses are distinct from solid dry-media
 relief; a textured paintbrush is not classified as dry pigment by its texture alone.

@@ -917,7 +917,7 @@ fn a_hairline_flat_nib_lays_no_ink_more_than_a_pixel_beyond_its_bounds() {
     brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
     brush.grain = None;
     brush.contact = brush.contact.map(|contact| layer_core::BrushContact {
-        bristles: None, paper: 0., edge_roughness: 0., fiber_strength: 0., pooling: 0., depletion: 0., ..contact
+        bristles: None, paper: 0., edge_roughness: 0., fiber_strength: 0., depletion: 0., ..contact
     });
     let rotation = [0.96f32.sqrt(), 0.2];
     let radii = [20., 0.5];
@@ -965,7 +965,7 @@ fn strand_ink_pressed_harder_mid_stroke_fills_in_at_once() {
     brush.grain = None;
     brush.diameter = 40.;
     brush.mappings = std::sync::Arc::from([]);
-    brush.contact = brush.contact.map(|contact| layer_core::BrushContact { paper: 0., edge_roughness: 0., depletion: 0., pooling: 0., ..contact });
+    brush.contact = brush.contact.map(|contact| layer_core::BrushContact { paper: 0., edge_roughness: 0., depletion: 0., ..contact });
     let path = |t: f32| Point { x: 20. + 216. * t, y: 128. };
     let firm = ink_stroke(brush.clone(), 72, path, |_| 1.);
     let stepped = ink_stroke(brush, 72, path, |t| if t < 0.5 { 0.2 } else { 1. });
@@ -1051,7 +1051,8 @@ fn blotty_pen_rims_stay_crisp_from_the_smallest_blots_to_200_px() {
 #[test]
 fn the_largest_blots_ease_inside_the_contact_reach_instead_of_cutting_straight() {
     let extent = [2304, 1024];
-    let pixels = ink_stroke_on(extent, blotty(200., 1., 0.5), 96, |t| Point { x: 1700. + 600. * t, y: 851. }, |_| 1.);
+    let brush = layer_core::BrushSnapshot { mappings: Arc::default(), ..blotty(200., 1., 0.5) };
+    let pixels = ink_stroke_on(extent, brush, 96, |t| Point { x: 1700. + 600. * t, y: 851. }, |_| 0.3);
     let alpha = |x: usize, y: usize| f32::from(pixels[(y * extent[0] as usize + x) * 4 + 3]);
     let reached: Vec<usize> = (1973..1990).filter(|&x| alpha(x, 995) > 229.).collect();
     assert!(reached.is_empty(), "blots fill to the 1.45 radius reach at x {reached:?}");

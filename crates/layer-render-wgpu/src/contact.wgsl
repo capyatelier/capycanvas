@@ -108,12 +108,10 @@ fn edge_softness(hardness: f32, axes: vec2<f32>) -> f32 {
 }
 
 fn contact_boundary(roughness: f32, pressure: f32) -> f32 {
-    var boundary = 1.0;
     if contact_feature(4u, style.contact_a.w > 0.0) {
-        boundary += (roughness - 0.5) * style.contact_a.w * (1.5 - pressure * 0.5);
+        return 1.0 + (roughness - 0.5) * style.contact_a.w * (1.5 - pressure * 0.5);
     }
-    let pool = select(0.0, style.contact_b.w, contact_feature(16u, style.contact_b.w > 0.0));
-    return boundary + pool * 0.12 * (0.3 + 0.7 * pressure);
+    return 1.0;
 }
 
 fn tooth_contact(tooth: f32, pressure: f32) -> f32 {

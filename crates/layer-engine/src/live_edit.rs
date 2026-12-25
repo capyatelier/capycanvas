@@ -1567,7 +1567,6 @@ mod tests {
         marker_130.diameter = 8.0;
         marker_130.stabilization.strength = 0.0;
         marker_130.rendering.blend_mode = BrushBlendMode::Multiply;
-        marker_130.contact.as_mut().unwrap().pooling = 0.01;
         marker_130.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
         marker_130.taper = marker_130.taper_for_input(false);
         marker_130.mappings = Arc::from([
@@ -1626,7 +1625,6 @@ mod tests {
         blotty_139.diameter = 54.0;
         blotty_139.shape.size_jitter = 0.1;
         blotty_139.stabilization.strength = 0.0;
-        blotty_139.contact.as_mut().unwrap().pooling = 1.0;
         blotty_139.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
         blotty_139.taper = blotty_139.taper_for_input(false);
         blotty_139.mappings = Arc::from([

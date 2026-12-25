@@ -6617,7 +6617,7 @@ impl StyleGpu {
                 if contact.edge_relative > 0. { -edge_scale } else { edge_scale },
                 contact.fibers,
                 contact.fiber_strength,
-                contact.pooling,
+                0.,
             ];
             result.contact_c = [
                 contact.pressure_gain,

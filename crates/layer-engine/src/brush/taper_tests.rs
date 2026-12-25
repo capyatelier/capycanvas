@@ -73,7 +73,7 @@ const DRY: [DefaultBrushPreset; 16] = [
     DefaultBrushPreset::PastelPencil,
 ];
 
-const INK: [DefaultBrushPreset; 16] = [
+const INK: [DefaultBrushPreset; 18] = [
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::FineDaggerAirbrush,
@@ -89,6 +89,8 @@ const INK: [DefaultBrushPreset; 16] = [
     DefaultBrushPreset::Fude,
     DefaultBrushPreset::WetInk,
     DefaultBrushPreset::BlottyInk,
+    DefaultBrushPreset::BlottyInkFlooded,
+    DefaultBrushPreset::PermanentFineMarker,
     DefaultBrushPreset::BrushedInk,
 ];
 
@@ -144,13 +146,12 @@ fn only_uniform_contact_and_dry_flow_brushes_taper() {
         brush.taper = taper(TaperMode::Fixed, [2., 2.]);
         let fixed = tapers(&brush);
         brush.taper.mode = TaperMode::Off;
-        let pooled = tapers(&brush);
+        assert!(!tapers(&brush), "{preset:?}");
         assert_eq!(
             fixed,
-            INK.contains(&preset) || MATERIALS.contains(&preset) || DRY.contains(&preset) || STAMPS.contains(&preset) || pooled,
+            INK.contains(&preset) || MATERIALS.contains(&preset) || DRY.contains(&preset) || STAMPS.contains(&preset),
             "{preset:?}"
         );
-        assert_eq!(pooled, fixed && brush.contact_pooling_active(), "{preset:?}");
     }
     let mut uniform_dry = layer_core::default_brush(DefaultBrushPreset::Pencil);
     uniform_dry.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
@@ -291,8 +292,6 @@ fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
         point: crate::test_support::point(d, 0., pressure, d as u32),
         response_lanes: [pressure; 5],
         speed: 0.,
-        pool_dwell: 0.,
-        speed_known: false,
         direction_turns: 0.,
         direction_unwrapped: 0.,
         stroke_distance: d,
@@ -1301,14 +1300,13 @@ fn dry_taper_shapes_width_tone_completions_floors_and_body_matches_off() {
 }
 
 #[test]
-fn ink_breakup_and_pooling_held_previews_match_released_dabs_across_96_cases() {
+fn ink_breakup_held_previews_match_released_dabs_across_72_cases() {
     let mut compared = 0usize;
     let steady = |index: u32| index * 4_000;
     let slow_then_fast = |index: u32| if index < 200 { index * 40_000 } else { 200 * 40_000 + (index - 200) * 2_000 };
     for (preset, breakup, elapsed) in [
         (DefaultBrushPreset::Fude, 0.6, &steady as &dyn Fn(u32) -> u32),
         (DefaultBrushPreset::BrushedInk, 0.6, &steady),
-        (DefaultBrushPreset::WetInk, 0.0, &slow_then_fast),
         (DefaultBrushPreset::WetInk, 0.6, &slow_then_fast),
     ] {
         for taper_cfg in [
@@ -1364,11 +1362,11 @@ fn ink_breakup_and_pooling_held_previews_match_released_dabs_across_96_cases() {
             }
         }
     }
-    assert_eq!(compared, 96);
+    assert_eq!(compared, 72);
 }
 
 #[test]
-fn auto_taper_end_length_scales_with_lift_speed_and_pooling_grows_bulbous_ends() {
+fn auto_taper_end_length_scales_with_lift_speed() {
     use layer_core::{BrushCombine, BrushCurve, BrushMapping, BrushSensor, BrushTarget};
 
     let with_tilt = |mut brush: BrushSnapshot| {
@@ -1491,44 +1489,6 @@ fn auto_taper_end_length_scales_with_lift_speed_and_pooling_grows_bulbous_ends()
             fixed_stop.last().unwrap().radii,
             "tilt={tilt:?}: Fixed taper ignores lift speed"
         );
-
-        let mut wet = with_tilt(layer_core::default_brush(DefaultBrushPreset::WetInk));
-        wet.stabilization.strength = 0.0;
-        wet.taper.mode = TaperMode::Off;
-
-        let wet_flick = draw(&wet, flick_pts(tilt));
-        let wet_slow = draw(&wet, slow_stop_pts(tilt, 45.0));
-        let wet_stop = draw(&wet, stop_then_lift_pts(tilt));
-        let wet_press = draw(&wet, press_then_lift_pts(tilt));
-        let wet_quick_tap = draw(&wet, vec![make_pt(100.0, 0.85, tilt, 0)]);
-
-        let wet_body_r = mid_r(&wet_flick);
-        let wet_flick_end_r = wet_flick.last().unwrap().radii[0];
-        let wet_slow_end_r = wet_slow.last().unwrap().radii[0];
-        let wet_stop_end_r = wet_stop.last().unwrap().radii[0];
-        let wet_press_r = wet_press.iter().map(|d| d.radii[0]).fold(0.0_f32, f32::max);
-        let wet_tap_r = wet_quick_tap[0].radii[0];
-
-        assert!((wet_flick_end_r - wet_body_r).abs() < 0.05, "tilt={tilt:?}: fast WetInk flick does not bloat");
-        assert!(wet_slow_end_r > wet_body_r * 1.15, "tilt={tilt:?}: WetInk slow stop grows bulbous ({wet_slow_end_r} vs {wet_body_r})");
-        assert!(wet_stop_end_r > wet_slow_end_r, "tilt={tilt:?}: WetInk stop-then-lift grows fuller bulb ({wet_stop_end_r} vs {wet_slow_end_r})");
-        assert!(wet_press_r > wet_tap_r * 1.25, "tilt={tilt:?}: WetInk press-then-lift grows wider bulb than quick tap ({wet_press_r} vs {wet_tap_r})");
-
-        let mut wet_auto = wet.clone();
-        wet_auto.taper.mode = TaperMode::Auto;
-        let wet_auto_flick = draw(&wet_auto, flick_pts(tilt));
-        let wet_auto_slow = draw(&wet_auto, slow_stop_pts(tilt, 45.0));
-        let wet_auto_stop = draw(&wet_auto, stop_then_lift_pts(tilt));
-        assert!(wet_auto_flick.last().unwrap().radii[0] < wet_body_r * 0.25, "tilt={tilt:?}: WetInk Auto flick still tapers");
-        assert!(wet_auto_slow.last().unwrap().radii[0] > wet_body_r * 1.15, "tilt={tilt:?}: WetInk Auto slow stop stays bulbous");
-        assert!(wet_auto_stop.last().unwrap().radii[0] > wet_body_r * 1.30, "tilt={tilt:?}: WetInk Auto stop-then-lift stays bulbous");
-
-        let mut no_pool_wet = wet.clone();
-        no_pool_wet.contact.as_mut().unwrap().pooling = 0.0;
-        no_pool_wet.mappings = no_pool_wet.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
-        let np_flick = draw(&no_pool_wet, flick_pts(tilt));
-        let np_stop = draw(&no_pool_wet, stop_then_lift_pts(tilt));
-        assert_eq!(np_flick.last().unwrap().radii, np_stop.last().unwrap().radii, "tilt={tilt:?}: pooling=0 off does not bloat");
     }
 }
 
@@ -1537,7 +1497,6 @@ struct Staged {
     whole: Vec<Dab>,
     before_hold: usize,
     capped: bool,
-    retained: usize,
 }
 
 fn staged_and_whole(brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext, points: &[StrokePoint], frame: u32, hold_from: u32) -> Staged {
@@ -1548,7 +1507,7 @@ fn staged_and_whole(brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext
     };
     let mut generator = DabGenerator::new(RgbSpace::Srgb);
     start(&mut generator);
-    let (mut held, mut live, mut fed, mut before_hold, mut capped, mut retained) = (HeldStroke::default(), Vec::new(), Vec::new(), 0, false, 0);
+    let (mut held, mut live, mut fed, mut before_hold, mut capped) = (HeldStroke::default(), Vec::new(), Vec::new(), 0, false);
     for (index, &point) in points.iter().enumerate() {
         let end = index as u32 + 1;
         if end == count {
@@ -1560,7 +1519,6 @@ fn staged_and_whole(brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext
         if end.is_multiple_of(frame) && end < count {
             held.seal();
             held.release(&generator, brush, Release::Settled, |slice| live.extend_from_slice(slice));
-            retained = retained.max(held.retained());
         }
         capped |= held.capped();
         if end == hold_from {
@@ -1578,25 +1536,7 @@ fn staged_and_whole(brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext
     crate::live_edit::stage_tapered_stroke(points, held.cuts(), true, brush, &mut replay, None)
         .unwrap()
         .release(&replay, brush, Release::All, |slice| whole.extend_from_slice(slice));
-    Staged { live, whole, before_hold, capped, retained }
-}
-
-#[test]
-fn a_pooled_hold_at_one_eighth_zoom_with_screen_size_matches_its_replay() {
-    let mut brush = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    brush.diameter = 38.;
-    brush.stabilization.strength = 0.;
-    brush.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
-    brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
-    let ctx = layer_core::OrderedStrokeContext::for_view(false, 0.125, 1.);
-    assert_eq!(ctx.diameter_scale(&brush), 8.);
-    let mut points: Vec<_> = (0..=79u32).map(|i| crate::test_support::point(20. + 9.6 * i as f32, 64., 1., i * 4_000)).collect();
-    let hold_from = points.len() as u32;
-    let last = *points.last().unwrap();
-    points.extend((1..=62u32).map(|i| StrokePoint { elapsed_micros: last.elapsed_micros + i * 16_000, ..last }));
-    let Staged { live, whole, before_hold, .. } = staged_and_whole(&brush, ctx, &points, 4, hold_from);
-    assert!(before_hold > 0, "part of the line is saved before the hold");
-    assert_eq!(live, whole, "the staged line equals one release of the same cuts");
+    Staged { live, whole, before_hold, capped }
 }
 
 #[test]
@@ -1612,7 +1552,7 @@ fn a_capped_start_keeps_its_length_when_the_lift_slows() {
     let hold_from = points.len() as u32;
     let last = *points.last().unwrap();
     points.extend((1..=75u32).map(|i| StrokePoint { elapsed_micros: last.elapsed_micros + i * 4_000, ..last }));
-    let Staged { live, whole, before_hold, capped, .. } = staged_and_whole(&brush, ctx, &points, 64, hold_from);
+    let Staged { live, whole, before_hold, capped } = staged_and_whole(&brush, ctx, &points, 64, hold_from);
     assert!(capped, "the held window caps");
     assert!(before_hold > 0, "the start is saved while the line is fast");
     assert_eq!(live.len(), whole.len());
@@ -1633,7 +1573,6 @@ fn permanent_fine_marker_130() -> BrushSnapshot {
     contact.edge_scale = 0.7;
     contact.fibers = 10.0;
     contact.fiber_strength = 0.0;
-    contact.pooling = 0.01;
     contact.pressure_gain = 0.65;
     brush.mappings = std::sync::Arc::from([
         layer_core::BrushMapping {
@@ -1682,7 +1621,6 @@ fn fine_dagger_airbrush_138() -> BrushSnapshot {
     let contact = brush.contact.as_mut().unwrap();
     contact.edge_roughness = 0.0;
     contact.fiber_strength = 0.0;
-    contact.pooling = 0.0;
     contact.pressure_gain = 1.0;
     brush.mappings = std::sync::Arc::from([
         layer_core::BrushMapping {
@@ -1744,7 +1682,6 @@ fn blotty_ink_139() -> BrushSnapshot {
     contact.edge_roughness = 1.0;
     contact.edge_scale = 8.91;
     contact.edge_relative = 0.165;
-    contact.pooling = 1.0;
     contact.paper = 0.0;
     contact.fiber_strength = 0.0;
     contact.depletion = 0.0;
@@ -2080,142 +2017,26 @@ fn thinned_preview_preserves_extra_diameter_scaling_and_random_diameter_skips_th
 }
 
 #[test]
-fn pool_reach_and_lift_speed_use_the_drawn_diameter_below_one_pixel() {
-    let mut brush = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    brush.taper = BrushTaper { mode: TaperMode::Off, ..BrushTaper::default() };
-    brush.diameter = 4.;
-    let plan = TaperPlan::new(&brush, 0.125).unwrap();
-    let drawn = layer_core::OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), 0.125);
-    assert!(drawn < 1.);
-    assert_eq!(plan.pool_reach(), 1.4 * drawn);
-}
-
-#[test]
-fn a_dense_pooled_hold_releases_what_leaves_the_held_window() {
-    let mut brush = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    brush.diameter = 64.;
-    brush.taper = BrushTaper { mode: TaperMode::Off, ..BrushTaper::default() };
-    brush.stabilization.strength = 0.;
-    brush.stabilization.pressure_smoothing = 0.;
-    let ctx = layer_core::OrderedStrokeContext::for_view(false, 1., 1.);
-    let mut points = vec![crate::test_support::point(20., 64., 1., 0)];
-    let (mut x, mut t) = (20f32, 0u32);
-    for _ in 0..10_000 {
-        x += 0.004;
-        t += 4_000;
-        points.push(crate::test_support::point(x, 64., 0.25, t));
-        t += 16_000;
-        points.push(crate::test_support::point(x, 64., 1., t));
-    }
-    let Staged { live, whole, capped, retained, .. } = staged_and_whole(&brush, ctx, &points, 64, 0);
-    assert!(capped);
-    assert!(retained <= 16_384 + 64, "{retained} records stay held");
-    assert_eq!(live, whole, "the staged line equals one release of the same cuts");
-}
-
-#[test]
-fn each_rest_is_one_pool_stop() {
-    let mut brush = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    brush.stabilization.strength = 0.;
-    brush.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
-    let mut generator = DabGenerator::new(RgbSpace::Srgb);
-    generator.reset_for_stroke(StrokeId(43), &brush);
-    generator.begin_taper(&brush);
-    let mut dabs = Vec::new();
-    let (mut x, mut t) = (20f32, 0u32);
-    for _ in 0..3 {
-        for _ in 0..20 {
-            generator.append(crate::test_support::point(x, 64., 1., t), &brush, &mut dabs);
-            x += 6.;
-            t += 8_000;
-        }
-        for _ in 0..40 {
-            generator.append(crate::test_support::point(x, 64., 1., t), &brush, &mut dabs);
-            t += 16_000;
-        }
-    }
-    generator.flush_contact(&brush, &mut dabs);
-    let plan = generator.taper.unwrap();
-    let held = HeldStroke::holding(&plan, std::mem::take(&mut generator.records), &dabs);
-    assert_eq!(held.stops().len(), 3, "{:?}", held.stops());
-}
-
-#[test]
-fn a_released_rest_is_not_found_again_in_the_moving_records_after_it() {
-    let mut brush = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    brush.diameter = 40.;
-    brush.taper = BrushTaper { mode: TaperMode::Off, ..BrushTaper::default() };
-    brush.stabilization.strength = 0.;
-    brush.stabilization.pressure_smoothing = 0.;
-    let ctx = layer_core::OrderedStrokeContext::for_view(false, 1., 1.);
-    let points: Vec<_> = [(0., 0), (20., 4), (40., 8), (40., 308), (60., 312), (80., 316), (100., 320), (120., 324)]
-        .map(|(x, ms)| crate::test_support::point(20. + x, 64., 1., ms * 1_000))
-        .to_vec();
-    for breakup in [0., 0.6] {
-        let mut brush = brush.clone();
-        brush.contact.as_mut().unwrap().breakup = breakup;
-        let start = |generator: &mut DabGenerator| {
-            generator.reset_for_stroke_with_context(StrokeId(44), &brush, ctx);
-            generator.begin_taper(&brush);
-        };
-        let mut generator = DabGenerator::new(RgbSpace::Srgb);
-        start(&mut generator);
-        let (mut held, mut live, mut fed, mut preview) = (HeldStroke::default(), Vec::new(), Vec::new(), Vec::new());
-        for (index, &point) in points.iter().enumerate() {
-            let end = index as u32 + 1;
-            if end == points.len() as u32 {
-                generator.append_end(point, &brush, &mut fed);
-            } else {
-                generator.append_committed(point, &brush, &mut fed);
-            }
-            held.stage(&mut generator, fed.drain(..), end);
-            held.seal();
-            held.release(&generator, &brush, Release::Settled, |slice| live.extend_from_slice(slice));
-            if point.position.x == 120. {
-                let mut tip = generator.clone();
-                held.present(&mut tip, &brush, 1., None, 0, &mut preview);
-            }
-        }
-        generator.finish(&brush, &mut fed);
-        held.stage(&mut generator, fed.drain(..), points.len() as u32);
-        held.seal();
-        held.release(&generator, &brush, Release::All, |slice| live.extend_from_slice(slice));
-
-        let mut replay = DabGenerator::new(RgbSpace::Srgb);
-        start(&mut replay);
-        let mut whole = Vec::new();
-        let mut once = crate::live_edit::stage_tapered_stroke(&points, held.cuts(), true, &brush, &mut replay, None).unwrap();
-        once.release(&replay, &brush, Release::All, |slice| whole.extend_from_slice(slice));
-        assert_eq!(live, whole, "breakup {breakup}: the staged line equals one release of the same cuts");
-        assert_eq!(held.cuts(), once.cuts(), "breakup {breakup}: both keep the same batches");
-        assert!(!preview.is_empty(), "breakup {breakup}");
-        for dab in &preview {
-            assert!(whole.iter().any(|saved| saved.center == dab.center), "breakup {breakup}: preview dab at {:?} is not in the line", dab.center);
-        }
-    }
-}
-
-#[test]
 fn a_held_press_keeps_pressure_out_of_ink_breakup() {
     let mut wet = layer_core::default_brush(DefaultBrushPreset::WetInk);
     wet.diameter = 38.;
     wet.stabilization.strength = 0.;
     wet.stabilization.pressure_smoothing = 0.;
     let contact = wet.contact.as_mut().unwrap();
-    (contact.pooling, contact.breakup, contact.breakup_speed) = (1., 0.2, 8.);
+    (contact.breakup, contact.breakup_speed) = (0.2, 8.);
     let mut flow_only = wet.clone();
     flow_only.mappings = vec![layer_core::BrushMapping { target: layer_core::BrushTarget::Flow, ..layer_core::BrushMapping::pressure_size() }].into();
     let auto = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
     for (label, brush) in [("off", wet.clone()), ("auto", BrushSnapshot { taper: auto, ..wet.clone() }), ("flow only", flow_only)] {
-        let at = |x: f32, t: u32| crate::test_support::point(x, 64.5, 1., t);
-        let rest = draw(&brush, vec![at(64.5, 0), at(64.5, 300_000), at(68.5, 304_000)]);
+        let at = |x: f32, pressure: f32, t: u32| crate::test_support::point(x, 64.5, pressure, t);
+        let rest = draw(&brush, vec![at(64.5, 0.5, 0), at(64.5, 1., 300_000), at(68.5, 1., 304_000)]);
         let held = rest.iter().filter(|dab| dab.center.x == 64.5).count();
-        assert!(held >= 2, "{label}: the hold adds a dab ({held})");
+        assert!(held >= 2, "{label}: the press adds a dab ({held})");
         for dab in &rest {
             assert!(dab.material[1] < 0.05 && dab.material[2] < 0.05, "{label}: no breakup at rest: {:?}", dab.material);
         }
 
-        let mut travel: Vec<_> = (0..=40u32).map(|i| at(20. + 8. * i as f32, i * 4_000)).collect();
+        let mut travel: Vec<_> = (0..=40u32).map(|i| at(20. + 8. * i as f32, 0.5, i * 4_000)).collect();
         let mut probe = DabGenerator::new(RgbSpace::Srgb);
         probe.reset_for_stroke(StrokeId(31), &brush);
         probe.begin_taper(&brush);
@@ -2225,8 +2046,8 @@ fn a_held_press_keeps_pressure_out_of_ink_breakup() {
         }
         let level = probe.breakup.as_ref().unwrap().response.level;
         assert!(level > 0.1, "{label}: fast travel breaks up ({level})");
-        travel.push(at(340., 460_000));
-        travel.push(at(344., 464_000));
+        travel.push(at(340., 1., 460_000));
+        travel.push(at(344., 1., 464_000));
         let dabs = draw(&brush, travel);
         let index = dabs.iter().rposition(|dab| dab.center.x == 340.).unwrap();
         let expected = level * (-0.3f32 / 0.12).exp();
@@ -2241,10 +2062,10 @@ fn a_preview_link_after_a_held_press_keeps_the_heading_and_drawn_distance() {
     brush.diameter = 38.;
     brush.stabilization.strength = 0.;
     brush.stabilization.pressure_smoothing = 0.;
-    brush.taper = BrushTaper { mode: TaperMode::Off, ..BrushTaper::default() };
+    brush.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
     brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
     let contact = brush.contact.as_mut().unwrap();
-    (contact.pooling, contact.breakup, contact.breakup_speed) = (1., 0.2, 8.);
+    (contact.breakup, contact.breakup_speed) = (0.2, 8.);
     let ctx = layer_core::OrderedStrokeContext::for_view(true, 4., 1.);
     let drawn = layer_core::OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), ctx.diameter_scale(&brush));
     assert_eq!(drawn, brush.resolved_diameter() / 4.);
@@ -2278,18 +2099,6 @@ fn a_preview_link_after_a_held_press_keeps_the_heading_and_drawn_distance() {
     }
 }
 
-fn pooled_wet_ink(breakup: f32) -> BrushSnapshot {
-    let mut brush = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    brush.diameter = 64.;
-    brush.taper = BrushTaper { mode: TaperMode::Off, ..BrushTaper::default() };
-    brush.stabilization.strength = 0.;
-    brush.stabilization.pressure_smoothing = 0.;
-    let contact = brush.contact.as_mut().unwrap();
-    (contact.pooling, contact.breakup) = (1., breakup);
-    brush.mappings = brush.mappings.iter().copied().filter(|m| m.sensor == layer_core::BrushSensor::Pressure).collect();
-    brush
-}
-
 fn preview_and_staged(brush: &BrushSnapshot, generator: &DabGenerator, held: &HeldStroke, tail: &[StrokePoint], end: u32) -> (Vec<Dab>, Vec<Dab>) {
     let mut tip = generator.preview();
     let mut output = Vec::new();
@@ -2306,227 +2115,30 @@ fn preview_and_staged(brush: &BrushSnapshot, generator: &DabGenerator, held: &He
 }
 
 #[test]
-fn a_preview_of_a_pending_rest_flares_the_approach_that_staging_flares() {
-    let tail = [(32.5, 0), (64.5, 4_000), (64.5, 44_000)].map(|(x, t)| crate::test_support::point(x, 64.5, 1., t));
-    let drawn = |brush: &BrushSnapshot| {
-        let mut generator = DabGenerator::new(RgbSpace::Srgb);
-        generator.reset_for_stroke(StrokeId(61), brush);
-        let pooled = generator.begin_taper(brush);
-        let (preview, staged) = preview_and_staged(brush, &generator, &HeldStroke::default(), &tail, 3);
-        let mut replay = DabGenerator::new(RgbSpace::Srgb);
-        replay.reset_for_stroke(StrokeId(61), brush);
-        replay.begin_taper(brush);
-        let mut whole = Vec::new();
-        crate::live_edit::stage_tapered_stroke(&tail, &[], true, brush, &mut replay, None)
-            .unwrap()
-            .release(&replay, brush, Release::All, |slice| whole.extend_from_slice(slice));
-        (pooled, preview, staged, whole)
-    };
-    let speed_size = |combine, output_bias| layer_core::BrushMapping {
-        sensor: layer_core::BrushSensor::Speed,
-        target: layer_core::BrushTarget::Diameter,
-        combine,
-        input_min: 0.,
-        input_max: 500.,
-        output_scale: 0.,
-        output_bias,
-        curve: layer_core::BrushCurve::LINEAR,
-    };
-    for breakup in [0., 0.6] {
-        let brush = pooled_wet_ink(breakup);
-        let original = drawn(&brush);
-        let (pooled, preview, staged, _) = &original;
-        assert!(pooled);
-        assert!(staged.iter().any(|dab| (dab.center.x - 48.5).abs() < 1e-3), "breakup {breakup}: the rest flares its approach");
-        assert_eq!(preview, staged, "breakup {breakup}: preview flares what staging flares");
-        for extra in [speed_size(layer_core::BrushCombine::Add, 0.), speed_size(layer_core::BrushCombine::Replace, 64.)] {
-            let mut sized = brush.clone();
-            sized.mappings = sized.mappings.iter().copied().chain([extra]).collect();
-            let label = format!("breakup {breakup} with {:?} size", extra.combine);
-            assert!(!can_taper(&sized), "{label}");
-            assert!(drawn(&sized) == original, "{label}: the rest keeps the preview, staging and replay of the plain brush");
-        }
-    }
-}
-
-#[test]
-fn a_preview_press_that_overfills_the_window_leaves_the_evicted_contact_unflared() {
-    let brush = pooled_wet_ink(0.);
-    let point = |i: u32| crate::test_support::point(20. + 0.001 * i as f32, 64., if i.is_multiple_of(2) { 1. } else { 0.25 }, i * 4_000);
-    let fill = |count: u32| {
-        let mut generator = DabGenerator::new(RgbSpace::Srgb);
-        generator.reset_for_stroke(StrokeId(62), &brush);
-        generator.begin_taper(&brush);
-        let (mut held, mut fed) = (HeldStroke::default(), Vec::new());
-        for i in 0..count {
-            generator.append(point(i), &brush, &mut fed);
-            held.stage(&mut generator, fed.drain(..), i + 1);
-            if held.capped() {
-                return (generator, held, i);
-            }
-        }
-        (generator, held, count)
-    };
-    let (_, _, full) = fill(40_000);
-    let (generator, mut held, staged) = fill(full);
-    assert!(!held.capped() && staged == full);
-    held.seal();
-    let last = point(full - 1);
-    let press = crate::test_support::point(last.position.x, last.position.y, 1., last.elapsed_micros + 16_000);
-    let (preview, staged) = preview_and_staged(&brush, &generator, &held, &[press], full + 1);
-    assert_eq!(preview.len(), staged.len());
-    assert_eq!(preview[0], staged[0], "the evicted first contact stays unflared in preview");
-    assert_eq!(preview, staged);
-}
-
-#[test]
-fn a_pooled_pen_redraws_a_bounded_held_area_each_frame() {
+fn ink_breakup_redraws_a_bounded_held_area_each_frame() {
     let area = |dab: &Dab| {
         let bounds = dab.bounds();
         (bounds.max.x - bounds.min.x) * (bounds.max.y - bounds.min.y)
     };
-    for diameter in [1024., 256.] {
-        let mut brush = pooled_wet_ink(0.);
-        brush.diameter = diameter;
-        let mut generator = DabGenerator::new(RgbSpace::Srgb);
-        generator.reset_for_stroke(StrokeId(65), &brush);
-        assert!(generator.begin_taper(&brush));
-        let (mut held, mut fed, mut worst) = (HeldStroke::default(), Vec::new(), 0f32);
-        for i in 0..1_440u32 {
-            let angle = i.min(1_200) as f32 / 1_200.;
-            let point = crate::test_support::point(2_000. + 1_500. * angle.cos(), 1_400. + 900. * angle.sin(), 1., i * 4_167);
-            generator.append(point, &brush, &mut fed);
-            held.stage(&mut generator, fed.drain(..), i + 1);
-            if i % 4 == 3 {
-                held.seal();
-                held.release(&generator, &brush, Release::Settled, |_| {});
-                let (mut tip, mut preview) = (generator.preview(), Vec::new());
-                held.present(&mut tip, &brush, 1., None, 0, &mut preview);
-                worst = worst.max(preview.iter().map(area).sum());
-            }
-        }
-        assert!(worst <= 4_194_304., "{diameter} px: one frame redraws {worst} px² of held contacts");
-    }
-}
-
-#[test]
-fn a_rest_flares_its_approach_alike_however_long_the_line_before_it() {
-    let brush = pooled_wet_ink(0.);
-    let flare = |prefix: Vec<StrokePoint>| {
-        let mut points = prefix;
-        let t0 = points.last().map_or(0, |last| last.elapsed_micros + 8_000);
-        let lead = (0..=44u32).map(|i| (100., -200. + 6. * i as f32)).chain((1..=83u32).map(|i| (100. + 6. * i as f32, 64.)));
-        points.extend(lead.enumerate().map(|(i, (x, y))| crate::test_support::point(x, y, 1., t0 + 8_000 * i as u32)));
-        let rest = points.last().unwrap().elapsed_micros;
-        points.extend((1..=60u32).map(|i| crate::test_support::point(598., 64., 1., rest + 16_000 * i)));
-        let stroke = layer_core::Stroke::new(
-            StrokeId(66),
-            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
-            layer_core::StrokeTool::Brush,
-            brush.clone(),
-            points,
-        )
-        .unwrap();
-        let mut dabs = Vec::new();
-        DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
-        dabs.into_iter().filter(|dab| dab.center.y == 64. && dab.center.x >= 450.).map(|dab| (dab.center.x, dab.radii[0])).collect::<Vec<_>>()
-    };
-    let dense = (0..17_000u32).map(|i| crate::test_support::point(20. + 0.001 * i as f32, -600., if i % 2 == 0 { 1. } else { 0.25 }, 4_000 * i)).collect();
-    let (short, long) = (flare(Vec::new()), flare(dense));
-    assert!(short.len() > 3 && short.len() == long.len(), "{short:?} against {long:?}");
-    assert!(short.iter().zip(&long).all(|(a, b)| (a.0 - b.0).abs() < 1e-2 && (a.1 - b.1).abs() <= 1e-3 * a.1), "{short:?} against {long:?}");
-}
-
-#[test]
-fn a_wide_pooled_line_draws_its_size_at_hand_speed_and_rests_like_a_nib() {
-    let size = |dab: &Dab| dab.radii[0].max(dab.radii[1]);
-    for diameter in [38f32, 1024.] {
-        let mut brush = pooled_wet_ink(0.);
-        brush.diameter = diameter;
-        let mut points: Vec<_> = (0..=400u32).map(|i| crate::test_support::point(20. + 8. * i as f32, 1_000., 1., i * 10_000)).collect();
-        points.extend((1..=120u32).map(|i| crate::test_support::point(3_220., 1_000., 1., 4_000_000 + i * 8_000)));
-        let stroke = layer_core::Stroke::new(
-            StrokeId(67),
-            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
-            layer_core::StrokeTool::Brush,
-            brush.clone(),
-            points,
-        )
-        .unwrap();
-        let mut dabs = Vec::new();
-        DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
-        let set = size(&dabs[0]);
-        let line = dabs.iter().filter(|dab| (20. + diameter..3_220. - 1.4 * diameter).contains(&dab.center.x)).map(size).fold(0f32, f32::max);
-        let rest = dabs.iter().map(size).fold(0f32, f32::max);
-        assert_eq!(line, set, "{diameter} px at 800 px/s draws its set size");
-        let nib = diameter.min(64.) * 0.5 * layer_core::MAX_CONTACT_POOL_GROWTH;
-        assert!(rest > set + 0.9 * nib && rest <= set + nib, "{diameter} px rests from {set} to {rest}, as a nib grows by {nib}");
-    }
-}
-
-#[test]
-fn the_stroke_bound_holds_a_fully_pooled_hard_tip() {
-    let mut brush = pooled_wet_ink(0.);
-    brush.hardness = 1.;
-    brush.contact.as_mut().unwrap().edge_roughness = 0.;
-    let mut points: Vec<_> = (0..=40u32).map(|i| crate::test_support::point(20. + 8. * i as f32, 200., 1., i * 8_000)).collect();
-    points.extend((1..=200u32).map(|i| crate::test_support::point(340., 200., 1., 320_000 + i * 8_000)));
-    let stroke = layer_core::Stroke::new(
-        StrokeId(63),
-        layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
-        layer_core::StrokeTool::Brush,
-        brush.clone(),
-        points,
-    )
-    .unwrap();
-    let mut dabs = Vec::new();
-    DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
-    let edge = dabs.iter().map(|dab| dab.radii[0].max(dab.radii[1])).fold(0f32, f32::max) * 1.12;
-    assert!(edge > 32. * 1.45 * 1.12, "the hold pools fully ({edge})");
-    assert!(edge <= brush.conservative_radius(), "{edge} fits {}", brush.conservative_radius());
-}
-
-#[test]
-fn pool_stop_lookups_end_at_the_first_later_floor() {
-    let brush = pooled_wet_ink(0.);
-    let (mut x, mut t, mut points) = (20f32, 0u32, Vec::new());
-    for i in 0..32_768u32 {
-        points.push(crate::test_support::point(x, 64., if i % 2 == 1 { 1. } else { 0.25 }, t));
-        x += 0.001;
-        t += 4_000;
-    }
-    for _ in 0..10_000 {
-        points.push(crate::test_support::point(x, 64., 0.25, t));
-        t += 16_000;
-        points.push(crate::test_support::point(x, 64., 1., t));
-        x += 0.001;
-        t += 4_000;
-    }
+    let mut brush = pen(taper(TaperMode::Fixed, [5., 5.]));
+    brush.contact.as_mut().unwrap().breakup = 0.6;
+    brush.diameter = 1_024.;
     let mut generator = DabGenerator::new(RgbSpace::Srgb);
-    generator.reset_for_stroke(StrokeId(64), &brush);
+    generator.reset_for_stroke(StrokeId(65), &brush);
     assert!(generator.begin_taper(&brush));
-    let mut dabs = Vec::new();
-    for point in points {
-        generator.append(point, &brush, &mut dabs);
-    }
-    generator.flush_contact(&brush, &mut dabs);
-    let plan = generator.taper.unwrap();
-    let records = generator.records.clone();
-    let held = HeldStroke::holding(&plan, std::mem::take(&mut generator.records), &dabs);
-    let stops = held.stops();
-    assert!(stops.len() >= 9_000, "{} stops", stops.len());
-    assert!(stops.windows(2).all(|pair| pair[0].floor <= pair[1].floor));
-    assert!(records.iter().filter(|record| record.index < stops[0].floor).count() >= 16_384);
-    let reach = plan.pool_reach();
-    let mut examined = 0;
-    for record in &records {
-        let distance = record.pose.stroke_distance;
-        let ahead = &stops[stops.partition_point(|stop| stop.distance < distance)..];
-        let found: Vec<_> = super::taper::in_reach(ahead.iter().inspect(|_| examined += 1), reach, distance, record.index).collect();
-        if record.index % 61 == 0 {
-            let rule: Vec<_> = ahead.iter().take_while(|stop| stop.distance - reach <= distance).filter(|stop| record.index >= stop.floor).take(8).collect();
-            assert!(found.len() == rule.len() && found.iter().zip(&rule).all(|(a, b)| std::ptr::eq(*a, *b)), "record {}", record.index);
+    let (mut held, mut fed, mut worst) = (HeldStroke::default(), Vec::new(), 0f32);
+    for i in 0..1_440u32 {
+        let angle = i.min(1_200) as f32 / 1_200.;
+        let point = crate::test_support::point(2_000. + 1_500. * angle.cos(), 1_400. + 900. * angle.sin(), 1., i * 4_167);
+        generator.append(point, &brush, &mut fed);
+        held.stage(&mut generator, fed.drain(..), i + 1);
+        if i % 4 == 3 {
+            held.seal();
+            held.release(&generator, &brush, Release::Settled, |_| {});
+            let (mut tip, mut preview) = (generator.preview(), Vec::new());
+            held.present(&mut tip, &brush, 1., None, 0, &mut preview);
+            worst = worst.max(preview.iter().map(area).sum());
         }
     }
-    assert!(examined <= 9 * records.len(), "{examined} stops examined for {} contacts", records.len());
+    assert!(worst <= 4_194_304., "one frame redraws {worst} px² of held contacts");
 }

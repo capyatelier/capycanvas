@@ -158,13 +158,6 @@ While the pen is down, contacts that a later lift could still change are held:
 the last end length of the line and, for Proportional, the whole line until its
 start reaches 50 widths. A Fixed line is held until it reaches its start and end
 together, and at least 2 widths; after that its start is final as it is drawn.
-Ink with pooling widens as it slows and while it rests; a contact wider than
-64 px slows and widens as a 64 px nib would. When its size follows a
-Pressure mapping, a rest also flares the 1.4 contact widths before it, so these
-lines hold that reach and keep every contact at saved precision, even with taper
-Off, and taper Off no longer draws them identically to an untapered line. A rest
-counts once, when its contact is staged, and flares only the contacts that were
-still within the held allowance then.
 
 Held contacts are drawn in the preview, shaped as if the pen lifted at the visible
 tip, together with the tip's own contacts. For contact brushes the preview draws
@@ -186,10 +179,10 @@ Each frame's accepted input is one slice. Slices are saved in order, in one batc
 per pass, once no later input can change them. Held work has one allowance, the
 constants at the top of `brush::taper`: 16,384 contacts, 4 MiB and 256 pages (or
 the pages one contact of the largest mapped size covers, if more), with dab bounds
-deciding the pages. Lines that keep every contact at saved precision redraw all
-their held contacts each frame, so the bounds of those contacts may also add up to
-at most 32 pages of area; a contact larger than that is not held, and wide pooled
-lines flare less of their approach. Once the newest contacts no longer fit it, the
+deciding the pages. Lines with ink breakup keep every contact at saved precision
+and redraw all their held contacts each frame, so the bounds of those contacts may
+also add up to at most 32 pages of area; a contact larger than that is not held.
+Once the newest contacts no longer fit it, the
 zones stop growing there: a line keeps the start and end lengths it had, its start
 is final, a Fixed taper has faded in, and an end shrinks to the contacts that fit.
 The point depends only on the contacts, so live drawing, the preview, rebuilds,
@@ -200,8 +193,8 @@ regenerate the stroke from its real samples and recorded release batch ends
 at release. Vector lines fit the shaped widths.
 
 When changing taper, keep:
-- taper Off byte-identical for brushes without pooling (compare the dabs of a
-  fixed stroke set before and after the change);
+- taper Off byte-identical (compare the dabs of a fixed stroke set before and
+  after the change);
 - live slices equal to the replay, batch for batch
   (`canvas::tests::live_taper_slices_match_the_replay_batch_for_batch`);
 - the `layer-render-wgpu` GPU check `taper_tests` passing.

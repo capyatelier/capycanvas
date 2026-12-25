@@ -62,14 +62,12 @@ fn contact_radius(dab: Dab, contact: &layer_core::BrushContact) -> f32 {
     if contact.dry.is_some() { return maximum + 1.; }
     let minimum = axes.into_iter().fold(f32::INFINITY, f32::min).max(0.005);
     let low_pressure = dab.contact[0].min(dab.previous_contact[0]).clamp(0., 1.);
-    let high_pressure = dab.contact[0].max(dab.previous_contact[0]).clamp(0., 1.);
     // evolving_contact's outer edge is boundary + half an AA pixel; roughness
-    // and pooling are the only terms that expand it. Interpolated/rotated
-    // ellipses stay inside the largest endpoint radius. The shader also rejects
-    // radius > 1.45, independently of the material parameters.
+    // is the only term that expands it. Interpolated/rotated ellipses stay inside
+    // the largest endpoint radius. The shader also rejects radius > 1.45,
+    // independently of the material parameters.
     let expansion = (1.0
         + 0.5 * (1.5 - 0.5 * low_pressure) * contact.edge_roughness
-        + 0.12 * (0.3 + 0.7 * high_pressure) * contact.pooling
         + 0.5 * (1.0 / minimum).min(1.0))
     .min(1.45);
     maximum * expansion + 1.0
@@ -126,7 +124,7 @@ impl LaidByStartPose {
     fn new(dab: Dab, style: &layer_render::DabStyle) -> Option<Self> {
         let contact = style.contact.filter(|c| c.dry.is_none() && c.bristles.is_none())?;
         let unstreaked = contact.fiber_strength == 0. && contact.breakup == 0.;
-        let plain = unstreaked && contact.paper == 0. && contact.edge_roughness == 0. && contact.pooling == 0. && contact.depletion == 0.;
+        let plain = unstreaked && contact.paper == 0. && contact.edge_roughness == 0. && contact.depletion == 0.;
         let full = dab.flow * dab.color_rgba_linear[3] >= 1.;
         if style.execution != BrushExecution::Dry || style.rendering.accumulation != BrushAccumulation::Uniform
             || full && !(plain && style.full_contacts_cover_end_pose) || dab.previous[0] <= 0. || dab.motion[0].powi(2) + dab.motion[1].powi(2) <= 0.000001 {

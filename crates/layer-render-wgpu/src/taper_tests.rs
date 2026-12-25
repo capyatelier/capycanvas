@@ -427,7 +427,6 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
     marker_130.stabilization.strength = 0.;
     marker_130.rendering.blend_mode = BrushBlendMode::Multiply;
     marker_130.color_rgba_linear = [0.72, 0.14, 0.22, 1.];
-    marker_130.contact.as_mut().unwrap().pooling = 0.01;
     marker_130.taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
     marker_130.mappings = std::sync::Arc::from([
         BrushMapping {
@@ -462,7 +461,6 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
     dagger_138.spacing = 0.1;
     dagger_138.stabilization.strength = 0.;
     dagger_138.color_rgba_linear = [0.06, 0.12, 0.35, 1.];
-    dagger_138.contact.as_mut().unwrap().pooling = 0.;
     dagger_138.taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
     dagger_138.mappings = std::sync::Arc::from([
         BrushMapping {
@@ -500,7 +498,6 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
     contact.edge_roughness = 1.;
     contact.edge_scale = 8.91;
     contact.edge_relative = 0.165;
-    contact.pooling = 1.;
     blotty_139.taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
     blotty_139.mappings = std::sync::Arc::from([
         BrushMapping {

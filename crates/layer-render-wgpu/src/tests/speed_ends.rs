@@ -135,7 +135,7 @@ fn press_then_lift_stroke(x: f32, y: f32, tilt: [f32; 2]) -> Vec<StrokePoint> {
 }
 
 #[test]
-fn speed_shaped_ends_render_taper_and_pooling_bulbs_with_and_without_tilt() {
+fn speed_shaped_ends_render_taper_with_and_without_tilt() {
     let extent = [560, 160];
     let tilt_55 = [0.0, 55.0_f32.to_radians()];
 
@@ -173,59 +173,14 @@ fn speed_shaped_ends_render_taper_and_pooling_bulbs_with_and_without_tilt() {
         let mut wet = add_tilt_mappings(layer_core::default_brush(DefaultBrushPreset::WetInk));
         wet.stabilization.strength = 0.0;
         wet.taper.mode = TaperMode::Off;
+        let wet_brief = render_stroke(extent, &wet, &generate_dabs(&wet, dwell_dot_stroke(280.0, 80.0, tilt, 200_000)));
+        let wet_long = render_stroke(extent, &wet, &generate_dabs(&wet, dwell_dot_stroke(280.0, 80.0, tilt, 1_800_000)));
+        assert_eq!(wet_brief, wet_long, "tilt={tilt:?}: a WetInk dot is the same size however long the pen rests");
 
+        wet.mappings = wet.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
         let wet_flick = render_stroke(extent, &wet, &generate_dabs(&wet, flick_stroke(80.0, tilt)));
-        let wet_slow = render_stroke(extent, &wet, &generate_dabs(&wet, slow_stop_stroke(80.0, tilt, 40.0)));
         let wet_stop = render_stroke(extent, &wet, &generate_dabs(&wet, stop_then_lift_stroke(80.0, tilt)));
-        let wet_press = render_stroke(extent, &wet, &generate_dabs(&wet, press_then_lift_stroke(280.0, 80.0, tilt)));
-        let wet_tap = render_stroke(extent, &wet, &generate_dabs(&wet, vec![pt(280.0, 80.0, 0.85, tilt, 0)]));
-
-        let wet_body_h = max_height_in(&wet_flick, extent, 210..290);
-        let wet_flick_end_h = max_height_in(&wet_flick, extent, 455..495);
-        let wet_slow_end_h = max_height_in(&wet_slow, extent, 455..495);
-        let wet_stop_end_h = max_height_in(&wet_stop, extent, 455..495);
-        let wet_press_h = max_height_in(&wet_press, extent, 240..320);
-        let wet_tap_h = max_height_in(&wet_tap, extent, 240..320);
-
-        assert!(wet_flick_end_h <= wet_body_h + 2, "tilt={tilt:?}: WetInk flick does not bulge ({wet_flick_end_h} vs {wet_body_h})");
-        assert!(wet_slow_end_h >= wet_body_h + 5, "tilt={tilt:?}: WetInk slow stop bulges wider than body ({wet_slow_end_h} vs {wet_body_h})");
-        assert!(wet_stop_end_h >= wet_slow_end_h + 2, "tilt={tilt:?}: WetInk stop-then-lift bulges wider than slow stop ({wet_stop_end_h} vs {wet_slow_end_h})");
-        assert!(wet_press_h >= wet_tap_h + 6, "tilt={tilt:?}: WetInk press-then-lift pools wider than quick tap ({wet_press_h} vs {wet_tap_h})");
-
-        if tilt == [0.0, 0.0] {
-            let d200 = max_height_in(&render_stroke(extent, &wet, &generate_dabs(&wet, dwell_dot_stroke(280.0, 80.0, tilt, 200_000))), extent, 240..320);
-            let d600 = max_height_in(&render_stroke(extent, &wet, &generate_dabs(&wet, dwell_dot_stroke(280.0, 80.0, tilt, 600_000))), extent, 240..320);
-            let d1000 = max_height_in(&render_stroke(extent, &wet, &generate_dabs(&wet, dwell_dot_stroke(280.0, 80.0, tilt, 1_000_000))), extent, 240..320);
-            let d1800 = max_height_in(&render_stroke(extent, &wet, &generate_dabs(&wet, dwell_dot_stroke(280.0, 80.0, tilt, 1_800_000))), extent, 240..320);
-            assert!(
-                wet_tap_h < d200 && d200 < d600 && d600 <= d1000 && d1800 <= d1000 + 2,
-                "WetInk dwell grows with time up to cap: tap={wet_tap_h} 200ms={d200} 600ms={d600} 1000ms={d1000} 1800ms={d1800}"
-            );
-            let mid_fillet = column_height(&wet_stop, extent, 452);
-            let near_end = column_height(&wet_stop, extent, 466);
-            assert!(
-                mid_fillet > wet_body_h + 2 && near_end >= mid_fillet,
-                "WetInk stop-hold-lift flares smoothly without hard neck: body={wet_body_h} mid_fillet={mid_fillet} near_end={near_end} peak={wet_stop_end_h}"
-            );
-        }
-
-        let mut wet_stab = add_tilt_mappings(layer_core::default_brush(DefaultBrushPreset::WetInk));
-        wet_stab.taper.mode = TaperMode::Off;
-        wet_stab.mappings = wet_stab.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
-        let wet_stab_flick = render_stroke(extent, &wet_stab, &generate_dabs(&wet_stab, flick_stroke(80.0, tilt)));
-        let wet_stab_start_h = max_height_in(&wet_stab_flick, extent, 45..95);
-        let wet_stab_body_h = max_height_in(&wet_stab_flick, extent, 210..290);
-        assert!(
-            wet_stab_start_h <= wet_stab_body_h + 2,
-            "tilt={tilt:?}: stabilized WetInk flick must not form a start bulb ({wet_stab_start_h} vs {wet_stab_body_h})"
-        );
-
-        let mut wet_no_pool = wet.clone();
-        wet_no_pool.contact.as_mut().unwrap().pooling = 0.0;
-        wet_no_pool.mappings = wet_no_pool.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
-        let np_flick = render_stroke(extent, &wet_no_pool, &generate_dabs(&wet_no_pool, flick_stroke(80.0, tilt)));
-        let np_stop = render_stroke(extent, &wet_no_pool, &generate_dabs(&wet_no_pool, stop_then_lift_stroke(80.0, tilt)));
-        assert_eq!(np_flick, np_stop, "tilt={tilt:?}: pooling=0 renders identically on flick vs stop-then-lift");
+        assert_eq!(wet_flick, wet_stop, "tilt={tilt:?}: WetInk without a Speed mapping renders identically on flick vs stop-then-lift");
     }
 }
 
@@ -247,8 +202,6 @@ fn a_press_at_a_pending_endpoint_keeps_the_approach_at_its_own_flow() {
     flow_only.stabilization.strength = 0.0;
     flow_only.taper.mode = TaperMode::Off;
     flow_only.mappings = vec![flow].into();
-    let contact = flow_only.contact.as_mut().unwrap();
-    (contact.breakup, contact.pooling) = (0.0, 1.0);
     let mut sized = flow_only.clone();
     sized.mappings = vec![BrushMapping::pressure_size(), flow].into();
 
@@ -302,8 +255,6 @@ fn a_stationary_move_before_a_press_keeps_the_approach_at_its_own_flow() {
         curve: BrushCurve::LINEAR,
     }]
     .into();
-    let contact = brush.contact.as_mut().unwrap();
-    (contact.breakup, contact.pooling) = (0.0, 1.0);
 
     let approach: Vec<_> = [(32.5, 0), (64.5, 8_000), (96.5, 16_000), (128.5, 24_000), (158.5, 31_500)]
         .map(|(x, t)| pt(x, 64.5, 0.25, [0.0, 0.0], t))

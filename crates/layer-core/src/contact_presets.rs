@@ -274,7 +274,6 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.hardness = 0.94;
             model.edge_roughness = 0.04;
             model.edge_scale = 1.2;
-            model.pooling = 0.30;
             brush.mappings = Arc::from([BrushMapping {
                 curve: BrushCurve::LINEAR,
                 output_scale: 0.86,
@@ -305,7 +304,6 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.spacing = 0.1;
             model.edge_roughness = 0.56;
             model.edge_scale = 2.6;
-            model.pooling = 1.0;
             model.depletion = 0.0012;
             brush.rendering = BrushRendering {
                 blend_mode: BrushBlendMode::Multiply,
@@ -316,12 +314,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ..brush.rendering
             };
             brush.mappings = Arc::from([
-                BrushMapping {
-                    curve: BrushCurve { samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(1.18)) },
-                    output_scale: 0.935,
-                    output_bias: 0.065,
-                    ..BrushMapping::pressure_size()
-                },
+                pressure(BrushTarget::Diameter, 0.065, 1.12, 1.23),
                 BrushMapping {
                     sensor: BrushSensor::Speed,
                     target: BrushTarget::Flow,
@@ -349,7 +342,6 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.hardness = 0.88;
             model.edge_roughness = 0.11;
             model.edge_scale = 0.9;
-            model.pooling = 0.35;
         }
         Fude => {
             brush.diameter = 72.0;
@@ -373,26 +365,9 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.shape.follow_direction = 1.0;
             model.edge_roughness = 0.22;
             model.edge_scale = 2.0;
-            model.pooling = 1.0;
             brush.mappings = Arc::from([
-                BrushMapping {
-                    curve: BrushCurve {
-                        samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(1.15)),
-                    },
-                    output_scale: 0.99,
-                    output_bias: 0.01,
-                    ..BrushMapping::pressure_size()
-                },
-                BrushMapping {
-                    sensor: BrushSensor::Speed,
-                    target: BrushTarget::Diameter,
-                    combine: BrushCombine::Multiply,
-                    input_min: 280.0,
-                    input_max: 750.0,
-                    output_scale: -0.16,
-                    output_bias: 1.0,
-                    curve: BrushCurve::LINEAR,
-                },
+                pressure(BrushTarget::Diameter, 0.01, 1.12, 1.2),
+                BrushMapping { sensor: BrushSensor::Speed, input_max: 750.0, ..pressure(BrushTarget::Diameter, 1.28, 0.84, 0.5) },
                 BrushMapping {
                     sensor: BrushSensor::StrokeDistance,
                     target: BrushTarget::Diameter,
@@ -411,7 +386,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             model.edge_roughness = 0.8;
             model.edge_scale = 8.0;
             model.edge_relative = model.edge_scale / brush.diameter;
-            model.pooling = 0.8;
+            brush.mappings = Arc::from([pressure(BrushTarget::Diameter, 0.01, 1.1, 1.25)]);
         }
         BlottyInkFlooded => {
             let swept = |sensor, input: [f32; 2], target, start, end, power| BrushMapping {
@@ -427,10 +402,9 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             model.edge_roughness = 1.0;
             model.edge_scale = 8.91;
             model.edge_relative = 0.165;
-            model.pooling = 1.0;
             brush.mappings = Arc::from([
-                pressure(BrushTarget::Diameter, 0.06, 1.0, 1.08),
-                swept(BrushSensor::Speed, [125.0, 680.0], BrushTarget::Diameter, 1.0, 0.65, 1.15),
+                pressure(BrushTarget::Diameter, 0.06, 1.12, 1.13),
+                swept(BrushSensor::Speed, [0.0, 680.0], BrushTarget::Diameter, 1.28, 0.65, 0.85),
                 swept(BrushSensor::TiltMagnitude, [0.2, 1.0], BrushTarget::Diameter, 1.0, 1.52, 1.25),
                 swept(BrushSensor::TiltMagnitude, [0.2, 1.0], BrushTarget::Aspect, 1.0, 1.42, 1.25),
                 swept(BrushSensor::StrokeDistance, [0.0, 720.0], BrushTarget::Diameter, 1.0, 0.67, 0.74),
@@ -443,7 +417,6 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             model.edge_roughness = 0.01;
             model.edge_scale = 0.7;
             model.fibers = 10.0;
-            model.pooling = 0.01;
             brush.mappings = Arc::from([size(1.0, 1.0), flow(0.95, 1.05, 1.0), speed(BrushTarget::Diameter, 1.16, 1.0, [0.0, 85.0])]);
         }
         FineDaggerAirbrush => {

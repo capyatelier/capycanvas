@@ -11620,12 +11620,8 @@ mod tests {
     }
 
     #[test]
-    fn ink_breakup_and_pooling_curved_landing_preview_prefixes_match_commit_dabs() {
-        for (preset, breakup) in [
-            (DefaultBrushPreset::Fude, 0.6),
-            (DefaultBrushPreset::WetInk, 0.0),
-            (DefaultBrushPreset::WetInk, 0.6),
-        ] {
+    fn ink_breakup_curved_landing_preview_prefixes_match_commit_dabs() {
+        for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::WetInk] {
             let (mut input, mut engine) = engine("breakup-landing", 1024, 512);
             let mut brush = default_brush(preset);
             brush.diameter = 72.0;
@@ -11635,7 +11631,7 @@ mod tests {
                 fixed_widths: [6.0, 6.0],
                 ..Default::default()
             };
-            brush.contact.as_mut().unwrap().breakup = breakup;
+            brush.contact.as_mut().unwrap().breakup = 0.6;
             brush.contact.as_mut().unwrap().breakup_speed = 8.0;
             engine.set_brush(brush).unwrap();
             engine
@@ -11700,14 +11696,14 @@ mod tests {
                 assert_eq!(
                     *persistent_len + preview.len(),
                     committed.len(),
-                    "{preset:?} breakup {breakup}: landing frame {idx}: preview + persistent count matches committed ({persistent_len} + {} vs {})",
+                    "{preset:?}: landing frame {idx}: preview + persistent count matches committed ({persistent_len} + {} vs {})",
                     preview.len(),
                     committed.len()
                 );
                 assert_eq!(
                     preview.as_slice(),
                     &committed[*persistent_len..],
-                    "{preset:?} breakup {breakup}: landing frame {idx}: revealed preview dabs must match committed dabs bit-for-bit"
+                    "{preset:?}: landing frame {idx}: revealed preview dabs must match committed dabs bit-for-bit"
                 );
             }
         }
@@ -11759,57 +11755,6 @@ mod tests {
 
             assert!(flick_end_r < 2.5, "feedback={feedback}: mouse flick tapers sharply ({flick_end_r})");
             assert!(stop_end_r > 8.5, "feedback={feedback}: mouse stop-then-lift keeps round cap ({stop_end_r})");
-        }
-    }
-
-    #[test]
-    fn wet_ink_live_mouse_stop_hold_flares_across_taper_slices_and_matches_replay() {
-        for feedback in [false, true] {
-            let (mut input, mut engine) = engine("wet-ink-live-pool", 1024, 1024);
-            let mut brush = default_brush(DefaultBrushPreset::WetInk);
-            brush.stabilization.strength = 0.1;
-            brush.taper.mode = layer_core::TaperMode::Auto;
-            engine.set_brush(brush).unwrap();
-            engine.set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() }).unwrap();
-            let mut stop: Vec<_> = (0..=48u64)
-                .map(|i| {
-                    let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
-                    let mut e = event(i + 1, phase, 100.0 + i as f32 * 8.0);
-                    e.tool = ToolKind::Mouse;
-                    e.surface_position.y = 512.0;
-                    e.pressure = 1.0;
-                    e.timestamp_ns = 2_000_000_000 + i * 16_000_000;
-                    e
-                })
-                .collect();
-            let tail = *stop.last().unwrap();
-            for step in 1..=12u64 {
-                let phase = if step == 12 { PenPhase::Up } else { PenPhase::Move };
-                stop.push(PenEvent {
-                    sequence: tail.sequence + step,
-                    phase,
-                    timestamp_ns: tail.timestamp_ns + step * 35_000_000,
-                    ..tail
-                });
-            }
-            let live = draw_tapered(&mut engine, &mut input, &stop, 4, |_, _| {});
-            let body_r = engine.backend.persistent.iter()
-                .filter(|d| (260.0..340.0).contains(&d.center.x))
-                .map(|d| d.radii[0])
-                .fold(0.0_f32, f32::max);
-            let fillet_r = engine.backend.persistent.iter()
-                .filter(|d| (454.0..470.0).contains(&d.center.x))
-                .map(|d| d.radii[0])
-                .fold(0.0_f32, f32::max);
-            let peak_r = engine.backend.persistent.iter()
-                .filter(|d| d.center.x >= 478.0)
-                .map(|d| d.radii[0])
-                .fold(0.0_f32, f32::max);
-            assert_matches_replay(&mut engine, &live);
-            assert!(
-                fillet_r > body_r * 1.10 && peak_r > fillet_r,
-                "feedback={feedback}: live mouse stop-hold-lift must flare smoothly across slices: body={body_r} fillet={fillet_r} peak={peak_r}"
-            );
         }
     }
 

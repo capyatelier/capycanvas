@@ -362,7 +362,6 @@ pub(super) fn contact_flags(contact: Option<layer_core::BrushContact>) -> u32 {
     1 | (u32::from(c.paper > 0.) << 1)
         | (u32::from(c.edge_roughness > 0.) << 2)
         | (u32::from(c.fiber_strength > 0.) << 3)
-        | (u32::from(c.pooling > 0.) << 4)
         | (u32::from(c.depletion > 0.) << 5)
         | (u32::from(c.dry.is_some()) << 6)
         | (u32::from(c.linear_edge) << 8)
@@ -1863,11 +1862,11 @@ mod tests {
     fn contact_presets_keep_the_specialized_variant_set_bounded() {
         assert_eq!(
             preset_contact_flags().into_iter().collect::<Vec<_>>(),
-            vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x2f, 0x35, 0x101, 0x203, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
+            vec![0x1, 0x5, 0xf, 0x25, 0x2b, 0x2d, 0x2f, 0x101, 0x203, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
         );
-        assert_eq!(variant_flags().len(), 150);
-        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Multiply).count(), 106);
-        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Other).count(), 106);
+        assert_eq!(variant_flags().len(), 146);
+        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Multiply).count(), 102);
+        assert_eq!(variant_keys().filter(|&(_, blend)| blend == Blend::Other).count(), 102);
 
         let quartic_flags = contact_flags(layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil).contact);
         assert_ne!(quartic_flags & 2048, 0);

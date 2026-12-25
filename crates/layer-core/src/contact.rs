@@ -154,8 +154,6 @@ pub struct BrushContact {
     pub fibers: f32,
     /// Strength of strand separation, 0 for an unbroken contact.
     pub fiber_strength: f32,
-    /// Wet-contact broadening.
-    pub pooling: f32,
     /// Ink-load decay per nominal brush diameter of travel.
     pub depletion: f32,
     /// Coverage falls linearly from the solid core to the rim, as an analytic
@@ -187,7 +185,6 @@ impl Default for BrushContact {
             edge_relative: 0.0,
             fibers: 24.0,
             fiber_strength: 0.0,
-            pooling: 0.0,
             depletion: 0.0,
             linear_edge: false,
             rectangular: false,
@@ -232,7 +229,6 @@ impl BrushContact {
             self.edge_roughness,
             self.edge_relative,
             self.fiber_strength,
-            self.pooling,
             self.depletion,
             self.breakup,
         ];

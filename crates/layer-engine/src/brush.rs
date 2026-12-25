@@ -36,9 +36,6 @@ pub(crate) use taper::{landing_preview, tapers, HeldStroke, Release};
 use taper::{ContactRecord, TaperPlan, Transfer};
 
 const SPEED_FILTER_SECONDS: f32 = 0.015;
-const POOL_DWELL_MAX_SECONDS: f32 = 1.2;
-const POOL_DWELL_DECAY_SECONDS: f32 = 0.03;
-const POOL_NIB_DIAMETER: f32 = 64.0;
 const BARREL_TWIST_RESPONSE_SECONDS: f32 = 0.025;
 const HOVER_NOISE_RADIUS_PX: f32 = 3.5;
 const HOVER_HEADING_SMOOTH_PX: f32 = 8.0;
@@ -85,8 +82,6 @@ struct DynamicPoint {
     point: StrokePoint,
     response_lanes: [f32; 5],
     speed: f32,
-    pool_dwell: f32,
-    speed_known: bool,
     direction_turns: f32,
     direction_unwrapped: f32,
     stroke_distance: f32,
@@ -98,32 +93,6 @@ impl DynamicPoint {
     pub(super) fn breakup_start(self) -> Option<f32> { (self.response_lanes[3] >= 0.0).then_some(self.response_lanes[3]) }
     pub(super) fn set_breakup_start(&mut self, level: f32) { self.response_lanes[3] = level; }
     pub(super) fn clear_breakup_start(&mut self) { self.response_lanes[3] = -1.0; }
-}
-
-#[cold]
-#[inline(never)]
-fn pool_pose_changed(
-    brush: &BrushSnapshot,
-    diameter_scale: f32,
-    start: DynamicPoint,
-    last: DynamicPoint,
-    current: DynamicPoint,
-) -> bool {
-    let start_pool = contact_pool_scale(brush, start, diameter_scale);
-    let last_pool = contact_pool_scale(brush, last, diameter_scale);
-    let curr_pool = contact_pool_scale(brush, current, diameter_scale);
-    let span = current.stroke_distance - start.stroke_distance;
-    let frac = if span > 1e-6 {
-        ((last.stroke_distance - start.stroke_distance) / span).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let chord_pool = start_pool + (curr_pool - start_pool) * frac;
-    (curr_pool - start_pool).abs() > 0.015
-        || (last_pool - start_pool).abs() > 0.015
-        || (last_pool - chord_pool).abs() > 0.01
-        || (curr_pool > 1.0) != (start_pool > 1.0)
-        || (last_pool > 1.0) != (start_pool > 1.0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -301,7 +270,6 @@ pub struct DabGenerator {
     rest_history: Arc<VecDeque<StrokePoint>>,
     distance_until_next: f32,
     filtered_speed: f32,
-    pool_dwell: f32,
     speed_known: bool,
     caches_ready: bool,
     contact_heading: bool,
@@ -318,7 +286,6 @@ pub struct DabGenerator {
     second_hits: Vec<Dab>,
     evaluation: Evaluation,
     last_contact: Option<Dab>,
-    pooling: bool,
     spray_rest: Option<SprayRest>,
     taper: Option<TaperPlan>,
     records: Vec<ContactRecord>,
@@ -417,7 +384,6 @@ impl Default for DabGenerator {
             rest_history: Arc::default(),
             distance_until_next: 0.0,
             filtered_speed: 0.0,
-            pool_dwell: 0.0,
             speed_known: false,
             caches_ready: false,
             contact_heading: false,
@@ -434,7 +400,6 @@ impl Default for DabGenerator {
             second_hits: Vec::new(),
             evaluation: Evaluation::default(),
             last_contact: None,
-            pooling: false,
             spray_rest: None,
             taper: None,
             records: Vec::new(),
@@ -477,7 +442,6 @@ impl DabGenerator {
     fn init_contact_caches(&mut self, brush: &BrushSnapshot) {
         self.breakup = brush.contact_breakup_active().then(|| BreakupState::new(brush, self.diameter_scale));
         self.contact_heading = self.breakup.is_some() || has_strands(brush);
-        self.pooling = brush.contact_pooling_active();
         self.caches_ready = true;
     }
 
@@ -1630,13 +1594,8 @@ impl DabGenerator {
                     current.set_breakup(next);
                     current.clear_breakup_start();
                 }
-                if current.speed_known
-                    && self.evaluation.last.is_none_or(|emitted| {
-                        current.point.pressure > emitted.point.pressure + 0.02
-                            || (self.pooling
-                                && contact_pool_scale(brush, current, self.diameter_scale)
-                                    > contact_pool_scale(brush, emitted, self.diameter_scale) + 0.015)
-                    })
+                if self.speed_known
+                    && self.evaluation.last.is_none_or(|emitted| current.point.pressure > emitted.point.pressure + 0.02)
                 {
                     self.place_stamp(current, brush, output, &mut damage);
                 }
@@ -1771,8 +1730,7 @@ impl DabGenerator {
             || (self.breakup.is_some() && breakup_pose_changed(
                 start.breakup(), last.breakup(), current.breakup(),
                 start.stroke_distance, last.stroke_distance, current.stroke_distance,
-            ))
-            || (self.pooling && pool_pose_changed(brush, self.diameter_scale, start, last, current));
+            ));
         // Keep the pose before a pressure/tilt transition just as we keep the
         // vertex before a bend. Otherwise a release narrows an earlier span.
         if (error2 > path_tolerance.powi(2) || pose_changed)
@@ -1973,12 +1931,7 @@ impl DabGenerator {
         let (Some(last), Some(dab)) = (self.last, self.last_contact) else {
             return damage;
         };
-        let pool_grew = self.pooling
-            && self.evaluation.last.is_none_or(|emitted| {
-                contact_pool_scale(brush, last, self.diameter_scale)
-                    > contact_pool_scale(brush, emitted, self.diameter_scale) + 0.005
-            });
-        if (last.position().x - dab.center.x).hypot(last.position().y - dab.center.y) > 0.0001 || pool_grew {
+        if (last.position().x - dab.center.x).hypot(last.position().y - dab.center.y) > 0.0001 {
             self.place_stamp(last, brush, output, &mut damage);
         }
         if contact.bristles.is_some() {
@@ -2085,11 +2038,6 @@ impl DabGenerator {
                 self.speed_known = true;
                 instantaneous
             };
-            if self.pooling && distance <= f32::EPSILON {
-                self.pool_dwell = (self.pool_dwell + seconds).min(POOL_DWELL_MAX_SECONDS);
-            } else if self.pool_dwell > 0.0 {
-                self.pool_dwell *= (-seconds / POOL_DWELL_DECAY_SECONDS).exp();
-            }
         }
         let (direction_turns, direction_unwrapped) = if distance > f32::EPSILON {
             let turns = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
@@ -2105,8 +2053,6 @@ impl DabGenerator {
             point,
             response_lanes,
             speed: self.filtered_speed,
-            pool_dwell: self.pool_dwell,
-            speed_known: self.speed_known,
             direction_turns,
             direction_unwrapped,
             stroke_distance: last.stroke_distance + distance,
@@ -2349,9 +2295,6 @@ impl DabGenerator {
                 if contact_tilt > 0.02 {
                     rotation += tilt_direction * (1.-brush.shape.follow_tilt);
                 }
-            } else if self.pooling {
-                let scale = contact_pool_scale(brush, point, self.diameter_scale);
-                radii = radii.map(|radius| radius * scale);
             }
         }
         let (rotation_sin, rotation_cos) = rotation.sin_cos();
@@ -3287,29 +3230,6 @@ fn tip_diameter(brush: &BrushSnapshot, diameter: f32) -> f32 {
     finite_or(diameter, brush.diameter).clamp(lower, upper).clamp(0.01, MAX_BRUSH_DIAMETER)
 }
 
-fn contact_pool_scale(brush: &BrushSnapshot, pose: DynamicPoint, diameter_scale: f32) -> f32 {
-    pool_scale(brush.contact.map_or(0.0, |contact| contact.pooling), contact_diameter(brush, diameter_scale), pose)
-}
-
-fn pool_scale(pooling: f32, diameter: f32, pose: DynamicPoint) -> f32 {
-    if !pose.speed_known {
-        return 1.0;
-    }
-    let nib = diameter.min(POOL_NIB_DIAMETER);
-    let widths_per_sec = pose.speed / nib;
-    let move_t = (widths_per_sec / 6.0).clamp(0.0, 1.0);
-    let slow = 1.0 - move_t * move_t * (3.0 - 2.0 * move_t);
-    let travel_t = ((pose.stroke_distance / nib - 0.35) / 0.65).clamp(0.0, 1.0);
-    let travel_gate = travel_t * travel_t * (3.0 - 2.0 * travel_t);
-    let dwell = if pose.pool_dwell > 0.0 {
-        ((1.0 - (-pose.pool_dwell / 0.35).exp()) / (1.0 - (-POOL_DWELL_MAX_SECONDS / 0.35_f32).exp())).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let slow_pool = 0.28 * slow * travel_gate;
-    1.0 + pooling * (nib / diameter) * (slow_pool + 0.18 * dwell).max(layer_core::MAX_CONTACT_POOL_GROWTH * dwell)
-}
-
 fn connect_contact(previous: Option<Dab>, dab: &mut Dab, heading: bool, carry_breakup: bool) {
     let previous = previous.unwrap_or(*dab);
     dab.previous = [previous.radii[0], previous.radii[1], previous.rotation[0], previous.rotation[1]];
@@ -3592,8 +3512,6 @@ fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f
         point: lerp_stroke_point(a.point, b.point, t, elapsed, twist),
         response_lanes: std::array::from_fn(|i| mix(a.response_lanes[i], b.response_lanes[i], t)),
         speed: mix(a.speed, b.speed, t),
-        pool_dwell: mix(a.pool_dwell, b.pool_dwell, t),
-        speed_known: a.speed_known || b.speed_known,
         direction_turns: dir,
         direction_unwrapped: mix(a.direction_unwrapped, b.direction_unwrapped, t),
         stroke_distance: mix(a.stroke_distance, b.stroke_distance, t),
@@ -3630,8 +3548,6 @@ fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_dista
         point,
         response_lanes,
         speed,
-        pool_dwell: 0.0,
-        speed_known: false,
         direction_turns: 0.0,
         direction_unwrapped: 0.0,
         stroke_distance,
@@ -6740,68 +6656,6 @@ mod tests {
         let (sat_code, sat_r) = encode_rear_reach_ceil(2048.0);
         assert_eq!(sat_code, 2047);
         assert!((sat_r - 1020.0).abs() < 1e-3);
-
-        let mut pooled = layer_core::default_brush(layer_core::DefaultBrushPreset::Fude);
-        pooled.diameter = 56.0;
-        pooled.aspect = 50.0;
-        pooled.angle_radians = std::f32::consts::FRAC_PI_2;
-        pooled.shape.size_jitter = 0.0;
-        pooled.contact.as_mut().unwrap().edge_roughness = 0.0;
-        pooled.contact.as_mut().unwrap().pooling = 1.0;
-        pooled.contact.as_mut().unwrap().breakup = 0.6;
-        pooled.mappings = std::sync::Arc::from([layer_core::BrushMapping {
-            sensor: layer_core::BrushSensor::Pressure,
-            target: layer_core::BrushTarget::Aspect,
-            combine: layer_core::BrushCombine::Multiply,
-            input_min: 0.0,
-            input_max: 1.0,
-            output_scale: 0.0,
-            output_bias: 0.003,
-            curve: layer_core::BrushCurve::LINEAR,
-        }]);
-        let pooled_resp = BreakupResponse::new(&pooled, 1.0);
-        assert!(
-            pooled_resp.retain_diam >= 7.4 && pooled_resp.retain_diam < 10.0,
-            "aspect 50 * 0.003 with pooling 1 must retain >= 7.4 D without double-scaling: {}",
-            pooled_resp.retain_diam
-        );
-        let mut p_hist = BreakupHistory::default();
-        p_hist.push_knot(0.0, 0.25, pooled_resp.retain_diam);
-        p_hist.push_knot(10.0, 0.58, pooled_resp.retain_diam);
-        p_hist.push_knot(12.5, 0.30, pooled_resp.retain_diam);
-        p_hist.push_knot(15.0, 0.12, pooled_resp.retain_diam);
-        let mut p_dab = Dab {
-            center: Point { x: 16.0 * 56.0, y: 64.0 },
-            radii: [28.0 * 1.46, (28.0 / 0.15) * 1.46],
-            rotation: [0.0, 1.0],
-            motion: [56.0, 0.0],
-            color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
-            flow: 1.0,
-            hardness: 0.97,
-            texture_sign: [1.0, 1.0],
-            material: [0.0, 0.10, 0.12, 0.0],
-            previous: [28.0 * 1.46, (28.0 / 0.15) * 1.46, 0.0, 1.0],
-            contact: [1.0, 0.0, 16.0, 1.0],
-            previous_contact: [1.0, 1.0, 15.0, 0.0],
-        };
-        p_hist.stamp_readonly(&mut p_dab, pooled_resp);
-        let pr_code = (p_dab.contact[1] / 2048.0).floor() as u32;
-        let pr_q = decode_rear_reach(pr_code);
-        assert!(pr_q >= 5.4, "pooled aspect 0.15 rear reach should cover 5.45 D: {pr_q}");
-        let (pt1, pb1) = unpack(p_dab.material[0]);
-        let (pt2, pb2) = unpack(p_dab.material[3]);
-        let pbf = (p_dab.contact[1] - pr_code as f32 * 2048.0) / 2047.0;
-        let t_5d = (5.0 / pr_q).clamp(0.0, 1.0);
-        let at_5d = if t_5d <= pt1 {
-            if pt1 > 0.0 { 0.12 + (pb1 - 0.12) * (t_5d / pt1) } else { pb1 }
-        } else if t_5d <= pt2 {
-            let dt = pt2 - pt1;
-            if dt > 0.0 { pb1 + (pb2 - pb1) * ((t_5d - pt1) / dt) } else { pb2 }
-        } else {
-            let dt = 1.0 - pt2;
-            if dt > 0.0 { pb2 + (pbf - pb2) * ((t_5d - pt2) / dt) } else { pbf }
-        };
-        assert!((at_5d - 0.58).abs() <= 0.02, "expected earlier knot 0.58 at 5 D back, got {at_5d}");
 
         let mut nat = layer_core::default_brush(layer_core::DefaultBrushPreset::Fude);
         nat.diameter = 16.0;

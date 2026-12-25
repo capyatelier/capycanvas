@@ -945,3 +945,16 @@ fn a_still_tap_prints_its_heaviest_press_with_every_plain_ink_brush() {
         assert!(tap >= 0.99 * heavy, "{preset:?}: {tap} versus {heavy}");
     }
 }
+
+#[test]
+fn ink_does_not_grow_while_the_pen_rests() {
+    use DefaultBrushPreset::*;
+    for preset in [WetInk, BlottyInk, BlottyInkFlooded, FloodedReedPen, FountainPen, RealisticPen, PermanentFineMarker] {
+        let rested = |rest: u32| {
+            let mut points: Vec<_> = (0..=60).map(|i| point(20. + 4. * i as f32, 80., 0.7, 5_000 * i)).collect();
+            points.extend((1..=rest).map(|i| point(260., 80., 0.7, 300_000 + 5_000 * i)));
+            still_ink(preset, points)
+        };
+        assert_eq!(rested(20), rested(300), "{preset:?}");
+    }
+}

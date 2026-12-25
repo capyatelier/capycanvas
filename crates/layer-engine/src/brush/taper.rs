@@ -1,6 +1,6 @@
 use super::{
     completion, connect_contact, contact_diameter, dry_radii, extend_strands, has_completions, has_strands,
-    incoming_heading, pool_scale, random_variant, size_jitter, supports_tip_variation, tip_diameter,
+    incoming_heading, random_variant, size_jitter, supports_tip_variation, tip_diameter,
     BreakupHistory, BreakupResponse, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation,
 };
 use layer_core::{
@@ -29,8 +29,6 @@ const SPAN_DOSE_TOL: f32 = 0.04;
 const FIRST_SAMPLE: f32 = 1e-4;
 const SAMPLE_RATIO: f32 = 1.5;
 const BLUNTEST: f32 = 0.12;
-const POOL_REACH_WIDTHS: f32 = 1.4;
-const POOL_STOPS_IN_REACH: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 struct Resolution {
@@ -44,7 +42,6 @@ pub(crate) struct TaperPlan {
     proportional: bool,
     speed_end: bool,
     extra_sizes: bool,
-    pooling: f32,
     lengths: [f32; 2],
     exponent: f32,
     mapping: usize,
@@ -54,7 +51,6 @@ pub(crate) struct TaperPlan {
     pages: usize,
     stamp: Option<StampThin>,
     breakup: bool,
-    exact: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,14 +218,13 @@ pub(crate) fn tapers(brush: &BrushSnapshot) -> bool {
 }
 
 pub fn can_taper(brush: &BrushSnapshot) -> bool {
-    size_mapping(brush).is_some_and(|size| size.tapers)
+    size_mapping(brush).is_some()
 }
 
 struct SizeMapping<'a> {
     index: usize,
     pressure: &'a BrushMapping,
     extra_sizes: bool,
-    tapers: bool,
 }
 
 fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
@@ -256,7 +251,7 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
             return None;
         }
     }
-    let (mut pressure_size, mut extra_sizes, mut tapers) = (None, false, true);
+    let (mut pressure_size, mut extra_sizes) = (None, false);
     for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate() {
         if mapping.target != BrushTarget::Diameter {
             continue;
@@ -266,9 +261,10 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
                 return None;
             }
             pressure_size = Some((index, mapping));
-        } else {
+        } else if mapping.combine == BrushCombine::Multiply {
             extra_sizes = true;
-            tapers &= mapping.combine == BrushCombine::Multiply;
+        } else {
+            return None;
         }
     }
     let (index, size) = pressure_size?;
@@ -283,18 +279,13 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
     {
         return None;
     }
-    Some(SizeMapping { index, pressure: size, extra_sizes, tapers })
+    Some(SizeMapping { index, pressure: size, extra_sizes })
 }
 
 impl TaperPlan {
     pub(crate) fn new(brush: &BrushSnapshot, diameter_scale: f32) -> Option<Self> {
-        let pooling = if brush.contact_pooling_active() { brush.contact.map_or(0., |c| c.pooling) } else { 0. };
         let size = size_mapping(brush)?;
-        let lengths = match brush.taper.lengths() {
-            Some(lengths) if size.tapers => lengths,
-            _ if pooling > 0. => [0.; 2],
-            _ => return None,
-        };
+        let lengths = brush.taper.lengths()?;
         let full_width = full_width(brush, size.pressure);
         let page_width = if size.extra_sizes {
             let upper = brush.mapped_target_range(BrushTarget::Diameter, false).1;
@@ -313,7 +304,6 @@ impl TaperPlan {
             proportional: brush.taper.mode == TaperMode::Proportional,
             speed_end: brush.taper.mode == TaperMode::Auto,
             extra_sizes: size.extra_sizes,
-            pooling,
             lengths,
             exponent: exponent(pointiness),
             mapping: size.index,
@@ -323,7 +313,6 @@ impl TaperPlan {
             pages: MAX_HELD_PAGES.max(Self::contact_pages(page_width * extent)),
             stamp: brush.contact.is_none().then(|| StampThin::new(brush)),
             breakup: brush.contact_breakup_active(),
-            exact: brush.contact_breakup_active() || pooling > 0.,
         })
     }
 
@@ -354,9 +343,7 @@ impl TaperPlan {
             return 1.0;
         }
         let widths_per_sec = lift_speed / self.contact_unit;
-        let low = 1.0 + 3.0 * self.pooling;
-        let high = 12.0;
-        let t = ((widths_per_sec - low) / (high - low).max(1.0)).clamp(0.0, 1.0);
+        let t = ((widths_per_sec - 1.0) / 11.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
@@ -382,40 +369,26 @@ impl TaperPlan {
         Profile { plan: *self, zones, entry, length: visible, scale }
     }
 
-    fn settled(&self, last: Option<&ContactRecord>, length: f32, window: &Window) -> bool {
+    fn settled(&self, last: Option<&ContactRecord>, length: f32, cap: Option<Cap>) -> bool {
         let Some(last) = last else {
             return true;
         };
-        let cap = window.cap;
         let start = cap.is_some()
-            || self.lengths == [0.; 2]
             || if self.proportional {
                 self.lengths[0] <= 0. || self.lengths[0] * length >= PROPORTIONAL_LIMIT_WIDTHS * self.full_width
             } else {
                 length >= (self.lengths[0] + self.lengths[1]).max(2.) * self.full_width
             };
-        let end = (self.lengths[1] <= 0. || last.pose.stroke_distance <= self.edge(length, cap))
-            && (self.pooling <= 0.
-                || last.pose.stroke_distance <= length - self.pool_reach()
-                || window.front().is_none_or(|front| last.index < front));
-        start && end
+        start && (self.lengths[1] <= 0. || last.pose.stroke_distance <= self.edge(length, cap))
     }
 
     fn overfilled(&self, [records, tiles, pages, drawn]: [usize; 4]) -> bool {
         let tile = layer_core::raster::TILE_SIZE as usize;
-        (self.exact && drawn > MAX_HELD_DRAWN_PAGES * tile * tile)
+        (self.breakup && drawn > MAX_HELD_DRAWN_PAGES * tile * tile)
             || records > 1
                 && (records > MAX_HELD_CONTACTS
                     || records * std::mem::size_of::<ContactRecord>() + tiles * std::mem::size_of::<Dab>() > MAX_HELD_BYTES
                     || pages > self.pages)
-    }
-
-    pub(super) fn pool_reach(&self) -> f32 {
-        POOL_REACH_WIDTHS * self.contact_unit
-    }
-
-    fn pool_scale(&self, pose: DynamicPoint) -> f32 {
-        pool_scale(self.pooling, self.contact_unit, pose)
     }
 
     fn progress_at(&self, outline: f32) -> f32 {
@@ -578,11 +551,11 @@ struct Outline {
 }
 
 impl Outline {
-    fn push(&mut self, record: &ContactRecord, dab: Dab, unit: f32, stamp: Option<StampThin>, exact: bool) {
+    fn push(&mut self, record: &ContactRecord, dab: Dab, unit: f32, stamp: Option<StampThin>, breakup: bool) {
         let sequence = self.staged;
         self.staged += 1;
         self.multiple += usize::from(record.copies != 1);
-        if exact || stamp.is_some_and(|s| s.keep_all) { return; }
+        if breakup || stamp.is_some_and(|s| s.keep_all) { return; }
         let mark = if stamp.is_some() { record.pose.stroke_distance } else { (record.pose.stroke_distance / unit).floor() };
         let node = (dab, mark, sequence, record.copies);
         let Some(anchor) = self.anchor else {
@@ -651,7 +624,7 @@ impl Footprint {
 
 #[derive(Clone, Debug, Default)]
 struct Window {
-    records: VecDeque<(f32, u32, usize)>,
+    records: VecDeque<(f32, usize)>,
     tiles: VecDeque<Footprint>,
     pages: HashMap<[i32; 2], u32>,
     drawn: usize,
@@ -659,10 +632,6 @@ struct Window {
 }
 
 impl Window {
-    fn front(&self) -> Option<u32> {
-        self.records.front().map(|(_, index, _)| *index)
-    }
-
     fn cover(&mut self, [x0, y0, x1, y1]: [i32; 4], added: bool) {
         for key in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| [x, y])) {
             let count = self.pages.entry(key).or_insert(0);
@@ -681,8 +650,7 @@ impl Window {
 trait Allowance {
     fn held(&self) -> [usize; 4];
     fn add(&mut self, footprint: Footprint);
-    fn first_from(&self, distance: f32) -> Option<u32>;
-    fn enter(&mut self, record: (f32, u32, usize));
+    fn enter(&mut self, record: (f32, usize));
     fn leave(&mut self) -> Option<f32>;
     fn cap(&mut self) -> &mut Option<Cap>;
 
@@ -692,7 +660,7 @@ trait Allowance {
             self.add(Footprint::of(dab));
             count += 1;
         }
-        self.enter((record.pose.stroke_distance, record.index, count));
+        self.enter((record.pose.stroke_distance, count));
         while plan.overfilled(self.held()) {
             let edge = self.leave().unwrap_or(record.pose.stroke_distance);
             let cap = self.cap();
@@ -712,23 +680,19 @@ impl Allowance for Window {
         self.tiles.push_back(footprint);
     }
 
-    fn first_from(&self, distance: f32) -> Option<u32> {
-        self.records.get(self.records.partition_point(|(at, _, _)| *at < distance)).map(|(_, index, _)| *index)
-    }
-
-    fn enter(&mut self, record: (f32, u32, usize)) {
+    fn enter(&mut self, record: (f32, usize)) {
         self.records.push_back(record);
     }
 
     fn leave(&mut self) -> Option<f32> {
-        let (_, _, dabs) = self.records.pop_front().unwrap_or_default();
+        let (_, dabs) = self.records.pop_front().unwrap_or_default();
         for _ in 0..dabs {
             if let Some(footprint) = self.tiles.pop_front() {
                 self.cover(footprint.pages, false);
                 self.drawn -= footprint.area;
             }
         }
-        self.records.front().map(|(distance, _, _)| *distance)
+        self.records.front().map(|(distance, _)| *distance)
     }
 
     fn cap(&mut self) -> &mut Option<Cap> {
@@ -740,7 +704,7 @@ struct Speculation<'a> {
     window: &'a Window,
     left: usize,
     left_tiles: usize,
-    records: VecDeque<(f32, u32, usize)>,
+    records: VecDeque<(f32, usize)>,
     tiles: VecDeque<Footprint>,
     pages: HashMap<[i32; 2], i64>,
     covered: usize,
@@ -763,7 +727,7 @@ impl<'a> Speculation<'a> {
         }
     }
 
-    fn front(&self) -> Option<(f32, u32, usize)> {
+    fn front(&self) -> Option<(f32, usize)> {
         self.window.records.get(self.left).or(self.records.front()).copied()
     }
 
@@ -798,19 +762,12 @@ impl Allowance for Speculation<'_> {
         self.tiles.push_back(footprint);
     }
 
-    fn first_from(&self, distance: f32) -> Option<u32> {
-        let held = &self.window.records;
-        held.get(held.partition_point(|(at, _, _)| *at < distance).max(self.left))
-            .or_else(|| self.records.get(self.records.partition_point(|(at, _, _)| *at < distance)))
-            .map(|(_, index, _)| *index)
-    }
-
-    fn enter(&mut self, record: (f32, u32, usize)) {
+    fn enter(&mut self, record: (f32, usize)) {
         self.records.push_back(record);
     }
 
     fn leave(&mut self) -> Option<f32> {
-        if let Some(&(_, _, dabs)) = self.window.records.get(self.left) {
+        if let Some(&(_, dabs)) = self.window.records.get(self.left) {
             self.left += 1;
             for _ in 0..dabs {
                 if let Some(&footprint) = self.window.tiles.get(self.left_tiles) {
@@ -819,7 +776,7 @@ impl Allowance for Speculation<'_> {
                     self.drawn -= footprint.area;
                 }
             }
-        } else if let Some((_, _, dabs)) = self.records.pop_front() {
+        } else if let Some((_, dabs)) = self.records.pop_front() {
             for _ in 0..dabs {
                 if let Some(footprint) = self.tiles.pop_front() {
                     self.cover(footprint.pages, -1);
@@ -827,44 +784,11 @@ impl Allowance for Speculation<'_> {
                 }
             }
         }
-        self.front().map(|(distance, _, _)| distance)
+        self.front().map(|(distance, _)| distance)
     }
 
     fn cap(&mut self) -> &mut Option<Cap> {
         &mut self.cap
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PoolStop {
-    pub(super) distance: f32,
-    scale: f32,
-    pub(super) floor: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(super) struct PoolStops {
-    stops: Vec<PoolStop>,
-    dwell: f32,
-}
-
-impl PoolStops {
-    fn note(&mut self, plan: &TaperPlan, record: &ContactRecord, held: &impl Allowance) {
-        let pose = record.pose;
-        if plan.pooling > 0. && pose.pool_dwell > self.dwell && pose.stroke_distance > 0. {
-            let scale = plan.pool_scale(pose);
-            let floor = held.first_from(pose.stroke_distance - plan.pool_reach()).unwrap_or(record.index);
-            match self.stops.last_mut() {
-                Some(stop) if stop.distance == pose.stroke_distance && stop.floor == floor => stop.scale = stop.scale.max(scale),
-                _ => self.stops.push(PoolStop { distance: pose.stroke_distance, scale, floor }),
-            }
-        }
-        self.dwell = pose.pool_dwell;
-    }
-
-    fn drain_before(&mut self, distance: f32) {
-        let passed = self.stops.partition_point(|stop| stop.distance < distance);
-        self.stops.drain(..passed);
     }
 }
 
@@ -947,7 +871,6 @@ pub(crate) struct HeldStroke {
     completion: Option<completion::Path>,
     outline: Outline,
     window: Window,
-    pool: PoolStops,
     scratch: Scratch,
 }
 
@@ -982,16 +905,15 @@ impl HeldStroke {
         self.open.end = self.open.end.max(end);
         let unit = generator.taper.map_or(0.01, |plan| plan.unit);
         let stamp = generator.taper.and_then(|plan| plan.stamp);
-        let exact = generator.taper.is_some_and(|plan| plan.exact);
+        let breakup = generator.taper.is_some_and(|plan| plan.breakup);
         let mut dab = before;
         for record in self.records.range(first..) {
             let copies = usize::from(record.copies);
             if let Some(&first_copy) = self.dabs.get(dab) {
-                self.outline.push(record, first_copy, unit, stamp, exact);
+                self.outline.push(record, first_copy, unit, stamp, breakup);
             }
             if let Some(plan) = &generator.taper {
                 self.window.push(plan, record, self.dabs.range(dab.min(self.dabs.len())..(dab + copies).min(self.dabs.len())));
-                self.pool.note(plan, record, &self.window);
             }
             dab += copies;
         }
@@ -1004,7 +926,6 @@ impl HeldStroke {
             let copies = usize::from(record.copies);
             held.outline.intervals.push(record.interval);
             held.window.push(plan, record, dabs.get(dab..dab + copies).unwrap_or_default());
-            held.pool.note(plan, record, &held.window);
             dab += copies;
         }
         held.records = records.into();
@@ -1014,16 +935,6 @@ impl HeldStroke {
     #[cfg(test)]
     pub(crate) fn capped(&self) -> bool {
         self.window.cap.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retained(&self) -> usize {
-        self.records.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn stops(&self) -> &[PoolStop] {
-        &self.pool.stops
     }
 
     pub(crate) fn at_cut(&self, end: u32) -> bool {
@@ -1115,7 +1026,7 @@ impl HeldStroke {
             let settled = match release {
                 Release::All => true,
                 Release::First(target) => count < target,
-                Release::Settled => plan.settled(last, length, &self.window),
+                Release::Settled => plan.settled(last, length, self.window.cap),
             };
             if !settled {
                 break;
@@ -1128,7 +1039,7 @@ impl HeldStroke {
             input.clear();
             input.extend(self.dabs.range(dabs_done..dabs_done + slice.dabs));
             shaped.clear();
-            generator.shape(brush, &profile, owned, self.previous, input, false, SAVED, &self.pool.stops, breakup_response.zip(breakup_history.as_deref_mut()), shaped);
+            generator.shape(brush, &profile, owned, self.previous, input, false, SAVED, breakup_response.zip(breakup_history.as_deref_mut()), shaped);
             self.previous = owned.last().copied().zip(shaped.last().copied()).or(self.previous);
             if complete {
                 let final_recorded = release == Release::All
@@ -1166,9 +1077,6 @@ impl HeldStroke {
         let remaining = self.records.len() - records_done;
         self.outline.drain(self.records.drain(..records_done), remaining);
         self.dabs.drain(..dabs_done);
-        if let Some((previous, _)) = self.previous {
-            self.pool.drain_before(previous.pose.stroke_distance);
-        }
         self.released += recorded;
     }
 
@@ -1207,17 +1115,14 @@ impl HeldStroke {
         let dab = |at: usize| if at < sealed_dabs { self.dabs[at] } else { output[start + at - sealed_dabs] };
         let visible = tip.modeled_length();
         let mut window = Speculation::new(&self.window);
-        let mut pool = self.pool.clone();
         let mut at = start;
         for record in &tail {
             let copies = usize::from(record.copies);
             window.push(&plan, record, output.get(at..at + copies).unwrap_or_default());
-            pool.note(&plan, record, &window);
             at += copies;
         }
-        let pool_stops = pool.stops;
         let (profile, reach) = self.profile(&plan, &tail, real.unwrap_or(visible), visible, tip.lift_speed(), window.cap);
-        let resolution = if plan.exact { SAVED } else { Resolution { share: PREVIEW_SHARE, minimum: 0.5 / scale.max(f32::EPSILON), preview: Some(scale.max(f32::EPSILON)) } };
+        let resolution = if plan.breakup { SAVED } else { Resolution { share: PREVIEW_SHARE, minimum: 0.5 / scale.max(f32::EPSILON), preview: Some(scale.max(f32::EPSILON)) } };
         let collect_contacts = |indices: &mut dyn Iterator<Item = usize>| -> (Vec<_>, Vec<_>) {
             let (mut recs, mut dabs) = (Vec::new(), Vec::new());
             for index in indices {
@@ -1228,7 +1133,7 @@ impl HeldStroke {
             (recs, dabs)
         };
         let mut stamp_indices = Vec::new();
-        let ((held_records, held_dabs), (tail_records, tail_dabs)) = if plan.exact || plan.stamp.is_some_and(|s| s.keep_all) {
+        let ((held_records, held_dabs), (tail_records, tail_dabs)) = if plan.breakup || plan.stamp.is_some_and(|s| s.keep_all) {
             (collect_contacts(&mut (0..held)), collect_contacts(&mut (held..chain.len())))
         } else {
             let base = self.outline.staged - self.records.len() as u64;
@@ -1288,10 +1193,10 @@ impl HeldStroke {
             collected
         };
         let mut shaped = Vec::new();
-        tip.shape(brush, &profile, &held_records, self.previous, &held_dabs, false, resolution, &pool_stops, breakup_response.zip(preview_history.as_mut()), &mut shaped);
+        tip.shape(brush, &profile, &held_records, self.previous, &held_dabs, false, resolution, breakup_response.zip(preview_history.as_mut()), &mut shaped);
         let joint = held_records.last().copied().zip(shaped.last().copied()).or(self.previous);
         let mut body = Vec::new();
-        tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &pool_stops, breakup_response.zip(preview_history.as_mut()), &mut body);
+        tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, breakup_response.zip(preview_history.as_mut()), &mut body);
         Self::finish_present(output, start, recorded, body, joint, shaped, strands, breakup_response.zip(preview_history.as_mut()));
         if !stamp_indices.is_empty() { compensate_stamp_flow(&chain, &stamp_indices, &mut output[start..]); }
         if has_completions(brush) {
@@ -1330,10 +1235,6 @@ impl HeldStroke {
         }
         output.splice(start..start, held);
     }
-}
-
-pub(super) fn in_reach<'a>(stops: impl Iterator<Item = &'a PoolStop>, reach: f32, to: f32, index: u32) -> impl Iterator<Item = &'a PoolStop> {
-    stops.take_while(move |stop| stop.distance - reach <= to && index >= stop.floor).take(POOL_STOPS_IN_REACH)
 }
 
 fn samples() -> impl Iterator<Item = f32> {
@@ -1441,7 +1342,7 @@ fn selection_by(len: usize, may_skip: impl Fn(usize, usize, usize) -> bool) -> V
 }
 
 pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -> Vec<Dab> {
-    if TaperPlan::new(brush, 1.).is_none_or(|plan| plan.exact) || varies(brush) || brush.contact.is_none() {
+    if TaperPlan::new(brush, 1.).is_none_or(|plan| plan.breakup) || varies(brush) || brush.contact.is_none() {
         return dabs.to_vec();
     }
     let heading = has_strands(brush);
@@ -1546,9 +1447,8 @@ impl DabGenerator {
         let mut shaped = Vec::new();
         let breakup_response = plan.breakup.then(|| self.breakup_response(brush));
         let mut breakup_history = plan.breakup.then(BreakupHistory::default);
-        let pool_stops = &held.pool.stops;
-        if (!records.iter().any(|record| profile.transfer(record.pose.stroke_distance, record.peak, record.reach).is_some()) && pool_stops.is_empty())
-            || !self.shape(brush, &profile, &records, None, &dabs[start..], false, SAVED, pool_stops, breakup_response.zip(breakup_history.as_mut()), &mut shaped)
+        if !records.iter().any(|record| profile.transfer(record.pose.stroke_distance, record.peak, record.reach).is_some())
+            || !self.shape(brush, &profile, &records, None, &dabs[start..], false, SAVED, breakup_response.zip(breakup_history.as_mut()), &mut shaped)
         {
             if let Some((response, history)) = breakup_response.zip(breakup_history.as_mut()) {
                 for dab in &mut dabs[start..] { history.stamp_and_push(dab, response); }
@@ -1597,7 +1497,6 @@ impl DabGenerator {
         input: &[Dab],
         anchored: bool,
         resolution: Resolution,
-        pool_stops: &[PoolStop],
         mut breakup: Option<(BreakupResponse, &mut BreakupHistory)>,
         output: &mut Vec<Dab>,
     ) -> bool {
@@ -1610,26 +1509,6 @@ impl DabGenerator {
         let connected = brush.contact.is_some();
         let heading = has_strands(brush);
         let carry_breakup = breakup.is_some();
-        let reach = profile.plan.pool_reach();
-        let nearby = |from: f32, to: f32, index: u32| {
-            in_reach(pool_stops[pool_stops.partition_point(|stop| stop.distance < from)..].iter(), reach, to, index)
-        };
-        let pool_fillet_mult = |pose: DynamicPoint, index: u32| -> f32 {
-            if pool_stops.is_empty() {
-                return 1.0;
-            }
-            let distance = pose.stroke_distance;
-            let mut stops = nearby(distance, distance, index).peekable();
-            if stops.peek().is_none() {
-                return 1.0;
-            }
-            let own = profile.plan.pool_scale(pose).max(1e-4);
-            let target = stops.fold(own, |target, stop| {
-                let u = ((distance - (stop.distance - reach)) / reach).clamp(0.0, 1.0);
-                target.max(1.0 + (stop.scale - 1.0) * u * u * (3.0 - 2.0 * u))
-            });
-            (target / own).max(1.0)
-        };
         let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, s).0 };
         let thinning = resolution.preview;
         let mut linked = previous.map(|(_, dab)| dab);
@@ -1649,7 +1528,6 @@ impl DabGenerator {
                 self.evaluate_variant(&mut Evaluation::default(), record.pose, brush, record.variant, record.index, Some(transfer))
             });
             let mut seed = record.copy_seed;
-            let mult = pool_fillet_mult(record.pose, record.index);
             for (copy, original) in input.by_ref().take(record.copies.into()).enumerate() {
                 let mut dab = if stamp {
                     self.finish_stamp_copy(brush, evaluated.as_ref(), record, *original, copy as u32)
@@ -1657,7 +1535,6 @@ impl DabGenerator {
                     seed = random_variant(seed);
                     evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, seed))
                 };
-                if mult > 1.0 { dab.radii = dab.radii.map(|radius| radius * mult); }
                 if anchored {
                     dab.center = original.center;
                     if brush.stamp_grain_eligibility().follows_stroke() {
@@ -1680,28 +1557,7 @@ impl DabGenerator {
                     };
                     let ends = [measure(&last), measure(&dab)];
                     let tolerance = (resolution.share * ends[0].0.max(ends[1].0)).max(resolution.minimum);
-                    let mut inserted = profile.insertions(from, to, ends, tolerance, dry.then_some(resolution.share), at);
-                    let mut stops = nearby(from, to, record.index).peekable();
-                    if !pool_stops.is_empty() && to > from + 0.25 * profile.plan.contact_unit && stops.peek().is_some() {
-                        let span = to - from;
-                        let step = (0.25 * profile.plan.contact_unit).max(2.0);
-                        for stop in stops {
-                            let lo = from.max(stop.distance - reach);
-                            let hi = to.min(stop.distance);
-                            if hi > lo + 1.0 {
-                                let count = (((hi - lo) / step).ceil() as usize).clamp(1, 8);
-                                for k in 0..=count {
-                                    let d = lo + (hi - lo) * k as f32 / count as f32;
-                                    let t = ((d - from) / span).clamp(0.0, 1.0);
-                                    if t > 1e-4 && t < 1.0 - 1e-4 {
-                                        inserted.push(t);
-                                    }
-                                }
-                            }
-                        }
-                        inserted.sort_by(f32::total_cmp);
-                        inserted.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-                    }
+                    let inserted = profile.insertions(from, to, ends, tolerance, dry.then_some(resolution.share), at);
                     let inserted = match thinning {
                         Some(scale) => {
                             let candidate = |t: f32| {
@@ -1738,10 +1594,6 @@ impl DabGenerator {
                         let transfer = transfer_at(pose);
                         let evaluated = self.evaluate_variant(&mut Evaluation::default(), pose, brush, record.variant, record.index, transfer);
                         let mut inserted = shaped_dab(&evaluated, random_variant(record.copy_seed));
-                        let mult = pool_fillet_mult(pose, record.index);
-                        if mult > 1.0 {
-                            inserted.radii = inserted.radii.map(|radius| radius * mult);
-                        }
                         if carry_breakup { inserted.material[1] = seg_start_b + (dab.material[1] - seg_start_b) * t; }
                         if anchored {
                             inserted.center = Point {
